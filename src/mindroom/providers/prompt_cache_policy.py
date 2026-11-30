@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from mindroom.config.models import ModelConfig
 
 # Leave margin below the observed 120s hit-rate cliff and above the 900s tail.
-GEMINI_IMPLICIT_PROMPT_CACHE = PromptCachePolicy(warm_ttl_seconds=96.0, cold_ttl_seconds=1200.0)
+_GEMINI_IMPLICIT_PROMPT_CACHE = PromptCachePolicy(warm_ttl_seconds=96.0, cold_ttl_seconds=1200.0)
 
 _CLAUDE_ROUTES = frozenset({"anthropic", "bedrock_claude", "vertexai_claude"})
 _DURATION_PART = re.compile(r"(\d+(?:\.\d*)?|\.\d+)(ns|[uµμ]s|ms|s|m|h)")
@@ -73,7 +73,7 @@ def configured_prompt_cache_policy(model_config: ModelConfig) -> PromptCachePoli
     if route in {"claude_code", "github_copilot", "synthetic"} or not extra.get("cache_system_prompt", True):
         return None
     if route == "google" or (route == "openrouter" and _openrouter_requests_gemini(model_config.id, extra)):
-        return GEMINI_IMPLICIT_PROMPT_CACHE
+        return _GEMINI_IMPLICIT_PROMPT_CACHE
     if route == "openrouter" and model_config.api == "responses":
         # Responses uses provider-managed caching, not OpenRouter's Chat Completions cache controls.
         route = "openai"
