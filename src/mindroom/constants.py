@@ -1138,6 +1138,8 @@ SILENT_SCHEDULE_EVENT_TYPE = "io.mindroom.scheduled.trigger"
 # Its content holds, under this same key, the responder's Matrix ID as `entity`, optional team member IDs as `entities`, the person's events as
 # `event_ids` (the answer replies to the last), and the thread the answer belongs in as `thread_id`.
 ROUTE_EVENT_TYPE = "io.mindroom.route"
+# On the normalized turn source: whether the steward routed original media, even if registration failed.
+ROUTE_HAS_MEDIA_KEY = "io.mindroom.route_has_media"
 # Journal-only field outside the normalized message content: which bot may execute a team route.
 ROUTE_TEAM_OWNER_KEY = "io.mindroom.route_team_owner"
 # In a route's content: whether its `body`, the steward's prompt for the turn, holds the steward's own message tags.

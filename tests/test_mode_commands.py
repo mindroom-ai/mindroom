@@ -129,8 +129,8 @@ async def test_mode_command_matches_response_runner_session(
     expected = "minimal" if action == "show" else "standard"
     assert turn.agent_mode == expected
     assert f"uses `{expected}`" in result
-    # Choosing the default keeps no record in the bounded mode store.
-    assert clear_agent_mode(paths, root, "general", target.session_id) is (action == "show")
+    # Standard is a pin; only reset clears it.
+    assert clear_agent_mode(paths, root, "general", target.session_id) is (action != "reset")
 
 
 @pytest.mark.asyncio

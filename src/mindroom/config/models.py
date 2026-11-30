@@ -453,6 +453,52 @@ def _validate_compaction_threshold_choice(
         raise ValueError(msg)
 
 
+class IdleCompactionOverrideConfig(BaseModel):
+    """Optional per-scope overrides for idle compaction."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool | None = Field(default=None, description="Override for idle compaction; explicit null disables it")
+    idle_seconds: int | None = Field(default=None, ge=1, description="Quiet time in seconds before idle compaction")
+    threshold_tokens: int | None = Field(default=None, ge=1, description="Idle compaction threshold in tokens")
+    threshold_percent: float | None = Field(default=None, gt=0, lt=1, description="Idle threshold as a replay fraction")
+
+    @model_validator(mode="after")
+    def validate_threshold_choice(self) -> Self:
+        """Ensure only one idle compaction threshold is authored at a time."""
+        _validate_compaction_threshold_choice(
+            threshold_tokens=self.threshold_tokens,
+            threshold_percent=self.threshold_percent,
+        )
+        return self
+
+
+class IdleCompactionConfig(BaseModel):
+    """Idle compaction defaults and global sweep limits."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(default=True, description="Whether to compact large conversations while idle")
+    idle_seconds: int | None = Field(default=None, ge=1, description="Quiet time in seconds; null uses cache lifetime")
+    threshold_tokens: int | None = Field(default=None, ge=1, description="Idle compaction threshold in tokens")
+    threshold_percent: float | None = Field(default=None, gt=0, lt=1, description="Idle threshold as a replay fraction")
+    sweep_interval_seconds: int = Field(default=300, ge=5, description="Seconds between sweeps")
+    max_sessions_per_cycle: int = Field(default=5, ge=1, description="Maximum compaction attempts per sweep")
+    max_sessions_per_scope_per_cycle: int = Field(default=2, ge=1, description="Maximum attempts per scope per sweep")
+    retry_cooldown_seconds: int = Field(default=300, ge=1, description="Initial retry delay in seconds")
+    max_retry_cooldown_seconds: int = Field(default=3600, ge=1, description="Maximum retry delay in seconds")
+    stale_ttl_seconds: int = Field(default=86400, ge=60, description="Seconds to keep retrying a failing session")
+
+    @model_validator(mode="after")
+    def validate_threshold_choice(self) -> Self:
+        """Ensure only one idle compaction threshold is authored at a time."""
+        _validate_compaction_threshold_choice(
+            threshold_tokens=self.threshold_tokens,
+            threshold_percent=self.threshold_percent,
+        )
+        return self
+
+
 class CompactionOverrideConfig(BaseModel):
     """Optional per-scope overrides for text compaction.
 
@@ -463,7 +509,7 @@ class CompactionOverrideConfig(BaseModel):
 
     enabled: bool | None = Field(
         default=None,
-        description="Whether to allow automatic pre-reply text compaction for this history scope",
+        description="Whether to allow automatic text compaction for this history scope",
     )
     threshold_tokens: int | None = Field(
         default=None,
@@ -507,6 +553,10 @@ class CompactionOverrideConfig(BaseModel):
         gt=0,
         description="Maximum seconds allowed for each compaction summary request",
     )
+    idle: IdleCompactionOverrideConfig | None = Field(
+        default=None,
+        description="Idle compaction overrides for this scope; explicit null disables idle compaction",
+    )
 
     @model_validator(mode="after")
     def validate_threshold_choice(self) -> Self:
@@ -525,7 +575,7 @@ class CompactionConfig(BaseModel):
 
     enabled: bool = Field(
         default=True,
-        description="Whether to allow automatic pre-reply text compaction for this history scope",
+        description="Whether to allow automatic text compaction for this history scope",
     )
     threshold_tokens: int | None = Field(
         default=None,
@@ -571,6 +621,10 @@ class CompactionConfig(BaseModel):
         default=DEFAULT_COMPACTION_TIMEOUT_SECONDS,
         gt=0,
         description="Maximum seconds allowed for each compaction summary request",
+    )
+    idle: IdleCompactionConfig | None = Field(
+        default_factory=IdleCompactionConfig,
+        description="Idle compaction settings; null disables idle compaction by default",
     )
 
     @model_validator(mode="after")
@@ -646,7 +700,7 @@ class DefaultsConfig(BaseModel):
     )
     compaction: CompactionConfig | None = Field(
         default_factory=CompactionConfig,
-        description="Default text compaction policy (set to null or enabled=false to disable automatic pre-reply compaction)",
+        description="Default text compaction policy; null or enabled=false disables automatic compaction",
     )
     num_history_runs: int | None = Field(
         default=None,

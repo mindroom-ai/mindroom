@@ -18,6 +18,7 @@ A redaction one login observes is applied to the projection, pending journal row
 ## Where durable plaintext lives
 
 - `journal_events.source_json` holds the full decrypted event only while that event still owes semantic work.
+  A reaction rerun stores the target event ID and optional model alias, not a copy of the original prompt.
   Settlement blanks it and keeps the row as proof the event already had its one turn, and context-only events are admitted settled without a payload.
   Unreadable history keeps only a settled envelope identity without its ciphertext, so a later decryption can add conversation context but never make the event actionable.
 - `visible_messages.content_json` holds the current visible body of each logical message and keeps no edit history.

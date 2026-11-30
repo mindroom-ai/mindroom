@@ -102,33 +102,44 @@ class _Layers:
     thread: str | None = None
     explicit: str | None = None
     window: int | None = None
+    planned: str | None = None
 
 
 @pytest.mark.parametrize(
     ("layers", "expected"),
     [
-        pytest.param(_Layers(), ("m1", 1_000, False), id="authored"),
-        pytest.param(_Layers(room_id=_ROOM), ("m2", 2_000, False), id="authored-room-models-not-overridden"),
-        pytest.param(_Layers(room_id=_ROOM, room="m3"), ("m3", 3_000, True), id="persisted-room"),
-        pytest.param(_Layers(room_id=_ROOM, room="m1"), ("m1", 1_000, True), id="persisted-room-naming-authored-model"),
-        pytest.param(_Layers(room_id=_ROOM, room="m3", thread="m4"), ("m4", 4_000, True), id="thread-beats-room"),
-        pytest.param(_Layers(thread="m4"), ("m4", 4_000, True), id="thread-without-room"),
+        pytest.param(_Layers(), ("m1", 1_000, False, "agent"), id="authored"),
+        pytest.param(_Layers(room_id=_ROOM), ("m2", 2_000, False, "room_config"), id="authored-room"),
+        pytest.param(_Layers(room_id=_ROOM, planned="m5"), ("m5", 5_000, False, "planned"), id="plan-beats-config"),
+        pytest.param(_Layers(planned="m5"), ("m5", 5_000, False, "planned"), id="plan-without-room"),
         pytest.param(
-            _Layers(room_id=_ROOM, room="m3", thread="m4", explicit="m5"),
-            ("m5", 5_000, True),
+            _Layers(room_id=_ROOM, room="m3", planned="m5"),
+            ("m3", 3_000, True, "room"),
+            id="room-beats-plan",
+        ),
+        pytest.param(_Layers(room_id=_ROOM, room="m1"), ("m1", 1_000, True, "room"), id="room-names-agent-default"),
+        pytest.param(
+            _Layers(room_id=_ROOM, room="m3", thread="m4", planned="m5"),
+            ("m4", 4_000, True, "thread"),
+            id="thread-beats-room-and-plan",
+        ),
+        pytest.param(_Layers(thread="m4"), ("m4", 4_000, True, "thread"), id="thread-without-room"),
+        pytest.param(
+            _Layers(room_id=_ROOM, room="m3", thread="m4", explicit="m5", planned="m1"),
+            ("m5", 5_000, True, "explicit"),
             id="explicit-beats-all",
         ),
-        pytest.param(_Layers(explicit="gone"), ("gone", None, True), id="explicit-unknown-model-unchecked"),
-        pytest.param(_Layers(explicit="m5", window=77), ("m5", 77, True), id="explicit-window-echoed"),
-        pytest.param(_Layers(window=77), ("m1", 77, False), id="authored-window-echoed"),
+        pytest.param(_Layers(explicit="gone"), ("gone", None, True, "explicit"), id="explicit-unknown-model-unchecked"),
+        pytest.param(_Layers(explicit="m5", window=77), ("m5", 77, True, "explicit"), id="explicit-window-echoed"),
+        pytest.param(_Layers(window=77), ("m1", 77, False, "agent"), id="authored-window-echoed"),
     ],
 )
 def test_one_agent_resolves_model_window_and_overridden_flag_by_layer(
     tmp_path: Path,
     layers: _Layers,
-    expected: tuple[str, int | None, bool],
+    expected: tuple[str, int | None, bool, str],
 ) -> None:
-    """Explicit beats thread beats persisted room beats authored room_models beats the agent; only the first three count as overrides."""
+    """A plan beats authored preferences only, and is not a persisted choice."""
     config = _config(tmp_path)
     paths = runtime_paths_for(config)
     if layers.room is not None:
@@ -144,10 +155,26 @@ def test_one_agent_resolves_model_window_and_overridden_flag_by_layer(
             thread_id=_THREAD,
             explicit=layers.explicit,
             explicit_context_window=layers.window,
+            planned=layers.planned,
         ),
         None,
     )
-    assert (resolved.model_name, resolved.context_window, resolved.overridden) == expected
+    assert (resolved.model_name, resolved.context_window, resolved.overridden, resolved.source) == expected
+
+
+def test_a_planned_model_is_budgeted_and_the_fallback_owns_its_window(tmp_path: Path) -> None:
+    """An accepted plan stays the requested model, not a way around the requester's budget."""
+    config = _config(tmp_path)
+    config.models["fb"].context_window = 500
+    resolved = resolve_turn_model(
+        config,
+        runtime_paths_for(config),
+        ModelScope("a", _ROOM, planned="m1", explicit_context_window=77),
+        TurnBudget(monitor=None, requester_id=_ALICE),
+    )
+    assert resolved.source == "planned"
+    assert resolved.budget_fallback_from == "m1"
+    assert resolved == TurnModel("fb", "m1", 500, False)
 
 
 @pytest.mark.parametrize("room_id", [None, _ROOM])

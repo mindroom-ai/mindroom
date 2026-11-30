@@ -69,7 +69,7 @@ Set these fields under `defaults.compaction`, an agent's `compaction`, or a team
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `enabled` | bool | `true` | `false` disables automatic compaction for the scope, both before and during a reply |
+| `enabled` | bool | `true` | `false` disables automatic compaction for the scope before, during, and between replies |
 | `threshold_tokens` | int, >= 1 | `null` | Compaction trigger in tokens, counted over the whole request including the system prompt and tools: the native provider trigger on native routes, and the point where text compaction runs on every other route, unless the system prompt, tools, and saved summary already exceed it. Mutually exclusive with `threshold_percent` |
 | `threshold_percent` | float, > 0 and < 1 | `null` | The same trigger as a fraction of the effective replay window. When neither threshold is set, the trigger is 80% of that window |
 | `replay_window_tokens` | int, >= 1 | `null` | Cap replayed history and compaction planning below the model's real `context_window` without lowering the provider request limit. The smaller of the two applies; when the model window is unknown, this value alone sets the replay window |
@@ -143,6 +143,18 @@ When that history then needs text compaction, it starts from the latest Claude c
 If a reply's request still would not fit, for example after a very large tool result, native compaction stays off for the rest of that reply and it [compacts as text](#compaction-during-a-reply).
 A completed response that carries a provider checkpoint logs a `Native compaction checkpoint` event with the trigger (`threshold_tokens`, `null` for an authored policy) and the checkpoint's serialized size in characters (`checkpoint_chars`).
 The `Compaction summary chunk` events and the `compaction_*` fields of `Dispatch pipeline timing` cover text compaction only.
+
+### Idle compaction
+
+Automatic text compaction also summarizes large Matrix conversations in the background after their prompt cache goes cold.
+The worker considers only conversations updated since it began watching their scope. It skips busy conversations, scopes with authored replay limits, and conversations that free tool-output pruning would shrink enough.
+Idle compaction skips resolved Matrix threads.
+Idle compaction sends no Matrix notice. It appears in logs, the usage ledger, and `compaction:before` and `compaction:after` hooks with `kind="idle"`.
+
+Set `defaults.compaction.idle.enabled: false` or `defaults.compaction.idle: null` to turn it off without changing foreground compaction.
+An agent or team can override `compaction.idle` with `enabled`, `idle_seconds`, `threshold_tokens`, or `threshold_percent`, or set it to `null` to opt out.
+The default quiet period is the active model route's cold cache TTL, or 3,600 seconds on an uncached route. Set `idle_seconds` to override it.
+The default idle threshold is half the foreground trigger. Set either `threshold_tokens` or `threshold_percent` (of the replay window), not both.
 
 ### Manual compaction
 

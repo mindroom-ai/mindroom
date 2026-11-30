@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.active_runs import ActiveRunPublisher
+    from mindroom.agent_modes import AgentMode
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.config.main import Config
     from mindroom.config.participation import ParticipationConfig
@@ -149,6 +150,8 @@ class ResponseRequest:
     # When the turn was requested, before its run started; budgets date the reply's cost by it.
     requested_at: datetime = field(default_factory=lambda: datetime.now(UTC), compare=False)
 
+    rerun_of_event_id: str | None = None
+
     def __post_init__(self) -> None:
         """Require the envelope to name the source driving this response."""
         if not isinstance(self.sources, ResponseSources):
@@ -172,6 +175,15 @@ class ResponseRequest:
     def thread_id(self) -> str | None:
         """Return the canonical resolved response thread root."""
         return self.response_envelope.target.resolved_thread_id
+
+    @property
+    def has_media(self) -> bool:
+        """Count prepared media as well as any deferred attachment registration."""
+        return bool(
+            self.attachment_ids
+            or (self.media is not None and self.media.has_any())
+            or (self.payload_preparation is not None and self.payload_preparation.payload_inputs.has_media),
+        )
 
     @property
     def quiet(self) -> bool:
@@ -278,3 +290,5 @@ class PreparedResponseRuntime:
     participation: ParticipationGate | None = None
     budget_fallback_from: str | None = None
     skill_review_capture: SkillReviewCapture | None = None
+    planned_agent_mode: AgentMode | None = None
+    routing_metadata: dict[str, Any] | None = None

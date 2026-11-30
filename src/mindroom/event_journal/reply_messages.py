@@ -235,13 +235,13 @@ def depart_room(transaction: Transaction, principal_id: str, room_id: str, *, no
         persist(transaction, principal_id, departed(reply, current, now_ns=now_ns))
 
 
-def naming_logical_source(transaction: Transaction, principal_id: str, event_id: str) -> tuple[str, ...]:
-    """Return the replies one of whose spans answers this logical source."""
+def naming_redaction_source(transaction: Transaction, principal_id: str, event_id: str) -> tuple[str, ...]:
+    """Find replies that may lose an owned source or a discovered dependency to this redaction."""
     rows = transaction.fetchall(
         """
         SELECT DISTINCT span.reply_id FROM reply_span_sources AS source
         JOIN reply_spans AS span ON span.principal_id = source.principal_id AND span.span_id = source.span_id
-        WHERE source.principal_id = ? AND source.role = 'logical' AND source.event_id = ?
+        WHERE source.principal_id = ? AND source.role IN ('logical', 'discovery') AND source.event_id = ?
         """,
         (principal_id, event_id),
     )

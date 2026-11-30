@@ -113,14 +113,14 @@ class EditRegenerator:
             raise RuntimeError(msg)
         return client
 
-    async def _later_human_message(self, record: TurnRecord) -> bool:
+    async def later_human_message(self, record: TurnRecord) -> bool:
         """Return whether a human wrote in the turn's conversation after it, so an edit of it regenerates nothing."""
         target = record.conversation_target
         assert target is not None, "an edit regenerates only a turn with a conversation"
         return await self.deps.store.later_message_exists(
             room_id=target.room_id,
             thread_id=target.resolved_thread_id,
-            source_event_ids=record.source_event_ids,
+            source_event_ids=record.indexed_event_ids,
             excluded_senders=persisted_bot_user_ids(self.deps.runtime_paths),
             # In room mode the room is one conversation, threads included.
             whole_room=self.deps.resolver.room_is_one_conversation(target.room_id),
@@ -180,7 +180,7 @@ class EditRegenerator:
             return None
         reply = await self.deps.store.replies.for_sources(turn_record.source_event_ids)
         reason = _not_regenerable(reply) or (
-            "later_human_message" if await self._later_human_message(turn_record) else None
+            "later_human_message" if await self.later_human_message(turn_record) else None
         )
         if reason is not None:
             logger.info("edit_not_regenerated", room_id=room.room_id, source_event_id=original_event_id, reason=reason)
@@ -261,10 +261,23 @@ class EditRegenerator:
         live_sources: tuple[str, ...],
         edited_content: str,
     ) -> tuple[str | None, bool]:
-        """Return the prompt the edited turn runs with from its sources nobody deleted, and whether it is structured."""
-        if not record.is_coalesced:
-            return edited_content, False
+        """Reconstruct an edit with its current text for the single-source case."""
+        return self.reconstruct_prompt(room, record, live_sources, single_source_text=edited_content)
+
+    def reconstruct_prompt(
+        self,
+        room: nio.MatrixRoom,
+        record: TurnRecord,
+        live_sources: tuple[str, ...],
+        *,
+        single_source_text: str | None = None,
+    ) -> tuple[str | None, bool]:
+        """Rebuild a turn from all selected source bodies, and say whether it is structured."""
         prompt_map = dict(record.source_event_prompts or {})
+        if not record.is_coalesced:
+            if single_source_text is not None:
+                return single_source_text, False
+            return prompt_map.get(record.source_event_ids[0]), False
         parts = [prompt_map.get(source_event_id) for source_event_id in live_sources]
         if any(part is None for part in parts):
             return None, False

@@ -135,6 +135,7 @@ from .orchestration.config_updates import (
 from .orchestration.config_warnings import warn_about_config_risks
 from .orchestration.entity_fleet import EntityFleet, EntityFleetHooks, EntityStartResults
 from .orchestration.external_trigger_runtime import ExternalTriggerRuntimeCoordinator
+from .orchestration.idle_compaction_runtime import IdleCompactionService
 from .orchestration.plugin_http_runtime import bind_room_members, unbind_room_members
 from .orchestration.plugin_watch import PluginWatchState, watch_plugins_task
 from .orchestration.rooms import RoomSetup
@@ -299,6 +300,7 @@ class _MultiAgentOrchestrator:
     _open_journal: OpenEventJournal | None = field(default=None, init=False, repr=False)
     _journal_held: bool = field(default=False, init=False, repr=False)
     running: bool = field(default=False, init=False)
+    _idle_compaction: IdleCompactionService = field(init=False, repr=False)
     _memory_auto_flush: MemoryAutoFlushService = field(init=False, repr=False)
     _listening: ListeningService = field(init=False, repr=False)
     # Services whose lifecycle follows the active config, in start order; they stop in reverse.
@@ -473,6 +475,12 @@ class _MultiAgentOrchestrator:
             redacted_event_ids=self.redacted_event_ids,
             room_lock_reader=self._read_room_lock,
         )
+        self._idle_compaction = IdleCompactionService(
+            runtime_paths=self.runtime_paths,
+            config_provider=lambda: self.config,
+            bot_provider=lambda entity_name: self.agent_bots.get(entity_name),
+            budget_monitor=self._budgets,
+        )
         self._listening = ListeningService(
             self.runtime_paths,
             lambda: self.config,
@@ -492,6 +500,7 @@ class _MultiAgentOrchestrator:
             self._automations,
             self._budgets,
             self._thread_export_runner,
+            self._idle_compaction,
         )
         self._script_runtime = build_script_runtime(
             self.runtime_paths,

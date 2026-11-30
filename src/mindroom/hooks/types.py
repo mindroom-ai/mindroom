@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Literal, Protocol
 
@@ -32,6 +32,7 @@ EVENT_TOOL_RESULT_TRANSFORM = "tool:result_transform"
 EVENT_TOOL_ENVIRONMENT = "tool:environment"
 EVENT_CONTACT_BEFORE_SEND = "contact:before_send"
 EVENT_JUDGMENT_COMPLETED = "judgment:completed"
+EVENT_TURN_RESOLVE_PLAN = "turn:resolve_plan"
 EVENT_TURN_STARTED = "turn:started"
 EVENT_TURN_PAUSED = "turn:paused"
 EVENT_TURN_RESUMED = "turn:resumed"
@@ -63,6 +64,7 @@ BUILTIN_EVENT_NAMES = frozenset(
         EVENT_TOOL_ENVIRONMENT,
         EVENT_CONTACT_BEFORE_SEND,
         EVENT_JUDGMENT_COMPLETED,
+        EVENT_TURN_RESOLVE_PLAN,
         EVENT_TURN_STARTED,
         EVENT_TURN_PAUSED,
         EVENT_TURN_RESUMED,
@@ -116,6 +118,7 @@ _DEFAULT_EVENT_TIMEOUT_MS: dict[str, int] = {
     EVENT_TOOL_ENVIRONMENT: 200,
     EVENT_CONTACT_BEFORE_SEND: 10000,
     EVENT_JUDGMENT_COMPLETED: 500,
+    EVENT_TURN_RESOLVE_PLAN: 250,
     EVENT_TURN_STARTED: 2000,
     EVENT_TURN_PAUSED: 3000,
     EVENT_TURN_RESUMED: 2000,
@@ -124,6 +127,52 @@ _DEFAULT_EVENT_TIMEOUT_MS: dict[str, int] = {
 _DEFAULT_CUSTOM_EVENT_TIMEOUT_MS = 1000
 
 EnrichmentCachePolicy = Literal["stable", "volatile"]
+
+
+type ModelSelectionSource = Literal["explicit", "thread", "room", "planned", "room_config", "agent"]
+type TurnAgentMode = Literal["standard", "minimal"]
+type TurnRerunStatus = Literal[
+    "scheduled",
+    "unavailable",
+    "not_found",
+    "unauthorized",
+    "not_latest",
+    "not_regenerable",
+    "invalid_model",
+    "unsupported_target",
+    "duplicate",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class TurnPlan:
+    """A proposal for this turn only; routing metadata is opaque to the model and Matrix."""
+
+    model_name: str | None = None
+    agent_mode: TurnAgentMode | None = None
+    routing_metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class TurnRerunResult:
+    """Whether the bound reaction scheduled a new reply, not whether the reply finished."""
+
+    status: TurnRerunStatus
+    agent_name: str | None = None
+    rerun_id: str | None = None
+    reason: str | None = None
+
+    @property
+    def accepted(self) -> bool:
+        """Return whether a rerun was scheduled."""
+        return self.status == "scheduled"
+
+
+class BoundTurnRerunner(Protocol):
+    """Schedule a new reply to the turn a single reaction targeted."""
+
+    def __call__(self, *, model_name: str | None = None) -> Awaitable[TurnRerunResult]:
+        """Request the bound rerun, optionally with a configured model reference."""
 
 
 class TurnOutcome(StrEnum):

@@ -213,6 +213,12 @@ class IngressLanes:
         lane_slots = [slot for lane in self._lanes.values() for slot in lane if not slot.settled.is_set()]
         return [*lane_slots, *self._settling_slots.values()]
 
+    def has_pending_for_room(self, room_id: str) -> bool:
+        """Return whether this room still has resolving or settling ingress."""
+        return any(key.room_id == room_id and lane for key, lane in self._lanes.items()) or any(
+            slot.room_id == room_id for slot in self._settling_slots.values()
+        )
+
     def has_pending_source_event(self, source_event_id: str) -> bool:
         """Return whether an active lane still owns one exact source before settlement."""
         return self._has_pending_source_event(source_event_id)

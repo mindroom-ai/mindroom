@@ -110,6 +110,8 @@ terminal_io  # FastAPI websocket route (src/mindroom/api/worker_terminal.py)
 localhostProfile  # Kubernetes wire TypedDict key (src/mindroom/workers/backends/kubernetes_config.py)
 connection_url  # TypedDict field consumed by gateway clients (src/mindroom/mcp_gateway/types.py)
 inputSchema  # TypedDict field consumed by gateway clients (src/mindroom/mcp_gateway/types.py)
+quiet_basis  # TypedDict key read by the idle sweeper to invalidate deadlines (src/mindroom/history/session_runs.py)
+restarted_at  # TypedDict key read when initializing a scope watermark (src/mindroom/history/session_runs.py)
 key_names  # unused variable (src/mindroom/api/credentials.py)
 location_name  # unused variable (src/mindroom/api/homeassistant_integration.py)
 entities_count  # unused variable (src/mindroom/api/homeassistant_integration.py)
@@ -534,16 +536,13 @@ _.daemon_threads  # Read by socketserver.ThreadingMixIn (src/mindroom/shell/_bwr
 _._validate_result_mode  # Pydantic model validator (src/mindroom/agent_cli/protocol.py)
 _.error_kind  # Agent CLI protocol receipt field serialized on the wire (src/mindroom/agent_cli/protocol.py)
 
-# Task 1 room model lock interfaces, pinned by tests before enforcement, isolation, and command callers are wired.
 _.read_at_least_once  # SettingRead metadata (src/mindroom/room_settings.py)
-refresh_allowed_models
-redirect_model_for_policy
-resolve_origin_rooms_policy
-policy_is_subset_of
-room_model_policy_scope
-strict_outbound_ai_scope
-enforce_active_model_allowed
-policy_allows_embedder
-policy_allows_reranker
-policy_allows_stt
-policy_allows_judgment
+strict_outbound_ai_scope  # Used by the outbound policy canaries (src/mindroom/room_model_policy.py)
+
+_.default_model_name  # Planner context read by plugins (src/mindroom/hooks/context.py)
+_.model_source  # Planner context read by plugins (src/mindroom/hooks/context.py)
+_.default_agent_mode  # Planner context read by plugins (src/mindroom/hooks/context.py)
+_.prompt_cache_idle_estimate  # Planner context read by plugins (src/mindroom/hooks/context.py)
+_.is_regeneration  # Planner context read by plugins (src/mindroom/hooks/context.py)
+_.is_rerun  # Planner context read by plugins (src/mindroom/hooks/context.py)
+_.request_rerun  # Reaction context method called by plugins (src/mindroom/hooks/context.py)

@@ -1191,6 +1191,7 @@ class TestRoutingRegression:
             ROUTE_EVENT_TYPE: {
                 "entity": mock_research_agent.user_id,
                 "event_ids": ["$user_msg_456"],
+                "has_media": False,
                 "thread_id": "$user_msg_456",
             },
             SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,

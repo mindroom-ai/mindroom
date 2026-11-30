@@ -27,6 +27,7 @@ from mindroom.reply_lifecycle import (
 from . import approval_continuations, journal, outbox, reply_messages, reply_spans, turn_rows
 from .identity import agent_of_principal
 from .membership_state import claim_membership_epoch
+from .models import EventKind
 from .principal_rows import PrincipalRows
 
 logger = get_logger(__name__)
@@ -240,6 +241,24 @@ def lock_paused_reply(
     return None if span is None else reply_messages.lock(transaction, principal_id, span.reply_id)
 
 
+def _lost_sources(
+    transaction: Transaction,
+    principal_id: str,
+    reply: Reply,
+    span: Span,
+    deleted: tuple[str, ...],
+) -> bool:
+    sources = span.sources
+    logical = set(sources.logical_source_event_ids)
+    if not logical.isdisjoint(deleted):
+        return logical.issubset(turn_rows.deleted_events(transaction, reply.entity_name, reply.room_id, logical))
+    if set(deleted).isdisjoint(sources.discovery_event_ids):
+        return False
+    # Only reruns depend on every discovered source without owning any of them.
+    event = journal.load(transaction, principal_id, sources.pending_event_ids[0])
+    return event is not None and event.kind is EventKind.TURN_RERUN
+
+
 def end_replies_of_deleted_source(
     transaction: Transaction,
     principal_id: str,
@@ -247,7 +266,7 @@ def end_replies_of_deleted_source(
     room_id: str,
     event_id: str,
 ) -> None:
-    """End the replies whose current work lost every logical source to this deletion, settling their sources.
+    """End replies that lost their logical sources or a required rerun dependency, settling only their own sources.
 
     A source is deleted when it was redacted, or when the human message a
     router relayed and it answers for was: the redacted event is resolved to
@@ -262,17 +281,14 @@ def end_replies_of_deleted_source(
     reply_ids = dict.fromkeys(
         reply_id
         for source_event_id in deleted
-        for reply_id in reply_messages.naming_logical_source(transaction, principal_id, source_event_id)
+        for reply_id in reply_messages.naming_redaction_source(transaction, principal_id, source_event_id)
     )
     for reply_id in reply_ids:
         reply = reply_messages.lock(transaction, principal_id, reply_id)
         if reply is None or reply.terminal or reply.room_id != room_id:
             continue
         span = reply_spans.load(transaction, principal_id, reply.current_span_id or reply.last_span_id)
-        logical = () if span is None else span.sources.logical_source_event_ids
-        if span is None or set(deleted).isdisjoint(logical):
-            continue
-        if not set(logical).issubset(turn_rows.deleted_events(transaction, agent_name, room_id, logical)):
+        if span is None or not _lost_sources(transaction, principal_id, reply, span, deleted):
             continue
         transition = rl.sources_deleted(reply, span, now_ns=time.time_ns())
         if transition.applied:

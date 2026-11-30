@@ -589,6 +589,25 @@ describe("configStore", () => {
         });
       });
 
+      it.each([{ idle: { idle_seconds: 600 } }, { idle: null }])(
+        "preserves idle-only compaction ($idle) on unrelated agent and team edits",
+        async (compaction) => {
+          await loadAuthored({
+            agent: { ...authoredAgent, compaction },
+            team: { ...authoredTeam, compaction },
+            defaults: { compaction: { enabled: false } },
+          });
+
+          const { updateAgent, updateTeam } = useConfigStore.getState();
+          updateAgent("test", { role: "Edited role" });
+          updateTeam("ops", { role: "Edited role" });
+
+          const payload = await savedPayload();
+          expect(payload.agents.test.compaction).toEqual(compaction);
+          expect(payload.teams.ops.compaction).toEqual(compaction);
+        },
+      );
+
       it("saves untouched agents as authored", async () => {
         await loadAuthored();
 

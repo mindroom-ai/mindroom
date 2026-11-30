@@ -28,14 +28,13 @@ if TYPE_CHECKING:
     from mindroom.budgets.monitor import BudgetMonitor
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.hooks.types import ModelSelectionSource
 
 logger = get_logger(__name__)
 _stale_thread_models_logged: set[tuple[Path, str, str, str]] = set()
 
 _AD_HOC_MODEL_NAME = "default"
 
-# What chose a requested model; the first three are overrides.
-type _ModelSource = Literal["explicit", "thread", "room", "room_config", "agent"]
 # What chose a model an entity inherits in a room without a thread choice.
 type _InheritedModelSource = Literal["room", "room_config", "agent"]
 
@@ -55,6 +54,7 @@ class ModelScope:
     thread_id: str | None = None
     explicit: str | None = None
     explicit_context_window: int | None = None
+    planned: str | None = None
 
 
 @dataclass(frozen=True)
@@ -75,6 +75,7 @@ class TurnModel:
     context_window: int | None
     # An explicit choice, a thread override, or the room's `model` setting chose the requested model.
     overridden: bool
+    source: ModelSelectionSource = field(default="agent", compare=False)
 
     @property
     def budget_fallback_from(self) -> str | None:
@@ -97,7 +98,11 @@ def _thread_model(config: Config, runtime_paths: RuntimePaths, scope: ModelScope
     return resolve_thread_model_override(runtime_paths, scope.thread_id, config=config).active.get(scope.entity)
 
 
-def _requested_choice(config: Config, runtime_paths: RuntimePaths, scope: ModelScope) -> tuple[str, _ModelSource]:
+def _requested_choice(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    scope: ModelScope,
+) -> tuple[str, ModelSelectionSource]:
     if scope.explicit is not None:
         return scope.explicit, "explicit"
     if scope.entity is None:
@@ -107,12 +112,17 @@ def _requested_choice(config: Config, runtime_paths: RuntimePaths, scope: ModelS
     thread_model = _thread_model(config, runtime_paths, scope)
     if thread_model is not None:
         return thread_model, "thread"
-    if scope.room_id is None:
-        return authored, "agent"
-    room_override = resolve_room_model_override(runtime_paths, scope.room_id, configured_models=config.models).active
-    if room_override is not None:
-        return room_override, "room"
-    room_model = resolve_room_scoped_value(config.room_models, scope.room_id, runtime_paths)
+    if scope.room_id is not None:
+        room_override = resolve_room_model_override(
+            runtime_paths,
+            scope.room_id,
+            configured_models=config.models,
+        ).active
+        if room_override is not None:
+            return room_override, "room"
+    if scope.planned is not None:
+        return scope.planned, "planned"
+    room_model = resolve_room_scoped_value(config.room_models, scope.room_id, runtime_paths) if scope.room_id else None
     return (room_model, "room_config") if room_model else (authored, "agent")
 
 
@@ -137,7 +147,7 @@ def _allowed_choice(
     runtime_paths: RuntimePaths,
     scope: ModelScope,
     requested: str,
-    source: _ModelSource,
+    source: ModelSelectionSource,
     policy: RoomModelPolicy | None,
 ) -> str:
     if policy is None or policy.allows_model(requested):
@@ -170,8 +180,7 @@ def resolve_inherited_model(
     The source is the room's `model` setting, its authored `room_models` entry, or the entity's own model.
     """
     model_name, source = _requested_choice(config, runtime_paths, ModelScope(entity=entity, room_id=room_id))
-    # A scope without a thread or an explicit choice never names either.
-    assert source not in ("explicit", "thread")
+    assert source not in ("explicit", "thread", "planned")
     policy = _room_policy(config, runtime_paths, room_id)
     if policy is not None and not policy.is_fail_closed and not policy.allows_model(model_name):
         model_name = redirect_model_for_policy(config, runtime_paths, room_id, policy)
@@ -209,8 +218,9 @@ def resolve_turn_model(
 ) -> TurnModel:
     """Return the model one entity's turn runs.
 
-    Precedence: an explicit choice, the thread's saved choice for the entity, the room's `model` setting, the authored
-    `room_models` entry, then the entity's authored model; the requester's budget may then swap in its fallback.
+    Precedence: an explicit choice, the thread's saved choice for the entity, the room's `model` setting, a per-turn
+    plan, the authored `room_models` entry, then the agent's authored model. The room lock rejects forbidden explicit
+    choices and redirects other forbidden choices; the budget may then swap in a permitted fallback.
     ``budget`` None skips the budget, for a turn that runs a model already budgeted or no requester's turn.
     """
     policy = _turn_policy(config, runtime_paths, scope)
@@ -227,6 +237,7 @@ def resolve_turn_model(
         requested_model_name=requested,
         context_window=context_window,
         overridden=source in ("explicit", "thread", "room"),
+        source=source,
     )
 
 
@@ -244,7 +255,7 @@ def resolve_team_turn_models(
     """
     policy = _turn_policy(config, runtime_paths, scope)
 
-    def requested(model_scope: ModelScope) -> tuple[str, _ModelSource]:
+    def requested(model_scope: ModelScope) -> tuple[str, ModelSelectionSource]:
         name, source = _requested_choice(config, runtime_paths, model_scope)
         return _allowed_choice(config, runtime_paths, model_scope, name, source, policy), source
 

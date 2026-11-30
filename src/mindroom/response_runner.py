@@ -131,7 +131,13 @@ from mindroom.response_turn import (
     collect_streamed_response_content,
 )
 from mindroom.room_activity.note import with_room_activity_note
-from mindroom.room_model_policy import RoomModelPolicyViolation, resolve_room_model_policy, room_model_policy_scope
+from mindroom.room_model_policy import (
+    RoomModelPolicy,
+    RoomModelPolicyViolation,
+    refresh_room_model_policy,
+    resolve_room_model_policy,
+    room_model_policy_scope,
+)
 from mindroom.room_tree.note import with_room_tree
 from mindroom.run_telemetry import TurnTelemetry
 from mindroom.runtime_resolution import resolve_agent_storage
@@ -167,6 +173,7 @@ from mindroom.turn_model import (
     resolve_turn_model,
 )
 from mindroom.turn_origin import SenderKind, TurnIntent
+from mindroom.turn_plan import resolve_turn_plan
 from mindroom.turn_record import RevisionSnapshotChangedError
 
 from .delivery_gateway import (
@@ -198,7 +205,6 @@ if TYPE_CHECKING:
     from mindroom.mid_turn import MidTurnGate
     from mindroom.post_response_effects import PostResponseEffectsDeps
     from mindroom.reply_turn.inbox import InboxResponses
-    from mindroom.room_model_policy import RoomModelPolicy
     from mindroom.streaming import StreamInputChunk
     from mindroom.tool_jobs.conversation import ConversationKey
     from mindroom.tool_system.events import ToolTraceEntry
@@ -290,24 +296,6 @@ def _request_fork_parent_scopes(
     )
 
 
-def _request_has_media(request: ResponseRequest) -> bool:
-    """Count deferred attachment registration as media too."""
-    preparation = request.payload_preparation
-    return bool(
-        request.attachment_ids
-        or (request.media is not None and request.media.has_any())
-        or (
-            preparation is not None
-            and (
-                preparation.payload_inputs.media_events
-                or preparation.payload_inputs.message_attachment_ids
-                or preparation.payload_inputs.trusted_attachment_ids
-                or preparation.payload_inputs.raw_audio_fallback
-            )
-        ),
-    )
-
-
 def _mid_turn_for_request(
     request: ResponseRequest,
     config: Config,
@@ -316,7 +304,7 @@ def _mid_turn_for_request(
     on_defer: Callable[[str, str], Awaitable[None]] | None,
 ) -> MidTurnGate | None:
     """Treat deferred attachment registration as incomplete judgment context too."""
-    has_media = _request_has_media(request)
+    has_media = request.has_media
     gate = create_mid_turn_gate(
         config,
         runtime_paths,
@@ -495,6 +483,10 @@ class ResponseRunner:
     # Which sources a response waits on in place for a minimal-mode approval.
     cli_waiters: CliWaiters = field(repr=False)
     active_runs: ActiveRunPublisher | None = field(default=None, repr=False)
+    prepare_rerun_replay: Callable[[JournalEvent], Awaitable[ResponseRequest | None]] | None = field(
+        default=None,
+        repr=False,
+    )
     # Own count, distinct from the shared gate's process-wide total: callers like
     # the todo-poke idle check ask whether *this* entity is busy.
     _in_flight_response_count: int = field(default=0, init=False)
@@ -522,31 +514,35 @@ class ResponseRunner:
         *,
         requester_id: str | None,
         explicit: str | None,
-    ) -> str:
-        """Apply the requester's budget without logging fallback to pick the agent placeholder's model."""
-        return resolve_turn_model(
-            self.deps.runtime.config,
-            self.deps.runtime_paths,
-            ModelScope(
-                entity=self.deps.agent_name,
-                room_id=target.room_id,
-                thread_id=target.resolved_thread_id,
-                explicit=explicit,
-            ),
-            TurnBudget(
-                monitor=self.deps.runtime.orchestrator.budgets,
-                requester_id=requester_id,
-                log_fallback=False,
-            ),
-        ).model_name
+    ) -> str | None:
+        """Pick provisional model metadata without preventing the planner from finding an allowed choice."""
+        with suppress(RoomModelPolicyViolation):
+            return resolve_turn_model(
+                self.deps.runtime.config,
+                self.deps.runtime_paths,
+                ModelScope(
+                    entity=self.deps.agent_name,
+                    room_id=target.room_id,
+                    thread_id=target.resolved_thread_id,
+                    explicit=explicit,
+                ),
+                TurnBudget(
+                    monitor=self.deps.runtime.orchestrator.budgets,
+                    requester_id=requester_id,
+                    log_fallback=False,
+                ),
+            ).model_name
+        return None  # The actual turn still enforces its room policy and budget.
 
     def placeholder_ai_run_content(self, target: MessageTarget, *, requester_id: str | None) -> dict[str, Any]:
         """Return the provisional run metadata of an agent reply's placeholder that another owner sends.
 
         An interactive selection's acknowledgement is that placeholder, which the answer then edits instead of
-        sending its own; it names the model the answer's turn resolves for ``requester_id``.
+        sending its own; it names the provisional model for ``requester_id`` when one is allowed.
         """
         model_name = self._agent_placeholder_model_name(target, requester_id=requester_id, explicit=None)
+        if model_name is None:
+            return {}
         return build_streaming_ai_run_metadata_content(self.deps.runtime.config, model_name)
 
     @property
@@ -889,18 +885,21 @@ class ResponseRunner:
         continuation = await self.deps.approval_store.approval_continuation_for_source(source_event_id)
         if continuation is None:
             return
-        request = self.approvals.approval_response_request(continuation, target=continuation_target(continuation))
 
         async def ownership_disappeared() -> SourceFate:
             # Reached only when no approval owns the source any more: whoever ended it settled its sources.
             return Owned()
 
-        await self._run_locked_response_lifecycle(
-            request,
-            response_kind=continuation_response_kind(continuation),
-            locked_operation=ownership_disappeared,
-            signal_queued_message=False,
-        )
+        rerun = continuation.origin.source_kind == "rerun"
+        policy = await self._refresh_rerun_policy(continuation.room_id) if rerun else None
+        with room_model_policy_scope(policy) if rerun else nullcontext():
+            request = self.approvals.approval_response_request(continuation, target=continuation_target(continuation))
+            await self._run_locked_response_lifecycle(
+                request,
+                response_kind=continuation_response_kind(continuation),
+                locked_operation=ownership_disappeared,
+                signal_queued_message=False,
+            )
 
     # What runs each kind of runtime source, looked up on the runner so a kind's handler stays its own method.
     _RUNTIME_SOURCE_HANDLERS: ClassVar[
@@ -908,6 +907,7 @@ class ResponseRunner:
     ] = {
         EventKind.JOB_FOLLOW_UP: lambda self, event: self._run_job_follow_up(event),
         EventKind.COMPACTION: lambda self, event: self._run_compaction(event),
+        EventKind.TURN_RERUN: lambda self, event: self._run_turn_rerun(event),
     }
 
     async def handoff_runtime_source(self, event: JournalEvent) -> None:
@@ -916,7 +916,7 @@ class ResponseRunner:
         The dispatcher hands over only a source no live owner holds. One that parked while the dispatcher prepared
         the handoff gets no owner here, so a stop never finds a task it registered after draining began.
         """
-        if self.runtime_source_parked(event):
+        if self.runtime_source_parked(event) or self.inbox.has_live_inbox_response(event.event_id):
             return
         self.inbox.track_inbox_response(
             self._RUNTIME_SOURCE_HANDLERS[event.kind](self, event),
@@ -927,8 +927,26 @@ class ResponseRunner:
         )
 
     def runtime_source_parked(self, event: JournalEvent) -> bool:
-        """Return whether a runtime source waits for this runtime to accept work again: a fold starts in no drain."""
-        return event.kind is EventKind.COMPACTION and self.deps.runtime.phase is not RunPhase.ACCEPTING
+        """Keep new folds and reruns pending while this runtime is not accepting work."""
+        return (
+            event.kind in {EventKind.COMPACTION, EventKind.TURN_RERUN}
+            and self.deps.runtime.phase is not RunPhase.ACCEPTING
+        )
+
+    async def _run_turn_rerun(self, event: JournalEvent) -> None:
+        """Run a journaled rerun, or settle it if its original reply no longer qualifies."""
+        assert self.prepare_rerun_replay is not None
+        with room_model_policy_scope(await self._refresh_rerun_policy(event.room_id)):
+            request = await self.prepare_rerun_replay(event)
+            if request is None or isinstance(await self.generate_response(request), Unclaimed):
+                await self.deps.settle_ignored_sources((event.event_id,))
+
+    async def _refresh_rerun_policy(self, room_id: str) -> RoomModelPolicy | None:
+        """Use the reply owner's live read; a departed client may see stale room state."""
+        client = self.deps.runtime.client
+        if client is None or room_id not in client.rooms:
+            return RoomModelPolicy(room_id, (), "Could not verify room model lock state from homeserver")
+        return await refresh_room_model_policy(self.deps.runtime.config, self.deps.runtime_paths, room_id, client)
 
     async def _run_job_follow_up(self, event: JournalEvent) -> None:
         """Run the turn a follow-up asks for, then settle a follow-up no reply took."""
@@ -1311,7 +1329,8 @@ class ResponseRunner:
         )
         return replace(
             shared,
-            agent_mode=resolve_agent_mode(
+            agent_mode=runtime.planned_agent_mode
+            or resolve_agent_mode(
                 self.deps.runtime_paths,
                 state_root,
                 self.deps.agent_name,
@@ -1807,7 +1826,9 @@ class ResponseRunner:
                 return await self._end_unprepared_turn(request, error, participation)
             if not isinstance(prepared, _LockedTurn):
                 return prepared
-            await self._generate_and_settle(prepared)
+            # A plan can await plugins while the lock changes. Carry the narrowed policy into history and inference.
+            with room_model_policy_scope(self._room_model_policy(request.room_id)) if team is None else nullcontext():
+                await self._generate_and_settle(prepared)
             return Owned()
 
     def _runs_nothing(self, request: ResponseRequest) -> Suppression | None:
@@ -2186,6 +2207,7 @@ class ResponseRunner:
             self.deps.runtime.config,
             turn.runtime.active_model_name,
             turn.runtime.budget_fallback_from,
+            routing_metadata=turn.runtime.routing_metadata,
         )
         recorder = TurnRecorder(telemetry=telemetry)
         progress = TurnProgress()
@@ -2251,6 +2273,7 @@ class ResponseRunner:
                     team_member_names=dispatched.team_member_names,
                     team_mode=dispatched.team_mode,
                     budget_fallback_from=dispatched.runtime.budget_fallback_from,
+                    routing_metadata=dispatched.runtime.routing_metadata,
                 ),
                 participation=dispatched.runtime.participation,
                 reply_session=ReplySession(dispatched.history_scope, dispatched.runtime.tool_context),
@@ -2545,6 +2568,7 @@ class ResponseRunner:
         *,
         show_tool_calls: bool,
         active_model_name: str | None = None,
+        planned_model_name: str | None = None,
         participation: ParticipationGate | None = None,
     ) -> PreparedResponseRuntime:
         """Resolve shared runtime context for one streaming or non-streaming response."""
@@ -2559,6 +2583,7 @@ class ResponseRunner:
                 room_id=resolved_target.room_id,
                 thread_id=resolved_target.resolved_thread_id,
                 explicit=active_model_name if active_model_name is not None else request.scheduled_model,
+                planned=planned_model_name,
             ),
             self._turn_budget(request),
         )
@@ -2637,7 +2662,7 @@ class ResponseRunner:
             or request.edit_regeneration
             or _resumed_reply() is not None
             # The judge cannot see media, and the cheap model may not read it.
-            or _request_has_media(request)
+            or request.has_media
         ):
             return resolved_model
         cold_cache_route = cold_cache(config, self.deps.agent_name)
@@ -2706,19 +2731,29 @@ class ResponseRunner:
             media=request.media or MediaInputs(),
         )
         session_id = request.response_envelope.target.session_id
-        active_model_name = await self._cold_cache_model(
+        planned_model, planned_mode, routing_metadata = await resolve_turn_plan(
+            self.deps.tool_runtime,
             request,
-            runtime_model=runtime_model,
-            thread_id=request.thread_id,
+            runtime_model,
+            execution_identity,
         )
-        if request.pipeline_timing is not None:
-            request.pipeline_timing.mark("response_runtime_start")
-        runtime = await self.prepare_response_runtime(
-            normalized_request,
-            show_tool_calls=self._turn_show_tool_calls(),
-            active_model_name=active_model_name,
-            participation=participation,
-        )
+        with room_model_policy_scope(self._room_model_policy(request.room_id)):
+            active_model_name = (
+                await self._cold_cache_model(request, runtime_model=runtime_model, thread_id=request.thread_id)
+                if planned_model is None
+                else None
+            )
+            if request.pipeline_timing is not None:
+                request.pipeline_timing.mark("response_runtime_start")
+            runtime = await self.prepare_response_runtime(
+                normalized_request,
+                show_tool_calls=self._turn_show_tool_calls(),
+                active_model_name=active_model_name,
+                planned_model_name=planned_model,
+                participation=participation,
+            )
+        if routing_metadata is not None:
+            runtime = replace(runtime, planned_agent_mode=planned_mode, routing_metadata=routing_metadata)
         self._set_span_reply_model(runtime.active_model_name)
         if request.pipeline_timing is not None:
             request.pipeline_timing.mark("response_runtime_ready")

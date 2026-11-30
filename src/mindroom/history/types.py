@@ -126,6 +126,12 @@ class ResolvedHistorySettings:
         return self.has_authored_compaction_config and self.compaction_config.enabled
 
     @property
+    def idle_compaction_enabled(self) -> bool:
+        """Return whether background idle compaction is enabled for this scope."""
+        idle = self.compaction_config.idle
+        return self.automatic_compaction and idle is not None and idle.enabled
+
+    @property
     def replays_whole_history(self) -> bool:
         """Return whether no authored run, message, or tool-call limit drops older history from replay."""
         return self.policy.mode == "all" and self.max_tool_calls_from_history is None

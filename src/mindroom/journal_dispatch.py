@@ -31,6 +31,7 @@ from mindroom.constants import (
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
     ROUTE_EVENT_TYPE,
+    ROUTE_HAS_MEDIA_KEY,
     ROUTE_PROMPT_FILE_KEY,
     ROUTE_PROMPT_STRUCTURED_KEY,
     ROUTE_REVISION_KEY,
@@ -615,6 +616,8 @@ def _route_as_message(event: nio.UnknownEvent) -> nio.RoomMessageFormatted:
     # What makes a message a route stands outside its content, which any message could carry: only this dispatch
     # of a route event writes it.
     message.source[ROUTE_EVENT_TYPE] = event_ids
+    if isinstance(has_media := route.get("has_media"), bool):
+        message.source[ROUTE_HAS_MEDIA_KEY] = has_media
     if "entities" in route:
         message.source[ROUTE_TEAM_OWNER_KEY] = entity
     return message

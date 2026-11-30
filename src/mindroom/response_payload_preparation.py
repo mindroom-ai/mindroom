@@ -74,6 +74,13 @@ class DispatchPayloadInputs:
     raw_audio_fallback: bool = False
     voice_transcript: bool = False
 
+    @property
+    def has_media(self) -> bool:
+        """Return whether these inputs contain media, even if the model eventually omits it."""
+        return bool(
+            self.media_events or self.message_attachment_ids or self.trusted_attachment_ids or self.raw_audio_fallback,
+        )
+
 
 @dataclass(frozen=True)
 class ResponsePayloadPreparation:

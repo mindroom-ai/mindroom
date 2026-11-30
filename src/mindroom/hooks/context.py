@@ -34,6 +34,7 @@ from .types import (
     EnrichmentCachePolicy,
     EnrichmentItem,
     TurnOutcome,
+    TurnRerunResult,
     format_hook_source,
 )
 
@@ -57,6 +58,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.history.types import HistoryScope
     from mindroom.judgment.observation import JudgmentSummary
+    from mindroom.llm.prompt_cache import PromptCacheStatus
     from mindroom.matrix.agent_message_snapshot import AgentMessageSnapshot
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.message_target import MessageTarget
@@ -68,7 +70,14 @@ if TYPE_CHECKING:
 
     from .registry import HookRegistrySource
     from .sender import HookMessageSender
-    from .types import HookMatrixAdmin, HookRoomStatePutter, HookRoomStateQuerier
+    from .types import (
+        BoundTurnRerunner,
+        HookMatrixAdmin,
+        HookRoomStatePutter,
+        HookRoomStateQuerier,
+        ModelSelectionSource,
+        TurnAgentMode,
+    )
 
     class HookAgentMessageSnapshotReader(Protocol):
         """Callable contract for hook-facing agent-message snapshot reads."""
@@ -605,6 +614,38 @@ class CancelledResponseContext(HookContext):
     run: RunTelemetry | None = field(default=None, kw_only=True)
 
 
+@dataclass(frozen=True, slots=True)
+class TurnPromptCacheEstimate:
+    """An idle-time estimate for the default model, not evidence of a provider cache hit."""
+
+    status: PromptCacheStatus
+    reason: str
+    idle_seconds: float | None = None
+
+
+@dataclass(slots=True)
+class TurnPlanContext(HookContext):
+    """The inputs and default choices of one agent turn before it runs."""
+
+    envelope: MessageEnvelope
+    agent_name: str
+    session_id: str
+    prompt: str
+    has_media: bool
+    default_model_name: str
+    model_source: ModelSelectionSource
+    model_locked: bool
+    default_agent_mode: TurnAgentMode
+    mode_locked: bool
+    available_models: tuple[str, ...]
+    available_tools: tuple[str, ...]
+    minimal_mode_available: bool
+    prompt_cache_idle_estimate: TurnPromptCacheEstimate
+    is_regeneration: bool = False
+    is_rerun: bool = False
+    rerun_of_event_id: str | None = None
+
+
 @dataclass(slots=True)
 class TurnLifecycleContext(HookContext):
     """Context for turn:started, turn:paused, turn:resumed, and turn:ended hooks."""
@@ -613,6 +654,7 @@ class TurnLifecycleContext(HookContext):
     # How the turn ended; set only for turn:ended.
     outcome: TurnOutcome | None = None
     run: RunTelemetry | None = field(default=None, kw_only=True)
+    routing_metadata: dict[str, Any] | None = field(default=None, kw_only=True)
 
 
 @dataclass(slots=True)
@@ -665,7 +707,7 @@ class CompactionHookContext(HookContext):
     token_count_after: int | None
     compaction_summary: str | None
     workspace_root: Path | None = field(default=None, kw_only=True)
-    kind: Literal["pre_reply", "mid_turn", "run_local", "native"] | None = field(default=None, kw_only=True)
+    kind: Literal["pre_reply", "mid_turn", "run_local", "native", "idle"] | None = field(default=None, kw_only=True)
     mode: Literal["auto", "manual"] | None = field(default=None, kw_only=True)
     summary_model: str | None = field(default=None, kw_only=True)
     compacted_at: str | None = field(default=None, kw_only=True)
@@ -721,6 +763,15 @@ class ReactionReceivedContext(HookContext):
     target_event_id: str
     thread_id: str | None
     target_run_id: str | None = field(default=None, kw_only=True)
+    agent_name: str | None = field(default=None, kw_only=True)
+    target_entity_name: str | None = field(default=None, kw_only=True)
+    _turn_rerunner: BoundTurnRerunner | None = field(default=None, repr=False, kw_only=True)
+
+    async def request_rerun(self, *, model_name: str | None = None) -> TurnRerunResult:
+        """Request a new reply to this reaction's target without changing the original reply."""
+        if self._turn_rerunner is None:
+            return TurnRerunResult(status="unavailable", reason="Turn rerunner is not configured.")
+        return await self._turn_rerunner(model_name=model_name)
 
 
 @dataclass(slots=True)
@@ -1006,7 +1057,10 @@ def _message_received_depth_for_hook_send(context: HookContext) -> int:
 
 def message_envelope_for_hook_context(context: HookContext) -> MessageEnvelope | None:
     """Return the message envelope carried by one hook context when present."""
-    if isinstance(context, MessageReceivedContext | MessageEnrichContext | SystemEnrichContext | TurnLifecycleContext):
+    if isinstance(
+        context,
+        MessageReceivedContext | MessageEnrichContext | SystemEnrichContext | TurnLifecycleContext | TurnPlanContext,
+    ):
         return context.envelope
     if isinstance(context, BeforeResponseContext | FinalResponseTransformContext):
         return context.draft.envelope

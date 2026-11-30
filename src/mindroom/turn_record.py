@@ -161,6 +161,8 @@ class TurnRecord:
     turn_key: str | None = None
     # The echo published for each voice source, a publication fact apart from the turn's answer.
     visible_echoes: Mapping[str, str] | None = None
+    # None means no media provenance was recorded, not that the turn was text-only.
+    has_media: bool | None = None
 
     @classmethod
     def create(
@@ -185,6 +187,7 @@ class TurnRecord:
         conversation_target: MessageTarget | None = None,
         turn_key: str | None = None,
         visible_echoes: Mapping[str, str] | None = None,
+        has_media: bool | None = None,
     ) -> TurnRecord:
         """Create a canonical record from permissive runtime inputs."""
         sources = canonical_source_event_ids(source_event_ids)
@@ -221,6 +224,7 @@ class TurnRecord:
             conversation_target=conversation_target if isinstance(conversation_target, MessageTarget) else None,
             turn_key=canonical_optional_string(turn_key),
             visible_echoes=MappingProxyType(echoes) if echoes else None,
+            has_media=has_media,
         )
 
     @property
@@ -297,6 +301,7 @@ class _TurnRecordChanges(typing.TypedDict, total=False):
     conversation_target: MessageTarget | None
     turn_key: str | None
     visible_echoes: Mapping[str, str] | None
+    has_media: bool | None
 
 
 def canonicalize_turn_record(
@@ -325,6 +330,7 @@ def canonicalize_turn_record(
         conversation_target=candidate.conversation_target,
         turn_key=candidate.turn_key,
         visible_echoes=candidate.visible_echoes,
+        has_media=candidate.has_media,
     )
 
 

@@ -28,10 +28,10 @@ from mindroom.history.summarizer import (
     ChunkState,
     Summarizer,
     SummaryChunk,
-    check_summary_budget,
     summarize_chunk,
     summarize_runs,
 )
+from mindroom.history.summary_call import CompactionSummaryOutputLimitError, SummaryBudgetExceededError
 from mindroom.history.types import (
     CompactionLifecycleProgress,
     CompactionOutcome,
@@ -86,7 +86,8 @@ def scope_usage_recorder(
     )
 
 
-type CompactionKind = Literal["pre_reply", "mid_turn", "run_local", "native"]
+type CompactionKind = Literal["pre_reply", "mid_turn", "run_local", "native", "idle"]
+type CompactionCommitGuard = Callable[[Callable[[], Awaitable[bool]]], Awaitable[bool]]
 
 
 class _UnsetWorkspaceRoot:
@@ -188,8 +189,8 @@ async def emit_compaction_hook(
     summary_model: str | None = None,
     compacted_at: str | None = None,
     compacted_run_count: int | None = None,
-    workspace_root: Path | None | _UnsetWorkspaceRoot = _UNSET_WORKSPACE_ROOT,
-) -> Path | None | _UnsetWorkspaceRoot:
+    workspace_root: Path | _UnsetWorkspaceRoot | None = _UNSET_WORKSPACE_ROOT,
+) -> Path | _UnsetWorkspaceRoot | None:
     """Emit a compaction observer hook when registered, resolving and returning ``workspace_root`` lazily."""
     runtime_context = get_tool_runtime_context()
     if runtime_context is None or not runtime_context.hooks.registry.has_hooks(event_name):
@@ -252,12 +253,16 @@ async def compact_scope_history(
     complete: Callable[[CompactionOutcome], Awaitable[CompactionOutcome]],
     model: ModelProvider,
     fork: SummaryFork | None = None,
+    kind: CompactionKind = "pre_reply",
+    require_unmodified_tail: bool = False,
+    guard_commit: CompactionCommitGuard | None = None,
 ) -> CompactionOutcome | None:
     """Compact the scope owning ``session`` by appending summary rows that fold its oldest runs, chunk by chunk.
 
     ``max_summary_tokens`` is the most history the reply can replay; no chunk whose summary exceeds it, as ``model``'s
     route sizes it, is stored. ``progress`` receives progress after each stored chunk that leaves runs to replay, and
-    ``complete`` receives the outcome after the last stored chunk.
+    ``complete`` receives the outcome after the last stored chunk. ``guard_commit`` gates just the storage append,
+    not the model request or hooks. For idle compaction, a summary budget error propagates even after partial progress.
     """
     scope = owner_scope(session)
     history_settings = summarizer.history_settings
@@ -267,7 +272,7 @@ async def compact_scope_history(
 
     hooks_registered = compaction_hooks_registered()
     compacted_transcript: list[TranscriptLine] = []
-    resolved_workspace: Path | None | _UnsetWorkspaceRoot = _UNSET_WORKSPACE_ROOT
+    resolved_workspace: Path | _UnsetWorkspaceRoot | None = _UNSET_WORKSPACE_ROOT
     estimate_tokens = partial(estimate_prompt_visible_history_tokens, history_settings=history_settings, model=model)
 
     async def before_persist(included_runs: Sequence[AnyRunRecord]) -> None:
@@ -278,7 +283,7 @@ async def compact_scope_history(
             transcript=_compaction_transcript(included_runs) if hooks_registered else (),
             session_id=session.session_id,
             token_count_before=before_tokens,
-            kind="pre_reply",
+            kind=kind,
             mode=mode,
             workspace_root=resolved_workspace,
         )
@@ -347,7 +352,7 @@ async def compact_scope_history(
             scope=scope,
             transcript=compacted_transcript,
             complete=complete,
-            kind="pre_reply",
+            kind=kind,
             workspace_root=resolved_workspace,
         )
 
@@ -363,6 +368,10 @@ async def compact_scope_history(
             after_persist=after_persist,
             report=report,
             fork=fork,
+            kind=kind,
+            max_replay_tokens=before_tokens - 1 if kind == "idle" else None,
+            require_unmodified_tail=require_unmodified_tail,
+            guard_commit=guard_commit,
         )
     except ConversationChangedError:
         await run_session_storage_operation(lambda: storage, lambda opened: opened.reload_log(session))
@@ -371,7 +380,7 @@ async def compact_scope_history(
 
 
 @timed("system_prompt_assembly.history_prepare.compaction.rewrite_working_session")
-async def _rewrite_working_session_for_compaction(
+async def _rewrite_working_session_for_compaction(  # noqa: C901
     *,
     storage: ConversationStore,
     persisted_session: ConversationSession,
@@ -383,19 +392,25 @@ async def _rewrite_working_session_for_compaction(
     after_persist: Callable[[SummaryChunk, int, Sequence[AnyRunRecord]], Awaitable[None]],
     report: Callable[[SummaryChunk, int], Coroutine[object, object, None]],
     fork: SummaryFork | None = None,
+    kind: CompactionKind = "pre_reply",
+    max_replay_tokens: int | None = None,
+    require_unmodified_tail: bool = False,
+    guard_commit: CompactionCommitGuard | None = None,
 ) -> None:
     """Fold ``runs``, oldest first, into one appended summary row per chunk.
 
-    Tries ``fork`` once on the first pass (already budget-validated on success); otherwise summarizes XML chunks.
+    Tries ``fork`` once on the first pass and falls back to XML if it fails.
+    A summary budget error instead aborts idle compaction.
     """
     scope = owner_scope(persisted_session)
-    state = ChunkState(summarizer.model, summarizer.fallback, fork=fork)
+    state = ChunkState(summarizer.model, summarizer.fallback, fork=fork, terminal_budget_errors=kind == "idle")
     last_chunk: SummaryChunk | None = None
     previous_summary = current_summary_text(persisted_session)
     remaining = list(runs)
 
     async def _write(chunk: SummaryChunk, basis: ChunkBasis, remaining_after: Sequence[AnyRunRecord]) -> bool:
-        appended = await run_session_storage_operation(
+        append = partial(
+            run_session_storage_operation,
             lambda: storage,
             partial(
                 append_compaction_chunk,
@@ -403,13 +418,14 @@ async def _rewrite_working_session_for_compaction(
                 basis=basis,
                 included_run_ids=tuple(run.run_id for run in chunk.included_runs),
                 summary=chunk.summary,
+                require_unmodified_tail=require_unmodified_tail,
             ),
         )
-        if not appended:
+        if not await (append() if guard_commit is None else guard_commit(append)):
             return False
         await after_persist(chunk, len(runs) - len(remaining_after), remaining_after)
         if not remaining_after:
-            await report(chunk, len(runs))
+            await run_coroutine_until_complete(report(chunk, len(runs)))
         return True
 
     while remaining:
@@ -421,19 +437,58 @@ async def _rewrite_working_session_for_compaction(
                 persisted_session,
                 [run.run_id for run in remaining],
                 previous_summary=previous_summary,
+                require_unmodified_tail=require_unmodified_tail,
             ),
         )
         if basis is None:
             _stop_compaction(ConversationChangedError(), persisted_session.session_id, scope, compacted_run_count)
             break
-        chunk = await summarize_chunk(
-            summarizer,
-            previous_summary,
-            remaining,
-            state=state,
-            max_summary_tokens=max_summary_tokens,
-            model=model,
-        )
+        try:
+            chunk = await summarize_chunk(
+                summarizer,
+                previous_summary,
+                remaining,
+                state=state,
+                max_summary_tokens=(
+                    min(max_summary_tokens, max_replay_tokens)
+                    if max_summary_tokens is not None and max_replay_tokens is not None
+                    else max_summary_tokens
+                    if max_replay_tokens is None
+                    else max_replay_tokens
+                ),
+                model=model,
+            )
+            remaining_after = remaining[len(chunk.included_runs) :] if chunk is not None else remaining
+            if chunk is not None and remaining_after and max_replay_tokens is not None:
+                # A partial write replaces the old summary and can invalidate native checkpoints in the tail.
+                snapshot = replace(
+                    persisted_session,
+                    summary=ScopeSummary(text=chunk.summary, updated_at=datetime.now(UTC)),
+                    runs=remaining_after,
+                )
+                replay_tokens = await asyncio.to_thread(
+                    estimate_prompt_visible_history_tokens,
+                    session=snapshot,
+                    history_settings=summarizer.history_settings,
+                    model=model,
+                )
+                if replay_tokens > max_replay_tokens:
+                    msg = (
+                        f"Idle compaction would replay {replay_tokens} tokens with the remaining runs; "
+                        f"{max_replay_tokens} available."
+                    )
+                    raise SummaryBudgetExceededError(msg)  # noqa: TRY301 - Use the same refusal path as an oversized summary.
+                # A later chunk must still shrink the replay this partial commit leaves behind.
+                max_replay_tokens = replay_tokens - 1
+        except SummaryBudgetExceededError as error:
+            if state.terminal_budget_errors:
+                if last_chunk is not None:
+                    await run_coroutine_until_complete(report(last_chunk, compacted_run_count))
+                raise
+            if isinstance(error, CompactionSummaryOutputLimitError):
+                raise
+            _stop_compaction(error, persisted_session.session_id, scope, compacted_run_count)
+            break
         if chunk is None:
             logger.warning(
                 "Compaction skipped because no run fit the single-pass summary budget",
@@ -443,13 +498,11 @@ async def _rewrite_working_session_for_compaction(
                 summary_input_budget_tokens=state.current_model.input_budget_tokens,
             )
             break
-        if (error := await check_summary_budget(chunk, max_summary_tokens, model)) is not None:
-            _stop_compaction(error, persisted_session.session_id, scope, compacted_run_count)
-            break
         await before_persist(chunk.included_runs)
-        remaining_after = remaining[len(chunk.included_runs) :]
         commit = _write(chunk, basis, remaining_after)
-        if not await (commit if remaining_after else run_coroutine_until_complete(commit)):
+        if not remaining_after and guard_commit is None:
+            commit = run_coroutine_until_complete(commit)
+        if not await commit:
             _stop_compaction(ConversationChangedError(), persisted_session.session_id, scope, compacted_run_count)
             break
         last_chunk, previous_summary, remaining = chunk, replayed_summary_text(chunk.summary), remaining_after
@@ -458,7 +511,7 @@ async def _rewrite_working_session_for_compaction(
 
 
 class ConversationChangedError(RuntimeError):
-    """Another writer changed a scope's history after compaction read it, so compaction stored nothing."""
+    """The conversation no longer permits committing the compaction that read it."""
 
     def __init__(self) -> None:
         super().__init__("The conversation changed during compaction.")
@@ -570,7 +623,7 @@ async def _report_committed(
     complete: Callable[[CompactionOutcome], Awaitable[CompactionOutcome]],
     kind: CompactionKind,
     hook_mode: CompactionMode | None = None,
-    workspace_root: Path | None | _UnsetWorkspaceRoot = _UNSET_WORKSPACE_ROOT,
+    workspace_root: Path | _UnsetWorkspaceRoot | None = _UNSET_WORKSPACE_ROOT,
 ) -> CompactionOutcome:
     await emit_compaction_hook(
         event_name=EVENT_COMPACTION_AFTER,
@@ -596,8 +649,10 @@ def iso_utc_now() -> str:
 
 
 __all__ = [
+    "CompactionCommitGuard",
     "CompactionKind",
     "ConversationChangedError",
+    "SummaryBudgetExceededError",
     "compact_running_turn",
     "compact_scope_history",
     "compaction_hooks_registered",
