@@ -86,7 +86,8 @@ def scope_usage_recorder(
     )
 
 
-type CompactionKind = Literal["pre_reply", "mid_turn", "run_local", "native"]
+type CompactionKind = Literal["pre_reply", "mid_turn", "run_local", "native", "idle"]
+type CompactionCommitGuard = Callable[[Callable[[], Awaitable[bool]]], Awaitable[bool]]
 
 
 class _UnsetWorkspaceRoot:
@@ -252,12 +253,16 @@ async def compact_scope_history(
     complete: Callable[[CompactionOutcome], Awaitable[CompactionOutcome]],
     model: ModelProvider,
     fork: SummaryFork | None = None,
+    kind: CompactionKind = "pre_reply",
+    require_unmodified_tail: bool = False,
+    guard_commit: CompactionCommitGuard | None = None,
 ) -> CompactionOutcome | None:
     """Compact the scope owning ``session`` by appending summary rows that fold its oldest runs, chunk by chunk.
 
     ``max_summary_tokens`` is the most history the reply can replay; no chunk whose summary exceeds it, as ``model``'s
     route sizes it, is stored. ``progress`` receives progress after each stored chunk that leaves runs to replay, and
-    ``complete`` receives the outcome after the last stored chunk.
+    ``complete`` receives the outcome after the last stored chunk. ``guard_commit`` gates just the storage append,
+    not the model request or hooks.
     """
     scope = owner_scope(session)
     history_settings = summarizer.history_settings
@@ -278,7 +283,7 @@ async def compact_scope_history(
             transcript=_compaction_transcript(included_runs) if hooks_registered else (),
             session_id=session.session_id,
             token_count_before=before_tokens,
-            kind="pre_reply",
+            kind=kind,
             mode=mode,
             workspace_root=resolved_workspace,
         )
@@ -347,7 +352,7 @@ async def compact_scope_history(
             scope=scope,
             transcript=compacted_transcript,
             complete=complete,
-            kind="pre_reply",
+            kind=kind,
             workspace_root=resolved_workspace,
         )
 
@@ -363,6 +368,8 @@ async def compact_scope_history(
             after_persist=after_persist,
             report=report,
             fork=fork,
+            require_unmodified_tail=require_unmodified_tail,
+            guard_commit=guard_commit,
         )
     except ConversationChangedError:
         await run_session_storage_operation(lambda: storage, lambda opened: opened.reload_log(session))
@@ -383,6 +390,8 @@ async def _rewrite_working_session_for_compaction(
     after_persist: Callable[[SummaryChunk, int, Sequence[AnyRunRecord]], Awaitable[None]],
     report: Callable[[SummaryChunk, int], Coroutine[object, object, None]],
     fork: SummaryFork | None = None,
+    require_unmodified_tail: bool = False,
+    guard_commit: CompactionCommitGuard | None = None,
 ) -> None:
     """Fold ``runs``, oldest first, into one appended summary row per chunk.
 
@@ -393,9 +402,11 @@ async def _rewrite_working_session_for_compaction(
     last_chunk: SummaryChunk | None = None
     previous_summary = current_summary_text(persisted_session)
     remaining = list(runs)
+    tail_seq = None
 
     async def _write(chunk: SummaryChunk, basis: ChunkBasis, remaining_after: Sequence[AnyRunRecord]) -> bool:
-        appended = await run_session_storage_operation(
+        append = partial(
+            run_session_storage_operation,
             lambda: storage,
             partial(
                 append_compaction_chunk,
@@ -403,13 +414,15 @@ async def _rewrite_working_session_for_compaction(
                 basis=basis,
                 included_run_ids=tuple(run.run_id for run in chunk.included_runs),
                 summary=chunk.summary,
+                require_unmodified_tail=require_unmodified_tail,
             ),
         )
-        if not appended:
+        if not await (append() if guard_commit is None else guard_commit(append)):
             return False
         await after_persist(chunk, len(runs) - len(remaining_after), remaining_after)
         if not remaining_after:
-            await report(chunk, len(runs))
+            committed = report(chunk, len(runs))
+            await (committed if guard_commit is None else run_coroutine_until_complete(committed))
         return True
 
     while remaining:
@@ -421,11 +434,13 @@ async def _rewrite_working_session_for_compaction(
                 persisted_session,
                 [run.run_id for run in remaining],
                 previous_summary=previous_summary,
+                require_unmodified_tail=require_unmodified_tail,
             ),
         )
-        if basis is None:
+        if basis is None or (tail_seq is not None and basis.tail_seq != tail_seq):
             _stop_compaction(ConversationChangedError(), persisted_session.session_id, scope, compacted_run_count)
             break
+        tail_seq = basis.tail_seq
         chunk = await summarize_chunk(
             summarizer,
             previous_summary,
@@ -449,7 +464,9 @@ async def _rewrite_working_session_for_compaction(
         await before_persist(chunk.included_runs)
         remaining_after = remaining[len(chunk.included_runs) :]
         commit = _write(chunk, basis, remaining_after)
-        if not await (commit if remaining_after else run_coroutine_until_complete(commit)):
+        if not remaining_after and guard_commit is None:
+            commit = run_coroutine_until_complete(commit)
+        if not await commit:
             _stop_compaction(ConversationChangedError(), persisted_session.session_id, scope, compacted_run_count)
             break
         last_chunk, previous_summary, remaining = chunk, replayed_summary_text(chunk.summary), remaining_after
@@ -458,7 +475,7 @@ async def _rewrite_working_session_for_compaction(
 
 
 class ConversationChangedError(RuntimeError):
-    """Another writer changed a scope's history after compaction read it, so compaction stored nothing."""
+    """The conversation no longer permits committing the compaction that read it."""
 
     def __init__(self) -> None:
         super().__init__("The conversation changed during compaction.")
@@ -596,6 +613,7 @@ def iso_utc_now() -> str:
 
 
 __all__ = [
+    "CompactionCommitGuard",
     "CompactionKind",
     "ConversationChangedError",
     "compact_running_turn",
