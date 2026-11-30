@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Literal, TypedDict
@@ -144,10 +145,8 @@ class _IdleCompactionWorker:
             if config is not None and _enabled_entities(config):
                 await self._run_cycle(config)
                 interval = _sweep_settings(config).sweep_interval_seconds
-            try:
+            with suppress(TimeoutError):
                 await asyncio.wait_for(self.wake_event.wait(), timeout=interval)
-            except TimeoutError:
-                pass
 
     def _enumerate_scopes(self, config: Config) -> list[_CompactionScope]:
         enabled = _enabled_entities(config)
@@ -158,14 +157,19 @@ class _IdleCompactionWorker:
                 None
                 if requester is None
                 else build_requester_execution_identity(
-                    agent_name=name, runtime_paths=self.runtime_paths, requester_id=requester
+                    agent_name=name,
+                    runtime_paths=self.runtime_paths,
+                    requester_id=requester,
                 )
             )
             state_root = resolve_agent_storage(name, config, self.runtime_paths, identity).state_root
             scopes.append(
                 _CompactionScope(
-                    HistoryScope("agent", name), identity, state_root.relative_to(storage_root).as_posix(), requester
-                )
+                    HistoryScope("agent", name),
+                    identity,
+                    state_root.relative_to(storage_root).as_posix(),
+                    requester,
+                ),
             )
         scopes.extend(
             _CompactionScope(HistoryScope("team", name), None, f"teams/{name}")
@@ -197,7 +201,7 @@ class _IdleCompactionWorker:
                 due = await asyncio.to_thread(self._due, config, scope, state, now)
                 limit = min(budget, settings.max_sessions_per_scope_per_cycle)
                 for session_id, updated_at in due:
-                    spent = await self._process_session(config, scope, state, session_id, updated_at, now)
+                    spent = await self._process_session(config, scope, state, session_id, updated_at, now=now)
                     budget -= spent
                     limit -= spent
                     if limit <= 0:
@@ -206,7 +210,11 @@ class _IdleCompactionWorker:
                 logger.exception("Idle compaction scope sweep failed", entity=scope.entity_name, scope=scope.state_key)
 
     def _due(
-        self, config: Config, scope: _CompactionScope, state: _IdleCompactionState, now: float
+        self,
+        config: Config,
+        scope: _CompactionScope,
+        state: _IdleCompactionState,
+        now: float,
     ) -> list[tuple[str, int]]:
         path = scope_session_database_path(
             scope=scope.scope,
@@ -282,6 +290,7 @@ class _IdleCompactionWorker:
         state: _IdleCompactionState,
         session_id: str,
         updated_at: int,
+        *,
         now: float,
     ) -> int:
         cursors = state["scopes"].get(scope.state_key, {})
@@ -328,15 +337,25 @@ class _IdleCompactionWorker:
         await self._persist(state)
         return spent
 
-    async def _attempt(  # noqa: PLR0911
-        self, config: Config, scope: _CompactionScope, session_id: str, updated_at: int, now: float
+    async def _attempt(  # noqa: C901, PLR0911
+        self,
+        config: Config,
+        scope: _CompactionScope,
+        session_id: str,
+        updated_at: int,
+        now: float,
     ) -> CompactionOutcome | Literal[False] | None:
         """Return False to revisit later, None to skip until new history, or the completed attempt."""
         bot = self.bot_provider(scope.entity_name)
         if bot is None or not _ready(bot):
             return False
         context = await run_blocking_until_complete(
-            load_scope_session, scope.scope, session_id, self.runtime_paths, config, scope.execution_identity
+            load_scope_session,
+            scope.scope,
+            session_id,
+            self.runtime_paths,
+            config,
+            scope.execution_identity,
         )
         session = context.session
         if session is None:
@@ -368,13 +387,19 @@ class _IdleCompactionWorker:
             return None
         policy = resolve_idle_prompt_cache_policy(config, turn_model.model_name, idle)
         quiet, cache_state = assess_conversation_quietness(
-            updated_at, runs, policy=policy, idle_seconds_override=idle.idle_seconds, now=now
+            updated_at,
+            runs,
+            policy=policy,
+            idle_seconds_override=idle.idle_seconds,
+            now=now,
         )
         if not quiet:
             return False
         # The context is already loaded to discover the Matrix target. Scrub that same snapshot before sizing it.
         if await remove_history_of_redacted_events(
-            context.storage, session, partial(bot.redacted_history_events_for_room, room_id)
+            context.storage,
+            session,
+            partial(bot.redacted_history_events_for_room, room_id),
         ):
             runs = scope_visible_runs(session)
             if _session_busy(session):
@@ -415,7 +440,10 @@ class _IdleCompactionWorker:
             return False if decision.reason in {"paused_run", "forced_pending"} else None
         target = MessageTarget.resolve(room_id, thread_id, None, room_mode=thread_id is None)
         tool_context = bot.tool_runtime_support.build_turn_context(
-            target, user_id=requester_id, active_model_name=turn_model.model_name, turn_id=f"idle-compact:{uuid4().hex}"
+            target,
+            user_id=requester_id,
+            active_model_name=turn_model.model_name,
+            turn_id=f"idle-compact:{uuid4().hex}",
         )
 
         async def compact(guard_commit: CompactionCommitGuard) -> CompactionOutcome | None:
@@ -510,8 +538,13 @@ class IdleCompactionService:
     _loop: SupervisedLoop = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
+        """Build one worker whose sweep rotation survives config syncs."""
         worker = _IdleCompactionWorker(
-            self.runtime_paths, self.config_provider, self.bot_provider, self.budget_monitor, self._wake
+            self.runtime_paths,
+            self.config_provider,
+            self.bot_provider,
+            self.budget_monitor,
+            self._wake,
         )
         self._loop = SupervisedLoop("idle_compaction_worker", worker.run)
 

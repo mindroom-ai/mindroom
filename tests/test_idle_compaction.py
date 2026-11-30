@@ -27,7 +27,7 @@ from mindroom.history.session_context import create_scope_session_storage, scope
 from mindroom.history.storage import read_scope_state, set_force_compaction
 from mindroom.history.types import HistoryScope
 from mindroom.hooks import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE, CompactionHookContext, HookRegistry, hook
-from mindroom.llm.errors import ModelSafeguardRefusal
+from mindroom.llm.errors import ModelSafeguardRefusal, ProviderUnavailable
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.llm.usage import MessageMetrics
@@ -93,7 +93,9 @@ class _Bot:
     def __post_init__(self) -> None:
         self.client.rooms = {_ROOM: object()}
         self.gate = CoalescingGate(
-            dispatch_turn=AsyncMock(), debounce_seconds=lambda: 1, is_shutting_down=lambda: False
+            dispatch_turn=AsyncMock(),
+            debounce_seconds=lambda: 1,
+            is_shutting_down=lambda: False,
         )
         self.tool_runtime_support = self
 
@@ -108,7 +110,10 @@ class _Bot:
 
     @contextmanager
     def watch_conversation_activity(
-        self, room_id: str, thread_id: str | None, on_active: Callable[[], None]
+        self,
+        room_id: str,
+        thread_id: str | None,
+        on_active: Callable[[], None],
     ) -> Iterator[None]:
         with (
             self.lifecycle.watch_conversation_activity(room_id, thread_id, on_active),
@@ -125,7 +130,10 @@ class _Bot:
         operation: Callable[[], Awaitable[bool]],
     ) -> bool:
         return await self.lifecycle.run_idle_commit(
-            room_id, thread_id, is_still_idle=is_still_idle, operation=operation
+            room_id,
+            thread_id,
+            is_still_idle=is_still_idle,
+            operation=operation,
         )
 
     async def redacted_history_events_for_room(self, room_id: str, event_ids: tuple[str, ...]) -> dict[str, str | None]:
@@ -133,7 +141,12 @@ class _Bot:
         return {event: self.redactions[event] for event in event_ids if event in self.redactions}
 
     def build_turn_context(
-        self, target: MessageTarget, *, user_id: str | None, active_model_name: str, turn_id: str
+        self,
+        target: MessageTarget,
+        *,
+        user_id: str | None,
+        active_model_name: str,
+        turn_id: str,
     ) -> ToolRuntimeContext:
         return make_test_tool_runtime_context(
             agent_name="agent",
@@ -183,7 +196,8 @@ class _Environment:
             execution_identity=identity,
         )
         seed_session(
-            store, ConversationSession(session_id=session_id, kind=scope.kind, owner_id=entity, runs=list(runs))
+            store,
+            ConversationSession(session_id=session_id, kind=scope.kind, owner_id=entity, runs=list(runs)),
         )
         self.touch(store, session_id, updated)
         return store
@@ -211,7 +225,7 @@ def _config(**idle: object) -> Config:
                     "stale_ttl_seconds": 60,
                     **idle,
                 },
-            }
+            },
         },
         models={
             "default": ModelConfig(provider="synthetic", id="scripted-model", context_window=12_000),
@@ -222,13 +236,21 @@ def _config(**idle: object) -> Config:
 
 @pytest_asyncio.fixture
 async def idle_compaction_env(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal_store: EventJournalStore
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    journal_store: EventJournalStore,
 ) -> _Environment:
+    """Use real stores and foreground gates but script the models and wall clock."""
     paths = test_runtime_paths(tmp_path)
     config = bind_runtime_paths(_config(), paths)
     bot = _Bot(config, paths, journal_store.principal("agent@idle-compaction"))
     worker = _IdleCompactionWorker(
-        paths, lambda: case.config, lambda _: cast("AgentBot", bot), None, asyncio.Event(), clock=lambda: case.now
+        paths,
+        lambda: case.config,
+        lambda _: cast("AgentBot", bot),
+        None,
+        asyncio.Event(),
+        clock=lambda: case.now,
     )
     summary = summary_model(default="Short summary of the fictional project.")
     case = _Environment(config, paths, bot, worker, summary)
@@ -270,29 +292,34 @@ async def _pending(principal: PrincipalStore, *, thread_id: str | None = _THREAD
             sender=_REQUESTER,
             origin_server_ts=0,
             source={},
-        )
+        ),
     )
 
 
 def test_idle_config_inheritance_opt_out_and_threshold_exclusivity() -> None:
+    """Scope overrides replace inherited thresholds without turning foreground compaction on."""
     config = _config(threshold_percent=0.4, threshold_tokens=None)
     config.agents["disabled"] = AgentConfig(display_name="Disabled", role="Test", compaction={"idle": None})
     config.agents["tuned"] = AgentConfig(
-        display_name="Tuned", role="Test", compaction={"idle": {"threshold_tokens": 10000}}
+        display_name="Tuned",
+        role="Test",
+        compaction={"idle": {"threshold_tokens": 10000}},
     )
     config.teams["team"] = TeamConfig(
-        display_name="Team", role="Test", agents=["agent"], compaction={"idle": {"enabled": False}}
+        display_name="Team",
+        role="Test",
+        agents=["agent"],
+        compaction={"idle": {"enabled": False}},
     )
     assert config.resolve_scope("agent").history_settings.idle_compaction_enabled
     assert config.resolve_scope("disabled").history_settings.automatic_compaction
     assert not config.resolve_scope("disabled").history_settings.idle_compaction_enabled
     assert not config.resolve_scope("team").history_settings.idle_compaction_enabled
     tuned = config.resolve_scope("tuned").history_settings
-    assert tuned.idle_compaction_enabled and tuned.compaction_config.idle is not None
-    assert (
-        tuned.compaction_config.idle.threshold_tokens == 10000
-        and tuned.compaction_config.idle.threshold_percent is None
-    )
+    assert tuned.idle_compaction_enabled
+    assert tuned.compaction_config.idle is not None
+    assert tuned.compaction_config.idle.threshold_tokens == 10000
+    assert tuned.compaction_config.idle.threshold_percent is None
     assert config.defaults.compaction is not None
     config.defaults.compaction.enabled = False
     assert not config.resolve_scope("tuned").history_settings.automatic_compaction
@@ -300,7 +327,9 @@ def test_idle_config_inheritance_opt_out_and_threshold_exclusivity() -> None:
         IdleCompactionConfig(threshold_tokens=10, threshold_percent=0.4)
     with pytest.raises(ValidationError, match="threshold_percent"):
         AgentConfig(
-            display_name="Bad", role="Test", compaction={"idle": {"threshold_tokens": 10, "threshold_percent": 0.4}}
+            display_name="Bad",
+            role="Test",
+            compaction={"idle": {"threshold_tokens": 10, "threshold_percent": 0.4}},
         )
 
 
@@ -314,8 +343,11 @@ def test_idle_config_inheritance_opt_out_and_threshold_exclusivity() -> None:
     ],
 )
 def test_quiet_period_follows_the_route_and_honors_the_override(
-    provider: str, extra: dict[str, object], cold_ttl: int
+    provider: str,
+    extra: dict[str, object],
+    cold_ttl: int,
 ) -> None:
+    """An override can admit a conversation before its route would go cold on its own."""
     config = _config()
     config.models["test"] = ModelConfig(provider=provider, id="test-model", extra_kwargs=extra)
     policy = resolve_idle_prompt_cache_policy(config, "test", IdleCompactionConfig())
@@ -324,16 +356,30 @@ def test_quiet_period_follows_the_route_and_honors_the_override(
     for updated_at in (_T0, _T0 + 10):
         last_touch = max(updated_at, _T0 + 5)
         assert not assess_conversation_quietness(
-            updated_at, [run], policy=policy, idle_seconds_override=None, now=last_touch + cold_ttl - 0.01
+            updated_at,
+            [run],
+            policy=policy,
+            idle_seconds_override=None,
+            now=last_touch + cold_ttl - 0.01,
         )[0]
         quiet, cache = assess_conversation_quietness(
-            updated_at, [run], policy=policy, idle_seconds_override=None, now=last_touch + cold_ttl
+            updated_at,
+            [run],
+            policy=policy,
+            idle_seconds_override=None,
+            now=last_touch + cold_ttl,
         )
-        assert quiet and cache.is_cold
+        assert quiet
+        assert cache.is_cold
         quiet, cache = assess_conversation_quietness(
-            updated_at, [run], policy=policy, idle_seconds_override=10, now=last_touch + 10
+            updated_at,
+            [run],
+            policy=policy,
+            idle_seconds_override=10,
+            now=last_touch + 10,
         )
-        assert quiet and not cache.is_cold
+        assert quiet
+        assert not cache.is_cold
 
 
 @pytest.mark.asyncio
@@ -341,6 +387,7 @@ async def test_spend_guards_skip_small_low_gain_prunable_and_precompacted_histor
     idle_compaction_env: _Environment,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Inexpensive or already small replay never spends on summary generation."""
     case = idle_compaction_env
     tiny = _run("tiny", "small", session=f"{_ROOM}:$tiny")
     small_delta = _run("static", "small", session=f"{_ROOM}:$static")
@@ -356,7 +403,8 @@ async def test_spend_guards_skip_small_low_gain_prunable_and_precompacted_histor
     store = case.seed(prunable, _run("next", "Small follow-up", session=f"{_ROOM}:$prune"))
     await case.sweep()
     for run in (tiny, small_delta, native, prunable):
-        assert run.session_id is not None and (entry := case.cursor(run.session_id)) is not None
+        assert run.session_id is not None
+        assert (entry := case.cursor(run.session_id)) is not None
         assert entry["updated_at"] == _T0 + 1
     assert not case.summary.requests
     assert not read_scope_state(_stored(store, f"{_ROOM}:$prune")).pruned_tool_outputs
@@ -370,6 +418,7 @@ async def test_spend_guards_skip_small_low_gain_prunable_and_precompacted_histor
 
 @pytest.mark.asyncio
 async def test_watermark_skips_dormant_preexisting_sessions(idle_compaction_env: _Environment) -> None:
+    """Enabling idle compaction does not summarize the historical backlog."""
     case = idle_compaction_env
     old_id = f"{_ROOM}:$dormant"
     store = case.seed(_run("dormant", session=old_id, at=_T0 - 50), updated=_T0 - 50)
@@ -382,6 +431,7 @@ async def test_watermark_skips_dormant_preexisting_sessions(idle_compaction_env:
 
 @pytest.mark.asyncio
 async def test_busy_guards_defer_without_advancing_the_cursor(idle_compaction_env: _Environment) -> None:
+    """Foreground work and deferred work hold the scope until they settle."""
     case = idle_compaction_env
     bot = case.bot
     store = case.seed(_run("first"))
@@ -403,6 +453,8 @@ async def test_busy_guards_defer_without_advancing_the_cursor(idle_compaction_en
     await assert_deferred()
     bot.gate.release_lane_slot(slot)
     await _pending(bot.principal)
+    assert await bot.principal.has_pending_for_conversation(room_id=_ROOM, thread_id=None)
+    assert not await bot.principal.has_pending_for_conversation(room_id=_ROOM, thread_id="$another-thread")
     await assert_deferred()
     await bot.principal.settle("$pending")
     set_force_compaction(store, session=_stored(store), forced=True)
@@ -411,11 +463,16 @@ async def test_busy_guards_defer_without_advancing_the_cursor(idle_compaction_en
     paused = _run("pause", "Requires approval")
     paused.status = RunStatus.paused
     store.save_run(_stored(store), paused, record_usage=False)
+    case.touch(store, _SESSION, _T0 + 1)
     await assert_deferred()
     paused.status = RunStatus.completed
     store.save_run(_stored(store), paused, record_usage=False)
+    case.touch(store, _SESSION, _T0 + 1)
     identity = bot.build_turn_context(
-        target, user_id=_REQUESTER, active_model_name="default", turn_id="foreground"
+        target,
+        user_id=_REQUESTER,
+        active_model_name="default",
+        turn_id="foreground",
     ).execution_identity
     job = BackgroundJob("job", identity, "lookup", depth=0)
     runtime = SimpleNamespace(live_jobs=lambda: (job,), follow_up_candidate_revisions=dict)
@@ -425,22 +482,26 @@ async def test_busy_guards_defer_without_advancing_the_cursor(idle_compaction_en
         runtime.follow_up_candidate_revisions = lambda: {("agent", _ROOM, _THREAD, _REQUESTER, False): 1}
         await assert_deferred()
     await case.sweep()
-    assert len(case.summary.requests) == 1 and _stored(store).summary is not None
+    assert len(case.summary.requests) == 1
+    assert _stored(store).summary is not None
 
 
 @pytest.mark.asyncio
 async def test_recovery_obligation_defers_even_after_first_sync(idle_compaction_env: _Environment) -> None:
+    """A sync gap may hide redactions, so the sweeper waits for repair."""
     case = idle_compaction_env
     case.seed(_run("recovering"))
     await record_room_history_recovery(case.bot.principal, _ROOM)
     await case.sweep()
-    assert case.cursor() is None and not case.summary.requests
+    assert case.cursor() is None
+    assert not case.summary.requests
 
 
 @pytest.mark.asyncio
 async def test_summary_scrubs_redactions_emits_hooks_and_records_usage_without_a_matrix_notice(
     idle_compaction_env: _Environment,
 ) -> None:
+    """Store a redaction-safe summary and attribute its spend without sending a Matrix event."""
     case = idle_compaction_env
     seen: list[CompactionHookContext] = []
 
@@ -454,13 +515,14 @@ async def test_summary_scrubs_redactions_emits_hooks_and_records_usage_without_a
 
     case.bot.hooks = HookRegistry.from_plugins([_plugin("idle-hooks", [before, after])])
     case.summary.turns.append(
-        summary_steps(summary_turn("A concise summary.", usage=usage(input_tokens=120, output_tokens=10)))
+        summary_steps(summary_turn("A concise summary.", usage=usage(input_tokens=120, output_tokens=10))),
     )
     store = case.seed(_run("keep"), _run("redacted", "REDACTED_PLACEHOLDER"))
     case.bot.redactions = {"$event-redacted": None}
     await case.sweep()
     stored = _stored(store)
-    assert stored.summary is not None and stored.summary.text == "A concise summary."
+    assert stored.summary is not None
+    assert stored.summary.text == "A concise summary."
     assert not scope_visible_runs(stored)
     assert [(ctx.event_name, ctx.kind) for ctx in seen] == [
         (EVENT_COMPACTION_BEFORE, "idle"),
@@ -491,16 +553,21 @@ async def test_summary_scrubs_redactions_emits_hooks_and_records_usage_without_a
 async def test_scope_budgets_rotate_shared_private_and_team_stores_without_creating_dbs(
     idle_compaction_env: _Environment,
 ) -> None:
+    """Every configured kind of scope gets a turn under the global budget."""
     case = idle_compaction_env
     case.config = bind_runtime_paths(_config(max_sessions_per_cycle=1, max_sessions_per_scope_per_cycle=1), case.paths)
     case.config.agents["private"] = AgentConfig(
-        display_name="Private", role="Test", private=AgentPrivateConfig(per="user", root="state")
+        display_name="Private",
+        role="Test",
+        private=AgentPrivateConfig(per="user", root="state"),
     )
     case.config.agents["unused"] = AgentConfig(display_name="Unused", role="Test")
     case.config.teams["team"] = TeamConfig(display_name="Team", role="Test", agents=["agent"])
     case.worker._passes = 0
     identity = build_requester_execution_identity(
-        agent_name="private", runtime_paths=case.paths, requester_id=_REQUESTER
+        agent_name="private",
+        runtime_paths=case.paths,
+        requester_id=_REQUESTER,
     )
     agent = case.seed(_run("agent"))
     agent_other = f"{_ROOM}:$second"
@@ -540,6 +607,7 @@ async def test_activity_immediately_cancels_an_inflight_summary_without_persisti
     idle_compaction_env: _Environment,
     activity: str,
 ) -> None:
+    """Ingress and active turns never wait behind an idle model request."""
     case = idle_compaction_env
     store = case.seed(_run("live"))
     entered, cancelled = asyncio.Event(), asyncio.Event()
@@ -566,14 +634,17 @@ async def test_activity_immediately_cancels_an_inflight_summary_without_persisti
                 slot = case.bot.gate.enter_lane(ReceiptLaneKey(_ROOM, _REQUESTER))
                 await cancelled.wait()
                 case.bot.gate.release_lane_slot(slot)
-    assert _stored(store).summary is None and case.cursor() is None
+    assert _stored(store).summary is None
+    assert case.cursor() is None
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("race", ["journal", "sqlite"])
 async def test_commit_time_busy_and_out_of_band_tail_changes_abort(
-    idle_compaction_env: _Environment, race: str
+    idle_compaction_env: _Environment,
+    race: str,
 ) -> None:
+    """Both journal and SQLite guards reject a summary that became stale in flight."""
     case = idle_compaction_env
     store = case.seed(_run("started"))
 
@@ -585,13 +656,15 @@ async def test_commit_time_busy_and_out_of_band_tail_changes_abort(
 
     case.summary.turns.append([Await(become_active), *summary_steps("Should never commit")])
     await case.sweep()
-    assert _stored(store).summary is None and case.cursor() is None
+    assert _stored(store).summary is None
+    assert case.cursor() is None
 
 
 @pytest.mark.asyncio
 async def test_failure_backoff_and_safeguard_refusal_do_not_stall_other_scopes(
     idle_compaction_env: _Environment,
 ) -> None:
+    """Transient failures back off while a refused session waits for new activity."""
     case = idle_compaction_env
     case.config.agents["other"] = AgentConfig(display_name="Other", role="Test")
     failed = case.seed(_run("transient"))
@@ -601,28 +674,31 @@ async def test_failure_backoff_and_safeguard_refusal_do_not_stall_other_scopes(
     other_run.agent_id = "other"
     other_store = case.seed(other_run, entity="other")
     case.worker._passes = 0
+    provider_error = ProviderUnavailable("Temporarily unavailable", provider="fake")
     case.summary.turns.extend(
         summary_model(
-            TimeoutError(),
+            provider_error,
+            provider_error,
             ModelSafeguardRefusal(provider="fake", usage=MessageMetrics()),
             "Good summary",
-        ).turns
+        ).turns,
     )
     await case.sweep()
     state = json.loads(case.worker._state_path().read_text())
     assert any(entry.get(_SESSION, {}).get("retry_at") == case.now + 10 for entry in state["scopes"].values())
-    assert (refusal := case.cursor(refused_id)) is not None and refusal["updated_at"] == _T0 + 2
+    assert (refusal := case.cursor(refused_id)) is not None
+    assert refusal["updated_at"] == _T0 + 2
     assert _stored(other_store).summary is not None
     await case.sweep()
-    assert len(case.summary.requests) == 3
+    assert len(case.summary.requests) == 4
     case.now += 10
-    case.summary.turns.extend(summary_model(TimeoutError()).turns)
+    case.summary.turns.extend(summary_model(provider_error, provider_error).turns)
     await case.sweep()
     assert _stored(failed).summary is None
     state = json.loads(case.worker._state_path().read_text())
     assert any(entry.get(_SESSION, {}).get("retry_at") == case.now + 20 for entry in state["scopes"].values())
     case.now += 60
-    case.summary.turns.extend(summary_model(TimeoutError()).turns)
+    case.summary.turns.extend(summary_model(provider_error, provider_error).turns)
     await case.sweep()
     assert all(
         entry.get(_SESSION, {}).get("failures", 0) == 0
@@ -632,13 +708,16 @@ async def test_failure_backoff_and_safeguard_refusal_do_not_stall_other_scopes(
 
 @pytest.mark.asyncio
 async def test_service_wakes_on_reload_and_stops_on_disable(
-    idle_compaction_env: _Environment, monkeypatch: pytest.MonkeyPatch
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Hot reload wakes the sweeper or stops it without waiting for its interval."""
     case = idle_compaction_env
     sweeps: asyncio.Queue[int] = asyncio.Queue()
 
     async def record_sweep(_worker: _IdleCompactionWorker, config: Config) -> None:
-        assert config.defaults.compaction is not None and config.defaults.compaction.idle is not None
+        assert config.defaults.compaction is not None
+        assert config.defaults.compaction.idle is not None
         sweeps.put_nowait(config.defaults.compaction.idle.sweep_interval_seconds)
 
     monkeypatch.setattr(_IdleCompactionWorker, "_run_cycle", record_sweep)

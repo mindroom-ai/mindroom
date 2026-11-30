@@ -52,7 +52,8 @@ class IdleCandidateDecision:
 
 
 def resolve_idle_compaction_threshold(
-    plan: ResolvedHistoryExecutionPlan, idle_config: IdleCompactionConfig
+    plan: ResolvedHistoryExecutionPlan,
+    idle_config: IdleCompactionConfig,
 ) -> int | None:
     """Resolve the idle threshold without exceeding the foreground trigger or usable replay budget."""
     window, trigger, limit = plan.replay_window_tokens, plan.trigger_tokens, plan.limit_tokens
@@ -66,7 +67,9 @@ def resolve_idle_compaction_threshold(
 
 
 def resolve_idle_prompt_cache_policy(
-    config: Config, model_name: str, idle_config: IdleCompactionConfig
+    config: Config,
+    model_name: str,
+    idle_config: IdleCompactionConfig,
 ) -> PromptCachePolicy:
     """Get the configured cache bounds without opening a provider, or the quiet window for an uncached route."""
     model_config = config.models.get(model_name)
@@ -124,7 +127,9 @@ def _reported_context_tokens(
 
 
 def reported_context_tokens_for_runs(
-    visible_runs: Sequence[AnyRunRecord], *, model_config: ModelConfig | None
+    visible_runs: Sequence[AnyRunRecord],
+    *,
+    model_config: ModelConfig | None,
 ) -> int | None:
     """Read the newest run's same-model reported context or its saved pre-flight estimate."""
     if model_config is None:
@@ -168,7 +173,14 @@ async def evaluate_idle_candidate(
         reason = "no_visible_runs"
     else:
         return await asyncio.to_thread(
-            _size_candidate, session, visible_runs, inputs, model, model_config, threshold, cache_is_cold
+            _size_candidate,
+            session,
+            visible_runs,
+            inputs,
+            model,
+            model_config,
+            threshold,
+            cache_is_cold,
         )
     return IdleCandidateDecision(False, reason, cache_is_cold=cache_is_cold)
 
@@ -202,7 +214,9 @@ def _size_candidate(
             marks = {**dict.fromkeys(ids, PRUNED_TOOL_OUTPUT_VERSION), **pruned}
             projected = replace(session, metadata=with_pruned_tool_outputs(session.metadata, marks))
             projected_tokens = estimate_prompt_visible_history_tokens(
-                session=projected, history_settings=settings, model=model
+                session=projected,
+                history_settings=settings,
+                model=model,
             )
             savings = max(0, history - projected_tokens)
             effective, uncompacted = max(0, effective - savings), max(0, uncompacted - savings)
@@ -253,7 +267,11 @@ async def compact_idle_scope(
     fork = None
     if not decision.cache_is_cold:
         fork = await scope_fork_from_warm_frame(
-            context, plan, model=model, config=config, runs=scope_visible_runs(session)
+            context,
+            plan,
+            model=model,
+            config=config,
+            runs=scope_visible_runs(session),
         )
     return await compact_scope_history(
         storage=storage,

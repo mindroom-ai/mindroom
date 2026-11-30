@@ -133,6 +133,7 @@ from .orchestration.config_updates import (
 from .orchestration.config_warnings import warn_about_config_risks
 from .orchestration.entity_fleet import EntityFleet, EntityFleetHooks, EntityStartResults
 from .orchestration.external_trigger_runtime import ExternalTriggerRuntimeCoordinator
+from .orchestration.idle_compaction_runtime import IdleCompactionService
 from .orchestration.plugin_http_runtime import bind_room_members, unbind_room_members
 from .orchestration.plugin_watch import PluginWatchState, watch_plugins_task
 from .orchestration.rooms import RoomSetup
@@ -150,7 +151,6 @@ from .orchestration.script_runtime import ScriptRuntimeLifecycle, build_script_r
 from .orchestration.storage_preparation import prepare_runtime_storage
 from .orchestration.thread_auto_reopen_runtime import ThreadAutoReopenCoordinator
 from .orchestration.thread_snooze_runtime import ThreadSnoozeRuntimeCoordinator
-from .orchestration.idle_compaction_runtime import IdleCompactionService
 from .orchestration.todo_poke_runtime import TodoPokeRuntimeCoordinator
 from .orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from .orchestration.turn_recovery import TurnJournalRecovery

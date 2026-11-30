@@ -4726,7 +4726,7 @@ depends_on = [
     "mindroom.providers.identity",
     "mindroom.providers.prompt_cache_policy",
 ]
-visibility = ["mindroom.orchestration.idle_compaction_runtime", "mindroom.orchestration.idle_compaction_runtime"]
+visibility = ["mindroom.orchestration.idle_compaction_runtime"]
 
 [[modules]]
 path = "mindroom.history.request_size"

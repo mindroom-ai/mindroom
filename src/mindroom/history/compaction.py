@@ -189,8 +189,8 @@ async def emit_compaction_hook(
     summary_model: str | None = None,
     compacted_at: str | None = None,
     compacted_run_count: int | None = None,
-    workspace_root: Path | None | _UnsetWorkspaceRoot = _UNSET_WORKSPACE_ROOT,
-) -> Path | None | _UnsetWorkspaceRoot:
+    workspace_root: Path | _UnsetWorkspaceRoot | None = _UNSET_WORKSPACE_ROOT,
+) -> Path | _UnsetWorkspaceRoot | None:
     """Emit a compaction observer hook when registered, resolving and returning ``workspace_root`` lazily."""
     runtime_context = get_tool_runtime_context()
     if runtime_context is None or not runtime_context.hooks.registry.has_hooks(event_name):
@@ -272,7 +272,7 @@ async def compact_scope_history(
 
     hooks_registered = compaction_hooks_registered()
     compacted_transcript: list[TranscriptLine] = []
-    resolved_workspace: Path | None | _UnsetWorkspaceRoot = _UNSET_WORKSPACE_ROOT
+    resolved_workspace: Path | _UnsetWorkspaceRoot | None = _UNSET_WORKSPACE_ROOT
     estimate_tokens = partial(estimate_prompt_visible_history_tokens, history_settings=history_settings, model=model)
 
     async def before_persist(included_runs: Sequence[AnyRunRecord]) -> None:
@@ -587,7 +587,7 @@ async def _report_committed(
     complete: Callable[[CompactionOutcome], Awaitable[CompactionOutcome]],
     kind: CompactionKind,
     hook_mode: CompactionMode | None = None,
-    workspace_root: Path | None | _UnsetWorkspaceRoot = _UNSET_WORKSPACE_ROOT,
+    workspace_root: Path | _UnsetWorkspaceRoot | None = _UNSET_WORKSPACE_ROOT,
 ) -> CompactionOutcome:
     await emit_compaction_hook(
         event_name=EVENT_COMPACTION_AFTER,
