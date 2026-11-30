@@ -21,7 +21,7 @@ Set up and run the bridge from the [macOS app](https://docs.mindroom.chat/instal
   On Linux and Windows, coordinate input is not bound to an app window, so whatever window covers the point receives it.
 - **Read-only folders and shell commands**: These need no application selection or macOS permissions, and they require macOS or Linux.
   On Windows, `mindroom desktop access` refuses to save them and `mindroom desktop run` refuses to start while either is saved; run `mindroom desktop access --clear-folders --no-shell` to turn them off.
-- **Signed-in browser profile** (optional): A Chromium-based browser (Chrome, Brave, Edge, Arc, Vivaldi, or Chromium) with the first-party **MindRoom Browser Control** MV3 extension installed via `mindroom desktop install-browser-extension` (no Node.js, `npx`, or reconnect token required).
+- **Signed-in browser profile** (optional): A Chromium-based browser (Chrome, Brave, Edge, Arc, Vivaldi, or Chromium) with the first-party **MindRoom Browser Control** MV3 extension installed via `mindroom desktop install-browser-extension`.
 
 Application access needs an unlocked graphical session; folder and shell access also work on a headless computer or when macOS display mapping is unavailable (for example, with the lid closed).
 
@@ -234,8 +234,7 @@ See [Local Approval](#local-approval) for what each choice covers.
 
 ### Use the Signed-In Browser Profile
 
-The `browser` tool's desktop target drives your signed-in Chromium-based browser (Chrome, Brave, Edge, Arc, Vivaldi, or Chromium) through the first-party **MindRoom Browser Control** MV3 extension and a local Native Messaging CDP relay.
-No Node.js, `npx`, or `PLAYWRIGHT_MCP_EXTENSION_TOKEN` environment variable is required.
+The `browser` tool's desktop target drives your signed-in Chromium-based browser (Chrome, Brave, Edge, Arc, Vivaldi, or Chromium) through the first-party **MindRoom Browser Control** MV3 extension and a local per-user Native Messaging CDP relay.
 
 1. Install the extension files and register Native Messaging host manifests for detected browsers:
 
@@ -253,9 +252,8 @@ mindroom desktop run \
   --browser-extension
 ```
 
-The extension connects automatically over local per-user Native Messaging and reconnects across bridge restarts without prompts or reconnect tokens.
+The extension connects automatically over local per-user Native Messaging and reconnects automatically across bridge restarts.
 Open the **MindRoom Browser Control** toolbar popup to check connection status, pause or resume automation, attach or detach tabs, or click **Use This Browser** to switch the active browser when more than one Chromium browser is connected.
-Listing tabs (`browser_read(action="tabs", target="desktop")`) discovers open tabs without attaching the Chrome debugger; MindRoom attaches lazily to a specific tab only when an action targets it, keeping the tab's `targetId` stable.
 
 See [`browser`](https://docs.mindroom.chat/tools/web-scraping-and-browser/#browser) for the desktop target's configuration and supported actions.
 For app-level control of the browser window, or for Safari and other browsers, allowlist the browser as an application.
@@ -283,7 +281,9 @@ For app-level control of the browser window, or for Safari and other browsers, a
     Controlling a web browser or Matrix client signed in as you, such as MindRoom Chat in a browser or Element, or a browser with a local MindRoom dashboard session, lets an agent act as you: it can answer its own Matrix tool approvals, send `!` commands, and instruct other agents.
     Allowlist these only when you would also approve everything the agent could run or send as you.
 
-Enabling the browser extension grants access to every tab and the signed-in state of the connected profile, not one tab or origin.
+Enabling the browser extension grants access to every attachable tab and the signed-in state of the connected profile, not one tab or origin.
+In extension mode, read-only observation (`status`, `tabs`) lists open tabs without attaching the debugger, while tab-level reads (`snapshot`, `screenshot`) lazily attach `chrome.debugger` to the targeted tab with a stable `targetId`.
+Mutating browser actions (`browser_control`) require an active local control lease, and pausing in the extension toolbar popup or disconnecting the browser session detaches all debugger sessions immediately.
 It is not a network sandbox: MindRoom validates URLs passed to `open`, but redirects and page scripts keep the profile's normal network reach.
 
 ### What Leaves the Computer

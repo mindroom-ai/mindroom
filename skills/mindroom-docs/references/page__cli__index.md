@@ -729,8 +729,7 @@ See the [Matrix Desktop Bridge](https://docs.mindroom.chat/tools/desktop/) guide
 │                             the macOS app.                                             │
 │ run                         Run the bridge with the saved app, folder, and shell       │
 │                             setup.                                                     │
-│ install-browser-extension   Install the first-party MindRoom Browser Control extension │
-│                             and Native Messaging manifests.                            │
+│ install-browser-extension   Install the MindRoom browser extension and native host.    │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Advanced ─────────────────────────────────────────────────────────────────────────────╮
 │ app                         Serve the macOS app's private helper over standard input   │
@@ -1035,7 +1034,7 @@ Sync the first-party MindRoom Browser Control MV3 extension to a local directory
 
  Usage: root desktop install-browser-extension [OPTIONS]
 
- Install the first-party MindRoom Browser Control extension and Native Messaging manifests.
+ Install the MindRoom browser extension and native host.
 
 ╭─ Options ────────────────────────────────────────────────────────────────────────────────────╮
 │ --extension-dir            PATH  Destination directory for the synced unpacked browser       │

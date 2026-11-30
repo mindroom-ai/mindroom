@@ -337,7 +337,7 @@ class BrowserExtensionHub:
                 parsed = json.loads(raw.decode("utf-8"))
                 if isinstance(parsed, dict) and (message := reassembler.feed(parsed)) is not None:
                     peer = await self._handle_peer_message(peer, writer, message)
-        except (asyncio.CancelledError, EOFError, OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError):
+        except (asyncio.CancelledError, EOFError, OSError, TypeError, UnicodeDecodeError, ValueError):
             pass
         finally:
             reassembler.clear()

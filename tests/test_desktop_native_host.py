@@ -2240,6 +2240,12 @@ def test_stream_caps_regular_requests_and_preserves_revoke_lane(immediate_action
             finally:
                 self.active -= 1
 
+        def add_status_change_listener(self, _callback: object) -> object:
+            return lambda: None
+
+        async def start_extension_hub(self) -> None:
+            return None
+
         async def shutdown(self) -> None:
             self.release.set()
 

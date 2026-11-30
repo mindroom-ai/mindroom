@@ -1218,7 +1218,7 @@ def desktop_install_browser_extension(
         help="Write Native Messaging manifests for all supported Chromium browsers even if not detected.",
     ),
 ) -> None:
-    """Install the first-party MindRoom Browser Control extension and Native Messaging manifests."""
+    """Install the MindRoom browser extension and native host."""
     from mindroom.desktop.browser_extension_install import install_browser_extension  # noqa: PLC0415
 
     result = install_browser_extension(
