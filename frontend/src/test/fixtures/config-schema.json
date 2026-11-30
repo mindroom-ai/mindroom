@@ -1367,7 +1367,7 @@
       "properties": {
         "enabled": {
           "default": true,
-          "description": "Whether to allow automatic pre-reply text compaction for this history scope",
+          "description": "Whether to allow automatic text compaction for this history scope",
           "title": "Enabled",
           "type": "boolean"
         },
@@ -1459,6 +1459,29 @@
           "exclusiveMinimum": 0,
           "title": "Timeout Seconds",
           "type": "number"
+        },
+        "idle": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IdleCompactionConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": {
+            "enabled": true,
+            "idle_seconds": null,
+            "threshold_tokens": null,
+            "threshold_percent": null,
+            "sweep_interval_seconds": 300,
+            "max_sessions_per_cycle": 5,
+            "max_sessions_per_scope_per_cycle": 2,
+            "retry_cooldown_seconds": 300,
+            "max_retry_cooldown_seconds": 3600,
+            "stale_ttl_seconds": 86400
+          },
+          "description": "Idle compaction settings; null disables idle compaction by default"
         }
       },
       "title": "CompactionConfig",
@@ -1478,7 +1501,7 @@
             }
           ],
           "default": null,
-          "description": "Whether to allow automatic pre-reply text compaction for this history scope",
+          "description": "Whether to allow automatic text compaction for this history scope",
           "title": "Enabled"
         },
         "threshold_tokens": {
@@ -1583,6 +1606,18 @@
           "default": null,
           "description": "Maximum seconds allowed for each compaction summary request",
           "title": "Timeout Seconds"
+        },
+        "idle": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IdleCompactionOverrideConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Idle compaction overrides for this scope; explicit null disables idle compaction"
         }
       },
       "title": "CompactionOverrideConfig",
@@ -1779,9 +1814,21 @@
             "reserve_tokens": 16384,
             "model": null,
             "fallback_model": null,
-            "timeout_seconds": 600.0
+            "timeout_seconds": 600.0,
+            "idle": {
+              "enabled": true,
+              "idle_seconds": null,
+              "max_retry_cooldown_seconds": 3600,
+              "max_sessions_per_cycle": 5,
+              "max_sessions_per_scope_per_cycle": 2,
+              "retry_cooldown_seconds": 300,
+              "stale_ttl_seconds": 86400,
+              "sweep_interval_seconds": 300,
+              "threshold_percent": null,
+              "threshold_tokens": null
+            }
           },
-          "description": "Default text compaction policy (set to null or enabled=false to disable automatic pre-reply compaction)"
+          "description": "Default text compaction policy; null or enabled=false disables automatic compaction"
         },
         "num_history_runs": {
           "anyOf": [
@@ -2927,6 +2974,169 @@
         }
       },
       "title": "HookOverrideConfig",
+      "type": "object"
+    },
+    "IdleCompactionConfig": {
+      "additionalProperties": false,
+      "description": "Idle compaction defaults and global sweep limits.",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "description": "Whether to compact large conversations while idle",
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "idle_seconds": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Quiet time in seconds; null uses cache lifetime",
+          "title": "Idle Seconds"
+        },
+        "threshold_tokens": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Idle compaction threshold in tokens",
+          "title": "Threshold Tokens"
+        },
+        "threshold_percent": {
+          "anyOf": [
+            {
+              "exclusiveMaximum": 1,
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Idle threshold as a replay fraction",
+          "title": "Threshold Percent"
+        },
+        "sweep_interval_seconds": {
+          "default": 300,
+          "description": "Seconds between sweeps",
+          "minimum": 5,
+          "title": "Sweep Interval Seconds",
+          "type": "integer"
+        },
+        "max_sessions_per_cycle": {
+          "default": 5,
+          "description": "Maximum compaction attempts per sweep",
+          "minimum": 1,
+          "title": "Max Sessions Per Cycle",
+          "type": "integer"
+        },
+        "max_sessions_per_scope_per_cycle": {
+          "default": 2,
+          "description": "Maximum attempts per scope per sweep",
+          "minimum": 1,
+          "title": "Max Sessions Per Scope Per Cycle",
+          "type": "integer"
+        },
+        "retry_cooldown_seconds": {
+          "default": 300,
+          "description": "Initial retry delay in seconds",
+          "minimum": 1,
+          "title": "Retry Cooldown Seconds",
+          "type": "integer"
+        },
+        "max_retry_cooldown_seconds": {
+          "default": 3600,
+          "description": "Maximum retry delay in seconds",
+          "minimum": 1,
+          "title": "Max Retry Cooldown Seconds",
+          "type": "integer"
+        },
+        "stale_ttl_seconds": {
+          "default": 86400,
+          "description": "Seconds to keep retrying a failing session",
+          "minimum": 60,
+          "title": "Stale Ttl Seconds",
+          "type": "integer"
+        }
+      },
+      "title": "IdleCompactionConfig",
+      "type": "object"
+    },
+    "IdleCompactionOverrideConfig": {
+      "additionalProperties": false,
+      "description": "Optional per-scope overrides for idle compaction.",
+      "properties": {
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Override for idle compaction; explicit null disables it",
+          "title": "Enabled"
+        },
+        "idle_seconds": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Quiet time in seconds before idle compaction",
+          "title": "Idle Seconds"
+        },
+        "threshold_tokens": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Idle compaction threshold in tokens",
+          "title": "Threshold Tokens"
+        },
+        "threshold_percent": {
+          "anyOf": [
+            {
+              "exclusiveMaximum": 1,
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Idle threshold as a replay fraction",
+          "title": "Threshold Percent"
+        }
+      },
+      "title": "IdleCompactionOverrideConfig",
       "type": "object"
     },
     "JudgmentConfig": {
@@ -6784,6 +6994,18 @@
         "compaction": {
           "enabled": true,
           "fallback_model": null,
+          "idle": {
+            "enabled": true,
+            "idle_seconds": null,
+            "max_retry_cooldown_seconds": 3600,
+            "max_sessions_per_cycle": 5,
+            "max_sessions_per_scope_per_cycle": 2,
+            "retry_cooldown_seconds": 300,
+            "stale_ttl_seconds": 86400,
+            "sweep_interval_seconds": 300,
+            "threshold_percent": null,
+            "threshold_tokens": null
+          },
           "model": null,
           "replay_window_tokens": null,
           "reserve_tokens": 16384,
