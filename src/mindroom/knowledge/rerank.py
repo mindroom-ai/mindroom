@@ -42,7 +42,7 @@ _VERTEX_AI_RECORDS_PER_REQUEST = 100
 #: holds up later reranking only, never the shared default executor the rest of a reply needs.
 _rerank_thread = ThreadPoolExecutor(1, thread_name_prefix="knowledge-rerank")
 #: The latest build of each reranker config, so a build still running is awaited instead of started again.
-_builds: dict[tuple[str, int], Future[Reranker]] = {}
+_builds: dict[str, Future[Reranker]] = {}
 
 
 class Reranker(Protocol):
@@ -193,15 +193,10 @@ class _CrossEncoderReranker:
             return [float(score) for score in encoder.predict([(query, document) for document in documents])]
 
 
-def _create_reranker(
-    config: RerankerConfig,
-    runtime_paths: RuntimePaths,
-    *,
-    ai_policy: AIPolicyConfig | None = None,
-) -> Reranker:
+def _create_reranker(config: RerankerConfig, runtime_paths: RuntimePaths) -> Reranker:
     """Build the configured reranker."""
     if not isinstance(config, KnowledgeRerankerConfig):
-        reranker = create_judgment_reranker(config, runtime_paths, ai_policy=ai_policy)
+        reranker = create_judgment_reranker(config, runtime_paths)
         if reranker is None:
             msg = f"The {config.provider} reranker has no API key"
             raise RuntimeError(msg)
@@ -237,10 +232,10 @@ async def build_reranker(
         tags=config.tags,
         consequence="kept_search_order",
     )
-    key = (config.model_dump_json(), id(ai_policy))
+    key = config.model_dump_json()
     build = _builds.get(key)
     if build is None or build.done():
         for completed in [key for key, pending in _builds.items() if pending.done()]:
             del _builds[completed]
-        build = _builds[key] = _rerank_thread.submit(_create_reranker, config, runtime_paths, ai_policy=ai_policy)
+        build = _builds[key] = _rerank_thread.submit(_create_reranker, config, runtime_paths)
     return await asyncio.shield(asyncio.wrap_future(build))

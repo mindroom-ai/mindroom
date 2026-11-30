@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import httpx
 import nio
 
-from mindroom.ai_policy import AIPolicyError, require_tags_allowed
+from mindroom.ai_policy import check_tags_allowed
 from mindroom.config.voice import normalize_speech_base_url
 from mindroom.credentials.sync import get_api_key_for_service
 from mindroom.logging_config import get_logger
@@ -53,17 +53,16 @@ def resolve_voice_backend(
         if call_config.backend == "cascaded"
         else ((f"calls.{call_config.backend}", call_config.tags),)
     )
-    try:
-        for destination, tags in destinations:
-            require_tags_allowed(
-                ai_policy,
-                purpose="speech",
-                destination=destination,
-                tags=tags,
-                consequence="config_skip",
-            )
-    except AIPolicyError:
-        return None
+    for destination, tags in destinations:
+        if check_tags_allowed(
+            ai_policy,
+            purpose="speech",
+            destination=destination,
+            tags=tags,
+            site=destination,
+            consequence="config_skip",
+        ):
+            return None
 
     if call_config.backend != "cascaded":
         api_key = get_api_key_for_service(call_config.credentials_service, runtime_paths)

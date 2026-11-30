@@ -16,11 +16,9 @@ from mindroom.embeddings.sentence_transformers_embedder import create_sentence_t
 from mindroom.providers.google_adc import load_google_application_credentials
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.embeddings.base import Embedder, EmbeddingPurpose
+    from mindroom.embeddings.base import Embedder
     from mindroom.embeddings.health_state import EmbedderHealthRecorder
 
 
@@ -98,35 +96,6 @@ def resolve_embedder_settings(config: Config, runtime_paths: RuntimePaths) -> _R
     )
 
 
-def _require_embedder(config: Config) -> None:
-    require_tags_allowed(
-        config.ai_policy,
-        purpose="embedding",
-        destination="memory.embedder",
-        tags=config.memory.embedder.tags,
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class _PolicyGatedEmbedder:
-    """Check the policy snapshot again at each request, before dispatching to the client."""
-
-    inner: Embedder
-    config: Config
-
-    @property
-    def sends_batches(self) -> bool:
-        return self.inner.sends_batches
-
-    def embed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
-        _require_embedder(self.config)
-        return self.inner.embed(texts, purpose=purpose)
-
-    async def aembed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
-        _require_embedder(self.config)
-        return await self.inner.aembed(texts, purpose=purpose)
-
-
 def create_configured_embedder(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -142,16 +111,12 @@ def create_configured_embedder(
     later. The Vertex AI embedder keeps its retries for every caller: it sends one request per text, and a refresh
     retries a whole file. The Ollama and local embedders do not retry on their own.
     """
-    _require_embedder(config)
-    return _PolicyGatedEmbedder(_create_embedder(config, runtime_paths, health_recorder, caller_retries), config)
-
-
-def _create_embedder(
-    config: Config,
-    runtime_paths: RuntimePaths,
-    health_recorder: EmbedderHealthRecorder | None,
-    caller_retries: bool,
-) -> Embedder:
+    require_tags_allowed(
+        config.ai_policy,
+        purpose="embedding",
+        destination="memory.embedder",
+        tags=config.memory.embedder.tags,
+    )
     settings = resolve_embedder_settings(config, runtime_paths)
 
     # Provider SDK modules are imported at first construction so only the configured provider's SDK loads (#1436).

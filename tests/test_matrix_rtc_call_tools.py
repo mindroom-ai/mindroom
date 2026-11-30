@@ -9,6 +9,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -23,7 +24,9 @@ from mindroom.agent_loop.spec import AgentSpec
 from mindroom.agent_loop.tools import offered_toolkits
 from mindroom.agents import create_agent
 from mindroom.ai import TurnResult
+from mindroom.ai_policy import AIPolicyError
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
@@ -836,6 +839,43 @@ async def test_each_transcript_of_a_call_runs_its_tools_under_a_turn_id_of_its_o
 
     assert len(turn_ids) == 2
     assert len(set(turn_ids) - {None}) == 2
+
+
+@pytest.mark.asyncio
+async def test_realtime_tools_do_not_need_chat_but_responder_turns_do(tmp_path: Path) -> None:
+    """A speech-only deployment can use realtime tools, but a delegated chat turn is still refused."""
+    runtime_paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(
+        Config(
+            agents={AGENT: AgentConfig(display_name="Helper", instructions=["Help the person on the call."])},
+            models={"default": ModelConfig(provider="ollama", id="test")},
+            ai_policy=AIPolicyConfig(default="any", purposes={"chat": []}),
+        ),
+        runtime_paths,
+    )
+    build = partial(
+        build_call_tools,
+        agent_name=AGENT,
+        config=config,
+        runtime_paths=runtime_paths,
+        tool_support=_tool_support(config, runtime_paths),
+        room_id="!room:example.org",
+        requester_id=REQUESTER,
+        authorize_operation=_authorized_call_operation,
+    )
+    rates: list[float] = []
+    realtime = await build(set_speaking_rate=rates.append)
+    assert "Help the person on the call." in realtime.instructions
+    control = realtime.tools[_tool_names(realtime.tools).index("set_speaking_rate")]
+    await control({"rate": 1.1})
+    assert rates == [1.1]
+    assert realtime.close is not None
+    await realtime.close()
+
+    delegated = await build(enable_responder=True)
+    assert delegated.responder is not None
+    with pytest.raises(AIPolicyError, match="blocked for chat"):
+        await delegated.responder("Can you help?", None)
 
 
 @pytest.mark.asyncio

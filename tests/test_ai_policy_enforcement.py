@@ -4,24 +4,20 @@ from __future__ import annotations
 
 import socket
 from dataclasses import replace
-from types import SimpleNamespace
-from typing import TYPE_CHECKING, Never, cast
+from typing import TYPE_CHECKING, Never
 from unittest.mock import AsyncMock, Mock
 
 import httpx
 import httpx2
 import nio
 import pytest
-from fastapi import FastAPI
 from structlog.testing import capture_logs
 
 import mindroom.embeddings.signatures as embedder_signatures
 import mindroom.knowledge.rerank as rerank_module
 import mindroom.memory.config as memory_module
 import mindroom.providers.claude_code.builder as claude_builder
-from mindroom.agent_reply_membership import AgentReplyMembershipIndex
-from mindroom.ai_policy import AIPolicyError
-from mindroom.api import dictation
+from mindroom.ai_policy import AIPolicyError, reset_reported_blocks
 from mindroom.avatar_generation import _generate_missing_avatars
 from mindroom.budgets.monitor import budget_model
 from mindroom.call_transcripts.transcriber import SpeechTranscriber
@@ -29,47 +25,52 @@ from mindroom.cli.doctor import _check_memory_config, _check_providers
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.calls import CascadedCallProfile, LiveCallProfile, RealtimeCallProfile
 from mindroom.config.main import Config
+from mindroom.constants import ATTACHMENT_IDS_KEY, VOICE_RAW_AUDIO_FALLBACK_KEY
+from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.embeddings.embedder_health import probe_embedder
 from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.embeddings.factory import create_configured_embedder, embedder_client_signature
 from mindroom.error_handling import describe_reply_error
-from mindroom.event_journal import EventJournalStore
 from mindroom.history.summarizer import _load_compaction_model
 from mindroom.hooks import HookBindings
-from mindroom.inbound_turn_normalizer import InboundTurnNormalizer, InboundTurnNormalizerDeps
 from mindroom.judgment.evaluator import create_judgment_evaluator
 from mindroom.judgment.state import JudgmentMessage, JudgmentQuestion, build_judgment_request
 from mindroom.knowledge.retrieval import Candidate, Selection, retrieve
 from mindroom.knowledge.utils import configured_reranker
 from mindroom.llm.errors import AuthenticationFailed, ProviderError
-from mindroom.llm.media import Image
+from mindroom.llm.media import Audio
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, TurnCompleted
-from mindroom.logging_config import get_logger
-from mindroom.matrix.guarded_rooms import guarded_room
-from mindroom.matrix.identity import MatrixID
 from mindroom.matrix_rtc import call_backends
 from mindroom.message_target import MessageTarget
 from mindroom.providers import registry
-from mindroom.skill_learning.reviewer import _fork_policy_allows
 from mindroom.tool_system import dependencies, metadata, tool_hooks
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.turn_store import TurnStore
 from mindroom.voice import handler as voice_handler
-from mindroom.voice.ingress import VoiceIngress, VoiceIngressDeps
-from mindroom.voice.readiness import VoiceReadiness
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import test_runtime_paths
+from tests.conftest import bind_runtime_paths, test_runtime_paths
+from tests.contacts.test_turns import CONTACT_ROOM, DAVE, DAVE_PERSON, _bot, _contact, _record
+from tests.contacts.test_turns import _setup as _setup_contacts
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
+from tests.test_turns_focused import _build_harness, _entity_user_id, _room_with_members
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
     from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import ModelProvider, StreamEvent
+
+
+@pytest.fixture(autouse=True)
+def _reset_policy_reports() -> Iterator[None]:
+    """Isolate the process-wide log dedupe cache for each test."""
+    reset_reported_blocks()
+    yield
+    reset_reported_blocks()
 
 
 @pytest.fixture
@@ -112,49 +113,25 @@ async def _stream(provider: ModelProvider, request: ModelRequest) -> list[Stream
     return [event async for event in provider.stream(request)]
 
 
-@pytest.mark.asyncio
-async def test_model_build_and_retained_stream_block_before_media_and_failover(
+def test_model_build_refuses_blocked_primary_without_blocking_token_counting(
     runtime_paths: RuntimePaths,
     forbid_outbound_network: list[str],
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
 ) -> None:
-    """A blocked primary never builds, downloads media, or reaches its fallback."""
+    """A blocked primary refuses provider construction, but offline token counting still works."""
     config = Config.model_validate(
         {
-            "models": {
-                "default": {"provider": "openai", "id": "test", "tags": ["local"], "fallbacks": ["other"]},
-                "other": {"provider": "claude_code", "id": "test", "tags": ["zdr"]},
-                "vertex": {"provider": "vertexai_claude", "id": "test"},
-            },
+            "models": {"default": {"provider": "openai", "id": "test", "tags": ["local"]}},
+            "ai_policy": {"default": ["local"], "purposes": {"chat": ["zdr"]}},
         },
     )
-    retained = registry.build_model_provider(config, runtime_paths)
-    config.ai_policy = AIPolicyConfig(default=["local"], purposes={"chat": ["zdr"]})
-    resolve = Mock(side_effect=AssertionError("credential resolution reached"))
-    with monkeypatch.context() as patch:
-        patch.setattr(registry, "configured_model", resolve)
-        with pytest.raises(AIPolicyError) as denied:
-            registry.build_model_provider(config, runtime_paths)
-    resolve.assert_not_called()
+    with pytest.raises(AIPolicyError) as denied:
+        registry.build_model_provider(config, runtime_paths)
     assert not isinstance(denied.value, ProviderError)
     info = describe_reply_error(denied.value)
     assert info.title == "Blocked by AI policy"
     assert not info.retryable
     assert all(text in info.summary for text in ("models.default", "chat", "zdr", "replaces default"))
-    request = ModelRequest(
-        messages=(Message(role="user", content="look", images=[Image(url="https://media.invalid/photo")]),),
-    )
-    with pytest.raises(AIPolicyError):
-        await _stream(retained, request)
-    # Counting tokens must not require policy approval or install an optional provider SDK.
     assert registry.model_token_counter(config, runtime_paths, "default") is not None
-    assert registry.model_token_counter(config, runtime_paths, "other") is not None
-    no_adc = replace(
-        runtime_paths,
-        process_env={**runtime_paths.process_env, "GOOGLE_APPLICATION_CREDENTIALS": str(tmp_path / "nonexistent.json")},
-    )
-    assert registry.model_token_counter(config, no_adc, "vertex") is not None
     assert forbid_outbound_network == []
 
 
@@ -208,7 +185,7 @@ def test_secondary_llm_targets_cannot_bypass_policy(
     runtime_paths: RuntimePaths,
     forbid_outbound_network: list[str],
 ) -> None:
-    """A budget swap, a compaction model and a skill-review fork are not trust grants."""
+    """A budget swap or a compaction model is not a separate trust grant."""
     config = Config.model_validate(
         {
             "models": {
@@ -231,15 +208,11 @@ def test_secondary_llm_targets_cannot_bypass_policy(
         registry.build_model_provider(config, runtime_paths, chosen)
     with pytest.raises(AIPolicyError, match=r"models\.other.*chat"):
         _load_compaction_model(config, runtime_paths, "other")
-    assert config.ai_policy is not None
-    config.ai_policy.purposes["chat"] = ["local", "chat-only"]
-    assert not _fork_policy_allows(config, "other")
-    assert not _fork_policy_allows(config, "default")  # A fallback could take the captured chat request.
     assert forbid_outbound_network == []
 
 
 @pytest.mark.asyncio
-async def test_embedder_probe_retained_handle_and_mem0(
+async def test_embedder_probe_build_gate_and_mem0(
     runtime_paths: RuntimePaths,
     tmp_path: Path,
     forbid_outbound_network: list[str],
@@ -250,7 +223,6 @@ async def test_embedder_probe_retained_handle_and_mem0(
     )
     policy = config.ai_policy
     assert policy is not None
-    embedder = create_configured_embedder(config, runtime_paths, caller_retries=True)
     signature = embedder_client_signature(config, runtime_paths)
     collection = memory_module.mem0_collection_name(config)
     with pytest.raises(AIPolicyError, match=r"memory\.llm"):
@@ -263,12 +235,9 @@ async def test_embedder_probe_retained_handle_and_mem0(
     assert "memory.embedder is blocked" in (probe_embedder(config, runtime_paths) or "")
     with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
         await memory_module.create_memory_instance(tmp_path, config, runtime_paths)
-    with pytest.raises(AIPolicyError):
-        embedder.embed(["text"], purpose="query")
-    with pytest.raises(AIPolicyError):
-        await embedder.aembed(["text"], purpose="document")
     assert forbid_outbound_network == []
     policy.purposes["embedding"] = ["local"]
+    embedder = create_configured_embedder(config, runtime_paths, caller_retries=True)
     with pytest.raises(EmbedderRequestError):
         embedder.embed(["permitted control"], purpose="query")
     assert forbid_outbound_network == ["httpx2.Client.send"]
@@ -282,12 +251,13 @@ async def test_reranker_denial_precedes_thread_and_keeps_hybrid_order(
     forbid_outbound_network: list[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Reranker denials leave hybrid order intact and log once, without a traceback."""
+    """The rerank override denies even otherwise allowed tags, keeping search order and logging once."""
     config = Config.model_validate(
         {
-            "ai_policy": {"default": []},
+            "ai_policy": {"default": ["local"], "purposes": {"rerank": []}},
             "reranker": {
                 "provider": backend,
+                "tags": ["local"],
                 **({"model": "test"} if backend not in {"typesafe", "openai_decisions"} else {}),
             },
         },
@@ -298,7 +268,7 @@ async def test_reranker_denial_precedes_thread_and_keeps_hybrid_order(
     candidates = [Candidate("first", "first", 0.8), Candidate("second", "second", 0.7)]
     with capture_logs() as logs:
         for _ in range(2):
-            with pytest.raises(AIPolicyError):
+            with pytest.raises(AIPolicyError, match="blocked for rerank"):
                 await rerank_module.build_reranker(config.reranker, runtime_paths, ai_policy=config.ai_policy)
             assert (
                 await retrieve(
@@ -324,63 +294,37 @@ async def test_judgment_abstains_before_network(
     """Probability and LLM judgment denials both abstain instead of dispatching."""
     config = Config.model_validate(
         {
-            "models": {"default": {"provider": "openai", "id": "test"}},
-            "ai_policy": {"default": ["local"]},
+            "models": {"default": {"provider": "openai", "id": "test", "tags": ["local"]}},
+            "ai_policy": {"default": ["local"], "purposes": {"judgment": []}},
             "judgments": {
                 "judge": {"provider": backend, **({"model": "default"} if backend == "llm" else {"tags": ["local"]})},
             },
         },
     )
-    policy = config.ai_policy
-    assert policy is not None
     settings = config.judgments["judge"]
     evaluate = create_judgment_evaluator(settings, config, runtime_paths, threshold=0.5, owner="test", question_id="q")
-    assert evaluate is not None
-    policy.purposes["judgment"] = []
-    if backend != "llm":
-        assert (
-            create_judgment_evaluator(settings, config, runtime_paths, threshold=0.5, owner="test", question_id="q")
-            is None
+    if backend == "llm":
+        assert evaluate is not None
+        request = build_judgment_request(
+            JudgmentQuestion(id="q", instructions="Is it simple?", when_true="Yes", when_false="No"),
+            (JudgmentMessage("user", "Sort apple and pear."),),
+            instructions="",
         )
-    request = build_judgment_request(
-        JudgmentQuestion(id="q", instructions="Is it simple?", when_true="Yes", when_false="No"),
-        (JudgmentMessage("user", "Sort apple and pear."),),
-        instructions="",
-    )
-    result = await evaluate(request)
-    assert result.decision is None
-    assert result.failure == "policy_blocked"
+        result = await evaluate(request)
+        assert result.decision is None
+        assert result.failure == "policy_blocked"
+    else:
+        assert evaluate is None
     assert forbid_outbound_network == []
 
 
 @pytest.mark.asyncio
-async def test_retained_probability_reranker_checks_its_own_purpose(
-    runtime_paths: RuntimePaths,
-    forbid_outbound_network: list[str],
-) -> None:
-    """A bound batch rechecks rerank, not the separate ordinary judgment allowlist."""
-    config = Config.model_validate(
-        {
-            "ai_policy": {"default": [], "purposes": {"rerank": ["local"]}},
-            "reranker": {"provider": "typesafe", "tags": ["local"]},
-        },
-    )
-    assert config.ai_policy is not None
-    assert config.reranker is not None
-    reranker = await rerank_module.build_reranker(config.reranker, runtime_paths, ai_policy=config.ai_policy)
-    config.ai_policy.purposes.update(rerank=[], judgment=["local"])
-    with pytest.raises(AIPolicyError, match="rerank"):
-        await reranker.ascore("query", ["first hit"])
-    assert forbid_outbound_network == []
-
-
-@pytest.mark.asyncio
-async def test_stt_and_dictation_refuse_before_credentials_or_audio(
+async def test_stt_and_call_transcripts_refuse_before_credentials_or_audio(
     runtime_paths: RuntimePaths,
     forbid_outbound_network: list[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Direct STT, call transcripts and both HTTP routes refuse the same destination."""
+    """Direct STT and call transcripts refuse the same destination."""
     config = Config.model_validate({"voice": {"dictation": True}, "ai_policy": {"default": ["local"]}})
     lookup = Mock(wraps=voice_handler.get_api_key_for_service)
     monkeypatch.setattr(voice_handler, "get_api_key_for_service", lookup)
@@ -389,22 +333,7 @@ async def test_stt_and_dictation_refuse_before_credentials_or_audio(
         await voice_handler.transcribe_speech(b"audio", config, runtime_paths)
     transcriber = SpeechTranscriber(lambda: config, runtime_paths)
     assert await transcriber.transcribe(b"audio", call_id="call", user_id="user", seconds=1) is None
-    monkeypatch.setattr(
-        dictation,
-        "require_client_user",
-        AsyncMock(return_value=SimpleNamespace(user_id="@user:local")),
-    )
-    snapshot = SimpleNamespace(runtime_config=config, runtime_paths=runtime_paths)
-    monkeypatch.setattr(dictation.config_lifecycle, "bind_current_request_snapshot", lambda _: snapshot)
-    app = FastAPI()
-    app.include_router(dictation.router)
-    async with httpx.ASGITransport(app=app) as transport:
-        for method, path in (("GET", "status"), ("POST", "transcribe")):
-            request = httpx.Request(method, f"http://localhost/api/dictation/v1/{path}", content=b"not multipart")
-            response = await transport.handle_async_request(request)
-            assert response.status_code == 403
-            await response.aread()
-            assert "voice.stt is blocked by AI policy (speech)" in response.json()["error"]
+    assert await voice_handler._process_transcription("raw transcript", config, runtime_paths) == "raw transcript"
     lookup.assert_not_called()
     assert forbid_outbound_network == []
     config.voice.stt.tags = ["local"]
@@ -415,73 +344,159 @@ async def test_stt_and_dictation_refuse_before_credentials_or_audio(
     assert forbid_outbound_network == ["httpx.AsyncClient.send"]
 
 
-@pytest.mark.asyncio
-async def test_voice_policy_drops_ingress_once_and_allows_fresh_preparation(
-    runtime_paths: RuntimePaths,
-    forbid_outbound_network: list[str],
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Denied audio never becomes a fallback turn or checkpoint, even on replay."""
-    config = Config.model_validate(
-        {"models": {"default": {"provider": "openai", "id": "test"}}, "ai_policy": {"default": ["local"]}},
-    )
-    room = nio.MatrixRoom("!voice:localhost", "@bot:localhost")
-    event = cast(
-        "nio.RoomMessageAudio",
-        nio.RoomMessageAudio.from_dict(
+@pytest.fixture
+def voice_config(runtime_paths: RuntimePaths) -> Config:
+    """Block speech independently from the permitted chat destination."""
+    return bind_runtime_paths(
+        Config.model_validate(
             {
-                "type": "m.room.message",
-                "event_id": "$voice",
-                "sender": "@user:localhost",
-                "origin_server_ts": 1,
-                "content": {"msgtype": "m.audio", "body": "voice.ogg", "url": "mxc://localhost/voice"},
+                "agents": {"general": {"display_name": "General"}, "research": {"display_name": "Research"}},
+                "voice": {"enabled": True},
+                "ai_policy": {"default": ["local"], "purposes": {"chat": "any"}},
             },
         ),
+        runtime_paths,
     )
-    target = MessageTarget.resolve(room.room_id, "$thread", event.event_id)
-    journal = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite")
-    runtime = Mock(
-        config=config,
-        client=Mock(spec=nio.AsyncClient),
-        agent_reply_memberships=AgentReplyMembershipIndex(),
+
+
+def _voice_event(room: nio.MatrixRoom, *, sender: str = "@user:localhost", mention: str) -> nio.RoomMessageAudio:
+    event = nio.Event.parse_event(
+        {
+            "type": "m.room.message",
+            "event_id": "$voice:localhost",
+            "room_id": room.room_id,
+            "sender": sender,
+            "origin_server_ts": 1_000_000,
+            "content": {
+                "msgtype": "m.audio",
+                "body": "note.ogg",
+                "url": "mxc://localhost/audio",
+                "m.mentions": {"user_ids": [mention]},
+            },
+        },
     )
-    runtime.orchestrator.event_journal_store.return_value = journal
-    logger = get_logger(__name__)
-    normalizer = InboundTurnNormalizer(InboundTurnNormalizerDeps(runtime, logger, tmp_path, runtime_paths))
-    store = Mock(spec=TurnStore, prepared_voice_for_source=AsyncMock(return_value=None))
-    store.record_prepared_voice.side_effect = lambda _room, _event, source: source
-    readiness = VoiceReadiness(normalizer, store, logger)
+    assert isinstance(event, nio.RoomMessageAudio)
+    return event
+
+
+@pytest.mark.asyncio
+async def test_voice_policy_notice_retries_without_preparing_audio(
+    voice_config: Config,
+    tmp_path: Path,
+    forbid_outbound_network: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A blocked event retries two failed notice sends, then settles without a turn or audio fallback."""
+    harness = _build_harness(voice_config, tmp_path)
+    room = _room_with_members(voice_config, "general")
+    bot_id = _entity_user_id(voice_config, "general")
+    event = _voice_event(room, mention=bot_id)
+    send = AsyncMock(side_effect=[None, RuntimeError("Matrix reply lost"), "$notice:localhost"])
     download = AsyncMock(return_value=None)
+    retry = Mock()
+    settle = AsyncMock()
+    monkeypatch.setattr(harness.gateway, "send_text", send)
+    monkeypatch.setattr(harness.gate, "_on_undelivered_source", retry)
+    monkeypatch.setattr(harness.gate, "_on_intentionally_ignored_sources", settle)
+    monkeypatch.setattr(harness.runtime.orchestrator, "event_journal_store", lambda: harness.journal_store)
     monkeypatch.setattr(voice_handler, "_download_audio", download)
-    delivery = Mock(send_text=AsyncMock(return_value="$notice"))
-    bot_id = MatrixID.parse("@bot:localhost")
-    deps = VoiceIngressDeps(runtime, logger, runtime_paths, bot_id, Mock(), Mock(), delivery, readiness, Mock())
-    ingress = VoiceIngress(deps)
-    kwargs = {"room": room, "event": event, "coalescing_thread_id": "$thread", "dispatch_timing": None}
-    try:
-        with guarded_room(room.room_id):
-            assert await ingress._ready_voice_event(**kwargs, voice_target=target, facts=Mock()) is None
-        delivery.send_text.assert_not_called()
-        for _ in range(2):
-            assert await ingress._ready_voice_event(**kwargs, voice_target=target, facts=Mock()) is None
-        delivery.send_text.assert_awaited_once()
-        assert delivery.send_text.call_args.args[0].response_text == (
-            "Audio wasn't processed because voice.stt is blocked by AI policy (speech)."
-        )
-        download.assert_not_called()
-        store.record_prepared_voice.assert_not_called()
-        config.voice.stt.tags = ["local"]
-        await readiness.prepare(**kwargs, target=target)
-        assert download.await_count == 2  # Ordinary failures still reach the raw-audio fallback.
-        assert await voice_handler._process_transcription("raw transcript", config, runtime_paths) == "raw transcript"
-        store.prepared_voice_for_source.return_value = store.record_prepared_voice.call_args.args[2]
-        config.voice.stt.tags = []
-        with pytest.raises(AIPolicyError):
-            await readiness.prepare(**kwargs, target=target)
-    finally:
-        await journal.close()
+
+    for attempt in range(3):
+        assert await harness.ingress.handle_media_event(room, event) is TurnDispatchOutcome.DEFERRED
+        await harness.gate.drain_all()
+        assert retry.call_count == min(attempt + 1, 2)
+        assert settle.await_count == (attempt == 2)
+
+    settle.assert_awaited_once_with((event.event_id,))
+    assert await harness.journal_store.room_event_owner(room.room_id, event.event_id, "voice_policy_blocked") == bot_id
+    assert send.await_count == 3
+    first, *repeats = [call.args[0] for call in send.await_args_list]
+    assert first.transaction_id
+    assert all(request.transaction_id == first.transaction_id for request in repeats)
+    assert first.response_text == "Audio wasn't processed because voice.stt is blocked by AI policy (speech)."
+    assert first.extra_content == {"msgtype": "m.notice"}
+    download.assert_not_awaited()
+    assert not harness.gate_batches
+    assert await harness.turn_store.prepared_voice_for_source(event.event_id) is None
     assert forbid_outbound_network == []
+
+
+@pytest.mark.asyncio
+async def test_voice_disabled_dispatches_real_raw_audio_and_replays_its_checkpoint(
+    voice_config: Config,
+    tmp_path: Path,
+    forbid_outbound_network: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The chat path gets audio with no STT notice when voice transcription is disabled."""
+    voice_config.voice.enabled = False
+    harness = _build_harness(voice_config, tmp_path)
+    harness.runner.answers = False  # Keep the checkpoint until the simulated replay.
+    room = _room_with_members(voice_config, "general")
+    event = _voice_event(room, mention=_entity_user_id(voice_config, "general"))
+    download = AsyncMock(return_value=Audio(content=b"audio", mime_type="audio/ogg"))
+    monkeypatch.setattr(voice_handler, "_download_audio", download)
+
+    await harness.ingress.handle_media_event(room, event)
+    await harness.gate.drain_all()
+
+    [batch] = harness.gate_batches
+    prepared = batch.event
+    assert prepared.source["content"][VOICE_RAW_AUDIO_FALLBACK_KEY] is True
+    [request] = harness.runner.requests
+    assert request.payload_preparation is not None
+    inputs = request.payload_preparation.payload_inputs
+    assert inputs.raw_audio_fallback
+    assert inputs.trusted_attachment_ids == tuple(prepared.source["content"][ATTACHMENT_IDS_KEY])
+    assert harness.gateway.sent == []
+    checkpoint = await harness.turn_store.prepared_voice_for_source(event.event_id)
+    assert checkpoint is not None
+    args = {
+        "room": room,
+        "event": event,
+        "target": MessageTarget.resolve(room.room_id, checkpoint.coalescing_thread_id, event.event_id).with_thread_root(
+            checkpoint.thread_id,
+        ),
+        "coalescing_thread_id": checkpoint.coalescing_thread_id,
+        "dispatch_timing": None,
+    }
+    assert (await harness.voice.deps.readiness.prepare(**args)).source["content"] == prepared.source["content"]
+    voice_config.voice.enabled = True
+    with pytest.raises(AIPolicyError, match=r"voice\.stt"):
+        await harness.voice.deps.readiness.prepare(**args)
+    download.assert_awaited_once()
+    assert forbid_outbound_network == []
+
+
+@pytest.mark.asyncio
+async def test_voice_policy_notice_skips_unaddressed_and_contact_room_ingress(
+    voice_config: Config,
+    tmp_path: Path,
+) -> None:
+    """Neither a different addressee nor an actual contact room may get this bot's refusal."""
+    harness = _build_harness(voice_config, tmp_path / "normal")
+    room = _room_with_members(voice_config, "general", "research")
+    elsewhere = _voice_event(room, mention=_entity_user_id(voice_config, "research"))
+    assert await harness.ingress.handle_media_event(room, elsewhere) is TurnDispatchOutcome.DEFERRED
+    await harness.gate.drain_all()
+    assert harness.gateway.sent == []
+
+    contact_config, paths = _setup_contacts(tmp_path / "contact")
+    contact_config.voice.enabled = True
+    contact_config.ai_policy = AIPolicyConfig(default=["local"])
+    _contact(paths, _record(requester=DAVE_PERSON))
+    bot = _bot(contact_config, paths)
+    assert bot.client is not None
+    bot_id = bot.client.user_id
+    room = nio.MatrixRoom(CONTACT_ROOM, bot_id)
+    room.add_member(DAVE, DAVE, None)
+    room.add_member(bot_id, bot_id, None)
+    addressed = _voice_event(room, sender=DAVE, mention=bot_id)
+    assert await bot._turn_ingress.handle_media_event(room, addressed) is TurnDispatchOutcome.DEFERRED
+    await bot._coalescing_gate.drain_all()
+    bot.client.room_send.assert_not_awaited()
+    journal = bot.orchestrator.event_journal_store()
+    assert await journal.room_event_owner(room.room_id, addressed.event_id, "voice_policy_blocked") is None
 
 
 @pytest.mark.parametrize("blocked", ["realtime", "live", "stt", "tts"])

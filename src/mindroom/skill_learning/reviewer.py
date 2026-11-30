@@ -278,16 +278,16 @@ def _review_prompt(
     )
 
 
-def _fork_policy_allows(config: Config, model_name: str) -> bool:
+def _fork_policy_allows(config: Config, captured: CapturedRequest) -> bool:
     policy = config.ai_policy
-    if policy is None:
-        return True
-    if not is_model_allowed(policy, config.models, model_name, purpose="memory") or model_name not in config.models:
+    model_name = captured.model_name
+    if policy != captured.config.ai_policy or model_name not in config.models:
         return False
-    # The captured chat pipeline may fail over. Review must be allowed on every route it could use.
+    # The captured chat pipeline may fail over. Every route must be unchanged and allowed for memory.
     return all(
-        is_model_allowed(policy, config.models, route, purpose="memory")
-        for route in fallback_order(config.models, model_name.partition("@")[0])
+        config.models[route] == captured.config.models.get(route)
+        and is_model_allowed(policy, config.models, route, purpose="memory")
+        for route in (model_name, *fallback_order(config.models, model_name.partition("@")[0]))
     )
 
 
@@ -302,7 +302,7 @@ def _fork(
     if (
         captured is None
         or config.agents[agent_name].skill_learning.model not in {None, captured.model_name}
-        or not _fork_policy_allows(config, captured.model_name)
+        or not _fork_policy_allows(config, captured)
     ):
         return None
     request = captured.request

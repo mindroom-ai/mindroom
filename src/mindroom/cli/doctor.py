@@ -17,7 +17,8 @@ import httpx
 import typer
 
 from mindroom import constants
-from mindroom.ai_policy import check_tags_allowed, log_ai_policy_blocked
+from mindroom.ai_policy import check_tags_allowed
+from mindroom.config.models import ModelTable
 from mindroom.config.resolution import memory_backend
 from mindroom.constants import RuntimePaths, env_key_for_provider
 from mindroom.credentials.environment import get_secret_from_env
@@ -517,17 +518,17 @@ def _check_ollama_models(config: Config, runtime_paths: RuntimePaths) -> tuple[i
 
 
 def _probe_skipped(config: Config, purpose: AIPurpose, destination: str, tags: Collection[str]) -> bool:
-    if error := check_tags_allowed(config.ai_policy, purpose=purpose, destination=destination, tags=tags):
-        log_ai_policy_blocked(
-            site="doctor",
-            purpose=purpose,
-            destination=destination,
-            error=error,
-            consequence="skipped",
-        )
+    error = check_tags_allowed(
+        config.ai_policy,
+        purpose=purpose,
+        destination=destination,
+        tags=tags,
+        site="doctor",
+        consequence="skipped",
+    )
+    if error:
         print_literal("[dim]Skipped due to AI policy:[/dim] ", str(error))
-        return True
-    return False
+    return error is not None
 
 
 def _check_providers(config: Config, runtime_paths: RuntimePaths) -> tuple[int, int, int]:
@@ -539,7 +540,7 @@ def _check_providers(config: Config, runtime_paths: RuntimePaths) -> tuple[int, 
     }
     # Provider helpers inspect the whole model catalog to group endpoints and find shared credentials.
     if len(models) != len(config.models):
-        config = config.model_copy(update={"models": models})
+        config = config.model_copy(update={"models": ModelTable(models)})
     provider_models = Counter(provider_route(model.provider) for model in models.values())
     if not provider_models:
         return 0, 0, 0
@@ -737,6 +738,7 @@ def _check_memory_config(config: Config, runtime_paths: RuntimePaths) -> tuple[i
         if not config.agents
         else {memory_backend(config, agent_name) for agent_name in config.agents}
     )
+
     if "mem0" not in backends:
         if backends == {"none"}:
             console.print("[green]✓[/green] Memory backend: disabled")
@@ -779,22 +781,22 @@ def _check_default_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tu
 
 def _check_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tuple[int, int, int]:
     """Check memory LLM configuration. Returns (passed, failed, warnings)."""
-    llm = config.memory.llm
-    if _probe_skipped(config, "memory", "memory.llm", llm.tags if llm is not None else ()):
+    tags = config.memory.llm.tags if config.memory.llm else ()
+    if _probe_skipped(config, "memory", "memory.llm", tags):
         return 0, 0, 0
-    if llm is None:
+    if config.memory.llm is None:
         return _check_default_memory_llm(config, runtime_paths)
 
-    llm_provider = llm.provider
+    llm_provider = config.memory.llm.provider
     if llm_provider == "ollama":
         options = _ollama_options("Memory LLM", partial(_mem0_ollama_options, config, runtime_paths))
         return (0, 0, 1) if options is None else _check_ollama_server("Memory LLM: ollama", options)
 
-    llm_model = llm.config.get("model", "default")
+    llm_model = config.memory.llm.config.get("model", "default")
     subject = f"Memory LLM ({llm_provider}/{llm_model})"
     env_key = env_key_for_provider(llm_provider)
     # Mem0 uses an explicit memory.llm.config.api_key instead of the shared key.
-    if configured_key := llm.config.get("api_key"):
+    if configured_key := config.memory.llm.config.get("api_key"):
         api_key, key_name = configured_key, "memory.llm.config.api_key"
     elif env_key:
         api_key, key_name = _shared_key(llm_provider, env_key, runtime_paths)
@@ -807,7 +809,7 @@ def _check_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tuple[int,
     # process environment, which Mem0's OpenAI client, for openai and openrouter alike, sends to OpenRouter in place of
     # the key it is given; only an openrouter key equal to it is the key Mem0 sends.
     if env_key:
-        reasons = _endpoint_settings(llm.config, "memory.llm.config")
+        reasons = _endpoint_settings(config.memory.llm.config, "memory.llm.config")
         reasons += _endpoint_variables(env_key, runtime_paths)
         route = provider_route(llm_provider)
         mem0_key = runtime_paths.process_env.get("OPENROUTER_API_KEY")
@@ -825,7 +827,7 @@ def _check_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tuple[int,
     )
 
 
-def _check_memory_embedder(config: Config, runtime_paths: RuntimePaths) -> tuple[int, int, int]:
+def _check_memory_embedder(config: Config, runtime_paths: RuntimePaths) -> tuple[int, int, int]:  # noqa: PLR0911
     """Check memory embedder configuration. Returns (passed, failed, warnings)."""
     emb = config.memory.embedder
     if _probe_skipped(config, "embedding", "memory.embedder", emb.tags):
@@ -851,12 +853,12 @@ def _check_memory_embedder(config: Config, runtime_paths: RuntimePaths) -> tuple
         # vertex_ai authenticates with Google Cloud credentials.
         error = probe_embedder(config, runtime_paths)
         host_suffix = f" ({emb.config.host})" if emb.config.host else ""
-        valid: bool | None = True if error is None else None if error == EMBEDDER_UNREACHABLE_DETAIL else False
+        probe_valid = True if error is None else None if error == EMBEDDER_UNREACHABLE_DETAIL else False
         detail = error or ""
         if error is not None and emb.config.host:
             detail = _with_local_network_hint(detail, emb.config.host)
         return _print_validation(
-            valid,
+            probe_valid,
             detail,
             f"Memory embedder: {emb.provider}/{emb.config.model} embedding round-trip succeeded{host_suffix}",
             f"Memory embedder: {emb.provider}/{emb.config.model} embedding request failed{host_suffix}",
@@ -869,21 +871,19 @@ def _check_memory_embedder(config: Config, runtime_paths: RuntimePaths) -> tuple
         console.print(
             f"[yellow]![/yellow] Memory embedder ({emb.provider}): {env_key} not set",
         )
-    elif not _report_key_not_checked(
-        "Memory embedder",
-        emb.provider,
-        env_key or "",
-        _endpoint_variables(env_key, runtime_paths) if env_key else [],
-    ):
-        valid, detail = _validate_provider_key(emb.provider, api_key or "")
-        return _print_validation(
-            valid,
-            detail,
-            f"Memory embedder: {emb.provider}/{emb.config.model} API key valid",
-            f"Memory embedder: {emb.provider}/{emb.config.model} API key invalid",
-            f"Memory embedder: {emb.provider}/{emb.config.model} could not validate",
-        )
-    return 0, 0, 1
+        return 0, 0, 1
+    variables = _endpoint_variables(env_key, runtime_paths) if env_key else []
+    if _report_key_not_checked("Memory embedder", emb.provider, env_key or "", variables):
+        return 0, 0, 1
+
+    valid, detail = _validate_provider_key(emb.provider, api_key or "")
+    return _print_validation(
+        valid,
+        detail,
+        f"Memory embedder: {emb.provider}/{emb.config.model} API key valid",
+        f"Memory embedder: {emb.provider}/{emb.config.model} API key invalid",
+        f"Memory embedder: {emb.provider}/{emb.config.model} could not validate",
+    )
 
 
 def _validate_sentence_transformers_embedder(runtime_paths: RuntimePaths, model: str) -> tuple[bool, str]:

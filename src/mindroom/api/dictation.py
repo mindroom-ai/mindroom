@@ -239,13 +239,18 @@ def _require_enabled_snapshot(request: Request) -> tuple[ApiSnapshot, Config]:
     config = snapshot.runtime_config
     if config is None or not config.voice.dictation_enabled:
         raise _DictationRefusedError(code="not-found", message=_DICTATION_OFF)
+    return snapshot, config
+
+
+def _stt_available(config: Config, snapshot: ApiSnapshot) -> bool:
+    """Return false on policy denial; missing STT configuration keeps the feature not found."""
     try:
         require_stt_allowed(config)
     except AIPolicyError:
-        raise _DictationRefusedError(code="forbidden", message="voice.stt is blocked by AI policy (speech).") from None
+        return False
     if resolve_stt_connection(config, snapshot.runtime_paths) is None:
         raise _DictationRefusedError(code="not-found", message=_DICTATION_OFF)
-    return snapshot, config
+    return True
 
 
 def _allowed_any_responder(
@@ -438,9 +443,10 @@ async def dictation_status(request: Request, room_id: str | None = None) -> dict
     """Return dictation availability and segment limits for an authorized client session."""
     user = await require_client_user(request)
     snapshot, config = _require_enabled_snapshot(request)
+    enabled = _stt_available(config, snapshot)
     cleaned_room_id = room_id.strip() or None if room_id is not None else None
     await _authorize_user(request, user.user_id, snapshot, config, room_id=cleaned_room_id)
-    return {"enabled": True, "maxSegmentSeconds": _MAX_SEGMENT_SECONDS, "maxSegmentBytes": _MAX_SEGMENT_BYTES}
+    return {"enabled": enabled, "maxSegmentSeconds": _MAX_SEGMENT_SECONDS, "maxSegmentBytes": _MAX_SEGMENT_BYTES}
 
 
 @router.post("/transcribe")
@@ -448,6 +454,8 @@ async def transcribe_dictation(request: Request, room_id: str | None = None) -> 
     """Transcribe one bounded 16 kHz mono 16-bit PCM WAV segment strictly in memory."""
     user = await require_client_user(request)
     snapshot, config = _require_enabled_snapshot(request)
+    if not _stt_available(config, snapshot):
+        raise _DictationRefusedError(code="forbidden", message="voice.stt is blocked by AI policy (speech).")
     cleaned_room_id = room_id.strip() or None if room_id is not None else None
     await _authorize_user(request, user.user_id, snapshot, config, room_id=cleaned_room_id)
 

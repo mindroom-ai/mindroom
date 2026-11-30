@@ -10,13 +10,7 @@ from __future__ import annotations
 from functools import cache, partial
 from typing import TYPE_CHECKING, Any, cast, get_args
 
-from mindroom.ai_policy import (
-    check_tags_allowed,
-    is_model_allowed,
-    log_ai_policy_blocked,
-    model_tags,
-    require_model_allowed,
-)
+from mindroom.ai_policy import check_tags_allowed, model_tags, require_tags_allowed
 from mindroom.config.models import (
     fallback_order,
     split_model_reference,
@@ -36,7 +30,6 @@ from mindroom.providers.credentials import (
 from mindroom.providers.extra_kwargs import reject_unsupported_extra_kwargs, settings_keys
 from mindroom.providers.gemini.settings import GeminiSettings
 from mindroom.providers.github_copilot.settings import GitHubCopilotSettings
-from mindroom.providers.identity import model_identity
 from mindroom.providers.names import provider_route
 from mindroom.providers.ollama.settings import OllamaSettings
 from mindroom.providers.openai.build import ENDPOINT_VARIABLES as OPENAI_ENDPOINT_VARIABLES
@@ -51,7 +44,6 @@ from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.providers.reasoning import apply_reasoning_level
 from mindroom.providers.synthetic_adapter import SyntheticSettings
 from mindroom.providers.synthetic_adapter import build_provider as build_synthetic_provider
-from mindroom.token_counting.families import counter_for_model
 from mindroom.tool_system.context_scope import current_budget_monitor, current_requester_id
 
 if TYPE_CHECKING:
@@ -165,18 +157,6 @@ def _unset_key_stage(inner: ModelProvider, _request: ModelRequest, *, variable: 
     raise AuthenticationFailed(msg, provider=inner.identity.provider, status_code=401)
 
 
-def _policy_gate_stage(
-    inner: ModelProvider,
-    request: ModelRequest,
-    *,
-    config: Config,
-    model_name: str,
-    purpose: AIPurpose,
-) -> AsyncIterator[StreamEvent]:
-    require_model_allowed(config.ai_policy, config.models, model_name, purpose=purpose)
-    return inner.stream(request)
-
-
 def build_model_provider(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -205,22 +185,14 @@ def build_model_provider(
         bound_requester = execution_identity.requester_id if execution_identity is not None else None
 
         def allow_fallback(candidate_ref: str) -> bool:
-            policy = config.ai_policy
-            if not is_model_allowed(policy, config.models, candidate_ref, purpose=purpose):
-                destination = f"models.{candidate_ref}"
-                if error := check_tags_allowed(
-                    policy,
-                    purpose=purpose,
-                    destination=destination,
-                    tags=model_tags(config.models, candidate_ref),
-                ):
-                    log_ai_policy_blocked(
-                        site="model_fallback",
-                        purpose=purpose,
-                        destination=destination,
-                        error=error,
-                        consequence="excluded_fallback",
-                    )
+            if check_tags_allowed(
+                config.ai_policy,
+                purpose=purpose,
+                destination=f"models.{candidate_ref}",
+                tags=model_tags(config.models, candidate_ref),
+                site="model_fallback",
+                consequence="excluded_fallback",
+            ):
                 return False
             return config.budgets is None or _budget_allows_fallback(
                 config,
@@ -237,8 +209,7 @@ def build_model_provider(
             allow_fallback=allow_fallback,
         )
         provider = WrappedProvider(provider, stage)
-    provider = WrappedProvider(provider, partial(connectivity_retry_stream, runtime_paths=runtime_paths))
-    return WrappedProvider(provider, partial(_policy_gate_stage, config=config, model_name=model_name, purpose=purpose))
+    return WrappedProvider(provider, partial(connectivity_retry_stream, runtime_paths=runtime_paths))
 
 
 def _budget_allows_fallback(
@@ -314,7 +285,13 @@ def _build_single_provider(
 ) -> ModelProvider:
     """Return the provider of the model configured as ``model_name`` alone, without its fallback chain."""
     if enforce_policy:
-        require_model_allowed(config.ai_policy, config.models, model_name, purpose=purpose)
+        require_tags_allowed(
+            config.ai_policy,
+            purpose=purpose,
+            destination=f"models.{model_name}",
+            tags=model_tags(config.models, model_name),
+            site="model_provider",
+        )
     model_config = configured_model(config, runtime_paths, model_name)
     adapter = _build_adapter(model_config, config, runtime_paths, execution_identity=execution_identity)
     # A reference ``configured_model`` left in place has no value, so it must not be sent as the key.
@@ -333,18 +310,12 @@ def _build_single_provider(
         debug=config.debug,
         storage_root=runtime_paths.storage_root,
     )
-    provider = wrap_provider(
+    return wrap_provider(
         adapter,
         idle_timeout_seconds=stream_idle_timeout_seconds(model_config, runtime_paths),
         media_fallback_prompt=config.get_prompt("INLINE_MEDIA_FALLBACK_PROMPT"),
         request_log=request_log,
     )
-    if fallback:
-        return WrappedProvider(
-            provider,
-            partial(_policy_gate_stage, config=config, model_name=model_name, purpose=purpose),
-        )
-    return provider
 
 
 def model_token_counter(
@@ -355,13 +326,6 @@ def model_token_counter(
     execution_identity: ToolExecutionIdentity | None = None,
 ) -> TokenCounter:
     """Return how the model configured as ``model_name`` counts tokens."""
-    model = config.models.get(model_name)
-    if model is not None:
-        route = provider_route(model.provider)
-        if route in {"bedrock_claude", "vertexai_claude", "claude_code", "google", "github_copilot"}:
-            # These adapters can load cloud credentials or install SDKs while building; their counters don't need either.
-            family = {"google": "gemini", "github_copilot": None}.get(route, "claude")
-            return counter_for_model(model_identity(model), family=family)
     return _build_single_provider(
         config,
         runtime_paths,

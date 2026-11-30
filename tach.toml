@@ -6310,6 +6310,7 @@ visibility = ["mindroom.memory._mem0_backend", "mindroom.memory.config"]
 [[modules]]
 path = "mindroom.memory._file_backend"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.atomic_file",
     "mindroom.embeddings.errors",
     "mindroom.knowledge.retrieval",
@@ -6351,6 +6352,7 @@ visibility = ["mindroom.memory._file_backend"]
 [[modules]]
 path = "mindroom.memory._mem0_backend"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.embeddings.health_state",
     "mindroom.embeddings.errors",
     "mindroom.helper_usage",
@@ -7910,7 +7912,6 @@ depends_on = [
     "mindroom.cli.setup_matrix",
     "mindroom.cli.setup_wizard",
     "mindroom.config.main",
-    "mindroom.config.personal_agents",
     "mindroom.config.runtime",
     "mindroom.config.yaml_includes",
     "mindroom.constants",
@@ -8017,6 +8018,7 @@ visibility = ["mindroom.cli.config"]
 [[modules]]
 path = "mindroom.cli.doctor"
 depends_on = [
+    "mindroom.config.models",
     "mindroom.ai_policy",
     "mindroom.cli.config",
     "mindroom.config.main",
@@ -12048,14 +12050,15 @@ depends_on = ["mindroom.config.ai_policy", "mindroom.logging_config"]
 [[modules]]
 path = "mindroom.ai_policy_audit"
 depends_on = [
+    "mindroom.reactive_triggers.store",
+    "mindroom.providers.names",
+    "mindroom.config.agent",
     "mindroom.ai_policy",
     "mindroom.config.ai_policy",
-    "mindroom.config.calls",
     "mindroom.config.judgment",
     "mindroom.config.judgment_resolution",
     "mindroom.config.knowledge",
     "mindroom.config.models",
-    "mindroom.config.resolution",
     "mindroom.embeddings.embedder_health",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registry",
@@ -12520,8 +12523,6 @@ visibility = ["mindroom.providers.claude_code", "mindroom.providers.gemini", "mi
 path = "mindroom.providers.registry"
 depends_on = [
     "mindroom.ai_policy",
-    "mindroom.providers.identity",
-    "mindroom.token_counting.families",
     "mindroom.config.models",
     "mindroom.llm",
     "mindroom.providers.anthropic.messages",

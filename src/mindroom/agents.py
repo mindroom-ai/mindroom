@@ -9,7 +9,7 @@ from collections.abc import Buffer, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import cached_property, partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar, NoReturn
 
 import mindroom.tools  # noqa: F401
 from mindroom import constants
@@ -56,7 +56,14 @@ from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_fa
 from mindroom.failure_text import failure_text
 from mindroom.hooks import HookBindings
 from mindroom.knowledge.search import KNOWLEDGE_SEARCH_TOOL_NAME
-from mindroom.llm.provider import DeferredTools, ModelRequest, RequestOverrides
+from mindroom.llm.provider import (
+    Capabilities,
+    DeferredTools,
+    ModelIdentity,
+    ModelRequest,
+    RequestOverrides,
+    TokenCounter,
+)
 from mindroom.logging_config import get_logger
 from mindroom.mcp.toolkit import MindRoomMCPToolkit
 from mindroom.path_confinement import read_regular_file_within_root
@@ -575,6 +582,26 @@ def _without_colliding_mcp_functions(entries: Sequence[_ToolkitEntry], *, agent_
             toolkit = replace(toolkit, functions=tuple(kept))
         toolkits.append(toolkit)
     return toolkits
+
+
+class _ToolsOnlyModel:
+    """A model-free agent surface must never run a chat request."""
+
+    identity = ModelIdentity(id="", provider="none")
+    capabilities = Capabilities()
+    native_history_route = None
+    token_counter = TokenCounter(estimate=lambda _text: None)
+    model_params: ClassVar[dict[str, Any]] = {}
+
+    @staticmethod
+    def _unavailable(*_args: object, **_kwargs: object) -> NoReturn:
+        msg = "A tools-only agent has no chat model"
+        raise RuntimeError(msg)
+
+    stream = request_tokens = context_key = _unavailable
+
+
+_TOOL_SURFACE_MODEL = _ToolsOnlyModel()
 
 
 @timed("system_prompt_assembly.agent_create.model_instance")
@@ -2172,6 +2199,7 @@ def create_agent(
     worker_sandbox: WorkerSandboxConfig | None = None,
     delegation_executor: DelegationExecutor | None = None,
     include_tool_output_lookup: bool = True,
+    build_model: bool = True,
 ) -> AgentBuild:
     """Build an agent from configuration: its model, tools, prompt, request settings, and surface.
 
@@ -2222,6 +2250,7 @@ def create_agent(
             allowlisted prompt and strips ambient context, memory, skills, and knowledge.
         include_tool_output_lookup: Offer scoped lookup of pruned tool results beside other tools. Team members
             and voice calls don't own the conversation replay, so those builds pass False.
+        build_model: Whether the build will run chat. Realtime tools and instructions don't need a chat provider.
 
     Returns:
         The agent build the agent loop runs.
@@ -2230,6 +2259,7 @@ def create_agent(
         ValueError: If agent_name is not found in configuration
 
     """
+    provider = provider if build_model else _TOOL_SURFACE_MODEL
     if worker_sandbox is not None:
         return _create_sandbox_agent(
             agent_name,
@@ -2407,12 +2437,11 @@ def create_agent(
         agent_mode=agent_mode,
     )
 
-    toolkits = tool_assembly.toolkits
     # A standard agent's own shell commands can call its other tools when the shell reaches MindRoom.
     # A subagent runs inside its caller's response, whose CLI belongs to the caller, so its shell gets none.
     # The window only swaps the shell command's entrypoint, so the run offers the same functions.
     windowed_toolkits = (
-        wrap_native_shell_window(toolkits)
+        wrap_native_shell_window(tool_assembly.toolkits)
         if agent_cli_in_shell
         and agent_mode == "standard"
         and delegation_depth == 0
@@ -2434,7 +2463,7 @@ def create_agent(
         name=agent_config.display_name,
         model=provider,
         system_messages=(),
-        toolkits=toolkits if windowed_toolkits is None else windowed_toolkits,
+        toolkits=tool_assembly.toolkits if windowed_toolkits is None else windowed_toolkits,
         max_tool_calls_per_turn=agent.max_tool_calls_per_turn,
     )
     prompt = PromptSpec(

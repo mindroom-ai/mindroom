@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 from zoneinfo import ZoneInfo
 
+from mindroom.ai_policy import AIPolicyError, require_tags_allowed
 from mindroom.atomic_file import atomic_write_bytes_at, existing_file_mode
 from mindroom.config.resolution import entity_timezone, memory_search
 from mindroom.embeddings.errors import classified_embedder_error
@@ -864,6 +865,12 @@ class FileMemoryBackend:
             candidate_limit = max(limit, _RECALL_SEARCH_LIMIT)
         if semantic_search:
             try:
+                require_tags_allowed(
+                    config.ai_policy,
+                    purpose="embedding",
+                    destination="memory.embedder",
+                    tags=config.memory.embedder.tags,
+                )
                 results = await search_semantic_file_memories(
                     query,
                     scope_user_id=agent_scope.user_id,
@@ -874,6 +881,8 @@ class FileMemoryBackend:
                     limit=candidate_limit,
                     execution_identity=execution_identity,
                 )
+            except AIPolicyError as exc:
+                degraded_reason = str(exc)
             except SemanticFileMemoryIndexUnavailableError as exc:
                 # A cold index kept unpublished by a classified embedder
                 # failure degrades loudly; plain warm-up stays silent.

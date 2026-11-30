@@ -57,7 +57,7 @@ if TYPE_CHECKING:
     from mindroom.hooks import MessageEnvelope
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.identity import MatrixID
-    from mindroom.matrix.media import MatrixMediaEvent
+    from mindroom.matrix.media import AudioMessageEvent, MatrixMediaEvent
     from mindroom.matrix.relation_lookup import RelationLookup
     from mindroom.turns.facts import IngressFacts
 
@@ -307,7 +307,7 @@ class ConversationResolver:
     def build_envelope(
         self,
         *,
-        event: DispatchEvent,
+        event: DispatchEvent | AudioMessageEvent,
         facts: IngressFacts,
         target: MessageTarget,
         mentioned_agents: Sequence[MatrixID] = (),

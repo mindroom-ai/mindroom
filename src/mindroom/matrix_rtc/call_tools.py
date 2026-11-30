@@ -734,6 +734,7 @@ async def build_call_tools(
                 inline_tools=True,
                 include_tool_output_lookup=False,
                 model=turn_model,
+                build_model=False,
                 delegation_executor=DelegationExecutor(
                     run_child=run_delegated_child_response,
                     run_direct_child=run_delegated_child_response,

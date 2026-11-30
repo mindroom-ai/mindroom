@@ -77,7 +77,6 @@ def _bound_probe_client_timeout(embedder: Embedder, provider: str) -> None:
     """
     from mindroom.embeddings.openai_embedder import OpenAIEmbedder  # noqa: PLC0415
 
-    embedder = getattr(embedder, "inner", embedder)
     if isinstance(embedder, OpenAIEmbedder):
         embedder.timeout = _PROBE_TIMEOUT_SECONDS
         embedder.max_retries = 0

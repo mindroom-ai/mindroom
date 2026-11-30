@@ -52,6 +52,13 @@ _STORE_LOCKS: dict[str, threading.Lock] = {}
 
 
 @dataclass(frozen=True)
+class _ReadOnlyMem0LLM:
+    """Constructor-only placeholder: unexpected generation fails without an LLM client."""
+
+    config: object
+
+
+@dataclass(frozen=True)
 class _Mem0StrictOpenAIEmbedder:
     """Adapt MindRoom's strict OpenAI embedder, which raises typed embedder errors, to Mem0's embedding interface."""
 
@@ -254,13 +261,20 @@ def _mem0_llm_config(config: Config, runtime_paths: RuntimePaths) -> dict[str, A
     }
 
 
-def _get_memory_config(store_root: Path, config: Config, runtime_paths: RuntimePaths) -> dict:
+def _get_memory_config(
+    store_root: Path,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    needs_llm: bool = True,
+) -> dict:
     """Get Mem0 configuration with a ChromaDB backend and history database under ``store_root``.
 
     Args:
         store_root: The root of one Mem0 store: an agent's state root or the team memory root
         config: Application configuration
         runtime_paths: Explicit runtime context for credential-backed provider settings.
+        needs_llm: Include settings for the memory model used for writes.
 
     Returns:
         Configuration dictionary for Mem0
@@ -299,7 +313,7 @@ def _get_memory_config(store_root: Path, config: Config, runtime_paths: RuntimeP
 
     return {
         "embedder": embedder_config,
-        "llm": _mem0_llm_config(config, runtime_paths),
+        **({"llm": _mem0_llm_config(config, runtime_paths)} if needs_llm else {}),
         "vector_store": {
             "provider": "chroma",
             "config": {
@@ -316,6 +330,8 @@ async def create_memory_instance(
     store_root: Path,
     config: Config,
     runtime_paths: RuntimePaths,
+    *,
+    needs_llm: bool = True,
 ) -> AsyncMemory:
     """Create a Mem0 memory instance with ChromaDB backend.
 
@@ -323,25 +339,27 @@ async def create_memory_instance(
         store_root: The root of one Mem0 store: an agent's state root or the team memory root
         config: Application configuration
         runtime_paths: Explicit runtime context for credential-backed provider settings.
+        needs_llm: Enable the configured memory LLM. Use False for reads and deletes.
 
     Returns:
         Configured AsyncMemory instance
 
     """
-    memory_llm = config.memory.llm
     require_tags_allowed(
         config.ai_policy,
         purpose="embedding",
         destination="memory.embedder",
         tags=config.memory.embedder.tags,
     )
-    require_tags_allowed(
-        config.ai_policy,
-        purpose="memory",
-        destination="memory.llm",
-        tags=() if memory_llm is None else memory_llm.tags,
-    )
-    config_dict = _get_memory_config(store_root, config, runtime_paths)
+    if needs_llm:
+        memory_llm = config.memory.llm
+        require_tags_allowed(
+            config.ai_policy,
+            purpose="memory",
+            destination="memory.llm",
+            tags=() if memory_llm is None else memory_llm.tags,
+        )
+    config_dict = _get_memory_config(store_root, config, runtime_paths, needs_llm=needs_llm)
     store_path = config_dict["vector_store"]["config"]["path"]
     store_lock = _STORE_LOCKS.setdefault(store_path, threading.Lock())
 
@@ -356,6 +374,14 @@ async def create_memory_instance(
         with store_lock, optional_dependency_environment():
             from mem0 import AsyncMemory  # noqa: PLC0415
 
+            if not needs_llm:
+                from mem0.llms.configs import LlmConfig  # noqa: PLC0415
+                from mem0.utils.factory import LlmFactory  # noqa: PLC0415
+
+                # Mem0 eagerly creates an LLM even for reads; its validator only knows built-in providers.
+                provider = "mindroom-read-only"
+                LlmFactory.register_provider(provider, f"{__name__}.{_ReadOnlyMem0LLM.__name__}")
+                config_dict["llm"] = LlmConfig.model_construct(provider=provider)
             try:
                 return AsyncMemory.from_config(config_dict)
             except Exception as exc:
@@ -366,6 +392,29 @@ async def create_memory_instance(
                 raise embedder_request_error(exc, failure) from exc
 
     memory = await asyncio.to_thread(build_memory)
+    if needs_llm:
+        _configure_mem0_llm(memory, config)
+    embedder_provider = config.memory.embedder.provider
+    if embedder_provider == "openai":
+        # Mem0's own OpenAI embedder indexes response.data[0] without validation
+        # and can expose raw provider errors. Reuse MindRoom's strict boundary.
+        from mindroom.embeddings.factory import create_configured_embedder  # noqa: PLC0415
+
+        mem0_embedder = _Mem0StrictOpenAIEmbedder(create_configured_embedder(config, runtime_paths))
+    else:
+        mem0_embedder = memory.embedding_model
+    # Mem0's Ollama embedder fails through the Ollama SDK, and the embedders only Mem0 provides mostly use the OpenAI SDK;
+    # MindRoom's strict embedder raises typed errors itself.
+    classify = _ollama_embedder_error if embedder_provider == "ollama" else openai_embedder_error
+    cast("Any", memory).embedding_model = _Mem0Embedder(mem0_embedder, classify)
+    _hold_store_lock(memory.vector_store, store_lock)
+
+    logger.info("created_memory_instance", path=store_path)
+    return memory
+
+
+def _configure_mem0_llm(memory: AsyncMemory, config: Config) -> None:
+    memory_llm = config.memory.llm
     llm_config = memory.llm.config
     if (
         memory_llm is not None
@@ -385,20 +434,3 @@ async def create_memory_instance(
         client = cast("Any", memory.llm).client
         send_key_as_x_api_key(client, client.api_key)
     install_mem0_usage_capture(memory.llm, memory_llm.provider if memory_llm is not None else "ollama")
-    embedder_provider = config.memory.embedder.provider
-    if embedder_provider == "openai":
-        # Mem0's own OpenAI embedder indexes response.data[0] without validation
-        # and can expose raw provider errors. Reuse MindRoom's strict boundary.
-        from mindroom.embeddings.factory import create_configured_embedder  # noqa: PLC0415
-
-        mem0_embedder = _Mem0StrictOpenAIEmbedder(create_configured_embedder(config, runtime_paths))
-    else:
-        mem0_embedder = memory.embedding_model
-    # Mem0's Ollama embedder fails through the Ollama SDK, and the embedders only Mem0 provides mostly use the OpenAI SDK;
-    # MindRoom's strict embedder raises typed errors itself.
-    classify = _ollama_embedder_error if embedder_provider == "ollama" else openai_embedder_error
-    cast("Any", memory).embedding_model = _Mem0Embedder(mem0_embedder, classify)
-    _hold_store_lock(memory.vector_store, store_lock)
-
-    logger.info("created_memory_instance", path=store_path)
-    return memory

@@ -30,7 +30,7 @@ from mindroom.embeddings.errors import (
     describe_embedder_error,
     is_embedder_auth_failure_detail,
 )
-from mindroom.embeddings.factory import _PolicyGatedEmbedder, create_configured_embedder
+from mindroom.embeddings.factory import create_configured_embedder
 from mindroom.embeddings.health_state import reset_embedder_health_generation
 from mindroom.embeddings.openai_embedder import OpenAIEmbedder
 from tests.conftest import SETTLE_TIMEOUT_SECONDS
@@ -325,12 +325,10 @@ def test_factory_gives_the_openai_embedder_its_health_recorder(tmp_path: Path) -
     passed = create_configured_embedder(config, runtime_paths, health_recorder=retired)
     default = create_configured_embedder(config, runtime_paths)
 
-    assert isinstance(passed, _PolicyGatedEmbedder)
-    assert isinstance(passed.inner, OpenAIEmbedder)
-    assert isinstance(default, _PolicyGatedEmbedder)
-    assert isinstance(default.inner, OpenAIEmbedder)
-    assert passed.inner.health_recorder is retired
-    assert default.inner.health_recorder == capture_embedder_health_recorder()
+    assert isinstance(passed, OpenAIEmbedder)
+    assert isinstance(default, OpenAIEmbedder)
+    assert passed.health_recorder is retired
+    assert default.health_recorder == capture_embedder_health_recorder()
 
 
 def test_probe_bounds_openai_client_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

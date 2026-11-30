@@ -359,7 +359,6 @@ async def test_outer_deadline_cancellation_logs_both_judgment_and_retrieval() ->
             question_id="batch",
             threshold=0.3,
             kind="batch",
-            ai_policy=lambda: None,
         ),
         fits=lambda _request: True,
     )

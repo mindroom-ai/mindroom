@@ -1445,6 +1445,24 @@ class ReactiveTriggerStore:
             yield conn
 
 
+def active_triage_judgments(control_state_root: Path) -> dict[str, str | None] | None:
+    """Read active triage aliases without creating or migrating a database; None means unreadable."""
+    path = control_state_root / _DB_FILENAME
+    try:
+        if not path.is_file():
+            return {}
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0)) as conn:
+            rows = conn.execute(
+                "SELECT trigger_id, json_extract(spec_json, '$.triage.judgment') FROM reactive_triggers "
+                "WHERE enabled = 1 AND (expires_at IS NULL OR expires_at > ?) "
+                "AND json_type(spec_json, '$.triage') = 'object' ORDER BY trigger_id",
+                (time.time(),),
+            )
+            return dict(rows)
+    except (sqlite3.Error, OSError):
+        return None
+
+
 def _read_schema_version(conn: sqlite3.Connection) -> int | None:
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'").fetchone() is None:
         return None

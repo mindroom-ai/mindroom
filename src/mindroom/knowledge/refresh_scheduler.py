@@ -25,7 +25,7 @@ from mindroom.knowledge.registry import (
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Hashable
+    from collections.abc import Callable, Hashable
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -80,6 +80,7 @@ class KnowledgeRefreshScheduler:
     """Run at most one refresh per base, queue one more behind it, and bound concurrent refresh children."""
 
     max_concurrent_refreshes: int = _DEFAULT_MAX_CONCURRENT_REFRESHES
+    config_provider: Callable[[], Config] | None = None
     _tasks: dict[KnowledgeRefreshTarget, asyncio.Task[None]] = field(default_factory=dict, init=False)
     _pending: dict[KnowledgeRefreshTarget, _ScheduledRefresh] = field(default_factory=dict, init=False)
     _scheduled_at: dict[Hashable, float] = field(default_factory=dict, init=False)
@@ -217,7 +218,7 @@ class KnowledgeRefreshScheduler:
         # A tool call can schedule a refresh that outlives it, and a turn's contextvars hold its Agent and tools.
         context = Context()
         task = loop.create_task(
-            self._run_refresh(request),
+            self._run_refresh(target, request),
             name=f"knowledge_refresh:{target.base_id}",
             context=context,
         )
@@ -242,18 +243,21 @@ class KnowledgeRefreshScheduler:
         if pending_request is not None and not self._shutting_down:
             self._start_task(target, pending_request)
 
-    async def _run_refresh(self, request: _ScheduledRefresh) -> None:
+    async def _run_refresh(self, target: KnowledgeRefreshTarget, request: _ScheduledRefresh) -> None:
         from mindroom.knowledge.refresh_runner import refresh_knowledge_binding_in_subprocess  # noqa: PLC0415
 
         try:
             async with self._refresh_semaphore():
+                config = self._current_config(target, request)
                 result = await refresh_knowledge_binding_in_subprocess(
                     request.base_id,
-                    config=request.config,
+                    config=config,
                     runtime_paths=request.runtime_paths,
                     execution_identity=request.execution_identity,
                     force_reindex=request.force_reindex,
-                    health_recorder=request.health_recorder,
+                    health_recorder=(
+                        request.health_recorder if config is request.config else capture_embedder_health_recorder()
+                    ),
                 )
         except Exception as exc:
             answered = [waiter for waiter in request.waiters if not waiter.done()]
@@ -265,6 +269,22 @@ class KnowledgeRefreshScheduler:
         for waiter in request.waiters:
             if not waiter.done():
                 waiter.set_result(result)
+
+    def _current_config(self, target: KnowledgeRefreshTarget, request: _ScheduledRefresh) -> Config:
+        config = self.config_provider() if self.config_provider is not None else request.config
+        if config is request.config:
+            return config
+        if (overlay := request.config.runtime_knowledge_base_overlay(request.base_id)) is not None:
+            config = config.with_runtime_knowledge_base_overlay(request.base_id, overlay)
+        if target != resolve_refresh_target(
+            request.base_id,
+            config=config,
+            runtime_paths=request.runtime_paths,
+            execution_identity=request.execution_identity,
+        ):
+            msg = f"Knowledge binding for {request.base_id!r} changed while waiting to refresh"
+            raise ValueError(msg)
+        return config
 
     def _refresh_semaphore(self) -> asyncio.Semaphore:
         if self._refresh_slots is None:
@@ -280,7 +300,11 @@ def _cancel_waiters(request: _ScheduledRefresh) -> None:
 _runtime_scheduler: KnowledgeRefreshScheduler | None = None
 
 
-def runtime_refresh_scheduler(runtime_paths: RuntimePaths) -> KnowledgeRefreshScheduler:
+def runtime_refresh_scheduler(
+    runtime_paths: RuntimePaths,
+    *,
+    config_provider: Callable[[], Config] | None = None,
+) -> KnowledgeRefreshScheduler:
     """Return this process's one refresh scheduler, created with its runtime's refresh limit; a bad value raises.
 
     The bots, the API, and file memory all schedule through it, so one limit bounds every refresh child.
@@ -290,4 +314,6 @@ def runtime_refresh_scheduler(runtime_paths: RuntimePaths) -> KnowledgeRefreshSc
         _runtime_scheduler = KnowledgeRefreshScheduler(
             max_concurrent_refreshes=_max_concurrent_refreshes(runtime_paths),
         )
+    if config_provider is not None:
+        _runtime_scheduler.config_provider = config_provider
     return _runtime_scheduler

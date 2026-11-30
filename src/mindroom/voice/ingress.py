@@ -6,9 +6,9 @@ import asyncio
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid5
 
-from mindroom.ai_policy import AIPolicyError, log_ai_policy_blocked
+from mindroom.ai_policy import AIPolicyError
 from mindroom.coalescing.batch import PendingEvent, requester_coalescing_key
 from mindroom.coalescing.gate import ReadyPendingEvent
 from mindroom.coalescing.ingress_lanes import IngressRetryError
@@ -196,8 +196,8 @@ class VoiceIngress:
                 )
                 if lease is not None and may_be_for_me:
                     lease.release_delay_seconds = _VOICE_HANDOFF_GRACE_SECONDS
-        except AIPolicyError as error:
-            await self._notice_policy_block(voice_target, event.event_id, error)
+        except AIPolicyError:
+            await self._notice_policy_block(room, event, facts, voice_target)
             return None
         except IngressRetryError:
             raise
@@ -218,29 +218,32 @@ class VoiceIngress:
             if queued_notice_reservation is not None:
                 queued_notice_reservation.release()
 
-    async def _notice_policy_block(self, target: MessageTarget, event_id: str, error: AIPolicyError) -> None:
-        log_ai_policy_blocked(
-            site="voice_ingress",
-            purpose=error.purpose,
-            destination=error.destination,
-            error=error,
-            consequence="dropped",
-        )
+    async def _notice_policy_block(
+        self,
+        room: nio.MatrixRoom,
+        event: AudioMessageEvent,
+        facts: IngressFacts,
+        target: MessageTarget,
+    ) -> None:
         if send_refused(target.room_id):
             return
-        try:
-            journal = self.deps.runtime.orchestrator.event_journal_store()
-            # A send attempt owns this claim, so replay by the same bot cannot post it again.
-            claimant = str(uuid4())
-            if await journal.claim_room_event(target.room_id, event_id, "voice_policy_blocked", claimant) == claimant:
-                await self.deps.delivery_gateway.send_text(
-                    SendTextRequest(
-                        target=target,
-                        response_text="Audio wasn't processed because voice.stt is blocked by AI policy (speech).",
-                        skip_mentions=True,
-                        extra_content={"msgtype": "m.notice"},
-                        transaction_id=claimant,
-                    ),
-                )
-        except Exception:
-            self.deps.logger.exception("Could not post voice policy notice", event_id=event_id, room_id=target.room_id)
+        envelope = self.deps.resolver.build_envelope(event=event, facts=facts, target=target)
+        if self.deps.turn_policy.not_for_this_agent(room, event.source, target, envelope):
+            return
+        journal = self.deps.runtime.orchestrator.event_journal_store()
+        owner = self.deps.matrix_id.full_id
+        room_id, source_event_id = target.room_id, event.event_id
+        if await journal.claim_room_event(room_id, source_event_id, "voice_policy_blocked", owner) != owner:
+            return
+        notice_id = await self.deps.delivery_gateway.send_text(
+            SendTextRequest(
+                target=target,
+                response_text="Audio wasn't processed because voice.stt is blocked by AI policy (speech).",
+                skip_mentions=True,
+                extra_content={"msgtype": "m.notice"},
+                # A retry after a lost acknowledgement resends the same Matrix transaction.
+                transaction_id=str(uuid5(NAMESPACE_URL, f"mindroom-voice-policy-blocked:{room_id}:{source_event_id}")),
+            ),
+        )
+        if notice_id is None:
+            raise IngressRetryError

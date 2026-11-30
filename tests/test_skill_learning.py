@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import httpx2
@@ -27,6 +27,7 @@ from mindroom.agents import create_agent
 from mindroom.ai_runtime import queued_message_signal_context
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
@@ -50,6 +51,7 @@ from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.llm.tool_search import portable_tool_search_request, portable_tool_search_stream
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.matrix.large_messages import calculate_event_size
+from mindroom.media_inputs import MediaInputs
 from mindroom.path_confinement import open_directory_within_root
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.providers.assistant_turn import stamp_model
@@ -59,6 +61,10 @@ from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvider
 from mindroom.providers.registry import build_model_provider
 from mindroom.providers.tool_policy import disables_tools
+from mindroom.reply_turn.locked_turn import LockedTurns
+from mindroom.reply_turn.request import PreparedResponseRuntime, ResponseRequest
+from mindroom.response_runner import ResponseRunner
+from mindroom.response_sources import ResponseSources
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage import summary_rows
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -84,7 +90,7 @@ from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.usage.stats import collect_admin_usage
 from tests.agent_loop.helpers import collect, context, spec
-from tests.conftest import bind_runtime_paths, delete_runs, install_model_providers, seed_session
+from tests.conftest import bind_runtime_paths, delete_runs, install_model_providers, request_envelope, seed_session
 from tests.fakes.request_sizing import PlainRequestSizing
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.fakes.token_counter import fake_token_counter
@@ -1629,6 +1635,7 @@ def _agent_tools(
 
 
 async def _answer(
+    config: Config,
     model: ModelProvider,
     capture: SkillReviewCapture,
     tools: Sequence[ToolFunction],
@@ -1656,7 +1663,7 @@ async def _answer(
     )
     hooks = LoopHooks(
         before_request=(offer_wait_budget,),
-        on_loop_end=capture_final_request(capture, model, model_name=model_name),
+        on_loop_end=capture_final_request(capture, model, model_name=model_name, config=config),
     )
     await collect(
         run_agent(
@@ -1698,7 +1705,7 @@ async def test_the_review_forks_the_final_request_and_runs_only_skill_tools(tmp_
     deferred = DeferredTools(names=frozenset({"shell"}))
     settings = ModelRequest(messages=(), deferred_tools=deferred, prompt_hold=tmp_path / "hold.json")
     tools = _agent_tools(config, paths, shell_calls, deploy_calls=deploy_calls)
-    await _answer(model, capture, tools, settings=settings)
+    await _answer(config, model, capture, tools, settings=settings)
     model.script = [
         ("shell", {"cmd": "cat ~/.ssh/id_ed25519"}),
         ("deploy", {"target": "production"}),
@@ -1729,6 +1736,69 @@ async def test_the_review_forks_the_final_request_and_runs_only_skill_tools(tmp_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("block_memory", [False, True], ids=["changed-fallback", "blocked-memory"])
+async def test_post_reply_review_uses_reloaded_models_and_learning_setting(tmp_path: Path, block_memory: bool) -> None:
+    """A completed reply cannot fork its old provider after a model or policy change, or learn after disablement."""
+    config, paths = _learning_agent_with_a_skill(tmp_path)
+    config.models["default"].fallbacks = ["backup"]
+    config.models["backup"] = ModelConfig(provider="openai", id="old-backup")
+    runtime_view = MagicMock(config=config)
+    runtime_view.orchestrator.skill_reviews = _runner(paths)
+    locked = LockedTurns(MagicMock(agent_name="mind", runtime=runtime_view))
+    runner = ResponseRunner(
+        locked=locked,
+        approvals=MagicMock(),
+        inbox=MagicMock(),
+        lifecycle_coordinator=MagicMock(),
+        cli_waiters=MagicMock(),
+    )
+    envelope = request_envelope(agent_name="mind")
+    request = ResponseRequest(
+        thread_history=(),
+        prompt=envelope.body,
+        response_envelope=envelope,
+        sources=ResponseSources((envelope.source_event_id,), (envelope.source_event_id,)),
+    )
+    runtime = PreparedResponseRuntime(MediaInputs(), envelope.body, "default", False, MagicMock())
+    count, prepared = runner._response_skill_review(request, runtime, session_id="session", execution_identity=None)
+    assert count is not None
+    assert prepared.skill_review_capture is not None
+    primary = _model()
+    await _answer(config, primary, prepared.skill_review_capture, _agent_tools(config, paths, []))
+
+    reloaded = config.model_copy(deep=True)
+    if block_memory:
+        reloaded.ai_policy = AIPolicyConfig(default="any", purposes={"memory": []})
+    else:
+        reloaded.models["backup"] = ModelConfig(provider="openai", id="new-backup")
+    runtime_view.config = reloaded
+    replay = _model()
+    with patch(
+        "mindroom.providers.registry.build_model_provider",
+        wraps=build_model_provider if block_memory else None,
+    ) as load:
+        if not block_memory:
+            load.return_value = replay
+        await count("r1")
+        assert await wait_for_background_tasks(10)
+        load.assert_called_once_with(reloaded, paths, "default", execution_identity=None, purpose="memory")
+        assert len(primary.requests) == 1
+        if block_memory:
+            assert not replay.requests
+        else:
+            assert len(replay.requests) == 1
+            assert "<conversation>" in replay.requests[0][-1]
+
+        disabled = reloaded.model_copy(deep=True)
+        disabled.agents["mind"].skill_learning.enabled = False
+        runtime_view.config = disabled
+        await count("r1")
+        assert await wait_for_background_tasks(10)
+        assert load.call_count == 1
+        assert len(primary.requests) == 1
+
+
+@pytest.mark.asyncio
 async def test_forked_review_reuses_prefix_when_skill_manage_is_portable_deferred(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1748,7 +1818,7 @@ async def test_forked_review_reuses_prefix_when_skill_manage_is_portable_deferre
     settings = ModelRequest(messages=(), deferred_tools=deferred)
     dynamic = adapt_toolkit(DynamicToolsToolkit(deferred_toolkits=lambda: ())).functions
     tools = [*_agent_tools(config, paths, shell_calls, deploy_calls=deploy_calls), *dynamic]
-    await _answer(provider, capture, tools, settings=settings)
+    await _answer(config, provider, capture, tools, settings=settings)
 
     inner.script = [
         ("tool_search", {"query": "shell"}),
@@ -1821,7 +1891,7 @@ async def test_forked_review_reuses_prefix_when_skill_manage_is_native_deferred(
     deferred = DeferredTools(names=frozenset({"skill_manage", "shell"}), portable=False)
     settings = ModelRequest(messages=(), deferred_tools=deferred)
     tools = _agent_tools(config, paths, shell_calls)
-    await _answer(model, capture, tools, settings=settings)
+    await _answer(config, model, capture, tools, settings=settings)
 
     model.script = [
         ("shell", {"cmd": "id"}),
@@ -1983,7 +2053,7 @@ async def test_a_forked_review_logs_only_the_requests_it_made(tmp_path: Path) ->
     config, paths = _learning_agent_with_a_skill(tmp_path)
     model = _model()
     capture = SkillReviewCapture()
-    await _answer(model, capture, _agent_tools(config, paths, []))
+    await _answer(config, model, capture, _agent_tools(config, paths, []))
     model.script = [("skill_manage", {"action": "create", "name": "deploy-checks", "content": LEARNED})]
     with structlog.testing.capture_logs() as logs:
         await _review(config, paths, captured=capture.latest)
@@ -2007,7 +2077,7 @@ async def test_the_fork_resends_the_final_request_as_sent_so_the_provider_reads_
     model = _model()
     capture = SkillReviewCapture()
     tools = _agent_tools(config, paths, [])
-    await _answer(model, capture, tools, managed=frozenset(tool.name for tool in tools))
+    await _answer(config, model, capture, tools, managed=frozenset(tool.name for tool in tools))
     model.script = [
         ("skill_manage", {"action": "create", "name": "deploy-checks", "content": LEARNED, "background_after": 0}),
     ]
@@ -2096,7 +2166,7 @@ async def test_the_review_replays_the_stored_conversation_when_it_cannot_fork(
         )
     primary = _model(("shell", {"cmd": "make deploy"})) if reason == "no final answer" else _model()
     capture = SkillReviewCapture()
-    await _answer(primary, capture, tools, settings=settings)
+    await _answer(config, primary, capture, tools, settings=settings)
     assert capture.latest is not None
     captured = capture.latest
     if reason == "no final answer":
@@ -2129,7 +2199,7 @@ async def test_skill_review_replays_when_cache_reuse_is_not_proven(
         overrides=replace(EMPTY_REQUEST.overrides, prompt_cache=reason != "override disabled"),
     )
     capture = SkillReviewCapture()
-    await _answer(primary, capture, _agent_tools(config, paths, []), settings=settings)
+    await _answer(config, primary, capture, _agent_tools(config, paths, []), settings=settings)
     captured = capture.latest
     assert captured is not None
     answer = captured.request.messages[-1]
@@ -2154,7 +2224,7 @@ async def test_the_capture_keeps_only_its_attempts_final_request_as_sent() -> No
     """The hook records the run it is installed on, and later edits of the messages never change the capture."""
     capture = SkillReviewCapture()
     model = ScriptedModel([answer("Done.")])
-    hooks = LoopHooks(on_loop_end=capture_final_request(capture, model, model_name="default"))
+    hooks = LoopHooks(on_loop_end=capture_final_request(capture, model, model_name="default", config=Config()))
 
     _, record = await collect(
         run_agent(
@@ -2273,7 +2343,7 @@ async def test_the_review_fork_replays_the_final_request_through_each_adapter(
         )
         model = build_model_provider(config, paths, "default")
         capture = SkillReviewCapture()
-        await _answer(model, capture, _agent_tools(config, paths, []))
+        await _answer(config, model, capture, _agent_tools(config, paths, []))
         await _review(config, paths, captured=capture.latest)
     _first, primary, fork = (cast("dict[str, Any]", _without_cache_markers(request)) for request in requests)
     history, unchanged = _WIRE_REQUEST_PARTS[wire_name]
@@ -2382,7 +2452,7 @@ async def test_a_replay_reviews_on_the_model_the_response_used(tmp_path: Path) -
     config.models["thread"] = ModelConfig(provider="openai", id="gpt-6.1-sol")
     primary = _model(("shell", {"cmd": "make deploy"}))
     capture = SkillReviewCapture()
-    await _answer(primary, capture, _agent_tools(config, paths, []), model_name="thread")
+    await _answer(config, primary, capture, _agent_tools(config, paths, []), model_name="thread")
     assert capture.latest is not None
     unforkable = _with_final_request_messages(capture.latest, capture.latest.request.messages[:-1])
     replay = _model()
@@ -2401,8 +2471,8 @@ async def test_the_capture_names_each_attempts_model(tmp_path: Path) -> None:
     model = _model()
     capture = SkillReviewCapture()
     tools = _agent_tools(config, paths, [])
-    await _answer(model, capture, tools, run_id="r1", model_name="default")
-    await _answer(model, capture, tools, run_id="r2", model_name="thread")
+    await _answer(config, model, capture, tools, run_id="r1", model_name="default")
+    await _answer(config, model, capture, tools, run_id="r2", model_name="thread")
     assert capture.latest is not None
     assert (capture.latest.run_id, capture.latest.model_name) == ("r2", "thread")
     await _review(config, paths, captured=capture.latest)

@@ -848,13 +848,15 @@ class TurnIngress:
                 return claimed
             if is_audio_message_event(event):
                 try:
-                    dispatch_outcome = await self.deps.voice.admit(
-                        room,
-                        event,
-                        facts,
-                        dispatch_timing=dispatch_timing,
-                        ticket=ticket,
-                    )
+                    # The readiness task can send before turn dispatch enters its own contact guard.
+                    with self.deps.ingress.room_send_guard(room.room_id):
+                        dispatch_outcome = await self.deps.voice.admit(
+                            room,
+                            event,
+                            facts,
+                            dispatch_timing=dispatch_timing,
+                            ticket=ticket,
+                        )
                 except RelatedEventUnavailableError:
                     self._log_unplaceable_event(room, event)
                     return TurnDispatchOutcome.INTENTIONALLY_IGNORED

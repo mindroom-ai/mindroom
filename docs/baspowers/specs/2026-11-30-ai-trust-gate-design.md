@@ -1,8 +1,8 @@
 # Tagged AI Destinations & Outbound Policy Gate (PR 1 Design)
 
-**Date:** 2026-11-30  
-**Branch:** `feat/ai-trust-gate`  
-**Status:** Design resolved across Opus 5.5, Astra, and Neon (`xhigh`) — ready for confirmation before implementation planning  
+- **Date:** 2026-11-30
+- **Branch:** `feat/ai-trust-gate`
+- **Status:** Design resolved across Opus 5.5, Astra, and Neon (`xhigh`) — ready for confirmation before implementation planning
 **Target size:** ~670–830 net production LOC (~34–36 Python files + `tach.toml`), ~600–750 test LOC
 
 ## 1. Goal, Threat Model & Scope

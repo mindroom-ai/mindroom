@@ -264,7 +264,8 @@ async def prepare_voice_message(
     membership_index: AgentReplyMembershipIndex,
 ) -> _PreparedVoiceMessage | None:
     """Download/register audio and normalize it into a synthetic text event."""
-    require_stt_allowed(config)
+    if config.voice.enabled:
+        require_stt_allowed(config)
     normalized = await _normalize_voice_message(
         client,
         storage_path,
@@ -305,7 +306,8 @@ async def prepare_raw_voice_fallback_message(
     thread_id: str | None,
 ) -> _PreparedVoiceMessage:
     """Download/register audio and build a fallback text event without STT."""
-    require_stt_allowed(config)
+    if config.voice.enabled:
+        require_stt_allowed(config)
     attachment_id = None
     try:
         async with asyncio.timeout(_VOICE_NORMALIZATION_TOTAL_TIMEOUT_SECONDS):

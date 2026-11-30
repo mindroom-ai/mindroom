@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from threading import Lock
 from typing import TYPE_CHECKING
 
@@ -21,15 +20,14 @@ __all__ = [
     "check_tags_allowed",
     "check_tool_allowed",
     "is_model_allowed",
-    "log_ai_policy_blocked",
     "model_tags",
-    "require_model_allowed",
     "require_tags_allowed",
     "require_tool_allowed",
+    "reset_reported_blocks",
 ]
 
 logger = get_logger(__name__)
-_reported_blocks: OrderedDict[tuple[str, AIPurpose, str, tuple[int, int]], None] = OrderedDict()
+_reported_blocks: set[tuple[int, str, AIPurpose, str]] = set()
 _report_lock = Lock()
 
 
@@ -43,14 +41,12 @@ class AIPolicyError(RuntimeError):
         tags: Collection[str],
         accepted: frozenset[str],
         hint: str | None,
-        policy_fingerprint: tuple[int, int],
     ) -> None:
         self.purpose = purpose
         self.destination = destination
         self.destination_tags = tuple(sorted(tags))
         self.allowed_tags = tuple(sorted(accepted))
         self.hint = hint
-        self.policy_fingerprint = policy_fingerprint
         accepted_text = ", ".join(self.allowed_tags) or "none"
         message = f"{destination} is blocked for {purpose} (accepted tags: {accepted_text})."
         super().__init__(f"{message} {hint}" if hint else message)
@@ -77,8 +73,10 @@ def check_tags_allowed(
     destination: str,
     tags: Collection[str],
     scope_allowed: Collection[str] | None = None,
+    site: str | None = None,
+    consequence: str = "refused",
 ) -> AIPolicyError | None:
-    """Describe a denial without logging or raising it."""
+    """Describe a denial without raising it; report it only when a runtime site is supplied."""
     accepted = allowed_tags(policy, purpose, scope_allowed=scope_allowed)
     if accepted is None or not accepted.isdisjoint(tags):
         return None
@@ -91,8 +89,10 @@ def check_tags_allowed(
         and (omitted := sorted(set(policy.default).intersection(tags).difference(override)))
     ):
         hint = f"purposes.{purpose} replaces default; include '{omitted[0]}' to allow both"
-    fingerprint = (id(policy), 0 if policy is None else hash(policy.model_dump_json()))
-    return AIPolicyError(purpose, destination, tags, accepted, hint, fingerprint)
+    error = AIPolicyError(purpose, destination, tags, accepted, hint)
+    if site is not None:
+        _report_block(policy, error, site=site, consequence=consequence)
+    return error
 
 
 def require_tags_allowed(
@@ -112,14 +112,9 @@ def require_tags_allowed(
         destination=destination,
         tags=tags,
         scope_allowed=scope_allowed,
+        site=site or destination,
+        consequence=consequence,
     ):
-        log_ai_policy_blocked(
-            site=site or destination,
-            purpose=purpose,
-            destination=destination,
-            error=error,
-            consequence=consequence,
-        )
         raise error
 
 
@@ -141,24 +136,14 @@ def is_model_allowed(
     return accepted is None or not accepted.isdisjoint(model_tags(models, model_name))
 
 
-def require_model_allowed(
+def check_tool_allowed(
     policy: AIPolicyConfig | None,
-    models: Mapping[str, ModelConfig],
-    model_name: str,
+    tool_name: str,
     *,
-    purpose: AIPurpose,
-) -> None:
-    """Refuse to use a model that does not match the purpose's allowlist."""
-    require_tags_allowed(
-        policy,
-        purpose=purpose,
-        destination=f"models.{model_name}",
-        tags=model_tags(models, model_name),
-        site="model_provider",
-    )
-
-
-def check_tool_allowed(policy: AIPolicyConfig | None, tool_name: str, *, is_ai_service: bool) -> AIPolicyError | None:
+    is_ai_service: bool,
+    site: str | None = None,
+    consequence: str = "refused",
+) -> AIPolicyError | None:
     """Describe a denial for an AI-service toolkit; other tools are outside this policy."""
     if not is_ai_service or policy is None:
         return None
@@ -168,44 +153,39 @@ def check_tool_allowed(policy: AIPolicyConfig | None, tool_name: str, *, is_ai_s
         purpose="ai_tool",
         destination=f"tools.{name}",
         tags=policy.tool_tags.get(name, []),
+        site=site,
+        consequence=consequence,
     )
 
 
 def require_tool_allowed(policy: AIPolicyConfig | None, tool_name: str, *, is_ai_service: bool) -> None:
     """Refuse to use a disallowed AI-service toolkit."""
-    if error := check_tool_allowed(policy, tool_name, is_ai_service=is_ai_service):
-        log_ai_policy_blocked(
-            site="ai_tool",
-            purpose=error.purpose,
-            destination=error.destination,
-            error=error,
-            consequence="refused",
-        )
+    if error := check_tool_allowed(policy, tool_name, is_ai_service=is_ai_service, site="ai_tool"):
         raise error
 
 
-def log_ai_policy_blocked(
-    *,
-    site: str,
-    purpose: AIPurpose,
-    destination: str,
-    error: AIPolicyError,
-    consequence: str,
-) -> None:
+def _report_block(policy: AIPolicyConfig | None, error: AIPolicyError, *, site: str, consequence: str) -> None:
     """Report the block once per site, purpose, destination and policy revision."""
-    key = (site, purpose, destination, error.policy_fingerprint)
+    instance_id = 0 if policy is None else policy._policy_instance_id
+    key = (instance_id, site, error.purpose, error.destination)
     with _report_lock:
         if key in _reported_blocks:
             return
-        _reported_blocks[key] = None
-        if len(_reported_blocks) > 1024:
-            _reported_blocks.popitem(last=False)
+        if len(_reported_blocks) >= 1024:
+            _reported_blocks.pop()
+        _reported_blocks.add(key)
     logger.warning(
         "ai_policy_blocked",
         site=site,
-        purpose=purpose,
-        destination=destination,
+        purpose=error.purpose,
+        destination=error.destination,
         destination_tags=error.destination_tags,
         allowed_tags=error.allowed_tags,
         consequence=consequence,
     )
+
+
+def reset_reported_blocks() -> None:
+    """Forget prior block reports."""
+    with _report_lock:
+        _reported_blocks.clear()

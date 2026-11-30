@@ -574,8 +574,12 @@ class ResponseRunner:
         capture = SkillReviewCapture()
 
         async def count(run_id: str) -> None:
+            current = self.deps.runtime.config
+            agent = current.agents.get(agent_name)
+            if agent is None or not agent.skill_learning.enabled:
+                return
             await reviews.count(
-                config,
+                current,
                 agent_name=agent_name,
                 session_id=session_id,
                 identity=execution_identity,

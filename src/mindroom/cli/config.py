@@ -12,15 +12,13 @@ import shutil
 import subprocess
 import textwrap
 from dataclasses import dataclass, replace
-from pathlib import Path  # noqa: TC003
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import typer
 from rich.console import Console
 from rich.markup import escape
 from rich.syntax import Syntax
-from rich.table import Table
-from rich.text import Text
 
 from mindroom import constants
 from mindroom.atomic_file import atomic_write_bytes_at, existing_file_mode
@@ -959,7 +957,8 @@ def config_validate(
     if config.ai_policy is not None:
         from mindroom.ai_policy_audit import audit_ai_policy  # noqa: PLC0415
 
-        for level, finding in audit_ai_policy(config).findings():
+        report = audit_ai_policy(config, control_state_root=runtime_paths.control_state_root)
+        for level, finding in report["findings"]:
             print_literal("[yellow]Warning:[/yellow] " if level == "warning" else "[dim]Info:[/dim] ", finding)
 
     # Check for missing API keys based on configured providers
@@ -976,60 +975,62 @@ def config_ai_policy(
     """Audit configured AI destinations without contacting providers or reading credentials."""
     from mindroom.ai_policy_audit import audit_ai_policy  # noqa: PLC0415
     from mindroom.config.main import CONFIG_LOAD_USER_ERROR_TYPES, Config  # noqa: PLC0415
-    from mindroom.config.personal_agents import expand_personal_agents  # noqa: PLC0415
     from mindroom.config.yaml_includes import load_yaml_config_source  # noqa: PLC0415
 
     config_path = constants.find_config_path(
         process_env={"MINDROOM_CONFIG_PATH": str(path) if path else os.environ.get("MINDROOM_CONFIG_PATH", "")},
     )
+    # This command never reads the provider environment file. Respect explicit process path settings.
+    storage = os.environ.get("MINDROOM_STORAGE_PATH", "").strip()
+    state = os.environ.get(constants.CONTROL_STATE_PATH_ENV, "").strip()
+    control_state_root = (
+        (config_path.parent / Path(state).expanduser())
+        if state
+        else ((Path(storage).expanduser() if storage else config_path.parent / "mindroom_data") / "control_state")
+    )
     try:
         data, _ = load_yaml_config_source(config_path)
         # Authored config only: don't read a runtime roster, load plugins, or resolve provider settings.
         config = Config.model_validate(
-            expand_personal_agents(data, ()).data,
+            data,
             context={"suppress_deprecation_warnings": True},
         )
+        report = audit_ai_policy(config, control_state_root=control_state_root, blocked_only=blocked_only)
     except (*CONFIG_LOAD_USER_ERROR_TYPES, ValueError):
         _err_console.print("[red]Could not load the config source.[/red] Run `mindroom config validate` for details.")
         raise typer.Exit(1) from None
 
-    report = audit_ai_policy(config)
     if as_json:
-        print(json.dumps(report.to_dict(blocked_only=blocked_only), indent=2))
+        print(json.dumps(report, indent=2))
     else:
-        _print_ai_policy(report, blocked_only=blocked_only)
-    if strict and report.blocked_primary_count:
+        _print_ai_policy(report)
+    if strict and report["blocked_primary_count"]:
         raise typer.Exit(1)
 
 
-def _print_ai_policy(report: AIPolicyAuditReport, *, blocked_only: bool) -> None:
-    if not report.active:
+def _print_ai_policy(report: AIPolicyAuditReport) -> None:
+    if not report["active"]:
         console.print("[dim]ai_policy is not configured; all AI destinations are allowed.[/dim]")
-    for title, view in (("Accepted by purpose", report.by_purpose), ("Granted by tag", report.by_tag)):
+    for title, view in (("Accepted by purpose", report["by_purpose"]), ("Granted by tag", report["by_tag"])):
         console.print(f"[bold]{title}[/bold]")
         for key, values in view.items():
             print_literal("  ", f"{key}: {'any' if values == 'any' else ', '.join(values) or 'none'}")
-        if not view:
-            console.print("  none")
-    for warning in report.unused_tag_warnings():
-        print_literal("[yellow]Warning:[/yellow] ", warning)
-
-    columns = ("Site", "Purpose", "Destination", "Provider / Host", "Tags", "Accepted", "Verdict")
-    table = Table(*columns, title="Active AI destinations")
-    for entry in report.visible_entries(blocked_only=blocked_only):
-        accepted = entry.accepted if entry.accepted == "any" else ", ".join(entry.accepted) or "none"
-        for row in (entry, *entry.fallbacks):
-            site = "  ↳ fallback" if row is not entry and row.site == entry.site else row.site
-            verdict = f"{row.verdict}\n{row.hint}" if row.hint else row.verdict
-            target = f"{row.provider} / {row.host}"
-            tags = ", ".join(row.tags) or "—"
-            cells = (site, entry.purpose, row.destination, target, tags, accepted, verdict)
-            table.add_row(*(Text(cell) for cell in cells))
-    console.print(table)
+    console.print("[bold]Active AI destinations[/bold]")
+    for row in report["entries"]:
+        label = f"{row['site']} ({row['purpose']})"
+        if row["fallback_of"]:
+            label += " fallback"
+        tags = ", ".join(row["tags"]) or "none"
+        print_literal(
+            "  ",
+            f"{label}: {row['destination']} — {row['provider']} / {row['host']} [{tags}] {row['verdict']}",
+        )
+    for level, finding in report["findings"]:
+        print_literal("  ", f"{level}: {finding}")
     console.print("[bold]Ungoverned egress[/bold]")
     console.print("ai_policy covers MindRoom AI destinations; use egress_broker / OS firewalls for general egress.")
-    for item in report.ungoverned_egress:
-        print_literal("  ", f"{item.site} ({item.kind})")
+    for site, kind in report["ungoverned_egress"].items():
+        print_literal("  ", f"{site} ({kind})")
 
 
 @config_app.command("resolve", rich_help_panel="Inspect")

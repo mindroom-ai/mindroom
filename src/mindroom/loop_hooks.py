@@ -293,7 +293,7 @@ def _loop_hooks(
         ),
         on_usage_updated=turn.on_usage_updated,
         on_loop_end=(
-            capture_final_request(skill_review_capture, model, model_name=turn.model_name)
+            capture_final_request(skill_review_capture, model, model_name=turn.model_name, config=turn.config)
             if skill_review_capture is not None
             else None
         ),

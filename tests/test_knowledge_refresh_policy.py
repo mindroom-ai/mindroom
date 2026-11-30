@@ -16,8 +16,11 @@ import pytest
 
 import mindroom.knowledge.refresh_runner as refresh_runner_module
 import mindroom.knowledge.refresh_scheduler as refresh_scheduler_module
+from mindroom.ai_policy import AIPolicyError
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeGitConfig
 from mindroom.config.main import AgentConfig, Config
+from mindroom.embeddings.factory import create_configured_embedder
 from mindroom.knowledge import utils as knowledge_utils
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.index_metadata import Publication, RefreshStatus
@@ -26,6 +29,7 @@ from mindroom.knowledge.refresh_policy import (
     refresh_cooldown_key,
     refresh_trigger,
 )
+from mindroom.knowledge.refresh_runner import KnowledgeRefreshResult
 from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
 from mindroom.knowledge.registry import (
     PublishedIndexResolution,
@@ -40,7 +44,6 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.index_reader import PublishedIndexReader
-    from mindroom.knowledge.refresh_runner import KnowledgeRefreshResult
 
 _WALL_NOW = datetime(2026, 7, 1, 12, 0, 0, tzinfo=UTC)
 #: How long ago a test publication was published, unless a test says otherwise: long enough for any poll to be due.
@@ -300,6 +303,60 @@ def test_git_poll_interval_replaces_the_default_cooldown(tmp_path: Path) -> None
     )
     assert trigger is not None
     assert trigger.cooldown_seconds == 60.0
+
+
+@pytest.mark.asyncio
+async def test_queued_refreshes_use_published_policy_and_keep_runtime_overlay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A running refresh pins its config; the pending refresh and its slot's waiter both see the reload."""
+    original = published = _config(tmp_path)
+    paths = test_runtime_paths(tmp_path)
+    scheduler = KnowledgeRefreshScheduler(config_provider=lambda: published)
+    overlay = KnowledgeBaseConfig(path=str(tmp_path / "workspace"))
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def refresh(
+        base_id: str,
+        *,
+        config: Config,
+        runtime_paths: RuntimePaths,
+        **_kwargs: object,
+    ) -> KnowledgeRefreshResult:
+        if not started.is_set():
+            started.set()
+            await finish.wait()
+            assert config is original
+            return KnowledgeRefreshResult(0, False, KnowledgeAvailability.REFRESH_FAILED)
+        if base_id == "memory":
+            assert config.runtime_knowledge_base_overlay(base_id) is overlay
+        create_configured_embedder(config, runtime_paths)
+        pytest.fail("Queued refresh should have been denied before building an embedder")
+
+    monkeypatch.setattr(refresh_runner_module, "refresh_knowledge_binding_in_subprocess", refresh)
+    try:
+        scheduler.schedule_refresh("docs", config=original, runtime_paths=paths)
+        await asyncio.wait_for(started.wait(), timeout=5)
+        memory = asyncio.create_task(
+            scheduler.refresh_now(
+                "memory",
+                config=original.with_runtime_knowledge_base_overlay("memory", overlay),
+                runtime_paths=paths,
+            ),
+        )
+        docs = asyncio.create_task(scheduler.refresh_now("docs", config=original, runtime_paths=paths))
+        # Let the callers submit their requests and the new task wait on the occupied slot.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        published = original.model_copy(update={"ai_policy": AIPolicyConfig(default=[], purposes={})})
+        finish.set()
+        for result in await asyncio.wait_for(asyncio.gather(memory, docs, return_exceptions=True), timeout=5):
+            assert isinstance(result, AIPolicyError)
+            assert result.purpose == "embedding"
+    finally:
+        await scheduler.shutdown()
 
 
 @pytest.mark.asyncio

@@ -2,154 +2,46 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import urlparse
 
-from mindroom.ai_policy import allowed_tags, check_tags_allowed
+from mindroom.ai_policy import allowed_tags, check_tags_allowed, is_model_allowed
 from mindroom.config import judgment_resolution as judgments
+from mindroom.config.agent import AgentConfig
 from mindroom.config.ai_policy import AI_PURPOSES
-from mindroom.config.calls import CascadedCallProfile
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.knowledge import KnowledgeRerankerConfig
 from mindroom.config.models import fallback_order, split_model_reference
-from mindroom.config.resolution import cheap_model, memory_backend
 from mindroom.embeddings.embedder_health import semantic_embedder_configured
-from mindroom.tool_system.declarations import SetupType, is_ai_service_tool
+from mindroom.providers.names import provider_route
+from mindroom.reactive_triggers.store import active_triage_judgments
+from mindroom.tool_system.declarations import SetupType, ToolCategory, ToolFileAccess, is_ai_service_tool
 from mindroom.tool_system.registry import builtin_tool_registry
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from pathlib import Path
     from typing import Any
 
-    from mindroom.config.ai_policy import AIPurpose, AITagAllowlist
+    from mindroom.config.ai_policy import AIPurpose
     from mindroom.config.judgment import JudgmentConfig
     from mindroom.config.main import Config
-    from mindroom.config.models import CompactionConfig
+    from mindroom.config.models import CompactionConfig, ModelConfig
+    from mindroom.config.voice import SpeechServiceConfig
+    from mindroom.tool_system.declarations import ToolMetadata
 
-# Network tools that do not necessarily declare integration setup or execute code.
-_NETWORK_TOOLS = frozenset(
-    [
-        "airflow",
-        "arxiv",
-        "aws_lambda",
-        "baidusearch",
-        "browser",
-        "browser_mcp",
-        "crawl4ai",
-        "custom_api",
-        "duckduckgo",
-        "google_scholar",
-        "googlesearch",
-        "hackernews",
-        "matrix_api",
-        "matrix_message",
-        "matrix_room",
-        "matrix_user",
-        "newspaper4k",
-        "openbb",
-        "pubmed",
-        "reddit",
-        "searxng",
-        "spider",
-        "trafilatura",
-        "website",
-        "wikipedia",
-        "yfinance",
-        "youtube",
-    ],
-)
+
 type _Target = tuple[str, str, list[str], object]  # Destination, provider, tags, configured endpoint.
 
 
-@dataclass(frozen=True)
-class AIFallbackAuditEntry:
-    """One candidate in a site's fallback order."""
-
-    site: str
-    destination: str
-    provider: str
-    host: str
-    tags: list[str]
-    verdict: Literal["ALLOW", "BLOCK", "EXCLUDED", "UNREACHED"]
-    hint: str | None
-
-
-@dataclass(frozen=True)
-class AIAuditEntry(AIFallbackAuditEntry):
-    """A primary AI call site and its possible fallbacks."""
-
+class _Site(NamedTuple):
+    name: str
     purpose: AIPurpose
-    accepted: AITagAllowlist
-    fallbacks: tuple[AIFallbackAuditEntry, ...] = ()
+    target: str | _Target | None
+    safeguard: str | None = None
 
 
-@dataclass(frozen=True)
-class UngovernedEgressEntry:
-    """An external integration outside the AI allowlist."""
-
-    site: str
-    kind: str
-
-
-@dataclass(frozen=True)
-class AIPolicyAuditReport:
-    """Offline inventory, including policy diagnostics and general egress."""
-
-    active: bool
-    by_purpose: dict[AIPurpose, AITagAllowlist]
-    by_tag: dict[str, list[AIPurpose]]
-    unused_policy_tags: tuple[str, ...]
-    unused_destination_tags: tuple[str, ...]
-    entries: tuple[AIAuditEntry, ...]
-    ungoverned_egress: tuple[UngovernedEgressEntry, ...]
-
-    @property
-    def blocked_primary_count(self) -> int:
-        """Count denials of active primary destinations, not fallback candidates."""
-        return sum(entry.verdict == "BLOCK" for entry in self.entries)
-
-    @property
-    def degraded_fallback_count(self) -> int:
-        """Count denied fallback candidates of allowed primaries."""
-        return sum(fallback.verdict == "EXCLUDED" for entry in self.entries for fallback in entry.fallbacks)
-
-    def visible_entries(self, *, blocked_only: bool) -> Iterator[AIAuditEntry]:
-        """Keep blocked primary rows and excluded fallback rows when filtering."""
-        for entry in self.entries:
-            excluded = tuple(fallback for fallback in entry.fallbacks if fallback.verdict == "EXCLUDED")
-            if not blocked_only or entry.verdict == "BLOCK" or excluded:
-                yield replace(entry, fallbacks=excluded) if blocked_only else entry
-
-    def unused_tag_warnings(self) -> Iterator[str]:
-        """Describe mismatches between policy allowlists and configured destination tags."""
-        if self.unused_policy_tags:
-            yield f"ai_policy tags matching no configured destination: {', '.join(self.unused_policy_tags)}"
-        if self.unused_destination_tags:
-            yield f"Destination tags not referenced by ai_policy: {', '.join(self.unused_destination_tags)}"
-
-    def findings(self) -> Iterator[tuple[Literal["warning", "info"], str]]:
-        """Share non-blocking findings between the CLI and the runtime logger."""
-        for warning in self.unused_tag_warnings():
-            yield "warning", warning
-        for entry in self.entries:
-            if entry.verdict == "BLOCK":
-                hint = f" {entry.hint}" if entry.hint else ""
-                yield "warning", f"{entry.site}: {entry.destination} is blocked for {entry.purpose}.{hint}"
-            for fallback in entry.fallbacks:
-                if fallback.verdict == "EXCLUDED":
-                    hint = f" {fallback.hint}" if fallback.hint else ""
-                    yield (
-                        "info",
-                        f"{fallback.site}: fallback {fallback.destination} excluded for {entry.purpose}.{hint}",
-                    )
-
-    def to_dict(self, *, blocked_only: bool = False) -> dict[str, Any]:
-        """Return the JSON-serializable report. Filtering does not change its totals."""
-        return asdict(replace(self, entries=tuple(self.visible_entries(blocked_only=blocked_only)))) | {
-            "blocked_primary_count": self.blocked_primary_count,
-            "degraded_fallback_count": self.degraded_fallback_count,
-        }
+type AIPolicyAuditReport = dict[str, Any]  # JSON, shared directly by the CLI and startup warnings.
 
 
 def _host(value: object) -> str:
@@ -166,234 +58,288 @@ def _host(value: object) -> str:
     return f"{endpoint.scheme}://{authority}" + (f":{port}" if port is not None else "")
 
 
-class _Inventory:
-    def __init__(self, config: Config) -> None:
-        self.config = config
-        self.policy = config.ai_policy
-        self.entries: list[AIAuditEntry] = []
-        self.egress: list[UngovernedEgressEntry] = []
-        self.accepted: dict[AIPurpose, AITagAllowlist] = {
-            purpose: "any" if (tags := allowed_tags(self.policy, purpose)) is None else sorted(tags)
-            for purpose in AI_PURPOSES
-        }
-
-    def _candidate(self, site: str, purpose: AIPurpose, target: _Target) -> AIFallbackAuditEntry:
-        destination, provider, tags, host = target
-        error = check_tags_allowed(self.policy, purpose=purpose, destination=destination, tags=tags)
-        verdict: Literal["BLOCK", "ALLOW"] = "BLOCK" if error else "ALLOW"
-        hint = error.hint if error else None
-        return AIFallbackAuditEntry(site, destination, provider, _host(host), list(tags), verdict, hint)
-
-    def add(self, site: str, purpose: AIPurpose, target: _Target) -> None:
-        primary = self._candidate(site, purpose, target)
-        self.entries.append(AIAuditEntry(**vars(primary), purpose=purpose, accepted=self.accepted[purpose]))
-
-    def _model(self, site: str, purpose: AIPurpose, ref: str) -> AIFallbackAuditEntry:
-        model = self.config.models[ref]
-        settings = model.extra_kwargs or {}
-        client = settings.get("client_params") or {}
-        keys = ("azure_endpoint", "base_url", "host")
+def _model_host(model: ModelConfig) -> object:
+    settings = model.extra_kwargs or {}
+    client = settings.get("client_params")
+    client = client if isinstance(client, dict) else {}
+    route = provider_route(model.provider)
+    if route == "google":
         options = client.get("http_options")
-        option_host = options.get("base_url") if isinstance(options, dict) else None
-        endpoints = (client.get(key) or settings.get(key) for key in keys)
-        host = option_host or next((value for value in endpoints if value), model.host)
-        return self._candidate(site, purpose, (f"models.{ref}", model.provider, model.tags, host))
+        return (options.get("base_url") or options.get("baseUrl")) if isinstance(options, dict) else None
+    if route == "ollama":
+        return client.get("host") or model.host
+    if route in {"claude_code", "github_copilot", "synthetic"}:
+        return None
+    endpoint = (client.get("azure_endpoint") or settings.get("azure_endpoint")) if route == "azure" else None
+    return endpoint or client.get("base_url") or settings.get("base_url")
 
-    def _fallbacks(self, site: str, purpose: AIPurpose, ref: str) -> Iterator[AIFallbackAuditEntry]:
-        name, level = split_model_reference(ref)
-        for fallback in fallback_order(self.config.models, name):
-            inherited = f"{fallback}@{level}"
-            yield self._model(site, purpose, inherited if level and inherited in self.config.models else fallback)
 
-    def model(self, site: str, purpose: AIPurpose, ref: str | None, *, safeguard: str | None = None) -> None:
-        if ref is None or ref not in self.config.models:
-            return
-        primary = self._model(site, purpose, ref)
-        chain = list(self._fallbacks(site, purpose, ref))
-        if safeguard is not None:
-            fallback_site = f"{site.removesuffix('.model')}.fallback_model"
-            fallback = self._model(fallback_site, purpose, safeguard)
-            chain.append(fallback)
-            if fallback.verdict == "ALLOW":
-                chain.extend(self._fallbacks(fallback_site, purpose, safeguard))
-        if primary.verdict == "BLOCK":
-            fallbacks = tuple(replace(item, verdict="UNREACHED") for item in chain)
+def _fallbacks(config: Config, ref: str) -> Iterator[str]:
+    base, level = split_model_reference(ref)
+    for fallback in fallback_order(config.models, base):
+        inherited = f"{fallback}@{level}"
+        yield inherited if level and inherited in config.models else fallback
+
+
+def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any]]:
+    target = use.target
+    if target is None or (isinstance(target, str) and target not in config.models):
+        return
+
+    refs = [(use.name, target)]
+    if isinstance(target, str):
+        refs.extend((use.name, ref) for ref in _fallbacks(config, target))
+    if (backup := use.safeguard) is not None and backup in config.models:
+        site = f"{use.name.removesuffix('.model')}.fallback_model"
+        refs.append((site, backup))
+        if is_model_allowed(config.ai_policy, config.models, backup, purpose=use.purpose):
+            refs.extend((site, ref) for ref in _fallbacks(config, backup))
+    blocked = False
+    for i, (site, ref) in enumerate(refs):
+        if isinstance(ref, str):
+            model = config.models[ref]
+            dest, provider, tags, host = f"models.{ref}", model.provider, model.tags, _model_host(model)
         else:
-            fallbacks = tuple(replace(item, verdict="EXCLUDED") if item.verdict == "BLOCK" else item for item in chain)
-        entry = AIAuditEntry(**vars(primary), purpose=purpose, accepted=self.accepted[purpose], fallbacks=fallbacks)
-        self.entries.append(entry)
-
-    def judgment(self, site: str, judgment: JudgmentConfig | None) -> None:
-        if isinstance(judgment, LLMJudgmentConfig):
-            self.model(site, "judgment", judgment.model)
-        elif judgment is not None:
-            self.add(site, "judgment", (judgment.provider, judgment.provider, judgment.tags, None))
-
-    def compaction(self, site: str, settings: CompactionConfig, model: str | None = None) -> None:
-        if settings.enabled and (settings.model or settings.fallback_model):
-            self.model(f"{site}.model", "chat", settings.model or model, safeguard=settings.fallback_model)
-
-    def agents(self) -> None:
-        config = self.config
-        tools = builtin_tool_registry()
-        tool_tags = self.policy.tool_tags if self.policy else {}
-        for name, agent in config.agents.items():
-            site = f"agents.{name}"
-            resolved = config.resolve_agent(name)
-            self.model(site, "chat", agent.model)
-            self.model(f"{site}.cheap_model", "chat", cheap_model(config, name))
-            if agent.compaction is not None or (
-                config.defaults.compaction and config.defaults.compaction.model is None
-            ):
-                self.compaction(f"{site}.compaction", resolved.history_settings.compaction_config, agent.model)
-            if agent.skill_learning.enabled:
-                self.model(f"{site}.skill_learning.model", "memory", agent.skill_learning.model or agent.model)
-            self.agent_judgments(name, site)
-            # Resolved authored facts still contain toolkits the policy would remove at runtime.
-            for tool in dict.fromkeys((*resolved.tools.tool_names, *resolved.tools.injected)):
-                tool_site = f"{site}.tools.{tool}"
-                metadata = tools.get(tool)
-                if is_ai_service_tool(tool, metadata):
-                    self.add(tool_site, "ai_tool", (f"tools.{tool}", tool, tool_tags.get(tool, []), None))
-                elif metadata and (
-                    metadata.executes_code or metadata.setup_type != SetupType.NONE or tool in _NETWORK_TOOLS
-                ):
-                    self.egress.append(UngovernedEgressEntry(tool_site, "tool"))
-
-    def agent_judgments(self, name: str, site: str) -> None:
-        config = self.config
-        if settings := judgments.participation(config, name):
-            self.judgment(f"{site}.participation", judgments.participation_judgment(config, settings))
-        if mid_turn := judgments.mid_turn(config, name):
-            self.judgment(f"{site}.mid_turn", judgments.mid_turn_judgment(config, mid_turn))
-        if cold_cache := judgments.cold_cache(config, name):
-            self.judgment(f"{site}.cold_cache", judgments.cold_cache_judgment(config, *cold_cache))
-        self.judgment(f"{site}.contacts", judgments.contacts_judgment(config, name))
-
-    def memory(self) -> None:
-        config, memory = self.config, self.config.memory
-        graph = bool(config.knowledge_graph_agents())
-        if graph or semantic_embedder_configured(config):
-            embed = memory.embedder
-            target: _Target = (embed.config.model or embed.provider, embed.provider, embed.tags, embed.config.host)
-            self.add("memory.embedder", "embedding", target)
-        if memory.backend == "mem0" or any(memory_backend(config, name) == "mem0" for name in config.agents):
-            llm = memory.llm
-            target = ("ollama/default", "ollama", [], None)
-            if llm is not None:
-                host = llm.config.get(f"{llm.provider}_base_url")
-                if host is None and llm.provider == "ollama":
-                    host = llm.config.get("host")
-                model = llm.config.get("model")
-                label = model if isinstance(model, str) else "default"
-                target = (f"{llm.provider}/{label}", llm.provider, llm.tags, host)
-            self.add("memory.llm", "memory", target)
-        if memory.auto_flush.enabled and config.uses_file_memory():
-            self.model("memory.auto_flush.extractor.model", "memory", memory.auto_flush.extractor.model)
-        if graph:
-            self.model("knowledge_graph.model", "memory", config.knowledge_graph.model)
-        for name, base in config.knowledge_bases.items():
-            if base.mode == "semantic":
-                self.model(f"knowledge_bases.{name}.chunk_context_model", "memory", base.chunk_context_model)
-        if rerank := config.reranker:
-            name, host = (
-                (rerank.model, rerank.url) if isinstance(rerank, KnowledgeRerankerConfig) else (rerank.provider, None)
-            )
-            target = (name, rerank.provider, rerank.tags, host)
-            self.add("reranker", "rerank", target)
-
-    def voice(self) -> None:
-        voice, calls = self.config.voice, self.config.calls
-        if voice.enabled or voice.dictation_enabled or calls.transcripts.enabled:
-            stt = voice.stt
-            self.add("voice.stt", "speech", (stt.model, stt.provider, stt.tags, stt.host))
-        if voice.enabled:
-            self.model("voice.intelligence.model", "speech", voice.intelligence.model)
-        if calls.transcripts.enabled:
-            self.model("calls.transcripts.notes_model", "summary", calls.transcripts.notes_model)
-        profiles = (
-            {name: calls.resolve_agent_config(agent) for agent, name in calls.agents.items()} if calls.enabled else {}
-        )
-        for name, profile in profiles.items():
-            site = f"calls.profiles.{name}"
-            if profile.backend == "cascaded":
-                for field, service in (("stt", profile.stt), ("tts", profile.tts)):
-                    self.add(f"{site}.{field}", "speech", (service.model, service.provider, service.tags, service.host))
-                self.model(f"{site}.model", "chat", profile.model)
-            else:
-                self.add(site, "speech", (profile.model, "openai", profile.tags, None))
-                if profile.backend == "live":
-                    self.model(f"{site}.agent_model", "chat", profile.agent_model)
-
-    def report(self) -> AIPolicyAuditReport:
-        config, policy = self.config, self.policy
-        allowlists = (policy.default, *policy.purposes.values()) if policy else ()
-        referenced = {tag for tags in allowlists if tags != "any" for tag in tags}
-        configured = {tag for entry in self.entries for tag in entry.tags}
-        for destination in (
-            *config.models.values(),
-            *config.judgments.values(),
-            *config.calls.profiles.values(),
-            config.memory.embedder,
-            config.memory.llm,
-            config.reranker,
-            config.voice.stt,
-        ):
-            if isinstance(destination, CascadedCallProfile):
-                configured.update(destination.stt.tags, destination.tts.tags)
-            elif destination is not None and not isinstance(destination, LLMJudgmentConfig):
-                configured.update(destination.tags)
-        if policy:
-            configured.update(
-                tag for tool, tags in policy.tool_tags.items() if is_ai_service_tool(tool) for tag in tags
-            )
-        by_tag = {
-            tag: [p for p, tags in self.accepted.items() if tags == "any" or tag in tags]
-            for tag in sorted(configured | referenced)
+            dest, provider, tags, host = ref
+        error = check_tags_allowed(config.ai_policy, purpose=use.purpose, destination=dest, tags=tags)
+        verdict = "EXCLUDED" if i and error else "BLOCK" if error else "ALLOW"
+        yield {
+            "site": site,
+            "purpose": use.purpose,
+            "destination": dest,
+            "provider": provider,
+            "host": _host(host),
+            "tags": tags,
+            "verdict": "UNREACHED" if blocked else verdict,
+            "hint": error.hint if error else None,
+            "fallback_of": use.name if i else None,
         }
-        return AIPolicyAuditReport(
-            policy is not None,
-            self.accepted,
-            by_tag,
-            tuple(sorted(referenced - configured)),
-            tuple(sorted(configured - referenced)) if policy else (),
-            tuple(self.entries),
-            tuple(self.egress),
-        )
+        blocked |= verdict == "BLOCK"
 
 
-def audit_ai_policy(config: Config) -> AIPolicyAuditReport:
-    """Describe where a configuration can send AI requests, including with no policy enabled."""
-    audit = _Inventory(config)
-    audit.agents()
-    sections: tuple[tuple[str, AIPurpose, dict[str, str]], ...] = (
-        ("teams", "chat", {name: team.model for name, team in config.teams.items()}),
-        ("room_models", "chat", config.room_models),
-        ("room_thread_summary_models", "summary", config.room_thread_summary_models),
+def _judgment(site: str, judge: JudgmentConfig | None) -> _Site:
+    if judge is None:
+        return _Site(site, "judgment", None)
+    target = judge.model if isinstance(judge, LLMJudgmentConfig) else (judge.provider, judge.provider, judge.tags, None)
+    return _Site(site, "judgment", target)
+
+
+def _compaction(site: str, settings: CompactionConfig, model: str | None = None) -> _Site:
+    ref = (settings.model or model) if settings.enabled and (settings.model or settings.fallback_model) else None
+    return _Site(f"{site}.compaction.model", "chat", ref, settings.fallback_model)
+
+
+def _network_or_code(tool: ToolMetadata) -> bool:
+    # Room-bound MindRoom helpers are not external integrations; user code can send anything.
+    data = tool.category in {ToolCategory.RESEARCH, ToolCategory.ENTERTAINMENT}
+    productivity = tool.category == ToolCategory.PRODUCTIVITY and tool.file_access == ToolFileAccess.NONE
+    data |= productivity and bool(tool.dependencies and tool.config_fields)
+    connects = tool.setup_type != SetupType.NONE or any(f.type in {"url", "password"} for f in tool.config_fields or ())
+    return tool.executes_code or (not tool.requires_room_context and (data or connects))
+
+
+def _agent_sites(config: Config) -> Iterator[_Site | tuple[str, str]]:
+    tools = builtin_tool_registry()
+    tool_tags = config.ai_policy.tool_tags if config.ai_policy else {}
+    auto_flush = config.memory.auto_flush
+    for name, agent in config.agents.items():
+        site = name if name.startswith("personal_agents.") else f"agents.{name}"
+        resolved = config.resolve_agent(name)
+        yield _Site(site, "chat", agent.model)
+        yield _compaction(site, resolved.history_settings.compaction_config, agent.model)
+        if agent.skill_learning.enabled:
+            yield _Site(f"{site}.skill_learning.model", "memory", agent.skill_learning.model or agent.model)
+        if auto_flush.enabled and auto_flush.extractor.model is None and resolved.memory_backend == "file":
+            yield _Site(f"{site}.memory.auto_flush", "memory", agent.model)
+        cold_cache = judgments.cold_cache(config, name)
+        yield _Site(f"{site}.cheap_model", "chat", cold_cache[1] if cold_cache else None)
+        participation, mid_turn = judgments.participation(config, name), judgments.mid_turn(config, name)
+        for feature, judge in (
+            ("participation", judgments.participation_judgment(config, participation) if participation else None),
+            ("mid_turn", judgments.mid_turn_judgment(config, mid_turn) if mid_turn else None),
+            ("cold_cache", judgments.cold_cache_judgment(config, *cold_cache) if cold_cache else None),
+            ("contacts", judgments.contacts_judgment(config, name)),
+        ):
+            yield _judgment(f"{site}.{feature}", judge)
+        for tool in dict.fromkeys((*resolved.tools.tool_names, *resolved.tools.injected)):
+            tool_site = f"{site}.tools.{tool}"
+            metadata = tools.get(tool)
+            if is_ai_service_tool(tool, metadata):
+                yield _Site(tool_site, "ai_tool", (f"tools.{tool}", tool, tool_tags.get(tool, []), None))
+            elif metadata and _network_or_code(metadata):
+                yield tool_site, "tool"
+
+
+def _active_sites(config: Config, triage: dict[str, str | None]) -> Iterator[_Site | tuple[str, str]]:
+    yield from _agent_sites(config)
+    for name, team in config.teams.items():
+        yield _Site(f"teams.{name}", "chat", team.model)
+        yield _compaction(f"teams.{name}", config.resolve_scope(name).history_settings.compaction_config, team.model)
+    has_entities = bool(config.agents or config.teams)
+    for room, ref in config.room_models.items():
+        yield _Site(f"room_models.{room}", "chat", ref)
+        if has_entities:
+            yield _Site(f"room_models.{room}.routing", "routing", ref)
+    yield from (
+        _Site(f"room_thread_summary_models.{room}", "summary", ref)
+        for room, ref in config.room_thread_summary_models.items()
     )
-    for section, purpose, references in sections:
-        for name, ref in references.items():
-            audit.model(f"{section}.{name}", purpose, ref)
-    if config.agents or config.teams:
-        audit.model("router.model", "routing", config.router.model)
-        audit.judgment("router.judgment", judgments.router_judgment(config))
-    for name, judge in config.judgments.items():
-        audit.judgment(f"judgments.{name}", judge)
+    if has_entities:
+        yield _Site("router.model", "routing", config.router.model)
+        yield _judgment("router.judgment", judgments.router_judgment(config))
+    for trigger, alias in triage.items():
+        yield _judgment(f"reactive_triggers.{trigger}.triage", judgments.resolve_judgment(config, alias))
+    if config.defaults.thread_summary_model or has_entities:
+        yield _Site("defaults.thread_summary_model", "summary", config.defaults.thread_summary_model or "default")
+    rooms = (config.rooms.get(key) for key in config.managed_room_keys())
+    if any(room is None or not room.description.strip() for room in rooms):
+        yield _Site("topic_generator", "summary", "default")
+    if has_entities and (settings := config.defaults.compaction):
+        yield _compaction("defaults", settings)
     if config.budgets is not None:
-        audit.model("budgets.fallback_model", "chat", config.budgets.fallback_model)
-    audit.model("defaults.thread_summary_model", "summary", config.defaults.thread_summary_model)
-    if config.defaults.compaction is not None:
-        audit.compaction("defaults.compaction", config.defaults.compaction)
-    audit.memory()
-    audit.voice()
-    audit.egress.extend(
-        UngovernedEgressEntry(f"mcp_servers.{name}", "MCP server")
-        for name, mcp in config.mcp_servers.items()
-        if mcp.enabled
+        yield _Site("budgets.fallback_model", "chat", config.budgets.fallback_model)
+    yield from _memory_sites(config)
+    yield from _voice_sites(config)
+    yield from ((f"mcp_servers.{name}", "MCP server") for name, mcp in config.mcp_servers.items() if mcp.enabled)
+    yield from ((f"plugins[{i}]", "plugin (unresolved)") for i, plugin in enumerate(config.plugins) if plugin.enabled)
+
+
+def _memory_sites(config: Config) -> Iterator[_Site]:
+    memory = config.memory
+    backends = {agent.memory_backend or memory.backend for agent in config.agents.values()}
+    if memory.auto_flush.enabled and "file" in backends:
+        yield _Site("memory.auto_flush.extractor.model", "memory", memory.auto_flush.extractor.model)
+    graph = bool(config.knowledge_graph_agents())
+    if graph or semantic_embedder_configured(config):
+        embed = memory.embedder
+        host = embed.config.host if embed.provider in {"openai", "ollama"} else None
+        yield _Site("memory.embedder", "embedding", (embed.config.model, embed.provider, embed.tags, host))
+    if memory.backend == "mem0" or "mem0" in backends:
+        llm = memory.llm
+        if llm is None:
+            target: _Target = ("ollama/default", "ollama", [], None)
+        else:
+            host = llm.config.get(f"{llm.provider}_base_url")
+            alternate_host = {"ollama": "host", "openrouter": "openai_base_url"}.get(llm.provider)
+            if not host and alternate_host:
+                host = llm.config.get(alternate_host)
+            model = llm.config.get("model")
+            target = (f"{llm.provider}/{model if isinstance(model, str) else 'default'}", llm.provider, llm.tags, host)
+        yield _Site("memory.llm", "memory", target)
+    yield _Site("knowledge_graph.model", "memory", config.knowledge_graph.model if graph else None)
+    for name, base in config.knowledge_bases.items():
+        if base.mode == "semantic":
+            yield _Site(f"knowledge_bases.{name}.chunk_context_model", "memory", base.chunk_context_model)
+    if rerank := config.reranker:
+        model = rerank.model if isinstance(rerank, KnowledgeRerankerConfig) else rerank.provider
+        host = rerank.url if rerank.provider == "cohere" else None
+        yield _Site("reranker", "rerank", (model, rerank.provider, rerank.tags, host))
+
+
+def _speech(site: str, service: SpeechServiceConfig) -> _Site:
+    return _Site(site, "speech", (service.model, service.provider, service.tags, service.host))
+
+
+def _voice_sites(config: Config) -> Iterator[_Site]:
+    voice, calls = config.voice, config.calls
+    if voice.enabled or voice.dictation_enabled or calls.transcripts.enabled:
+        yield _speech("voice.stt", voice.stt)
+    if voice.enabled:
+        yield _Site("voice.intelligence.model", "speech", voice.intelligence.model)
+    if calls.transcripts.enabled:
+        yield _Site("calls.transcripts.notes_model", "summary", calls.transcripts.notes_model)
+    authored = config.authored_model_dump().get("calls", {}) if calls.enabled and config.personal_agents else {}
+    names = (*calls.agents.values(), *authored.get("agents", {}).values()) if calls.enabled else ()
+    for name in dict.fromkeys(names):
+        profile, site = calls.profiles[name], f"calls.profiles.{name}"
+        if profile.backend == "cascaded":
+            yield _speech(f"{site}.stt", profile.stt)
+            yield _speech(f"{site}.tts", profile.tts)
+            yield _Site(f"{site}.model", "chat", profile.model)
+        else:
+            yield _Site(site, "speech", (profile.model, "openai", profile.tags, None))
+            if profile.backend == "live":
+                yield _Site(f"{site}.agent_model", "chat", profile.agent_model)
+
+
+def _configured_tags(config: Config) -> set[str]:
+    destinations = (*config.models.values(), *config.judgments.values(), *config.calls.profiles.values())
+    tags = {tag for destination in destinations for tag in getattr(destination, "tags", ())}
+    for destination in (config.memory.embedder, config.memory.llm, config.reranker, config.voice.stt):
+        if destination is not None:
+            tags.update(destination.tags)
+    for profile in config.calls.profiles.values():
+        if profile.backend == "cascaded":
+            tags.update(profile.stt.tags, profile.tts.tags)
+    if config.ai_policy:
+        tags.update(
+            tag for tool, values in config.ai_policy.tool_tags.items() if is_ai_service_tool(tool) for tag in values
+        )
+    return tags
+
+
+def _with_templates(config: Config) -> Config:
+    if not config.personal_agents:
+        return config
+    agents = dict(config.agents)
+    for name, template in config.personal_agents.items():
+        site = f"personal_agents.{name}"
+        agents[f"{site}.agent"] = template.agent
+        base = template.agent.model_dump(exclude_unset=True)
+        for user, overrides in template.users.items():
+            agents[f"{site}.users[{user}]"] = AgentConfig.model_validate(base | overrides)
+    return config.model_copy(update={"agents": agents})
+
+
+def audit_ai_policy(
+    config: Config,
+    *,
+    control_state_root: Path | None = None,
+    blocked_only: bool = False,
+) -> AIPolicyAuditReport:
+    """Inventory active AI destinations, without provider or plugin initialization."""
+    policy = config.ai_policy
+    accepted = {p: "any" if (tags := allowed_tags(policy, p)) is None else sorted(tags) for p in AI_PURPOSES}
+    allowlists = (policy.default, *policy.purposes.values()) if policy else ()
+    referenced = {tag for tags in allowlists if tags != "any" for tag in tags}
+    configured = _configured_tags(config)
+    by_tag = {
+        tag: [p for p in accepted if accepted[p] == "any" or tag in accepted[p]]
+        for tag in sorted(configured | referenced)
+    }
+    triage = (
+        active_triage_judgments(control_state_root) if control_state_root and config.triggers.is_reactive_active else {}
     )
-    audit.egress.extend(
-        UngovernedEgressEntry(f"plugins[{index}]", "plugin")
-        for index, plugin in enumerate(config.plugins)
-        if plugin.enabled
-    )
-    return audit.report()
+    entries, egress, findings = [], {}, []
+    blocked = excluded = 0
+    if triage is None:
+        findings.append(("warning", "Could not read reactive trigger state; triage judgments were not audited."))
+    if unused := referenced - configured:
+        findings.append(("warning", f"ai_policy tags matching no configured destination: {', '.join(sorted(unused))}"))
+    if policy and (unused := configured - referenced):
+        findings.append(("warning", f"Destination tags not referenced by ai_policy: {', '.join(sorted(unused))}"))
+    for use in _active_sites(_with_templates(config), triage or {}):
+        if not isinstance(use, _Site):
+            site, kind = use
+            egress[site] = kind
+            continue
+        for row in _rows(config, use):
+            verdict, dest, hint = row["verdict"], row["destination"], row["hint"] or ""
+            if verdict == "BLOCK":
+                blocked += 1
+                findings.append(("warning", f"{row['site']}: {dest} is blocked for {use.purpose}. {hint}".rstrip()))
+            elif verdict == "EXCLUDED":
+                excluded += 1
+                findings.append(("info", f"{row['site']}: fallback {dest} excluded for {use.purpose}. {hint}".rstrip()))
+            if not blocked_only or verdict in {"BLOCK", "EXCLUDED"}:
+                entries.append(row)
+    return {
+        "active": policy is not None,
+        "by_purpose": accepted,
+        "by_tag": by_tag,
+        "entries": entries,
+        "ungoverned_egress": egress,
+        "findings": findings,
+        "blocked_primary_count": blocked,
+        "degraded_fallback_count": excluded,
+    }

@@ -19,6 +19,7 @@ from mindroom.ai_policy import (
     check_tool_allowed,
     model_tags,
     require_tags_allowed,
+    reset_reported_blocks,
 )
 from mindroom.ai_policy_audit import audit_ai_policy
 from mindroom.cli import config as config_cli
@@ -35,11 +36,26 @@ from mindroom.config.worker_projection import worker_config_data
 from mindroom.credentials.manager import CredentialsManager
 from mindroom.orchestration.config_warnings import warn_about_config_risks
 from mindroom.providers import registry
+from mindroom.reactive_triggers.models import (
+    ReactiveTriggerRecord,
+    RoomMessageSourceSpec,
+    TriageSpec,
+    TriggerTargetSpec,
+)
+from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.tool_system import plugins
 from tests.conftest import test_runtime_paths
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
+
+
+@pytest.fixture(autouse=True)
+def _reset_blocks() -> Iterator[None]:
+    reset_reported_blocks()
+    yield
+    reset_reported_blocks()
 
 
 @pytest.mark.parametrize(
@@ -137,17 +153,13 @@ def test_workflows_and_scope() -> None:
     assert check_tags_allowed(mixed, purpose="chat", destination="test", tags=["untrusted", "zdr"]) is None
 
 
-def test_replacement_hint_and_logging_reset_on_reload() -> None:
-    """Explain a replaced default and issue one log per loaded policy."""
-    old = AIPolicyConfig(default=["local"], purposes={"chat": ["zdr"]})
-    reloaded = old.model_copy(deep=True)
-    with capture_logs() as logs:
-        for policy in (old, old, reloaded):
-            with pytest.raises(AIPolicyError, match=r"purposes\.chat replaces default; include 'local'") as blocked:
-                require_tags_allowed(policy, purpose="chat", destination="test", tags=["local"])
+def test_replacement_hint_only_applies_to_replaced_default_tags() -> None:
+    """Explain a replaced default without suggesting that a narrower scope can be widened."""
+    policy = AIPolicyConfig(default=["local"], purposes={"chat": ["zdr"]})
+    with pytest.raises(AIPolicyError, match=r"purposes\.chat replaces default; include 'local'") as blocked:
+        require_tags_allowed(policy, purpose="chat", destination="test", tags=["local"])
     assert blocked.value.allowed_tags == ("zdr",)
-    assert [(event["event"], event["destination_tags"]) for event in logs] == [("ai_policy_blocked", ("local",))] * 2
-    scoped = check_tags_allowed(old, purpose="chat", destination="test", tags=["zdr"], scope_allowed=[])
+    scoped = check_tags_allowed(policy, purpose="chat", destination="test", tags=["zdr"], scope_allowed=[])
     assert scoped is not None
     assert scoped.hint is None
 
@@ -228,7 +240,7 @@ def mixed_trust() -> Config:
                     "contacts": {},
                     "knowledge_graph": True,
                     "skill_learning": {"enabled": True, "model": "onbox"},
-                    "tools": ["gemini", "openai", "shell", "browser"],
+                    "tools": ["gemini", "openai", "shell", "browser", "yfinance", "matrix_user"],
                 },
                 "other": {"display_name": "Other", "memory_backend": "file"},
                 "voice": {"display_name": "Voice"},
@@ -272,22 +284,24 @@ def mixed_trust() -> Config:
 def test_audit_mixed_trust(mixed_trust: Config) -> None:
     """Inventory active sources, inherited references and transitive fallback trust without any SDK settings."""
     report = audit_ai_policy(mixed_trust)
-    entries = {entry.site: entry for entry in report.entries}
-    assert report.active
-    assert report.by_purpose["chat"] == ["zdr"]
-    assert report.by_tag["zdr"] == ["chat", "judgment", "rerank"]
-    assert report.unused_policy_tags == ("phantom",)
-    assert report.unused_destination_tags == ("unclaimed",)
-    assert report.blocked_primary_count == 5
-    assert report.degraded_fallback_count > 0
-    assert {entry.site for entry in entries.values() if entry.verdict == "BLOCK"} == {
+    entries = {row["site"]: row for row in report["entries"] if row["fallback_of"] is None}
+    assert report["active"]
+    assert report["by_purpose"]["chat"] == ["zdr"]
+    assert report["by_tag"]["zdr"] == ["chat", "judgment", "rerank"]
+    assert ("warning", "ai_policy tags matching no configured destination: phantom") in report["findings"]
+    assert ("warning", "Destination tags not referenced by ai_policy: unclaimed") in report["findings"]
+    assert report["blocked_primary_count"] == 6
+    assert report["degraded_fallback_count"] > 0
+    assert {entry["site"] for entry in entries.values() if entry["verdict"] == "BLOCK"} == {
         "agents.mind.cheap_model",
+        "room_models.work.routing",
         "memory.llm",
         "calls.profiles.direct",
         "calls.profiles.live",
         "agents.mind.tools.openai",
     }
-    assert not any("calls.profiles.unused" in site for site in entries)
+    assert "calls.profiles.unused" not in entries
+    assert not any(site.startswith("judgments.") for site in entries)
     assert {
         "teams.helpers",
         "room_models.work",
@@ -295,8 +309,6 @@ def test_audit_mixed_trust(mixed_trust: Config) -> None:
         "budgets.fallback_model",
         "router.model",
         "router.judgment",
-        "judgments.default",
-        "judgments.probability",
         "agents.mind.participation",
         "agents.mind.mid_turn",
         "agents.mind.cold_cache",
@@ -317,27 +329,28 @@ def test_audit_mixed_trust(mixed_trust: Config) -> None:
         "calls.profiles.live.agent_model",
         "agents.mind.tools.gemini",
     } <= entries.keys()
-    assert entries["memory.llm"].destination == "ollama/default"
-    assert entries["memory.llm"].tags == []
-    assert entries["memory.embedder"].host == "http://embed.test"
-    assert entries["judgments.default"].destination == entries["agents.mind"].destination == "models.default@high"
-    first, second = entries["agents.mind"].fallbacks
-    assert (first.destination, first.tags, first.host, first.verdict) == (
+    assert entries["memory.llm"]["destination"] == "ollama/default"
+    assert entries["memory.llm"]["tags"] == []
+    assert entries["memory.embedder"]["host"] == "http://embed.test"
+    assert entries["router.judgment"]["destination"] == entries["agents.mind"]["destination"] == "models.default@high"
+    first, second = (row for row in report["entries"] if row["fallback_of"] == "agents.mind")
+    assert (first["destination"], first["tags"], first["host"], first["verdict"]) == (
         "models.onbox",
         ["local"],
         "http://127.0.0.1:11434",
         "EXCLUDED",
     )
-    assert (second.destination, second.verdict) == ("models.backup", "ALLOW")
-    assert first.hint == "purposes.chat replaces default; include 'local' to allow both"
+    assert (second["destination"], second["verdict"]) == ("models.backup", "ALLOW")
+    assert first["hint"] == "purposes.chat replaces default; include 'local' to allow both"
     assert "agents.mind.compaction.fallback_model" in {
-        item.site for item in entries["agents.mind.compaction.model"].fallbacks
+        row["site"] for row in report["entries"] if row["fallback_of"] == "agents.mind.compaction.model"
     }
-    assert {entry.site for entry in report.ungoverned_egress} == {
+    assert "unresolved" in report["ungoverned_egress"]["plugins[0]"]
+    assert report["ungoverned_egress"].keys() == {
         "mcp_servers.extra",
         "agents.mind.tools.shell",
         "agents.mind.tools.browser",
-        "agents.mind.tools.matrix_message",
+        "agents.mind.tools.yfinance",
         "plugins[0]",
     }
 
@@ -345,17 +358,16 @@ def test_audit_mixed_trust(mixed_trust: Config) -> None:
 def test_audit_off_is_secret_free(mixed_trust: Config) -> None:
     """Policy off still inventories destinations without rendering userinfo, paths, query parameters, or keys."""
     report = audit_ai_policy(mixed_trust.model_copy(update={"ai_policy": None}))
-    assert not report.active
-    assert report.unused_destination_tags == report.unused_policy_tags == ()
-    assert set(report.by_purpose.values()) == {"any"}
-    assert report.blocked_primary_count == report.degraded_fallback_count == 0
-    assert all(entry.verdict == "ALLOW" and entry.accepted == "any" for entry in report.entries)
-    assert all(fallback.verdict == "ALLOW" for entry in report.entries for fallback in entry.fallbacks)
-    entries = {entry.site: entry for entry in report.entries}
-    assert (entries["agents.mind"].provider, entries["agents.mind"].host) == ("openai", "https://host:8443")
-    assert entries["voice.stt"].host == "https://[2001:db8::1]:8443"
-    assert entries["memory.llm"].host == "<provider default>"
-    serialized = json.dumps(report.to_dict())
+    assert not report["active"]
+    assert report["findings"] == []
+    assert set(report["by_purpose"].values()) == {"any"}
+    assert report["blocked_primary_count"] == report["degraded_fallback_count"] == 0
+    assert all(entry["verdict"] == "ALLOW" for entry in report["entries"])
+    entries = {row["site"]: row for row in report["entries"] if row["fallback_of"] is None}
+    assert (entries["agents.mind"]["provider"], entries["agents.mind"]["host"]) == ("openai", "https://host:8443")
+    assert entries["voice.stt"]["host"] == "https://[2001:db8::1]:8443"
+    assert entries["memory.llm"]["host"] == "<provider default>"
+    serialized = json.dumps(report)
     for secret in (
         "secret",
         "user:",
@@ -381,12 +393,12 @@ def test_audit_reports_wildcards_and_dormant_tags(mixed_trust: Config) -> None:
     assert isinstance(dormant, RealtimeCallProfile)
     dormant.tags = ["dormant"]
     report = audit_ai_policy(config)
-    assert report.by_purpose["chat"] == ["dormant"]
-    assert report.by_tag["dormant"] == list(AI_PURPOSES)
-    assert report.by_tag["local"] == [purpose for purpose in AI_PURPOSES if purpose != "chat"]
-    assert report.unused_policy_tags == ()
-    assert report.unused_destination_tags == ("local", "unclaimed", "zdr")
-    assert all(entry.site != "calls.profiles.unused" for entry in report.entries)
+    assert report["by_purpose"]["chat"] == ["dormant"]
+    assert report["by_tag"]["dormant"] == list(AI_PURPOSES)
+    assert report["by_tag"]["local"] == [purpose for purpose in AI_PURPOSES if purpose != "chat"]
+    assert not any("matching no configured destination" in text for _, text in report["findings"])
+    assert ("warning", "Destination tags not referenced by ai_policy: local, unclaimed, zdr") in report["findings"]
+    assert all(entry["site"] != "calls.profiles.unused" for entry in report["entries"])
 
 
 def _audit_config_path(tmp_path: Path, *, primary_blocked: bool) -> Path:
@@ -407,6 +419,7 @@ def _audit_config_path(tmp_path: Path, *, primary_blocked: bool) -> Path:
                         "tools": ["shell"],
                     },
                 },
+                "defaults": {"thread_summary_model": "backup"},
                 "memory": "none",
             },
         ),
@@ -426,14 +439,17 @@ def test_ai_policy_cli(tmp_path: Path, primary_blocked: bool) -> None:
     report = json.loads(result.stdout)
     assert report["blocked_primary_count"] == int(primary_blocked)
     assert report["degraded_fallback_count"] == (1 if primary_blocked else 2)
-    assert report["ungoverned_egress"][0]["site"] == "agents.mind.tools.shell"
+    assert report["ungoverned_egress"]["agents.mind.tools.shell"] == "tool"
     assert {entry["site"] for entry in report["entries"]} == {"agents.mind", "router.model"}
-    assert {fallback["verdict"] for entry in report["entries"] for fallback in entry["fallbacks"]} == {"EXCLUDED"}
+    assert {row["verdict"] for row in report["entries"]} == ({"EXCLUDED", "BLOCK"} if primary_blocked else {"EXCLUDED"})
     if primary_blocked:
         full = runner.invoke(app, ["config", "ai-policy", "-p", str(path), "--json"])
         assert full.exit_code == 0, full.output
-        agent = next(entry for entry in json.loads(full.stdout)["entries"] if entry["site"] == "agents.mind")
-        assert [fallback["verdict"] for fallback in agent["fallbacks"]] == ["UNREACHED"]
+        assert [
+            row["verdict"] for row in json.loads(full.stdout)["entries"] if row["fallback_of"] == "agents.mind"
+        ] == [
+            "UNREACHED",
+        ]
     result = runner.invoke(app, args, terminal_width=160)
     assert result.exit_code == int(primary_blocked), result.output
     for label in ("Accepted by purpose", "Granted by tag", "Ungoverned egress", "egress_broker", "EXCLUDED"):
@@ -466,7 +482,7 @@ def test_cli_audit_is_offline(
     assert result.exit_code == 0, result.output
     report = json.loads(result.stdout)
     assert report["active"] is policy_enabled
-    assert report["blocked_primary_count"] == (5 if policy_enabled else 0)
+    assert report["blocked_primary_count"] == (6 if policy_enabled else 0)
     assert report["entries"]
 
 
@@ -486,3 +502,134 @@ def test_audit_validate_and_startup_warn_without_rejecting(tmp_path: Path) -> No
         assert text in warning
     assert "excluded" not in warning
     assert "router.model: fallback models.cloud excluded" in info
+
+
+def test_audit_openai_only_reports_endpoints_its_builder_uses() -> None:
+    """ModelConfig.host is not a base URL for the OpenAI-family model builder."""
+    config = Config.model_validate(
+        {
+            "models": {
+                "default": {"provider": "openai", "id": "test", "host": "http://never-used.test:8765"},
+                "top": {"provider": "openai", "id": "test", "extra_kwargs": {"base_url": "https://top.test/v1"}},
+                "nested": {
+                    "provider": "openai",
+                    "id": "test",
+                    "extra_kwargs": {
+                        "base_url": "https://top.test/v1",
+                        "client_params": {"base_url": "https://nested.test/v1"},
+                    },
+                },
+            },
+            "agents": {name: {"display_name": name, "model": name} for name in ("default", "top", "nested")},
+        },
+    )
+    hosts = {row["site"]: row["host"] for row in audit_ai_policy(config)["entries"]}
+    assert hosts["agents.default"] == "<provider default>"
+    assert hosts["agents.top"] == "https://top.test"
+    assert hosts["agents.nested"] == "https://nested.test"
+
+
+def test_strict_includes_implicit_active_helpers_and_authored_personal_agents(tmp_path: Path) -> None:
+    """Allowed chat alone must not hide blocked helpers, a team's own compaction or an empty roster's template."""
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "ai_policy": {"default": ["chat"], "purposes": {"summary": ["private"], "memory": ["private"]}},
+                "models": {
+                    "default": {"provider": "ollama", "id": "test", "tags": ["chat"], "context_window": 100_000},
+                    "author": {"provider": "ollama", "id": "test", "tags": ["chat"], "context_window": 100_000},
+                    "external": {"provider": "openai", "id": "test", "context_window": 100_000},
+                },
+                "agents": {
+                    "mind": {
+                        "display_name": "Mind",
+                        "model": "author",
+                        "cheap_model": "external",
+                        "cold_cache": {"enabled": False},
+                    },
+                },
+                "teams": {
+                    "helpers": {
+                        "display_name": "Helpers",
+                        "role": "Help",
+                        "agents": ["mind"],
+                        "compaction": {"model": "external"},
+                    },
+                },
+                "personal_agents": {
+                    "pet": {
+                        "agent": {"display_name": "Pet", "model": "external", "memory_backend": "none"},
+                        "users": {"@alice:example.org": {"model": "default"}},
+                    },
+                },
+                "rooms": {"work": {}},
+                "memory": {"backend": "file", "search": {"mode": "keyword"}, "auto_flush": {"enabled": True}},
+            },
+        ),
+        encoding="utf-8",
+    )
+    result = CliRunner().invoke(app, ["config", "ai-policy", "-p", str(path), "--strict", "--json"])
+    assert result.exit_code == 1, result.output
+    entries = {entry["site"]: entry for entry in json.loads(result.stdout)["entries"]}
+    assert {site for site, entry in entries.items() if entry["verdict"] == "BLOCK"} == {
+        "defaults.thread_summary_model",
+        "topic_generator",
+        "agents.mind.memory.auto_flush",
+        "teams.helpers.compaction.model",
+        "personal_agents.pet.agent",
+    }
+    assert "agents.mind.cheap_model" not in entries
+    assert entries["agents.mind.memory.auto_flush"]["destination"] == "models.author"
+    assert entries["defaults.thread_summary_model"]["destination"] == "models.default"
+    assert entries["personal_agents.pet.users[@alice:example.org]"]["verdict"] == "ALLOW"
+
+
+def test_strict_only_counts_judgments_used_by_persisted_active_triage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A catalog-only judgment grants tag inventory, but a real active rule makes it a strict audit site."""
+    path = tmp_path / "config.yaml"
+    paths = test_runtime_paths(tmp_path)
+    assert paths.control_state_root is not None
+    monkeypatch.setenv("MINDROOM_CONTROL_STATE_PATH", str(paths.control_state_root))
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "ai_policy": {"default": ["local", "external"], "purposes": {"judgment": []}},
+                "models": {"default": {"provider": "ollama", "id": "test", "tags": ["local"]}},
+                "agents": {"mind": {"display_name": "Mind"}},
+                "judgments": {"cheap": {"provider": "typesafe", "tags": ["external"]}},
+                "memory": "none",
+            },
+        ),
+        encoding="utf-8",
+    )
+    args = ["config", "ai-policy", "-p", str(path), "--strict", "--json"]
+    runner = CliRunner()
+    before = runner.invoke(app, args)
+    assert before.exit_code == 0, before.output
+    before_report = json.loads(before.stdout)
+    assert "external" in before_report["by_tag"]
+    assert not any("matching no configured destination" in text for _, text in before_report["findings"])
+    assert not paths.control_state_root.exists()
+
+    store = ReactiveTriggerStore(paths)
+    room = "!test:example.org"
+    rule = ReactiveTriggerRecord(
+        trigger_id="watch",
+        owner_user_id="@test:example.org",
+        created_at=1,
+        updated_at=1,
+        source=RoomMessageSourceSpec(room_id=room),
+        target=TriggerTargetSpec(agent="mind", room_id=room, prompt="Check the watch"),
+        triage=TriageSpec(instructions="Check the condition", judgment="cheap"),
+    )
+    store.create_trigger(rule)
+    after = runner.invoke(app, args)
+    assert after.exit_code == 1, after.output
+    blocked = [e for e in json.loads(after.stdout)["entries"] if e["verdict"] == "BLOCK"]
+    assert [(e["site"], e["purpose"], e["provider"]) for e in blocked] == [
+        ("reactive_triggers.watch.triage", "judgment", "typesafe"),
+    ]

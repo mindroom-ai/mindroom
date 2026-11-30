@@ -90,14 +90,14 @@ class VoiceReadiness:
         try:
             checkpoint = await self.prepared_source(event.event_id)
             if checkpoint is not None:
-                content = checkpoint.to_content()
-                if content.get(VOICE_RAW_AUDIO_FALLBACK_KEY) is True:
-                    require_stt_allowed(self.normalizer.deps.runtime.config)
+                config = self.normalizer.deps.runtime.config
+                if config.voice.enabled:
+                    require_stt_allowed(config)
                 prepared_event = PreparedIngress(
                     sender=event.sender,
                     event_id=event.event_id,
                     body=checkpoint.body,
-                    source={**event.source, "content": content},
+                    source=event.source,
                     server_timestamp=event.server_timestamp,
                     payload_trusted=True,
                 )

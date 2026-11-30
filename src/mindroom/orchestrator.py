@@ -388,7 +388,10 @@ class _MultiAgentOrchestrator:
             memberships=self.agent_reply_memberships,
             hook_bindings=self.service_hook_bindings,
         )
-        self._knowledge_refresh_scheduler = runtime_refresh_scheduler(self.runtime_paths)
+        self._knowledge_refresh_scheduler = runtime_refresh_scheduler(
+            self.runtime_paths,
+            config_provider=lambda: self.config,
+        )
         self._knowledge_source_watcher = KnowledgeSourceWatcher(self._knowledge_refresh_scheduler, self.runtime_paths)
         self.agent_reply_membership_sync = AgentReplyMembershipSync(
             self.agent_reply_memberships,

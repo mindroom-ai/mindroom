@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import LoopEndHook, LoopState
+    from mindroom.config.main import Config
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.tool_system.tool_function import ToolFunction
 
@@ -27,6 +28,7 @@ class CapturedRequest:
 
     model: ModelProvider
     model_name: str
+    config: Config
     run_id: str
     request: ModelRequest
     functions: tuple[ToolFunction, ...]
@@ -44,6 +46,7 @@ def capture_final_request(
     model: ModelProvider,
     *,
     model_name: str,
+    config: Config,
 ) -> LoopEndHook:
     """Return the loop-end hook that records one primary attempt's final request for the skill review.
 
@@ -59,6 +62,7 @@ def capture_final_request(
         capture.latest = CapturedRequest(
             model=model,
             model_name=model_name,
+            config=config,
             run_id=state.run.run_id,
             request=replace(request, messages=messages),
             functions=tuple(state.offered.functions.values()),
