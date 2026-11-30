@@ -21,7 +21,7 @@ _WEBSOCKET_TO_HTTP_SCHEME = {
     "wss": "https",
 }
 _WS_BLOCKED_CLOSE_CODE = 1008
-_WS_BLOCKED_CLOSE_REASON = "Private network destination blocked"
+_WS_BLOCKED_CLOSE_REASON = "Destination blocked"
 # A page can open many connections to hostnames whose nameservers never answer. Browser lookups therefore
 # run on their own threads, so they cannot exhaust the default executor the rest of the runtime shares, and each
 # destination relay holds at most a few of them at once.
@@ -105,7 +105,7 @@ async def continue_or_abort_browser_fetch(
     event loop via ``_BROWSER_DNS_EXECUTOR``.
     """
     try:
-        if resolve_hostnames and not allow_private_networks:
+        if resolve_hostnames:
             await run_browser_dns_lookup(
                 validate_browser_fetch_url,
                 route.request.url,

@@ -1272,8 +1272,9 @@ class BrowserTools(Toolkit):
                 for value in (compact, input_ref, interactive, limit, mode, refs, snapshot_format, timeout_ms)
             )
         )
+        probe_stable = needs_stable or (action == "snapshot" and interactive is False)
         # Validate arguments and URLs before any Matrix round trip (including capability probes).
-        precheck_stable = True if needs_stable else known_stable
+        precheck_stable = True if probe_stable else known_stable
         parameters = await run_browser_tool_url_check(
             _desktop_browser_parameters,
             action,
@@ -1302,7 +1303,7 @@ class BrowserTools(Toolkit):
             request=request,
             allow_private_networks=self._allow_private_networks,
         )
-        if needs_stable:
+        if probe_stable:
             known_stable = await self._ensure_desktop_stable_targeting(
                 cached_entry=cached_entry,
                 context_client=context.client,
@@ -1312,7 +1313,7 @@ class BrowserTools(Toolkit):
                 agent_name=agent_name,
             )
             if known_stable is False:
-                _desktop_browser_parameters(
+                parameters = _desktop_browser_parameters(
                     action,
                     stable_targeting=False,
                     target_url=target_url,

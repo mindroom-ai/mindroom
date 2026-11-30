@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import shutil
 import socket
 import stat
 import sys
+from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -554,7 +557,7 @@ async def test_cdp_mode_attaches_existing_tabs_preserves_ids_and_does_not_disrup
         connect_to_server=Mock(),
     )
     await owned_page.ws_routes[0][1](owned_ws_route)
-    owned_ws_route.close.assert_awaited_once_with(code=1008, reason="Private network destination blocked")
+    owned_ws_route.close.assert_awaited_once_with(code=1008, reason="Destination blocked")
     owned_ws_route.connect_to_server.assert_not_called()
 
     # Popups opened by a bridge-owned tab inherit ownership, dialog handling, and private-network HTTP + WS guards.
@@ -577,7 +580,7 @@ async def test_cdp_mode_attaches_existing_tabs_preserves_ids_and_does_not_disrup
         connect_to_server=Mock(),
     )
     await popup_page.ws_routes[0][1](popup_ws_route)
-    popup_ws_route.close.assert_awaited_once_with(code=1008, reason="Private network destination blocked")
+    popup_ws_route.close.assert_awaited_once_with(code=1008, reason="Destination blocked")
     popup_ws_route.connect_to_server.assert_not_called()
     owned_dialog = SimpleNamespace(accept=AsyncMock(), dismiss=AsyncMock())
     owned_page.emit("dialog", owned_dialog)
@@ -1088,27 +1091,36 @@ def test_friendly_sandbox_error_message_guides_user() -> None:
     assert "cdp" in msg
 
 
-@pytest.mark.asyncio
-async def test_fetch_guard_dns_and_websocket_private_network_enforcement(
+def _patch_fake_dns(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """DNS-resolved private HTTP fetches and private WebSocket routes are blocked while public ones proceed."""
+    mapping: dict[str, str],
+) -> list[str]:
     original_getaddrinfo = socket.getaddrinfo
     dns_queries: list[str] = []
 
     def fake_getaddrinfo(host: str, port: object, *args: object, **kwargs: object) -> list[Any]:
         dns_queries.append(host)
-        mapping = {
-            "public.example.test": "93.184.216.34",
-            "private-loopback.example.test": "127.0.0.1",
-            "private-lan.example.test": "10.0.0.5",
-        }
         if host in mapping:
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (mapping[host], int(port or 80)))]
         return original_getaddrinfo(host, port, *args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    return dns_queries
+
+
+@pytest.mark.asyncio
+async def test_fetch_guard_dns_and_websocket_private_network_enforcement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DNS-resolved private HTTP fetches and private WebSocket routes are blocked while public ones proceed."""
+    dns_queries = _patch_fake_dns(
+        monkeypatch,
+        {
+            "public.example.test": "93.184.216.34",
+            "private-loopback.example.test": "127.0.0.1",
+            "private-lan.example.test": "10.0.0.5",
+        },
+    )
 
     # HTTP route guard with resolve_hostnames=True blocks hostnames resolving to loopback or private IPs.
     for blocked_url in (
@@ -1177,7 +1189,7 @@ async def test_fetch_guard_dns_and_websocket_private_network_enforcement(
     ):
         ws_route = SimpleNamespace(url=blocked_ws, close=AsyncMock(), connect_to_server=Mock())
         await continue_or_abort_browser_websocket(ws_route, allow_private_networks=False, resolve_hostnames=True)  # type: ignore[arg-type]
-        ws_route.close.assert_awaited_once_with(code=1008, reason="Private network destination blocked")
+        ws_route.close.assert_awaited_once_with(code=1008, reason="Destination blocked")
         ws_route.connect_to_server.assert_not_called()
 
     allowed_public_ws = SimpleNamespace(
@@ -1189,16 +1201,66 @@ async def test_fetch_guard_dns_and_websocket_private_network_enforcement(
     allowed_public_ws.connect_to_server.assert_called_once_with()
     allowed_public_ws.close.assert_not_awaited()
 
-    allowed_private_ws = SimpleNamespace(
-        url="ws://127.0.0.1:9000/dev",
-        close=AsyncMock(),
-        connect_to_server=Mock(),
-    )
-    await continue_or_abort_browser_websocket(allowed_private_ws, allow_private_networks=True, resolve_hostnames=True)  # type: ignore[arg-type]
-    allowed_private_ws.connect_to_server.assert_called_once_with()
-    allowed_private_ws.close.assert_not_awaited()
 
-    # CDP mode with allow_private_networks=True does not install a WebSocket route on bridge-owned pages.
+@pytest.mark.asyncio
+async def test_fetch_guard_permissive_mode_blocks_metadata_and_link_local(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Permissive CDP mode allows ordinary private/loopback traffic while still blocking metadata and link-local."""
+    _patch_fake_dns(
+        monkeypatch,
+        {
+            "private-loopback.example.test": "127.0.0.1",
+            "private-lan.example.test": "10.0.0.5",
+            "metadata-alias.example.test": "169.254.169.254",
+            "link-local.example.test": "169.254.10.20",
+        },
+    )
+    for allowed_url in (
+        "http://127.0.0.1:3000/local",
+        "http://private-loopback.example.test/api",
+        "https://private-lan.example.test/api",
+    ):
+        route = SimpleNamespace(request=SimpleNamespace(url=allowed_url), abort=AsyncMock(), continue_=AsyncMock())
+        await continue_or_abort_browser_fetch(route, allow_private_networks=True, resolve_hostnames=True)  # type: ignore[arg-type]
+        route.continue_.assert_awaited_once()
+        route.abort.assert_not_awaited()
+
+    for blocked_metadata_url in (
+        "http://169.254.169.254/latest/meta-data",
+        "http://metadata-alias.example.test/latest",
+        "http://link-local.example.test/probe",
+    ):
+        route = SimpleNamespace(
+            request=SimpleNamespace(url=blocked_metadata_url),
+            abort=AsyncMock(),
+            continue_=AsyncMock(),
+        )
+        await continue_or_abort_browser_fetch(route, allow_private_networks=True, resolve_hostnames=True)  # type: ignore[arg-type]
+        route.abort.assert_awaited_once_with("blockedbyclient")
+        route.continue_.assert_not_awaited()
+
+    for allowed_ws in (
+        "ws://127.0.0.1:9000/dev",
+        "ws://private-lan.example.test/dev",
+    ):
+        ws_route = SimpleNamespace(url=allowed_ws, close=AsyncMock(), connect_to_server=Mock())
+        await continue_or_abort_browser_websocket(ws_route, allow_private_networks=True, resolve_hostnames=True)  # type: ignore[arg-type]
+        ws_route.connect_to_server.assert_called_once_with()
+        ws_route.close.assert_not_awaited()
+
+    for blocked_metadata_ws in (
+        "ws://169.254.169.254/latest",
+        "ws://metadata-alias.example.test/latest",
+        "ws://link-local.example.test/ws",
+    ):
+        ws_route = SimpleNamespace(url=blocked_metadata_ws, close=AsyncMock(), connect_to_server=Mock())
+        await continue_or_abort_browser_websocket(ws_route, allow_private_networks=True, resolve_hostnames=True)  # type: ignore[arg-type]
+        ws_route.close.assert_awaited_once_with(code=1008, reason="Destination blocked")
+        ws_route.connect_to_server.assert_not_called()
+
+    # CDP mode with allow_private_networks=True still installs both HTTP and WebSocket guards on bridge-owned pages.
     _patch_cdp_version_response(
         monkeypatch,
         httpx.Response(200, json={"webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/browser/permissive"}),
@@ -1215,8 +1277,39 @@ async def test_fetch_guard_dns_and_websocket_private_network_enforcement(
         allow_private_networks=True,
     )
     await permissive_cdp.execute("open", {"targetUrl": "http://127.0.0.1:3000/local"})
-    assert len(cdp_context.pages[-1].routes) == 1
-    assert cdp_context.pages[-1].ws_routes == []
+    permissive_page = cdp_context.pages[-1]
+    assert len(permissive_page.routes) == 1
+    assert len(permissive_page.ws_routes) == 1
+
+    permissive_http_ok = SimpleNamespace(
+        request=SimpleNamespace(url="http://127.0.0.1:3000/local"),
+        abort=AsyncMock(),
+        continue_=AsyncMock(),
+    )
+    await permissive_page.routes[0][1](permissive_http_ok)
+    permissive_http_ok.continue_.assert_awaited_once()
+    permissive_http_ok.abort.assert_not_awaited()
+
+    permissive_http_metadata = SimpleNamespace(
+        request=SimpleNamespace(url="http://metadata-alias.example.test/latest"),
+        abort=AsyncMock(),
+        continue_=AsyncMock(),
+    )
+    await permissive_page.routes[0][1](permissive_http_metadata)
+    permissive_http_metadata.abort.assert_awaited_once_with("blockedbyclient")
+    permissive_http_metadata.continue_.assert_not_awaited()
+
+    permissive_ws_ok = SimpleNamespace(url="ws://127.0.0.1:9000/dev", close=AsyncMock(), connect_to_server=Mock())
+    await permissive_page.ws_routes[0][1](permissive_ws_ok)
+    permissive_ws_ok.connect_to_server.assert_called_once_with()
+    permissive_ws_ok.close.assert_not_awaited()
+
+    for blocked_ws_url in ("ws://169.254.169.254/latest", "ws://metadata-alias.example.test/latest"):
+        permissive_ws_metadata = SimpleNamespace(url=blocked_ws_url, close=AsyncMock(), connect_to_server=Mock())
+        await permissive_page.ws_routes[0][1](permissive_ws_metadata)
+        permissive_ws_metadata.close.assert_awaited_once_with(code=1008, reason="Destination blocked")
+        permissive_ws_metadata.connect_to_server.assert_not_called()
+
     await permissive_cdp.close()
 
 
@@ -1237,13 +1330,100 @@ async def _probe_page_websocket(page: Any, ws_url: str) -> object:  # noqa: ANN4
     return await page.evaluate(
         """(url) => new Promise((resolve) => {
             const ws = new WebSocket(url);
-            ws.onopen = () => resolve({event: "open"});
-            ws.onclose = (ev) => resolve({event: "close", code: ev.code, reason: ev.reason});
+            let settled = false;
+            const finish = (result) => {
+                if (!settled) {
+                    settled = true;
+                    resolve(result);
+                }
+            };
+            ws.onopen = () => {
+                ws.close();
+                finish({event: "open"});
+            };
+            ws.onclose = (ev) => finish({event: "close", code: ev.code, reason: ev.reason});
             ws.onerror = () => {};
-            setTimeout(() => resolve({event: "timeout"}), 5000);
+            setTimeout(() => finish({event: "timeout"}), 5000);
         })""",
         ws_url,
     )
+
+
+def _make_loopback_http_ws_handler(
+    server_hits: list[bytes],
+) -> Any:  # noqa: ANN401
+    async def _handle_loopback_request(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            raw_request = await reader.readuntil(b"\r\n\r\n")
+        except (asyncio.IncompleteReadError, OSError):
+            writer.close()
+            await writer.wait_closed()
+            return
+        server_hits.append(raw_request)
+        headers: dict[str, str] = {}
+        for line in raw_request.decode("latin1").split("\r\n")[1:]:
+            if ":" in line:
+                name, value = line.split(":", 1)
+                headers[name.strip().lower()] = value.strip()
+        ws_key = headers.get("sec-websocket-key")
+        if ws_key is not None:
+            accept = base64.b64encode(
+                hashlib.sha1(
+                    f"{ws_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11".encode("ascii"),
+                    usedforsecurity=False,
+                ).digest(),
+            ).decode("ascii")
+            writer.write(
+                (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                ).encode("ascii"),
+            )
+            await writer.drain()
+            with suppress(OSError, TimeoutError):
+                await asyncio.wait_for(reader.read(64), timeout=1.0)
+        else:
+            writer.write(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Access-Control-Allow-Origin: *\r\n"
+                b"Content-Type: text/plain\r\n"
+                b"Content-Length: 2\r\n"
+                b"Connection: close\r\n\r\n"
+                b"ok",
+            )
+            await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    return _handle_loopback_request
+
+
+async def _open_guarded_cdp_page(provider: LocalPlaywrightDesktopBrowser, html: str) -> Any:  # noqa: ANN401
+    await provider.execute("start", {})
+    context = await provider.primary_context()
+    page = await context.new_page()
+    provider.owned_pages.add(page)
+    await provider.install_page_route(page)
+    await page.set_content(html)
+    return page
+
+
+async def _probe_page_fetch(page: Any, url: str) -> str:  # noqa: ANN401
+    result = await page.evaluate(
+        """async (targetUrl) => {
+            try {
+                const resp = await fetch(targetUrl);
+                return "ok:" + resp.status + ":" + await resp.text();
+            } catch (err) {
+                return "blocked:" + String(err);
+            }
+        }""",
+        url,
+    )
+    assert isinstance(result, str)
+    return result
 
 
 @pytest.mark.asyncio
@@ -1251,7 +1431,7 @@ async def test_cdp_bridge_owned_tab_blocks_loopback_websocket_and_private_dns_in
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Real CDP-attached Chromium bridge-owned tab blocks loopback WebSockets and DNS-private fetches."""
+    """Real CDP-attached Chromium enforces strict private-network blocks and permissive metadata/link-local blocks."""
     chromium = (
         shutil.which("chromium")
         or shutil.which("chromium-browser")
@@ -1261,25 +1441,16 @@ async def test_cdp_bridge_owned_tab_blocks_loopback_websocket_and_private_dns_in
     if chromium is None:
         pytest.skip("System Chromium binary required for real CDP WebSocket integration test")
 
-    # Local TCP listener that must never receive a connection from the guarded CDP tab.
     server_hits: list[bytes] = []
-
-    async def _record_hit(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        server_hits.append(await reader.read(1024))
-        writer.close()
-        await writer.wait_closed()
-
-    tcp_server = await asyncio.start_server(_record_hit, "127.0.0.1", 0)
-    blocked_port = tcp_server.sockets[0].getsockname()[1]
-
-    original_getaddrinfo = socket.getaddrinfo
-
-    def fake_getaddrinfo(host: str, port: object, *args: object, **kwargs: object) -> list[Any]:
-        if host == "private-cdp.example.test":
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", int(port or 80)))]
-        return original_getaddrinfo(host, port, *args, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    tcp_server = await asyncio.start_server(_make_loopback_http_ws_handler(server_hits), "127.0.0.1", 0)
+    local_port = tcp_server.sockets[0].getsockname()[1]
+    dns_queries = _patch_fake_dns(
+        monkeypatch,
+        {
+            "private-cdp.example.test": "127.0.0.1",
+            "metadata-cdp.example.test": "169.254.169.254",
+        },
+    )
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))
@@ -1298,46 +1469,59 @@ async def test_cdp_bridge_owned_tab_blocks_loopback_websocket_and_private_dns_in
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.DEVNULL,
     )
-    provider = LocalPlaywrightDesktopBrowser(
+    strict_provider = LocalPlaywrightDesktopBrowser(
         mode="cdp",
         output_dir=tmp_path / "cdp-real-out",
         cdp_url=f"http://127.0.0.1:{cdp_port}",
         allow_private_networks=False,
     )
+    permissive_provider = LocalPlaywrightDesktopBrowser(
+        mode="cdp",
+        output_dir=tmp_path / "cdp-real-permissive-out",
+        cdp_url=f"http://127.0.0.1:{cdp_port}",
+        allow_private_networks=True,
+    )
+    expected_close = {
+        "event": "close",
+        "code": 1008,
+        "reason": "Destination blocked",
+    }
     try:
         await _wait_for_tcp_port(cdp_port)
-        await provider.execute("start", {})
-        context = await provider.primary_context()
-        page = await context.new_page()
-        provider.owned_pages.add(page)
-        await provider.install_page_route(page)
-        await page.set_content("<html><body>guarded-cdp-tab</body></html>")
 
-        expected_close = {
-            "event": "close",
-            "code": 1008,
-            "reason": "Private network destination blocked",
-        }
-        assert await _probe_page_websocket(page, f"ws://127.0.0.1:{blocked_port}/secret") == expected_close
-        assert await _probe_page_websocket(page, f"ws://private-cdp.example.test:{blocked_port}/secret") == (
+        # 1. Strict mode blocks loopback WS, private-DNS WS, and private-DNS HTTP with zero loopback hits.
+        strict_page = await _open_guarded_cdp_page(strict_provider, "<html><body>guarded-cdp-tab</body></html>")
+        assert await _probe_page_websocket(strict_page, f"ws://127.0.0.1:{local_port}/secret") == expected_close
+        assert await _probe_page_websocket(strict_page, f"ws://private-cdp.example.test:{local_port}/secret") == (
             expected_close
         )
-        dns_fetch = await page.evaluate(
-            """async (url) => {
-                try {
-                    await fetch(url);
-                    return "succeeded";
-                } catch (err) {
-                    return "blocked:" + String(err);
-                }
-            }""",
-            f"http://private-cdp.example.test:{blocked_port}/secret",
+        assert (
+            await _probe_page_fetch(strict_page, f"http://private-cdp.example.test:{local_port}/secret")
+        ).startswith(
+            "blocked:",
         )
-        assert isinstance(dns_fetch, str)
-        assert dns_fetch.startswith("blocked:")
         assert server_hits == []
+        await strict_provider.close()
+
+        # 2. Permissive mode allows ordinary loopback HTTP & WS while still blocking metadata literal & DNS HTTP/WS.
+        dns_queries.clear()
+        permissive_page = await _open_guarded_cdp_page(
+            permissive_provider,
+            "<html><body>permissive-cdp-tab</body></html>",
+        )
+        assert await _probe_page_fetch(permissive_page, f"http://127.0.0.1:{local_port}/ok") == "ok:200:ok"
+        assert await _probe_page_websocket(permissive_page, f"ws://127.0.0.1:{local_port}/ws") == {"event": "open"}
+        assert len(server_hits) == 2
+
+        assert await _probe_page_websocket(permissive_page, "ws://169.254.169.254/latest") == expected_close
+        assert await _probe_page_websocket(permissive_page, "ws://metadata-cdp.example.test/latest") == expected_close
+        assert (await _probe_page_fetch(permissive_page, "http://metadata-cdp.example.test/latest")).startswith(
+            "blocked:",
+        )
+        assert dns_queries.count("metadata-cdp.example.test") == 2
     finally:
-        await provider.close()
+        await strict_provider.close()
+        await permissive_provider.close()
         proc.terminate()
         try:
             await asyncio.wait_for(proc.wait(), timeout=5)

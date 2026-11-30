@@ -275,7 +275,7 @@ async def install_browser_page_guards(
     allow_private_networks: bool = False,
     resolve_hostnames: bool = True,
 ) -> None:
-    """Install private-network HTTP fetch and WebSocket guards on one bridge-owned CDP page."""
+    """Install HTTP fetch and WebSocket destination guards on one bridge-owned CDP page."""
     page_route = getattr(page, "route", None)
     if callable(page_route):
         await page_route(
@@ -286,17 +286,16 @@ async def install_browser_page_guards(
                 resolve_hostnames=resolve_hostnames,
             ),
         )
-    if not allow_private_networks:
-        page_route_ws = getattr(page, "route_web_socket", None)
-        if callable(page_route_ws):
-            await page_route_ws(
-                _ALL_WEBSOCKETS_PATTERN,
-                lambda ws_route: continue_or_abort_browser_websocket(
-                    ws_route,
-                    allow_private_networks=False,
-                    resolve_hostnames=resolve_hostnames,
-                ),
-            )
+    page_route_ws = getattr(page, "route_web_socket", None)
+    if callable(page_route_ws):
+        await page_route_ws(
+            _ALL_WEBSOCKETS_PATTERN,
+            lambda ws_route: continue_or_abort_browser_websocket(
+                ws_route,
+                allow_private_networks=allow_private_networks,
+                resolve_hostnames=resolve_hostnames,
+            ),
+        )
 
 
 async def validate_local_browser_url(raw_url: str, *, allow_private_networks: bool) -> str:

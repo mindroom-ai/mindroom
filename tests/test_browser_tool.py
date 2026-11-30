@@ -1405,6 +1405,88 @@ async def test_desktop_snapshot_forwards_only_what_the_extension_honors(
 
 
 @pytest.mark.asyncio
+async def test_desktop_first_snapshot_interactive_false_probes_and_respects_capability(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """First-call snapshot(interactive=False) probes capability, forwards it when stable, and degrades cleanly otherwise."""
+    # 1. Fresh BrowserTools against a stable-targeting (profile/cdp) desktop backend forwards interactive=False.
+    stable_request = AsyncMock(
+        side_effect=[
+            DesktopResponse(
+                request_id="probe-stable",
+                session_id="session",
+                ok=True,
+                result={"action": "status", "mode": "cdp", "stable_targeting": True},
+            ),
+            DesktopResponse(
+                request_id="snap-1",
+                session_id="session",
+                ok=True,
+                result={"action": "snapshot", "interactive": False, "stable_targeting": True},
+            ),
+            DesktopResponse(
+                request_id="snap-2",
+                session_id="session",
+                ok=True,
+                result={"action": "snapshot", "interactive": False, "stable_targeting": True},
+            ),
+        ],
+    )
+    stable_tool = _desktop_browser(monkeypatch, stable_request)
+
+    first = json.loads(await stable_tool.browser_read(action="snapshot", target="desktop", interactive=False))
+    second = json.loads(await stable_tool.browser_read(action="snapshot", target="desktop", interactive=False))
+    assert first["interactive"] is False
+    assert second["interactive"] is False
+    stable_commands = [call.args[1] for call in stable_request.await_args_list]
+    assert [
+        (cmd.action, cmd.parameters["browser_action"], cmd.parameters["browser_parameters"]) for cmd in stable_commands
+    ] == [
+        ("browser_observe", "status", {}),
+        ("browser_observe", "snapshot", {"interactive": False}),
+        ("browser_observe", "snapshot", {"interactive": False}),
+    ]
+
+    # 2. Fresh BrowserTools against an extension-mode backend degrades cleanly without forwarding interactive=False.
+    ext_request = AsyncMock(
+        side_effect=[
+            DesktopResponse(
+                request_id="probe-ext",
+                session_id="session",
+                ok=True,
+                result={"action": "status", "provider": "playwright_mcp_extension", "stable_targeting": False},
+            ),
+            DesktopResponse(
+                request_id="ext-snap-1",
+                session_id="session",
+                ok=True,
+                result={"action": "snapshot", "provider": "playwright_mcp_extension"},
+            ),
+            DesktopResponse(
+                request_id="ext-snap-2",
+                session_id="session",
+                ok=True,
+                result={"action": "snapshot", "provider": "playwright_mcp_extension"},
+            ),
+        ],
+    )
+    ext_tool = _desktop_browser(monkeypatch, ext_request)
+
+    ext_first = json.loads(await ext_tool.browser_read(action="snapshot", target="desktop", interactive=False))
+    ext_second = json.loads(await ext_tool.browser_read(action="snapshot", target="desktop", interactive=False))
+    assert ext_first == {"action": "snapshot", "provider": "playwright_mcp_extension"}
+    assert ext_second == {"action": "snapshot", "provider": "playwright_mcp_extension"}
+    ext_commands = [call.args[1] for call in ext_request.await_args_list]
+    assert [
+        (cmd.action, cmd.parameters["browser_action"], cmd.parameters["browser_parameters"]) for cmd in ext_commands
+    ] == [
+        ("browser_observe", "status", {}),
+        ("browser_observe", "snapshot", {}),
+        ("browser_observe", "snapshot", {}),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_desktop_target_returns_decrypted_browser_screenshot(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
