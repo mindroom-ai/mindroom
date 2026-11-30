@@ -259,7 +259,7 @@ Strong rerankers need a GPU or a hosted API to answer quickly: Vertex AI ranked 
 ```yaml
 reranker:
   provider: cohere                 # or sentence_transformers, vertex_ai, typesafe, openai_decisions
-  model: rerank-v3.5
+  model: rerank-v5.0-pro
 ```
 
 Earlier releases named this setting `knowledge_reranker`; that name still loads, but a config that sets both fails.

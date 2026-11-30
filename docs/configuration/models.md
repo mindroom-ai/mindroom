@@ -55,7 +55,7 @@ The [macOS app's local model setup](../installation/macos-app.md#local-ai-models
 | `fallbacks` | No | `[]` | Other model names under `models:`, in order, to answer with when this model's provider cannot serve a request; no repeats, no self-reference, no cycles (see [Fallback Models](#fallback-models)) |
 
 The mapping key, such as `default` below, is the stable name agents, teams, the router, and commands use.
-It may contain only letters, digits, `:`, `_`, and `-`, so a key such as `gpt-6.1` fails config load; name it `gpt-6-1` instead and set `display_name` to show the dotted name.
+It may contain only letters, digits, `:`, `_`, and `-`, so a key such as `gpt-6.2` fails config load; name it `gpt-6-2` instead and set `display_name` to show the dotted name.
 `display_name` and `icon` only change how clients show the model and are never sent to the provider:
 
 ```yaml
@@ -461,13 +461,14 @@ A reply fails with a message that names the fix in these cases:
 
 ## Models with GitHub Copilot
 
-Use `provider: github_copilot` with the exact model ID available to your Copilot account. For example, if your account offers `gpt-5-mini`:
+Use `provider: github_copilot` with the exact model ID available to your Copilot account.
+For example, if your account offers `claude-sonnet-5.5`:
 
 ```yaml
 models:
   default:
     provider: github_copilot
-    id: gpt-5-mini
+    id: claude-sonnet-5.5
 ```
 
 Use `id: auto` for automatic model selection across Copilot plans, including GitHub Copilot Free, where individual named models may not be listed.
@@ -789,7 +790,7 @@ For a local model, pick a value above its slowest queue wait plus model load; se
 models:
   local:
     provider: openai
-    id: qwen3-coder
+    id: unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL
     extra_kwargs:
       base_url: http://localhost:8080/v1
     stream_idle_timeout_seconds: 1800  # longest wait for a queued request plus model load
