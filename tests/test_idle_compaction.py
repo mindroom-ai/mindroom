@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
@@ -20,7 +20,13 @@ from mindroom.coalescing.gate import CoalescingGate
 from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.main import Config
-from mindroom.config.models import CompactionConfig, CompactionOverrideConfig, IdleCompactionConfig, ModelConfig
+from mindroom.config.models import (
+    CompactionConfig,
+    CompactionOverrideConfig,
+    IdleCompactionConfig,
+    IdleCompactionOverrideConfig,
+    ModelConfig,
+)
 from mindroom.constants import AI_RUN_METADATA_KEY, MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.event_journal import EventClass, EventKind, InboundEvent
 from mindroom.history import compaction
@@ -31,10 +37,10 @@ from mindroom.history.storage import read_scope_state, set_force_compaction
 from mindroom.history.summary_fork import remember_fork_frame, warm_frame_key
 from mindroom.history.types import HistoryScope
 from mindroom.hooks import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE, CompactionHookContext, HookRegistry, hook
-from mindroom.llm.errors import ModelSafeguardRefusal, ProviderUnavailable
+from mindroom.llm.errors import ContextWindowExceeded, ModelSafeguardRefusal, ProviderUnavailable
 from mindroom.llm.messages import Message
 from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE
-from mindroom.llm.provider import Capabilities, ModelRequest
+from mindroom.llm.provider import Capabilities, ModelRequest, TokenCounter
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.llm.usage import MessageMetrics
 from mindroom.message_target import MessageTarget
@@ -181,11 +187,15 @@ class _Environment:
     now: int = _T0
 
     async def sweep(self) -> None:
-        await self.worker._run_cycle(self.config)
+        if await self.worker.sync_progress(self.config):
+            await self.worker._run_cycle(self.config)
 
-    def cursor(self, session_id: str = _SESSION) -> Cursor | None:
+    def cursor(self, session_id: str = _SESSION, *, entity: str = "agent") -> Cursor | None:
         state = json.loads(self.worker._state_path().read_text())
-        return next((entries[session_id] for entries in state["scopes"].values() if session_id in entries), None)
+        progress = state["entities"].get(entity)
+        if progress is None:
+            return None
+        return next((entries[session_id] for entries in progress["scopes"].values() if session_id in entries), None)
 
     def seed(
         self,
@@ -383,31 +393,72 @@ def test_quiet_period_follows_the_route_and_honors_the_override(
     run = _run("fresh", at=_T0 + 5)
     for updated_at in (_T0, _T0 + 10):
         last_touch = max(updated_at, _T0 + 5)
-        assert not assess_conversation_quietness(
+        deadline, cache = assess_conversation_quietness(
             updated_at,
             [run],
             policy=policy,
             idle_seconds_override=None,
             now=last_touch + cold_ttl - 0.01,
-        )[0]
-        quiet, cache = assess_conversation_quietness(
+        )
+        assert deadline == last_touch + cold_ttl
+        assert not cache.is_cold
+        deadline, cache = assess_conversation_quietness(
             updated_at,
             [run],
             policy=policy,
             idle_seconds_override=None,
-            now=last_touch + cold_ttl,
+            now=deadline,
         )
-        assert quiet
         assert cache.is_cold == (policy is not None)
-        quiet, cache = assess_conversation_quietness(
+        deadline, cache = assess_conversation_quietness(
             updated_at,
             [run],
             policy=policy,
             idle_seconds_override=10,
             now=last_touch + 10,
         )
-        assert quiet
+        assert deadline == last_touch + 10
         assert not cache.is_cold
+
+
+@pytest.mark.asyncio
+async def test_idle_deadline_prevents_reloading_an_unchanged_warm_session(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The latest assistant touch and the route's exact cold TTL govern when history is read again."""
+    case = idle_compaction_env
+    assert case.config.defaults.compaction is not None
+    assert case.config.defaults.compaction.idle is not None
+    case.config.defaults.compaction.idle.idle_seconds = None
+    case.config.models["default"] = ModelConfig(
+        provider="ollama",
+        id="test-model",
+        context_window=12_000,
+        extra_kwargs={"keep_alive": "24h"},
+    )
+    last_touch = _T0 + 40
+    store = case.seed(_run("warm", at=last_touch))
+    case.now = _T0 + 3601
+    deadline = last_touch + 86700
+    load = Mock(wraps=idle_compaction_runtime.load_scope_session)
+    monkeypatch.setattr(idle_compaction_runtime, "load_scope_session", load)
+
+    await case.sweep()
+    assert (entry := case.cursor()) is not None
+    assert entry["retry_at"] == deadline
+    assert entry["updated_at"] == 0
+    assert entry["failures"] == 0
+    for now in (case.now + 300, case.now + 600, deadline - 1):
+        case.now = now
+        await case.sweep()
+    assert load.call_count == 1
+    assert not case.summary.requests
+
+    case.now = deadline
+    await case.sweep()
+    assert load.call_count == 2
+    assert _stored(store).summary is not None
 
 
 @pytest.mark.asyncio
@@ -868,7 +919,7 @@ async def test_scope_opt_out_during_sweep_stops_new_spend_and_commit(
     assert len(case.summary.requests) == 1 + int(attempted_other)
     assert (_stored(first).summary is None) == (disabled_agent == "agent")
     assert (_stored(other, other_id).summary is not None) == attempted_other
-    assert case.cursor(_SESSION if disabled_agent == "agent" else other_id) is None
+    assert case.cursor(_SESSION if disabled_agent == "agent" else other_id, entity=disabled_agent) is None
 
 
 @pytest.mark.asyncio
@@ -1009,8 +1060,8 @@ async def test_failure_backoff_and_safeguard_refusal_do_not_stall_other_scopes(
         ).turns,
     )
     await case.sweep()
-    state = json.loads(case.worker._state_path().read_text())
-    assert any(entry.get(_SESSION, {}).get("retry_at") == case.now + 10 for entry in state["scopes"].values())
+    assert (entry := case.cursor()) is not None
+    assert entry["retry_at"] == case.now + 10
     assert (refusal := case.cursor(refused_id)) is not None
     assert refusal["updated_at"] == _T0 + 2
     assert _stored(other_store).summary is not None
@@ -1020,15 +1071,81 @@ async def test_failure_backoff_and_safeguard_refusal_do_not_stall_other_scopes(
     case.summary.turns.extend(summary_model(provider_error, provider_error).turns)
     await case.sweep()
     assert _stored(failed).summary is None
-    state = json.loads(case.worker._state_path().read_text())
-    assert any(entry.get(_SESSION, {}).get("retry_at") == case.now + 20 for entry in state["scopes"].values())
+    assert (entry := case.cursor()) is not None
+    assert entry["retry_at"] == case.now + 20
     case.now += 60
     case.summary.turns.extend(summary_model(provider_error, provider_error).turns)
     await case.sweep()
-    assert all(
-        entry.get(_SESSION, {}).get("failures", 0) == 0
-        for entry in json.loads(case.worker._state_path().read_text())["scopes"].values()
+    assert (entry := case.cursor()) is not None
+    assert entry["failures"] == 0
+
+
+@pytest.mark.asyncio
+async def test_exhausted_input_limit_does_not_retry_the_same_history(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once no smaller request can be built, an unchanged session never pays another input-limit attempt."""
+    case = idle_compaction_env
+    model = summary_model(
+        ContextWindowExceeded("Provider rejected the smallest request", provider="fake"),
+        token_counter=TokenCounter(estimate=lambda _: 100),  # Below the existing shrink floor.
     )
+    install_model_providers(monkeypatch, {"summary": model})
+    store = case.seed(_run("input-limit"))
+    await case.sweep()
+    case.now += 60
+    await case.sweep()
+    assert len(model.requests) == 1
+    assert _stored(store).summary is None
+    assert (entry := case.cursor()) is not None
+    assert entry["updated_at"] == _T0 + 1
+    assert entry["failures"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opt_out", ["global", "agent"])
+async def test_disable_retires_the_watermark_but_restart_preserves_it(
+    idle_compaction_env: _Environment,
+    opt_out: str,
+) -> None:
+    """Only config opt-out starts a new watch window, even if no sweep runs while disabled."""
+    case = idle_compaction_env
+    enabled = case.config
+    if opt_out == "agent":
+        enabled.agents["other"] = AgentConfig(display_name="Other", role="Test")
+    before = f"{_ROOM}:$pre-restart"
+    store = case.seed(_run("before-restart", session=before))
+    service = IdleCompactionService(case.paths, lambda: case.config, case.worker.bot_provider, None)
+    service._worker.clock = lambda: case.now
+    case.worker = service._worker  # A new worker must resume the existing state file.
+    await case.sweep()
+    assert _stored(store, before).summary is not None
+
+    case.config = _config(enabled=False) if opt_out == "global" else _config()
+    if opt_out == "agent":
+        case.config.agents["other"] = enabled.agents["other"]
+        case.config.agents["agent"].compaction = CompactionOverrideConfig(
+            idle=IdleCompactionOverrideConfig(enabled=False),
+        )
+    try:
+        await service.sync(case.config)
+        await service.stop()
+        case.now += 7 * 86400
+        dormant = f"{_ROOM}:$during-opt-out"
+        case.seed(_run("dormant", session=dormant, at=case.now - 1), updated=case.now - 1)
+        case.config = enabled
+        await service.sync(case.config)
+        await service.stop()
+        case.now += 1
+        case.seed(_run("fresh", at=case.now), updated=case.now)
+        case.now += 30
+        await case.sweep()
+    finally:
+        await service.stop()
+    assert _stored(store, dormant).summary is None
+    assert _stored(store).summary is not None
+    assert len(case.summary.requests) == 2
 
 
 @pytest.mark.asyncio
