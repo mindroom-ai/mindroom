@@ -330,7 +330,8 @@ class _IdleCompactionWorker:
             else:
                 log.info("Idle compaction completed", runs_before=result.runs_before)
         except _IdleCompactionDisabledError:
-            raise
+            # This attempt may already have paid for its summary; keep the cursor but count the attempt.
+            return 1
         except ConversationChangedError:
             log.info("Idle compaction aborted because conversation became active or history changed")
             failed = True

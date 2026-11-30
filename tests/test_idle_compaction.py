@@ -772,13 +772,17 @@ async def test_a_symlinked_agent_root_does_not_stop_other_scopes(idle_compaction
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("disabled_agent", ["agent", "other"])
+@pytest.mark.parametrize(("disabled_agent", "budget"), [("agent", 1), ("agent", 5), ("other", 5)])
 async def test_scope_opt_out_during_sweep_stops_new_spend_and_commit(
     idle_compaction_env: _Environment,
     disabled_agent: str,
+    budget: int,
 ) -> None:
-    """Reloading an opt-out either blocks the in-flight commit or skips the disabled agent's upcoming request."""
+    """A live opt-out blocks commit or new spend, without making a paid attempt free."""
     case = idle_compaction_env
+    assert case.config.defaults.compaction is not None
+    assert case.config.defaults.compaction.idle is not None
+    case.config.defaults.compaction.idle.max_sessions_per_cycle = budget
     first = case.seed(_run("first"))
     other_id = f"{_ROOM}:$other"
     case.config.agents["other"] = AgentConfig(display_name="Other", role="Test")
@@ -805,9 +809,10 @@ async def test_scope_opt_out_during_sweep_stops_new_spend_and_commit(
         case.config = case.config.model_copy(update={"agents": agents})
         release.set()
 
-    assert len(case.summary.requests) == (2 if disabled_agent == "agent" else 1)
+    attempted_other = disabled_agent == "agent" and budget > 1
+    assert len(case.summary.requests) == 1 + int(attempted_other)
     assert (_stored(first).summary is None) == (disabled_agent == "agent")
-    assert (_stored(other, other_id).summary is None) == (disabled_agent == "other")
+    assert (_stored(other, other_id).summary is not None) == attempted_other
     assert case.cursor(_SESSION if disabled_agent == "agent" else other_id) is None
 
 
