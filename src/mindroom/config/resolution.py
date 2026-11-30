@@ -126,7 +126,7 @@ def _compaction_config(
 ) -> CompactionConfig:
     """Return the effective text compaction config: the defaults with an agent's or team's authored override applied."""
     merged = defaults.model_dump(exclude={"idle"}) if defaults is not None else {}
-    merged["idle"] = _merge_idle_compaction(defaults.idle if defaults is not None else None, override)
+    merged["idle"] = _merge_idle_compaction((defaults or CompactionConfig()).idle, override)
     if override is not None:
         authored = override.model_dump(exclude={"idle"}, exclude_unset=True)
         for field_name, value in authored.items():
