@@ -31,7 +31,7 @@ from mindroom.history.request_size import RequestFrame, RequestSize, RequestSize
 from mindroom.history.runtime import compact_scope_now, prepare_scope_history
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.storage import new_scope_session, read_scope_state, set_force_compaction
-from mindroom.history.summarizer import Summarizer, SummaryModel, summarize_runs
+from mindroom.history.summarizer import ChunkState, Summarizer, SummaryModel, summarize_chunk, summarize_runs
 from mindroom.history.summary_call import (
     CompactionForkToolCallError,
     _CompactionSummaryTimeoutError,
@@ -41,6 +41,7 @@ from mindroom.history.summary_fork import (
     SummaryFork,
     build_scope_fork,
     clear_fork_frames,
+    has_fork_frame,
     holds_fold_basis,
     lookup_fork_frame,
     prepare_fork_request,
@@ -121,6 +122,7 @@ if TYPE_CHECKING:
     import httpx
 
     from mindroom.llm.provider import ModelProvider
+    from tests.providers.golden_support import SentRequest
 
 _ID = ModelIdentity(id="scripted-model", provider="Synthetic")
 _SYS = (Message(role="system", content="You help."),)
@@ -606,6 +608,20 @@ def test_summary_fork_can_reuse_warm_cache_even_with_aggregate_usage() -> None:
     assert _gate(fork, identity=model.identity) == (None, "cache_cold")
 
 
+def test_idle_fork_skips_when_provider_explicitly_cached_nothing() -> None:
+    model = ScriptedModel([], capabilities=Capabilities(prompt_cache=FIXED_5M_PROMPT_CACHE))
+    _, fork = _warm_fork(model)
+    fork.request.messages[-1].metrics.context = TokenCounts(input_tokens=500)
+    assert prepare_fork_request(
+        fork,
+        summary_prompt="Summarize",
+        summary_model_identity=model.identity,
+        now=_TS + 50,
+        fork_only=True,
+    ) == (None, "cache_not_populated")
+    assert _gate(fork)[1] is None  # Manual and foreground behavior is unchanged.
+
+
 def test_holds_fold_basis_checks_summary_runs_content_and_digests() -> None:
     r1 = _completed_run("r1", messages=[_msg("user", "hello"), _msg("assistant", "world")])
     r2 = _completed_run("r2", messages=[_msg("user", "next"), _msg("assistant", "done")])
@@ -654,11 +670,13 @@ def test_fork_frame_lru_isolation_sanitization_and_eviction(tmp_path: Path) -> N
     assert lookup_fork_frame((tmp_path / "b.db", "agent:code", "sess-1")) is None
     assert lookup_fork_frame((tmp_path / "a.db", "agent:other", "sess-1")) is None
 
-    for idx in range(64):
+    for idx in range(255):
         remember_fork_frame((tmp_path / "a.db", "agent:code", f"extra-{idx}"), tpl, _SYS)
-    assert lookup_fork_frame(key_a) is None
+    assert has_fork_frame(key_a)  # A presence check must not promote the oldest frame.
+    remember_fork_frame((tmp_path / "a.db", "agent:code", "extra-255"), tpl, _SYS)
+    assert not has_fork_frame(key_a)
     assert lookup_fork_frame((tmp_path / "a.db", "agent:code", "extra-0")) is not None
-    remember_fork_frame((tmp_path / "a.db", "agent:code", "extra-64"), tpl, _SYS)
+    remember_fork_frame((tmp_path / "a.db", "agent:code", "extra-256"), tpl, _SYS)
     assert lookup_fork_frame((tmp_path / "a.db", "agent:code", "extra-0")) is not None
     assert lookup_fork_frame((tmp_path / "a.db", "agent:code", "extra-1")) is None
 
@@ -742,6 +760,79 @@ async def test_wire_anthropic_direct_fork_preserves_prefix_tools_thinking_and_la
     assert "tool_choice" not in fork_body
     assert all("cache_control" not in b for b in fork_body["messages"][-1]["content"])
     assert any(isinstance(b, dict) and "cache_control" in b for m in fork_body["messages"][:-1] for b in m["content"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_id", "request_params", "skip_reason"),
+    [
+        ("openrouter/auto-code", {}, "model_not_pinned"),
+        ("openrouter/free", {}, "model_not_pinned"),
+        ("@preset/fast", {}, "model_not_pinned"),
+        ("openai/gpt-6.2-sol", {"extra_body": {"route": "fallback"}}, "model_not_pinned"),
+        ("openai/gpt-6.2-sol", {"preset": "@preset/fast"}, "model_not_pinned"),
+        (
+            "anthropic/claude-opus-5.5",
+            {"tools": [{"type": "function", "function": {"name": "search"}, "cache_control": {"type": "ephemeral"}}]},
+            "authored_cache_markers",
+        ),
+        ("anthropic/claude-opus-5.5", {}, "cache_cold"),
+    ],
+)
+async def test_wire_idle_fork_skips_when_model_or_cache_at_dispatch_is_unproven(
+    tmp_path: Path,
+    model_id: str,
+    request_params: dict[str, object],
+    skip_reason: str,
+) -> None:
+    sent: list[dict[str, Any]] = []
+
+    def respond(request: SentRequest) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        choice = {"index": 0, "message": {"role": "assistant", "content": "Summary"}, "finish_reason": "stop"}
+        return streamed_reply({"id": "reply", "created": 1, "model": model_id, "choices": [choice]})
+
+    cfg = {
+        "provider": "openrouter",
+        "id": model_id,
+        "extra_kwargs": {"api_key": "test-key", "request_params": request_params},
+    }
+    model = pipeline_provider(openai_family_adapter(cfg, tmp_path, respond))
+    request = ModelRequest(messages=(*_SYS, _msg("user", "Hi")), tools=(_TOOL,))
+    answer = _answered(model, request)
+    run = _completed_run("run", messages=[request.messages[-1], answer])
+    fork = SummaryFork(
+        RequestSizer(model, "openrouter"),
+        replace(request, messages=(*request.messages, answer)),
+        100_000,
+        4_096,
+        False,
+    )
+    # The route advertises a one-hour cache even when the authored five-minute marker replaced its ladder.
+    now: float = _TS + (360 if skip_reason == "authored_cache_markers" else 50)
+    summarizer = replace(_summarizer(model), clock=lambda: now)
+
+    def expire_cache() -> None:
+        nonlocal now
+        now = _TS + EXTENDED_PROMPT_CACHE.warm_ttl_seconds
+
+    idle = replace(summarizer, before_request=expire_cache) if skip_reason == "cache_cold" else summarizer
+    with capture_logs() as logs:
+        assert (
+            await summarize_chunk(idle, None, [run], state=ChunkState(idle.model, None, fork=fork, fork_only=True))
+            is None
+        )
+    assert not sent
+    assert any(
+        log.get("compaction_strategy") == "skipped" and log.get("fork_skip_reason") == skip_reason for log in logs
+    )
+
+    # The same candidate can still be sent by the manual path while its configured policy says it is warm.
+    now = _TS + 50 if skip_reason == "cache_cold" else now
+    chunk = await summarize_chunk(summarizer, None, [run], state=ChunkState(summarizer.model, None, fork=fork))
+    assert chunk is not None
+    assert chunk.summary == "Summary"
+    assert len(sent) == 1
 
 
 @pytest.mark.asyncio

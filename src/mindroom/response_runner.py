@@ -672,6 +672,9 @@ class ResponseRunner:
                             signal_queued_message=signal_queued_message and not request.quiet,
                             notices=request.notices,
                             mid_turn_mode=request.mid_turn_mode,
+                            # Contacts are excluded, and a hosted ad hoc team does not write the host's history.
+                            notify_response_finished=request.contact is None
+                            and (response_kind != "team" or self.deps.agent_name in self.deps.runtime.config.teams),
                         )
                         handle = current_span()
                         if handle is not None and not handle.exited:

@@ -3030,7 +3030,12 @@ async def test_reload_replaces_restarted_entities_when_one_reply_outlives_the_dr
     await fleet_sync.wait_started(*old_bots)
     created_configs: dict[str, Config] = {}
 
-    def make_bot(entity_name: str, agent_user: AgentMatrixUser, owner: _MultiAgentOrchestrator) -> AsyncMock:
+    def make_bot(
+        entity_name: str,
+        agent_user: AgentMatrixUser,
+        owner: _MultiAgentOrchestrator,
+        **_kwargs: object,
+    ) -> AsyncMock:
         bot = _fleet_bot(entity_name)
         bot.matrix_id = agent_user.matrix_id
         # A new bot reads its config from the runtime, which must already hold the reload's config.

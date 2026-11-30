@@ -6,7 +6,7 @@ import json
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -1125,6 +1125,8 @@ class TestAgentBot(AgentBotTestBase):
         bot.client = _make_matrix_client_mock()
         unique_room_send_responses(bot.client, prefix="$team-response")
         effects = _record_post_response_effects(bot)
+        finished = Mock()
+        bot._response_runner.lifecycle_coordinator.on_response_finished = finished
 
         with (
             patch_response_runner_module(
@@ -1162,6 +1164,11 @@ class TestAgentBot(AgentBotTestBase):
             )
 
         # The four refreshed thread messages plus the team's reply.
+        assert bot.agent_name == "support_team"
+        finished.assert_called_once_with(
+            MessageTarget.resolve("!test:localhost", "$thread", "$event"),
+            "@alice:localhost",
+        )
         assert effects.summary_checks == [("!test:localhost", "$thread", 5)]
 
     @pytest.mark.asyncio

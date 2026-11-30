@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import httpx2
 
+from mindroom.llm.errors import WarmCacheUnavailableError
 from mindroom.llm.messages import system_texts
 from mindroom.llm.provider import ToolCallReady
 from mindroom.llm.request_context import with_request_headers
@@ -163,18 +164,21 @@ class ChatAdapter:
             fallback_model=request.fallback_model,
         )
 
-    def _request_kwargs(self, request: ModelRequest) -> dict[str, Any]:
+    def _request_kwargs(self, request: ModelRequest, *, for_dispatch: bool = False) -> dict[str, Any]:
         kwargs = self._chat_kwargs(request)
         # The cache ladder runs on the final body.
         if (cache_control := self._cache_control(request)) is None:
             return kwargs
+        if for_dispatch and request.overrides.warm_cache_only and not takes_automatic_markers(kwargs):
+            reason = "authored_cache_markers"
+            raise WarmCacheUnavailableError(reason)
         return request_kwargs_with_prompt_cache(kwargs, cache_control, system_texts(request.messages))
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Send one Chat Completions request and yield its deltas, usage, and finished turn."""
         timer = TurnTimer()
         # Reading and encoding attachments can be slow, so the body is built off the event loop.
-        kwargs = with_request_headers(await asyncio.to_thread(self._request_kwargs, request))
+        kwargs = with_request_headers(await asyncio.to_thread(self._request_kwargs, request, for_dispatch=True))
         try:
             client = await self.clients.client()
             await request.on_send(sdk_request_body(kwargs, SDK_OPTION_KEYS))

@@ -234,6 +234,23 @@ RETIRED_PROMPT_NAMES = frozenset(
 )
 
 
+# LEGACY_COMPAT: Retired idle compaction sweep settings.
+# Legacy format: The idle-compaction mapping accepted settings for periodic sweeps and retry backoff.
+# Last legacy release: v2026.11.776; replacement: unreleased; schedule directly from finished replies.
+# Handling: Ignore only the retired sweep fields so existing configs load with their idle threshold and opt-out intact.
+# Coverage: tests/test_idle_compaction.py::test_retired_sweep_fields_do_not_prevent_config_load.
+RETIRED_IDLE_SWEEP_FIELDS = frozenset(
+    {
+        "sweep_interval_seconds",
+        "max_sessions_per_cycle",
+        "max_sessions_per_scope_per_cycle",
+        "retry_cooldown_seconds",
+        "max_retry_cooldown_seconds",
+        "stale_ttl_seconds",
+    },
+)
+
+
 def drop_retired_fields(value: object, fields: frozenset[str]) -> object:
     """Return a settings mapping without the retired ``fields``; any other value as it is."""
     if isinstance(value, dict):

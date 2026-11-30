@@ -253,6 +253,7 @@ async def compact_scope_history(
     complete: Callable[[CompactionOutcome], Awaitable[CompactionOutcome]],
     model: ModelProvider,
     fork: SummaryFork | None = None,
+    fork_only: bool = False,
     kind: CompactionKind = "pre_reply",
     require_unmodified_tail: bool = False,
     guard_commit: CompactionCommitGuard | None = None,
@@ -262,13 +263,17 @@ async def compact_scope_history(
     ``max_summary_tokens`` is the most history the reply can replay; no chunk whose summary exceeds it, as ``model``'s
     route sizes it, is stored. ``progress`` receives progress after each stored chunk that leaves runs to replay, and
     ``complete`` receives the outcome after the last stored chunk. ``guard_commit`` gates just the storage append,
-    not the model request or hooks. For idle compaction, a summary budget error propagates even after partial progress.
+    not the model request or hooks. Idle compaction always requires a warm fork, and propagates summary budget errors.
     """
     scope = owner_scope(session)
     history_settings = summarizer.history_settings
     visible_runs = scope_visible_runs(session)
-    if not visible_runs:
+    fork_only = fork_only or kind == "idle"
+    if not visible_runs or (fork_only and fork is None):
         return None
+    if kind == "idle":
+        replay_cap = before_tokens - 1
+        max_summary_tokens = replay_cap if max_summary_tokens is None else min(max_summary_tokens, replay_cap)
 
     hooks_registered = compaction_hooks_registered()
     compacted_transcript: list[TranscriptLine] = []
@@ -368,8 +373,7 @@ async def compact_scope_history(
             after_persist=after_persist,
             report=report,
             fork=fork,
-            kind=kind,
-            max_replay_tokens=before_tokens - 1 if kind == "idle" else None,
+            fork_only=fork_only,
             require_unmodified_tail=require_unmodified_tail,
             guard_commit=guard_commit,
         )
@@ -392,18 +396,16 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901
     after_persist: Callable[[SummaryChunk, int, Sequence[AnyRunRecord]], Awaitable[None]],
     report: Callable[[SummaryChunk, int], Coroutine[object, object, None]],
     fork: SummaryFork | None = None,
-    kind: CompactionKind = "pre_reply",
-    max_replay_tokens: int | None = None,
+    fork_only: bool = False,
     require_unmodified_tail: bool = False,
     guard_commit: CompactionCommitGuard | None = None,
 ) -> None:
     """Fold ``runs``, oldest first, into one appended summary row per chunk.
 
-    Tries ``fork`` once on the first pass and falls back to XML if it fails.
-    A summary budget error instead aborts idle compaction.
+    Tries ``fork`` once on the first pass and falls back to XML only when the caller allows it.
     """
     scope = owner_scope(persisted_session)
-    state = ChunkState(summarizer.model, summarizer.fallback, fork=fork, terminal_budget_errors=kind == "idle")
+    state = ChunkState(summarizer.model, summarizer.fallback, fork=fork, fork_only=fork_only)
     last_chunk: SummaryChunk | None = None
     previous_summary = current_summary_text(persisted_session)
     remaining = list(runs)
@@ -449,47 +451,17 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901
                 previous_summary,
                 remaining,
                 state=state,
-                max_summary_tokens=(
-                    min(max_summary_tokens, max_replay_tokens)
-                    if max_summary_tokens is not None and max_replay_tokens is not None
-                    else max_summary_tokens
-                    if max_replay_tokens is None
-                    else max_replay_tokens
-                ),
+                max_summary_tokens=max_summary_tokens,
                 model=model,
             )
-            remaining_after = remaining[len(chunk.included_runs) :] if chunk is not None else remaining
-            if chunk is not None and remaining_after and max_replay_tokens is not None:
-                # A partial write replaces the old summary and can invalidate native checkpoints in the tail.
-                snapshot = replace(
-                    persisted_session,
-                    summary=ScopeSummary(text=chunk.summary, updated_at=datetime.now(UTC)),
-                    runs=remaining_after,
-                )
-                replay_tokens = await asyncio.to_thread(
-                    estimate_prompt_visible_history_tokens,
-                    session=snapshot,
-                    history_settings=summarizer.history_settings,
-                    model=model,
-                )
-                if replay_tokens > max_replay_tokens:
-                    msg = (
-                        f"Idle compaction would replay {replay_tokens} tokens with the remaining runs; "
-                        f"{max_replay_tokens} available."
-                    )
-                    raise SummaryBudgetExceededError(msg)  # noqa: TRY301 - Use the same refusal path as an oversized summary.
-                # A later chunk must still shrink the replay this partial commit leaves behind.
-                max_replay_tokens = replay_tokens - 1
         except SummaryBudgetExceededError as error:
-            if state.terminal_budget_errors:
-                if last_chunk is not None:
-                    await run_coroutine_until_complete(report(last_chunk, compacted_run_count))
-                raise
-            if isinstance(error, CompactionSummaryOutputLimitError):
+            if fork_only or isinstance(error, CompactionSummaryOutputLimitError):
                 raise
             _stop_compaction(error, persisted_session.session_id, scope, compacted_run_count)
             break
         if chunk is None:
+            if fork_only:
+                break
             logger.warning(
                 "Compaction skipped because no run fit the single-pass summary budget",
                 session_id=persisted_session.session_id,
@@ -498,6 +470,7 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901
                 summary_input_budget_tokens=state.current_model.input_budget_tokens,
             )
             break
+        remaining_after = remaining[len(chunk.included_runs) :]
         await before_persist(chunk.included_runs)
         commit = _write(chunk, basis, remaining_after)
         if not remaining_after and guard_commit is None:

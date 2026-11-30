@@ -4715,9 +4715,7 @@ path = "mindroom.history.idle_compaction"
 depends_on = [
     "mindroom.constants",
     "mindroom.history.compaction",
-    "mindroom.history.native",
     "mindroom.history.replay",
-    "mindroom.history.request_messages",
     "mindroom.history.runtime",
     "mindroom.history.storage",
     "mindroom.history.summarizer",
@@ -4761,6 +4759,7 @@ visibility = [
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.runtime",
     "mindroom.history.summarizer",
+    "mindroom.orchestration.idle_compaction_runtime",
 ]
 
 [[modules]]
@@ -4790,7 +4789,6 @@ depends_on = [
     "mindroom.native_compaction",
 ]
 visibility = [
-    "mindroom.history.idle_compaction",
     "mindroom.ai",
     "mindroom.approval.resume",
     "mindroom.history.request_size",
@@ -5249,27 +5247,18 @@ depends_on = [
 path = "mindroom.orchestration.idle_compaction_runtime"
 depends_on = [
     "mindroom.background_tasks",
-    "mindroom.config.models",
-    "mindroom.constants",
-    "mindroom.contacts.turns",
-    "mindroom.durable_write",
     "mindroom.history.compaction",
     "mindroom.history.idle_compaction",
     "mindroom.history.policy",
     "mindroom.history.replay",
     "mindroom.history.session_context",
-    "mindroom.history.session_runs",
     "mindroom.history.storage",
+    "mindroom.history.summary_fork",
     "mindroom.history.types",
-    "mindroom.llm",
     "mindroom.logging_config",
-    "mindroom.message_target",
     "mindroom.providers.registry",
-    "mindroom.requester_identity",
-    "mindroom.runtime_resolution",
     "mindroom.thread_tags",
     "mindroom.tool_system.runtime_context",
-    "mindroom.tool_system.worker_routing",
     "mindroom.turn_model",
 ]
 visibility = ["mindroom.orchestrator"]
@@ -14902,15 +14891,12 @@ depends_on = [
 [[modules]]
 path = "mindroom.history.session_runs"
 depends_on = [
-    "mindroom.history.storage",
     "mindroom.history.types",
     "mindroom.llm",
-    "mindroom.session_ids",
     "mindroom.session_storage.store",
     "mindroom.session_storage.summary_rows",
 ]
 visibility = [
-    "mindroom.orchestration.idle_compaction_runtime",
     "mindroom.automations.exploration",
     "mindroom.knowledge_graph.episodes",
     "mindroom.knowledge_graph.ingestion",

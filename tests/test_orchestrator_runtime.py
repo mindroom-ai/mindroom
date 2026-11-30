@@ -3224,7 +3224,7 @@ class TestMultiAgentOrchestrator:
 
         freezes: list[None] = []
 
-        def create_bot(*_args: object) -> None:
+        def create_bot(*_args: object, **_kwargs: object) -> None:
             assert freezes == [None]
             assert call_import_threads == (
                 [threading.main_thread()] if calls_enabled and dependencies_available else []
@@ -5957,7 +5957,7 @@ async def test_starts_with_no_owner_account_when_config_has_no_rooms(tmp_path: P
     orchestrator = _MultiAgentOrchestrator(runtime_paths=paths, config=config)
     built: list[str] = []
 
-    def build(entity_name: str, _user: object, _orchestrator: object) -> MagicMock:
+    def build(entity_name: str, _user: object, _orchestrator: object, **_kwargs: object) -> MagicMock:
         built.append(entity_name)
         return _startable_bot(entity_name)
 

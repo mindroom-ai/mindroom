@@ -122,6 +122,8 @@ async def _build_scope_fork(
     plan: ResolvedHistoryExecutionPlan,
     session: ConversationSession,
     runs: Sequence[AnyRunRecord],
+    *,
+    fork_only: bool = False,
 ) -> SummaryFork | None:
     if not runs or plan.compaction_context_window is None:
         return None
@@ -130,9 +132,9 @@ async def _build_scope_fork(
             "Compaction fork skipped",
             session_id=session.session_id,
             scope=owner_scope(session).key,
-            model_name=plan.compaction_model_name,
+            model_name=plan.active_model_name if fork_only else plan.compaction_model_name,
             mid_turn=False,
-            compaction_strategy="xml",
+            compaction_strategy="skipped" if fork_only else "xml",
             fork_skip_reason="native_compaction_active",
         )
         return None
@@ -612,6 +614,7 @@ async def scope_fork_from_warm_frame(
     model: ModelProvider,
     config: Config,
     runs: Sequence[AnyRunRecord],
+    fork_only: bool = False,
 ) -> SummaryFork | None:
     """Build the same stored-history fork for manual and idle compaction when a recent frame exists."""
     session = context.session
@@ -620,6 +623,10 @@ async def scope_fork_from_warm_frame(
     frame = lookup_fork_frame(warm_frame_key(context.storage.path, context.scope, session.session_id))
     if frame is None:
         return None
+    if fork_only:
+        # Idle compaction never uses the separately configured XML compaction model.
+        window = config.get_model_context_window(plan.active_model_name) or plan.replay_window_tokens
+        plan = replace(plan, compaction_context_window=window)
     return await _build_scope_fork(
         request_sizer(model, config, plan.active_model_name),
         frame[0],
@@ -627,6 +634,7 @@ async def scope_fork_from_warm_frame(
         plan,
         session,
         runs,
+        fork_only=fork_only,
     )
 
 
@@ -636,10 +644,10 @@ def _manual_summary_cap(runs: Sequence[AnyRunRecord], limit: int, identity: Mode
 
 def summary_cap_for_runs(runs: Sequence[AnyRunRecord], limit: int, identity: ModelIdentity) -> int:
     """Bound a stored summary to half the usable window and the budget left by the last static prompt."""
-    return min(limit // 2, max(0, limit - extract_last_static_tokens(runs, identity)))
+    return min(limit // 2, max(0, limit - _extract_last_static_tokens(runs, identity)))
 
 
-def extract_last_static_tokens(runs: Sequence[AnyRunRecord], identity: ModelIdentity) -> int:
+def _extract_last_static_tokens(runs: Sequence[AnyRunRecord], identity: ModelIdentity) -> int:
     """Return the most recent same-model estimate for request tokens outside persisted history."""
     for run in reversed(runs):
         if (run.model, run.model_provider) != (identity.id, identity.provider):

@@ -13,12 +13,14 @@ from mindroom.history.request_messages import request_layout, scope_history_mess
 from mindroom.history.summary_message import compaction_summary_text, is_scope_summary
 from mindroom.history.types import replayed_summary_text
 from mindroom.hooks.enrichment import render_transient_context
+from mindroom.llm.errors import WarmCacheUnavailableError
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelRequest
+from mindroom.llm.prompt_cache import prompt_activity_window
+from mindroom.llm.provider import ModelRequest, answering_identity
 from mindroom.llm.request_identity import cache_routing_digest, message_digest
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
     from pathlib import Path
 
     from mindroom.history.request_size import RequestSizer
@@ -29,7 +31,7 @@ if TYPE_CHECKING:
 
 type WarmFrameKey = tuple[Path, str, str]
 
-_MAX_WARM_FRAMES = 64
+_MAX_WARM_FRAMES = 256
 _DEFAULT_ON_SEND = ModelRequest(messages=()).on_send
 
 _WARM_FRAMES_LOCK = threading.Lock()
@@ -45,6 +47,11 @@ class SummaryFork:
     context_window: int
     reserve_tokens: int
     mid_turn: bool
+
+    @property
+    def input_limit_tokens(self) -> int:
+        """Return the input budget of the warm model after reserve and sizing safety margin."""
+        return fork_input_limit_tokens(self.context_window, self.reserve_tokens)
 
 
 def warm_frame_key(storage_path: Path, scope: HistoryScope, session_id: str) -> WarmFrameKey:
@@ -79,6 +86,12 @@ def remember_fork_frame(
         _WARM_FRAMES.move_to_end(key)
         while len(_WARM_FRAMES) > _MAX_WARM_FRAMES:
             _WARM_FRAMES.popitem(last=False)
+
+
+def has_fork_frame(key: WarmFrameKey) -> bool:
+    """Check whether a frame exists without refreshing its eviction order."""
+    with _WARM_FRAMES_LOCK:
+        return key in _WARM_FRAMES
 
 
 def lookup_fork_frame(key: WarmFrameKey) -> tuple[ModelRequest, tuple[Message, ...]] | None:
@@ -211,6 +224,8 @@ def prepare_fork_request(
     summary_prompt: str,
     summary_model_identity: ModelIdentity,
     now: float | None = None,
+    fork_only: bool = False,
+    clock: Callable[[], float] = time.time,
 ) -> tuple[ModelRequest | None, str | None]:
     """Return ``(fork_request, None)`` when ``fork`` is eligible to reuse a warm cache, else ``(None, skip_reason)``."""
     if (reason := _static_skip_reason(fork, summary_model_identity)) is not None:
@@ -229,17 +244,61 @@ def prepare_fork_request(
     fork_request = replace(
         base,
         messages=(*base.messages, prompt_message),
-        overrides=replace(base.overrides, transient_retries="caller"),
+        overrides=replace(
+            base.overrides,
+            transient_retries="caller",
+            warm_cache_only=base.overrides.warm_cache_only or fork_only,
+        ),
         prompt_hold_pin=hold_pin,
         retry_budget=None,
     )
 
-    size = fork.sizer.size(fork_request, now=time.time() if now is None else now)
+    size = fork.sizer.size(fork_request, now=clock() if now is None else now)
     if not size.cache.is_warm:
         return None, _cache_skip_reason(fork, size.cache.reason)
-    if fork.context_window <= 0 or size.tokens > fork_input_limit_tokens(fork.context_window, fork.reserve_tokens):
+    if fork.context_window <= 0 or size.tokens > fork.input_limit_tokens:
         return None, "exceeds_context_window"
-    return fork_request, None
+    return _pin_warm_dispatch(fork, fork_request, clock) if fork_only else (fork_request, None)
+
+
+def _pin_warm_dispatch(
+    fork: SummaryFork,
+    request: ModelRequest,
+    clock: Callable[[], float],
+) -> tuple[ModelRequest | None, str | None]:
+    """Recheck the proven cache's lifetime at the wire boundary and refuse gateway model lists."""
+    model = fork.sizer.model
+    answer = next(message for message in reversed(fork.request.messages) if message.role == "assistant")
+    if answer.meta.fallback_model is not None or answering_identity(answer, model.identity) != model.identity:
+        return None, "different_model"
+    context = answer.metrics.context
+    if context is not None and not (context.cache_read_tokens or context.cache_write_tokens):
+        return None, "cache_not_populated"
+    policy = model.capabilities.prompt_cache
+    activity = prompt_activity_window(answer)
+    # A warm assessment proved both.
+    assert policy is not None
+    assert activity is not None
+    earliest, latest = activity
+    expires = earliest + policy.warm_ttl_seconds
+
+    async def on_send(body: Mapping[str, object]) -> None:
+        if not latest <= clock() < expires:
+            reason = "cache_cold"
+            raise WarmCacheUnavailableError(reason)
+        # OpenRouter can select a different model independently of MindRoom's fallback chain.
+        model_id = model.identity.id
+        if (
+            body.get("model", model_id) != model_id
+            or model_id.startswith("openrouter/")
+            or "@preset/" in model_id
+            or any(key in body for key in ("models", "fallbacks", "route", "preset"))
+        ):
+            reason = "model_not_pinned"
+            raise WarmCacheUnavailableError(reason)
+        await request.on_send(body)
+
+    return replace(request, on_send=on_send), None
 
 
 def _cache_skip_reason(fork: SummaryFork, reason: PromptCacheReason) -> str:
@@ -268,6 +327,7 @@ __all__ = [
     "build_fork_compaction_prompt",
     "build_scope_fork",
     "clear_fork_frames",
+    "has_fork_frame",
     "holds_fold_basis",
     "lookup_fork_frame",
     "prepare_fork_request",

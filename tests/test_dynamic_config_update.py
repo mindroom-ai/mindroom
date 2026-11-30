@@ -141,7 +141,7 @@ class TestDynamicConfigUpdate:
 
                 # Verify that the new agent was added, reading the runtime's config
                 assert orchestrator.agent_bots["callagent"] is new_bot_mock
-                mock_create_bot.assert_any_call("callagent", ANY, orchestrator)
+                mock_create_bot.assert_any_call("callagent", ANY, orchestrator, on_response_finished=ANY)
 
     @pytest.mark.asyncio
     async def test_plugin_change_restarts_existing_bots(

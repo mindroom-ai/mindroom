@@ -133,6 +133,10 @@ def incomplete_turn_error(
     return ProviderUnavailable(msg, provider=provider, provider_code=raw_stop_reason)
 
 
+class WarmCacheUnavailableError(RuntimeError):
+    """A warm-cache-only request was not dispatched because its route or cache could not be guaranteed."""
+
+
 class ModelOutputLimitError(RuntimeError):
     """A run's model responses kept stopping at the output limit before their tool calls were complete."""
 
@@ -217,6 +221,7 @@ __all__ = [
     "ProviderError",
     "ProviderUnavailable",
     "RateLimited",
+    "WarmCacheUnavailableError",
     "fails_over",
     "incomplete_stream_error",
     "incomplete_turn_error",

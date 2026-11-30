@@ -97,6 +97,7 @@ class TestTeamRoomUpdates:
                     entity_name: str,
                     agent_user: object,
                     owner: _MultiAgentOrchestrator,
+                    **_kwargs: object,
                 ) -> MagicMock:
                     bot = _mock_running_bot(entity_name, agent_user, owner.config)
                     created_bots[entity_name] = bot

@@ -228,7 +228,7 @@ class ConversationStore:
             loaded = self._read_load(connection, session_id)
         if loaded is None:
             return None
-        session_state, metadata, created_at = loaded.row
+        session_state, metadata, created_at, updated_at = loaded.row
         state = _session_state(session_state)
         return ConversationSession(
             session_id=session_id,
@@ -240,14 +240,15 @@ class ConversationStore:
             runs=loaded.runs,
             summary=loaded.summary,
             created_at=created_at,
+            updated_at=updated_at,
         )
 
     def _read_load(self, connection: sqlite3.Connection, session_id: str) -> _Load | None:
         """Read what a load of session ``session_id`` returns, in the caller's transaction."""
         names = self.names
         row = connection.execute(
-            f"SELECT session_state, metadata, created_at FROM {quote_identifier(names.sessions)} "  # noqa: S608
-            "WHERE session_id = ?",
+            "SELECT session_state, metadata, created_at, COALESCE(updated_at, created_at) "  # noqa: S608
+            f"FROM {quote_identifier(names.sessions)} WHERE session_id = ?",
             (session_id,),
         ).fetchone()
         if row is None:
