@@ -130,6 +130,11 @@ class DesktopObservations:
             if step_action == "wait":
                 resolved_steps.append(ResolvedBatchStep(action="wait", parameters={"ms": step["ms"]}))
                 continue
+            if step_action == "wait_for":
+                has_non_wait_step = True
+                wait_for_body = {key: value for key, value in step.items() if key != "action"}
+                resolved_steps.append(ResolvedBatchStep(action="wait_for", parameters=wait_for_body))
+                continue
             has_non_wait_step = True
             step_state_id = step.get("state_id", batch_state_id)
             observed = self._observed_state(command, step_state_id, controller_key=controller_key)

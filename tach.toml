@@ -7037,8 +7037,24 @@ depends_on = []
 visibility = ["mindroom.desktop.accessibility"]
 
 [[modules]]
+path = "mindroom.desktop.macos_ax_activation"
+depends_on = []
+visibility = ["mindroom.desktop.accessibility"]
+
+[[modules]]
+path = "mindroom.desktop.macos_ax_helpers"
+depends_on = []
+visibility = ["mindroom.desktop.accessibility"]
+
+[[modules]]
 path = "mindroom.desktop.accessibility"
-depends_on = ["mindroom.desktop.input", "mindroom.desktop.macos_skylight", "mindroom.desktop.state_diff"]
+depends_on = [
+    "mindroom.desktop.input",
+    "mindroom.desktop.macos_ax_activation",
+    "mindroom.desktop.macos_ax_helpers",
+    "mindroom.desktop.macos_skylight",
+    "mindroom.desktop.state_diff",
+]
 
 [[modules]]
 path = "mindroom.desktop.provider"
@@ -7048,6 +7064,7 @@ depends_on = [
     "mindroom.desktop.input",
     "mindroom.desktop.macos_input",
     "mindroom.desktop.macos_capture",
+    "mindroom.desktop.macos_paste",
     "mindroom.desktop.native_config",
 ]
 
@@ -7198,6 +7215,7 @@ visibility = ["mindroom.desktop.bridge"]
 [[modules]]
 path = "mindroom.desktop.gui_actions"
 depends_on = [
+    "mindroom.desktop.accessibility",
     "mindroom.desktop.command_parameters",
     "mindroom.desktop.input",
     "mindroom.desktop.protocol",
@@ -13325,8 +13343,18 @@ path = "mindroom.desktop.macos_input"
 depends_on = ["mindroom.desktop.macos_skylight"]
 
 [[modules]]
+path = "mindroom.desktop.macos_imageio"
+depends_on = []
+visibility = ["mindroom.desktop.macos_capture"]
+
+[[modules]]
+path = "mindroom.desktop.macos_paste"
+depends_on = ["mindroom.desktop.input"]
+visibility = ["mindroom.desktop.provider"]
+
+[[modules]]
 path = "mindroom.desktop.macos_capture"
-depends_on = ["mindroom.desktop.accessibility", "mindroom.desktop.macos_skylight"]
+depends_on = ["mindroom.desktop.accessibility", "mindroom.desktop.macos_imageio", "mindroom.desktop.macos_skylight"]
 
 [[modules]]
 path = "mindroom.desktop.native_config"
