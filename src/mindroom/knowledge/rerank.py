@@ -6,6 +6,7 @@ import asyncio
 import functools
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -18,6 +19,7 @@ from mindroom.credentials.sync import get_api_key_for_service
 from mindroom.embeddings.signatures import ensure_sentence_transformers_dependencies
 from mindroom.judgment.rerank import create_judgment_reranker
 from mindroom.providers.google_adc import load_ambient_google_credentials, load_google_application_credentials
+from mindroom.room_model_policy import RoomModelPolicyViolation, active_lock_policy
 from mindroom.tool_system.dependencies import optional_dependency_environment
 
 if TYPE_CHECKING:
@@ -26,6 +28,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.knowledge import RerankerConfig
     from mindroom.constants import RuntimePaths
+    from mindroom.room_model_policy import RoomModelPolicy
 
 _COHERE_RERANK_URL = "https://api.cohere.com/v2/rerank"
 _RERANK_TIMEOUT_SECONDS = 30.0
@@ -55,8 +58,36 @@ class Reranker(Protocol):
         ...
 
 
+def _enforce_reranker_allowed(settings: RerankerConfig) -> None:
+    policy = active_lock_policy()
+    if policy is not None and (policy.is_fail_closed or not settings.allow_in_locked_rooms):
+        msg = f"Reranker {settings.provider!r} is not permitted by the room model lock"
+        raise RoomModelPolicyViolation(msg)
+
+
 @dataclass(frozen=True)
-class _CohereReranker:
+class RerankerPolicy:
+    """Request-time policy shared by configured rerankers and their deferred adapter."""
+
+    settings: RerankerConfig
+
+    def allows_retrieval(self, policy: RoomModelPolicy) -> bool:
+        """Whether retrieval may invoke this reranker under the current lock."""
+        return self.settings.allow_in_locked_rooms and not policy.is_fail_closed
+
+    def check_policy(self) -> None:
+        """Reject direct calls under a lock that does not permit this service."""
+        _enforce_reranker_allowed(self.settings)
+
+
+def reranking_allowed(reranker: Reranker) -> bool:
+    """Skip reranking under a lock unless this reranker is explicitly trusted."""
+    policy = active_lock_policy()
+    return policy is None or (isinstance(reranker, RerankerPolicy) and reranker.allows_retrieval(policy))
+
+
+@dataclass(frozen=True)
+class _CohereReranker(RerankerPolicy):
     """Calls a rerank endpoint speaking Cohere's request and response shape."""
 
     model: str
@@ -64,6 +95,7 @@ class _CohereReranker:
     api_key: str | None
 
     async def ascore(self, query: str, documents: Sequence[str]) -> list[float]:
+        self.check_policy()
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
         async with httpx.AsyncClient(timeout=_RERANK_TIMEOUT_SECONDS) as client:
             response = await client.post(
@@ -79,7 +111,7 @@ class _CohereReranker:
 
 
 @dataclass(frozen=True)
-class _VertexAIReranker:
+class _VertexAIReranker(RerankerPolicy):
     """Calls Google's Vertex AI ranking API with Google Cloud credentials, loaded on the first search."""
 
     model: str
@@ -87,6 +119,7 @@ class _VertexAIReranker:
     project: str | None
 
     async def ascore(self, query: str, documents: Sequence[str]) -> list[float]:
+        self.check_policy()
         headers, project = await asyncio.get_running_loop().run_in_executor(
             _rerank_thread,
             _google_request_auth,
@@ -160,7 +193,7 @@ _CROSS_ENCODER_MAX_LENGTH = 1024
 
 
 @dataclass(frozen=True)
-class _CrossEncoderReranker:
+class _CrossEncoderReranker(RerankerPolicy):
     """Scores query and document pairs with a sentence-transformers cross-encoder in process.
 
     ``CrossEncoder.predict`` applies the model's activation, a sigmoid by default for a one-label model such as
@@ -170,6 +203,7 @@ class _CrossEncoderReranker:
     model: str
 
     async def ascore(self, query: str, documents: Sequence[str]) -> list[float]:
+        self.check_policy()
         # Scoring is serialized, so queued calls wait on their own thread, not in the shared default executor.
         return await asyncio.get_running_loop().run_in_executor(_rerank_thread, self._score, query, documents)
 
@@ -198,18 +232,20 @@ def _create_reranker(config: RerankerConfig, runtime_paths: RuntimePaths) -> Rer
         if reranker is None:
             msg = f"The {config.provider} reranker has no API key"
             raise RuntimeError(msg)
+        # The bound judgment evaluator rechecks its own policy on every request.
         return reranker
     if config.provider == "sentence_transformers":
         ensure_sentence_transformers_dependencies(runtime_paths)
-        return _CrossEncoderReranker(model=config.model)
+        return _CrossEncoderReranker(settings=config, model=config.model)
     if config.provider == "vertex_ai":
         return _VertexAIReranker(
+            settings=config,
             model=config.model,
             credentials_path=runtime_env_path(runtime_paths, "GOOGLE_APPLICATION_CREDENTIALS"),
             project=get_secret_from_env("GOOGLE_CLOUD_PROJECT", runtime_paths=runtime_paths),
         )
     api_key = config.api_key or get_api_key_for_service(config.credentials_service or "cohere", runtime_paths)
-    return _CohereReranker(model=config.model, url=config.url or _COHERE_RERANK_URL, api_key=api_key)
+    return _CohereReranker(settings=config, model=config.model, url=config.url or _COHERE_RERANK_URL, api_key=api_key)
 
 
 async def build_reranker(config: RerankerConfig, runtime_paths: RuntimePaths) -> Reranker:
@@ -218,8 +254,14 @@ async def build_reranker(config: RerankerConfig, runtime_paths: RuntimePaths) ->
     At most one build of a config is in flight: a caller that finds one running, such as a first install, waits for
     it within its own deadline. A caller that gives up never cancels the build the others wait for.
     """
+    _enforce_reranker_allowed(config)
     key = config.model_dump_json()
     build = _builds.get(key)
     if build is None or build.done():
-        build = _builds[key] = _rerank_thread.submit(_create_reranker, config, runtime_paths)
+        context = copy_context()
+
+        def build_in_scope() -> Reranker:
+            return context.run(_create_reranker, config, runtime_paths)
+
+        build = _builds[key] = _rerank_thread.submit(build_in_scope)
     return await asyncio.shield(asyncio.wrap_future(build))

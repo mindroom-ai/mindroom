@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 @register_tool_with_metadata(
     name="claude_agent",
+    ai_service_tool=True,
     requires_primary_runtime=True,
     requires_conversation=True,
     display_name="Claude Agent SDK",

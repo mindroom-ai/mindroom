@@ -68,11 +68,12 @@ depends_on = [
     "mindroom.providers.google_adc",
     "mindroom.credentials.environment",
     "mindroom.credentials.sync",
+    "mindroom.embeddings.base",
 ]
 
 [[modules]]
 path = "mindroom.embeddings.base"
-depends_on = []
+depends_on = ["mindroom.room_model_policy"]
 
 [[modules]]
 path = "mindroom.embeddings.ollama_embedder"
@@ -3183,6 +3184,7 @@ depends_on = [
 visibility = [
     "mindroom.api.room_triggers",
     "mindroom.orchestration.plugin_http_runtime",
+    "mindroom.api.dictation",
 ]
 
 [[modules]]
@@ -4358,6 +4360,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.model_defaults",
     "mindroom.voice.openai_realtime_speech",
+    "mindroom.room_model_policy",
 ]
 
 [[modules]]
@@ -7479,6 +7482,7 @@ expose = [
     "observe_room_settings_event",
     "on_thread_mode_change",
     "read_room_text_setting",
+    "read_room_state_with_model_lock",
     "refresh_allowed_models",
     "refresh_room_setting",
     "refresh_room_settings",
@@ -7561,6 +7565,8 @@ depends_on = [
     "mindroom.message_target",
     "mindroom.session_ids",
     "mindroom.timing",
+    "mindroom.room_model_policy",
+    "mindroom.room_settings",
 ]
 
 [[modules]]
@@ -7615,6 +7621,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.message_target",
     "mindroom.session_ids",
+    "mindroom.room_model_policy",
 ]
 
 [[modules]]
@@ -7659,6 +7666,7 @@ depends_on = [
     "mindroom.runtime_resolution",
     "mindroom.config.resolution",
     "mindroom.logging_config",
+    "mindroom.room_model_policy",
 ]
 
 [[modules]]
@@ -9008,6 +9016,8 @@ depends_on = [
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_hooks",
     "mindroom.oauth.providers",
+    "mindroom.room_model_policy",
+    "mindroom.tool_system.registry",
 ]
 
 [[modules]]
@@ -9353,6 +9363,7 @@ depends_on = [
     "mindroom.dispatch_source",
     "mindroom.logging_config",
     "mindroom.model_defaults",
+    "mindroom.room_model_policy",
 ]
 
 [[modules]]
@@ -10005,6 +10016,7 @@ visibility = [
 [[modules]]
 path = "mindroom.knowledge.registry"
 depends_on = [
+    "mindroom.room_model_policy",
     "mindroom.embeddings.factory",
     "mindroom.knowledge.availability",
     "mindroom.knowledge.index_reader",
@@ -10163,6 +10175,7 @@ depends_on = [
     "mindroom.runtime_protocols",
     "mindroom.config.resolution",
     "mindroom.logging_config",
+    "mindroom.room_model_policy",
 ]
 
 [[modules]]
@@ -10181,8 +10194,9 @@ depends_on = [
     "mindroom.tool_system.dependencies",
     "mindroom.embeddings.signatures",
     "mindroom.judgment.rerank",
+    "mindroom.room_model_policy",
 ]
-visibility = ["mindroom.knowledge.utils"]
+visibility = ["mindroom.knowledge.utils", "mindroom.knowledge.retrieval"]
 
 [[modules]]
 path = "mindroom.knowledge.retrieval"
@@ -10191,6 +10205,8 @@ depends_on = [
     "mindroom.token_counting.counts",
     "mindroom.token_counting.families",
     "mindroom.logging_config",
+    "mindroom.room_model_policy",
+    "mindroom.knowledge.rerank",
 ]
 visibility = ["mindroom.knowledge.search", "mindroom.memory._file_backend"]
 
@@ -11859,6 +11875,7 @@ path = "mindroom.knowledge.index_reader"
 depends_on = [
     "mindroom.knowledge.collection_lifetime",
     "mindroom.knowledge.vector_store",
+    "mindroom.embeddings.base",
 ]
 
 [[modules]]
@@ -15346,6 +15363,9 @@ depends_on = [
     "mindroom.authorization",
     "mindroom.logging_config",
     "mindroom.requester_identity",
+    "mindroom.room_model_policy",
+    "mindroom.api.room_reads",
+    "mindroom.room_settings",
 ]
 
 [[modules]]
@@ -15361,6 +15381,7 @@ depends_on = [
     "mindroom.voice.wav",
     "mindroom.background_tasks",
     "mindroom.logging_config",
+    "mindroom.room_model_policy",
 ]
 
 [[modules]]
@@ -15382,6 +15403,8 @@ depends_on = [
     "mindroom.room_steward",
     "mindroom.background_tasks",
     "mindroom.logging_config",
+    "mindroom.room_model_policy",
+    "mindroom.room_settings",
 ]
 
 [[modules]]

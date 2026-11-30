@@ -11,6 +11,7 @@ import asyncio
 import math
 import time
 from collections import deque
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal, Protocol
@@ -18,12 +19,14 @@ from typing import TYPE_CHECKING, Literal, Protocol
 from mindroom.background_tasks import create_background_task, run_coroutine_until_complete
 from mindroom.call_transcripts.store import StoredLine
 from mindroom.logging_config import get_logger
+from mindroom.room_model_policy import room_model_policy_scope
 from mindroom.voice.wav import WavError, wav_seconds
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 
     from mindroom.call_transcripts.store import CallTranscriptStore, RowEdit, StoredCall
+    from mindroom.room_model_policy import RoomModelPolicy
 
 logger = get_logger(__name__)
 
@@ -341,12 +344,14 @@ class CallTranscriptService:
         notes: _NotesWriter,
         *,
         clock: Callable[[], float] = time.time,
+        room_policy: Callable[[str], Awaitable[RoomModelPolicy | None]] | None = None,
     ) -> None:
         self._store = store
         self._room = room
         self._transcriber = transcriber
         self._notes = notes
         self._clock = clock
+        self._room_policy = room_policy
         self._started_at = clock()
         """When this MindRoom began serving calls: every app gets a full minute from then to check in."""
         self._room_locks: dict[str, asyncio.Lock] = {}
@@ -429,7 +434,7 @@ class CallTranscriptService:
             await self._admit(call, user_id, said_at=said_at, seconds=seconds, now=now)
             self._speaking.append(call.id)
         try:
-            text = await self._transcribe(audio, call_id=call.id, user_id=user_id, seconds=seconds)
+            text = await self._transcribe(audio, call=call, user_id=user_id, seconds=seconds)
             if text == "":
                 # Speech-to-text heard no words: nothing is missing from the transcript, so there is no gap either.
                 return None
@@ -711,14 +716,23 @@ class CallTranscriptService:
             )
         recent.append(now)
 
-    async def _transcribe(self, audio: bytes, *, call_id: str, user_id: str, seconds: float) -> str | None:
+    async def _transcribe(self, audio: bytes, *, call: StoredCall, user_id: str, seconds: float) -> str | None:
         """Transcribe a stretch, giving up after 60 seconds so a stuck speech service cannot hold back the call."""
         try:
             async with asyncio.timeout(_TRANSCRIBE_TIMEOUT_SECONDS):
-                return await self._transcriber.transcribe(audio, call_id=call_id, user_id=user_id, seconds=seconds)
+                async with self._scoped_room_policy(call.room_id):
+                    return await self._transcriber.transcribe(audio, call_id=call.id, user_id=user_id, seconds=seconds)
         except TimeoutError:
-            logger.warning("call_transcript_transcription_timed_out", call_id=call_id, seconds=seconds)
+            logger.warning("call_transcript_transcription_timed_out", call_id=call.id, seconds=seconds)
             return None
+
+    @asynccontextmanager
+    async def _scoped_room_policy(self, room_id: str) -> AsyncIterator[None]:
+        if self._room_policy is None:
+            yield
+            return
+        with room_model_policy_scope(await self._room_policy(room_id)):
+            yield
 
     def _forget_quiet_speakers(self, now: float) -> None:
         """Drop the speech counts of people who sent nothing for a minute."""
@@ -834,7 +848,8 @@ class CallTranscriptService:
         if writes_notes:
             try:
                 async with asyncio.timeout(_NOTES_TIMEOUT_SECONDS):
-                    notes = await self._notes.write_notes(transcript)
+                    async with self._scoped_room_policy(call.room_id):
+                        notes = await self._notes.write_notes(transcript)
             except Exception:
                 logger.exception("call_transcript_notes_failed", room_id=call.room_id, call_id=call.id)
                 await asyncio.to_thread(self._store.count_failed_notes, call.id)

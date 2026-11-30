@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 @register_tool_with_metadata(
     name="modelslabs",
+    ai_service_tool=True,
     file_access=ToolFileAccess.NONE,
     display_name="ModelsLabs",
     description="AI model marketplace for generating images, videos, audio, and GIFs from text prompts",

@@ -366,6 +366,14 @@ class KnowledgeCollection:
                 limit=limit,
             )
 
+    def search_keyword_only(self, query: str, *, limit: int) -> list[SearchHit]:
+        """Return the best FTS5 matches without loading vectors or reporting cosine distances."""
+        if limit <= 0:
+            return []
+        with closing(self._connect(read_only=True)) as connection:
+            ranked = _keyword_rowids(connection, query, max(limit * 2, _FUSION_CANDIDATES))
+            return _hits(connection, [(rowid, None) for rowid in ranked], limit=limit)
+
     def _connect(self, *, read_only: bool = False) -> sqlite3.Connection:
         """Open the existing collection file after checking its schema version.
 
@@ -502,15 +510,21 @@ def _top_indices(scores: np.ndarray, count: int) -> list[int]:
     return [int(position) for position in candidates[np.lexsort((candidates, -scores[candidates]))]]
 
 
-def _keyword_rowids(connection: sqlite3.Connection, query: str, limit: int, *, chunk_count: int) -> list[int]:
+def _keyword_rowids(
+    connection: sqlite3.Connection,
+    query: str,
+    limit: int,
+    *,
+    chunk_count: int | None = None,
+) -> list[int]:
     """Return the rowids of the ``limit`` chunks FTS5 ranks best by BM25 for any of the query's words.
 
-    Words in more than half the chunks are dropped first: BM25 gives them almost no weight, yet scoring them would
-    touch nearly every row. Equal scores order by source path, then chunk order: rowids alone would follow which file
-    a refresh happened to write first.
+    Hybrid search drops words in more than half the chunks: BM25 barely weights them and vectors already give every
+    chunk a score. Keyword-only search keeps them since they may be the only match. Equal scores order by source path,
+    then chunk order: rowids alone would follow which file a refresh happened to write first.
     """
     words = list(dict.fromkeys(word.lower() for word in _WORD.findall(query)))[:_MAX_KEYWORD_TERMS]
-    if words:
+    if words and chunk_count is not None:
         terms = _index_terms(connection, words)
         all_terms = sorted(set().union(*terms))
         common = {
@@ -558,10 +572,10 @@ def _reciprocal_rank_fusion(*rankings: Sequence[int]) -> list[int]:
     return sorted(fused, key=lambda rowid: -fused[rowid])
 
 
-def _hits(connection: sqlite3.Connection, ranked: Sequence[tuple[int, float]], *, limit: int) -> list[SearchHit]:
-    """Build hits for ranked ``(rowid, cosine distance)`` pairs, dropping a document's repeated chunks.
+def _hits(connection: sqlite3.Connection, ranked: Sequence[tuple[int, float | None]], *, limit: int) -> list[SearchHit]:
+    """Build hits for ranked rowids, dropping a document's repeated chunks.
 
-    A hit shows its source, its reader keys, and its distance; the row keys that serve indexing, the source signature,
+    A hit shows its source, its reader keys, and its cosine distance when available. The indexing keys, source signature,
     and legacy ``content_hash``, ``content_id``, and ``linked_to`` keys from older collections stay out of it.
     """
     rows = {
@@ -578,7 +592,8 @@ def _hits(connection: sqlite3.Connection, ranked: Sequence[tuple[int, float]], *
         stored = json.loads(metadata_json)
         name = stored.pop("name", None)
         meta_data = {key: value for key, value in stored.items() if key not in _INDEXING_KEYS}
-        meta_data[DISTANCE_KEY] = distance
+        if distance is not None:
+            meta_data[DISTANCE_KEY] = distance
         hit = SearchHit(content=document, name=None if name is None else str(name), meta_data=meta_data)
         if (hit.name, hit.content) in seen:
             continue

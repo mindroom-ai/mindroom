@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 @register_tool_with_metadata(
     name="gemini",
+    ai_service_tool=True,
     file_access=ToolFileAccess.NONE,
     display_name="Gemini",
     description="Google AI API services for generating images and videos using Gemini models",

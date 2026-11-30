@@ -23,7 +23,12 @@ from mindroom.llm.runs import RunRequirement
 from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
-from mindroom.tool_system.invocation import execute_tool_call, model_tool_outcome, run_tool_call
+from mindroom.tool_system.invocation import (
+    ai_service_tool_refusal,
+    execute_tool_call,
+    model_tool_outcome,
+    run_tool_call,
+)
 from mindroom.tool_system.progress import structured_result_requested
 from mindroom.tool_system.runtime_context import (
     detached_authority_scope,
@@ -574,6 +579,8 @@ def _admit_call(
     requirement: RunRequirement | None,
 ) -> AgentToolCallStep | AgentToolCallWaiting | None:
     """Validate, plan, and charge the call under the catalog's admission lock."""
+    if (refusal := ai_service_tool_refusal(binding.function.registered_toolkit)) is not None:
+        return _failure(binding, call_id, arguments, refusal)
     catalog = binding.catalog
     if requirement is not None:
         _check_resolves(requirement, binding, call_id, arguments)

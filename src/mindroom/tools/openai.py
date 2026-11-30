@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 @register_tool_with_metadata(
     name="openai",
+    ai_service_tool=True,
     file_access=ToolFileAccess.AGENT,
     display_name="OpenAI",
     description="AI-powered tools for transcription, image generation, and speech synthesis",

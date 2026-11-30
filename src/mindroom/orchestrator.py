@@ -1079,6 +1079,16 @@ class _MultiAgentOrchestrator:
         """Return the hook bindings of the runtime's own emissions, which each room's poster and steward back."""
         return service_hook_bindings(self, self._hook_lifetime)
 
+    async def on_room_model_lock_changed(self, room_id: str) -> None:
+        """Notify every call manager: a call can carry a brief from a different room."""
+        await asyncio.gather(
+            *(
+                manager.on_room_model_lock_changed(room_id)
+                for bot in self.agent_bots.values()
+                if (manager := bot.call_manager) is not None
+            ),
+        )
+
     def room_steward(self, room_id: str) -> AgentBot | None:
         """Return the bot that does one room's shared invisible work now."""
         return room_steward(self.agent_bots, room_id)

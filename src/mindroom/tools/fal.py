@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 @register_tool_with_metadata(
     name="fal",
+    ai_service_tool=True,
     file_access=ToolFileAccess.NONE,
     display_name="Fal",
     description="AI model serving platform for media generation (images and videos)",

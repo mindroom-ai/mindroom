@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 @register_tool_with_metadata(
     name="lumalabs",
+    ai_service_tool=True,
     file_access=ToolFileAccess.NONE,
     display_name="Luma Labs",
     description="3D content creation and video generation using Luma AI Dream Machine",

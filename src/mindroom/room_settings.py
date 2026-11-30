@@ -389,6 +389,27 @@ def observe_room_settings_event(
     return setting
 
 
+async def read_room_state_with_model_lock(
+    client: nio.AsyncClient,
+    runtime_paths: RuntimePaths,
+    room_id: str,
+) -> nio.RoomGetStateResponse | nio.RoomGetStateError:
+    """Read full state and confirm its lock, without replacing a sync event seen during the read."""
+    import nio  # noqa: PLC0415 - config reads the copy without loading the Matrix client
+
+    order = next(_order)
+    response = await client.room_get_state(room_id)
+    if isinstance(response, nio.RoomGetStateResponse):
+        content = next((event.get("content") for event in response.events if _setting_of(event) is ALLOWED_MODELS), {})
+        _take(
+            _key(ALLOWED_MODELS, runtime_paths, room_id),
+            _value_from_content(ALLOWED_MODELS, content),
+            order,
+            confirmed=True,
+        )
+    return response
+
+
 def seed_room_settings(runtime_paths: RuntimePaths, room_id: str, events: Iterable[Mapping[str, object]]) -> None:
     """Take each setting from a full read of the room's state made for something else, unless it is known already.
 

@@ -24,19 +24,20 @@ from mindroom.knowledge.registry import (
     get_published_index,
     refresh_target_for_published_index_key,
 )
-from mindroom.knowledge.rerank import build_reranker
+from mindroom.knowledge.rerank import RerankerPolicy, build_reranker
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
 from mindroom.logging_config import get_logger
+from mindroom.room_model_policy import active_lock_policy, policy_allows_embedder, policy_allows_reranker
 from mindroom.runtime_protocols import SupportsConfigOrchestrator  # noqa: TC001
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from mindroom.config.knowledge import RerankerConfig
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.knowledge.rerank import Reranker
+    from mindroom.room_model_policy import RoomModelPolicy
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
@@ -237,7 +238,7 @@ def _finish_base_knowledge_resolution(
         if lookup.reader is not None
         else None
     )
-    if refresh_scheduler is not None and not refreshing:
+    if refresh_scheduler is not None and not refreshing and policy_allows_embedder(config, active_lock_policy()):
         availability = _schedule_refresh_for_availability(
             refresh_scheduler,
             base_id,
@@ -351,7 +352,7 @@ async def resolve_agent_knowledge_access_async(
 
 
 @dataclass(frozen=True)
-class _DeferredReranker:
+class _DeferredReranker(RerankerPolicy):
     """The configured reranker, built each time it scores.
 
     A slow build, such as the first install of the sentence-transformers extra, then counts against the caller's
@@ -359,17 +360,22 @@ class _DeferredReranker:
     scoring, which keeps the search order.
     """
 
-    config: RerankerConfig
+    config: Config
     runtime_paths: RuntimePaths
 
+    def allows_retrieval(self, policy: RoomModelPolicy) -> bool:
+        """When knowledge search is keyword-only, keep its FTS5 order regardless of reranker opt-in."""
+        return policy_allows_embedder(self.config, policy) and policy_allows_reranker(self.config, policy)
+
     async def ascore(self, query: str, documents: Sequence[str]) -> list[float]:
-        reranker = await build_reranker(self.config, self.runtime_paths)
+        self.check_policy()
+        reranker = await build_reranker(self.settings, self.runtime_paths)
         return await reranker.ascore(query, documents)
 
 
 def configured_reranker(config: Config, runtime_paths: RuntimePaths) -> Reranker | None:
     """Return the configured reranker, built when it scores, or None when none is configured."""
-    return None if config.reranker is None else _DeferredReranker(config.reranker, runtime_paths)
+    return None if config.reranker is None else _DeferredReranker(config.reranker, config, runtime_paths)
 
 
 def _merge_agent_knowledge_resolutions(

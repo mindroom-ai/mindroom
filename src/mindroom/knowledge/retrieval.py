@@ -9,7 +9,9 @@ from time import perf_counter
 from typing import TYPE_CHECKING
 
 from mindroom.judgment.answers import JudgmentError
+from mindroom.knowledge.rerank import reranking_allowed
 from mindroom.logging_config import get_logger
+from mindroom.room_model_policy import RoomModelPolicyViolation
 from mindroom.token_counting.counts import count
 from mindroom.token_counting.families import o200k_counter
 
@@ -77,7 +79,7 @@ async def retrieve[T](
     candidates in their given order, selected by their hybrid scores; so does a finite score outside [0, 1] when
     ``min_rerank_score`` reads the scores on that scale.
     """
-    if reranker is None or not candidates:
+    if reranker is None or not candidates or not reranking_allowed(reranker):
         return _select(candidates, selection, reranked=False)
     started = perf_counter()
     try:
@@ -87,6 +89,8 @@ async def retrieve[T](
         if len(scores) != len(candidates) or not all(_valid(score, unit_interval=unit_interval) for score in scores):
             msg = f"reranker returned {len(scores)} scores for {len(candidates)} candidates, or an invalid one"
             raise _InvalidScoresError(msg)  # noqa: TRY301 - one fallback for every way reranking fails
+    except RoomModelPolicyViolation:
+        raise
     except (JudgmentError, TimeoutError, _InvalidScoresError) as exc:
         # Known failures can repeat every turn, such as a lasting outage; their cause needs no traceback.
         detail = str(exc)

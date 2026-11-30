@@ -25,6 +25,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_audio_message
 from mindroom.matrix.voice_message import can_prepare_voice_audio, prepare_voice_audio_bytes
 from mindroom.model_defaults import LOCAL_OPENAI_API_KEY_DEFAULT, OPENAI_TTS, OPENROUTER_BASE_URL_DEFAULT
+from mindroom.room_model_policy import active_lock_policy
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.voice.openai_realtime_speech import (
     RealtimeSpeechError,
@@ -72,7 +73,8 @@ def _normalize_openai_base_url(base_url: str | None) -> str | None:
 def _is_openrouter_base_url(base_url: str | None) -> bool:
     if base_url is None:
         return False
-    return urlparse(base_url).hostname == "openrouter.ai"
+    host = (urlparse(base_url).hostname or "").rstrip(".")
+    return host == "openrouter.ai" or host.endswith(".openrouter.ai")
 
 
 def _is_openrouter_model(model: str) -> bool:
@@ -97,12 +99,14 @@ class MatrixVoiceMessageTools(Toolkit):
         base_url: str | None = None,
         voice: str = "alloy",
         response_format: str = _DEFAULT_RESPONSE_FORMAT,
+        allow_in_locked_rooms: bool = False,
     ) -> None:
         self._api_key = api_key
         self._model = model
         self._base_url = _normalize_openai_base_url(base_url)
         self._voice = voice
         self._response_format = response_format
+        self._allow_in_locked_rooms = allow_in_locked_rooms
         self._message_operations = MatrixMessageOperations()
         super().__init__(
             name="matrix_voice_message",
@@ -125,9 +129,9 @@ class MatrixVoiceMessageTools(Toolkit):
             room_id=room_id,
         )
 
-    def _base_url_for_context(self, context: ToolRuntimeContext) -> str | None:
+    def _base_url_for_context(self, context: ToolRuntimeContext, *, allow_fallback: bool) -> str | None:
         explicit = self._base_url or _normalize_openai_base_url(get_secret_from_env("TTS_URL", context.runtime_paths))
-        if explicit is not None:
+        if explicit is not None or not allow_fallback:
             return explicit
         if _is_openrouter_model(self._model):
             logger.info(
@@ -257,7 +261,18 @@ class MatrixVoiceMessageTools(Toolkit):
                 message=f"response_format must be one of: {', '.join(sorted(_ALLOWED_RESPONSE_FORMATS))}.",
             )
 
-        base_url = self._base_url_for_context(context)
+        policy = active_lock_policy()
+        base_url = self._base_url_for_context(context, allow_fallback=policy is None)
+        if policy is not None and (
+            policy.is_fail_closed
+            or not self._allow_in_locked_rooms
+            or not base_url
+            or (not self._base_url and _is_openrouter_base_url(base_url))
+        ):
+            return self._payload(
+                "error",
+                message="The room model lock requires TTS opt-in and an explicit endpoint (base_url for OpenRouter).",
+            )
         response_format = self._response_format_for_target(base_url)
         if not can_prepare_voice_audio(response_format):
             return self._payload(

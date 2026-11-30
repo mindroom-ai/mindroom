@@ -76,6 +76,7 @@ from mindroom.matrix_rtc.key_transport import ToDeviceFrameKeyTransport
 from mindroom.matrix_rtc.transcript import CallTranscript
 from mindroom.matrix_rtc.voice_agent import (
     MATRIX_CALLS_MODULES,
+    CallAgentResponse,
     CascadedVoiceAgentOptions,
     CascadedVoiceBridge,
     LiveVoiceAgentOptions,
@@ -88,6 +89,16 @@ from mindroom.response_admission import (
     ResponseAdmissionGate,
     ResponseAdmissionRefusedError,
 )
+from mindroom.room_model_policy import (
+    active_lock_policy,
+    intersect_policies,
+    policy_allows_speech_service,
+    policy_is_subset_of,
+    redirect_model_for_policy,
+    resolve_room_model_policy,
+    room_model_policy_scope,
+)
+from mindroom.room_settings import read_room_state_with_model_lock, refresh_allowed_models
 from mindroom.session_ids import create_session_id
 from mindroom.timing import elapsed_ms_between
 from mindroom.token_counting.counts import count
@@ -95,7 +106,7 @@ from mindroom.token_counting.families import load_o200k, openai_model_counter
 from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dependency_environment
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
     from collections.abc import Set as AbstractSet
 
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
@@ -107,6 +118,7 @@ if TYPE_CHECKING:
     from mindroom.matrix_rtc.call_origin import CallOrigin
     from mindroom.matrix_rtc.call_session import VoiceBridgeLike
     from mindroom.matrix_rtc.voice_agent import CallVoiceAgentOptions
+    from mindroom.room_model_policy import RoomModelPolicy
     from mindroom.tool_system.runtime_context import ToolRuntimeContext, ToolRuntimeSupport
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -236,6 +248,18 @@ class _LogicalCallState:
     roster_gap_deadline_ms: int | None = None
     #: Mid-call speaking rate override preserved across media-session reconnects.
     speaking_rate: float | None = None
+    call_profile: CallProfile | None = None
+    #: A reconnect keeps the previous turns, so unlocking must not widen their policy mid-call.
+    model_policy: RoomModelPolicy | None = None
+    origin_room_id: str | None = None
+
+
+def _profile_allowed(profile: CallProfile, policy: RoomModelPolicy | None) -> bool:
+    return policy is None or (
+        profile.backend == "cascaded"
+        and policy_allows_speech_service(profile.stt, policy)
+        and policy_allows_speech_service(profile.tts, policy)
+    )
 
 
 def _effective_starting_speaking_rate(
@@ -577,6 +601,49 @@ class CallManager:
             room_id="*",
         )
 
+    def _room_policy(self, room_id: str) -> RoomModelPolicy | None:
+        return resolve_room_model_policy(self._config, self._runtime_paths, room_id)
+
+    def _call_policy(self, room_id: str, logical: _LogicalCallState) -> RoomModelPolicy | None:
+        return intersect_policies(logical.model_policy, self._room_policy(room_id))
+
+    async def on_room_model_lock_changed(self, room_id: str) -> None:
+        """Revoke disallowed calls once the call room or its origin's new policy is cached."""
+        for call_room_id, room_call in list(self._rooms.items()):
+            logical = room_call.logical_call
+            if call_room_id != room_id and (logical is None or logical.origin_room_id != room_id):
+                continue
+            await self._apply_room_model_lock(call_room_id, room_call)
+
+    async def _apply_room_model_lock(self, room_id: str, room_call: _RoomCall) -> None:
+        logical = room_call.logical_call
+        if logical is None or logical.call_profile is None:
+            return
+        policy = self._room_policy(room_id)
+        if room_call.session is not None or room_call.starting_call is not None:
+            logical.model_policy = intersect_policies(logical.model_policy, policy)
+        policy = logical.model_policy or policy
+        if policy is not None and (live := self._live_transcripts.get(room_id)) is not None:
+            live[1].stop_persisting()
+        if (
+            _profile_allowed(logical.call_profile, policy)
+            and (policy is None or logical.call_profile == self._call_config)
+            and (
+                logical.origin_room_id is None or policy_is_subset_of(policy, self._room_policy(logical.origin_room_id))
+            )
+        ):
+            return
+        logical.join_block = "config"
+        room_call.clear_reconcile_retry()
+        # Stop admitting audio before any Matrix cleanup; do not wait for the reconcile lock.
+        if room_call.session is not None:
+            room_call.session.deps.bridge.set_participant_identities(frozenset())
+        if (starting := room_call.starting_call) is not None:
+            starting.session.deps.bridge.set_participant_identities(frozenset())
+            starting.task.cancel()
+            await asyncio.gather(starting.task, return_exceptions=True)
+        await room_call.stop_session()
+
     async def _evict_unowned_room(
         self,
         room_id: str,
@@ -613,7 +680,10 @@ class CallManager:
         unblocked_rooms: list[nio.MatrixRoom] = []
         for room_id in list(self._rooms):
             room_call = self._rooms.get(room_id)
-            if room_call is None or room_call.logical_call is None or room_call.logical_call.join_block != "config":
+            if room_call is None:
+                continue
+            await self._apply_room_model_lock(room_id, room_call)
+            if room_call.logical_call is None or room_call.logical_call.join_block != "config":
                 continue
             lock = self._locks.setdefault(room_id, asyncio.Lock())
             async with lock:
@@ -952,6 +1022,7 @@ class CallManager:
         joined_user_ids: AbstractSet[str],
     ) -> None:
         """Apply one authoritative room/call roster to the active session."""
+        await self._apply_room_model_lock(room.room_id, room_call)
         if not members and self._hold_through_roster_gap(room, room_call, joined_user_ids):
             return
         if not members or not self._members_are_authorized(members, room.room_id):
@@ -1001,6 +1072,13 @@ class CallManager:
         if self._response_admission_gate.closed:
             # A forced replacement may have planned this agent as idle; join once it publishes its config.
             self._schedule_reconcile_retry(room, room_call)
+            return
+        profile = self._call_config
+        logical_call.call_profile = profile
+        logical_call.origin_room_id = None
+        if profile is not None and not _profile_allowed(profile, self._call_policy(room.room_id, logical_call)):
+            logger.info("call_join_refused_by_room_model_lock", room_id=room.room_id, agent=self._agent_name)
+            logical_call.join_block = "config"
             return
         # Count the call as active before tool materialization captures the current config.
         room_call.joining_requester = members[0].user_id
@@ -1199,7 +1277,7 @@ class CallManager:
         """
         try:
             async with asyncio.timeout(_STATE_FETCH_TIMEOUT_S):
-                response = await self._client.room_get_state(room_id)
+                response = await read_room_state_with_model_lock(self._client, self._runtime_paths, room_id)
         except _MATRIX_NETWORK_ERRORS as error:  # Includes the timeout's TimeoutError.
             logger.warning("call_state_fetch_failed", room_id=room_id, error=str(error) or type(error).__name__)
             return None
@@ -1304,7 +1382,12 @@ class CallManager:
         async def finish_call() -> None:
             # A join that failed before its agent was prepared has no transcript to finish.
             if prepared is not None:
-                await self._finish_call(prepared, room_id=room_id, requester_id=requester_id)
+                await self._finish_call(
+                    prepared,
+                    room_id=room_id,
+                    requester_id=requester_id,
+                    source_policy=logical_call.model_policy,
+                )
 
         try:
             session = CallSession(
@@ -1318,11 +1401,7 @@ class CallManager:
                     fetch_grant=lambda: fetch_sfu_grant(self._client, room_id, service, ssl_verify=self._ssl_verify),
                     prepare_agent=prepare_agent,
                     livekit_service_url=service,
-                    start_is_allowed=lambda: self._call_start_is_allowed(
-                        room_id,
-                        requester_id,
-                        logical_call,
-                    ),
+                    start_is_allowed=lambda: self._call_start_is_allowed(room_id, requester_id, logical_call),
                     on_stopped=finish_call,
                     on_failure=lambda message: self._send_call_failure_notice(
                         room_id,
@@ -1384,7 +1463,8 @@ class CallManager:
         origin_context = None
         try:
             async with asyncio.timeout(_ORIGIN_RESOLUTION_TIMEOUT_S):
-                origin_context = await self._resolve_origin_context(room_id, requester_id, agent_call_events)
+                with room_model_policy_scope(logical_call.model_policy):
+                    origin_context = await self._resolve_origin_context(room_id, requester_id, agent_call_events)
         except TimeoutError:
             logger.warning(
                 "call_origin_resolution_timed_out",
@@ -1399,34 +1479,47 @@ class CallManager:
             logical_call.speaking_rate = rate
             bridge.set_speaking_rate(rate)
 
+        policy = self._call_policy(room_id, logical_call)
+        if not _profile_allowed(call_config, policy):
+            raise _CallAgentUnavailableError
         try:
-            tooling = await self._build_tooling(
-                room_id,
-                requester_id=requester_id,
-                session_id=logical_call.agent_session_id,
-                call_config=call_config,
-                origin_context=origin_context,
-                set_speaking_rate=set_speaking_rate,
-                initial_speaking_rate=_effective_starting_speaking_rate(call_config, logical_call),
-            )
-            transcript = CallTranscript.start(
-                agent_name=self._agent_name,
-                config=self._config,
-                runtime_paths=self._runtime_paths,
-                execution_identity=tooling.execution_identity,
-                room_id=room_id,
-                room_display_name=room.display_name or room_id,
-            )
-            options = await self._build_voice_agent_options(
-                tooling=tooling,
-                transcript=transcript,
-                room=room,
-                bridge=bridge,
-                backend=backend,
-                call_config=call_config,
-                logical_call=logical_call,
-                origin_context=origin_context,
-            )
+            with room_model_policy_scope(policy):
+                policy = active_lock_policy()
+                logical_call.model_policy = policy
+                if origin_context is not None:
+                    origin_room_id = origin_context.origin.room_id
+                    if policy_is_subset_of(policy, self._room_policy(origin_room_id)):
+                        logical_call.origin_room_id = origin_room_id
+                    else:
+                        origin_context = None
+                tooling = await self._build_tooling(
+                    room_id,
+                    requester_id=requester_id,
+                    session_id=logical_call.agent_session_id,
+                    call_config=call_config,
+                    origin_context=origin_context,
+                    set_speaking_rate=set_speaking_rate,
+                    initial_speaking_rate=_effective_starting_speaking_rate(call_config, logical_call),
+                )
+                transcript = CallTranscript.start(
+                    agent_name=self._agent_name,
+                    config=self._config,
+                    runtime_paths=self._runtime_paths,
+                    execution_identity=tooling.execution_identity,
+                    room_id=room_id,
+                    room_display_name=room.display_name or room_id,
+                    persist=policy is None,
+                )
+                options = await self._build_voice_agent_options(
+                    tooling=tooling,
+                    transcript=transcript,
+                    room=room,
+                    bridge=bridge,
+                    backend=backend,
+                    call_config=call_config,
+                    logical_call=logical_call,
+                    origin_context=origin_context,
+                )
         except Exception as error:
             logger.warning(
                 "call_join_skipped_agent_materialization_failed",
@@ -1486,6 +1579,8 @@ class CallManager:
             and room_call is not None
             and room_call.logical_call is logical_call
             and logical_call.join_block is None
+            and logical_call.call_profile is not None
+            and _profile_allowed(logical_call.call_profile, self._call_policy(room_id, logical_call))
             and self._is_authorized_call_member(requester_id, room_id)
             and self._is_configured_call_room(self._client.rooms.get(room_id) or room_call.room)
         )
@@ -1684,6 +1779,16 @@ class CallManager:
         context = self._call_room_context(room_id, requester_id)
         if context is None:
             return None
+        # The origin reader itself requires the agent to be joined there. A lock may predate our sync.
+        if origin.room_id in self._client.rooms and origin.room_id != room_id:
+            await refresh_allowed_models(self._client, self._runtime_paths, origin.room_id)
+        call_policy = intersect_policies(active_lock_policy(), self._room_policy(room_id))
+        if (call_policy is not None and call_policy.is_fail_closed) or not policy_is_subset_of(
+            call_policy,
+            self._room_policy(origin.room_id),
+        ):
+            logger.info("call_origin_refused_by_room_model_lock", room_id=room_id, origin_room_id=origin.room_id)
+            return None
         return await resolve_call_origin_context(origin, context=context)
 
     def _call_room_context(self, room_id: str, requester_id: str) -> ToolRuntimeContext | None:
@@ -1700,7 +1805,14 @@ class CallManager:
             agent_name=self._agent_name,
         )
 
-    async def _finish_call(self, agent: _PreparedCallAgent, *, room_id: str, requester_id: str) -> None:
+    async def _finish_call(
+        self,
+        agent: _PreparedCallAgent,
+        *,
+        room_id: str,
+        requester_id: str,
+        source_policy: RoomModelPolicy | None,
+    ) -> None:
         """Finalize the transcript, then hand posting it to the origin to a background task.
 
         Teardown runs under the room lock, sometimes while a config reload keeps
@@ -1710,7 +1822,11 @@ class CallManager:
         if (live := self._live_transcripts.get(room_id)) is not None and live[1] is transcript:
             del self._live_transcripts[room_id]
         duration_seconds = transcript.elapsed_seconds()
-        with call_helper_usage(agent.execution_identity, config=self._config, runtime_paths=self._runtime_paths):
+        source_policy = intersect_policies(source_policy, self._room_policy(room_id))
+        with (
+            room_model_policy_scope(source_policy),
+            call_helper_usage(agent.execution_identity, config=self._config, runtime_paths=self._runtime_paths),
+        ):
             await transcript.finalize(config=self._config, runtime_paths=self._runtime_paths)
         if origin_context is None or self._shutting_down:
             return
@@ -1721,6 +1837,7 @@ class CallManager:
                 room_id=room_id,
                 requester_id=requester_id,
                 origin=origin_context.origin,
+                source_policy=source_policy,
             ),
         )
         self._track_background_task(task, event="call_writeback_failed", room_id=room_id)
@@ -1733,6 +1850,7 @@ class CallManager:
         room_id: str,
         requester_id: str,
         origin: CallOrigin,
+        source_policy: RoomModelPolicy | None,
     ) -> None:
         """Post one finished call's transcript once admitted, if the caller can still access the origin."""
         try:
@@ -1762,6 +1880,19 @@ class CallManager:
                         agent=self._agent_name,
                     )
                     return
+                source = intersect_policies(source_policy, self._room_policy(room_id))
+                if source is not None:
+                    if source.is_fail_closed:
+                        return
+                    await refresh_allowed_models(self._client, self._runtime_paths, origin.room_id)
+                    destination = self._room_policy(origin.room_id)
+                    source = intersect_policies(source, self._room_policy(room_id))
+                    if (
+                        destination is None
+                        or destination.is_fail_closed
+                        or not policy_is_subset_of(destination, source)
+                    ):
+                        return
                 await post_call_writeback(context=context, origin=origin, writeback=writeback)
         except ResponseAdmissionRefusedError:
             return
@@ -1793,6 +1924,9 @@ class CallManager:
             active_model_name = call_config.agent_model
         elif call_config.backend == "cascaded":
             active_model_name = call_config.model
+            policy = active_lock_policy()
+            if policy is not None and active_model_name is not None and not policy.allows_model(active_model_name):
+                active_model_name = redirect_model_for_policy(self._config, self._runtime_paths, room_id, policy)
         starting_rate = (
             initial_speaking_rate
             if initial_speaking_rate is not None
@@ -1850,7 +1984,8 @@ class CallManager:
             yield False
             return
         try:
-            yield self._is_authorized_call_member(requester_id, room_id)
+            with room_model_policy_scope(self._room_policy(room_id)):
+                yield self._is_authorized_call_member(requester_id, room_id)
         finally:
             await admission.__aexit__(None, None, None)
 
@@ -1960,14 +2095,23 @@ class CallManager:
                 on_session_terminated=on_session_terminated,
                 on_session_error=on_session_error,
             )
-        if backend.stt is None or backend.tts is None or tooling.responder is None:
+        responder = tooling.responder
+        if backend.stt is None or backend.tts is None or responder is None:
             msg = "Cascaded call agent was not fully materialized"
             raise RuntimeError(msg)
+
         return CascadedVoiceAgentOptions(
             stt=backend.stt,
             tts=backend.tts,
             speed=effective_speed,
-            respond=tooling.responder,
+            respond=partial(
+                self._respond_cascaded,
+                room_id=room.room_id,
+                profile=call_config,
+                logical_call=logical_call,
+                responder=responder,
+                origin_room_id=origin_context.origin.room_id if origin_context is not None else None,
+            ),
             finalize_spoken_response=tooling.finalize_spoken_response,
             close_responder=tooling.close,
             greeting_text="Hello, I joined the call.",
@@ -1976,3 +2120,22 @@ class CallManager:
             on_session_terminated=on_session_terminated,
             on_session_error=on_session_error,
         )
+
+    async def _respond_cascaded(
+        self,
+        text: str,
+        on_tools_executed: Callable[[list[str]], None] | None,
+        *,
+        room_id: str,
+        profile: CallProfile,
+        logical_call: _LogicalCallState,
+        responder: Callable[[str, Callable[[list[str]], None] | None], Awaitable[CallAgentResponse]],
+        origin_room_id: str | None,
+    ) -> CallAgentResponse:
+        with room_model_policy_scope(self._call_policy(room_id, logical_call)):
+            policy = active_lock_policy()
+            if not _profile_allowed(profile, policy) or (
+                origin_room_id is not None and not policy_is_subset_of(policy, self._room_policy(origin_room_id))
+            ):
+                return CallAgentResponse(text="")
+            return await responder(text, on_tools_executed)

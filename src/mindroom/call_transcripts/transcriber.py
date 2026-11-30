@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.helper_usage import record_system_usage
 from mindroom.logging_config import get_logger
+from mindroom.room_model_policy import active_lock_policy, policy_allows_stt
 from mindroom.voice.handler import transcribe_speech
 
 if TYPE_CHECKING:
@@ -29,6 +30,8 @@ class SpeechTranscriber:
     async def transcribe(self, audio: bytes, *, call_id: str, user_id: str, seconds: float) -> str | None:
         """Return what was said, recording the speech service's usage; None when it could not be transcribed."""
         config = self.config()
+        if not policy_allows_stt(config, active_lock_policy()):
+            return None
         languages = config.calls.transcripts.languages
         transcript: SpeechTranscript | None = await transcribe_speech(
             audio,

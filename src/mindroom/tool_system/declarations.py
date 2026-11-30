@@ -188,6 +188,7 @@ class ToolMetadata:
     consumes_workspace_paths: bool = False
     # Runs arbitrary programs (shell, interpreters, containers); independent of the file_access class.
     executes_code: bool = False
+    ai_service_tool: bool = False
     requires_room_context: bool = False
     requires_conversation: bool = False
     icon: str | None = None

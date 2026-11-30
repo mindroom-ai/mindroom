@@ -22,6 +22,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix_rtc.spoken_turns import spoken_continuation
 from mindroom.memory import add_agent_memory, redact_memory_text
 from mindroom.path_confinement import open_directory_within_root, open_regular_file_at, read_regular_file_within_root
+from mindroom.room_model_policy import resolve_room_model_policy
 from mindroom.runtime_resolution import resolve_agent_runtime
 
 if TYPE_CHECKING:
@@ -58,6 +59,7 @@ def _call_transcript_roots(
     config: Config,
     runtime_paths: RuntimePaths,
     execution_identity: ToolExecutionIdentity | None,
+    create: bool,
 ) -> tuple[Path, Path]:
     """Resolve transcript storage and portable-reference roots for one caller scope."""
     agent_runtime = resolve_agent_runtime(
@@ -65,7 +67,7 @@ def _call_transcript_roots(
         config,
         runtime_paths,
         execution_identity=execution_identity,
-        create=True,
+        create=create,
     )
     if agent_memory_backend(config, agent_name) == "file":
         workspace = agent_runtime.workspace
@@ -97,6 +99,7 @@ class CallTranscript:
     _header_written: bool = field(default=False, init=False)
     _open_speaker: str | None = field(default=None, init=False)
     _flush_task: asyncio.Task[None] | None = field(default=None, init=False)
+    _persistence_blocked: bool = field(default=False, init=False)
 
     @classmethod
     def start(
@@ -108,17 +111,20 @@ class CallTranscript:
         execution_identity: ToolExecutionIdentity | None,
         room_id: str,
         room_display_name: str,
+        persist: bool = True,
     ) -> CallTranscript:
         """Create the transcript for a call starting now."""
         started_at = datetime.now(tz=UTC)
+        persist = persist and resolve_room_model_policy(config, runtime_paths, room_id) is None
         transcript_root, reference_root = _call_transcript_roots(
             agent_name=agent_name,
             config=config,
             runtime_paths=runtime_paths,
             execution_identity=execution_identity,
+            create=persist,
         )
         path = _new_call_transcript_path(transcript_root, room_id=room_id, started_at=started_at)
-        return cls(
+        transcript = cls(
             path=path,
             agent_name=agent_name,
             room_id=room_id,
@@ -127,6 +133,15 @@ class CallTranscript:
             reference_root=reference_root,
             execution_identity=execution_identity,
         )
+
+        if not persist:
+            transcript.stop_persisting()
+        return transcript
+
+    def stop_persisting(self) -> None:
+        """Keep live turns available to the caller, but never archive or backfill them after a lock."""
+        self._persistence_blocked = True
+        self._pending.clear()
 
     def record(self, speaker: str, text: str, spoken_at: float) -> None:
         """Record one finalized item whose speech started at Unix time ``spoken_at`` (safe from sync callbacks).
@@ -140,6 +155,9 @@ class CallTranscript:
         continues = self._open_speaker == speaker
         since_start = max(0.0, spoken_at - self.started_at.timestamp())
         self._spoken.append((speaker, text, min(since_start, self.elapsed_seconds()), continues))
+        if self._persistence_blocked:
+            self._open_speaker = speaker
+            return
         if continues:
             self._pending.append(spoken_continuation(text))
         else:
@@ -184,7 +202,7 @@ class CallTranscript:
 
     def record_tool_use(self, tool_names: list[str]) -> None:
         """Record one realtime tool-execution round without counting it as speech."""
-        if not tool_names:
+        if not tool_names or self._persistence_blocked:
             return
         self._end_open_line()
         stamp = datetime.now(tz=UTC).strftime("%H:%M:%S")
@@ -234,7 +252,7 @@ class CallTranscript:
 
     def _flush_sync(self) -> None:
         lines = list(self._pending)
-        if not lines:
+        if self._persistence_blocked or not lines:
             return
         with _open_transcript_for_append(self.reference_root, self.path.relative_to(self.reference_root)) as handle:
             if not self._header_written:
@@ -249,6 +267,10 @@ class CallTranscript:
 
     async def finalize(self, *, config: Config, runtime_paths: RuntimePaths) -> None:
         """Flush remaining turns and store a memory reference for the call."""
+        if resolve_room_model_policy(config, runtime_paths, self.room_id) is not None:
+            self.stop_persisting()
+        if self._persistence_blocked:
+            return
         duration_minutes = max(1, round(self.elapsed_seconds() / 60))
         self._end_open_line()
         try:
@@ -261,7 +283,7 @@ class CallTranscript:
                 error=str(error),
             )
             return
-        if not self._spoken:
+        if self._persistence_blocked or not self._spoken:
             return
         memory_backend = agent_memory_backend(config, self.agent_name)
         if memory_backend == "none":
@@ -282,6 +304,8 @@ class CallTranscript:
                     truncate=True,
                 )
                 memory_content = f"{summary}\n\n{redact_memory_text(transcript.decode('utf-8', errors='replace'))}"
+            if resolve_room_model_policy(config, runtime_paths, self.room_id) is not None:
+                return
             await add_agent_memory(
                 memory_content,
                 self.agent_name,

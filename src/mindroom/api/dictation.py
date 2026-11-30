@@ -10,7 +10,7 @@ from collections import OrderedDict, deque
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from fastapi.routing import APIRoute
 
@@ -19,6 +19,7 @@ from mindroom.api import config_lifecycle
 from mindroom.api.app_state import app_state, ensure_app_state
 from mindroom.api.auth import is_administrator
 from mindroom.api.bounded_form import InvalidMultipartFormError, RequestBodyTooLargeError, parse_multipart_form
+from mindroom.api.room_reads import read_in_room
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.entity_resolution import prepared_entity_names_by_user_id
@@ -26,6 +27,13 @@ from mindroom.helper_usage import record_system_usage
 from mindroom.logging_config import get_logger
 from mindroom.plugin_http import require_client_user
 from mindroom.requester_identity import is_access_checked_requester_id, resolve_human_requester_alias
+from mindroom.room_model_policy import (
+    active_lock_policy,
+    policy_allows_stt,
+    resolve_room_model_policy,
+    room_model_policy_scope,
+)
+from mindroom.room_settings import refresh_allowed_models
 from mindroom.voice.handler import resolve_stt_connection, transcribe_speech
 from mindroom.voice.wav import WavError, wav_seconds
 
@@ -37,6 +45,7 @@ if TYPE_CHECKING:
     from mindroom.api.config_lifecycle import ApiSnapshot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.room_model_policy import RoomModelPolicy
 
 logger = get_logger(__name__)
 
@@ -374,6 +383,41 @@ async def _authorize_user(
     raise _DictationRefusedError(code="forbidden", message=_FORBIDDEN)
 
 
+async def _dictation_room_policy(
+    request: Request,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    room_id: str | None,
+) -> RoomModelPolicy | None:
+    """Dictation has no room-event preflight; check the homeserver through the room's steward."""
+    if room_id is None:
+        return None
+    message = "Could not verify the room model lock."
+    try:
+        state = await read_in_room(
+            request.app,
+            room_id,
+            lambda client: refresh_allowed_models(client, runtime_paths, room_id),
+            message,
+        )
+    except HTTPException:
+        policy = resolve_room_model_policy(config, runtime_paths, room_id)
+        if not policy_allows_stt(config, policy):
+            return policy
+        raise _DictationRefusedError(code="unavailable", message=message) from None
+    if state.read_failed_unverified:
+        raise _DictationRefusedError(code="unavailable", message=message)
+    return resolve_room_model_policy(config, runtime_paths, room_id)
+
+
+def _require_stt_allowed(config: Config) -> None:
+    if not policy_allows_stt(config, active_lock_policy()):
+        raise _DictationRefusedError(
+            code="forbidden",
+            message="Speech-to-text is not permitted by the room model lock.",
+        )
+
+
 def _decode_optional_text(fields: Mapping[str, bytes], name: str) -> str | None:
     raw = fields.get(name)
     if raw is None:
@@ -437,6 +481,9 @@ async def dictation_status(request: Request, room_id: str | None = None) -> dict
     snapshot, config = _require_enabled_snapshot(request)
     cleaned_room_id = room_id.strip() or None if room_id is not None else None
     await _authorize_user(request, user.user_id, snapshot, config, room_id=cleaned_room_id)
+    policy = await _dictation_room_policy(request, config, snapshot.runtime_paths, cleaned_room_id)
+    with room_model_policy_scope(policy):
+        _require_stt_allowed(config)
     return {"enabled": True, "maxSegmentSeconds": _MAX_SEGMENT_SECONDS, "maxSegmentBytes": _MAX_SEGMENT_BYTES}
 
 
@@ -447,25 +494,32 @@ async def transcribe_dictation(request: Request, room_id: str | None = None) -> 
     snapshot, config = _require_enabled_snapshot(request)
     cleaned_room_id = room_id.strip() or None if room_id is not None else None
     await _authorize_user(request, user.user_id, snapshot, config, room_id=cleaned_room_id)
+    runtime_paths = snapshot.runtime_paths
+    policy = await _dictation_room_policy(request, config, runtime_paths, cleaned_room_id)
+    with room_model_policy_scope(policy):
+        _require_stt_allowed(config)
 
     limiter = _dictation_limiter(request.app)
     limiter._acquire_slot(user.user_id)
     try:
         fields = await _read_dictation_form(request)
         audio, seconds, prompt, language = _extract_fields(fields)
-        limiter._check_and_record(user.user_id, seconds)
-
-        started_at = time.monotonic()
-        transcript = await transcribe_speech(
-            audio,
-            config,
-            snapshot.runtime_paths,
-            mime_type="audio/wav",
-            language=language,
-            prompt=prompt,
-            timeout_seconds=_TRANSCRIBE_TIMEOUT_SECONDS,
-            http_client=_dictation_http_client(request.app),
-        )
+        # A lock observed during the upload also applies before sending audio to STT.
+        live_policy = resolve_room_model_policy(config, runtime_paths, cleaned_room_id) if cleaned_room_id else None
+        with room_model_policy_scope(policy), room_model_policy_scope(live_policy):
+            _require_stt_allowed(config)
+            limiter._check_and_record(user.user_id, seconds)
+            started_at = time.monotonic()
+            transcript = await transcribe_speech(
+                audio,
+                config,
+                runtime_paths,
+                mime_type="audio/wav",
+                language=language,
+                prompt=prompt,
+                timeout_seconds=_TRANSCRIBE_TIMEOUT_SECONDS,
+                http_client=_dictation_http_client(request.app),
+            )
         latency_ms = round((time.monotonic() - started_at) * 1000)
     finally:
         limiter._release_slot(user.user_id)

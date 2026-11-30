@@ -18,6 +18,7 @@ from mindroom.tool_system.context_bound_streams import callback_event_stream, cl
 from mindroom.tool_system.invocation import (
     MISSING_TOOL_ERROR_TEXT,
     ToolArgumentError,
+    ai_service_tool_refusal,
     execute_tool_call,
     parse_tool_arguments,
 )
@@ -236,6 +237,9 @@ def plan_tool_batch(
         if function is None:
             logger.warning("tool_not_offered", entity=entity, tool_name=str(name)[:_MAX_LOGGED_TOOL_NAME])
             calls.append(_refused(call_id, str(name), MISSING_TOOL_ERROR_TEXT, None, counts=False))
+            continue
+        if (refusal := ai_service_tool_refusal(function.registered_toolkit)) is not None:
+            calls.append(_refused(call_id, function.name, refusal, None, counts=False))
             continue
         arguments = parse_tool_arguments(function_data.get("arguments"), function)
         if isinstance(arguments, ToolArgumentError):

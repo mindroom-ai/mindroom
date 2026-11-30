@@ -535,6 +535,13 @@ def _build_tool_config_init_kwargs(
         fields=fields,
         values=_tool_env_values(fields, init_kwargs, runtime_paths),
     )
+    if (
+        tool_name == "matrix_voice_message"
+        and init_kwargs.get("base_url")
+        and init_kwargs["base_url"] != (tool_config_overrides or {}).get("base_url")
+    ):
+        # The credential manager can set the endpoint for ordinary turns, but not for model-locked rooms.
+        init_kwargs.pop("allow_in_locked_rooms", None)
     if tool_name == "shell":
         _validate_shell_sandbox_options({"local_sandbox": "off", **init_kwargs})
     if "base_dir" in init_kwargs and isinstance(init_kwargs["base_dir"], str):

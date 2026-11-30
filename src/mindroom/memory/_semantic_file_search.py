@@ -86,6 +86,8 @@ def _memory_results_from_hits(
     # Hits arrive in hybrid rank order, which word matches can lift above closer vectors. Each score is the best cosine
     # similarity at or below its rank, so scores stay on the cosine scale merged keyword matches rank against, and
     # sorting by them keeps the hybrid order.
+    # A published knowledge reader can return FTS-only hits, which have no cosine score to merge here.
+    hits = [hit for hit in hits if DISTANCE_KEY in hit.meta_data]
     scores = list(accumulate((1.0 - hit.meta_data[DISTANCE_KEY] for hit in reversed(hits)), max))[::-1]
     results: list[MemoryResult] = []
     for rank, (hit, score) in enumerate(zip(hits, scores, strict=True), start=1):

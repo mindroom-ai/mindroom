@@ -347,7 +347,8 @@ def test_cross_encoder_is_built_with_eager_attention_on_mps_only_and_a_length_ca
     monkeypatch.setitem(sys.modules, "sentence_transformers.util", SimpleNamespace(get_device_name=lambda: device))
     monkeypatch.setattr(rerank_module, "_cross_encoders", {})
 
-    assert rerank_module._CrossEncoderReranker(model="local-model")._score("q", ["d"]) == [0.5]
+    settings = KnowledgeRerankerConfig(provider="sentence_transformers", model="local-model")
+    assert rerank_module._CrossEncoderReranker(settings=settings, model=settings.model)._score("q", ["d"]) == [0.5]
     assert built == [{"model": "local-model", "model_kwargs": model_kwargs}]
     assert encoder.max_seq_length == limit
 

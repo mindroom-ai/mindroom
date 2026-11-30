@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mindroom.failure_text import failure_text
 from mindroom.oauth.providers import is_oauth_connection_required_result
+from mindroom.room_model_policy import active_lock_policy
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import bind_current_tool_call, current_tool_call
 from mindroom.tool_system.output_files import (
@@ -34,6 +35,7 @@ from mindroom.tool_system.output_files import (
     normalize_output_path_argument,
     saved_output_envelope,
 )
+from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_model_context
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue, media_reference, read_tool_value
 from mindroom.tool_system.tool_hooks import run_sync_tool_entrypoint
@@ -284,6 +286,17 @@ def parse_tool_arguments(
     return model_arguments(cleaned, function)
 
 
+def ai_service_tool_refusal(registered_toolkit: str | None) -> str | None:
+    """Refuse a dedicated AI service before its call can be approved or dispatched."""
+    if registered_toolkit is not None:
+        context = get_tool_runtime_context()
+        registry = builtin_tool_registry() if context is None else context.plugins.tools
+        metadata = registry.get(registered_toolkit)
+        if metadata is not None and metadata.ai_service_tool and active_lock_policy() is not None:
+            return f"Tool {registered_toolkit!r} is disabled by the room model lock."
+    return None
+
+
 async def run_tool_call(
     function: ToolFunction,
     arguments: Mapping[str, Any] | None,
@@ -299,6 +312,8 @@ async def run_tool_call(
     Values for framework-reserved parameter names are dropped before middleware sees the arguments, so a resumed call
     running from its stored arguments is as clean as a freshly parsed one.
     """
+    if (refusal := ai_service_tool_refusal(function.registered_toolkit)) is not None:
+        return CallResult("denied", value=ToolOutcome(content=refusal, is_error=True, counts_as_tool_failure=False))
     call = ToolCall(function=function, arguments=model_arguments(arguments or {}, function), context=context)
     runtime = get_tool_runtime_context()
     output_path = normalize_output_path_argument(call.arguments.get(OUTPUT_PATH_ARGUMENT))
@@ -460,6 +475,7 @@ __all__ = [
     "ToolCallContext",
     "ToolMiddleware",
     "ToolNext",
+    "ai_service_tool_refusal",
     "client_tool_result",
     "current_tool_call",
     "execute_tool_call",

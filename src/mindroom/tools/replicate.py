@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 @register_tool_with_metadata(
     name="replicate",
+    ai_service_tool=True,
     file_access=ToolFileAccess.NONE,
     display_name="Replicate",
     description="Generate images and videos using AI models on the Replicate platform",

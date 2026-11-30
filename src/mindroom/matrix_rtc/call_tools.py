@@ -59,6 +59,7 @@ from mindroom.matrix_rtc.voice_agent import CallAgentResponse
 from mindroom.message_target import MessageTarget
 from mindroom.providers.names import ROUTE_PROVIDERS
 from mindroom.providers.registry import model_token_counter
+from mindroom.room_model_policy import active_lock_policy, redirect_model_for_policy
 from mindroom.room_settings import room_instructions_item
 from mindroom.session_ids import create_session_id
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -886,6 +887,9 @@ async def _run_authorized_call_agent(
     from mindroom.response_turn import ResponseTurnContext, TurnSinks  # noqa: PLC0415 - heavy optional call path
 
     if active_model_name is not None:
+        policy = active_lock_policy()
+        if policy is not None and not policy.allows_model(active_model_name):
+            active_model_name = redirect_model_for_policy(config, runtime_paths, room_id, policy)
         # Spend can cross the cap during a call, so each reply checks the budget again.
         active_model_name = resolve_turn_model(
             config,

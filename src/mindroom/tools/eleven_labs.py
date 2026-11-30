@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 @register_tool_with_metadata(
     name="eleven_labs",
+    ai_service_tool=True,
     file_access=ToolFileAccess.NONE,
     display_name="Eleven Labs",
     description="Text-to-speech and sound effect generation using AI voices",

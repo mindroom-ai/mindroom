@@ -120,7 +120,13 @@ from .response_payload_preparation import ResponsePayloadPreparer
 from .response_runner import ResponseRunner
 from .response_shutdown_diagnostics import DeferredStopPhase
 from .room_model_policy import resolve_room_model_policy, room_model_policy_scope
-from .room_settings import THREAD_MODE, observe_room_settings_event, refresh_room_setting, refresh_room_settings
+from .room_settings import (
+    ALLOWED_MODELS,
+    THREAD_MODE,
+    observe_room_settings_event,
+    refresh_room_setting,
+    refresh_room_settings,
+)
 from .steward_duties import (
     StewardDuties,
     StewardDutiesDeps,
@@ -1227,6 +1233,11 @@ class AgentBot:
             return
         in_room = event.type == ROOM_SETTINGS_EVENT_TYPE and await self._in_room(room.room_id)
         setting = observe_room_settings_event(self.runtime_paths, room.room_id, event.source) if in_room else None
+        if setting is ALLOWED_MODELS:
+            try:
+                await self.orchestrator.on_room_model_lock_changed(room.room_id)
+            except Exception:
+                self.logger.exception("call_room_model_lock_reconcile_failed", room_id=room.room_id)
         if setting is not None and self.client is not None:
             # The event may be a late copy of an older change: the room's state decides, read at once.
             self.create_owned_task(

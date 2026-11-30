@@ -11,6 +11,7 @@ import tempfile
 import wave
 from contextlib import closing
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -43,6 +44,7 @@ from mindroom.matrix_identifiers import agent_username_localpart
 from mindroom.requester_identity import runtime_matrix_domain
 from mindroom.voice import handler as voice_handler
 from tests.api.conftest import publish_api_config
+from tests.room_settings_helpers import RoomStateHomeserver
 from tests.runtime_fakes import bind_test_embedded_runtime
 
 if TYPE_CHECKING:
@@ -274,7 +276,7 @@ async def _drive_post(
 
 
 @pytest_asyncio.fixture
-async def api(tmp_path: Path) -> AsyncIterator[DictationHarness]:
+async def api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[DictationHarness]:
     """Serve MindRoom's real API app wired for dictation tests."""
     storage_path = tmp_path / "storage"
     paths = resolve_runtime_paths(
@@ -319,6 +321,9 @@ async def api(tmp_path: Path) -> AsyncIterator[DictationHarness]:
             refresh_agent_reply_memberships_when_needed=refresh_memberships,
         )
         state = app_state(main.app)
+        room_client = RoomStateHomeserver().client()
+        room_client.user_id = "@mindroom_router:localhost"
+        monkeypatch.setattr(state, "room_bots", {ROUTER_AGENT_NAME: SimpleNamespace(client=room_client, running=True)})
         state.dictation_http_client = stt_client
         state.dictation_limiter = limiter
         state.room_members = room_members

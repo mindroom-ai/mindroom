@@ -5,7 +5,14 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from mindroom.model_defaults import OPENAI_TTS
-from mindroom.tool_system.declarations import ConfigField, SetupType, ToolCategory, ToolFileAccess, ToolStatus
+from mindroom.tool_system.declarations import (
+    ConfigField,
+    SetupType,
+    ToolCategory,
+    ToolFileAccess,
+    ToolStatus,
+    bool_config_field,
+)
 from mindroom.tool_system.registration import register_tool_with_metadata
 
 if TYPE_CHECKING:
@@ -62,6 +69,14 @@ if TYPE_CHECKING:
             required=False,
             default="opus",
             description="Audio format the TTS endpoint returns: aac, flac, mp3, opus, or wav. Non-opus formats require ffmpeg and ffprobe. OpenRouter voice models always use mp3, and gpt-realtime models ignore this and require ffmpeg and ffprobe.",
+        ),
+    ],
+    agent_override_fields=[
+        bool_config_field(
+            "allow_in_locked_rooms",
+            "Allow in Locked Rooms",
+            default=False,
+            description="Requires base_url in the agent tool configuration or an operator-configured TTS_URL. OpenRouter requires base_url.",
         ),
     ],
     dependencies=["openai"],

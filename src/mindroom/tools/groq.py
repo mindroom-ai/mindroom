@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 @register_tool_with_metadata(
     name="groq",
+    ai_service_tool=True,
     file_access=ToolFileAccess.AGENT,
     display_name="Groq",
     description="Fast AI inference for audio transcription, translation, and text-to-speech",

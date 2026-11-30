@@ -33,6 +33,7 @@ from mindroom.knowledge.indexing_config import (
 )
 from mindroom.knowledge.vector_store import KnowledgeCollection
 from mindroom.logging_config import get_logger
+from mindroom.room_model_policy import active_lock_policy, policy_allows_embedder
 from mindroom.runtime_resolution import resolve_knowledge_binding
 from mindroom.tool_system.dependencies import ensure_optional_deps
 from mindroom.tool_system.worker_routing import shared_storage_root, written_by_other_workers
@@ -282,14 +283,16 @@ def _build_published_index_reader(
     *,
     config: Config,
     runtime_paths: RuntimePaths,
+    keyword_only: bool = False,
 ) -> PublishedIndexReader:
     from mindroom.knowledge.index_reader import PublishedIndexReader  # noqa: PLC0415
 
-    # Searching needs numpy, which installs on first use.
-    ensure_optional_deps(["numpy"], "numpy", runtime_paths)
+    if not keyword_only:
+        # Hybrid search needs numpy, which installs on first use.
+        ensure_optional_deps(["numpy"], "numpy", runtime_paths)
     return PublishedIndexReader(
         path=published_index_storage_path(key),
-        embedder=create_configured_embedder(config, runtime_paths),
+        embedder=None if keyword_only else create_configured_embedder(config, runtime_paths),
         settings=key.indexing_settings,
         max_matrix_bytes=(
             _WORKER_WRITTEN_BASE_MATRIX_BYTES
@@ -385,6 +388,9 @@ def get_published_index(
 
 
 def _cached_reader(key: PublishedIndexKey, *, config: Config, runtime_paths: RuntimePaths) -> PublishedIndexReader:
+    if not policy_allows_embedder(config, active_lock_policy()):
+        # Do not replace the shared hybrid reader with a handle scoped to this locked lookup.
+        return _build_published_index_reader(key, config=config, runtime_paths=runtime_paths, keyword_only=True)
     signature = embedder_client_signature(config, runtime_paths)
     handle = _published_indexes.get(key)
     if handle is None or handle.embedder_client_signature != signature:

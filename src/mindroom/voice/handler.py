@@ -45,6 +45,14 @@ from mindroom.matrix.media import (
 from mindroom.matrix.mentions import format_message_with_mentions, resolve_entity_name_for_mention_localpart
 from mindroom.model_defaults import LOCAL_OPENAI_API_KEY_DEFAULT, OPENAI_BASE_URL_DEFAULT
 from mindroom.providers import registry as provider_registry
+from mindroom.room_model_policy import (
+    RoomModelPolicyViolation,
+    active_lock_policy,
+    policy_allows_stt,
+    redirect_model_for_policy,
+    resolve_room_model_policy,
+    room_model_policy_scope,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -263,16 +271,27 @@ async def prepare_voice_message(
     membership_index: AgentReplyMembershipIndex,
 ) -> _PreparedVoiceMessage | None:
     """Download/register audio and normalize it into a synthetic text event."""
-    normalized = await _normalize_voice_message(
-        client,
-        storage_path,
-        room,
-        event,
-        config,
-        runtime_paths,
-        membership_index,
-        thread_id=thread_id,
-    )
+    with room_model_policy_scope(resolve_room_model_policy(config, runtime_paths, room.room_id)):
+        if not policy_allows_stt(config, active_lock_policy()):
+            return await prepare_raw_voice_fallback_message(
+                client,
+                storage_path,
+                room,
+                event,
+                config,
+                runtime_paths=runtime_paths,
+                thread_id=thread_id,
+            )
+        normalized = await _normalize_voice_message(
+            client,
+            storage_path,
+            room,
+            event,
+            config,
+            runtime_paths,
+            membership_index,
+            thread_id=thread_id,
+        )
     if normalized is None:
         return None
 
@@ -304,29 +323,33 @@ async def prepare_raw_voice_fallback_message(
 ) -> _PreparedVoiceMessage:
     """Download/register audio and build a fallback text event without STT."""
     attachment_id = None
-    try:
-        async with asyncio.timeout(_VOICE_NORMALIZATION_TOTAL_TIMEOUT_SECONDS):
-            audio = await _download_audio(client, event)
-            if audio is None or audio.content is None:
-                logger.error("Failed to download audio file for raw voice fallback")
-            else:
-                attachment_record = await register_audio_attachment(
-                    storage_path,
-                    event_id=event.event_id,
-                    audio_bytes=audio.content,
-                    mime_type=audio.mime_type,
-                    room_id=room.room_id,
-                    thread_id=thread_id,
-                    sender=event.sender,
-                    event_timestamp=event.server_timestamp,
-                    filename=event.body if isinstance(event.body, str) else None,
+    with room_model_policy_scope(resolve_room_model_policy(config, runtime_paths, room.room_id)):
+        policy = active_lock_policy()
+        # With no permitted model, dispatch issues the room-lock refusal without needing the audio payload.
+        if policy is None or not policy.is_fail_closed:
+            try:
+                async with asyncio.timeout(_VOICE_NORMALIZATION_TOTAL_TIMEOUT_SECONDS):
+                    audio = await _download_audio(client, event)
+                    if audio is None or audio.content is None:
+                        logger.error("Failed to download audio file for raw voice fallback")
+                    else:
+                        attachment_record = await register_audio_attachment(
+                            storage_path,
+                            event_id=event.event_id,
+                            audio_bytes=audio.content,
+                            mime_type=audio.mime_type,
+                            room_id=room.room_id,
+                            thread_id=thread_id,
+                            sender=event.sender,
+                            event_timestamp=event.server_timestamp,
+                            filename=event.body if isinstance(event.body, str) else None,
+                        )
+                        attachment_id = attachment_record.attachment_id if attachment_record is not None else None
+            except TimeoutError:
+                logger.warning(
+                    "voice_raw_fallback_timeout",
+                    timeout_seconds=_VOICE_NORMALIZATION_TOTAL_TIMEOUT_SECONDS,
                 )
-                attachment_id = attachment_record.attachment_id if attachment_record is not None else None
-    except TimeoutError:
-        logger.warning(
-            "voice_raw_fallback_timeout",
-            timeout_seconds=_VOICE_NORMALIZATION_TOTAL_TIMEOUT_SECONDS,
-        )
 
     return _build_prepared_voice_message(
         event,
@@ -419,46 +442,54 @@ async def _handle_voice_message(
             logger.error("Failed to download audio file")
             return None
 
-        # Transcribe the audio
-        transcription = await _transcribe_audio(
-            voice_audio.content,
-            config,
-            runtime_paths,
-            mime_type=voice_audio.mime_type,
-        )
-        if not transcription:
-            logger.warning("Failed to transcribe audio or empty transcription")
-            return None
+        # Downloading may have taken a while; take the room's current permissions before sending audio.
+        with room_model_policy_scope(resolve_room_model_policy(config, runtime_paths, room.room_id)):
+            if not policy_allows_stt(config, active_lock_policy()):
+                return None
+            transcription = await _transcribe_audio(
+                voice_audio.content,
+                config,
+                runtime_paths,
+                mime_type=voice_audio.mime_type,
+            )
+            if not transcription:
+                logger.warning("Failed to transcribe audio or empty transcription")
+                return None
 
-        logger.info("voice_transcription_received", transcription=transcription)
+            logger.info("voice_transcription_received", transcription=transcription)
 
-        available_agent_names, available_team_names = _get_available_entities_for_sender(
-            room,
-            event.sender,
-            config,
-            runtime_paths,
-            membership_index,
-        )
+            available_agent_names, available_team_names = _get_available_entities_for_sender(
+                room,
+                event.sender,
+                config,
+                runtime_paths,
+                membership_index,
+            )
 
-        # Normalize mentions and light ASR errors without inventing commands
-        formatted_message = await _process_transcription(
-            transcription,
-            config,
-            runtime_paths,
-            available_agent_names=available_agent_names,
-            available_team_names=available_team_names,
-        )
+            # Normalize mentions and light ASR errors without inventing commands
+            with room_model_policy_scope(resolve_room_model_policy(config, runtime_paths, room.room_id)):
+                formatted_message = (
+                    await _process_transcription(
+                        transcription,
+                        config,
+                        runtime_paths,
+                        available_agent_names=available_agent_names,
+                        available_team_names=available_team_names,
+                        room_id=room.room_id,
+                    )
+                    if policy_allows_stt(config, active_lock_policy())
+                    else None
+                )
 
-        logger.info("voice_message_formatted", formatted_message=formatted_message)
+            logger.info("voice_message_formatted", formatted_message=formatted_message)
 
-        if formatted_message:
-            # Add a note that this was transcribed from voice
-            return f"{VOICE_PREFIX}{formatted_message}"
+            return f"{VOICE_PREFIX}{formatted_message}" if formatted_message else None
 
+    except RoomModelPolicyViolation:
+        raise
     except Exception:
         logger.exception("Error handling voice message")
         return None
-    return None
 
 
 async def _download_audio(
@@ -656,6 +687,10 @@ async def transcribe_speech(
         The transcript, or None if transcription failed
 
     """
+    if not policy_allows_stt(config, active_lock_policy()):
+        msg = "Speech-to-text (STT) is not permitted by the room model lock"
+        raise RoomModelPolicyViolation(msg)
+
     effective_timeout = _STT_TOTAL_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
     try:
         connection = resolve_stt_connection(config, runtime_paths)
@@ -720,6 +755,7 @@ async def _process_transcription(
     *,
     available_agent_names: list[str] | None = None,
     available_team_names: list[str] | None = None,
+    room_id: str | None = None,
 ) -> str:
     """Process transcription to normalize mentions and light ASR cleanup.
 
@@ -729,6 +765,7 @@ async def _process_transcription(
         runtime_paths: Explicit runtime context for agent and team mention resolution
         available_agent_names: Optional room-scoped list of available agent names
         available_team_names: Optional room-scoped list of available team names
+        room_id: Room whose default model is preferred for a lock redirect
 
     Returns:
         Formatted message with proper mentions and cleanup
@@ -770,7 +807,11 @@ async def _process_transcription(
             transcription=transcription,
         )
 
-        provider = provider_registry.build_model_provider(config, runtime_paths, config.voice.intelligence.model)
+        model_name = config.voice.intelligence.model
+        policy = active_lock_policy()
+        if policy is not None and not policy.allows_model(model_name):
+            model_name = redirect_model_for_policy(config, runtime_paths, room_id, policy)
+        provider = provider_registry.build_model_provider(config, runtime_paths, model_name)
 
         # The transcription is already usable, so a slow or hung normalizer model fails open to it instead of
         # blocking voice readiness (and the ingress lane serialized behind it).
@@ -798,6 +839,8 @@ async def _process_transcription(
                     runtime_paths=runtime_paths,
                 )
 
+    except RoomModelPolicyViolation:
+        raise
     except Exception:
         logger.exception("Error processing transcription")
 

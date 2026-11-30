@@ -12,6 +12,12 @@ from mindroom.agent_loop.helper import complete_prompt
 from mindroom.call_transcripts.service import call_minutes
 from mindroom.helper_usage import record_system_usage
 from mindroom.providers import registry as provider_registry
+from mindroom.room_model_policy import (
+    active_lock_policy,
+    redirect_model_for_policy,
+    resolve_room_model_policy,
+    room_model_policy_scope,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -66,8 +72,20 @@ class ModelNotesWriter:
         model_name = config.calls.transcripts.notes_model
         if model_name is None:
             return None
-        provider = provider_registry.build_model_provider(config, self.runtime_paths, model_name)
-        result = await complete_prompt(provider, _prompt(transcript), instructions=[_INSTRUCTIONS], schema=_CallNotes)
+        with room_model_policy_scope(resolve_room_model_policy(config, self.runtime_paths, transcript.room_id)):
+            policy = active_lock_policy()
+            if policy is not None:
+                if policy.is_fail_closed:
+                    return None
+                if not policy.allows_model(model_name):
+                    model_name = redirect_model_for_policy(config, self.runtime_paths, transcript.room_id, policy)
+            provider = provider_registry.build_model_provider(config, self.runtime_paths, model_name)
+            result = await complete_prompt(
+                provider,
+                _prompt(transcript),
+                instructions=[_INSTRUCTIONS],
+                schema=_CallNotes,
+            )
         await record_system_usage(result.usage, runtime_paths=self.runtime_paths, kind="call_transcript")
         if not isinstance(result.content, _CallNotes) or not (notes := _markdown(result.content)):
             msg = "The notes model did not answer with the notes' four parts"

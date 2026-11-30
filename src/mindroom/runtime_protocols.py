@@ -125,6 +125,10 @@ class OrchestratorRuntime(SupportsRunningState, Protocol):
         """Return the hook bindings of the runtime's own emissions, which each room's poster and steward back."""
         ...
 
+    async def on_room_model_lock_changed(self, room_id: str) -> None:
+        """Apply a live room model lock change to calls in or originating from the room."""
+        ...
+
     def room_steward(self, room_id: str) -> AgentBot | None:
         """Return the bot that does one room's shared invisible work now."""
         ...

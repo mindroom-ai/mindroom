@@ -3997,6 +3997,7 @@ async def test_call_stop_posts_transcript_to_validated_origin(
     origin_room = _room(room_id=_ORIGIN_CONTEXT.origin.room_id)
     origin_room.add_member("@alice:example.org", "Alice", None)
     client.rooms = {origin_room.room_id: origin_room}
+    client.room_get_state_event.return_value = nio.RoomGetStateEventError("No state", "M_NOT_FOUND")
     bridge = FakeBridge()
     manager = _manager(client, bridge, tmp_path, tool_support=_origin_tool_support())
     await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
