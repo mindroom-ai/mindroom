@@ -587,7 +587,12 @@ class TurnDispatcher:
 
         # A successful handoff also returns None, but records its sources as answered.
         source_ids = prepared.handled_turn.source_event_ids
-        if after_route and await self.deps.turn_store.handled_among(room_id, source_ids):
+        # An active reply may belong to a different requester, so check before looking up candidates.
+        if (after_route and await self.deps.turn_store.handled_among(room_id, source_ids)) or any(
+            thread_id in bot.active_thread_ids_for_room(room_id)
+            for name, bot in self.deps.runtime.orchestrator.agent_bots.items()
+            if name != ROUTER_AGENT_NAME
+        ):
             return
         try:
             available_responders = await policy.responder_candidates_for_room(room, dispatch.requester_user_id)
@@ -601,15 +606,7 @@ class TurnDispatcher:
         if available_responders and history is None:
             # Room-level dispatch context cannot prove who has replied in a native thread.
             history = await read_countable_thread_history(reader, room_id, thread_id)
-        if available_responders and (
-            history is None
-            or get_agents_in_thread(history, config, paths, room_id=room_id)
-            or any(
-                thread_id in bot.active_thread_ids_for_room(room_id)
-                for name, bot in self.deps.runtime.orchestrator.agent_bots.items()
-                if name != ROUTER_AGENT_NAME
-            )
-        ):
+        if available_responders and (history is None or get_agents_in_thread(history, config, paths, room_id=room_id)):
             return
 
         count_hint = None

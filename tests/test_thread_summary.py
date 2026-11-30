@@ -1054,6 +1054,7 @@ class TestMaybeGenerateThreadSummary:
             "mentions-with-agent",
             "agent-in-thread",
             "agent-active",
+            "agent-active-no-candidates",
             "room-mode-agent-replied",
             "below-queue-threshold",
         ],
@@ -1061,7 +1062,13 @@ class TestMaybeGenerateThreadSummary:
     async def test_passive_title_for_unanswered_native_thread_replies(self, case: str) -> None:
         """The steward titles the real thread only if no responder owns the turn."""
         room_mode = case in {"room-mode", "room-mode-agent-replied"}
-        mentions_mode = case in {"mentions-with-agent", "agent-in-thread", "agent-active", "room-mode-agent-replied"}
+        mentions_mode = case in {
+            "mentions-with-agent",
+            "agent-in-thread",
+            "agent-active",
+            "agent-active-no-candidates",
+            "room-mode-agent-replied",
+        }
         config = Config(
             defaults=DefaultsConfig(
                 thread_summary_first_threshold=5 if case in {"room-mode", "below-queue-threshold"} else 1,
@@ -1145,10 +1152,11 @@ class TestMaybeGenerateThreadSummary:
             ),
             dispatch_started_at=0,
         )
-        responders = [agent] if mentions_mode or case == "auto-with-agent" else []
-        responder_bot = MagicMock(
-            active_thread_ids_for_room=MagicMock(return_value=frozenset({_THREAD} if case == "agent-active" else ())),
+        responders = (
+            [agent] if (mentions_mode or case == "auto-with-agent") and case != "agent-active-no-candidates" else []
         )
+        active_threads = frozenset({_THREAD} if case in {"agent-active", "agent-active-no-candidates"} else ())
+        responder_bot = MagicMock(active_thread_ids_for_room=MagicMock(return_value=active_threads))
         deps = MagicMock(
             spec=TurnDispatchDeps,
             runtime_paths=self.rp,
@@ -1157,7 +1165,7 @@ class TestMaybeGenerateThreadSummary:
                 config=config,
                 client=self.client,
                 agent_reply_memberships=AgentReplyMembershipIndex(),
-                orchestrator=MagicMock(agent_bots={"helper": responder_bot} if responders else {}),
+                orchestrator=MagicMock(agent_bots={"helper": responder_bot} if responders or active_threads else {}),
             ),
             resolver=MagicMock(deps=MagicMock(conversation_reader=self.conversation_reader)),
             turn_policy=MagicMock(
