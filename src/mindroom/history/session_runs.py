@@ -8,7 +8,7 @@ turn once it completes, however long it ran or waited for approval.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 from mindroom.history.types import HistoryScope
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -45,6 +45,7 @@ class Cursor(TypedDict):
     # When the current failures began, so a reader can give up on turns that keep failing.
     failing_since: float
     retry_at: float
+    quiet_basis: NotRequired[int]  # Session update time for a quiet deadline, absent for failure backoff.
 
 
 @dataclass(frozen=True)

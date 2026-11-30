@@ -253,7 +253,8 @@ class _IdleCompactionWorker:
             for session_id, updated_at in updated_sessions(storage, since=since)
             if not session_id.startswith(DELEGATION_SESSION_PREFIX)
             and not (contact is not None and contact(session_id))
-            and ((c := cursors.get(session_id)) is None or (c["retry_at"] <= now and c["updated_at"] < updated_at))
+            and ((c := cursors.get(session_id)) is None or c["updated_at"] < updated_at)
+            and (c is None or c["retry_at"] <= now or c.get("quiet_basis", updated_at) < updated_at)
             and not has_queued_force_compaction(storage, session_id)
         ]
 
@@ -324,6 +325,7 @@ class _IdleCompactionWorker:
             failed = True
 
         entry = cursor.copy() if cursor else Cursor(updated_at=0, failures=0, failing_since=0, retry_at=0)
+        entry.pop("quiet_basis", None)
         if failed:
             settings, failed_at = _sweep_settings(config), self.clock()
             back_off(
@@ -334,7 +336,7 @@ class _IdleCompactionWorker:
             )
             failed = failed_at - entry["failing_since"] < settings.stale_ttl_seconds
         if deadline is not None:
-            entry["retry_at"] = deadline
+            entry.update(retry_at=deadline, quiet_basis=updated_at)
         elif not failed:
             caught_up(entry, updated_at)
         async with self._state_lock:
@@ -544,7 +546,7 @@ class _IdleCompactionWorker:
             for progress in entities.values() if reload else ():
                 for sessions in progress["scopes"].values() if progress else ():
                     for cursor in sessions.values():
-                        if not cursor["failures"]:
+                        if "quiet_basis" in cursor or not cursor["failures"]:
                             cursor["retry_at"] = 0
             if entities and (reload or entities != previous):
                 await self._persist({**self._state, "entities": entities})

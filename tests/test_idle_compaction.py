@@ -50,6 +50,7 @@ from mindroom.providers.identity import model_identity
 from mindroom.response_lifecycle import ResponseLifecycleCoordinator
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.types import ConversationSession
+from mindroom.thread_models import set_thread_model_override
 from mindroom.tool_jobs.runtime import BackgroundJob, background_runtime_scope
 from mindroom.tool_system.runtime_context import HookBindings
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
@@ -470,6 +471,61 @@ async def test_idle_deadline_prevents_reloading_an_unchanged_warm_session(
         case.now = deadline
     await case.sweep()
     assert load.call_count == 2
+    assert _stored(store).summary is not None
+
+
+@pytest.mark.asyncio
+async def test_new_turn_after_thread_model_switch_replaces_the_saved_idle_deadline(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A completed turn under a short-cache /model override must not inherit the long route's deadline."""
+    case = idle_compaction_env
+    assert case.config.defaults.compaction is not None
+    assert case.config.defaults.compaction.idle is not None
+    case.config.defaults.compaction.idle.idle_seconds = None
+    case.config.models["default"] = ModelConfig(
+        provider="ollama",
+        id="test-model",
+        context_window=12_000,
+        extra_kwargs={"keep_alive": "24h"},
+    )
+    short = ModelConfig(
+        provider="anthropic",
+        id="claude-test",
+        context_window=12_000,
+        extra_kwargs={"extended_cache_time": False},
+    )
+    case.config.models["short"] = short
+    install_model_providers(monkeypatch, {"short": ScriptedModel([], identity=model_identity(short))})
+    store = case.seed(_run("long-cache"))
+    case.now = _T0 + 3601
+    await case.sweep()
+    assert (cursor := case.cursor()) is not None
+    assert cursor["retry_at"] == _T0 + 1 + 86700
+
+    # Use the same durable thread override the /model command writes, without syncing config.
+    set_thread_model_override(
+        case.paths,
+        thread_id=_THREAD,
+        model_name="short",
+        entity_names=("agent",),
+        config=case.config,
+        consume_opening=True,
+    )
+    finished_at = case.now + 1
+    completed = _run("short-cache", "Thanks", at=finished_at)
+    identity = model_identity(short)
+    completed.model, completed.model_provider = identity.id, identity.provider
+    store.save_run(_stored(store), completed, record_usage=False)
+    case.touch(store, _SESSION, finished_at)
+
+    case.now = finished_at + 359
+    await case.sweep()
+    assert not case.summary.requests
+    case.now += 1
+    await case.sweep()
+    assert len(case.summary.requests) == 1
     assert _stored(store).summary is not None
 
 
