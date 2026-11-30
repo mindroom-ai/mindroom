@@ -3200,7 +3200,8 @@ For single decisions, thresholds apply to probability backends (`typesafe` and `
 - **Adaptive participation** asks whether an agent should reply to an untagged message in a multi-human thread it has already answered in.
   It runs separately for each eligible agent after the quiet window.
 - **Mid-turn coalescing** asks whether queued messages can wait for the active task to finish or need the agent to wrap up and respond sooner.
-  It runs between completed tool batches, and when a message arrives while a tool call is waiting on a managed job to decide whether to keep waiting or release the wait without cancelling the job.
+  It runs between completed tool batches and never interrupts a running tool.
+  With background tool jobs enabled, it also decides whether a queued message moves a waiting tool call to the background, where the work continues as a job; a reply that is only waiting on its background jobs is released at once without a judgment.
 - **Cold-cache switching** asks whether a cheaper model can continue the whole conversation just as well.
   It runs on eligible thread turns after the reply model's cache has gone cold, not before the agent's first reply in the thread.
 - **Contacts** asks whether an outgoing message follows the rules for that contact before the agent sends it.
@@ -3318,7 +3319,7 @@ The agent editor previews inherited defaults before you override them.
 - **Concurrency:** At most eight judgments run at once per MindRoom process, with at most one per owner (each agent, trigger, responder-selection router, or ad hoc team-mode decision).
   A judgment that hits a limit fails immediately rather than queueing.
   Reranking uses a separate pool of eight slots.
-- **Inputs:** Single-question requests are capped at 16 KB (16,000 bytes); rerank batches are capped at 128 KB (128,000 bytes).
+- **Inputs:** Single-question judgment inputs are capped at 16,000 bytes before provider encoding; rerank batches are capped at 128,000 bytes (including the encoded batch request).
   MindRoom checks for credential-like text, skipping decisions with unsafe essential inputs and redacting sensitive values in rerank inputs.
   These checks are not a guarantee that ordinary message text or tool previews contain no private information; see each use site's context rules.
 - **Logs:** `Judgment evaluated` records the backend, model, decision, latency, token usage when available, input size, and failure category, plus probability and threshold for TypeSafe and OpenAI Decisions.
@@ -3685,7 +3686,7 @@ Set `defaults.participation` or `agents.<name>.participation` to let agents that
 Use `participation: {}` to enable it or `participation: {enabled: false}` on an agent to opt out and keep the mention requirement.
 Per-agent fields override the corresponding default fields; omitting the per-agent block or setting it to `null` inherits `defaults.participation`.
 The setting applies in every room where the agent may reply, including ad hoc rooms, and has no per-room override.
-See [Judgments & Decisions](https://docs.mindroom.chat/configuration/judgments/) for backend setup, `judgments.default`, `"disabled"`, and shared limits.
+See [Judgments & Decisions](https://docs.mindroom.chat/configuration/judgments/#judgment-backends) for backend setup, `judgments.default`, `"disabled"`, and shared limits.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|

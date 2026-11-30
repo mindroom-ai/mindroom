@@ -158,7 +158,7 @@ Set `defaults.participation` or `agents.<name>.participation` to let agents that
 Use `participation: {}` to enable it or `participation: {enabled: false}` on an agent to opt out and keep the mention requirement.
 Per-agent fields override the corresponding default fields; omitting the per-agent block or setting it to `null` inherits `defaults.participation`.
 The setting applies in every room where the agent may reply, including ad hoc rooms, and has no per-room override.
-See [Judgments & Decisions](https://docs.mindroom.chat/configuration/judgments/) for backend setup, `judgments.default`, `"disabled"`, and shared limits.
+See [Judgments & Decisions](https://docs.mindroom.chat/configuration/judgments/#judgment-backends) for backend setup, `judgments.default`, `"disabled"`, and shared limits.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
