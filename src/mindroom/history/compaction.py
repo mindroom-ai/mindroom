@@ -27,12 +27,11 @@ from mindroom.history.storage import (
 from mindroom.history.summarizer import (
     ChunkState,
     Summarizer,
-    SummaryBudgetExceededError,
     SummaryChunk,
-    check_summary_budget,
     summarize_chunk,
     summarize_runs,
 )
+from mindroom.history.summary_call import CompactionSummaryOutputLimitError, SummaryBudgetExceededError
 from mindroom.history.types import (
     CompactionLifecycleProgress,
     CompactionOutcome,
@@ -399,10 +398,10 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901
     """Fold ``runs``, oldest first, into one appended summary row per chunk.
 
     Tries ``fork`` once on the first pass and falls back to XML if it fails.
-    An oversized fork instead aborts idle compaction.
+    A summary budget error instead aborts idle compaction.
     """
     scope = owner_scope(persisted_session)
-    state = ChunkState(summarizer.model, summarizer.fallback, fork=fork, fallback_on_oversized_fork=kind != "idle")
+    state = ChunkState(summarizer.model, summarizer.fallback, fork=fork, terminal_budget_errors=kind == "idle")
     last_chunk: SummaryChunk | None = None
     previous_summary = current_summary_text(persisted_session)
     remaining = list(runs)
@@ -442,14 +441,24 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901
         if basis is None:
             _stop_compaction(ConversationChangedError(), persisted_session.session_id, scope, compacted_run_count)
             break
-        chunk = await summarize_chunk(
-            summarizer,
-            previous_summary,
-            remaining,
-            state=state,
-            max_summary_tokens=max_summary_tokens,
-            model=model,
-        )
+        try:
+            chunk = await summarize_chunk(
+                summarizer,
+                previous_summary,
+                remaining,
+                state=state,
+                max_summary_tokens=max_summary_tokens,
+                model=model,
+            )
+        except SummaryBudgetExceededError as error:
+            if state.terminal_budget_errors:
+                if last_chunk is not None:
+                    await run_coroutine_until_complete(report(last_chunk, compacted_run_count))
+                raise
+            if isinstance(error, CompactionSummaryOutputLimitError):
+                raise
+            _stop_compaction(error, persisted_session.session_id, scope, compacted_run_count)
+            break
         if chunk is None:
             logger.warning(
                 "Compaction skipped because no run fit the single-pass summary budget",
@@ -458,13 +467,6 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901
                 candidate_runs=len(remaining),
                 summary_input_budget_tokens=state.current_model.input_budget_tokens,
             )
-            break
-        if (error := await check_summary_budget(chunk, max_summary_tokens, model)) is not None:
-            if kind == "idle":
-                if last_chunk is not None:
-                    await run_coroutine_until_complete(report(last_chunk, compacted_run_count))
-                raise error
-            _stop_compaction(error, persisted_session.session_id, scope, compacted_run_count)
             break
         await before_persist(chunk.included_runs)
         remaining_after = remaining[len(chunk.included_runs) :]
