@@ -154,11 +154,14 @@ class _IdleCompactionWorker:
 
     def _require_enabled_config(self, scope: _CompactionScope) -> Config:
         config = self.config_provider()
-        if config is not None:
-            entities = config.agents if scope.scope.kind == "agent" else config.teams
-            name = scope.entity_name
-            if name in entities and config.resolve_scope(name).history_settings.idle_compaction_enabled:
+        if config is None:
+            raise _IdleCompactionDisabledError
+        entities = config.agents if scope.scope.kind == "agent" else config.teams
+        name = scope.entity_name
+        if name in entities and (history := config.resolve_scope(name).history_settings).idle_compaction_enabled:
+            if history.replays_whole_history:
                 return config
+            logger.debug("Idle compaction deferred for bounded history", entity=name, scope=scope.state_key)
         raise _IdleCompactionDisabledError
 
     def _enumerate_scopes(self, config: Config) -> list[_CompactionScope]:
@@ -410,8 +413,7 @@ class _IdleCompactionWorker:
         )
         history = config.resolve_scope(scope.entity_name).history_settings
         idle = history.compaction_config.idle
-        if idle is None or not history.idle_compaction_enabled:
-            raise _IdleCompactionDisabledError
+        assert idle is not None
         policy = resolve_idle_prompt_cache_policy(config, turn_model.model_name)
         quiet, cache_state = assess_conversation_quietness(
             updated_at,
@@ -444,10 +446,7 @@ class _IdleCompactionWorker:
         if (
             threshold is None
             or not inputs.execution_plan.text_compaction_available
-            or (
-                history.replays_whole_history
-                and fast_below_idle_threshold(runs, model_config=model_config, idle_threshold=threshold)
-            )
+            or fast_below_idle_threshold(runs, model_config=model_config, idle_threshold=threshold)
         ):
             return None
         model = await asyncio.to_thread(
