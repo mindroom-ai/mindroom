@@ -36,8 +36,8 @@ from mindroom.browser.cdp_targeting import ResolvedRef, dispatch_fill, dispatch_
 from mindroom.browser.page_snapshot import BrowserTabState, capture_snapshot, give_chromium_a_short_tmpdir
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.custom_tools.browser import BrowserTools
+from mindroom.desktop.browser_contract import PlaywrightBrowserError
 from mindroom.desktop.local_browser_actions import ACTION_HANDLERS
-from mindroom.desktop.playwright_mcp import PlaywrightBrowserError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
