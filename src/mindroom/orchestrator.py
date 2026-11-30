@@ -150,6 +150,7 @@ from .orchestration.script_runtime import ScriptRuntimeLifecycle, build_script_r
 from .orchestration.storage_preparation import prepare_runtime_storage
 from .orchestration.thread_auto_reopen_runtime import ThreadAutoReopenCoordinator
 from .orchestration.thread_snooze_runtime import ThreadSnoozeRuntimeCoordinator
+from .orchestration.idle_compaction_runtime import IdleCompactionService
 from .orchestration.todo_poke_runtime import TodoPokeRuntimeCoordinator
 from .orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from .orchestration.turn_recovery import TurnJournalRecovery
@@ -297,6 +298,7 @@ class _MultiAgentOrchestrator:
     _open_journal: OpenEventJournal | None = field(default=None, init=False, repr=False)
     _journal_held: bool = field(default=False, init=False, repr=False)
     running: bool = field(default=False, init=False)
+    _idle_compaction: IdleCompactionService = field(init=False, repr=False)
     _memory_auto_flush: MemoryAutoFlushService = field(init=False, repr=False)
     _listening: ListeningService = field(init=False, repr=False)
     # Services whose lifecycle follows the active config, in start order; they stop in reverse.
@@ -469,6 +471,12 @@ class _MultiAgentOrchestrator:
             config_provider=lambda: self.config,
             redacted_event_ids=self.redacted_event_ids,
         )
+        self._idle_compaction = IdleCompactionService(
+            runtime_paths=self.runtime_paths,
+            config_provider=lambda: self.config,
+            bot_provider=lambda entity_name: self.agent_bots.get(entity_name),
+            budget_monitor=self._budgets,
+        )
         self._listening = ListeningService(
             self.runtime_paths,
             lambda: self.config,
@@ -488,6 +496,7 @@ class _MultiAgentOrchestrator:
             self._automations,
             self._budgets,
             self._thread_export_runner,
+            self._idle_compaction,
         )
         self._script_runtime = build_script_runtime(
             self.runtime_paths,
