@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -20,6 +21,8 @@ from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.job import JobTools
+from mindroom.delegation.lifecycle import child_run_context, child_tool_runtime_context, start_child_turn
+from mindroom.delegation.state import DelegationChild
 from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, hook
 from mindroom.llm.events import ToolProgress
 from mindroom.llm.messages import Message
@@ -45,7 +48,7 @@ from mindroom.tool_system.runtime_context import (
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkits import adapt_toolkit
-from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity, serialize_tool_execution_identity
 from mindroom.workers.models import WorkerSandboxConfig
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
 from tests.access_schema_support import joined_members_response, member_event, refresh_memberships
@@ -300,6 +303,50 @@ except RuntimeError:
     else:
         assert ran == ["read", "reject"]
         assert finished["reject"] == ({}, ToolOutcome(content="Code Mode tool call failed.", is_error=True))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty")
+async def test_guest_tracking_is_summary_only_without_a_reply_recorder(authority: DetachedRequesterContext) -> None:
+    """Debug tracking keeps all call statuses but no guest arguments, results, or exception previews."""
+    authority.config.debug.log_llm_requests = True
+
+    def read() -> str:
+        return "private guest tracking value"
+
+    def reject(value: str) -> ToolOutcome:
+        return ToolOutcome(content=f"private rejection: {value}", is_error=True)
+
+    def explode(value: str) -> str:
+        msg = f"private exception: {value}"
+        raise ValueError(msg)
+
+    source = """\
+value = tool('data.read')
+results = batch([('data', 'reject', {'value': value}), ('data', 'explode', {'value': value})])
+assert all(not row['ok'] for row in results)
+'guest done'
+"""
+    policy = build_tool_hook_middleware(HookBindings(), authority.config, authority.runtime_paths)
+    data = adapt_toolkit(Toolkit(name="data", tools=[read, reject, explode]), key="data")
+    with recording_tool_calls(None):
+        _, record = await _run(_script(source), authority, data, hooks=LoopHooks(tool_middleware=(policy,)))
+    assert "Result: guest done" in _result(record)
+    log = (authority.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl").read_text(encoding="utf-8")
+    assert "private guest tracking value" not in log
+    assert "private rejection" not in log
+    assert "private exception" not in log
+    rows = {row["tool_name"]: row for row in map(json.loads, log.splitlines())}
+    assert rows["code_mode"]["arguments"]["code"] == source
+    assert rows["code_mode"]["success"] is True
+    assert rows["read"]["arguments"] == {}
+    assert rows["read"]["success"] is True
+    assert rows["read"]["result"] == "Code Mode tool call completed."
+    for name in ("reject", "explode"):
+        assert rows[name]["arguments"] == {}
+        assert rows[name]["success"] is False
+        assert rows[name]["error_message"] == "Code Mode tool call failed."
+        assert "traceback" not in rows[name]
 
 
 @pytest.mark.asyncio
@@ -655,13 +702,7 @@ async def test_matrix_team_membership_authorizes_hidden_guest_calls_until_revoke
         return True
 
     data = adapt_toolkit(Toolkit(name="data", tools=[filtered, read, revoke]), key="data")
-    # A real team grant is present, but a delegated child carries only its transport, not that grant.
-    # Check both an off-roster child and an on-roster agent acting in a delegated child turn.
-    for agent_name in ("outsider", "code"):
-        child = replace(runtime, agent_name=agent_name, transport_agent_name="crew", parent_turn_id="team-turn")
-        with tool_runtime_context(child):
-            _, child_record = await _run(
-                _script("""\
+    child_source = """\
 assert list_tools() == []
 try:
     tool('data.read')
@@ -669,11 +710,47 @@ try:
 except RuntimeError:
     pass
 'child refused'
-"""),
-                child,
-                data,
-                agent_name=agent_name,
-            )
+"""
+    # A real team grant is present, but a delegated child carries only its transport, not that grant.
+    for agent_name in ("outsider", "code"):
+        child = replace(runtime, agent_name=agent_name, transport_agent_name="crew", parent_turn_id="team-turn")
+        with tool_runtime_context(child):
+            _, child_record = await _run(_script(child_source), child, data, agent_name=agent_name)
+        assert "Result: child refused" in _result(child_record)
+
+    # A recovered caller can have no turn ID; the genuine child scope must still prevent team authorization.
+    caller = replace(runtime, agent_name="code", transport_agent_name="crew", turn_id=None)
+    child = DelegationChild(
+        delegation_id="recovered-child",
+        parent_tool_call_id="parent-call",
+        caller_agent_name="code",
+        child_agent_name="code",
+        task="Check this report",
+        session_id="recovered-child-session",
+        run_id="run-1",
+        model_name="default",
+        requested_model_name="default",
+        depth=1,
+        execution_identity=serialize_tool_execution_identity(
+            replace(caller.execution_identity, session_id="recovered-child-session"),
+        ),
+        subagent_id="c" * 32,
+        agent_mode="standard",
+        persona=None,
+    )
+    await start_child_turn(
+        child,
+        parent_run_id="parent-run",
+        config=config,
+        runtime_paths=runtime_paths,
+        caller_execution_identity=caller.execution_identity,
+    )
+    async with child_run_context(child, config=config, runtime_paths=runtime_paths):
+        child_runtime = child_tool_runtime_context(caller, child, config=config)
+        assert child_runtime.parent_turn_id is None
+        assert child_runtime.recipient == "crew"
+        with tool_runtime_context(child_runtime):
+            _, child_record = await _run(_script(child_source), child_runtime, data)
         assert "Result: child refused" in _result(child_record)
 
     with tool_runtime_context(runtime):

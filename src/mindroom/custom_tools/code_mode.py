@@ -24,6 +24,7 @@ from mindroom.custom_tools.python_sandbox import (
     sandbox_repr_parts,
     sandbox_slots,
 )
+from mindroom.delegation.lifecycle import running_child_id
 from mindroom.delegation.state import is_delegate_toolkit_function
 from mindroom.monty_runtime import resolve_monty_binary
 from mindroom.redaction import redact_sensitive_text
@@ -200,7 +201,12 @@ class _ScriptCalls:
             msg = "This tool has stopped running after repeated failures in this turn."
             raise PermissionError(msg)
         try:
-            await authorize_prepared_tool_call(binding, expected_worker_target=self.target, allow_team_member=True)
+            await authorize_prepared_tool_call(
+                binding,
+                expected_worker_target=self.target,
+                # A rehydrated child can have no parent turn ID on its Matrix context.
+                allow_team_member=running_child_id() is None,
+            )
         except RuntimeError as exc:
             # A live authorization check can be unresolved rather than a known refusal (e.g. membership pending).
             msg = "Code Mode could not verify current tool authorization."

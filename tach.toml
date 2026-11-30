@@ -12793,6 +12793,7 @@ depends_on = [
     "mindroom.requester_identity",
 ]
 visibility = [
+    "mindroom.custom_tools.code_mode",
     "mindroom.custom_tools.matrix_message",
     "mindroom.agents",
     "mindroom.custom_tools.subagent_parent",
@@ -17599,6 +17600,7 @@ depends_on = [
     "mindroom.approval.tool_owners",
     "mindroom.custom_tools.job",
     "mindroom.custom_tools.python_sandbox",
+    "mindroom.delegation.lifecycle",
     "mindroom.delegation.state",
     "mindroom.monty_runtime",
     "mindroom.redaction",

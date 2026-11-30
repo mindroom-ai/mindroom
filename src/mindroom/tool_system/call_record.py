@@ -50,30 +50,37 @@ def recording_tool_calls(recorder: _ToolCallRecorder | None) -> Iterator[None]:
         _recorder.reset(token)
 
 
+def tool_call_summary(*, failed: bool) -> str:
+    """Return summary-only text shared by reply and operator records."""
+    return "Code Mode tool call failed." if failed else "Code Mode tool call completed."
+
+
 @dataclass(frozen=True, slots=True)
 class _SummaryRecorder:
-    recorder: _ToolCallRecorder
+    recorder: _ToolCallRecorder | None
 
     async def started(self, tool_name: str, args: Mapping[str, object]) -> str | None:
         del args
         # Keep the real recorder's Stop check before the call enters its body.
-        return await self.recorder.started(tool_name, {})
+        return None if self.recorder is None else await self.recorder.started(tool_name, {})
 
     async def finished(self, call_id: str, tool_name: str, args: Mapping[str, object], result: object) -> None:
         del args
-        failed = isinstance(result, BaseException) or (isinstance(result, ToolOutcome) and result.is_error)
-        summary = ToolOutcome(
-            content="Code Mode tool call failed." if failed else "Code Mode tool call completed.",
-            is_error=failed,
-        )
-        await self.recorder.finished(call_id, tool_name, {}, summary)
+        if self.recorder is not None:
+            failed = isinstance(result, BaseException) or (isinstance(result, ToolOutcome) and result.is_error)
+            summary = ToolOutcome(content=tool_call_summary(failed=failed), is_error=failed)
+            await self.recorder.finished(call_id, tool_name, {}, summary)
+
+
+def tool_call_summary_only() -> bool:
+    """Return whether even operator tracking must omit this call's payloads."""
+    return isinstance(tool_call_recorder(), _SummaryRecorder)
 
 
 @contextmanager
 def recording_tool_call_summaries() -> Iterator[None]:
     """Keep names, Stop checks, and outcome status, without retaining the guest's arguments or results."""
-    recorder = tool_call_recorder()
-    with recording_tool_calls(None if recorder is None else _SummaryRecorder(recorder)):
+    with recording_tool_calls(_SummaryRecorder(tool_call_recorder())):
         yield
 
 
