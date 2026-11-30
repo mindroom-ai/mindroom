@@ -318,9 +318,9 @@ class CoalescingGate:
             if not watchers:
                 del self._activity_watchers[key]
 
-    def _notify_activity(self, room_id: str, thread_id: str | None = None, *, room_wide: bool = False) -> None:
+    def _notify_activity(self, room_id: str, thread_id: str | None) -> None:
         for (room, thread), watchers in tuple(self._activity_watchers.items()):
-            if room == room_id and (room_wide or thread is None or thread == thread_id):
+            if room == room_id and (thread is None or thread == thread_id):
                 for on_active in tuple(watchers):
                     on_active()
 
@@ -401,8 +401,8 @@ class CoalescingGate:
             drain_context.result.released_reservation_count += 1
             return IngressLanes.closed_slot(lane_key, receipt_time=receipt_time)
         slot = self._lanes.enter(lane_key, receipt_time=receipt_time)
-        # The slot does not have a resolved conversation yet.
-        self._notify_activity(lane_key.room_id, room_wide=True)
+        # Before the thread resolves, notify only room-level watchers; the pending lane still blocks commits.
+        self._notify_activity(lane_key.room_id, None)
         return slot
 
     def submit_lane_slot(
