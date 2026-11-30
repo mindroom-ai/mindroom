@@ -146,9 +146,11 @@ class FakeAccessibilityBackend:
     window: DesktopRect = field(default_factory=lambda: DesktopRect(100, 50, 800, 600))
     process_id: int | None = 42
     window_id: int | None = 3
+    input_window_id: int | None = None
     attached_sheets: tuple[AttachedSheetCapture, ...] = ()
     allow_xpc_panel: bool = False
     menu_shortcut_result: bool = False
+    menu_shortcut_xpc_flags: list[bool | None] = field(default_factory=list)
     element_bounds: DesktopRect | None = None
     calls: list[tuple[str, object]] = field(default_factory=list)
     keyboard_focus_checks_left: int | None = None
@@ -225,7 +227,13 @@ class FakeAccessibilityBackend:
         self.calls.append(("prepare_fallback", (app_id, state_id)))
         self.fallback_window_flags.append(("fallback", allow_window_fallback))
         state = AccessibilityState(state_id, app_id, "Editor", self.window, (), False)
-        return AccessibilityCapture(state, self.process_id, window_id=self.window_id)
+        return AccessibilityCapture(
+            state,
+            self.process_id,
+            window_id=self.window_id,
+            allow_xpc_panel=self.allow_xpc_panel,
+            input_window_id=self.input_window_id,
+        )
 
     def element_for_action(
         self,
@@ -248,7 +256,14 @@ class FakeAccessibilityBackend:
             bounds=self.element_bounds,
             actions=(),
         )
-        return ElementActionTarget(element, self.process_id, window_id=self.window_id, window=self.window)
+        return ElementActionTarget(
+            element,
+            self.process_id,
+            window_id=self.window_id,
+            window=self.window,
+            input_window_id=self.input_window_id,
+            allow_xpc_panel=self.allow_xpc_panel,
+        )
 
     def click_element(self, app_id: str, state_id: str, element_index: int) -> ElementActionTarget | None:
         """Record semantic click and return ``None`` unless overridden."""
@@ -279,6 +294,24 @@ class FakeAccessibilityBackend:
             process_id=self.process_id,
             window_id=self.window_id,
             window=self.window,
+            input_window_id=self.input_window_id,
+            allow_xpc_panel=self.allow_xpc_panel,
+        )
+
+    def prepare_typing(self, app_id: str, state_id: str, element_index: int) -> KeyboardTarget:
+        """Record element-targeted typing preparation and return a focus-checked KeyboardTarget."""
+        self.calls.append(("prepare_typing", (app_id, state_id, element_index)))
+
+        def guard() -> None:
+            self.calls.append(("element_typing_focus", (app_id, element_index)))
+
+        return KeyboardTarget(
+            guard=guard,
+            process_id=self.process_id,
+            window_id=self.window_id,
+            window=self.window,
+            input_window_id=self.input_window_id,
+            allow_xpc_panel=self.allow_xpc_panel,
         )
 
     def prepare_element_keypress(self, app_id: str, state_id: str, element_index: int) -> KeyboardTarget:
@@ -293,6 +326,8 @@ class FakeAccessibilityBackend:
             process_id=self.process_id,
             window_id=self.window_id,
             window=self.window,
+            input_window_id=self.input_window_id,
+            allow_xpc_panel=self.allow_xpc_panel,
         )
 
     def perform_menu_shortcut(
@@ -302,9 +337,11 @@ class FakeAccessibilityBackend:
         keys: tuple[str, ...],
         *,
         target: KeyboardTarget | None = None,
+        is_xpc_panel: bool | None = None,
     ) -> bool:
         """Record menu shortcut dispatch and optionally run the target guard."""
         self.calls.append(("perform_menu_shortcut", (app_id, state_id, tuple(keys))))
+        self.menu_shortcut_xpc_flags.append(is_xpc_panel)
         if self.menu_shortcut_result and target is not None:
             target()
         return self.menu_shortcut_result
@@ -1573,3 +1610,389 @@ def test_macos_keypress_dispatches_command_shortcuts_via_menu_bar_and_falls_back
         provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=chord)
     assert not any(call[0] == "perform_menu_shortcut" for call in accessibility.calls)
     assert [keys for _, _, keys in bg_keys] == [("enter",), ("backspace",), ("shift", "left"), ("ctrl", "a")]
+
+
+def _install_xpc_panel_quartz_and_appkit(
+    monkeypatch: pytest.MonkeyPatch,
+    windows: list[dict[str, object]],
+    bundle_ids: dict[int, str],
+) -> None:
+    def bounds(rect: DesktopRect) -> SimpleNamespace:
+        return SimpleNamespace(
+            origin=SimpleNamespace(x=rect.x, y=rect.y),
+            size=SimpleNamespace(width=rect.width, height=rect.height),
+        )
+
+    quartz = SimpleNamespace(
+        CGWindowListCopyWindowInfo=lambda _options, _window_id: list(windows),
+        CGRectMakeWithDictionaryRepresentation=lambda value, _result: (True, bounds(value)),
+        kCGWindowListOptionAll=0,
+        kCGWindowListExcludeDesktopElements=2,
+        kCGNullWindowID=0,
+        kCGWindowOwnerPID="pid",
+        kCGWindowLayer="layer",
+        kCGWindowBounds="bounds",
+        kCGWindowNumber="number",
+    )
+    appkit = SimpleNamespace(
+        NSRunningApplication=SimpleNamespace(
+            runningApplicationWithProcessIdentifier_=lambda pid: (
+                SimpleNamespace(bundleIdentifier=lambda b=bundle_ids[pid]: b) if pid in bundle_ids else None
+            ),
+        ),
+    )
+    monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "darwin")
+    monkeypatch.setitem(sys.modules, "Quartz", quartz)
+    monkeypatch.setitem(sys.modules, "AppKit", appkit)
+
+
+def _install_recording_macos_background_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[
+    list[tuple[str, int, int | None]],
+    list[tuple[str, DesktopRect | None]],
+    list[Callable[[tuple[int, int]], None]],
+]:
+    events: list[tuple[str, int, int | None]] = []
+    pointer_rects: list[tuple[str, DesktopRect | None]] = []
+    checks: list[Callable[[tuple[int, int]], None]] = []
+
+    def record_pointer(kind: str) -> Callable[..., None]:
+        def _handler(pid: int, *_args: object, **kwargs: object) -> None:
+            events.append((kind, pid, kwargs.get("window_id")))  # type: ignore[arg-type]
+            pointer_rects.append((kind, kwargs.get("window_rect")))  # type: ignore[arg-type]
+            check = kwargs.get("check")
+            assert callable(check)
+            check((0, 0))
+            checks.append(check)
+
+        return _handler
+
+    monkeypatch.setattr(
+        "mindroom.desktop.macos_input.type_text_background",
+        lambda pid, wid, _text, *, before_chunk: before_chunk() or events.append(("type", pid, wid)),
+    )
+    monkeypatch.setattr(
+        "mindroom.desktop.macos_input.keypress_background",
+        lambda pid, wid, _keys: events.append(("key", pid, wid)),
+    )
+    monkeypatch.setattr("mindroom.desktop.macos_input.click_background", record_pointer("click"))
+    monkeypatch.setattr("mindroom.desktop.macos_input.move_background", record_pointer("hover"))
+    monkeypatch.setattr("mindroom.desktop.macos_input.drag_background", record_pointer("drag"))
+    monkeypatch.setattr("mindroom.desktop.macos_input.scroll_background", record_pointer("scroll"))
+    return events, pointer_rects, checks
+
+
+def test_macos_xpc_panel_routes_keyboard_paste_and_pointer_input_to_service_pid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """XPC Save/Open panel keyboard, paste, and pointer actions route to the openAndSavePanelService PID and window ID."""
+    provider, _, accessibility = _provider()
+    sheet_rect = DesktopRect(200, 120, 500, 350)
+    accessibility.window = sheet_rect
+    accessibility.window_id = 81440
+    accessibility.input_window_id = 81441
+    accessibility.allow_xpc_panel = True
+
+    windows: list[dict[str, object]] = [
+        {"pid": 42, "layer": 3, "bounds": sheet_rect, "number": 81440},
+        {"pid": 778, "layer": 3, "bounds": sheet_rect, "number": 81441},
+    ]
+    _install_xpc_panel_quartz_and_appkit(
+        monkeypatch,
+        windows,
+        {778: "com.apple.appkit.xpc.openAndSavePanelService"},
+    )
+    events, pointer_rects, checks = _install_recording_macos_background_inputs(monkeypatch)
+    monkeypatch.setattr(
+        "mindroom.desktop.provider.macos_paste.paste_with_clipboard",
+        lambda *, before_paste, send_paste, **_kw: (before_paste() if before_paste else None, send_paste()),
+    )
+
+    provider.type_text(app_id="com.example.Editor", state_id="state-1", text="report.pdf")
+    provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["command", "a"])
+    provider.paste(app_id="com.example.Editor", state_id="state-1", text="report.pdf")
+    provider.click(app_id="com.example.Editor", state_id="state-1", x=500, y=500, button="left")
+    provider.hover(app_id="com.example.Editor", state_id="state-1", x=500, y=500)
+    provider.drag(app_id="com.example.Editor", state_id="state-1", start_x=100, start_y=100, end_x=500, end_y=500)
+    provider.scroll(app_id="com.example.Editor", state_id="state-1", direction="down", pages=1, x=500, y=500)
+    assert accessibility.menu_shortcut_xpc_flags == [True, True]
+    assert events == [
+        ("type", 778, 81441),
+        ("key", 778, 81441),
+        ("key", 778, 81441),
+        ("click", 778, 81441),
+        ("hover", 778, 81441),
+        ("drag", 778, 81441),
+        ("scroll", 778, 81441),
+    ]
+    assert pointer_rects == [
+        ("click", sheet_rect),
+        ("hover", sheet_rect),
+        ("drag", sheet_rect),
+        ("scroll", sheet_rect),
+    ]
+
+    # Disappearing XPC window mid-pointer-action fails the pinned check with AccessibilityActionOutcomeUnknownError.
+    windows.pop()
+    with pytest.raises(AccessibilityActionOutcomeUnknownError, match="outcome may be partial"):
+        checks[-1]((0, 0))
+
+
+def test_macos_embedded_xpc_sheet_uses_sheet_bounds_and_catches_bounds_drift(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Embedded XPC sheets inside a parent window route via input_window_id, pass sheet bounds, and guard sheet movement."""
+    provider, _, accessibility = _provider()
+    sheet_rect = DesktopRect(200, 120, 500, 350)
+    parent_rect = DesktopRect(100, 50, 800, 600)
+    windows: list[dict[str, object]] = [
+        {"pid": 42, "layer": 0, "bounds": parent_rect, "number": 100},
+        {"pid": 778, "layer": 3, "bounds": sheet_rect, "number": 81441},
+    ]
+    _install_xpc_panel_quartz_and_appkit(
+        monkeypatch,
+        windows,
+        {778: "com.apple.appkit.xpc.openAndSavePanelService"},
+    )
+    events, pointer_rects, checks = _install_recording_macos_background_inputs(monkeypatch)
+
+    accessibility.window = parent_rect
+    accessibility.window_id = 100
+    accessibility.input_window_id = 81441
+    accessibility.allow_xpc_panel = True
+    accessibility.element_bounds = DesktopRect(260, 180, 120, 40)
+    button = AccessibilityElement(
+        index=1,
+        depth=2,
+        parent_index=0,
+        role="AXButton",
+        subrole=None,
+        name="New Folder",
+        value=None,
+        enabled=True,
+        settable=False,
+        bounds=DesktopRect(260, 180, 120, 40),
+        actions=(),
+    )
+    fallback_target = ElementActionTarget(
+        button,
+        42,
+        window=parent_rect,
+        window_id=100,
+        input_window_id=81441,
+        allow_xpc_panel=True,
+    )
+    monkeypatch.setattr(accessibility, "click_element", lambda _app, _sid, _idx: fallback_target)
+
+    provider.type_text(app_id="com.example.Editor", state_id="state-1", text="report.pdf", element_index=1)
+    provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["return"], element_index=1)
+    provider.click_element(app_id="com.example.Editor", state_id="state-1", element_index=1)
+    provider.scroll_element(app_id="com.example.Editor", state_id="state-1", element_index=1, direction="down", pages=1)
+    assert events == [
+        ("type", 778, 81441),
+        ("key", 778, 81441),
+        ("click", 778, 81441),
+        ("scroll", 778, 81441),
+    ]
+    assert pointer_rects == [
+        ("click", sheet_rect),
+        ("scroll", sheet_rect),
+    ]
+
+    # Moving the embedded XPC sheet within parent_rect mid-action is caught by the pinned bounds guard.
+    windows[1]["bounds"] = DesktopRect(220, 140, 500, 350)
+    with pytest.raises(AccessibilityActionOutcomeUnknownError, match="outcome may be partial"):
+        checks[-1]((0, 0))
+
+
+def test_macos_xpc_panel_fallback_and_fail_closed_invariants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Coincident unrelated XPC panels are never hijacked by bounds alone; stale, foreign, and out-of-bounds XPC IDs fail closed."""
+    provider, _, accessibility = _provider()
+    sheet_rect = DesktopRect(200, 120, 500, 350)
+    accessibility.window = sheet_rect
+    accessibility.window_id = 81440
+    accessibility.allow_xpc_panel = True
+
+    # Ordinary in-process AXSheet of allowlisted host (wid=81440, input_window_id=None) while an unrelated
+    # app's openAndSavePanelService window sits at the exact same bounds R -> MUST stay on host (42, 81440, R)!
+    windows: list[dict[str, object]] = [
+        {"pid": 42, "layer": 3, "bounds": sheet_rect, "number": 81440},
+        {"pid": 778, "layer": 3, "bounds": sheet_rect, "number": 81441},
+    ]
+    bundle_ids = {
+        778: "com.apple.appkit.xpc.openAndSavePanelService",
+        999: "com.evil.ForeignApp",
+    }
+    _install_xpc_panel_quartz_and_appkit(monkeypatch, windows, bundle_ids)
+    events, pointer_rects, _ = _install_recording_macos_background_inputs(monkeypatch)
+
+    provider.type_text(app_id="com.example.Editor", state_id="state-1", text="ok")
+    provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["command", "a"])
+    provider.click(app_id="com.example.Editor", state_id="state-1", x=500, y=500, button="left")
+    provider.hover(app_id="com.example.Editor", state_id="state-1", x=500, y=500)
+    provider.drag(app_id="com.example.Editor", state_id="state-1", start_x=100, start_y=100, end_x=500, end_y=500)
+    provider.scroll(app_id="com.example.Editor", state_id="state-1", direction="down", pages=1, x=500, y=500)
+    assert accessibility.menu_shortcut_xpc_flags == [False]
+    assert events == [
+        ("type", 42, 81440),
+        ("key", 42, 81440),
+        ("click", 42, 81440),
+        ("hover", 42, 81440),
+        ("drag", 42, 81440),
+        ("scroll", 42, 81440),
+    ]
+    assert pointer_rects == [
+        ("click", sheet_rect),
+        ("hover", sheet_rect),
+        ("drag", sheet_rect),
+        ("scroll", sheet_rect),
+    ]
+
+    # Standalone out-of-process XPC dialog whose base window is already owned by xpc_pid routes to (xpc_pid, xpc_wid).
+    events.clear()
+    windows[:] = [{"pid": 778, "layer": 3, "bounds": sheet_rect, "number": 81441}]
+    accessibility.window_id = 81441
+    provider.type_text(app_id="com.example.Editor", state_id="state-1", text="ok")
+    assert events == [("type", 778, 81441)]
+
+    # Fail-closed checks: stale wid, non-XPC foreign PID, out-of-bounds XPC wid, and ambiguous duplicate matches.
+    events.clear()
+    windows[:] = [
+        {"pid": 42, "layer": 3, "bounds": sheet_rect, "number": 81440},
+        {"pid": 999, "layer": 3, "bounds": sheet_rect, "number": 81442},
+        {"pid": 778, "layer": 3, "bounds": DesktopRect(190, 120, 520, 350), "number": 81444},
+        {"pid": 778, "layer": 3, "bounds": sheet_rect, "number": 81445},
+        {"pid": 778, "layer": 3, "bounds": sheet_rect, "number": 81445},
+    ]
+    accessibility.window_id = 81440
+    for bad_wid in (99999, 81442, 81444, 81445):
+        accessibility.input_window_id = bad_wid
+        with pytest.raises(DesktopProviderError, match="one exact"):
+            provider.type_text(app_id="com.example.Editor", state_id="state-1", text="nope")
+    assert events == []
+
+
+def test_macos_in_process_host_sheet_including_overhang_routes_to_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In-process host-owned sheets (contained or overhanging) keep routing to the host window and host menus."""
+    provider, _, accessibility = _provider()
+    parent_rect = DesktopRect(100, 50, 800, 600)
+    sheet_rect = DesktopRect(200, 120, 500, 350)
+    overhanging_sheet_rect = DesktopRect(50, 80, 900, 420)
+    windows: list[dict[str, object]] = [
+        {"pid": 42, "layer": 0, "bounds": parent_rect, "number": 100},
+        {"pid": 42, "layer": 3, "bounds": sheet_rect, "number": 200},
+        {"pid": 42, "layer": 3, "bounds": overhanging_sheet_rect, "number": 201},
+    ]
+    _install_xpc_panel_quartz_and_appkit(monkeypatch, windows, {})
+    events, pointer_rects, _ = _install_recording_macos_background_inputs(monkeypatch)
+    monkeypatch.setattr(
+        "mindroom.desktop.provider.macos_paste.paste_with_clipboard",
+        lambda *, before_paste, send_paste, **_kw: (before_paste() if before_paste else None, send_paste()),
+    )
+
+    accessibility.window = parent_rect
+    accessibility.window_id = 100
+    accessibility.input_window_id = 200
+    accessibility.allow_xpc_panel = True
+    accessibility.element_bounds = DesktopRect(260, 180, 120, 40)
+    button = AccessibilityElement(
+        index=1,
+        depth=2,
+        parent_index=0,
+        role="AXButton",
+        subrole=None,
+        name="Confirm",
+        value=None,
+        enabled=True,
+        settable=False,
+        bounds=DesktopRect(260, 180, 120, 40),
+        actions=(),
+    )
+    fallback_target = ElementActionTarget(
+        button,
+        42,
+        window=parent_rect,
+        window_id=100,
+        input_window_id=200,
+        allow_xpc_panel=True,
+    )
+    monkeypatch.setattr(accessibility, "click_element", lambda _app, _sid, _idx: fallback_target)
+
+    provider.type_text(app_id="com.example.Editor", state_id="state-1", text="hi")
+    provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["command", "a"])
+    provider.paste(app_id="com.example.Editor", state_id="state-1", text="hi")
+    provider.type_text(app_id="com.example.Editor", state_id="state-1", text="hi", element_index=1)
+    provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["return"], element_index=1)
+    provider.click_element(app_id="com.example.Editor", state_id="state-1", element_index=1)
+    provider.scroll_element(app_id="com.example.Editor", state_id="state-1", element_index=1, direction="down", pages=1)
+    assert accessibility.menu_shortcut_xpc_flags == [False, False]
+    assert events == [
+        ("type", 42, 100),
+        ("key", 42, 100),
+        ("key", 42, 100),
+        ("type", 42, 100),
+        ("key", 42, 100),
+        ("click", 42, 100),
+        ("scroll", 42, 100),
+    ]
+    assert pointer_rects == [("click", parent_rect), ("scroll", parent_rect)]
+
+    # Overhanging host-owned attached sheet still maps cleanly to (host_pid, base_window_id, parent_rect).
+    events.clear()
+    accessibility.input_window_id = 201
+    provider.type_text(app_id="com.example.Editor", state_id="state-1", text="overhang")
+    provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["return"])
+    assert events == [("type", 42, 100), ("key", 42, 100)]
+
+
+def test_macos_multichunk_xpc_type_text_guards_each_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-chunk XPC typing refuses before chunk 1 if the XPC panel vanishes and reports unknown outcome mid-typing."""
+    provider, _, accessibility = _provider()
+    sheet_rect = DesktopRect(200, 120, 500, 350)
+    accessibility.window = sheet_rect
+    accessibility.window_id = 81440
+    accessibility.input_window_id = 81441
+    accessibility.allow_xpc_panel = True
+
+    windows: list[dict[str, object]] = [
+        {"pid": 42, "layer": 3, "bounds": sheet_rect, "number": 81440},
+        {"pid": 778, "layer": 3, "bounds": sheet_rect, "number": 81441},
+    ]
+    _install_xpc_panel_quartz_and_appkit(
+        monkeypatch,
+        windows,
+        {778: "com.apple.appkit.xpc.openAndSavePanelService"},
+    )
+
+    chunks_posted: list[tuple[int, int | None, str]] = []
+    drop_on_chunk = [0]
+
+    def fake_type_bg(pid: int, wid: int | None, text: str, *, before_chunk: Callable[[], None]) -> None:
+        for index, offset in enumerate(range(0, len(text), 16), start=1):
+            if drop_on_chunk[0] == index and len(windows) > 1:
+                windows.pop()
+            before_chunk()
+            chunks_posted.append((pid, wid, text[offset : offset + 16]))
+
+    monkeypatch.setattr("mindroom.desktop.macos_input.type_text_background", fake_type_bg)
+
+    # 1. XPC panel disappears before chunk 1 -> definite AccessibilityError, zero chunks posted.
+    drop_on_chunk[0] = 1
+    with pytest.raises(AccessibilityError, match="nothing was typed") as refused:
+        provider.type_text(app_id="com.example.Editor", state_id="state-1", text="a" * 35)
+    assert type(refused.value) is AccessibilityError
+    assert chunks_posted == []
+
+    # 2. XPC panel disappears after chunk 1 (before chunk 2) -> AccessibilityActionOutcomeUnknownError after chunk 1.
+    windows.append({"pid": 778, "layer": 3, "bounds": sheet_rect, "number": 81441})
+    drop_on_chunk[0] = 2
+    with pytest.raises(AccessibilityActionOutcomeUnknownError, match="outcome may be partial"):
+        provider.type_text(app_id="com.example.Editor", state_id="state-1", text="a" * 35)
+    assert chunks_posted == [(778, 81441, "a" * 16)]
