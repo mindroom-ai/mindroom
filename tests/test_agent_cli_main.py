@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import linecache
+import signal
 import subprocess
 import sys
 import urllib.request
@@ -1025,12 +1026,12 @@ def test_python_displays_the_last_expression(code, expected, capsys) -> None:
 
 
 @pytest.mark.parametrize("mode", ["-c", "-", "file"])
-def test_python_output_spills_to_the_initial_workspace_and_keeps_both_ends(mode, capsys, monkeypatch, tmp_path) -> None:
+def test_python_caps_stdout_and_spills_to_the_initial_workspace(mode, capsys, monkeypatch, tmp_path) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("MINDROOM_AGENT_WORKSPACE", raising=False)
     workspace = tmp_path
     if mode != "-":
-        workspace = tmp_path / ("long-workspace-" * 9)
+        workspace = tmp_path / "workspacé"
         workspace.mkdir()
         monkeypatch.setenv("MINDROOM_AGENT_WORKSPACE", workspace.name)
     (tmp_path / "other").mkdir()
@@ -1045,20 +1046,22 @@ def test_python_output_spills_to_the_initial_workspace_and_keeps_both_ends(mode,
         monkeypatch.setattr(sys, "stdin", StringIO(code))
         args = ["-c", code] if mode == "-c" else ["-"]
         expected += '\n{"tail":":TAIL"}\n'
-    assert main(["python", "--max-output", "333", *args]) == 0
+    assert main(["python", "--max-output", "332", *args]) == 0
     output = capsys.readouterr()
     [spill] = (workspace / ".mindroom" / "ptc").iterdir()
-    assert len(output.out.encode()) <= 333
-    assert output.out.startswith("HEAD:é")
-    assert output.out.endswith(expected[-10:])
-    assert str(spill) in output.out + output.err
-    if mode != "-":
-        assert str(spill) in output.err  # The long path must not squeeze the tail out of stdout.
+    assert output.out == expected.encode()[:332].decode(errors="ignore")
+    assert output.err.isascii()
+    assert f"full output: {str(spill)!a}" in output.err
     assert spill.read_bytes() == expected.encode()
     assert not (tmp_path / "other" / ".mindroom").exists()
 
 
-def _run_python_child(code: str, *options: str) -> subprocess.CompletedProcess[str]:
+def _run_python_child(
+    code: str,
+    *options: str,
+    merge_output: bool = False,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [
             sys.executable,
@@ -1069,9 +1072,10 @@ def _run_python_child(code: str, *options: str) -> subprocess.CompletedProcess[s
             "-c",
             code,
         ],
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT if merge_output else subprocess.PIPE,
         text=True,
-        check=True,
+        check=check,
         timeout=10,
     )
 
@@ -1084,20 +1088,25 @@ print("first:", end="", flush=True)
 _ = subprocess.run([sys.executable, "-c", 'print("child", end="")'], check=True)
 print(":last")
 """
-    result = _run_python_child(code)
+    result = _run_python_child(code, "--max-output", "60")
     assert result.stdout == "first:child:last\n"
 
 
-def test_python_spill_failure_keeps_preview_and_exit_code(capsys, monkeypatch, tmp_path) -> None:
+def test_python_flushes_capped_prefix_before_stderr_and_allows_stream_alias(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("MINDROOM_AGENT_WORKSPACE", str(tmp_path))
+    code = 'import sys\nprint("abcdef")\nprint("ERROR", file=sys.stderr)\nsys.stderr = sys.stdout'
+    result = _run_python_child(code, "--max-output", "3", merge_output=True)
+    assert result.stdout.startswith("abcERROR\nmindroom-agent python: stdout truncated at 3 bytes; full output:")
+
+
+def test_python_spill_failure_keeps_prefix_and_exit_code(capsys, monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("MINDROOM_AGENT_WORKSPACE", str(tmp_path))
     (tmp_path / ".mindroom").touch()  # A deterministic mkdir failure, independent of UID/permissions.
     code = 'print("HEAD:" + "x" * 9000 + ":TAIL"); raise SystemExit(7)'
     assert main(["python", "--max-output", "300", "-c", code]) == 7
     output = capsys.readouterr()
-    assert 0 < len(output.out.encode()) <= 300
-    assert output.out.startswith("HEAD:")
-    assert output.out.endswith(":TAIL\n")
-    assert "full output could not be saved" in output.out + output.err
+    assert output.out == "HEAD:" + "x" * 295
+    assert "output could not be saved" in output.err
 
 
 def test_python_saves_overflow_while_the_script_is_running(capsys, monkeypatch, tmp_path) -> None:
@@ -1114,34 +1123,44 @@ assert spill.read_bytes() == b"x" * 9000
     assert "stdout truncated" in output.out + output.err
 
 
-def test_python_default_cap_and_unlimited_override(capsys, monkeypatch, tmp_path) -> None:
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("MINDROOM_AGENT_WORKSPACE", raising=False)
-    code = 'print("é" * 9000, end="")'
-    for expected_files in (1, 2):
-        assert main(["python", "-c", code]) == 0
-        output = capsys.readouterr()
-        assert 0 < len(output.out.encode()) <= 16 * 1024
-        assert "stdout truncated" in output.out
-        assert len(list((tmp_path / ".mindroom" / "ptc").iterdir())) == expected_files
-    assert main(["python", "--max-output", "0", "-c", code]) == 0
-    assert capsys.readouterr().out == "é" * 9000
+@pytest.mark.parametrize("options", [(), ("--max-output", "0")])
+def test_python_stdout_is_unlimited_on_a_pipe_by_default_or_with_zero(options) -> None:
+    result = _run_python_child('{"data": "x" * 20000}', *options)
+    assert json.loads(result.stdout) == {"data": "x" * 20000}
+    assert result.stderr == ""
 
 
-@pytest.mark.parametrize("explicit_cap", [False, True])
-def test_python_limits_regular_file_stdout_only_when_requested(explicit_cap, capsys, monkeypatch, tmp_path) -> None:
+def test_python_spill_saves_at_most_eight_mib(capsys, monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("MINDROOM_AGENT_WORKSPACE", str(tmp_path))
-    output_path = tmp_path / "output.json"
-    args = ["--max-output", "256"] if explicit_cap else []
-    with output_path.open("w") as output, monkeypatch.context() as patch:
-        patch.setattr(sys, "stdout", output)
-        assert main(["python", *args, "-c", '{"data": "x" * 20000}']) == 0
-    if explicit_cap:
-        assert len(output_path.read_bytes()) <= 256
-        assert "stdout truncated" in output_path.read_text() + capsys.readouterr().err
-    else:
-        assert json.loads(output_path.read_text()) == {"data": "x" * 20000}
-        assert not (tmp_path / ".mindroom").exists()
+    assert main(["python", "--max-output", "5", "-c", 'print("x" * (8 * 1024 * 1024 + 20))']) == 0
+    output = capsys.readouterr()
+    [spill] = (tmp_path / ".mindroom" / "ptc").iterdir()
+    assert output.out == "xxxxx"
+    assert f"partial output (8 MiB limit): {str(spill)!a}" in output.err
+    assert spill.stat().st_size == 8 * 1024 * 1024
+
+
+def test_python_leaves_a_scripts_stdout_redirect_in_place(capsys, monkeypatch) -> None:
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stdout", sys.stdout)
+        code = 'import sys\nprint("before")\nsys.stdout = sys.stderr\nprint("after")'
+        assert main(["python", "--max-output", "10", "-c", code]) == 0
+        assert sys.stdout is sys.stderr
+    assert capsys.readouterr() == ("before\n", "after\n")
+
+
+def test_python_script_can_catch_native_sigint() -> None:
+    result = _run_python_child(
+        "import signal\ntry:\n    signal.raise_signal(signal.SIGINT)\nexcept KeyboardInterrupt:\n    print('caught')",
+    )
+    assert result.stdout == "caught\n"
+    assert result.stderr == ""
+
+
+def test_python_uncaught_sigint_preserves_native_process_exit() -> None:
+    result = _run_python_child("import signal; signal.raise_signal(signal.SIGINT)", check=False)
+    assert result.returncode == -signal.SIGINT
+    assert "KeyboardInterrupt" in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -1151,7 +1170,7 @@ def test_python_limits_regular_file_stdout_only_when_requested(explicit_cap, cap
         'import sys\nwith sys.stdout as out:\n    print("12345678", file=out)',
     ],
 )
-def test_python_close_drains_retained_stdout(code) -> None:
+def test_python_close_preserves_streamed_stdout(code) -> None:
     result = _run_python_child(code, "--max-output", "10")
     assert result.stdout == "12345678\n"
     assert result.stderr == ""
@@ -1159,7 +1178,7 @@ def test_python_close_drains_retained_stdout(code) -> None:
 
 def test_python_disarms_cached_stdout_writer_at_exit() -> None:
     code = 'import atexit, sys\natexit.register(sys.stdout.write, "after\\n")\nprint("before")'
-    result = _run_python_child(code)
+    result = _run_python_child(code, "--max-output", "8")
     assert result.stdout == "before\nafter\n"
 
 
@@ -1169,28 +1188,18 @@ def test_python_formats_compact_json_when_pretty_output_would_exceed_budget(caps
     assert capsys.readouterr().out == expected
 
 
-def test_python_reports_spill_path_on_stderr_if_it_cannot_fit(capsys, monkeypatch, tmp_path) -> None:
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("MINDROOM_AGENT_WORKSPACE", raising=False)
-    assert main(["python", "--max-output", "6", "-c", 'print("é" * 4, end="")']) == 0
-    output = capsys.readouterr()
-    [spill] = (tmp_path / ".mindroom" / "ptc").iterdir()
-    assert len(output.out.encode()) <= 6 < len("éééé".encode())
-    assert str(spill) in output.err
-    assert spill.read_text() == "éééé"
-
-
 def test_python_shape_previews_json_keys_and_list_lengths_without_scalar_data(capsys) -> None:
     code = """\
 import json
 value = json.dumps({"rows": [{"id": 5, "blob": "secret" * 10000}, {"ignored": True}]})
-[shape(value), shape(value, max_depth=1), shape("[invalid JSON")]
+[shape(value), shape(value, max_depth=1), shape("[invalid JSON"), shape({str(i): i for i in range(10)})]
 """
     assert main(["python", "-c", code]) == 0
     assert json.loads(capsys.readouterr().out) == [
         {"rows": {"length": 2, "sample": {"id": "int", "blob": "str"}}},
         {"rows": {"length": 2}},
         "str",
+        {**dict.fromkeys(map(str, range(8)), "int"), "(omitted keys)": 2},
     ]
 
 
@@ -1309,9 +1318,8 @@ def test_python_help_is_available_inside_a_background_script(flag, capsys, monke
     )
     assert "foreach([" in output.out
     assert "tool(" in output.out
-    assert "default 16384, 0 unlimited" in output.out
-    assert "redirected to a regular file, the default is unlimited" in output.out
-    assert "only the initial prefix streams live" in output.out
+    assert "default 0, unlimited" in output.out
+    assert "saves at most 8 MiB" in output.out
     assert "Pre-imported helpers:" in output.out
     assert "shape(value, max_depth=3)" in output.out
     assert 'tool("kit", "fn", {"cached": False})' in output.out

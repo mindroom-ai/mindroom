@@ -5,11 +5,8 @@ from __future__ import annotations
 import json
 import sys
 from collections import Counter
-from contextlib import contextmanager, suppress
-from contextvars import ContextVar
-from dataclasses import dataclass
-from threading import RLock, Thread
-from time import monotonic
+from contextlib import contextmanager
+from threading import Lock
 from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
@@ -21,94 +18,40 @@ if TYPE_CHECKING:
     from mindroom.workflow import ToolError
 
 
-_TERMINAL = {"completed", "failed", "cancelled"}
 _OUTCOMES = ("completed", "failed", "cancelled", "indeterminate")
-# The outer shell can send SIGKILL after 0.5s. Leave time to flush output and the summary.
-_CANCEL_REPORT_SECONDS = 0.2
-
-
-@dataclass(frozen=True, slots=True)
-class _Call:
-    name: str
-    client: AgentCliClient | None
-    status: str = "in_flight"
-    never_ran: bool = False
 
 
 class CallRecorder:
-    """One foreground run's calls, shared by the script and all of its threads."""
+    """One foreground run's calls, shared by the script and its threads."""
 
     def __init__(self) -> None:
-        self._calls: dict[str, _Call] = {}
-        self._lock = RLock()  # A signal can interrupt bookkeeping on the main thread.
-        self._cancellations: list[Thread] = []
-        self._deadline = 0.0
+        self._calls: dict[str, tuple[str, str]] = {}
+        self._lock = Lock()
 
-    @property
-    def stopping(self) -> bool:
-        """Whether shutdown has fenced new submissions."""
-        return bool(self._deadline)
-
-    def admit(self, call_id: str, name: str, client: AgentCliClient) -> bool:
-        """Record a call immediately before submit; don't admit new calls after shutdown starts."""
+    def start(self, call_id: str, name: str) -> None:
+        """Record the call's ID before submission."""
         with self._lock:
-            if self.stopping:
-                return False
-            self._calls[call_id] = _Call(name, client)
-            return True
+            self._calls[call_id] = (name, "in_flight")
 
-    def finish(self, call_id: str, status: str, *, never_ran: bool = False) -> None:
-        """Keep established terminal facts even if another request for this call later fails."""
+    def finish(self, call_id: str, status: str) -> None:
+        """Record the known outcome (or uncertainty), independent of result delivery."""
         with self._lock:
-            call = self._calls[call_id]
-            never_ran = status == "cancelled" and never_ran
-            if call.status not in _TERMINAL or (call.status == status and never_ran):
-                self._calls[call_id] = _Call(call.name, None, status, never_ran)
-
-    def _cancel(self, call_id: str) -> None:
-        with self._lock:
-            client = self._calls[call_id].client
-        if client is None:
-            return
-        # Cancel may overtake an unacknowledged submission. A refusal doesn't establish an outcome.
-        with suppress(AgentCliUnavailableError, ValueError):
-            receipt = client.cancel(call_id)
-            status = str(receipt.get("status"))
-            if status in _TERMINAL:
-                self.finish(call_id, status, never_ran=receipt.get("cancel_outcome") == "never_ran")
-
-    def stop(self) -> None:
-        """Fence new calls and start cancellation before unwinding can join fan-out workers."""
-        with self._lock:
-            if self.stopping:
-                return
-            self._deadline = monotonic() + _CANCEL_REPORT_SECONDS
-            pending = [call_id for call_id, call in self._calls.items() if call.client is not None]
-        for call_id in pending:
-            thread = Thread(target=self._cancel, args=(call_id,), daemon=True)
-            self._cancellations.append(thread)
-            thread.start()
+            name, _ = self._calls[call_id]
+            self._calls[call_id] = (name, status)
 
     def report_failure(self) -> None:
-        """Print call counts and all IDs whose calls aren't known to have completed."""
-        self.stop()
-        for thread in self._cancellations:
-            remaining = self._deadline - monotonic()
-            if remaining <= 0:
-                break
-            thread.join(remaining)
+        """Report the snapshot without touching running calls."""
         with self._lock:
             calls = tuple(self._calls.items())
         if not calls:
             return
         counts: Counter[str] = Counter()
         lines = []
-        for call_id, call in calls:
-            status = "indeterminate" if call.status == "in_flight" else call.status
+        for call_id, (name, recorded) in calls:
+            status = "indeterminate" if recorded == "in_flight" else recorded
             counts[status] += 1
             if status != "completed":
-                warning = f" ({_effects_note(call.never_ran)})" if status != "failed" else ""
-                lines.append(f"  {status}: {call_id} {call.name}{warning}")
+                lines.append(f"  {status}: {call_id} {name}")
         totals = " ".join(f"{status}={counts[status]}" for status in _OUTCOMES)
         print(f"mindroom-agent python: tool calls: {totals}", *lines, sep="\n", file=sys.stderr, flush=True)
 
@@ -118,7 +61,6 @@ def _effects_note(never_ran: bool) -> str:
 
 
 _active_recorder: CallRecorder | None = None
-_lane_recorder: ContextVar[CallRecorder | None] = ContextVar("inline_call_recorder", default=None)
 
 
 @contextmanager
@@ -127,11 +69,9 @@ def record_calls() -> Iterator[CallRecorder]:
     global _active_recorder
     recorder = CallRecorder()
     previous, _active_recorder = _active_recorder, recorder
-    token = _lane_recorder.set(recorder)
     try:
         yield recorder
     finally:
-        _lane_recorder.reset(token)
         _active_recorder = previous
 
 
@@ -156,11 +96,9 @@ class CliBackend:
     def tool(self, toolkit: str, function: str, arguments: dict[str, object]) -> object:
         """Submit an inline tool call once and read its terminal receipt by ID."""
         call_id = str(uuid4())
-        # A detached fan-out lane retains its shutdown fence after the runner restores the global fallback.
-        recorder = _lane_recorder.get() or _active_recorder
-        if recorder is not None and not recorder.admit(call_id, f"{toolkit}.{function}", self.client):
-            msg = "Python is shutting down; the tool call was not submitted."
-            raise self._error_type(msg, kind="cancelled")
+        recorder = _active_recorder
+        if recorder is not None:
+            recorder.start(call_id, f"{toolkit}.{function}")
         try:
             receipt = self.client.operation(
                 {
@@ -185,14 +123,10 @@ class CliBackend:
         status = "indeterminate"
         try:
             while (seen := str(receipt.get("status"))) not in _OUTCOMES:
-                if recorder is not None and recorder.stopping:
-                    # The cancel request may still be resolving the outcome. Don't start another long poll.
-                    msg = f"Tool call {call_id} was interrupted; check its effects before retrying."
-                    raise self._error_type(msg, kind="indeterminate", call_id=call_id, status=status)
                 receipt = self.client.receipt(call_id, wait=25)
             status = seen
             if recorder is not None:
-                recorder.finish(call_id, status, never_ran=receipt.get("cancel_outcome") == "never_ran")
+                recorder.finish(call_id, status)
             if status == "completed":
                 if receipt.get("error_kind") == "result_unavailable":
                     msg = (

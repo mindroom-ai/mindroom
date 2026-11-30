@@ -6,6 +6,7 @@ import functools
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
+from mindroom.agent_cli.context import PYTHON_CLI_NOTE
 from mindroom.agent_cli.lifetime import current_cli_lifetime
 from mindroom.agent_cli.shell_access import minimal_shell_problems
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
@@ -22,12 +23,7 @@ if TYPE_CHECKING:
 
 __all__ = ["STANDARD_CLI_NOTE", "standard_cli_eligible", "wrap_native_shell_window"]
 
-STANDARD_CLI_NOTE = (
-    "Inside shell commands, use `mindroom-agent` to call other tools. "
-    "For 3+ calls or to filter large output, use `mindroom-agent python`: "
-    "`tool()`, `foreach()`, `parallel()`, `search_tools()`, and `describe_tool()` are pre-imported. "
-    "Run `mindroom-agent python --help` for examples."
-)
+STANDARD_CLI_NOTE = f"Inside shell commands, use `mindroom-agent` to call other tools. {PYTHON_CLI_NOTE}"
 
 
 def standard_cli_eligible(

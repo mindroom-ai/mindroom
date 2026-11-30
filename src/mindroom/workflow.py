@@ -21,7 +21,6 @@ import traceback
 import types
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
-from contextvars import copy_context
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -572,20 +571,13 @@ def _inline_fan_out(
         return []
     results: list[object] = [None] * len(calls)
     errors: dict[int, BaseException] = {}
-    pool = ThreadPoolExecutor(max_workers=min(len(calls), max_concurrent or 16, 32))
-    try:
-        futures = [pool.submit(copy_context().run, call) for call in calls]
+    with ThreadPoolExecutor(max_workers=min(len(calls), max_concurrent or 16, 32)) as pool:
+        futures = [pool.submit(call) for call in calls]
         for position, future in enumerate(futures):
             try:
                 results[position] = future.result()
             except Exception as exc:
                 errors[position] = exc
-    except BaseException:
-        # The signal handler already started cancelling; don't wait for blocked HTTP reads before reporting.
-        pool.shutdown(wait=False, cancel_futures=True)
-        raise
-    else:
-        pool.shutdown()
     if errors:
         raise PartialFailure(results, errors, items)
     return results
