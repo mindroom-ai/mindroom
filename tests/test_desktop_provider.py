@@ -432,7 +432,7 @@ def test_keypress_exposes_only_safe_single_navigation_keys() -> None:
 
     assert pyautogui.calls == [("press", "enter")]
     with pytest.raises(DesktopProviderError, match="not allowed"):
-        provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["command", "l"])
+        provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["command", "q"])
     assert pyautogui.calls == [("press", "enter")]
 
 

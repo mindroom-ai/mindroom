@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.desktop import macos_skylight
 from mindroom.desktop.accessibility import AttachedSheetCapture, DesktopRect
+from mindroom.desktop.macos_imageio import EncodedCapture, crop_cgimage, encode_cgimage_to_jpeg
 
 # Objective-C framework and callback types are synthesized by PyObjC at runtime.
 # ruff: noqa: ANN401
@@ -318,3 +319,14 @@ def capture_display(display_id: int) -> object:
             raise MacOSCaptureError(msg)
         content_filter = framework.SCContentFilter.alloc().initWithDisplay_excludingWindows_(matching[0], [])
         return _image(framework, content_filter, deadline, window=False)
+
+
+__all__ = [
+    "XPC_PANEL_SERVICE_BUNDLE_ID",
+    "EncodedCapture",
+    "MacOSCaptureError",
+    "capture_display",
+    "capture_window",
+    "crop_cgimage",
+    "encode_cgimage_to_jpeg",
+]

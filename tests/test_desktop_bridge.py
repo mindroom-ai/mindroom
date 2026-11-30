@@ -692,6 +692,7 @@ class _BlockingClickProvider(FakeProvider):
         y: int,
         button: str,
         allow_window_fallback: bool = False,
+        **_extra: object,
     ) -> None:
         """Block like slow activation and input posting do on a real Mac."""
         self.started.set()
@@ -2329,6 +2330,7 @@ class _EndingProvider(FakeProvider):
         y: int,
         button: str,
         allow_window_fallback: bool = False,
+        **_extra: object,
     ) -> None:
         super().click(
             app_id=app_id,
@@ -3434,6 +3436,7 @@ async def test_wire_trimmed_screenshot_backed_click_succeeds_after_unrelated_ax_
             y: int,
             button: str,
             allow_window_fallback: bool = False,
+            **_extra: object,
         ) -> None:
             backend.prepare_fallback(app_id, state_id, allow_window_fallback=allow_window_fallback)
             super().click(
@@ -4118,7 +4121,7 @@ async def test_change_aware_settle_ms_exits_early_with_mac_backend(
                 replace_state_id=replace_state_id,
             )
 
-        def click_element(self, *, app_id: str, state_id: str, element_index: int) -> None:
+        def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
             backend.click_element(app_id, state_id, element_index)
             services.collection_count = 0
 
@@ -4467,7 +4470,7 @@ async def test_explicit_settle_ms_zero_skips_phase_one_wait_with_mac_backend(
                 replace_state_id=replace_state_id,
             )
 
-        def click_element(self, *, app_id: str, state_id: str, element_index: int) -> None:
+        def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
             backend.click_element(app_id, state_id, element_index)
 
     bridge = DesktopBridge(
@@ -4905,7 +4908,7 @@ async def test_follow_up_retry_respects_ttl_error_type_action_kind_and_scope(
             self.on_screenshot: Callable[[], None] | None = None
             self.screenshot_calls = 0
 
-        def click_element(self, *, app_id: str, state_id: str, element_index: int) -> None:
+        def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
             if self.fail_click_error is not None:
                 err = self.fail_click_error
                 self.fail_click_error = None
@@ -5088,7 +5091,7 @@ async def test_bridge_scoped_and_filtered_get_app_state_end_to_end(
                 root_element_index=root_element_index,
             )
 
-        def click_element(self, *, app_id: str, state_id: str, element_index: int) -> None:
+        def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
             backend.click_element(app_id, state_id, element_index)
 
     bridge = DesktopBridge(
@@ -6068,7 +6071,7 @@ async def test_batch_reports_step_zero_error_partial_with_fresh_state_and_unknow
             super().__init__()
             self.fail_on: dict[str, Exception] = {}
 
-        def click_element(self, *, app_id: str, state_id: str, element_index: int) -> None:
+        def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
             if "click_element" in self.fail_on:
                 raise self.fail_on["click_element"]
             super().click_element(app_id=app_id, state_id=state_id, element_index=element_index)
@@ -6334,6 +6337,7 @@ async def test_batch_with_mac_backend_chains_set_value_then_keypress_and_blocks_
             y: int,
             button: str,
             allow_window_fallback: bool = False,
+            **_extra: object,
         ) -> None:
             backend.prepare_fallback(app_id, state_id, allow_window_fallback=allow_window_fallback)
             super().click(
@@ -6500,7 +6504,7 @@ class _DiffWindowBatchProvider(FakeProvider):
         self.window_values[202] = value
         super().set_value(app_id=app_id, state_id=state_id, element_index=element_index, value=value)
 
-    def click_element(self, *, app_id: str, state_id: str, element_index: int) -> None:
+    def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
         if ("click_element", self._next_call("click_element")) in self.fail_on_call:
             raise self.fail_on_call[("click_element", self.call_counts["click_element"])]
         super().click_element(app_id=app_id, state_id=state_id, element_index=element_index)
@@ -6626,7 +6630,7 @@ def _mac_multi_window_batch_harness(
             backend.set_value(app_id, state_id, element_index, value)
             super().set_value(app_id=app_id, state_id=state_id, element_index=element_index, value=value)
 
-        def click_element(self, *, app_id: str, state_id: str, element_index: int) -> None:
+        def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
             fallback = backend.click_element(app_id, state_id, element_index)
             if fallback is None and on_press_effect:
                 on_press_effect.pop(0)()
@@ -7309,7 +7313,7 @@ def _mac_autowait_cross_pr_harness(
                 replace_state_id=replace_state_id,
             )
 
-        def click_element(self, *, app_id: str, state_id: str, element_index: int) -> None:
+        def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
             backend.click_element(app_id, state_id, element_index)
             super().click_element(app_id=app_id, state_id=state_id, element_index=element_index)
 

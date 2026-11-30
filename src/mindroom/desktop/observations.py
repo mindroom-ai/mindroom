@@ -130,6 +130,11 @@ class DesktopObservations:
             if step_action == "wait":
                 resolved_steps.append(ResolvedBatchStep(action="wait", parameters={"ms": step["ms"]}))
                 continue
+            if step_action == "wait_for":
+                has_non_wait_step = True
+                wait_for_body = {key: value for key, value in step.items() if key != "action"}
+                resolved_steps.append(ResolvedBatchStep(action="wait_for", parameters=wait_for_body))
+                continue
             has_non_wait_step = True
             step_state_id = step.get("state_id", batch_state_id)
             observed = self._observed_state(command, step_state_id, controller_key=controller_key)
@@ -321,7 +326,7 @@ def _resolve_target_parameters(
                 raise DesktopProtocolError(msg)
             element_index = parameters["element_index"]
             if type(element_index) is not int or not any(
-                element.index == element_index for element in observed.state.elements
+                element.index == element_index for element in observed.state.all_elements()
             ):
                 msg = "Desktop element index is unknown in this observation."
                 raise DesktopProtocolError(msg)
@@ -345,7 +350,7 @@ def _resolve_target_parameters(
     reference = parameters["element_ref"]
     refs = observed.state.element_refs()
     index = next(
-        (element.index for element in observed.state.elements if refs.get(element.index) == reference),
+        (element.index for element in observed.state.all_elements() if refs.get(element.index) == reference),
         None,
     )
     if index is None:
