@@ -1094,8 +1094,8 @@ class DeliveryGateway:
 
         The payload is prepared and enqueued under the reply's sending lock,
         and earlier rows whose outcome is unknown are flushed before it; an
-        edit whose target the reply's create has not bound yet is aimed at it
-        when claimed. The lifecycle rule decides the row inside its enqueue
+        edit whose target the reply's create has not bound yet is sized and
+        prepared after it binds. The lifecycle rule decides the row inside its enqueue
         transaction; a rule that writes no row raises ``ReplyWriteRefusedError``
         and nothing is sent. The returned event is the one the reply shows on.
         """
@@ -1110,6 +1110,30 @@ class DeliveryGateway:
                 assert reply is not None
                 delivery_id = edit_delivery_id(delivery_id, reply.reply_sequence + 1)
             edits = stage is not DeliveryStage.INITIAL and event_id is not None
+            wrapped_text = new_text or str(content.get("body", ""))
+            if (
+                not edits
+                and stage is not DeliveryStage.INITIAL
+                and reply is not None
+                and await self.deps.outbox.unresolved_reply_rows(write.reply_id)
+            ):
+                # A create-sized preview may not fit after wrapping it as an edit. Still flush the earlier rows now.
+                encryption = await resolve_room_encryption_outcome(
+                    self._ready_client(),
+                    target.room_id,
+                    operation="prepare_durable_delivery",
+                )
+                if isinstance(encryption, MatrixDeliveryFailure):
+                    raise _DeliveryRefusedError(_matrix_delivery_failure_reason(encryption), failure=encryption)
+                return PreparedReplyRow(
+                    payload=attach_inline_media(
+                        matrix_delivery_payload(self.deps.outbox.principal_id, delivery_id, stage, content),
+                        target.room_id,
+                        room_encrypted=encryption,
+                    ),
+                    result={**(result or {}), _WIRE_PREPARATION_PENDING_KEY: True},
+                    new_text=wrapped_text,
+                )
             payload: dict[str, Any] = (
                 build_edit_event_content(event_id=event_id, new_content=content, new_text=new_text or "")
                 if edits and event_id is not None
@@ -1124,7 +1148,6 @@ class DeliveryGateway:
                 continuation_reply_to_event_id=event_id if edits else target.reply_to_event_id,
             )
             failure_reason = None
-            wrapped_text = new_text or str(content.get("body", ""))
             if isinstance(prepared, MatrixDeliveryFailure):
                 if prepared.kind is not MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE:
                     raise _DeliveryRefusedError(_matrix_delivery_failure_reason(prepared), failure=prepared)

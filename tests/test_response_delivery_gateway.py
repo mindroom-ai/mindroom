@@ -101,6 +101,7 @@ from tests.conftest import (
 from tests.journal_helpers import admit_room_event
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import end_span_as_locked_turn, final_in_resume_span, final_in_span, reply_span
+from tests.test_large_messages import _actual_encrypted_event_size
 from tests.test_turn_store import _in_room, _redact, _store
 from tests.tool_position_helpers import _SHELL, _marked
 
@@ -2083,10 +2084,10 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         client = gateway.deps.runtime.client
         client.room_send.side_effect = [
             nio.LocalProtocolError("initial send unavailable"),
+            nio.LocalProtocolError("initial retry unavailable"),
             nio.RoomSendResponse("$placeholder", _ROOM_ID),
             nio.RoomSendResponse("$edit", _ROOM_ID),
         ]
-        client.upload.side_effect = nio.LocalProtocolError("initial upload unavailable")
         request = self._final_request("Sample **detail**.\n\n" * 4000)
         async with reply_span(alice, source_event_id="$cause", room_id=_ROOM_ID) as handle:
             placeholder = initial_write(handle, Presentation(), placeholder_only=True)
@@ -2098,9 +2099,9 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         pending = await _turn_row(alice, DeliveryStage.FINAL)
         assert pending.edit_target_pending
         assert not pending.attempted
-        client.upload.assert_awaited_once()
-        client.room_send.assert_awaited_once()  # Enqueue did not even retry the earlier create.
-        client.upload.side_effect = None
+        assert pending.result == {_WIRE_PREPARATION_PENDING_KEY: True}
+        client.upload.assert_not_awaited()
+        assert client.room_send.await_count == 2  # The initial reply and its immediate retry.
         client.upload.return_value = (nio.UploadResponse("mxc://localhost/late-edit"), None)
 
         assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=2, failed=0)
@@ -2119,6 +2120,69 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             )
             <= _MATRIX_EVENT_HARD_LIMIT
         )
+
+    @pytest.mark.parametrize("initial_refused", [False, True], ids=["binds", "permanently-refused"])
+    async def test_late_bound_final_edit_prepares_for_the_actual_encrypted_envelope(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+        initial_refused: bool,
+    ) -> None:
+        """A pending replacement must not freeze a create-sized fallback before its target is known."""
+        gateway = _gateway(tmp_path, alice)
+        client = gateway.deps.runtime.client
+        client.rooms[_ROOM_ID].encrypted = True
+        client.olm = MagicMock(device_id="DEVICE")
+        upload_error = nio.UploadError("Storage full", http_status=507)
+        client.upload.return_value = (upload_error, None)
+
+        async def send(*, content: dict[str, object], **_kwargs: object) -> nio.RoomSendResponse | nio.RoomSendError:
+            if content["body"] == "Thinking...":
+                if client.room_send.await_count <= 2:
+                    msg = "placeholder outcome unavailable"
+                    raise nio.LocalProtocolError(msg)
+                if initial_refused:
+                    return nio.RoomSendError("Placeholder refused", "M_TOO_LARGE", room_id=_ROOM_ID)
+                return nio.RoomSendResponse("$placeholder", _ROOM_ID)
+            if _actual_encrypted_event_size(content, room_id=_ROOM_ID) >= _MATRIX_EVENT_HARD_LIMIT:
+                return nio.RoomSendError("Encrypted event is too large", "M_TOO_LARGE", room_id=_ROOM_ID)
+            return nio.RoomSendResponse("$edit" if "m.new_content" in content else "$note", _ROOM_ID)
+
+        client.room_send.side_effect = send
+        answer = "Sample **check** is ready.\n\n" * 460 + "Final sample row."
+        trace = [ToolTraceEntry(type="tool_call_completed", tool_name="shell", result_preview="sample " * 5000)] * 2
+        request = replace(self._final_request(answer), tool_trace=trace)
+        async with reply_span(alice, source_event_id="$cause", room_id=_ROOM_ID) as handle:
+            placeholder = initial_write(handle, Presentation(), placeholder_only=True)
+            delivery = await gateway.send_text(SendTextRequest(request.target, "Thinking...", reply_write=placeholder))
+            assert delivery is None
+            assert (await gateway.deliver_final(request)).ending == Owed()
+
+        pending = await _turn_row(alice, DeliveryStage.FINAL)
+        assert pending.edit_target_pending
+        assert not pending.attempted
+        uploads_before_binding = client.upload.await_count
+        outcome = await gateway.recover_deliveries()
+        final = await _turn_row(alice, DeliveryStage.FINAL)
+        if initial_refused:
+            assert final.permanent_failure_reason is not None
+            assert "required edit target was permanently refused" in final.permanent_failure_reason
+            assert not final.attempted
+            client.upload.assert_not_awaited()
+            assert outcome.complete
+            assert await alice.unresolved_reply_rows(handle.reply_id) == ()
+            return
+
+        assert final.acknowledged_event_id == "$edit", final.permanent_failure_reason
+        assert outcome == RecoveryOutcome(recovered=2, failed=0)
+        assert pending.result == {_WIRE_PREPARATION_PENDING_KEY: True}
+        assert uploads_before_binding == 0
+        client.upload.assert_awaited_once()
+        wire = client.room_send.await_args.kwargs["content"]
+        assert wire["m.relates_to"] == {"rel_type": "m.replace", "event_id": "$placeholder"}
+        assert wire["m.new_content"]["body"] == answer
+        assert "io.mindroom.long_text" not in wire["m.new_content"]
+        assert _actual_encrypted_event_size(wire, room_id=_ROOM_ID) < _MATRIX_EVENT_HARD_LIMIT
 
     @pytest.mark.parametrize(
         ("reasoning_chars", "cut"),
