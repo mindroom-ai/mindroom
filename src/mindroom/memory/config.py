@@ -10,7 +10,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
-from mindroom.ai_policy import AIPolicyError, require_tags_allowed
+from mindroom.ai_policy import require_tags_allowed
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.sync import get_api_key_for_provider, get_ollama_host, get_openai_base_url
 from mindroom.embeddings.errors import EmbedderRequestError, embedder_request_error, openai_embedder_error
@@ -52,8 +52,8 @@ _STORE_LOCKS: dict[str, threading.Lock] = {}
 
 
 @dataclass(frozen=True)
-class _ReadOnlyMem0LLM:
-    """Constructor-only placeholder: unexpected generation fails without an LLM client."""
+class _Mem0NoLLM:
+    """An inert Mem0 LLM slot for operations that never extract facts."""
 
     config: object
 
@@ -139,8 +139,6 @@ class _Mem0Embedder:
     def _send(self, call: Callable[..., _T], *args: object) -> _T:
         try:
             return call(*args)
-        except AIPolicyError:
-            raise
         except EmbedderRequestError as error:
             _recorded(error)
             raise
@@ -274,7 +272,7 @@ def _get_memory_config(
         store_root: The root of one Mem0 store: an agent's state root or the team memory root
         config: Application configuration
         runtime_paths: Explicit runtime context for credential-backed provider settings.
-        needs_llm: Include settings for the memory model used for writes.
+        needs_llm: Include settings for the memory extraction model.
 
     Returns:
         Configuration dictionary for Mem0
@@ -339,7 +337,7 @@ async def create_memory_instance(
         store_root: The root of one Mem0 store: an agent's state root or the team memory root
         config: Application configuration
         runtime_paths: Explicit runtime context for credential-backed provider settings.
-        needs_llm: Enable the configured memory LLM. Use False for reads and deletes.
+        needs_llm: Enable the configured extraction model. Reads, deletes, and direct text edits do not need it.
 
     Returns:
         Configured AsyncMemory instance
@@ -352,12 +350,11 @@ async def create_memory_instance(
         tags=config.memory.embedder.tags,
     )
     if needs_llm:
-        memory_llm = config.memory.llm
         require_tags_allowed(
             config.ai_policy,
             purpose="memory",
             destination="memory.llm",
-            tags=() if memory_llm is None else memory_llm.tags,
+            tags=llm.tags if (llm := config.memory.llm) is not None else (),
         )
     config_dict = _get_memory_config(store_root, config, runtime_paths, needs_llm=needs_llm)
     store_path = config_dict["vector_store"]["config"]["path"]
@@ -375,12 +372,13 @@ async def create_memory_instance(
             from mem0 import AsyncMemory  # noqa: PLC0415
 
             if not needs_llm:
+                from mem0.configs.llms.base import BaseLlmConfig  # noqa: PLC0415
                 from mem0.llms.configs import LlmConfig  # noqa: PLC0415
                 from mem0.utils.factory import LlmFactory  # noqa: PLC0415
 
-                # Mem0 eagerly creates an LLM even for reads; its validator only knows built-in providers.
-                provider = "mindroom-read-only"
-                LlmFactory.register_provider(provider, f"{__name__}.{_ReadOnlyMem0LLM.__name__}")
+                # Mem0 eagerly builds an LLM. Its validator knows only built-in providers.
+                provider = "mindroom-no-llm"
+                LlmFactory.provider_to_class.setdefault(provider, (f"{__name__}._Mem0NoLLM", BaseLlmConfig))
                 config_dict["llm"] = LlmConfig.model_construct(provider=provider)
             try:
                 return AsyncMemory.from_config(config_dict)

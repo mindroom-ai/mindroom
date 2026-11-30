@@ -14,6 +14,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.constants import (
     HOOK_SOURCE_RUN_METADATA_KEY,
@@ -1069,6 +1070,40 @@ async def test_budgets_cap_each_pass_and_each_agent_and_passes_take_turns(
     assert [call["agent_name"] for call in extractor.calls[2:]] == ["general", "other"]
     # Once a pass has spent its budget, the agents after it are not even listed.
     assert listed == ["general", "other"]
+
+
+@pytest.mark.asyncio
+async def test_a_policy_reload_leaves_the_rest_of_the_flush_pass_due(
+    tmp_path: Path,
+    extractor: _Extractor,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A new memory denial leaves the next conversation untouched until a later permitted pass."""
+    config = _config(tmp_path, batch={"max_sessions_per_agent_per_cycle": 2, "max_sessions_per_cycle": 2})
+    worker = await _started(config)
+    first, second = _thread("first"), _thread("second")
+    _seed(config, first, [_run("r1", first, T0 + 10)])
+    _seed(config, second, [_run("r2", second, T0 + 20)])
+    current = config
+    worker.config_provider = lambda: current
+
+    async def extract_and_reload(**kwargs: object) -> str | None:
+        nonlocal current
+        if not extractor.calls:
+            current = config.model_copy(update={"ai_policy": AIPolicyConfig(default="any", purposes={"memory": []})})
+        return await extractor(**kwargs)
+
+    monkeypatch.setattr(auto_flush, "_extract_memory_summary", extract_and_reload)
+    await worker._run_cycle(config)
+
+    assert extractor.lines() == [_lines("r1")]
+    assert _entry(tmp_path, first)["seq"] == 1
+    with pytest.raises(StopIteration):
+        _entry(tmp_path, second)
+
+    current = config
+    await worker._run_cycle(current)
+    assert extractor.lines() == [_lines("r1"), _lines("r2")]
 
 
 @pytest.mark.asyncio

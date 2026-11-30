@@ -47,7 +47,7 @@ class LiveCustomVoice(BaseModel):
 class RealtimeCallProfile(_CallProfileBase):
     """One OpenAI realtime speech-to-speech call profile."""
 
-    tags: AITags = Field(default_factory=list)
+    tags: AITags = Field(default_factory=list, description="AI policy tags for this realtime call backend")
     backend: Literal["realtime"] = Field(description="OpenAI realtime speech-to-speech session")
     model: str = Field(description="OpenAI realtime speech-to-speech model")
     credentials_service: CredentialServiceName = Field(
@@ -66,7 +66,7 @@ class RealtimeCallProfile(_CallProfileBase):
 class LiveCallProfile(_CallProfileBase):
     """One OpenAI Live voice session delegating tasks to a normal agent."""
 
-    tags: AITags = Field(default_factory=list)
+    tags: AITags = Field(default_factory=list, description="AI policy tags for this live call backend")
     backend: Literal["live"] = Field(description="OpenAI Live voice session that delegates tasks to the agent")
     model: str = Field(description="OpenAI Live speech-to-speech model")
     credentials_service: CredentialServiceName = Field(

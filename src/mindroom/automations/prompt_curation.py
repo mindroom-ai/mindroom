@@ -261,14 +261,7 @@ def check_curation(ctx: AutomationContext) -> Ask | None:
         msg = f"prompt_curation cannot run the {ctx.entry.name} entry"
         raise ValueError(msg)  # noqa: TRY004 - the runner turns ValueError into a visible notice
     config, agent_name = ctx.config, ctx.agent_name
-    counter = _stable_counter(
-        model_token_counter(
-            config,
-            ctx.runtime_paths,
-            entity_model_name(config, agent_name),
-            execution_identity=ctx.execution_identity,
-        ),
-    )
+    counter = _stable_counter(model_token_counter(config, ctx.runtime_paths, entity_model_name(config, agent_name)))
     # The workspace of an agent with file memory, which this automation requires, is its file-memory root.
     plan = _plan_curation(config, ctx.workspace, agent_name, ctx.entry, counter)
     if plan is None:

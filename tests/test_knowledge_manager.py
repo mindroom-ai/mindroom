@@ -50,6 +50,7 @@ import mindroom.knowledge.status as knowledge_status_module
 import mindroom.knowledge.utils as knowledge_utils
 from mindroom import file_locks
 from mindroom.agent_policy import PRIVATE_KNOWLEDGE_BASE_ID_PREFIX
+from mindroom.ai_policy import AIPolicyError
 from mindroom.api import config_lifecycle, main
 from mindroom.api import knowledge as knowledge_api
 from mindroom.background_tasks import wait_for_background_tasks
@@ -5077,11 +5078,13 @@ def test_lookup_failure_after_binding_resolution_schedules_repair_refresh(tmp_pa
     scheduler.schedule_refresh.assert_called_once()
 
 
+@pytest.mark.parametrize("policy_blocked", [False, True], ids=["broken-reader", "policy-blocked"])
 def test_published_index_handle_open_failure_degrades_and_schedules_repair_refresh(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    policy_blocked: bool,
 ) -> None:
-    """A broken read handle should not break reply-path knowledge resolution."""
+    """An unavailable read handle degrades knowledge; an expected denial needs no traceback."""
     docs_path = tmp_path / "docs"
     config = _config(tmp_path, bases={"docs": docs_path}, agent_bases=["docs"])
     runtime_paths = runtime_paths_for(config)
@@ -5095,18 +5098,18 @@ def test_published_index_handle_open_failure_degrades_and_schedules_repair_refre
     scheduler = _RecordingScheduler(refreshing=False)
 
     def _broken_reader(*_args: object, **_kwargs: object) -> object:
+        if policy_blocked:
+            error = AIPolicyError("embedding", "memory.embedder", (), frozenset(), None)
+            raise error
         msg = "cannot open collection"
         raise RuntimeError(msg)
 
     monkeypatch.setattr("mindroom.knowledge.registry._build_published_index_reader", _broken_reader)
 
-    resolution = resolve_agent_knowledge_access(
-        "helper",
-        config,
-        runtime_paths,
-        refresh_scheduler=scheduler,
-    )
+    with capture_logs() as logs:
+        resolution = resolve_agent_knowledge_access("helper", config, runtime_paths, refresh_scheduler=scheduler)
 
+    assert any(log.get("exc_info") for log in logs) is not policy_blocked
     assert resolution.knowledge is None
     assert resolution.unavailable == {
         "docs": KnowledgeAvailabilityDetail(

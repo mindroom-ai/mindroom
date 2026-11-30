@@ -101,7 +101,6 @@ def require_tags_allowed(
     purpose: AIPurpose,
     destination: str,
     tags: Collection[str],
-    scope_allowed: Collection[str] | None = None,
     site: str | None = None,
     consequence: str = "refused",
 ) -> None:
@@ -111,7 +110,6 @@ def require_tags_allowed(
         purpose=purpose,
         destination=destination,
         tags=tags,
-        scope_allowed=scope_allowed,
         site=site or destination,
         consequence=consequence,
     ):

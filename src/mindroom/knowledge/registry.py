@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.agent_policy import PRIVATE_KNOWLEDGE_BASE_ID_PREFIX
+from mindroom.ai_policy import AIPolicyError
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.embeddings.factory import create_configured_embedder, embedder_client_signature
 from mindroom.knowledge.availability import KnowledgeAvailability
@@ -368,8 +369,9 @@ def get_published_index(
         if collection_exists:
             try:
                 reader = _cached_reader(key, config=config, runtime_paths=runtime_paths)
-            except Exception:
-                logger.warning("Published knowledge index handle could not be opened", base_id=base_id, exc_info=True)
+            except Exception as exc:
+                if not isinstance(exc, AIPolicyError):
+                    logger.warning("Could not open published knowledge index", base_id=base_id, exc_info=True)
                 availability = KnowledgeAvailability.REFRESH_FAILED
         elif availability is KnowledgeAvailability.READY:
             availability = KnowledgeAvailability.REFRESH_FAILED

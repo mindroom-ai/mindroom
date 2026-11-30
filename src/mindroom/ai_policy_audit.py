@@ -11,7 +11,8 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.ai_policy import AI_PURPOSES
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.knowledge import KnowledgeRerankerConfig
-from mindroom.config.models import fallback_order, split_model_reference
+from mindroom.config.models import fallback_references
+from mindroom.config.resolution import memory_backend, team_memory_backend
 from mindroom.embeddings.embedder_health import semantic_embedder_configured
 from mindroom.providers.names import provider_route
 from mindroom.reactive_triggers.store import active_triage_judgments
@@ -74,13 +75,6 @@ def _model_host(model: ModelConfig) -> object:
     return endpoint or client.get("base_url") or settings.get("base_url")
 
 
-def _fallbacks(config: Config, ref: str) -> Iterator[str]:
-    base, level = split_model_reference(ref)
-    for fallback in fallback_order(config.models, base):
-        inherited = f"{fallback}@{level}"
-        yield inherited if level and inherited in config.models else fallback
-
-
 def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any]]:
     target = use.target
     if target is None or (isinstance(target, str) and target not in config.models):
@@ -88,12 +82,12 @@ def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any]]:
 
     refs = [(use.name, target)]
     if isinstance(target, str):
-        refs.extend((use.name, ref) for ref in _fallbacks(config, target))
+        refs.extend((use.name, ref) for ref in fallback_references(config.models, target))
     if (backup := use.safeguard) is not None and backup in config.models:
         site = f"{use.name.removesuffix('.model')}.fallback_model"
         refs.append((site, backup))
         if is_model_allowed(config.ai_policy, config.models, backup, purpose=use.purpose):
-            refs.extend((site, ref) for ref in _fallbacks(config, backup))
+            refs.extend((site, ref) for ref in fallback_references(config.models, backup))
     blocked = False
     for i, (site, ref) in enumerate(refs):
         if isinstance(ref, str):
@@ -147,8 +141,13 @@ def _agent_sites(config: Config) -> Iterator[_Site | tuple[str, str]]:
         resolved = config.resolve_agent(name)
         yield _Site(site, "chat", agent.model)
         yield _compaction(site, resolved.history_settings.compaction_config, agent.model)
-        if agent.skill_learning.enabled:
-            yield _Site(f"{site}.skill_learning.model", "memory", agent.skill_learning.model or agent.model)
+        yield _Site(f"{site}.listen.model", "chat", agent.listen.model if agent.listen else None)
+        for automation in resolved.automations:
+            yield _Site(f"{site}.automations.{automation.name}.model", "chat", automation.model)
+        if (learning := agent.skill_learning).enabled:
+            yield _Site(f"{site}.skill_learning.model", "memory", learning.model or agent.model)
+            for room in dict.fromkeys(agent.rooms if learning.model is None else ()):
+                yield _Site(f"{site}.skill_learning.room_models.{room}", "memory", config.room_models.get(room))
         if auto_flush.enabled and auto_flush.extractor.model is None and resolved.memory_backend == "file":
             yield _Site(f"{site}.memory.auto_flush", "memory", agent.model)
         cold_cache = judgments.cold_cache(config, name)
@@ -180,10 +179,8 @@ def _active_sites(config: Config, triage: dict[str, str | None]) -> Iterator[_Si
         yield _Site(f"room_models.{room}", "chat", ref)
         if has_entities:
             yield _Site(f"room_models.{room}.routing", "routing", ref)
-    yield from (
-        _Site(f"room_thread_summary_models.{room}", "summary", ref)
-        for room, ref in config.room_thread_summary_models.items()
-    )
+    for room, ref in config.room_thread_summary_models.items():
+        yield _Site(f"room_thread_summary_models.{room}", "summary", ref)
     if has_entities:
         yield _Site("router.model", "routing", config.router.model)
         yield _judgment("router.judgment", judgments.router_judgment(config))
@@ -194,8 +191,6 @@ def _active_sites(config: Config, triage: dict[str, str | None]) -> Iterator[_Si
     rooms = (config.rooms.get(key) for key in config.managed_room_keys())
     if any(room is None or not room.description.strip() for room in rooms):
         yield _Site("topic_generator", "summary", "default")
-    if has_entities and (settings := config.defaults.compaction):
-        yield _compaction("defaults", settings)
     if config.budgets is not None:
         yield _Site("budgets.fallback_model", "chat", config.budgets.fallback_model)
     yield from _memory_sites(config)
@@ -206,15 +201,17 @@ def _active_sites(config: Config, triage: dict[str, str | None]) -> Iterator[_Si
 
 def _memory_sites(config: Config) -> Iterator[_Site]:
     memory = config.memory
-    backends = {agent.memory_backend or memory.backend for agent in config.agents.values()}
+    backends = {memory_backend(config, name) for name in config.agents}
     if memory.auto_flush.enabled and "file" in backends:
         yield _Site("memory.auto_flush.extractor.model", "memory", memory.auto_flush.extractor.model)
+    backends.add(memory.backend)
+    backends.update(team_memory_backend(config, team.agents) for team in config.teams.values())
     graph = bool(config.knowledge_graph_agents())
-    if graph or semantic_embedder_configured(config):
+    if graph or "mem0" in backends or semantic_embedder_configured(config):
         embed = memory.embedder
         host = embed.config.host if embed.provider in {"openai", "ollama"} else None
         yield _Site("memory.embedder", "embedding", (embed.config.model, embed.provider, embed.tags, host))
-    if memory.backend == "mem0" or "mem0" in backends:
+    if "mem0" in backends:
         llm = memory.llm
         if llm is None:
             target: _Target = ("ollama/default", "ollama", [], None)
@@ -272,9 +269,11 @@ def _configured_tags(config: Config) -> set[str]:
         if profile.backend == "cascaded":
             tags.update(profile.stt.tags, profile.tts.tags)
     if config.ai_policy:
-        tags.update(
-            tag for tool, values in config.ai_policy.tool_tags.items() if is_ai_service_tool(tool) for tag in values
-        )
+        tools = builtin_tool_registry()
+        for name, values in config.ai_policy.tool_tags.items():
+            known_ai = name == "avatar_generation" or is_ai_service_tool(name, tools.get(name))
+            if known_ai or (config.plugins and name not in tools):
+                tags.update(values)
     return tags
 
 

@@ -1075,7 +1075,7 @@ class ModelConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    tags: AITags = Field(default_factory=list)
+    tags: AITags = Field(default_factory=list, description="AI policy tags for this model destination")
     provider: str = Field(
         description="Model provider (openai, anthropic, vertexai_claude, ollama, etc)",
     )
@@ -1265,6 +1265,15 @@ def fallback_order(models: Mapping[str, ModelConfig], name: str) -> list[str]:
 
     visit(name)
     return order
+
+
+def fallback_references(models: Mapping[str, ModelConfig], reference: str) -> list[str]:
+    """Use the primary's reasoning level on each fallback that offers it."""
+    name, level = split_model_reference(reference)
+    fallbacks = fallback_order(models, name)
+    if level is None:
+        return fallbacks
+    return [ref if (ref := f"{fallback}@{level}") in models else fallback for fallback in fallbacks]
 
 
 def unsupported_level_message(models: Mapping[str, ModelConfig], reference: object) -> str | None:

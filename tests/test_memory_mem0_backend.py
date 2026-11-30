@@ -277,8 +277,8 @@ async def test_a_memory_whose_ollama_embedding_fails_after_extraction_is_not_sav
 
 
 @pytest.mark.asyncio
-async def test_mem0_reads_and_deletes_survive_memory_llm_denial(config: Config) -> None:
-    """A denied extraction model is never initialized for search, list, get, or delete."""
+async def test_mem0_non_extraction_crud_survives_memory_llm_denial(config: Config) -> None:
+    """Search, list, get, update, and delete work locally without building the denied extraction model."""
     config.memory.backend = "mem0"
     config.memory.embedder = _MemoryEmbedderConfig(provider="ollama", config=EmbedderConfig(model="nomic-embed-text"))
     config.memory.llm = _MemoryLLMConfig(provider="ollama", config={"model": "extractor"})
@@ -289,6 +289,7 @@ async def test_mem0_reads_and_deletes_survive_memory_llm_denial(config: Config) 
     with (
         patch("mem0.embeddings.ollama.Client", server.client),
         patch("mem0.llms.ollama.Client", side_effect=server.client) as build_extractor,
+        patch("socket.socket.connect", side_effect=AssertionError("unexpected network connection")) as connect,
     ):
         # Seed the real store, then apply a new policy to the same store without restarting.
         await add_agent_memory(text, "general", config, runtime_paths)
@@ -303,8 +304,7 @@ async def test_mem0_reads_and_deletes_survive_memory_llm_denial(config: Config) 
         assert (listed["id"], listed["memory"]) == (memory_id, text)
         with pytest.raises(AIPolicyError, match=r"memory\.llm is blocked for memory"):
             await add_agent_memory("Another fact", "general", config, runtime_paths)
-        with pytest.raises(AIPolicyError, match=r"memory\.llm is blocked for memory"):
-            await update_agent_memory(memory_id, "Edited fact", "general", config, runtime_paths)
+        await update_agent_memory(memory_id, "Edited fact", "general", config, runtime_paths)
 
         config.ai_policy = AIPolicyConfig(default="any", purposes={"memory": ["trusted"]})
         with pytest.raises(AIPolicyError, match=r"memory\.llm is blocked for memory"):
@@ -312,10 +312,11 @@ async def test_mem0_reads_and_deletes_survive_memory_llm_denial(config: Config) 
 
         loaded = await get_agent_memory(memory_id, "general", config, runtime_paths)
         assert loaded is not None
-        assert loaded["memory"] == text
+        assert loaded["memory"] == "Edited fact"
         await delete_agent_memory(memory_id, "general", config, runtime_paths)
         assert await get_agent_memory(memory_id, "general", config, runtime_paths) is None
         build_extractor.assert_called_once()
+        connect.assert_not_called()
 
 
 @pytest.mark.asyncio

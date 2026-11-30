@@ -57,7 +57,6 @@ def _max_concurrent_refreshes(runtime_paths: RuntimePaths) -> int:
 
 @dataclass(frozen=True, slots=True)
 class _ScheduledRefresh:
-    base_id: str
     config: Config
     runtime_paths: RuntimePaths
     execution_identity: ToolExecutionIdentity | None
@@ -192,7 +191,6 @@ class KnowledgeRefreshScheduler:
             return
 
         request = _ScheduledRefresh(
-            base_id=base_id,
             # Config reloads replace the object, so retaining this generation
             # avoids a CPU-heavy deep copy on the event loop.
             config=config,
@@ -250,7 +248,7 @@ class KnowledgeRefreshScheduler:
             async with self._refresh_semaphore():
                 config = self._current_config(target, request)
                 result = await refresh_knowledge_binding_in_subprocess(
-                    request.base_id,
+                    target.base_id,
                     config=config,
                     runtime_paths=request.runtime_paths,
                     execution_identity=request.execution_identity,
@@ -274,15 +272,19 @@ class KnowledgeRefreshScheduler:
         config = self.config_provider() if self.config_provider is not None else request.config
         if config is request.config:
             return config
-        if (overlay := request.config.runtime_knowledge_base_overlay(request.base_id)) is not None:
-            config = config.with_runtime_knowledge_base_overlay(request.base_id, overlay)
+        base_id = target.base_id
+        if (overlay := request.config.runtime_knowledge_base_overlay(base_id)) is not None:
+            config = config.with_runtime_knowledge_base_overlay(base_id, overlay)
+        elif base_id in request.config.knowledge_bases and base_id not in config.knowledge_bases:
+            # A dashboard save can reach the API before the runtime reloads.
+            return request.config
         if target != resolve_refresh_target(
-            request.base_id,
+            base_id,
             config=config,
             runtime_paths=request.runtime_paths,
             execution_identity=request.execution_identity,
         ):
-            msg = f"Knowledge binding for {request.base_id!r} changed while waiting to refresh"
+            msg = f"Knowledge binding for {base_id!r} changed while waiting to refresh"
             raise ValueError(msg)
         return config
 

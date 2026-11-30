@@ -33,7 +33,7 @@ class SpeechServiceConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    tags: AITags = Field(default_factory=list)
+    tags: AITags = Field(default_factory=list, description="AI policy tags for this speech backend")
     provider: Literal["openai", "openai_compatible"] = Field(
         default="openai",
         description="Speech provider adapter (OpenAI or an OpenAI-compatible endpoint)",

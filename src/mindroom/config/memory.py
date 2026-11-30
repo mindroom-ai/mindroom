@@ -107,7 +107,7 @@ class _MemoryEmbedderConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    tags: AITags = Field(default_factory=list)
+    tags: AITags = Field(default_factory=list, description="AI policy tags for this embedding backend")
     provider: str = Field(
         default="openai",
         description="Embedder provider (openai, ollama, huggingface, sentence_transformers, vertex_ai, etc)",
@@ -144,7 +144,7 @@ class _MemoryLLMConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    tags: AITags = Field(default_factory=list)
+    tags: AITags = Field(default_factory=list, description="AI policy tags for this memory extraction model")
     provider: str = Field(default="ollama", description="LLM provider (ollama, openai, openrouter, anthropic)")
     config: dict[str, Any] = Field(
         default_factory=dict,

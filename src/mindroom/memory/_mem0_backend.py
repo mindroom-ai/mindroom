@@ -170,12 +170,10 @@ class Mem0MemoryBackend:
         agent_name: str,
         config: Config,
         execution_identity: ToolExecutionIdentity | None,
-        *,
-        needs_llm: bool = False,
     ) -> tuple[ScopedMemoryCrud, MemoryResult] | None:
         """Return the store holding one memory of a scope the agent reads, with that memory."""
         for store in self._visible_stores(agent_name, config, execution_identity):
-            memory = await self.create_memory(store.root, config, needs_llm=needs_llm)
+            memory = await self.create_memory(store.root, config, needs_llm=False)
             result = await memory.get(memory_id)
             if isinstance(result, dict) and result.get("user_id") in store.user_ids:
                 return memory, cast("MemoryResult", result)
@@ -322,7 +320,7 @@ class Mem0MemoryBackend:
         health_recorder = capture_embedder_health_recorder()
 
         async def update_memory() -> None:
-            if (found := await self._find(memory_id, agent_name, config, execution_identity, needs_llm=True)) is None:
+            if (found := await self._find(memory_id, agent_name, config, execution_identity)) is None:
                 raise MemoryNotFoundError(memory_id)
             await found[0].update(memory_id, content)
 

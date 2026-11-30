@@ -4485,9 +4485,10 @@ def _record_doctor_requests(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, 
         "mindroom.cli.doctor.constants.runtime_matrix_homeserver",
         lambda *_args, **_kwargs: "http://localhost:8008",
     )
+    response = httpx.Response(200, json={"versions": ["v1.1"]})
     monkeypatch.setattr(
         "mindroom.cli.doctor.httpx.get",
-        lambda url, headers=None, **_kw: requests.append((str(url), headers or {})) or httpx.Response(200, json={}),
+        lambda url, headers=None, **_kw: requests.append((str(url), headers or {})) or response,
     )
     return requests
 
@@ -4837,6 +4838,41 @@ class TestDoctor:
 
         shared_key_urls = [url for url, headers in requests if headers.get("Authorization") == "Bearer sk-shared"]
         assert shared_key_urls == ["https://api.openai.com/v1/models"]
+
+    @pytest.mark.parametrize("allowed_uses_shared_key", [False, True])
+    @pytest.mark.parametrize("blocked_proxy", [False, True])
+    def test_ai_policy_requires_a_permitted_consumer_at_the_shared_key_probe_endpoint(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        allowed_uses_shared_key: bool,
+        blocked_proxy: bool,
+    ) -> None:
+        """A permitted model on localhost with its own key cannot authorize a public OpenAI probe."""
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(
+            "models:\n  default:\n    provider: openai\n    id: m\n    tags: [allowed]\n"
+            + (
+                ""
+                if allowed_uses_shared_key
+                else "    api_key: sk-local\n    extra_kwargs:\n      base_url: http://localhost:9292/v1\n"
+            )
+            + "  blocked:\n    provider: openai\n    id: m\n"
+            + ("    extra_kwargs:\n      base_url: https://proxy.example/v1\n" if blocked_proxy else "")
+            + "router:\n  model: default\nmemory: none\nai_policy:\n  default: [allowed]\n",
+        )
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-shared")
+        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+        monkeypatch.delenv("OPENAI_BASE_URL_FILE", raising=False)
+        requests = _record_doctor_requests(monkeypatch)
+
+        result = _invoke_with_runtime(["doctor"], cfg, storage_path=tmp_path / "storage")
+
+        assert result.exit_code == 0, result.output
+        shared_key_urls = [url for url, headers in requests if headers.get("Authorization") == "Bearer sk-shared"]
+        assert shared_key_urls == (["https://api.openai.com/v1/models"] if allowed_uses_shared_key else [])
+        note = "Skipped due to AI policy: openai: no permitted destination"
+        assert (note in normalize_console_output(result.output)) == (not allowed_uses_shared_key)
 
     def test_homeserver_unreachable(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Doctor reports failure when Matrix homeserver is unreachable."""
@@ -5491,6 +5527,26 @@ class TestDoctor:
         output = " ".join(result.output.split())
         assert "memory.llm.config.api_key not checked: memory.llm.config.openai_base_url may send it" in output
         assert not any(headers.get("Authorization") == "Bearer sk-mem" for _url, headers in requests)
+
+    def test_ai_policy_skips_unbound_memory_key_checks(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Permitted Mem0 tags do not authorize guessed probes with unrelated shared credentials."""
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(
+            _VALID_CONFIG + "ai_policy:\n  default: [allowed]\n"
+            "memory:\n  backend: mem0\n"
+            "  llm:\n    provider: groq\n    tags: [allowed]\n    config: {model: m}\n"
+            "  embedder:\n    provider: gemini\n    tags: [allowed]\n    config: {model: m}\n",
+        )
+        (tmp_path / ".env").write_text("GROQ_API_KEY=groq-test\nGOOGLE_API_KEY=google-test\n")
+        requests = _record_doctor_requests(monkeypatch)
+
+        result = _invoke_with_runtime(["doctor"], cfg, storage_path=tmp_path / "storage")
+
+        assert result.exit_code == 0, result.output
+        assert requests == [("http://localhost:8008/_matrix/client/versions", {})]
+        output = normalize_console_output(result.output)
+        assert "Skipped due to AI policy: Memory LLM (groq/m): no permitted destination" in output
+        assert "Skipped due to AI policy: Memory embedder (gemini): no permitted destination" in output
 
     def test_memory_openai_embedder_host_runs_embeddings_smoke_test(
         self,

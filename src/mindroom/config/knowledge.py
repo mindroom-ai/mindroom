@@ -25,7 +25,7 @@ class KnowledgeRerankerConfig(BaseModel):
     # The dashboard names this variant by its title, since its provider is one of several.
     model_config = ConfigDict(extra="forbid", title="Cohere, Sentence Transformers or Vertex AI")
 
-    tags: AITags = Field(default_factory=list)
+    tags: AITags = Field(default_factory=list, description="AI policy tags for this reranker")
     provider: Literal["cohere", "sentence_transformers", "vertex_ai"] = Field(
         description=(
             "'cohere' calls a Cohere-compatible rerank API (Cohere, Jina, vLLM, Infinity); "

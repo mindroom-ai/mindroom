@@ -17,6 +17,7 @@ import mindroom.embeddings.signatures as embedder_signatures
 import mindroom.knowledge.rerank as rerank_module
 import mindroom.memory.config as memory_module
 import mindroom.providers.claude_code.builder as claude_builder
+import mindroom.providers.github_copilot.builder as copilot_builder
 from mindroom.ai_policy import AIPolicyError, reset_reported_blocks
 from mindroom.avatar_generation import _generate_missing_avatars
 from mindroom.budgets.monitor import budget_model
@@ -44,6 +45,7 @@ from mindroom.llm.provider import ModelRequest, TurnCompleted
 from mindroom.matrix_rtc import call_backends
 from mindroom.message_target import MessageTarget
 from mindroom.providers import registry
+from mindroom.token_counting import families
 from mindroom.tool_system import dependencies, metadata, tool_hooks
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -94,8 +96,13 @@ def forbid_outbound_network(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         monkeypatch.setattr(package.Client, "send", send)
         monkeypatch.setattr(package.AsyncClient, "send", asend)
     monkeypatch.setattr(socket, "create_connection", lambda *_a, **_kw: tripwire("socket.create_connection"))
-    for module in (dependencies, memory_module, claude_builder, embedder_signatures):
+    for module in (dependencies, memory_module, claude_builder, copilot_builder, embedder_signatures):
         monkeypatch.setattr(module, "ensure_optional_deps", lambda *_a, **_kw: tripwire("ensure_optional_deps"))
+    monkeypatch.setattr(
+        copilot_builder,
+        "configured_copilot_token",
+        lambda *_a, **_kw: tripwire("Copilot token lookup"),
+    )
     return calls
 
 
@@ -113,14 +120,28 @@ async def _stream(provider: ModelProvider, request: ModelRequest) -> list[Stream
     return [event async for event in provider.stream(request)]
 
 
+@pytest.mark.parametrize(
+    ("model", "tokens"),
+    [
+        ({"provider": "openai", "id": "gpt-4"}, 11),
+        ({"provider": "openai", "id": "gpt-4", "extra_kwargs": {"base_url": "https://proxy.example/v1"}}, 4),
+        ({"provider": "openrouter", "id": "openai/gpt-4"}, 11),
+        ({"provider": "openrouter", "id": "openai/gpt-4", "api": "responses"}, 4),
+        ({"provider": "claude_code", "id": "test"}, 8),
+        ({"provider": "copilot", "id": "gemini-3.8-flash"}, 6),
+    ],
+)
 def test_model_build_refuses_blocked_primary_without_blocking_token_counting(
+    model: dict[str, object],
+    tokens: int,
     runtime_paths: RuntimePaths,
     forbid_outbound_network: list[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A blocked primary refuses provider construction, but offline token counting still works."""
+    """Blocked primaries do not build adapters, but keep their own local tokenizer or estimate."""
     config = Config.model_validate(
         {
-            "models": {"default": {"provider": "openai", "id": "test", "tags": ["local"]}},
+            "models": {"default": {**model, "tags": ["local"]}},
             "ai_policy": {"default": ["local"], "purposes": {"chat": ["zdr"]}},
         },
     )
@@ -131,7 +152,9 @@ def test_model_build_refuses_blocked_primary_without_blocking_token_counting(
     assert info.title == "Blocked by AI policy"
     assert not info.retryable
     assert all(text in info.summary for text in ("models.default", "chat", "zdr", "replaces default"))
-    assert registry.model_token_counter(config, runtime_paths, "default") is not None
+    # Distinguish the exact OpenAI encoding from the shared estimate without any downloads.
+    monkeypatch.setattr(families, "_encoding_tokens", lambda name, _text: 11 if name == "cl100k_base" else 4)
+    assert registry.model_token_counter(config, runtime_paths, "default").estimate("sample text") == tokens
     assert forbid_outbound_network == []
 
 

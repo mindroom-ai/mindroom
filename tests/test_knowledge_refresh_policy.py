@@ -306,12 +306,16 @@ def test_git_poll_interval_replaces_the_default_cooldown(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("retag_embedder", [False, True], ids=["policy", "tags"])
 async def test_queued_refreshes_use_published_policy_and_keep_runtime_overlay(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    retag_embedder: bool,
 ) -> None:
     """A running refresh pins its config; the pending refresh and its slot's waiter both see the reload."""
     original = published = _config(tmp_path)
+    original.ai_policy = AIPolicyConfig(default=["local"])
+    original.memory.embedder.tags = ["local"]
     paths = test_runtime_paths(tmp_path)
     scheduler = KnowledgeRefreshScheduler(config_provider=lambda: published)
     overlay = KnowledgeBaseConfig(path=str(tmp_path / "workspace"))
@@ -350,13 +354,37 @@ async def test_queued_refreshes_use_published_policy_and_keep_runtime_overlay(
         # Let the callers submit their requests and the new task wait on the occupied slot.
         await asyncio.sleep(0)
         await asyncio.sleep(0)
-        published = original.model_copy(update={"ai_policy": AIPolicyConfig(default=[], purposes={})})
+        published = original.model_copy(deep=True)
+        if retag_embedder:
+            published.memory.embedder.tags = []
+        else:
+            published.ai_policy = AIPolicyConfig(default=[])
         finish.set()
         for result in await asyncio.wait_for(asyncio.gather(memory, docs, return_exceptions=True), timeout=5):
             assert isinstance(result, AIPolicyError)
             assert result.purpose == "embedding"
     finally:
         await scheduler.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_refresh_before_runtime_knows_new_base(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A dashboard base uses the saved config while the runtime still knows only the old bases."""
+    request_config = _config(tmp_path)
+    request_config.ai_policy = AIPolicyConfig(default=["local"])
+    published = Config(ai_policy=AIPolicyConfig(default=[]))
+    scheduler = KnowledgeRefreshScheduler(config_provider=lambda: published)
+    ready = KnowledgeRefreshResult(1, True, KnowledgeAvailability.READY)
+
+    async def refresh(base_id: str, *, config: Config, **_kwargs: object) -> KnowledgeRefreshResult:
+        assert base_id == "docs"
+        assert config is request_config
+        return ready
+
+    monkeypatch.setattr(refresh_runner_module, "refresh_knowledge_binding_in_subprocess", refresh)
+    assert (
+        await scheduler.refresh_now("docs", config=request_config, runtime_paths=test_runtime_paths(tmp_path)) == ready
+    )
 
 
 @pytest.mark.asyncio

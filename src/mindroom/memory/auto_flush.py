@@ -399,15 +399,20 @@ class _MemoryAutoFlushWorker:
         start = self._passes % len(scopes) if scopes else 0
         self._passes += 1
         for scope in [*scopes[start:], *scopes[:start]]:
-            if budget <= 0:
+            if budget <= 0 or self.config_provider() is not config:
                 break
             # One agent or private instance whose conversations cannot be listed must not stop the others.
             try:
                 limit = min(budget, settings.batch.max_sessions_per_agent_per_cycle)
                 due, changed = await asyncio.to_thread(self._due, config, scope, state, now, limit)
+                if self.config_provider() is not config:
+                    return
                 if changed:
                     await self._persist(state)
                 for conversation in due:
+                    # Reload publishes a new Config. Leave the rest of the pass for that generation.
+                    if self.config_provider() is not config:
+                        return
                     budget -= await self._flush(config, scope, state, conversation)
             except Exception:
                 logger.exception("Memory auto-flush failed for an agent", agent=scope.agent_name)
@@ -484,8 +489,8 @@ class _MemoryAutoFlushWorker:
             )
             await self._persist(state)
             return 0
-        if kept is None:
-            # Its agent cannot say yet what was redacted, so the conversation waits for a later pass.
+        if kept is None or self.config_provider() is not config:
+            # Wait for a later pass if the agent cannot check redactions yet or the settings changed.
             return 0
         entry, start = _progress(conversations, session_id, conversation.turns, state["agents"][scope.agent_name])
         pending = fresh = [turn for turn in kept if turn.seq > start]
@@ -499,6 +504,8 @@ class _MemoryAutoFlushWorker:
                     limit=sys.maxsize,
                     execution_identity=scope.execution_identity,
                 )
+                if self.config_provider() is not config:
+                    return 0
                 # A note written by an attempt whose progress was not saved already covers its turns.
                 fresh = _unflushed_turns(pending, conversation.turns, session_id, memories)
                 batch, lines = _next_batch(fresh, settings)
@@ -545,8 +552,8 @@ class _MemoryAutoFlushWorker:
         memories: list[MemoryResult],
     ) -> None:
         """Extract durable memories from the lines and append them to today's daily note, tagged with the last turn."""
-        summary = await asyncio.wait_for(
-            _extract_memory_summary(
+        async with asyncio.timeout(config.memory.auto_flush.extractor.max_extraction_seconds):
+            summary = await _extract_memory_summary(
                 config=config,
                 runtime_paths=self.runtime_paths,
                 agent_name=scope.agent_name,
@@ -554,9 +561,7 @@ class _MemoryAutoFlushWorker:
                 lines=lines,
                 existing_context=_existing_memory_context(memories, config),
                 execution_identity=scope.execution_identity,
-            ),
-            timeout=config.memory.auto_flush.extractor.max_extraction_seconds,
-        )
+            )
         if summary is not None:
             append_agent_daily_memory(
                 f"{_flush_tag(session_id, last_turn.seq)} {summary}",

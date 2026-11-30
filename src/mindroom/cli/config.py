@@ -975,6 +975,7 @@ def config_ai_policy(
     """Audit configured AI destinations without contacting providers or reading credentials."""
     from mindroom.ai_policy_audit import audit_ai_policy  # noqa: PLC0415
     from mindroom.config.main import CONFIG_LOAD_USER_ERROR_TYPES, Config  # noqa: PLC0415
+    from mindroom.config.personal_agents import expand_personal_agents  # noqa: PLC0415
     from mindroom.config.yaml_includes import load_yaml_config_source  # noqa: PLC0415
 
     config_path = constants.find_config_path(
@@ -991,10 +992,9 @@ def config_ai_policy(
     try:
         data, _ = load_yaml_config_source(config_path)
         # Authored config only: don't read a runtime roster, load plugins, or resolve provider settings.
-        config = Config.model_validate(
-            data,
-            context={"suppress_deprecation_warnings": True},
-        )
+        expansion = expand_personal_agents(data, [])
+        config = Config.model_validate(expansion.data, context={"suppress_deprecation_warnings": True})
+        config.record_personal_agent_expansion(expansion.instances, expansion.call_templates, expansion.call_agents)
         report = audit_ai_policy(config, control_state_root=control_state_root, blocked_only=blocked_only)
     except (*CONFIG_LOAD_USER_ERROR_TYPES, ValueError):
         _err_console.print("[red]Could not load the config source.[/red] Run `mindroom config validate` for details.")

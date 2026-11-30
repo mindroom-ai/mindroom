@@ -47,7 +47,7 @@ class _ProbabilityBackendConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    tags: AITags = Field(default_factory=list)
+    tags: AITags = Field(default_factory=list, description="AI policy tags for this judgment backend")
     timeout_seconds: float = Field(
         default=1.5,
         gt=0.0,

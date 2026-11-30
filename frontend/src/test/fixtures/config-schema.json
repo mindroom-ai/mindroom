@@ -3627,6 +3627,7 @@
       "properties": {
         "tags": {
           "default": [],
+          "description": "AI policy tags for this reranker",
           "items": {
             "type": "string"
           },
@@ -3825,6 +3826,7 @@
       "properties": {
         "tags": {
           "default": [],
+          "description": "AI policy tags for this live call backend",
           "items": {
             "type": "string"
           },
@@ -4719,6 +4721,7 @@
       "properties": {
         "tags": {
           "default": [],
+          "description": "AI policy tags for this model destination",
           "items": {
             "type": "string"
           },
@@ -4951,6 +4954,7 @@
       "properties": {
         "tags": {
           "default": [],
+          "description": "AI policy tags for this judgment backend",
           "items": {
             "type": "string"
           },
@@ -5468,6 +5472,7 @@
       "properties": {
         "tags": {
           "default": [],
+          "description": "AI policy tags for this realtime call backend",
           "items": {
             "type": "string"
           },
@@ -6028,6 +6033,7 @@
       "properties": {
         "tags": {
           "default": [],
+          "description": "AI policy tags for this speech backend",
           "items": {
             "type": "string"
           },
@@ -6658,6 +6664,7 @@
       "properties": {
         "tags": {
           "default": [],
+          "description": "AI policy tags for this judgment backend",
           "items": {
             "type": "string"
           },
@@ -6744,6 +6751,7 @@
       "properties": {
         "tags": {
           "default": [],
+          "description": "AI policy tags for this speech backend",
           "items": {
             "type": "string"
           },
@@ -6930,6 +6938,7 @@
       "properties": {
         "tags": {
           "default": [],
+          "description": "AI policy tags for this embedding backend",
           "items": {
             "type": "string"
           },
@@ -6965,6 +6974,7 @@
       "properties": {
         "tags": {
           "default": [],
+          "description": "AI policy tags for this memory extraction model",
           "items": {
             "type": "string"
           },
@@ -6997,6 +7007,7 @@
       "properties": {
         "tags": {
           "default": [],
+          "description": "AI policy tags for this judgment backend",
           "items": {
             "type": "string"
           },
@@ -7051,6 +7062,7 @@
       "properties": {
         "tags": {
           "default": [],
+          "description": "AI policy tags for this judgment backend",
           "items": {
             "type": "string"
           },

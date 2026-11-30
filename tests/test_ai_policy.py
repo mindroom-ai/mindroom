@@ -314,7 +314,7 @@ def test_audit_mixed_trust(mixed_trust: Config) -> None:
         "agents.mind.cold_cache",
         "agents.mind.contacts",
         "defaults.thread_summary_model",
-        "defaults.compaction.model",
+        "agents.other.compaction.model",
         "calls.transcripts.notes_model",
         "memory.auto_flush.extractor.model",
         "knowledge_graph.model",
@@ -409,7 +409,13 @@ def _audit_config_path(tmp_path: Path, *, primary_blocked: bool) -> Path:
                 "ai_policy": {"default": ["local", "phantom"]},
                 "models": {
                     "default": {"provider": "ollama", "id": "main", "tags": ["local"], "fallbacks": ["cloud"]},
-                    "cloud": {"provider": "ollama", "id": "cloud", "tags": ["unclaimed"], "fallbacks": ["backup"]},
+                    "cloud": {
+                        "provider": "ollama",
+                        "id": "cloud",
+                        "tags": ["unclaimed"],
+                        "fallbacks": ["backup"],
+                        "context_window": 100_000,
+                    },
                     "backup": {"provider": "ollama", "id": "backup", "tags": ["local"]},
                 },
                 "agents": {
@@ -417,9 +423,10 @@ def _audit_config_path(tmp_path: Path, *, primary_blocked: bool) -> Path:
                         "display_name": "Mind",
                         "model": "cloud" if primary_blocked else "default",
                         "tools": ["shell"],
+                        "compaction": {"enabled": False},
                     },
                 },
-                "defaults": {"thread_summary_model": "backup"},
+                "defaults": {"thread_summary_model": "backup", "compaction": {"enabled": True, "model": "cloud"}},
                 "memory": "none",
             },
         ),
@@ -475,6 +482,8 @@ def test_cli_audit_is_offline(
     monkeypatch.setattr(socket, "create_connection", forbidden)
     path = tmp_path / "config.yaml"
     source = mixed_trust.authored_model_dump()
+    source["personal_agents"] = {"pet": {"agent": {"display_name": "Pet", "memory_backend": "none"}}}
+    source["calls"]["agents"]["pet"] = "unused"
     if not policy_enabled:
         source.pop("ai_policy")
     path.write_text(yaml.safe_dump(source), encoding="utf-8")
@@ -482,8 +491,9 @@ def test_cli_audit_is_offline(
     assert result.exit_code == 0, result.output
     report = json.loads(result.stdout)
     assert report["active"] is policy_enabled
-    assert report["blocked_primary_count"] == (6 if policy_enabled else 0)
-    assert report["entries"]
+    assert report["blocked_primary_count"] == (7 if policy_enabled else 0)
+    (template_call,) = [row for row in report["entries"] if row["site"] == "calls.profiles.unused"]
+    assert template_call["verdict"] == ("BLOCK" if policy_enabled else "ALLOW")
 
 
 def test_audit_validate_and_startup_warn_without_rejecting(tmp_path: Path) -> None:
@@ -547,13 +557,17 @@ def test_strict_includes_implicit_active_helpers_and_authored_personal_agents(tm
                         "model": "author",
                         "cheap_model": "external",
                         "cold_cache": {"enabled": False},
+                        "rooms": ["work"],
+                        "tools": ["memory", "react"],
+                        "listen": {"rooms": ["work"], "model": "external"},
                     },
+                    "guest": {"display_name": "Guest", "memory_backend": "none"},
                 },
                 "teams": {
                     "helpers": {
                         "display_name": "Helpers",
                         "role": "Help",
-                        "agents": ["mind"],
+                        "agents": ["mind", "guest"],
                         "compaction": {"model": "external"},
                     },
                 },
@@ -564,6 +578,7 @@ def test_strict_includes_implicit_active_helpers_and_authored_personal_agents(tm
                     },
                 },
                 "rooms": {"work": {}},
+                "defaults": {"automations": [{"name": "dreaming", "model": "external"}]},
                 "memory": {"backend": "file", "search": {"mode": "keyword"}, "auto_flush": {"enabled": True}},
             },
         ),
@@ -576,6 +591,10 @@ def test_strict_includes_implicit_active_helpers_and_authored_personal_agents(tm
         "defaults.thread_summary_model",
         "topic_generator",
         "agents.mind.memory.auto_flush",
+        "agents.mind.listen.model",
+        "agents.mind.automations.dreaming.model",
+        "memory.llm",
+        "memory.embedder",
         "teams.helpers.compaction.model",
         "personal_agents.pet.agent",
     }
@@ -583,6 +602,60 @@ def test_strict_includes_implicit_active_helpers_and_authored_personal_agents(tm
     assert entries["agents.mind.memory.auto_flush"]["destination"] == "models.author"
     assert entries["defaults.thread_summary_model"]["destination"] == "models.default"
     assert entries["personal_agents.pet.users[@alice:example.org]"]["verdict"] == "ALLOW"
+
+
+@pytest.mark.parametrize("review_model", [None, "default"])
+def test_strict_skill_review_can_inherit_its_rooms_model(tmp_path: Path, review_model: str | None) -> None:
+    """A chat-allowed room override still needs memory trust unless review pins its own model."""
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "ai_policy": {"default": ["local", "cloud"], "purposes": {"memory": ["local"]}},
+                "models": {
+                    "default": {"provider": "ollama", "id": "chat", "tags": ["local"]},
+                    "cloud": {"provider": "openai", "id": "chat", "tags": ["cloud"]},
+                },
+                "agents": {
+                    "mind": {
+                        "display_name": "Mind",
+                        "rooms": ["work"],
+                        "skill_learning": {"enabled": True, "model": review_model},
+                    },
+                },
+                "rooms": {"unrelated": {}},
+                "room_models": {"work": "cloud", "unrelated": "cloud"},
+                "memory": "none",
+            },
+        ),
+        encoding="utf-8",
+    )
+    result = CliRunner().invoke(app, ["config", "ai-policy", "-p", str(path), "--strict", "--blocked-only", "--json"])
+    assert result.exit_code == int(review_model is None), result.output
+    blocked = json.loads(result.stdout)["entries"]
+    expected = (
+        [("agents.mind.skill_learning.room_models.work", "memory", "models.cloud")] if review_model is None else []
+    )
+    assert [(row["site"], row["purpose"], row["destination"]) for row in blocked] == expected
+
+
+@pytest.mark.parametrize("has_plugin", [False, True])
+def test_audit_counts_possible_plugin_and_avatar_tags(has_plugin: bool) -> None:
+    """Offline audit cannot rule out a plugin-provided AI toolkit, but an ordinary built-in is not an AI destination."""
+    config = Config.model_validate(
+        {
+            "ai_policy": {
+                "default": ["image", "plugin", "ordinary"],
+                "tool_tags": {"avatar_generation": ["image"], "plugin_ai": ["plugin"], "filesystem": ["ordinary"]},
+            },
+            "plugins": [{"path": "./local-plugin.py"}] if has_plugin else [],
+            "memory": "none",
+        },
+    )
+    unused = "ordinary" if has_plugin else "ordinary, plugin"
+    assert audit_ai_policy(config)["findings"] == [
+        ("warning", f"ai_policy tags matching no configured destination: {unused}"),
+    ]
 
 
 def test_strict_only_counts_judgments_used_by_persisted_active_triage(

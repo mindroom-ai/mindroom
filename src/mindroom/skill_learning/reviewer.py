@@ -24,7 +24,7 @@ from mindroom.agent_loop.run import own_model_messages
 from mindroom.agent_loop.spec import RunContext, UnstoredSession
 from mindroom.agent_loop.tools import PreparedTools
 from mindroom.ai_policy import is_model_allowed
-from mindroom.config.models import fallback_order
+from mindroom.config.models import fallback_references
 from mindroom.custom_tools.dynamic_tools import DynamicToolsToolkit
 from mindroom.custom_tools.skill_manage import SkillManageTools
 from mindroom.helper_usage import HelperUsageOwner, record_run_usage
@@ -287,7 +287,7 @@ def _fork_policy_allows(config: Config, captured: CapturedRequest) -> bool:
     return all(
         config.models[route] == captured.config.models.get(route)
         and is_model_allowed(policy, config.models, route, purpose="memory")
-        for route in (model_name, *fallback_order(config.models, model_name.partition("@")[0]))
+        for route in (model_name, *fallback_references(config.models, model_name))
     )
 
 

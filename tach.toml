@@ -7912,6 +7912,7 @@ depends_on = [
     "mindroom.cli.setup_matrix",
     "mindroom.cli.setup_wizard",
     "mindroom.config.main",
+    "mindroom.config.personal_agents",
     "mindroom.config.runtime",
     "mindroom.config.yaml_includes",
     "mindroom.constants",
@@ -8018,7 +8019,6 @@ visibility = ["mindroom.cli.config"]
 [[modules]]
 path = "mindroom.cli.doctor"
 depends_on = [
-    "mindroom.config.models",
     "mindroom.ai_policy",
     "mindroom.cli.config",
     "mindroom.config.main",
@@ -9330,6 +9330,7 @@ visibility = ["mindroom.thread_summary.automatic"]
 [[modules]]
 path = "mindroom.thread_summary.automatic"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.entity_resolution",
     "mindroom.matrix.conversation_reads",
     "mindroom.matrix.thread_fork_access",
@@ -10069,6 +10070,7 @@ visibility = [
 [[modules]]
 path = "mindroom.knowledge.registry"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.embeddings.factory",
     "mindroom.knowledge.availability",
     "mindroom.knowledge.index_reader",
@@ -12059,6 +12061,7 @@ depends_on = [
     "mindroom.config.judgment_resolution",
     "mindroom.config.knowledge",
     "mindroom.config.models",
+    "mindroom.config.resolution",
     "mindroom.embeddings.embedder_health",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registry",
@@ -12522,6 +12525,9 @@ visibility = ["mindroom.providers.claude_code", "mindroom.providers.gemini", "mi
 [[modules]]
 path = "mindroom.providers.registry"
 depends_on = [
+    "mindroom.model_defaults",
+    "mindroom.providers.identity",
+    "mindroom.token_counting.families",
     "mindroom.ai_policy",
     "mindroom.config.models",
     "mindroom.llm",
