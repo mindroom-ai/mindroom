@@ -44,6 +44,19 @@ class SchemaInspector(Protocol):
         ...
 
 
+# LEGACY_COMPAT: turns written without a media provenance column.
+# Legacy format: turn rows from before this feature have no durable proof that their prompts are text-only.
+# Last legacy release: all releases before reaction reruns; the replacement adds nullable has_media.
+# Handling: preserve existing rows as unknown; reaction reruns require explicit text-only provenance.
+# Coverage: tests/test_turn_rerun.py::test_rerun_refuses_targets_or_requests_that_cannot_be_replayed
+
+
+def _upgrade_turn_media_provenance(transaction: Transaction, inspector: SchemaInspector) -> None:
+    columns = inspector.columns("turns")
+    if columns and "has_media" not in columns:
+        transaction.execute("ALTER TABLE turns ADD COLUMN has_media BOOLEAN")
+
+
 type _JournalUpgrade = Callable[[Transaction, SchemaInspector], None]
 
 _JOURNAL_UPGRADES: tuple[_JournalUpgrade, ...] = (
@@ -55,6 +68,7 @@ _JOURNAL_UPGRADES: tuple[_JournalUpgrade, ...] = (
     upgrade_approval_records,
     drop_replaced_indexes,
     upgrade_tool_jobs_metadata,
+    _upgrade_turn_media_provenance,
 )
 
 

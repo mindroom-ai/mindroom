@@ -968,6 +968,7 @@ class ResponseHookService:
         outcome: TurnOutcome | None = None,
         *,
         run: RunTelemetry | None = None,
+        routing_metadata: dict[str, object] | None = None,
     ) -> None:
         """Run one turn lifecycle event's hooks for the turn ``identity`` names."""
         if not self.hook_context.registry.has_hooks(event_name):
@@ -978,6 +979,7 @@ class ResponseHookService:
             envelope=identity.response_envelope,
             outcome=outcome,
             run=run,
+            routing_metadata=routing_metadata,
         )
         # How the turn settled is decided: one cancelled observer of its pause or end does not keep the rest from it.
         await emit(
@@ -1095,13 +1097,24 @@ class ResponseLifecycle:
                 await hooks._emit_turn_event(EVENT_TURN_PAUSED, self.identity)
             # With no turn:ended hook there is no end to emit, so no journal read decides who owns it.
             elif hooks.hook_context.registry.has_hooks(EVENT_TURN_ENDED):
-                settled = TurnEnd(end, self._telemetry.run if self._telemetry is not None else None)
+                telemetry = self._telemetry
+                settled = TurnEnd(
+                    end,
+                    telemetry.run if telemetry is not None else None,
+                    telemetry.routing_metadata if telemetry is not None else None,
+                )
                 if not await approval_owns_end(settled):
                     await self.end_turn(settled)
 
     async def end_turn(self, end: TurnEnd) -> None:
         """Emit the turn's ``turn:ended``."""
-        await self.deps.response_hooks._emit_turn_event(EVENT_TURN_ENDED, self.identity, end.outcome, run=end.run)
+        await self.deps.response_hooks._emit_turn_event(
+            EVENT_TURN_ENDED,
+            self.identity,
+            end.outcome,
+            run=end.run,
+            routing_metadata=end.routing_metadata,
+        )
 
     def _raise_if_process_shutdown(self) -> None:
         """Stop best-effort lifecycle work once orderly process shutdown owns cancellation."""

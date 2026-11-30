@@ -101,7 +101,7 @@ async def enrich_weather(ctx):
 
 Hook functions must be `async`.
 Hooks with equal priority run in `plugins:` list order, then in source order.
-A hook with `agents` set never fires for events that carry no agent: `schedule:fired`, `reaction:received`, `config:reloaded`, and custom events.
+A hook with `agents` set never fires for events that carry no agent: `schedule:fired`, `config:reloaded`, and custom events.
 A hook with `rooms` set never fires for `config:reloaded` or for custom events emitted outside a room.
 
 `scope` says how often a hook runs, from plugin API 1.33:
@@ -109,7 +109,7 @@ A hook with `rooms` set never fires for `config:reloaded` or for custom events e
 - `"agent"`, the default for events other than `judgment:completed`, runs the hook each time an agent or team emits the event.
   Every agent and team in a room emits `message:received` and `reaction:received` for the same Matrix event, so the hook runs once for each of them.
 - `"room"` runs the hook for one MindRoom account in the room only.
-  A `message:received` or `reaction:received` hook runs once per Matrix event, for the first agent or team that receives the event and may answer its sender, so `ctx.envelope.agent_name` can be any of them.
+  A `message:received` or `reaction:received` hook runs once per Matrix event, for the first agent or team that receives the event and may answer its sender, so the emitting entity (`ctx.envelope.agent_name` or `ctx.agent_name`, respectively) can be any of them.
   Any other event is emitted by the one agent or team it concerns, and the hook runs only when that is the MindRoom account with the highest power level in the room, the lowest Matrix ID among equals.
   In a room MindRoom created, that is MindRoom's own account, so a room-scoped `message:after_response` hook sees only that account's replies.
   Do not use this scope on `agent:started`, `agent:stopped`, or `bot:ready`, which belong to no single room.
@@ -254,6 +254,7 @@ async def keep_prices_private(ctx):
 | `turn:started` | Observer | `TurnLifecycleContext` | When an agent or team turn starts running, after its enrichment hooks | None | 2000 |
 | `turn:paused` | Observer | `TurnLifecycleContext` | When the turn's reply pauses for a tool approval | None | 3000 |
 | `turn:resumed` | Observer | `TurnLifecycleContext` | When the decided approval resumes the paused turn | None | 2000 |
+| `turn:resolve_plan` | Proposal | `TurnPlanContext` | Before one agent turn runs | First valid `TurnPlan` | 250 |
 | `turn:ended` | Observer | `TurnLifecycleContext` | Once per turn, after its reply's other hooks, with how it ended | None | 3000 |
 
 Custom events default to 1000 ms.
@@ -266,6 +267,11 @@ Custom events default to 1000 ms.
   `message:final_response_transform` cannot suppress, redact, or delete the reply, or change its metadata.
   A reply resumed after a tool approval runs `message:before_response` on its final text, not `message:final_response_transform`; when the reply streams, its resumed text can show before that hook runs.
 - **`message:cancelled`**: `ctx.info.failure_reason` is `cancelled_by_user`, `sync_restart_cancelled`, or `interrupted` for a cancellation; `suppressed_by_hook`, `silent_no_report`, `empty_prompt`, or `contact_turn` for an answer withheld on purpose; and `error`, `hook_failed`, `delivery_failed`, `nothing_to_show`, `reply_write_refused`, or `approval_not_started` for a failure.
+- **Per-turn plans**: Return a `TurnPlan` from an agent-scoped `turn:resolve_plan` hook to propose a model alias (optionally `name@level`) or `standard`/`minimal` mode for this turn only.
+  The first valid proposal wins as a whole; explicit models, saved model choices, and explicit `/mode` pins take precedence, and budget fallback still applies.
+  The context describes the unplanned choices, configured toolkits and models, whether minimal mode is available, and an idle-time estimate for the default model (not proof of a cache hit).
+  Optional JSON routing metadata (up to 4 KiB) is available on `turn:ended` under the proposing plugin's name, not in prompts or chat messages.
+  Contact turns and reaction reruns with an explicit model do not run planners.
 - **Turns**: `turn:started`, `turn:paused`, `turn:resumed`, and `turn:ended` carry the turn's `ctx.turn_id`, so a plugin can keep per-turn state, such as a status message or a timer, from start to end.
   They fire for agent and team replies; a delegated subagent's turn, a listening turn, and a voice call's transcripts fire none.
   A plugin that uses them states `"mindroom_plugin_api": "1.10"` in its manifest, so an older MindRoom skips it with a clear reason.
@@ -285,7 +291,14 @@ Custom events default to 1000 ms.
   `agents` and `rooms` match the evaluation scope when known. Subscribers do not delay the evaluation, and observations may be dropped when the background queue is full.
   OpenAI-compatible `model="auto"` routing has no room, agent, or turn, so its judgments match only subscribers that omit `scope`, `agents`, and `rooms`.
 - **`reaction:received`**: `ctx.target_run_id` comes only from the current locally visible projection of the message being reacted to. It is `None` on a miss, redaction, or unavailable projection. The lookup reads projected `io.mindroom.ai_run` metadata without verifying the message sender, and makes no Matrix request.
-- Plugins requiring these observability fields or `judgment:completed` declare `"mindroom_plugin_api": "1.43"` in their manifest.
+  `ctx.agent_name` names the emitter; `ctx.target_entity_name` names the owner of the target reply when known.
+  `await ctx.request_rerun(model_name=...)` can schedule a new reply in the same conversation when the original requester reacts to a recent, completed agent reply to a text-only turn.
+  Administrators cannot rerun another person's turn.
+  Older replies without a record of whether their inputs included media cannot be rerun.
+  Omit `model_name` to let normal planning run; `.accepted` means the request was scheduled, and `.status` explains a refusal.
+  Reruns do not edit the original reply, and another reaction to the new reply cannot rerun it again.
+- Plugins using `turn:resolve_plan`, `ReactionReceivedContext.agent_name` or `target_entity_name`, `request_rerun()`, or `TurnLifecycleContext.routing_metadata` declare `"mindroom_plugin_api": "1.44"` in their manifest.
+- Plugins using the other observability fields above or `judgment:completed` need at least `"mindroom_plugin_api": "1.43"`.
 - **`agent:started` with `required=True`**: use a short, separate required hook for initialization the bot must not run without, and keep optional work such as backfill or welcome messages in ordinary hooks.
   A failure or timeout stops the remaining startup hooks and fails that bot's startup like any other startup error.
 - **Sessions and compaction**: `ctx.scope.key` identifies the history scope, and `ctx.session_id` identifies the persisted session within it.
@@ -567,12 +580,13 @@ All contexts include these fields:
 | `BeforeResponseContext`, `FinalResponseTransformContext` | `draft` |
 | `AfterResponseContext` | `result`, `run` |
 | `CancelledResponseContext` | `info` with `envelope`, `visible_response_event_id`, `response_kind`, `failure_reason`; `run` |
-| `TurnLifecycleContext` | `envelope`, `outcome` (a `TurnOutcome` on `turn:ended`, otherwise `None`), `run` |
+| `TurnPlanContext` | `envelope`, `agent_name`, `session_id`, `prompt`, `has_media`, `default_model_name`, `model_source`, `model_locked`, `default_agent_mode`, `mode_locked`, `available_models`, `available_tools`, `minimal_mode_available`, `prompt_cache_idle_estimate` (estimated from idle time, not an observed hit), `is_regeneration`, `is_rerun`, `rerun_of_event_id` |
+| `TurnLifecycleContext` | `envelope`, `outcome` (a `TurnOutcome` on `turn:ended`, otherwise `None`), `run`, `routing_metadata` (the winning plan's metadata keyed by plugin name, on `turn:ended` when available) |
 | `AgentLifecycleContext` | `entity_name`, `entity_type` (`"agent"`, `"team"`, or `"router"`), `rooms` (configured), `matrix_user_id`, `joined_room_ids`, `stop_reason` (`"restart"`, `"entity_removed"`, or `"shutdown"` on `agent:stopped`) |
 | `SessionHookContext` | `agent_name`, `scope`, `session_id`, `room_id`, `thread_id` |
 | `CompactionHookContext` | `agent_name`, `scope`, `session_id`, `room_id`, `thread_id`, `transcript`, `token_count_before`, `token_count_after`, `compaction_summary`, `workspace_root` (agent workspace path or `None` for teams), `kind` (where/how compaction ran: `"pre_reply"`, `"mid_turn"`, `"run_local"`, `"native"`, or `"idle"`), `mode` (what triggered it: `"auto"` vs `"manual"`), `summary_model`, `compacted_at`, `compacted_run_count` (`None` for `native` compactions and for `run_local` compactions that fold flat replayed history), `requester_id` |
 | `ScheduleFiredContext` | `task_id`, `workflow`, `room_id`, `thread_id`, `created_by`, `message_text`, `suppress` |
-| `ReactionReceivedContext` | `room_id`, `event_id`, `sender_id`, `reaction_key`, `target_event_id`, `thread_id`, `target_run_id` |
+| `ReactionReceivedContext` | `room_id`, `event_id`, `sender_id`, `reaction_key`, `target_event_id`, `thread_id`, `target_run_id`, `agent_name` (the emitter), `target_entity_name` (the reply owner, if known), `await request_rerun(model_name=...)` (returns a `TurnRerunResult`) |
 | `JudgmentCompletedContext` | `summary`, `agent_name`, `room_id`, `thread_id` |
 | `RoomMemberJoinedContext`, `RoomMemberLeftContext` | `agent_name`, `room_id`, `event_id`, `user_id`, `sender_id`, `display_name`, `avatar_url`, `membership`, `prev_membership` |
 | `ConfigReloadedContext` | `changed_entities`, `added_entities`, `removed_entities`, `plugin_changes` |

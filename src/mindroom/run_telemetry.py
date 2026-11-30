@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from decimal import Decimal
 from math import isfinite
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from mindroom.ai_run_metadata import prior_usage_by_run, turn_usage
 from mindroom.budgets.pricing import model_prices, run_cost_usd
@@ -132,6 +132,7 @@ class TurnTelemetry:
     model_name: str | None
     budget_fallback_from: str | None
     run: RunTelemetry | None = field(default=None, init=False)
+    routing_metadata: dict[str, Any] | None = None
 
     async def observe_approval_resume(self, record: AnyRunRecord, store: ConversationStore) -> None:
         """Seed a resumed turn with the earlier attempts and the run that paused."""

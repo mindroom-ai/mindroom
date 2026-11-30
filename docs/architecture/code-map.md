@@ -126,6 +126,8 @@ Matrix sync callback
 | `pending_event_worker.py` | Decides when pending journal work runs, and wakes itself again whenever a pass stops early |
 | `command_turn_executor.py` | Command execution and durable command/config mutation journals |
 | `reaction_dispatch.py` | Durable semantic routing for Matrix reactions, and the `reaction:received` hooks for reactions no built-in consumer took |
+| `turn_plan.py` | Builds the planner context and applies the winning per-turn proposal without changing conversation settings |
+| `turn_rerun.py` | Validates a reaction against the reply and its source turn, then admits a new reply without editing the original |
 | `user_stop_reconciliation.py` | Records a Stop reaction on the reply it stops |
 | `visible_response_reconciliation.py` | Visible Matrix response recovery, adoption, and replay reconciliation, and the settlement of the sources a turn's response left unclaimed |
 | `turn_store.py` | One agent's turn state for the runtime: awaited reads and writes over `event_journal/turn_rows.py`, the in-process claim registry, and locked source and edit-snapshot preparation |
@@ -711,7 +713,7 @@ Matrix sync callback
 | `config/legacy_access.py` | One-shot migration from retired access fields to the membership schema; delete with the retired fields |
 | `thread_utils.py` | Thread analysis and agent detection |
 | `session_ids.py` | Leaf helpers for the canonical persisted room/thread session ID |
-| `turn_model.py` | The model one turn runs: explicit choice, thread and room overrides, authored model, the team rule, then the budget fallback |
+| `turn_model.py` | The model one turn runs: explicit choice, thread and room overrides, a per-turn plan, authored model, the team rule, then the budget fallback |
 | `thread_models.py` | Durable per-thread model overrides backing `!model` and the `thread_model` tool |
 | `room_settings.py` | The runtime's copy of each room's `reply_mode`, `model` and `thread_mode` settings in `io.mindroom.room_settings` state: reads, writes through the steward, live events, backing `!reply_mode`, `!room_model`, `!thread_mode`, plugin routes and clients |
 | `legacy_room_settings.py` | Reads and removes the per-room override files older runtimes stored, as each override moves into its room's setting |

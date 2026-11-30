@@ -104,6 +104,7 @@ class TurnEnd:
 
     outcome: TurnOutcome
     run: RunTelemetry | None = None
+    routing_metadata: dict[str, object] | None = None
 
 
 def approval_failure(ending: Cancelled | Failed | Suppressed) -> ApprovalFailure:

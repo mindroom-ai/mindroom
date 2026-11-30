@@ -42,6 +42,8 @@ from mindroom.turn_record import (
     TurnRecord,
 )
 
+from . import reply_messages, reply_spans
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
     from typing import Concatenate
@@ -53,7 +55,7 @@ _CHUNK = 500
 
 _TURN_COLUMNS = (
     "turn_key, anchor_event_id, room_id, completed, updated_at, response_event_id, final_delivery_id, "
-    "response_owner, requester_id, history_scope_json, conversation_target_json, "
+    "response_owner, requester_id, history_scope_json, conversation_target_json, has_media, "
     "command_execution_started, command_result_text, command_result_extra_content_json"
 )
 _SOURCE_COLUMNS = (
@@ -114,6 +116,7 @@ class _Turn:
     requester_id: str | None = None
     history_scope_json: str | None = None
     conversation_target_json: str | None = None
+    has_media: bool | None = None
     command_execution_started: bool = False
     command_result_text: str | None = None
     command_result_extra_content_json: str | None = None
@@ -185,6 +188,7 @@ def _turn_from_row(row: Row) -> _Turn:
         requester_id=row["requester_id"],
         history_scope_json=row["history_scope_json"],
         conversation_target_json=row["conversation_target_json"],
+        has_media=None if row["has_media"] is None else bool(row["has_media"]),
         command_execution_started=bool(row["command_execution_started"]),
         command_result_text=row["command_result_text"],
         command_result_extra_content_json=row["command_result_extra_content_json"],
@@ -340,6 +344,7 @@ def _assemble(rows: _Rows) -> TurnRecord:
         discovery_event_ids=sorted(rows.aliases),
         anchor_event_id=turn.anchor_event_id,
         response_event_id=turn.response_event_id,
+        has_media=turn.has_media,
         completed=turn.completed,
         source_event_prompts={source.event_id: source.prompt for source in sources if source.prompt is not None},
         source_event_revisions={
@@ -578,7 +583,13 @@ def handled_among(
     )
 
 
-def turn_for_response_event(transaction: Transaction, agent_name: str, event_id: str) -> TurnRecord | None:
+def turn_for_response_event(
+    transaction: Transaction,
+    agent_name: str,
+    event_id: str,
+    *,
+    principal_id: str | None = None,
+) -> TurnRecord | None:
     """Return the sole turn whose visible response, or one of whose source echoes, is this event."""
     keys = {
         str(row["turn_key"])
@@ -597,7 +608,22 @@ def turn_for_response_event(transaction: Transaction, agent_name: str, event_id:
     if len(keys) > 1:
         msg = f"Multiple turns own visible response {event_id!r}"
         raise RuntimeError(msg)
-    return None if not keys else _record(transaction, agent_name, keys.pop())
+    if keys:
+        return _record(transaction, agent_name, keys.pop())
+    if principal_id is None or (reply := reply_messages.for_event(transaction, principal_id, event_id)) is None:
+        return None
+    # Current AI replies bind the visible event on the reply row, not on the turn row.
+    span = reply_spans.load(transaction, principal_id, reply.last_span_id)
+    if span is None or reply.entity_name != agent_name:
+        return None
+    sources = span.sources.logical_source_event_ids
+    owners = _physical_owners(transaction, agent_name, sources)
+    if len(owners) != len(sources) or len(set(owners.values())) != 1:
+        return None
+    record = _record(transaction, agent_name, next(iter(owners.values())))
+    if record is None or record.source_event_ids != sources:
+        return None
+    return replace(record, response_event_id=event_id)
 
 
 def _source_row(transaction: Transaction, agent_name: str, event_id: str) -> _Source | None:
@@ -628,7 +654,7 @@ def visible_echo(transaction: Transaction, agent_name: str, source_event_id: str
 def _insert_rows(transaction: Transaction, agent_name: str, rows: _Rows) -> None:
     turn = rows.turn
     transaction.execute(
-        f"INSERT INTO turns (agent_name, {_TURN_COLUMNS}) VALUES (?, {_placeholders(range(14))})",  # noqa: S608
+        f"INSERT INTO turns (agent_name, {_TURN_COLUMNS}) VALUES (?, {_placeholders(range(15))})",  # noqa: S608
         (
             agent_name,
             turn.turn_key,
@@ -642,6 +668,7 @@ def _insert_rows(transaction: Transaction, agent_name: str, rows: _Rows) -> None
             turn.requester_id,
             turn.history_scope_json,
             turn.conversation_target_json,
+            turn.has_media,
             turn.command_execution_started,
             turn.command_result_text,
             turn.command_result_extra_content_json,
@@ -1070,6 +1097,7 @@ def _backfilled_turn(anchor_event_id: str, room_id: str, backfill: _Turn | None)
         turn.requester_id = backfill.requester_id
         turn.history_scope_json = backfill.history_scope_json
         turn.conversation_target_json = backfill.conversation_target_json
+        turn.has_media = backfill.has_media
         turn.command_execution_started = backfill.command_execution_started
         turn.command_result_text = backfill.command_result_text
         turn.command_result_extra_content_json = backfill.command_result_extra_content_json
@@ -1183,6 +1211,7 @@ def _apply_context(transaction: Transaction, agent_name: str, turn: _Turn, candi
             requester_id = COALESCE(?, requester_id),
             history_scope_json = COALESCE(?, history_scope_json),
             conversation_target_json = COALESCE(?, conversation_target_json),
+            has_media = CASE WHEN has_media THEN has_media ELSE COALESCE(?, has_media) END,
             command_execution_started = (command_execution_started OR ?),
             command_result_extra_content_json = CASE WHEN command_result_text IS NULL
                 THEN ? ELSE command_result_extra_content_json END,
@@ -1197,6 +1226,7 @@ def _apply_context(transaction: Transaction, agent_name: str, turn: _Turn, candi
             candidate.requester_id,
             context.history_scope_json,
             context.conversation_target_json,
+            candidate.has_media,
             candidate.command_execution_started,
             context.command_result_extra_content_json,
             candidate.command_result_text,
@@ -1315,6 +1345,7 @@ def insert_turn(
         requester_id=record.requester_id,
         history_scope_json=context.history_scope_json,
         conversation_target_json=context.conversation_target_json,
+        has_media=record.has_media,
         command_execution_started=record.command_execution_started,
         command_result_text=record.command_result_text,
         command_result_extra_content_json=context.command_result_extra_content_json,

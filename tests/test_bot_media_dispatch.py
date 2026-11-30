@@ -182,6 +182,7 @@ class TestAgentBot(AgentBotTestBase):
             event_id="$img_event",
             requester_id="@user:localhost",
             source_event_prompts={"$img_event": "[Attached image]"},
+            has_media=True,
         )
         expected_handled_turn = replace(
             expected_handled_turn,
@@ -795,6 +796,7 @@ class TestAgentBot(AgentBotTestBase):
                 thread_id="$thread_root",
                 requester_id="@user:localhost",
                 source_event_prompts={"$img_event_history": "[Attached image]"},
+                has_media=True,
             ),
         )
 
@@ -1625,6 +1627,7 @@ class TestAgentBot(AgentBotTestBase):
                     event_id="$file_event",
                     requester_id="@user:localhost",
                     source_event_prompts={"$file_event": "[Attached file]"},
+                    has_media=True,
                 ),
                 response_owner=mock_agent_user.agent_name,
                 history_scope=HistoryScope(kind="agent", scope_id=mock_agent_user.agent_name),

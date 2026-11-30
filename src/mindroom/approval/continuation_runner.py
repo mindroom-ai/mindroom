@@ -324,6 +324,7 @@ class ApprovalContinuationRunner:
         team_member_names: tuple[str, ...] = (),
         team_mode: str | None = None,
         budget_fallback_from: str | None = None,
+        routing_metadata: dict[str, object] | None = None,
     ) -> FinalDeliveryOutcome:
         """Persist a paused run, expose its cards, and leave the response lock."""
         requester_id = request.user_id or execution_identity.requester_id
@@ -409,6 +410,7 @@ class ApprovalContinuationRunner:
                 execution_identity=execution_identity,
                 runtime_model_name=paused.runtime_model_name,
                 budget_fallback_from=budget_fallback_from,
+                routing_metadata=routing_metadata,
                 continuation_count=paused.continuation_count,
                 team_member_names=team_member_names,
                 team_member_model_names=paused.team_member_model_names,
@@ -820,6 +822,7 @@ class ApprovalContinuationRunner:
             show_tool_calls=runtime.show_tool_calls,
             settle_terminal=True,
             budget_fallback_from=runtime.budget_fallback_from,
+            routing_metadata=runtime.routing_metadata,
         ) as handler:
             yield replace(runtime, tool_context=replace(runtime.tool_context, cli_approval_handler=handler))
 
@@ -834,6 +837,7 @@ class ApprovalContinuationRunner:
         show_tool_calls: bool,
         settle_terminal: bool,
         budget_fallback_from: str | None,
+        routing_metadata: dict[str, object] | None,
     ) -> AbstractAsyncContextManager[Callable[[PausedAttempt], Awaitable[tuple[RunRequirement, ...]]]]:
         """Bind this request's approval publication and authorization to its CLI wait scope."""
         return self._cli_approval_waits.scope(
@@ -847,6 +851,7 @@ class ApprovalContinuationRunner:
                 execution_identity=execution_identity,
                 entity_kind="agent",
                 budget_fallback_from=budget_fallback_from,
+                routing_metadata=routing_metadata,
                 history_scope=history_scope,
                 show_tool_calls=show_tool_calls,
             ),
@@ -887,6 +892,7 @@ class ApprovalContinuationRunner:
             show_tool_calls=claimed.show_tool_calls,
             settle_terminal=False,
             budget_fallback_from=claimed.budget_fallback_from,
+            routing_metadata=claimed.routing_metadata,
         ) as handler:
             outcome, current = await deliver(cli_approval_handler=handler)
             progress.ending = outcome.ending
@@ -1015,6 +1021,7 @@ class ApprovalContinuationRunner:
                 self.deps.runtime.config,
                 claimed.runtime_model_name,
                 claimed.budget_fallback_from,
+                routing_metadata=claimed.routing_metadata,
             )
             lifecycle = self.locked.build_lifecycle(
                 request,
@@ -1665,7 +1672,7 @@ class ApprovalContinuationRunner:
         run = (settled.run if settled is not None else None) or await self._persisted_run_telemetry(continuation)
         request = self.approval_response_request(continuation, target=continuation_target(continuation))
         lifecycle = self.locked.build_lifecycle(request, response_kind=continuation_response_kind(continuation))
-        await lifecycle.end_turn(TurnEnd(outcome, run))
+        await lifecycle.end_turn(TurnEnd(outcome, run, continuation.routing_metadata))
 
     async def recover_approval_final(self, approval_id: str) -> bool:
         """Finish one paused reply whose entity is gone through its final answer, under its original bot principal."""

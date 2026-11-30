@@ -23,6 +23,7 @@ from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.relation_lookup import RelationLookup
 from mindroom.reaction_dispatch import ReactionDispatcher, ReactionDispatcherDeps
+from mindroom.turns.facts import IngressFacts
 from tests.bot_helpers import _hook_plugin
 from tests.conftest import bind_runtime_paths, test_runtime_paths
 
@@ -145,6 +146,10 @@ async def test_reaction_hook_resolves_run_id_without_matrix_reads(
         "resolve_related_event_thread_id_dispatch_snapshot_best_effort",
         return_value=_THREAD,
     ):
-        await dispatcher._emit_reaction_hooks(_ROOM, reaction)
+        await dispatcher._emit_reaction_hooks(
+            nio.MatrixRoom(_ROOM, _OWNER),
+            reaction,
+            IngressFacts(reaction.sender, "message", reaction.sender),
+        )
     assert seen == [(_THREAD, "initial-run")]
     assert not client.mock_calls

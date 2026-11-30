@@ -68,7 +68,8 @@ def handle_mode_command(
         if problems:
             return render_minimal_mode_problems(agent_name, problems, runtime_paths)
         set_agent_mode(runtime_paths, root, agent_name, target.session_id, "minimal")
-    elif action in {"standard", "reset"}:
-        # Standard is the default, so choosing it keeps no record in the bounded store.
+    elif action == "standard":
+        set_agent_mode(runtime_paths, root, agent_name, target.session_id, "standard")
+    elif action == "reset":
         clear_agent_mode(runtime_paths, root, agent_name, target.session_id)
     return f"Agent `{agent_name}` uses `{resolve_agent_mode(runtime_paths, root, agent_name, target.session_id)}` mode in this conversation."

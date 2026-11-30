@@ -63,6 +63,7 @@ _EXPORTS = [
     "EVENT_TOOL_RESULT_TRANSFORM",
     "EVENT_TURN_ENDED",
     "EVENT_TURN_PAUSED",
+    "EVENT_TURN_RESOLVE_PLAN",
     "EVENT_TURN_RESUMED",
     "EVENT_TURN_STARTED",
     "PLUGIN_API_VERSION",
@@ -77,6 +78,7 @@ _EXPORTS = [
     "Audio",
     "AutomationContext",
     "BeforeResponseContext",
+    "BoundTurnRerunner",
     "CancelledResponseContext",
     "CompactionHookContext",
     "Config",
@@ -112,6 +114,7 @@ _EXPORTS = [
     "MessageTarget",
     "ModelProvider",
     "ModelScope",
+    "ModelSelectionSource",
     "OAuthConnectionRequired",
     "OAuthConsentGroup",
     "OAuthDiscoveryConfig",
@@ -150,10 +153,16 @@ _EXPORTS = [
     "ToolValue",
     "Toolkit",
     "TranscriptLine",
+    "TurnAgentMode",
     "TurnIntent",
     "TurnLifecycleContext",
     "TurnOrigin",
     "TurnOutcome",
+    "TurnPlan",
+    "TurnPlanContext",
+    "TurnPromptCacheEstimate",
+    "TurnRerunResult",
+    "TurnRerunStatus",
     "TurnTrust",
     "ValidatedSubscription",
     "Video",
@@ -288,7 +297,7 @@ _SIGNATURES = {
     ),
     "MessageReceivedContext": f"({_HOOK}, envelope, skip_plugin_names, suppress, *, {_HOOK_HELPERS})",
     "MessageTarget": "(room_id, source_thread_id, resolved_thread_id, reply_to_event_id, session_id)",
-    "ModelScope": "(entity, room_id, thread_id, explicit, explicit_context_window)",
+    "ModelScope": "(entity, room_id, thread_id, explicit, explicit_context_window, planned)",
     "OAuthConsentGroup": "(key, display_name)",
     "OAuthDiscoveryConfig": (
         "(resource, discovery, authorization_server, authorization_url, token_url, registration_url, "
@@ -313,7 +322,8 @@ _SIGNATURES = {
     "PublicFetchError": "(message, *, code, status_code)",
     "PublicFetchResult": "(url, content_type, content)",
     "ReactionReceivedContext": (
-        f"({_HOOK}, room_id, event_id, sender_id, reaction_key, target_event_id, thread_id, *, {_HOOK_HELPERS}, target_run_id)"
+        f"({_HOOK}, room_id, event_id, sender_id, reaction_key, target_event_id, thread_id, *, {_HOOK_HELPERS}, "
+        "target_run_id, agent_name, target_entity_name)"
     ),
     "ResolvedWorkerTarget": (
         "(worker_scope, routing_agent_name, execution_identity, tenant_id, account_id, worker_key, private_agent_names, "
@@ -369,7 +379,15 @@ _SIGNATURES = {
     "ToolValue": "(*, content, images, audios, videos, files)",
     "Toolkit": "(*, name, tools, instructions)",
     "TranscriptLine": "(role, sender, display_name, text)",
-    "TurnLifecycleContext": f"({_HOOK}, envelope, outcome, *, {_HOOK_HELPERS}, run)",
+    "TurnLifecycleContext": f"({_HOOK}, envelope, outcome, *, {_HOOK_HELPERS}, run, routing_metadata)",
+    "TurnPlan": "(model_name, agent_mode, routing_metadata)",
+    "TurnPlanContext": (
+        f"({_HOOK}, envelope, agent_name, session_id, prompt, has_media, default_model_name, model_source, "
+        "model_locked, default_agent_mode, mode_locked, available_models, available_tools, minimal_mode_available, "
+        f"prompt_cache_idle_estimate, is_regeneration, is_rerun, rerun_of_event_id, *, {_HOOK_HELPERS})"
+    ),
+    "TurnPromptCacheEstimate": "(status, reason, idle_seconds)",
+    "TurnRerunResult": "(status, agent_name, rerun_id, reason)",
     "ValidatedSubscription": "(kind, match, binding)",
     "Video": "(*, id, url, filepath, content, format, mime_type, duration, width, height, fps, eta, original_prompt, revised_prompt, metadata)",
     "WorkerService": "(name, module, idle_timeout_seconds)",
@@ -501,6 +519,8 @@ _ENUM_MEMBERS = {
 # parameters written as `_SIGNATURES` writes them. `ScheduleFiredContext` overrides `send_message` with the same ones.
 _SEND_MESSAGE = "(self, room_id, text, *, thread_id, extra_content, trigger_dispatch, mentions, wake_mentioned)"
 _MEMBERS = {
+    "mindroom.plugin_api.ReactionReceivedContext": {"request_rerun": "(self, *, model_name)"},
+    "mindroom.plugin_api.TurnRerunResult": {"accepted": "property"},
     "mindroom.plugin_api.HookContext": {
         "state_root": "property",
         "send_message": _SEND_MESSAGE,
@@ -668,6 +688,7 @@ _CONSTANTS = {
     "EVENT_TOOL_RESULT_TRANSFORM": "tool:result_transform",
     "EVENT_TURN_ENDED": "turn:ended",
     "EVENT_TURN_PAUSED": "turn:paused",
+    "EVENT_TURN_RESOLVE_PLAN": "turn:resolve_plan",
     "EVENT_TURN_RESUMED": "turn:resumed",
     "EVENT_TURN_STARTED": "turn:started",
     "ROUTER_AGENT_NAME": "router",
@@ -758,7 +779,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 43), "cb3daea33ee8f178161a93c7e73d42a439d138f45c89bdb352e7e319842c0e16")
+_PINNED_VERSION = ((1, 44), "c664aaa32e5dc46ac3208c18ea7cedc29b068c816eb0b4bc21bc1ba98564c1f3")
 
 
 def _is_enum(obj: object) -> bool:

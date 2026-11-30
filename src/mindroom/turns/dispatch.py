@@ -17,6 +17,7 @@ from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
     ORIGINAL_SENDER_KEY,
     ROUTE_EVENT_TYPE,
+    ROUTE_HAS_MEDIA_KEY,
     ROUTE_PROMPT_FILE_KEY,
     ROUTE_PROMPT_STRUCTURED_KEY,
     ROUTE_REVISION_KEY,
@@ -642,7 +643,16 @@ class TurnDispatcher:
             self.deps.logger.warning("Cannot read a route's prompt; its turn waits", event_id=turn.event.event_id)
             return None
         structured = content.get(ROUTE_PROMPT_STRUCTURED_KEY) is True
-        return replace(turn, event=replace(turn.event, body=body), current_prompt_is_structured=structured)
+        record = turn.handled_turn
+        if prompt_file and record.source_event_ids == (turn.event.event_id,) and len(turn.facts.routed_event_ids) == 1:
+            # Keep the full prompt only if redacting its one original can scrub all of it.
+            record = canonicalize_turn_record(record, source_event_prompts={turn.event.event_id: body})
+        return replace(
+            turn,
+            event=replace(turn.event, body=body),
+            handled_turn=record,
+            current_prompt_is_structured=structured,
+        )
 
     async def _prepare_text_dispatch(
         self,
@@ -798,10 +808,15 @@ class TurnDispatcher:
             raw_audio_fallback=prepared.turn.payload.raw_audio_fallback is True,
             voice_transcript=prepared.turn.payload.voice_transcript is True,
         )
+        routed_media = (
+            prepared.turn.event.source.get(ROUTE_HAS_MEDIA_KEY) if prepared.turn.facts.router_relay else False
+        )
+        has_media = payload_inputs.has_media or payload_inputs.voice_transcript
         handled_turn = self.deps.turn_store.attach_response_context(
             prepared.handled_turn,
             history_scope=response_history_scope,
             conversation_target=prepared.dispatch.target,
+            has_media=True if has_media else routed_media if isinstance(routed_media, bool) else None,
         )
         pending_turn = await self.deps.turn_store.record_pending_turn(handled_turn)
         if pending_turn is None or await visible_responses.settle_deleted_sources(pending_turn, room_id=room.room_id):

@@ -503,6 +503,7 @@ class TestRouterHandoffThreadMode:
         assert captured_content[ROUTE_EVENT_TYPE] == {
             "entity": "@mindroom_assistant:localhost",
             "event_ids": ["$user_event"],
+            "has_media": False,
         }
         # An agent that answers in the room reads no conversation, so its route brings the person's text.
         assert captured_content["body"] == "Help me"
@@ -549,6 +550,7 @@ class TestRouterHandoffThreadMode:
         assert captured_content[ROUTE_EVENT_TYPE] == {
             "entity": "@mindroom_coder:localhost",
             "event_ids": ["$user_event"],
+            "has_media": False,
             "thread_id": "$thread_root",
         }
         # The route carries the steward's prompt for the turn, whatever the thread shows its responder.

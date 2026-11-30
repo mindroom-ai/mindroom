@@ -638,6 +638,7 @@ _TABLES = (
         requester_id TEXT,
         history_scope_json TEXT,
         conversation_target_json TEXT,
+        has_media BOOLEAN,
         command_execution_started BOOLEAN NOT NULL,
         command_result_text TEXT,
         command_result_extra_content_json TEXT,

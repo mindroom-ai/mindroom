@@ -166,6 +166,7 @@ from mindroom.turn_model import (
     resolve_turn_model,
 )
 from mindroom.turn_origin import SenderKind, TurnIntent
+from mindroom.turn_plan import resolve_turn_plan
 from mindroom.turn_record import RevisionSnapshotChangedError
 
 from .delivery_gateway import (
@@ -288,24 +289,6 @@ def _request_fork_parent_scopes(
     )
 
 
-def _request_has_media(request: ResponseRequest) -> bool:
-    """Count deferred attachment registration as media too."""
-    preparation = request.payload_preparation
-    return bool(
-        request.attachment_ids
-        or (request.media is not None and request.media.has_any())
-        or (
-            preparation is not None
-            and (
-                preparation.payload_inputs.media_events
-                or preparation.payload_inputs.message_attachment_ids
-                or preparation.payload_inputs.trusted_attachment_ids
-                or preparation.payload_inputs.raw_audio_fallback
-            )
-        ),
-    )
-
-
 def _mid_turn_for_request(
     request: ResponseRequest,
     config: Config,
@@ -314,7 +297,7 @@ def _mid_turn_for_request(
     on_defer: Callable[[str, str], Awaitable[None]] | None,
 ) -> MidTurnGate | None:
     """Treat deferred attachment registration as incomplete judgment context too."""
-    has_media = _request_has_media(request)
+    has_media = request.has_media
     gate = create_mid_turn_gate(
         config,
         runtime_paths,
@@ -488,6 +471,10 @@ class ResponseRunner:
     # Which sources a response waits on in place for a minimal-mode approval.
     cli_waiters: CliWaiters = field(repr=False)
     active_runs: ActiveRunPublisher | None = field(default=None, repr=False)
+    prepare_rerun_replay: Callable[[JournalEvent], Awaitable[ResponseRequest | None]] | None = field(
+        default=None,
+        repr=False,
+    )
     # Own count, distinct from the shared gate's process-wide total: callers like
     # the todo-poke idle check ask whether *this* entity is busy.
     _in_flight_response_count: int = field(default=0, init=False)
@@ -888,6 +875,7 @@ class ResponseRunner:
     ] = {
         EventKind.JOB_FOLLOW_UP: lambda self, event: self._run_job_follow_up(event),
         EventKind.COMPACTION: lambda self, event: self._run_compaction(event),
+        EventKind.TURN_RERUN: lambda self, event: self._run_turn_rerun(event),
     }
 
     async def handoff_runtime_source(self, event: JournalEvent) -> None:
@@ -896,7 +884,7 @@ class ResponseRunner:
         The dispatcher hands over only a source no live owner holds. One that parked while the dispatcher prepared
         the handoff gets no owner here, so a stop never finds a task it registered after draining began.
         """
-        if self.runtime_source_parked(event):
+        if self.runtime_source_parked(event) or self.inbox.has_live_inbox_response(event.event_id):
             return
         self.inbox.track_inbox_response(
             self._RUNTIME_SOURCE_HANDLERS[event.kind](self, event),
@@ -907,8 +895,18 @@ class ResponseRunner:
         )
 
     def runtime_source_parked(self, event: JournalEvent) -> bool:
-        """Return whether a runtime source waits for this runtime to accept work again: a fold starts in no drain."""
-        return event.kind is EventKind.COMPACTION and self.deps.runtime.phase is not RunPhase.ACCEPTING
+        """Keep new folds and reruns pending while this runtime is not accepting work."""
+        return (
+            event.kind in {EventKind.COMPACTION, EventKind.TURN_RERUN}
+            and self.deps.runtime.phase is not RunPhase.ACCEPTING
+        )
+
+    async def _run_turn_rerun(self, event: JournalEvent) -> None:
+        """Run a journaled rerun, or settle it if its original reply no longer qualifies."""
+        assert self.prepare_rerun_replay is not None
+        request = await self.prepare_rerun_replay(event)
+        if request is None or isinstance(await self.generate_response(request), Unclaimed):
+            await self.deps.settle_ignored_sources((event.event_id,))
 
     async def _run_job_follow_up(self, event: JournalEvent) -> None:
         """Run the turn a follow-up asks for, then settle a follow-up no reply took."""
@@ -1290,7 +1288,8 @@ class ResponseRunner:
         )
         return replace(
             shared,
-            agent_mode=resolve_agent_mode(
+            agent_mode=runtime.planned_agent_mode
+            or resolve_agent_mode(
                 self.deps.runtime_paths,
                 state_root,
                 self.deps.agent_name,
@@ -2160,6 +2159,7 @@ class ResponseRunner:
             self.deps.runtime.config,
             turn.runtime.active_model_name,
             turn.runtime.budget_fallback_from,
+            routing_metadata=turn.runtime.routing_metadata,
         )
         recorder = TurnRecorder(telemetry=telemetry)
         progress = TurnProgress()
@@ -2225,6 +2225,7 @@ class ResponseRunner:
                     team_member_names=dispatched.team_member_names,
                     team_mode=dispatched.team_mode,
                     budget_fallback_from=dispatched.runtime.budget_fallback_from,
+                    routing_metadata=dispatched.runtime.routing_metadata,
                 ),
                 participation=dispatched.runtime.participation,
                 reply_session=ReplySession(dispatched.history_scope, dispatched.runtime.tool_context),
@@ -2519,6 +2520,7 @@ class ResponseRunner:
         *,
         show_tool_calls: bool,
         active_model_name: str | None = None,
+        planned_model_name: str | None = None,
         participation: ParticipationGate | None = None,
     ) -> PreparedResponseRuntime:
         """Resolve shared runtime context for one streaming or non-streaming response."""
@@ -2533,6 +2535,7 @@ class ResponseRunner:
                 room_id=resolved_target.room_id,
                 thread_id=resolved_target.resolved_thread_id,
                 explicit=active_model_name if active_model_name is not None else request.scheduled_model,
+                planned=planned_model_name,
             ),
             self._turn_budget(request),
         )
@@ -2611,7 +2614,7 @@ class ResponseRunner:
             or request.edit_regeneration
             or _resumed_reply() is not None
             # The judge cannot see media, and the cheap model may not read it.
-            or _request_has_media(request)
+            or request.has_media
         ):
             return resolved_model
         cold_cache_route = cold_cache(config, self.deps.agent_name)
@@ -2680,10 +2683,16 @@ class ResponseRunner:
             media=request.media or MediaInputs(),
         )
         session_id = request.response_envelope.target.session_id
-        active_model_name = await self._cold_cache_model(
+        planned_model, planned_mode, routing_metadata = await resolve_turn_plan(
+            self.deps.tool_runtime,
             request,
-            runtime_model=runtime_model,
-            thread_id=request.thread_id,
+            runtime_model,
+            execution_identity,
+        )
+        active_model_name = (
+            await self._cold_cache_model(request, runtime_model=runtime_model, thread_id=request.thread_id)
+            if planned_model is None
+            else None
         )
         if request.pipeline_timing is not None:
             request.pipeline_timing.mark("response_runtime_start")
@@ -2691,8 +2700,11 @@ class ResponseRunner:
             normalized_request,
             show_tool_calls=self._turn_show_tool_calls(),
             active_model_name=active_model_name,
+            planned_model_name=planned_model,
             participation=participation,
         )
+        if routing_metadata is not None:
+            runtime = replace(runtime, planned_agent_mode=planned_mode, routing_metadata=routing_metadata)
         self._set_span_reply_model(runtime.active_model_name)
         if request.pipeline_timing is not None:
             request.pipeline_timing.mark("response_runtime_ready")

@@ -922,7 +922,15 @@ def admit_snapshotting_source(
 
     Batch admission snapshots only the actionable events it admits, after their disposition, so it calls ``_admit``.
     """
-    if event.kind is EventKind.COMPACTION and claim_active(transaction, principal_id, room_id=event.room_id) is None:
+    if (
+        event.kind in {EventKind.COMPACTION, EventKind.TURN_RERUN}
+        and claim_active(
+            transaction,
+            principal_id,
+            room_id=event.room_id,
+        )
+        is None
+    ):
         return AdmissionResult.MEMBERSHIP_FENCED
     result = _admit(transaction, principal_id, event, projected)
     if result is AdmissionResult.ADMITTED:

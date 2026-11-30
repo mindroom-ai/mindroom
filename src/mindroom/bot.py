@@ -131,6 +131,7 @@ from .tool_jobs.client_cancel import cancel_room_jobs, cancel_stopped_reply_jobs
 from .tool_jobs.follow_ups import follow_up_event, has_working_jobs_for_reply
 from .tool_jobs.runtime import get_background_runtime
 from .turn_policy import TurnPolicy, TurnPolicyDeps
+from .turn_rerun import bind_turn_rerunner, prepare_rerun_replay
 from .turn_store import TurnStore, TurnStoreDeps
 from .turns.dispatch import TurnDispatchDeps, TurnDispatcher
 from .turns.ingress import TurnIngress, TurnIngressDeps
@@ -863,6 +864,7 @@ class AgentBot:
                 enqueue_interactive_selection=self._interactive_selections.enqueue_interactive_selection,
                 hook_context=self._hook_context_support,
                 resolver=self._conversation_resolver,
+                bind_turn_rerunner=partial(bind_turn_rerunner, self),
                 config_confirmation=config_confirmation.ConfigConfirmationContext(
                     runtime=self._runtime_view,
                     runtime_paths=self.runtime_paths,
@@ -1238,6 +1240,7 @@ class AgentBot:
         )
         self._response_runner = ResponseRunner(
             locked=locked_turns,
+            prepare_rerun_replay=partial(prepare_rerun_replay, self),
             approvals=self._approval_runner,
             inbox=inbox,
             lifecycle_coordinator=lifecycle_coordinator,
