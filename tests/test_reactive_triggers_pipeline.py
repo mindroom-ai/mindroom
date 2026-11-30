@@ -58,13 +58,15 @@ from mindroom.reactive_triggers import (
     matches_external_event,
     matches_room_message,
 )
+from mindroom.reactive_triggers import store as trigger_store_module
 from mindroom.thread_tags import ThreadTagsPermissionError
-from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.conftest import bind_runtime_paths, loop_runs_while_blocked, runtime_paths_for, test_runtime_paths
 from tests.matrix_state_helpers import save_matrix_state
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection
     from pathlib import Path
+    from sqlite3 import Connection
 
     from mindroom.constants import RuntimePaths
     from mindroom.judgment.state import JudgmentRequest
@@ -1092,16 +1094,28 @@ async def test_dispatch_reactive_trigger_new_thread_and_thread_key_binding(
     send_mock.reset_mock()
     send_mock.return_value = DeliveredMatrixEvent(event_id="$bound-root", content_sent={})
     bot2 = _bot()
-    res_first = await dispatch_reactive_trigger(
-        rule=keyed_rule,
-        firing=_firing(trigger_id="keyed_new_thread", dedupe_key="dk-first"),
-        triage_reason=None,
-        store=store,
-        target_bot=bot2,
-        config=config,
-        runtime_paths=runtime_paths,
-        memberships=memberships,
-    )
+    loop = asyncio.get_running_loop()
+    opened_after_sends: list[int] = []
+    connect = trigger_store_module._connect
+
+    def _connect_off_loop(path: Path) -> Connection:
+        assert loop_runs_while_blocked(loop)
+        opened_after_sends.append(send_mock.await_count)
+        return connect(path)
+
+    with monkeypatch.context() as db_patch:
+        db_patch.setattr(trigger_store_module, "_connect", _connect_off_loop)
+        res_first = await dispatch_reactive_trigger(
+            rule=keyed_rule,
+            firing=_firing(trigger_id="keyed_new_thread", dedupe_key="dk-first"),
+            triage_reason=None,
+            store=store,
+            target_bot=bot2,
+            config=config,
+            runtime_paths=runtime_paths,
+            memberships=memberships,
+        )
+    assert opened_after_sends == [0, 1]  # Read binding before send, write it after send.
     assert res_first == DispatchResult(status="delivered", matrix_event_id="$bound-root")
     bot2.conversation_reader.latest_thread_event_id.assert_not_awaited()
     assert "m.relates_to" not in send_mock.await_args.args[2]

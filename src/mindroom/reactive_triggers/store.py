@@ -29,6 +29,7 @@ from mindroom.reactive_triggers.models import (
     ThreadTagSourceSpec,
     TriggerEvent,
 )
+from mindroom.sqlite_utils import begun, ensure_delete_journal
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterator, Sequence
@@ -679,8 +680,8 @@ class ReactiveTriggerStore:
             "ORDER BY COALESCE(cp.next_poll_at,0.0) ASC, rt.trigger_id ASC"
         )
         due: list[_PrDue] = []
-        with self._read_connection() as conn:
-            for row in conn.execute(sql, (ts, int(include_poll_only), ts)):
+        with self._read_connection() as conn, closing(conn.execute(sql, (ts, int(include_poll_only), ts))) as cursor:
+            for row in cursor:
                 record = _try_record_from_row(row)
                 if record is None or not isinstance(record.source, GitHubPRSourceSpec):
                     continue
@@ -758,8 +759,8 @@ class ReactiveTriggerStore:
         )
         due: list[_ScriptCheckDue] = []
         owners: set[str] = set()
-        with self._read_connection() as conn:
-            for row in conn.execute(sql, (ts, ts, excluded_json)):
+        with self._read_connection() as conn, closing(conn.execute(sql, (ts, ts, excluded_json))) as cursor:
+            for row in cursor:
                 owner = str(row["owner_user_id"])
                 if owner in owners:
                     continue
@@ -1408,17 +1409,29 @@ class ReactiveTriggerStore:
             return cursor.rowcount
 
     def _initialize_database(self) -> None:
+        with closing(_connect(self._db_path)) as conn:
+            try:
+                ensure_delete_journal(conn, timeout_seconds=10.0)
+            except sqlite3.OperationalError as exc:
+                msg = (
+                    f"Could not open {self._db_path} in DELETE journal mode. "
+                    "Stop older processes still holding the database open in WAL mode and retry; "
+                    "do not manually delete the -wal or -shm files."
+                )
+                raise ReactiveTriggerStoreError(msg) from exc
+            if _read_schema_version(conn) == _SCHEMA_VERSION:
+                return
+
         with self._write_transaction() as conn:
+            version = _read_schema_version(conn)
+            if version == _SCHEMA_VERSION:
+                return
             for statement in _SCHEMA_STATEMENTS:
                 conn.execute(statement)
-            row = conn.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
-            if row is None:
+            if version is None:
                 conn.execute("INSERT INTO schema_version (version) VALUES (?)", (_SCHEMA_VERSION,))
-            elif int(row["version"]) in (1, 2, 3):
+            else:
                 conn.execute("UPDATE schema_version SET version = ?", (_SCHEMA_VERSION,))
-            elif int(row["version"]) != _SCHEMA_VERSION:
-                msg = f"Unsupported reactive triggers schema version: {row['version']}"
-                raise ReactiveTriggerStoreError(msg)
 
     @contextmanager
     def _read_connection(self) -> Iterator[sqlite3.Connection]:
@@ -1427,23 +1440,31 @@ class ReactiveTriggerStore:
 
     @contextmanager
     def _write_transaction(self) -> Iterator[sqlite3.Connection]:
-        with closing(_connect(self._db_path)) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                yield conn
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
-            else:
-                conn.execute("COMMIT")
+        with closing(_connect(self._db_path)) as conn, begun(conn, write=True):
+            yield conn
+
+
+def _read_schema_version(conn: sqlite3.Connection) -> int | None:
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'").fetchone() is None:
+        return None
+    row = conn.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
+    if row is None:
+        return None
+    version = int(row["version"])
+    if version not in (1, 2, 3, _SCHEMA_VERSION):
+        msg = f"Unsupported reactive triggers schema version: {row['version']}"
+        raise ReactiveTriggerStoreError(msg)
+    return version
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, isolation_level=None, timeout=10.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 5000")
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA foreign_keys = ON")
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 

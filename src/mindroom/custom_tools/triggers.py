@@ -802,9 +802,9 @@ class TriggersTools(Toolkit):
     ) -> ReactiveTriggerRecord:
         validated_trigger_id, triage, expires_at, max_fires_per_hour, cooldown_seconds = common
         external_store = ExternalTriggerStore(context.runtime_paths)
-        reactive_store = ReactiveTriggerStore(context.runtime_paths)
 
         def _create() -> ReactiveTriggerRecord:
+            reactive_store = ReactiveTriggerStore(context.runtime_paths)
             with trigger_id_creation_lock(context.runtime_paths):
                 resolved_trigger_id = _resolve_unique_reactive_trigger_id(
                     validated_trigger_id,
@@ -1310,10 +1310,10 @@ class TriggersTools(Toolkit):
         resolved_key_id = "default" if args["key_id"] is None else args["key_id"]
         interval = _validate_heartbeat_interval(args["heartbeat_interval_seconds"])
         external_store = ExternalTriggerStore(context.runtime_paths)
-        reactive_store = ReactiveTriggerStore(context.runtime_paths)
         target = await self._direct_target(context, args)
 
         def _create_direct() -> ExternalTriggerRecord:
+            reactive_store = ReactiveTriggerStore(context.runtime_paths)
             with trigger_id_creation_lock(context.runtime_paths):
                 if reactive_store.get_trigger_row_identity(resolved_trigger_id) is not None:
                     msg = f"external trigger already exists: {resolved_trigger_id}"
@@ -1442,7 +1442,6 @@ class TriggersTools(Toolkit):
             msg = "heartbeat_interval_seconds is only supported for direct triggers."
             raise ValueError(msg)
         self._require_reactive_owner_or_admin(context, existing, allow_admin=False)
-        reactive_store = ReactiveTriggerStore(context.runtime_paths)
 
         now = time.time()
         reenabling = args["enabled"] is True and not existing.enabled
@@ -1452,6 +1451,7 @@ class TriggersTools(Toolkit):
         refreshed_tag_present = await _read_reenable_tag_state(context, existing, enabling=reenabling)
 
         def _persist() -> ReactiveTriggerRecord:
+            reactive_store = ReactiveTriggerStore(context.runtime_paths)
             if not isinstance(existing.source, ScriptCheckSourceSpec) and reenabling:
                 refresh_reactive_state_on_reenable(
                     reactive_store,
@@ -1575,7 +1575,7 @@ class TriggersTools(Toolkit):
         else:
             clamped_limit = max(1, min(raw_limit, _MAX_HISTORY_LIMIT))
 
-        reactive_store = ReactiveTriggerStore(context.runtime_paths)
+        reactive_store = await run_blocking_until_complete(partial(ReactiveTriggerStore, context.runtime_paths))
         owner_ids = equivalent_requester_ids(context.requester_id, context.config, context.runtime_paths)
         is_admin = self._is_admin(context)
         room_access_cache: dict[str, bool] = {}

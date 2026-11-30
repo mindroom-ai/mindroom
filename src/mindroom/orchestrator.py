@@ -8,7 +8,7 @@ import time
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, ExitStack, suppress
 from contextvars import Context
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, NoReturn, cast, overload
 from uuid import uuid4
@@ -31,6 +31,7 @@ from mindroom.automations.runner import AutomationRunner
 from mindroom.background_tasks import (
     SupervisedLoop,
     create_background_task,
+    run_blocking_until_complete,
     wait_for_background_tasks,
 )
 from mindroom.budgets.monitor import BudgetMonitor
@@ -156,6 +157,7 @@ from .orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from .orchestration.turn_recovery import TurnJournalRecovery
 from .orchestration.workflow_runtime import WorkflowRuntimeLifecycle, build_workflow_runtime
 from .reactive_triggers.service import ReactiveTriggerService
+from .reactive_triggers.store import ReactiveTriggerStore
 from .room_steward import membership_observers, room_poster, room_steward
 from .steward_duties import reconcile_held_room_states, runs_room_hooks
 from .thread_export.workspace_sync import WorkspaceThreadExportDeps, WorkspaceThreadExportRunner
@@ -289,6 +291,7 @@ class _MultiAgentOrchestrator:
     # The config startup loaded, then each one a reload publishes; every bot reads it here.
     config: Config
     api_enabled: bool = True
+    reactive_trigger_store: InitVar[ReactiveTriggerStore | None] = None
     fleet: EntityFleet = field(init=False)
     scheduled_tasks: ScheduledTaskRuntime = field(init=False)
     thread_snooze: ThreadSnoozeRuntimeCoordinator = field(init=False)
@@ -349,7 +352,7 @@ class _MultiAgentOrchestrator:
     )
     agent_reply_membership_sync: AgentReplyMembershipSync = field(init=False, repr=False)
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, reactive_trigger_store: ReactiveTriggerStore | None) -> None:
         """Build the runtime's collaborators around its paths and published config."""
         self.hook_registry_state.room_hook_owner = partial(runs_room_hooks, self)
         self._hook_lifetime = self.hook_registry_state.lifetime()
@@ -386,6 +389,7 @@ class _MultiAgentOrchestrator:
             config_provider=lambda: self.config,
             bots=lambda: self.agent_bots,
             memberships=self.agent_reply_memberships,
+            store=reactive_trigger_store,
             hook_bindings=self.service_hook_bindings,
         )
         self._knowledge_refresh_scheduler = runtime_refresh_scheduler(self.runtime_paths)
@@ -2152,7 +2156,17 @@ async def _run_runtime(  # noqa: PLR0915
             await migrate_team_memory(runtime_paths, startup_config)
 
         logger.info("Starting orchestrator...")
-        orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths, config=startup_config, api_enabled=api)
+        reactive_trigger_store = (
+            await run_blocking_until_complete(ReactiveTriggerStore, runtime_paths)
+            if runtime_paths.control_state_root is not None
+            else None
+        )
+        orchestrator = _MultiAgentOrchestrator(
+            runtime_paths=runtime_paths,
+            config=startup_config,
+            api_enabled=api,
+            reactive_trigger_store=reactive_trigger_store,
+        )
         # Before the config watcher starts, so it covers every included file while startup waits.
         orchestrator.config_reload.record_load_sources(startup_config.source_files, loaded=True)
         config_reload = orchestrator.config_reload

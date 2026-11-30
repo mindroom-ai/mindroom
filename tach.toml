@@ -5464,6 +5464,7 @@ depends_on = [
     "mindroom.egress_broker",
     "mindroom.listening.service",
     "mindroom.reactive_triggers.service",
+    "mindroom.reactive_triggers.store",
     "mindroom.matrix.health",
     "mindroom.orchestration.config_updates",
     "mindroom.orchestration.config_warnings",
@@ -15441,6 +15442,7 @@ depends_on = [
     "mindroom.reactive_triggers.models",
     "mindroom.file_locks",
     "mindroom.logging_config",
+    "mindroom.sqlite_utils",
 ]
 
 [[modules]]
