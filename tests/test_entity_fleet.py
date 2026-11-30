@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
@@ -456,7 +457,8 @@ async def test_process_shutdown_fences_a_waking_start_retry(monkeypatch: pytest.
         fleet.begin_process_shutdown()
     finally:
         release.set()
-        await asyncio.wait_for(retry, timeout=2.0)
+        with suppress(asyncio.CancelledError):
+            await asyncio.wait_for(retry, timeout=2.0)
 
     try_start.assert_not_awaited()
     fleet.schedule_retries(["agent"])
@@ -465,11 +467,11 @@ async def test_process_shutdown_fences_a_waking_start_retry(monkeypatch: pytest.
 
 
 @pytest.mark.asyncio
-async def test_process_shutdown_fences_publication_of_an_in_progress_retry(
+async def test_process_shutdown_cancels_an_in_progress_start_retry(
     fake_sync: list[str],
     no_retry_delay: None,
 ) -> None:
-    """A retry already in login must not start syncing or publish readiness after shutdown begins."""
+    """Shutdown cancels a retry blocked in login before reaching cancel_retries()."""
     del no_retry_delay
     harness = _Harness()
     bot = harness.add("agent")
@@ -487,10 +489,15 @@ async def test_process_shutdown_fences_publication_of_an_in_progress_retry(
     try:
         await asyncio.wait_for(starting.wait(), timeout=2.0)
         harness.fleet.begin_process_shutdown()
+        assert retry.cancelling()
+        assert harness.fleet._slots["agent"].retry_task is retry
     finally:
         release.set()
-        await asyncio.wait_for(retry, timeout=2.0)
+        with suppress(asyncio.CancelledError):
+            await asyncio.wait_for(retry, timeout=2.0)
 
+    assert retry.cancelled()
+    assert not bot.running
     assert not fake_sync
     assert not harness.started
     assert "rooms:agent" not in harness.order

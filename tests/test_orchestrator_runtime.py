@@ -6021,12 +6021,12 @@ async def test_owner_retry_runs_orphaned_bot_cleanup_even_when_room_setup_fails(
 
     with (
         patch.object(
-            orchestrator,
-            "_set_up_rooms_then_bind",
-            new=AsyncMock(side_effect=RuntimeError("room setup failed")),
+            orchestrator._rooms,
+            "setup",
+            new=AsyncMock(side_effect=PermanentStartupError("room setup failed")),
         ),
         patch("mindroom.orchestrator.cleanup_all_orphaned_bots", new=AsyncMock()) as cleanup_orphans,
-        pytest.raises(RuntimeError, match="room setup failed"),
+        pytest.raises(PermanentStartupError, match="room setup failed"),
     ):
         await orchestrator._setup_rooms_after_retry(ROUTER_AGENT_NAME)
 

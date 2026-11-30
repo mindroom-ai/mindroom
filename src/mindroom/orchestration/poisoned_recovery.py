@@ -129,7 +129,7 @@ class PoisonedEntityRecovery:
                 )
                 if self.is_running() and self.is_ready():
                     self.cancel_room_setup(started)
-                    for name in started:
+                    for name in (ROUTER_AGENT_NAME,) if ROUTER_AGENT_NAME in started else started:
                         self._room_tasks[name] = self._spawn(self._setup_rooms(name), f"poison_room_setup:{name}")
         finally:
             if self._task is asyncio.current_task():

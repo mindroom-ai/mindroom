@@ -43,6 +43,7 @@ class StartupMaintenanceController:
     wait_for_first_syncs: _WaitForFirstSyncs | None = None
     task: asyncio.Task[None] | None = field(default=None, init=False)
     _deferred_replay: bool = field(default=False, init=False)
+    _first_sync_deadline: float | None = field(default=None, init=False)
 
     def start(
         self,
@@ -52,17 +53,24 @@ class StartupMaintenanceController:
         first_sync_deadline: float | None = None,
     ) -> None:
         """Schedule detached startup maintenance for one startup generation."""
+        self._first_sync_deadline = first_sync_deadline
         self.task = create_logged_task(
             self._run(bots, config, first_sync_deadline=first_sync_deadline),
             name="startup_maintenance",
             failure_message="Startup maintenance task failed",
         )
+        self.task.add_done_callback(self._clear_finished_deadline)
+
+    def _clear_finished_deadline(self, task: asyncio.Task[None]) -> None:
+        if self.task is task:
+            self._first_sync_deadline = None
 
     async def cancel(self) -> bool:
         """Cancel detached startup maintenance and report whether unfinished work was interrupted."""
         task = self.task
         self.task = None
         self._deferred_replay = False
+        self._first_sync_deadline = None
         should_replay = task is not None and not task.done()
         await cancel_logged_task(task)
         return should_replay
@@ -82,23 +90,26 @@ class StartupMaintenanceController:
         interrupted and will replay on exit.
         """
         was_deferred = self._deferred_replay
+        deadline = self._first_sync_deadline
         interrupted = (await self.cancel()) or was_deferred
         try:
             yield interrupted
         finally:
             config = config_provider()
             if interrupted and config is not None and self.task is None:
-                if bots := running_bots():
-                    self.start(bots, config)
-                else:
-                    self._deferred_replay = True
+                self._deferred_replay = True
+                self._first_sync_deadline = deadline
+                self.resume_if_deferred(running_bots(), config)
 
     def resume_if_deferred(self, bots: list[AgentBot], config: Config) -> bool:
         """Replay interrupted startup maintenance when an entity is running again."""
         if not self._deferred_replay or self.task is not None or not bots:
             return False
         self._deferred_replay = False
-        self.start(bots, config)
+        if self._first_sync_deadline is None:
+            self.start(bots, config)
+        else:
+            self.start(bots, config, first_sync_deadline=self._first_sync_deadline)
         return True
 
     async def _run(

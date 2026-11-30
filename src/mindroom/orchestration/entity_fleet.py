@@ -31,6 +31,7 @@ from .runtime import (
     STARTUP_RETRY_MAX_DELAY_SECONDS,
     cancel_task,
     create_logged_task,
+    request_task_cancel,
     run_shutdown_step,
     sync_forever_with_restart,
 )
@@ -336,6 +337,8 @@ class EntityFleet:
         """Fence retries and close every bot's response and callback admission before shutdown yields."""
         self._shutting_down = True
         for slot in self._slots.values():
+            if slot.retry_task is not None and not slot.retry_task.done():
+                request_task_cancel(slot.retry_task, cancel_source=ORDERLY_SHUTDOWN.cancel_source)
             slot.bot.begin_process_shutdown()
 
     async def cancel_retries(self) -> None:

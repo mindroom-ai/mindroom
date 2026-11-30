@@ -931,12 +931,17 @@ class _MultiAgentOrchestrator:
             return
         if entity_name == ROUTER_AGENT_NAME:
             await self._cleanup_orphaned_bots(self.config)
-        bots_to_setup = self._running_bots_for_entities(
-            self.agent_bots if entity_name == ROUTER_AGENT_NAME else (entity_name,),
-        )
-        await self._set_up_rooms_then_bind(
-            bots_to_setup,
-            retry_step=f"Updating Matrix room memberships for {entity_name}",
+
+        async def setup_current_bots() -> None:
+            if self.running:
+                names = self.agent_bots if entity_name == ROUTER_AGENT_NAME else (entity_name,)
+                await self._set_up_rooms_then_bind(self._running_bots_for_entities(names))
+
+        await run_with_retry(
+            f"Updating Matrix room memberships for {entity_name}",
+            setup_current_bots,
+            permanent_error_check=is_permanent_startup_error,
+            update_runtime_state=False,
         )
 
     def _bind_trigger_runtimes(self) -> None:

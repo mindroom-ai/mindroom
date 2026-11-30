@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from nio import LocalProtocolError
+from nio.durable import DurableSync
 
 from mindroom.background_tasks import wait_for_background_tasks
+from mindroom.bot import AgentBot
 from mindroom.config.agent import AgentConfig
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.event_journal.store import EventJournalStore
@@ -20,6 +24,9 @@ from mindroom.runtime_shutdown import ENTITY_REMOVED_SHUTDOWN
 from mindroom.startup_errors import PermanentStartupError
 from tests.bot_helpers import _run_orchestrator_start_until_ready
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, install_bots, swap_fleet_bot
+from tests.durable_sync_helpers import skip_crypto_maintenance
+from tests.test_bot_ready_hook import _agent_bot
+from tests.test_durable_ingestion_runtime import _owned_session
 from tests.test_orchestrator_runtime import (
     _matrix_free_startup,
     _run_start_retry,
@@ -30,7 +37,55 @@ from tests.test_orchestrator_runtime import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.bot import AgentBot
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not hasattr(DurableSync, "poisoned"), reason="requires mindroom-nio's durable poison status API")
+async def test_poisoned_sync_releases_membership_waiting_for_admission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An outbound commit failure exits sync before ack but still wakes a real membership command."""
+    bot = _agent_bot(tmp_path)
+    waiting, before_ack = asyncio.Event(), asyncio.Event()
+    wait_for_progress = bot._ingestion_admission_progress.wait
+
+    async def observe_wait() -> bool:
+        waiting.set()
+        return await wait_for_progress()
+
+    async def hold_ack(_receipt_new: bool) -> None:
+        before_ack.set()
+        await asyncio.Event().wait()
+
+    async def change_membership() -> bool:
+        await before_ack.wait()
+        # The bot fixture stubs membership for clients without durable sessions.
+        return await AgentBot.change_local_membership(bot, "!room:localhost", "leave")
+
+    def fail_commit() -> None:
+        msg = "disk full"
+        raise sqlite3.OperationalError(msg)
+
+    monkeypatch.setattr(bot._ingestion_admission_progress, "wait", observe_wait)
+    monkeypatch.setattr(bot, "_on_ingestion_frame_completion", hold_ack)
+    async with _owned_session(bot) as session, asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        skip_crypto_maintenance(session)
+        await session._accept_response(b'{"next_batch":"unacknowledged"}')
+        command = asyncio.create_task(change_membership())
+        sync = asyncio.create_task(bot.sync_forever())
+        try:
+            await waiting.wait()
+            monkeypatch.setattr(session._store.database, "commit", fail_commit)
+            with pytest.raises(sqlite3.OperationalError, match="disk full"), session._outbound.transaction():
+                pass
+            with pytest.raises(LocalProtocolError, match="poisoned"):
+                await sync
+            with pytest.raises(LocalProtocolError, match="poisoned"):
+                await command
+        finally:
+            sync.cancel()
+            command.cancel()
+            await asyncio.gather(sync, command, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -346,14 +401,15 @@ async def test_rooms_retry_outside_poison_replacement_without_restarting_success
         try:
             runtime._poisoned_recovery.notify(dead)
             await asyncio.wait_for(retrying.wait(), SETTLE_TIMEOUT_SECONDS)
-            bind.assert_called_once()  # Surviving triggers already rebound at apply.
+            assert bind.call_count == 2  # Both replacement and the failed attempt rebind surviving triggers.
             async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
                 async with runtime.config_reload._response_admission_apply_lock, runtime._config_update_lock:
                     assert runtime.response_admission_gate.admit()
                     runtime.response_admission_gate.release()
             matrix_recovered.set()
             assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=runtime._poisoned_recovery)
-            assert setup.await_count == bind.call_count == 2
+            assert setup.await_count == 2
+            assert bind.call_count == 3
             assert runtime.agent_bots["general"] is fresh
             fresh.stop.assert_not_awaited()
             fresh.start.assert_awaited_once()
@@ -550,5 +606,70 @@ async def test_permanent_build_failure_is_not_rediscovered_as_poisoned_work(tmp_
             recovery.notify(peer)
             await asyncio.wait_for(recovery._task, SETTLE_TIMEOUT_SECONDS)
             assert [call.args[0] for call in replace.await_args_list] == [["general"], ["peer"]]
+        finally:
+            await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_router_room_retry_uses_the_current_peer_generation(tmp_path: Path) -> None:
+    """A router room retry must not call the retired peer's ensure_rooms after a reload."""
+    runtime, _, retired = _startup_waiting_for_first_sync(tmp_path)
+    runtime.running = True
+    runtime._runtime_ready_event.set()
+    router, fresh = _startable_bot(ROUTER_AGENT_NAME), _startable_bot("general")
+    install_bots(runtime, {ROUTER_AGENT_NAME: router})
+    retired.ensure_rooms = AsyncMock()
+    fresh.ensure_rooms = AsyncMock()
+
+    def replace_peer(*_args: object, **_kwargs: object) -> float:
+        swap_fleet_bot(runtime, "general", fresh)
+        return 0.0
+
+    async def reconcile(bots: list[AgentBot]) -> None:
+        if setup.await_count == 1:
+            msg = "homeserver unavailable"
+            raise OSError(msg)
+        for bot in bots:
+            if bot.agent_name != ROUTER_AGENT_NAME:
+                await bot.ensure_rooms()
+
+    with (
+        patch.object(runtime, "_cleanup_orphaned_bots", new=AsyncMock()),
+        patch.object(runtime._rooms, "setup", side_effect=reconcile) as setup,
+        patch("mindroom.orchestration.runtime.retry_delay_seconds", side_effect=replace_peer),
+    ):
+        await asyncio.wait_for(runtime._setup_rooms_after_retry(ROUTER_AGENT_NAME), SETTLE_TIMEOUT_SECONDS)
+
+    assert [call.args[0] for call in setup.await_args_list] == [[retired, router], [fresh, router]]
+    retired.ensure_rooms.assert_not_awaited()
+    fresh.ensure_rooms.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_recovering_router_and_peer_schedules_only_router_room_pass(tmp_path: Path) -> None:
+    """The router's all-bot pass already covers a peer recovered in the same apply."""
+    runtime, _, dead = _startup_waiting_for_first_sync(tmp_path)
+    runtime.running = True
+    runtime._runtime_ready_event.set()
+    router = _startable_bot(ROUTER_AGENT_NAME)
+    router.matrix_session_poisoned = dead.matrix_session_poisoned = True
+    install_bots(runtime, {ROUTER_AGENT_NAME: router})
+    recovery = runtime._poisoned_recovery
+
+    async def replace_entity(names: list[str]) -> EntityStartResults:
+        (name,) = names
+        fresh = _startable_bot(name)
+        swap_fleet_bot(runtime, name, fresh)
+        return EntityStartResults(started_bots=[fresh])
+
+    with (
+        patch.object(runtime.fleet, "replace", side_effect=replace_entity) as replace,
+        patch.object(recovery, "setup_rooms_after_retry", new=AsyncMock()) as setup,
+    ):
+        try:
+            recovery.notify(dead)
+            assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=recovery)
+            assert replace.await_count == 2
+            setup.assert_awaited_once_with(ROUTER_AGENT_NAME)
         finally:
             await runtime.stop()

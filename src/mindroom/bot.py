@@ -2392,6 +2392,8 @@ class AgentBot:
                 if task in done:
                     task.result()
         finally:
+            # A poisoned session can exit before the pump acknowledges a batch.
+            self._ingestion_admission_progress.set()
             for task in tasks:
                 if not task.done():
                     task.cancel()
