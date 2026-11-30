@@ -136,7 +136,7 @@ The built-in usage instructions that `daytona`, `gmail`, `google_calendar`, and 
 - [Worker Computer](worker-computer.md) - A visible browser in the agent's worker that the user can watch and control.
 - [Desktop Bridge](desktop.md) - Operate allowlisted apps, read selected folders, and run approved commands on a local computer.
 - [Code Mode](code-mode.md) - Batch and filter tool calls in inline Python in standard or minimal mode.
-- [Minimal Agent Mode](agent-cli.md) - Replace full tool schemas with one Bash tool that uses the agent CLI.
+- [Minimal Agent Mode](agent-cli.md) - Replace full tool schemas with a minimal Bash interface that uses the agent CLI.
 - [Data & Databases](data-and-databases.md) - SQL, databases, Google Docs and Drive files, spreadsheets, tabular analysis, and financial/business datasets.
 - [Web Search](web-search.md) - Search engines and search APIs.
 - [Web Scraping & Browser](web-scraping-and-browser.md) - Crawlers, extractors, browser automation, and page-reading tools.

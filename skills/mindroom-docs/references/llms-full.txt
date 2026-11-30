@@ -9399,7 +9399,7 @@ The built-in usage instructions that `daytona`, `gmail`, `google_calendar`, and 
 - [Worker Computer](https://docs.mindroom.chat/tools/worker-computer/) - A visible browser in the agent's worker that the user can watch and control.
 - [Desktop Bridge](https://docs.mindroom.chat/tools/desktop/) - Operate allowlisted apps, read selected folders, and run approved commands on a local computer.
 - [Code Mode](https://docs.mindroom.chat/tools/code-mode/) - Batch and filter tool calls in inline Python in standard or minimal mode.
-- [Minimal Agent Mode](https://docs.mindroom.chat/tools/agent-cli/) - Replace full tool schemas with one Bash tool that uses the agent CLI.
+- [Minimal Agent Mode](https://docs.mindroom.chat/tools/agent-cli/) - Replace full tool schemas with a minimal Bash interface that uses the agent CLI.
 - [Data & Databases](https://docs.mindroom.chat/tools/data-and-databases/) - SQL, databases, Google Docs and Drive files, spreadsheets, tabular analysis, and financial/business datasets.
 - [Web Search](https://docs.mindroom.chat/tools/web-search/) - Search engines and search APIs.
 - [Web Scraping & Browser](https://docs.mindroom.chat/tools/web-scraping-and-browser/) - Crawlers, extractors, browser automation, and page-reading tools.
@@ -9977,7 +9977,8 @@ The snippet and stdin forms print a non-`None` trailing expression as JSON when 
 The file form does not echo a trailing expression, so use `print()` for the summary.
 Run `mindroom-agent python --help` for usage.
 
-Use `mindroom-agent python` instead of bare `python3` to run in the installed `mindroom-agent` environment with the turn's CLI grant and the SDK helpers already bound.
+Use `mindroom-agent python` to run with MindRoom's installed SDK, the shell's CLI grant, and the helpers already imported.
+Bare `python3` does not pre-import the helpers and may not have the SDK installed.
 
 ### Keep raw results out of model context
 
@@ -10001,11 +10002,13 @@ Tools that may require approval, ask the requester a question, delegate, manage 
 Standard-mode CLI access is unavailable when `run_shell_command` is configured to pause the reply for approval or after the reply has paused for any approval.
 A shell approval handled by a managed background job does not by itself disable CLI access.
 Standard subagents, team members, call agents, silent listening turns, OpenAI-compatible API requests, and local OS-sandboxed shells (`local_sandbox != "off"`) do not get this standard-mode CLI access.
+A [sandboxed named worker](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) (`sandbox=True` or `mount_dir=...`) also receives no CLI grant, so code mode cannot call tools there.
 
-Minimal mode replaces the full prompt and tool schemas with a short prompt and one Bash tool.
+Minimal mode normally replaces the full prompt and tool schemas with a short prompt and one Bash tool.
 Use `!mode <agent> minimal` in a Matrix conversation, `run_subagent(minimal=True)` for an eligible child, or `minimal=True` for a [headless run](https://docs.mindroom.chat/headless/#minimal-mode).
 With CLI access, the agent uses `mindroom-agent`, including `mindroom-agent python`, to discover and call its other tools.
-A sandboxed minimal child (`run_subagent(..., minimal=True, sandbox=True)`) gets a Bash tool but no CLI grant, so it cannot use code mode to call tools.
+A sandboxed minimal child (`run_subagent(..., minimal=True, sandbox=True)`) gets Bash and, when offered, direct `read_tool_output` access for saved tool output.
+It receives no CLI grant and cannot use code mode to call tools.
 See [Minimal Agent Mode](https://docs.mindroom.chat/tools/agent-cli/) for `!mode`, `minimal_instructions`, and the CLI subcommands.
 
 Add `shell` and the toolkits your code will call to the agent's configuration:
@@ -10024,6 +10027,7 @@ See [deployment requirements](https://docs.mindroom.chat/tools/agent-cli/#deploy
 ## Shared Python SDK
 
 Code mode pre-imports its helpers and error types from `mindroom.workflow`; background scripts and durable workflows import the helpers they use explicitly.
+`mindroom-agent python` cannot execute code inside a background script.
 
 | `mindroom.workflow` helper | Code Mode (`mindroom-agent python`) | Background Scripts (`script`) | Durable Workflows (`workflow`) |
 | --- | --- | --- | --- |
@@ -10097,7 +10101,7 @@ With file memory, it also names the workspace-relative `MEMORY.md` and `memory/`
 When the agent may run [named workers](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers), it names [`mindroom-agent workers run`](#run-commands-in-named-workers), because Bash itself takes no `worker`.
 File contents, the role, ordinary instructions, and tool guidance are not in the prompt; the agent reads them through `mindroom-agent context` when it needs them.
 
-`minimal_instructions` (list of strings, default `[]`) is appended to the minimal prompt on every minimal request:
+`minimal_instructions` (list of strings, default `[]`) is appended to the prompt for ordinary minimal requests, but not for authored or sandboxed minimal subagents:
 
 ```yaml
 agents:
@@ -10261,8 +10265,10 @@ A command can submit new `mindroom-agent` calls only while its Bash call is runn
 A command's `timeout` stops the command, not the calls it started: its Bash call returns once they finish, including a call that waits for an approval.
 `calls wait` on earlier receipts works until the response and its background jobs end.
 
-The agent's `max_tool_calls_per_turn` applies to CLI calls separately from direct tool calls, and a call over that budget returns a failed receipt without running.
-One response keeps up to 1024 CLI call receipts and permits up to 64 active CLI operations at once, rejecting new submissions when either limit is reached.
+In standard mode, `max_tool_calls_per_turn` counts CLI tool calls separately from direct tool calls.
+In minimal mode, each Bash call counts against the same budget as the CLI tool calls it makes.
+A CLI tool call over its budget returns a failed receipt without running.
+One response keeps up to 1024 CLI call receipts and permits up to 64 active CLI operations at once, rejecting further tool-call submissions when either limit is reached.
 CLI call receipts do not survive a MindRoom restart.
 A pending approval still resumes after a restart once it is decided, but MindRoom does not rerun the Bash script that requested it; when the approval was for the Bash command itself, the agent is told the command did not run and can issue it again.
 

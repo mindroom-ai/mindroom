@@ -48,7 +48,7 @@ With file memory, it also names the workspace-relative `MEMORY.md` and `memory/`
 When the agent may run [named workers](execution-and-coding.md#named-workers), it names [`mindroom-agent workers run`](#run-commands-in-named-workers), because Bash itself takes no `worker`.
 File contents, the role, ordinary instructions, and tool guidance are not in the prompt; the agent reads them through `mindroom-agent context` when it needs them.
 
-`minimal_instructions` (list of strings, default `[]`) is appended to the minimal prompt on every minimal request:
+`minimal_instructions` (list of strings, default `[]`) is appended to the prompt for ordinary minimal requests, but not for authored or sandboxed minimal subagents:
 
 ```yaml
 agents:
@@ -212,8 +212,10 @@ A command can submit new `mindroom-agent` calls only while its Bash call is runn
 A command's `timeout` stops the command, not the calls it started: its Bash call returns once they finish, including a call that waits for an approval.
 `calls wait` on earlier receipts works until the response and its background jobs end.
 
-The agent's `max_tool_calls_per_turn` applies to CLI calls separately from direct tool calls, and a call over that budget returns a failed receipt without running.
-One response keeps up to 1024 CLI call receipts and permits up to 64 active CLI operations at once, rejecting new submissions when either limit is reached.
+In standard mode, `max_tool_calls_per_turn` counts CLI tool calls separately from direct tool calls.
+In minimal mode, each Bash call counts against the same budget as the CLI tool calls it makes.
+A CLI tool call over its budget returns a failed receipt without running.
+One response keeps up to 1024 CLI call receipts and permits up to 64 active CLI operations at once, rejecting further tool-call submissions when either limit is reached.
 CLI call receipts do not survive a MindRoom restart.
 A pending approval still resumes after a restart once it is decided, but MindRoom does not rerun the Bash script that requested it; when the approval was for the Bash command itself, the agent is told the command did not run and can issue it again.
 

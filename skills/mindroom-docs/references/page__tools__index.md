@@ -132,7 +132,7 @@ The built-in usage instructions that `daytona`, `gmail`, `google_calendar`, and 
 - [Worker Computer](https://docs.mindroom.chat/tools/worker-computer/) - A visible browser in the agent's worker that the user can watch and control.
 - [Desktop Bridge](https://docs.mindroom.chat/tools/desktop/) - Operate allowlisted apps, read selected folders, and run approved commands on a local computer.
 - [Code Mode](https://docs.mindroom.chat/tools/code-mode/) - Batch and filter tool calls in inline Python in standard or minimal mode.
-- [Minimal Agent Mode](https://docs.mindroom.chat/tools/agent-cli/) - Replace full tool schemas with one Bash tool that uses the agent CLI.
+- [Minimal Agent Mode](https://docs.mindroom.chat/tools/agent-cli/) - Replace full tool schemas with a minimal Bash interface that uses the agent CLI.
 - [Data & Databases](https://docs.mindroom.chat/tools/data-and-databases/) - SQL, databases, Google Docs and Drive files, spreadsheets, tabular analysis, and financial/business datasets.
 - [Web Search](https://docs.mindroom.chat/tools/web-search/) - Search engines and search APIs.
 - [Web Scraping & Browser](https://docs.mindroom.chat/tools/web-scraping-and-browser/) - Crawlers, extractors, browser automation, and page-reading tools.
