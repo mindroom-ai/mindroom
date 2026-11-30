@@ -489,6 +489,43 @@ def test_capability_trigger_hides_missing_or_wrong_bearer(
     assert ExternalTriggerStore(trigger_api.runtime_paths).list_records(owner_user_id=_OWNER)
 
 
+@pytest.mark.usefixtures("heartbeat_target")
+@pytest.mark.parametrize("expire_mid_request", [False, True])
+def test_expired_capability_returns_404_without_dispatch(
+    trigger_api: TriggerApiContext,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    expire_mid_request: bool,
+) -> None:
+    """Expiry after the final delivery snapshot is rejected by the post-claim scope check."""
+    token, snapshot = _create_capability_record(trigger_api)
+    record = ExternalTriggerStore(trigger_api.runtime_paths).get_record(snapshot.trigger_id)
+    assert record is not None
+    assert record.expires_at is not None
+    expiry = record.expires_at
+    now = expiry - 1 if expire_mid_request else expiry
+
+    async def owner_joined(*_args: object, **_kwargs: object) -> bool:
+        nonlocal now
+        now = expiry
+        return True
+
+    membership = AsyncMock(side_effect=owner_joined)
+    send = AsyncMock(return_value=DeliveredMatrixEvent(event_id="$unexpected-delivery", content_sent={}))
+    monkeypatch.setattr(trigger_store, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(external_triggers_api, "is_external_trigger_owner_joined_target_room", membership)
+    monkeypatch.setattr(trigger_executor, "send_matrix_message", send)
+    response = trigger_api.client.post(
+        f"/api/triggers/{snapshot.trigger_id}",
+        content=_body(),
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 404
+    assert membership.await_count == int(expire_mid_request)
+    send.assert_not_awaited()
+
+
 def test_capability_trigger_delivers_once_and_consumes_record(
     trigger_api: TriggerApiContext,
     monkeypatch: pytest.MonkeyPatch,
@@ -1430,6 +1467,31 @@ async def test_heartbeat_monitor_preserves_deadline_and_alert_across_restarts(
         assert store.get_record("campground") == expected_record
         assert [call.kwargs["transaction_id"] for call in send.await_args_list] == expected_transaction_ids
         now += 1
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_monitor_prunes_callbacks_only_after_expiry(trigger_api: TriggerApiContext) -> None:
+    """A quiet tick never rewrites the store, but expiry causes durable removal."""
+    config, paths = config_lifecycle.read_app_committed_runtime_config(api_main.app)
+    _, snapshot = _create_capability_record(trigger_api)
+    store = ExternalTriggerStore(paths)
+    record = store.get_record(snapshot.trigger_id)
+    assert record is not None
+    assert record.expires_at is not None
+    monitor = ExternalTriggerHeartbeatMonitor(
+        runtime_paths=paths,
+        api_enabled=True,
+        config_provider=lambda: config,
+        bots=dict,
+        memberships=AgentReplyMembershipIndex(),
+    )
+
+    inode = store.store_path.stat().st_ino
+    assert await monitor._check_once(now=record.expires_at - 1) == 0
+    assert store.store_path.stat().st_ino == inode
+    assert await monitor._check_once(now=record.expires_at) == 0
+    assert store.get_record(record.trigger_id, now=record.created_at) is None
+    assert [item.trigger_id for item in store.list_records()] == ["campground"]
 
 
 @pytest.fixture

@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import os
+import re
 import shlex
+import stat
 from contextlib import suppress
 from typing import TYPE_CHECKING
 
-from mindroom.path_confinement import write_file_within_root
+from mindroom.path_confinement import open_directory_within_root, write_file_within_root
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 _GITIGNORE_CONTENT = "*\n"
+_CALLBACK_SCRIPT_NAME_PATTERN = re.compile(r"^callback_[0-9a-f]{16}\.sh$")
 
 
 def build_callback_script(*, callback_url: str, token: str, label: str) -> str:
@@ -89,3 +94,28 @@ def write_callback_script(workspace_root: Path, callbacks_dir: Path, *, callback
         exclusive=True,
     )
     return workspace_root / script_path
+
+
+def prune_orphaned_callback_scripts(
+    workspace_root: Path,
+    callbacks_dir: Path,
+    *,
+    live_callback_ids: Callable[[], set[str]],
+) -> int:
+    """Remove regular callback scripts that no longer have a live trigger."""
+    removed = 0
+    with suppress(FileNotFoundError), open_directory_within_root(workspace_root, callbacks_dir, create=False) as dir_fd:
+        # Keep listing relative to the pinned descriptor rather than resolving a path again.
+        candidates = [name for name in os.listdir(dir_fd) if _CALLBACK_SCRIPT_NAME_PATTERN.fullmatch(name)]  # noqa: PTH208
+        if not candidates:
+            return 0
+        # Mints register the trigger before writing the script, so read live IDs after listing candidates.
+        live_ids = live_callback_ids()
+        for name in candidates:
+            if name[:-3] in live_ids:
+                continue
+            with suppress(FileNotFoundError):
+                if stat.S_ISREG(os.lstat(name, dir_fd=dir_fd).st_mode):
+                    os.unlink(name, dir_fd=dir_fd)
+                    removed += 1
+    return removed

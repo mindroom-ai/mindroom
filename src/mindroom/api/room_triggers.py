@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import time
 from dataclasses import dataclass
 from functools import partial
 from itertools import batched
@@ -151,10 +152,11 @@ async def _list_trigger_rows(
     room_id: str | None = None,
 ) -> dict[str, list[TriggerRow]]:
     config, runtime_paths = _require_trigger_runtime(request)
+    now = time.time()
     owner_ids = equivalent_requester_ids(user_id, config, runtime_paths)
     event_sources = _event_sources_registry(request)
     reactive_store, matched = await _run_store(
-        partial(_load_trigger_matches, runtime_paths, owner_ids, event_sources, room_id),
+        partial(_load_trigger_matches, runtime_paths, owner_ids, event_sources, room_id, now=now),
     )
 
     if room_id is None:
@@ -194,6 +196,7 @@ async def _list_trigger_rows(
         rid: [
             _build_trigger_row(
                 item,
+                now=now,
                 can_manage=(can_manage := item.record.owner_user_id in owner_ids),
                 joined_target_rooms=joined_targets,
                 checkpoint=checkpoints.get(item.record.trigger_id),
@@ -221,10 +224,12 @@ def _load_trigger_matches(
     owner_ids: set[str],
     event_sources: EventSourceRegistry | None,
     room_id: str | None,
+    *,
+    now: float,
 ) -> tuple[ReactiveTriggerStore, dict[str, list[_MatchedTrigger]]]:
     reactive_store = ReactiveTriggerStore(runtime_paths)
     records: list[TriggerRecord] = [
-        *ExternalTriggerStore(runtime_paths).list_records(),
+        *ExternalTriggerStore(runtime_paths).list_records(now=int(now)),
         *reactive_store.list_triggers(include_disabled=True),
     ]
     matched: dict[str, list[_MatchedTrigger]] = {}
@@ -239,7 +244,14 @@ def _load_trigger_matches(
             if room_id in (None, related_room):
                 matched.setdefault(related_room, []).append(item)
     for items in matched.values():
-        items.sort(key=lambda item: (item.relation != "target", float(item.record.created_at), item.record.trigger_id))
+        items.sort(
+            key=lambda item: (
+                not _effective_enabled_and_reason(item.record, now=now)[0],
+                item.relation != "target",
+                -max(float(item.record.created_at), float(item.record.last_fired_at or 0.0)),
+                item.record.trigger_id,
+            ),
+        )
     return reactive_store, matched
 
 
@@ -263,8 +275,11 @@ async def update_room_trigger(
 ) -> TriggerRow:
     """Enable or disable one trigger belonging to ``room_id``; owner only."""
     config, runtime_paths = _require_trigger_runtime(request)
+    now = time.time()
     matched = await _require_owned_room_trigger(request, runtime_paths, config, room_id, trigger_id, member.user_id)
     record = matched.record
+    if body.enabled and record.expires_at is not None and now >= record.expires_at:
+        raise HTTPException(409, "Expired trigger cannot be re-enabled; extend its expiry first.")
 
     refreshed_tag_present: bool | None = None
     if isinstance(record, ReactiveTriggerRecord) and body.enabled and not record.enabled:
@@ -315,6 +330,7 @@ async def update_room_trigger(
     )
     return _build_trigger_row(
         _MatchedTrigger(updated, matched.relation, matched.target_room_id),
+        now=now,
         can_manage=True,
         joined_target_rooms=set(),
         checkpoint=checkpoint,
@@ -457,9 +473,18 @@ async def _owner_paused_reason(
     return await delivery_pause_reason(registered, ctx, record)
 
 
+def _effective_enabled_and_reason(record: TriggerRecord, *, now: float) -> tuple[bool, str | None]:
+    if not record.enabled:
+        return False, "manual" if isinstance(record, ExternalTriggerRecord) else record.disabled_reason
+    if record.expires_at is not None and now >= record.expires_at:
+        return False, "expired"
+    return True, None
+
+
 def _build_trigger_row(
     matched: _MatchedTrigger,
     *,
+    now: float,
     can_manage: bool,
     joined_target_rooms: Collection[str],
     checkpoint: ScriptCheckCheckpoint | None = None,
@@ -471,19 +496,18 @@ def _build_trigger_row(
     thread_mode = _thread_mode(target)
     target_thread_id = target.thread_id if thread_mode == "thread" else None
 
+    enabled, disabled_reason = _effective_enabled_and_reason(record, now=now)
+    expires_at = None if record.expires_at is None else int(record.expires_at * 1000)
     script_check: ScriptCheckSummary | None = None
     if isinstance(record, ExternalTriggerRecord):
         kind: _TriggerKind = "webhook"
         prompt: str | None = None
-        disabled_reason: str | None = None if record.enabled else "manual"
-        once, expires_at = record.delivery_mode == "single_use", None
+        once = record.delivery_mode == "single_use"
         source_id: str | None = None
     else:
         kind = record.source.source_type
         prompt = None if redacted else record.target.prompt
-        disabled_reason = record.disabled_reason
         once = record.once
-        expires_at = None if record.expires_at is None else int(record.expires_at * 1000)
         if isinstance(record.source, ScriptCheckSourceSpec) and not redacted:
             script_check = ScriptCheckSummary(
                 executing_agent=record.source.agent,
@@ -512,7 +536,7 @@ def _build_trigger_row(
         target_thread_id=None if redacted else target_thread_id,
         thread_mode=thread_mode,
         reopen_on_fire=False if redacted else target.reopen_on_fire,
-        enabled=record.enabled,
+        enabled=enabled,
         disabled_reason=disabled_reason,
         once=once,
         expires_at=expires_at,

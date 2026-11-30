@@ -253,14 +253,18 @@ def test_client_triggers_match_joined_room_lists(tmp_path: Path) -> None:
     h = _Harness(tmp_path)
     h.add_webhook("wh_deploy", room_id="lobby")
     h.add_reactive("tr_same_b", RoomMessageSourceSpec(room_id="#lobby:localhost"), target_room="lobby", created_at=2)
-    h.add_reactive("tr_same_a", RoomMessageSourceSpec(room_id=ROOM_A), target_room="lobby", created_at=2)
+    source = RoomMessageSourceSpec(room_id=ROOM_A)
+    h.add_reactive("tr_same_a", source, target_room="lobby", created_at=2)
+    h.add_reactive("tr_fired", source, created_at=1, last_fired_at=4)
+    h.add_reactive("tr_created", source, created_at=3)
+    h.add_reactive("tr_manual", source, created_at=5, enabled=False, disabled_reason="manual")
     h.add_reactive(
         "tr_watch",
         RoomMessageSourceSpec(room_id="lobby"),
         target_room=ROOM_B,
         thread_id="$thread",
         description="Cross-room triage",
-        created_at=1,
+        created_at=9,
     )
 
     for viewer, joined in ((ALICE, (ROOM_A, ROOM_B, ROOM_C)), (BOB, (ROOM_A, ROOM_B, ROOM_C)), (CAROL, (ROOM_A,))):
@@ -273,12 +277,15 @@ def test_client_triggers_match_joined_room_lists(tmp_path: Path) -> None:
             assert room_resp.status_code == 200
             assert rooms.get(room_id, []) == room_resp.json()["triggers"]
         assert [(row["trigger_id"], row["relation"]) for row in rooms[ROOM_A]] == [
+            ("wh_deploy", "target"),
+            ("tr_fired", "target"),
+            ("tr_created", "target"),
             ("tr_same_a", "target"),
             ("tr_same_b", "target"),
-            ("wh_deploy", "target"),
             ("tr_watch", "watch"),
+            ("tr_manual", "target"),
         ]
-        watch = rooms[ROOM_A][-1]
+        watch = rooms[ROOM_A][-2]
         if viewer == CAROL:
             assert (watch["target_room_id"], watch["target_thread_id"], watch["prompt"], watch["description"]) == (
                 None,
@@ -290,6 +297,42 @@ def test_client_triggers_match_joined_room_lists(tmp_path: Path) -> None:
         else:
             assert watch["target_room_id"] == ROOM_B
             assert [(row["trigger_id"], row["relation"]) for row in rooms[ROOM_B]] == [("tr_watch", "target")]
+
+
+def test_trigger_expiry_projection_and_owner_toggle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Expired callbacks disappear; expired watches remain visible but cannot be enabled."""
+    h = _Harness(tmp_path)
+    callback = h.add_webhook("callback_once", capability_hash=hashlib.sha256(b"example-token").hexdigest())
+    assert callback.expires_at is not None
+    expiry = callback.expires_at
+    now = expiry - 1.0
+    monkeypatch.setattr(room_triggers, "time", SimpleNamespace(time=lambda: now))
+    source = RoomMessageSourceSpec(room_id=ROOM_A)
+    h.add_reactive("tr_expiring", source, created_at=5, expires_at=expiry)
+    h.add_reactive("tr_active", source, created_at=2)
+    for reason in ("manual", "once_consumed", "pr_closed"):
+        h.add_reactive(f"tr_{reason}", source, enabled=False, disabled_reason=reason, expires_at=expiry)
+
+    live_rows = h.req("GET", ROOM_A, ALICE).json()["triggers"]
+    assert live_rows[0]["trigger_id"] == callback.trigger_id
+    assert live_rows[0]["expires_at"] == expiry * 1000
+
+    now = float(expiry)
+    rows = h.req("GET", ROOM_A, ALICE).json()["triggers"]
+    assert [(row["trigger_id"], row["enabled"], row["disabled_reason"]) for row in rows] == [
+        ("tr_active", True, None),
+        ("tr_manual", False, "manual"),
+        ("tr_once_consumed", False, "once_consumed"),
+        ("tr_pr_closed", False, "pr_closed"),
+        ("tr_expiring", False, "expired"),
+    ]
+    disabled = h.req("PATCH", ROOM_A, ALICE, "tr_expiring", {"enabled": False})
+    assert disabled.status_code == 200
+    assert (disabled.json()["enabled"], disabled.json()["disabled_reason"]) == (False, "manual")
+    denied = h.req("PATCH", ROOM_A, ALICE, "tr_expiring", {"enabled": True})
+    assert denied.status_code == 409
+    assert denied.json()["detail"] == "Expired trigger cannot be re-enabled; extend its expiry first."
+    h.wake_reactive.assert_not_called()
 
 
 def test_client_triggers_omit_failed_and_unjoined_memberships(tmp_path: Path) -> None:

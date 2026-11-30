@@ -738,6 +738,7 @@ async def test_unified_list_disable_delete_and_rotate(tmp_path: Path) -> None:
         assert {item["trigger_id"] for item in listed["triggers"]} == {"direct-1", "reactive-1"}
         assert [item["trigger_id"] for item in listed["external_triggers"]] == ["direct-1"]
         assert listed["external_triggers"][0]["trigger_kind"] == "direct"
+        assert listed["external_triggers"][0]["expires_at"] is None
         assert [item["trigger_id"] for item in listed["reactive_triggers"]] == ["reactive-1"]
         assert listed["reactive_triggers"][0]["trigger_kind"] == "reactive"
 

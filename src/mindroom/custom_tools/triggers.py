@@ -740,6 +740,7 @@ class TriggersTools(Toolkit):
             "created_at": record.created_at,
             "updated_at": record.updated_at,
             "last_fired_at": record.last_fired_at,
+            "expires_at": record.expires_at,
             "heartbeat_interval_seconds": record.heartbeat_interval_seconds,
             "last_heartbeat_at": record.last_heartbeat_at,
             "heartbeat_alerted_at": record.heartbeat_alerted_at,
