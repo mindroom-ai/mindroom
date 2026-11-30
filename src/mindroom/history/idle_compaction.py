@@ -6,11 +6,12 @@ import asyncio
 import json
 from dataclasses import dataclass, replace
 from functools import partial
+from itertools import takewhile
 from typing import TYPE_CHECKING
 
 from mindroom.constants import PROMPT_CACHE_IDLE_SECONDS
 from mindroom.history.compaction import compact_scope_history, scope_usage_recorder
-from mindroom.history.native import configure_native_history, native_history_route
+from mindroom.history.native import configure_native_history, native_history_route, with_native_history
 from mindroom.history.replay import estimate_summary_tokens, prompt_visible_history, scope_visible_runs
 from mindroom.history.request_messages import request_layout
 from mindroom.history.runtime import extract_last_static_tokens, scope_fork_from_warm_frame, summary_cap_for_runs
@@ -26,7 +27,7 @@ from mindroom.history.types import owner_scope
 from mindroom.llm.prompt_cache import assess_idle_prompt_cache, prompt_activity_window
 from mindroom.llm.provider import ModelRequest, answering_identity
 from mindroom.model_usage import message_context_tokens
-from mindroom.native_compaction import native_checkpoint_id
+from mindroom.native_compaction import native_checkpoint_id, native_replay
 from mindroom.providers.identity import model_identity
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 
@@ -205,12 +206,24 @@ def _estimated_context_from_usage(
     if (anchor := _latest_usage_anchor(run, model.identity, configured_provider)) is None:
         return None
     answer, reported = anchor
-    for index in range(len(request.messages) - 1, -1, -1):
+    route = request.native_compaction.route if request.native_compaction is not None else None
+    boundary = native_replay(request.messages, route, reset_scope=model.capabilities.replay_reset_scope).boundary
+    for index in range(len(request.messages) - 1, boundary, -1):
         if request.messages[index].id == answer.id:
             # As in RequestSizer, usage measures the input, not the answer and any later replayed messages.
             tail = model.request_tokens(request, start=index) if index else history_tokens
             return reported + tail
     return None
+
+
+def _static_overhead(run: AnyRunRecord, model: ModelProvider, empty_tokens: int) -> int:
+    # The preflight count's non-history part includes the turn it answered. That turn is now part of history.
+    static = extract_last_static_tokens((run,), model.identity)
+    if not static:
+        return 0
+    prefix = takewhile(lambda message: message.role in {"system", "user"}, run.messages)
+    inputs = tuple(message for message in prefix if message.role == "user" and not message.from_history)
+    return max(0, static - (model.request_tokens(ModelRequest(messages=inputs)) - empty_tokens))
 
 
 def _size_candidate(
@@ -226,11 +239,20 @@ def _size_candidate(
     limit, identity = plan.limit_tokens, model.identity
     replay = partial(prompt_visible_history, session, settings)
     layout = partial(request_layout, summary=session.summary)
-    request = ModelRequest(messages=layout(history=replay()))
     empty_tokens = model.request_tokens(ModelRequest(messages=()))
+    static_tokens = _static_overhead(runs[-1], model, empty_tokens)
+    native = configure_native_history(
+        model,
+        plan=plan,
+        history_settings=settings,
+        session=session,
+        allowed=True,
+        runs=runs,
+        static_tokens=static_tokens,
+    )
+    request = with_native_history(ModelRequest(messages=layout(history=replay())), native)
     history = model.request_tokens(request) - empty_tokens
     uncompacted = max(0, history - estimate_summary_tokens(session, model))
-    static_tokens = extract_last_static_tokens(runs, identity)
     # Reported input can count turns or tool calls that bounded replay has since dropped.
     effective = (
         _estimated_context_from_usage(runs[-1], model, configured_provider, request, history)
@@ -256,15 +278,6 @@ def _size_candidate(
         and settings.replays_whole_history
         and can_prune_tool_outputs(model, request, session.runs, allowed=True)
     ):
-        native = configure_native_history(
-            model,
-            plan=plan,
-            history_settings=settings,
-            session=session,
-            allowed=True,
-            runs=runs,
-            static_tokens=static_tokens,
-        )
         pruned = read_scope_state(session).pruned_tool_output_map()
         if native_history_route(native) is None and (ids := select_cold_turn_prune_ids(runs, already_pruned=pruned)):
             marks = {**dict.fromkeys(ids, PRUNED_TOOL_OUTPUT_VERSION), **pruned}

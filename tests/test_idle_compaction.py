@@ -20,7 +20,7 @@ from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.models import IdleCompactionConfig, ModelConfig
-from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY
+from mindroom.constants import AI_RUN_METADATA_KEY, MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.event_journal import EventClass, EventKind, InboundEvent
 from mindroom.history.idle_compaction import assess_conversation_quietness, resolve_idle_prompt_cache_policy
 from mindroom.history.replay import scope_visible_runs
@@ -56,7 +56,7 @@ from tests.conftest import (
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, tool_call, usage
 from tests.fakes.summary_model import summary_model, summary_steps, summary_turn
-from tests.history_helpers import _plugin
+from tests.history_helpers import _plugin, record_native_checkpoint
 from tests.journal_helpers import record_room_history_recovery
 from tests.providers.openai_family_support import responses_adapter
 
@@ -460,16 +460,48 @@ async def test_bounded_replay_ignores_usage_including_history_it_no_longer_sends
     """Do not pay to compact old history that the authored run limit already excludes from the next prompt."""
     case = idle_compaction_env
     case.config.agents["agent"].num_history_runs = 1
-    newest = _run("recent", "New small request")
+    newest = _run("recent", _LARGE[:5000])
     identity = model_identity(case.config.models["default"])
     newest.model, newest.model_provider = identity.id, identity.provider
-    newest.messages[-1].content = _LARGE[:5000]
-    newest.messages[-1].metrics = usage(input_tokens=2500, output_tokens=1250)
+    newest.messages[-1].metrics = usage(input_tokens=4000, output_tokens=10)
+    assert newest.metadata is not None
+    newest.metadata[AI_RUN_METADATA_KEY] = {
+        "prepared_context": {"tokens": 4000},
+        "compaction": {"replay_plan": {"estimated_tokens": 2450}},
+    }
     case.seed(_run("old"), newest)
     await case.sweep()
     assert not case.summary.requests
     assert (entry := case.cursor()) is not None
     assert entry["updated_at"] == _T0 + 1
+
+
+@pytest.mark.asyncio
+async def test_latest_native_checkpoint_sizes_what_replays_not_the_request_it_replaced(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A checkpoint's own high usage must not make the worker summarize a now-small native replay."""
+    case = idle_compaction_env
+    assert case.config.defaults.compaction is not None
+    case.config.defaults.compaction.model = None
+    adapter = responses_adapter(case.paths.storage_root)
+    model_id = adapter.identity.id
+    case.config.models["default"] = ModelConfig(provider="openai", id=model_id, api="responses", context_window=12_000)
+    install_model_providers(monkeypatch, {"default": adapter})
+    run = _run("checkpoint", _LARGE * 2)
+    run.model, run.model_provider = model_id, adapter.identity.provider
+    answer = run.messages[-1]
+    answer.metrics = usage(input_tokens=9000, output_tokens=10)
+    native = adapter.native_compaction_settings(threshold=9600, history_generation="", allow_authored=True)
+    assert native is not None
+    record_native_checkpoint(
+        answer, [{"type": "compaction", "id": "cmp", "encrypted_content": "small-checkpoint"}], native
+    )
+    store = case.seed(run)
+    await case.sweep()
+    assert case.cursor() is not None
+    assert _stored(store).summary is None
 
 
 @pytest.mark.asyncio
