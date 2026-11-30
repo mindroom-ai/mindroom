@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from mindroom.logging_config import get_logger
 from mindroom.matrix.joined_members import read_joined_members
-from mindroom.matrix.room_history_reads import enumerate_room_thread_root_ids
+from mindroom.matrix.room_history_reads import enumerate_room_thread_root_ids, room_thread_mode_from_state_events
 from mindroom.matrix.room_power import user_power_level
 from mindroom.matrix.room_reconciliation import read_room_creators
 from mindroom.matrix.state_failures import StateFailure, state_failure
@@ -162,6 +162,7 @@ class _RoomThreadTagsSnapshot:
 
     tag_state: dict[str, ThreadTagsState]
     observed_thread_root_ids: frozenset[str]
+    room_thread_mode: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -701,6 +702,7 @@ async def _get_room_thread_tags_snapshot(
     return _RoomThreadTagsSnapshot(
         tag_state=tag_state,
         observed_thread_root_ids=frozenset(observed_thread_root_ids),
+        room_thread_mode=room_thread_mode_from_state_events(response.events),
     )
 
 
@@ -1161,7 +1163,8 @@ async def list_tagged_threads(
     normalized_include_tag = normalize_tag_name(include_tag) if include_tag is not None else None
     normalized_exclude_tag = normalize_tag_name(exclude_tag) if exclude_tag is not None else None
 
-    tagged_threads = await _get_room_thread_tags_states(client, room_id)
+    snapshot = await _get_room_thread_tags_snapshot(client, room_id)
+    tagged_threads = snapshot.tag_state
     filtered_tagged_threads = {
         thread_root_id: state
         for thread_root_id, state in tagged_threads.items()
@@ -1186,7 +1189,11 @@ async def list_tagged_threads(
             truncated=False,
         )
 
-    thread_root_ids, truncated = await enumerate_room_thread_root_ids(client, room_id)
+    thread_root_ids, truncated = await enumerate_room_thread_root_ids(
+        client,
+        room_id,
+        include_standalone_roots=snapshot.room_thread_mode != "room",
+    )
     merged_threads: dict[str, ThreadTagsState] = {}
     for thread_root_id in thread_root_ids:
         merged_threads[thread_root_id] = tagged_threads.get(

@@ -19,6 +19,7 @@ import mindroom.tools  # noqa: F401
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
+from mindroom.constants import ROOM_THREAD_MODE_EVENT_TYPE
 from mindroom.custom_tools.attachment_helpers import room_access_allowed
 from mindroom.custom_tools.matrix_room import MatrixRoomTools
 from mindroom.interactive_models import InteractivePrompt, interactive_prompt_content
@@ -1880,6 +1881,68 @@ _ONE_ROOT_EACH = {
     "!shared:localhost": ([_thread_event("$there", ts=2000)], None),
     "!private:localhost": ([_thread_event("$secret", ts=1000)], None),
 }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_membership")
+@pytest.mark.parametrize(
+    ("target", "workflow", "mode"),
+    [(None, "needs_you", "thread"), (None, "all", "room"), ("all", "all", "thread")],
+)
+async def test_workflow_thread_listing_reuses_state_and_masks_cross_room_standalone(
+    target: str | None,
+    workflow: str,
+    mode: str,
+) -> None:
+    """Read state once per shared room, gate standalone roots, and never preview cross-room ciphertext."""
+    ctx = _all_rooms_context()
+    client = ctx.client
+    client.access_token = "test-token"  # noqa: S105
+    client.olm = MagicMock()
+    client.room_get_state.side_effect = lambda room_id: nio.RoomGetStateResponse(
+        room_id=room_id,
+        events=[{"type": ROOM_THREAD_MODE_EVENT_TYPE, "state_key": "", "content": {"mode": mode}}],
+    )
+    native = {**_thread_event("$native", reply_count=1).source, "room_id": ctx.room_id}
+    here = _thread_event("$alert", body="An unresolved alert", ts=2000).source
+    there = {
+        **_thread_event("$encrypted", ts=3000).source,
+        "type": "m.room.encrypted",
+        "content": {
+            "algorithm": "m.megolm.v1.aes-sha2",
+            "sender_key": "test-key",
+            "device_id": "TEST",
+            "session_id": "test-session",
+            "ciphertext": "test-ciphertext",
+        },
+    }
+    client.decrypt_event = MagicMock(return_value=_thread_event("$encrypted", body="PRIVATE", ts=3000))
+
+    async def send(response_class: type, _method: str, path: str, response_data: tuple[str]) -> object:
+        (room_id,) = response_data
+        assert room_id in {ctx.room_id, "!shared:localhost"}
+        if "/messages?" in path:
+            assert mode == "thread"
+            wire = {"chunk": [here if room_id == ctx.room_id else there], "start": "head"}
+        else:
+            wire = {"chunk": [native] if room_id == ctx.room_id else []}
+        return response_class.from_dict(wire, room_id)
+
+    client._send = AsyncMock(side_effect=send)
+    with tool_runtime_context(ctx), patch(_APPROVAL_STORE, return_value=None):
+        payload = json.loads(await MatrixRoomTools().matrix_room(action="threads", room_id=target, workflow=workflow))
+
+    expected = [("$native", "Thread root")]
+    if mode == "thread":
+        expected.insert(0, ("$alert", "An unresolved alert"))
+    if target == "all":
+        expected.insert(0, ("$encrypted", "[encrypted]"))
+    assert payload["status"] == "ok"
+    assert [(row["thread_id"], row["body_preview"]) for row in payload["threads"]] == expected
+    assert all(row["why"] == "your_turn" for row in payload["threads"])
+    wanted_rooms = [ctx.room_id, "!shared:localhost"] if target == "all" else [ctx.room_id]
+    assert sorted(call.args[0] for call in client.room_get_state.await_args_list) == sorted(wanted_rooms)
+    client.room_get_state_event.assert_not_awaited()
 
 
 @pytest.mark.asyncio

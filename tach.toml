@@ -7292,6 +7292,7 @@ visibility = [
     "mindroom.inbound_turn_normalizer",
     "mindroom.listening.service",
     "mindroom.matrix.conversation_reads",
+    "mindroom.matrix.room_history_reads",
     "mindroom.reply_turn.enrichment",
     "mindroom.room_activity.note",
     "mindroom.routing",
@@ -7338,7 +7339,10 @@ depends_on = []
 path = "mindroom.matrix.room_history_reads"
 depends_on = [
     "mindroom.constants",
+    "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.event_info",
+    "mindroom.matrix.state_failures",
+    "mindroom.matrix_identifiers",
     "mindroom.tool_system.events",
     "mindroom.logging_config",
 ]
@@ -10744,6 +10748,7 @@ expose = [
     "get_room_threads_page",
     "missing_outbox_delivery_copy_indices_via_room_messages",
     "recent_thread_reply_sources",
+    "room_thread_mode_from_state_events",
 ]
 from = ["mindroom.matrix.room_history_reads"]
 
@@ -15446,6 +15451,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.matrix.room_thread_mode"
 depends_on = [
+    "mindroom.constants",
     "mindroom.matrix.room_membership",
     "mindroom.entity_resolution",
     "mindroom.room_settings",

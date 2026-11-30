@@ -16,7 +16,7 @@ import aiohttp
 import nio
 
 from mindroom.call_transcripts.service import iso_time
-from mindroom.constants import CALL_TRANSCRIPT_CONTENT_KEY, SKIP_MENTIONS_KEY
+from mindroom.constants import CALL_CONTENT_KEY, CALL_TRANSCRIPT_CONTENT_KEY, SKIP_MENTIONS_KEY
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import build_edit_event_content, send_message_result
 from mindroom.matrix.message_builder import build_message_content
@@ -30,7 +30,6 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 # The row names its call in its content, and so does the transcript message.
-_CALL_CONTENT_KEY = "io.mindroom.call"
 _CALL_NOTES_CONTENT_KEY = "io.mindroom.call_notes"
 _ROW_BODY = "Call started"
 # What reading or sending through the client can raise: a network failure, a stopped client, an unreadable answer.
@@ -261,7 +260,7 @@ class CallRoom:
 
 def _row_content(body: str, call: dict[str, object]) -> dict[str, Any]:
     """Return a row's content: a notice naming its call that starts no agent reply and mentions nobody."""
-    return {"msgtype": "m.notice", "body": body, _CALL_CONTENT_KEY: call, "m.mentions": {}, SKIP_MENTIONS_KEY: True}
+    return {"msgtype": "m.notice", "body": body, CALL_CONTENT_KEY: call, "m.mentions": {}, SKIP_MENTIONS_KEY: True}
 
 
 def _retrieve_failure(read: asyncio.Future[_RoomState | None]) -> None:

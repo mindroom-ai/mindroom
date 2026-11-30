@@ -32,6 +32,7 @@ from mindroom.matrix.room_history_reads import (
     RoomThreadsPageError,
     get_room_threads_page,
     recent_thread_reply_sources,
+    room_thread_mode_from_state_events,
 )
 from mindroom.requester_identity import equivalent_requester_ids
 from mindroom.thread_summary.state import current_thread_summary
@@ -45,6 +46,21 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 logger = get_logger(__name__)
+
+
+async def _fetch_room_state(client: nio.AsyncClient, room_id: str) -> nio.RoomGetStateResponse:
+    """Read room state once for the listing and its workflow labels."""
+    try:
+        state = await client.room_get_state(room_id)
+    except (ClientError, TimeoutError) as exc:
+        raise RoomThreadsPageError(response=f"{type(exc).__name__}: {exc}") from exc
+    if not isinstance(state, nio.RoomGetStateResponse):
+        raise RoomThreadsPageError(
+            response=f"Failed to fetch room state: {state}",
+            errcode=getattr(state, "status_code", None),
+            retry_after_ms=getattr(state, "retry_after_ms", None),
+        )
+    return state
 
 
 class MatrixRoomTools(Toolkit):
@@ -294,21 +310,13 @@ class MatrixRoomTools(Toolkit):
         room_id: str,
         thread_roots: list[nio.Event],
         identities: tuple[int, frozenset[str], set[str]] | None,
+        *,
+        state: nio.RoomGetStateResponse | None,
     ) -> dict[str, dict[str, object]] | None:
         """Label each root from one room-state read, the bots' running replies and the approval journal."""
-        if identities is None:
+        if identities is None or state is None:
             return None
         now, bot_ids, requester_ids = identities
-        try:
-            state = await context.client.room_get_state(room_id)
-        except (ClientError, TimeoutError) as exc:
-            raise RoomThreadsPageError(response=f"{type(exc).__name__}: {exc}") from exc
-        if not isinstance(state, nio.RoomGetStateResponse):
-            raise RoomThreadsPageError(
-                response=f"Failed to fetch room state: {state}",
-                errcode=getattr(state, "status_code", None),
-                retry_after_ms=getattr(state, "retry_after_ms", None),
-            )
         facts = room_thread_facts(room_id, state, context.runtime_paths, bot_ids, now)
         bots = context.orchestrator.agent_bots.values() if context.orchestrator is not None else ()
         replying = set[str | None]().union(*(bot.active_thread_ids_for_room(room_id) for bot in bots))
@@ -499,14 +507,21 @@ class MatrixRoomTools(Toolkit):
         workflow: str | None,
     ) -> str:
         try:
+            state = await _fetch_room_state(context.client, room_id) if workflow is not None else None
+            options = (
+                {}
+                if state is None
+                else {"include_standalone_roots": room_thread_mode_from_state_events(state.events) != "room"}
+            )
             thread_roots, next_token = await get_room_threads_page(
                 context.client,
                 room_id,
                 limit=limit,
                 page_token=page_token,
+                **options,
             )
             identities = None if workflow is None else self._labelling_identities(context)
-            labels = await self._thread_labels(context, room_id, thread_roots, identities)
+            labels = await self._thread_labels(context, room_id, thread_roots, identities, state=state)
         except RoomThreadsPageError as exc:
             error_payload: dict[str, object] = {
                 "action": "threads",
@@ -552,8 +567,17 @@ class MatrixRoomTools(Toolkit):
             """Return a shared room's rows, whether it has older threads, and why reading it failed."""
             async with reads:
                 try:
-                    roots, next_token = await get_room_threads_page(context.client, room_id, limit=limit)
-                    labels = await self._thread_labels(context, room_id, roots, identities)
+                    state = await _fetch_room_state(context.client, room_id) if workflow is not None else None
+                    if state is None:
+                        roots, next_token = await get_room_threads_page(context.client, room_id, limit=limit)
+                    else:
+                        roots, next_token = await get_room_threads_page(
+                            context.client,
+                            room_id,
+                            limit=limit,
+                            include_standalone_roots=room_thread_mode_from_state_events(state.events) != "room",
+                        )
+                    labels = await self._thread_labels(context, room_id, roots, identities, state=state)
                 except Exception as exc:  # One unreadable room must not hide the others.
                     logger.warning("matrix_room_threads_room_unreadable", room_id=room_id, exc_info=True)
                     return [], False, exc
@@ -722,7 +746,7 @@ class MatrixRoomTools(Toolkit):
         - room_info: Room metadata + current thread_id, reply_to_event_id, requester_id, agent_name.
         - members: Joined members with display names and power levels.
         - agents: Agents/teams available to this requester (name, matrix_user_id, description, thread_mode). Message via `matrix_message(action="send", recipient=name, message="...")` (separate from `run_subagent` allowlist).
-        - threads: Paginated thread roots (`limit` default 20/max 50, `page_token` from `next_token`). `include_summaries=True` adds `summary`/`summary_pinned` (omitted when full history is unavailable; reads every thread—use only when needed). `workflow` labels rows (`needs_you`/`working`/`later`/`done`) and filters by `needs_you`, `working`, `later`, or `all` (use `workflow="all"` to include `done`): `needs_you` has `why` = `approval`|`question` (waiting on the requester; lead with these) or `your_turn` (idle: the requester's move, not yours); `later` has `back_at` (ms when known). Approximate: single runtime; filtered pages may be shorter than `limit`. `room_id="all"` spans all shared rooms (one page/room; pair with `workflow="needs_you"` for "what needs me?").
+        - threads: Paginated thread roots, including reply-less roots in thread-mode rooms (`limit` default 20/max 50, `page_token` from `next_token`). `include_summaries=True` adds `summary`/`summary_pinned` (omitted when full history is unavailable; reads every thread—use only when needed). `workflow` labels rows (`needs_you`/`working`/`later`/`done`) and filters by `needs_you`, `working`, `later`, or `all` (use `workflow="all"` to include `done`): `needs_you` has `why` = `approval`|`question` (waiting on the requester; lead with these) or `your_turn` (idle: the requester's move, not yours); `later` has `back_at` (ms when known). Approximate: single runtime; filtered pages may be shorter than `limit`. `room_id="all"` spans all shared rooms (one page/room; pair with `workflow="needs_you"` for "what needs me?").
         - state: Without `event_type`, summary of all state events (`m.room.member` elided); `event_type` alone lists all events of that type with full `content`; `event_type` + `state_key` (including `""`) fetches one specific state event.
         """
         if isinstance(context := tool_context_or_error(self._payload, "Matrix room"), str):

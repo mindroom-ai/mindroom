@@ -16,6 +16,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from structlog.testing import capture_logs
 
+from mindroom.constants import ROOM_THREAD_MODE_EVENT_TYPE
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.room_history_reads import (
     _MAX_THREAD_ENUMERATION_PAGES,
@@ -1566,6 +1567,46 @@ async def test_list_tagged_threads_include_untagged_filters_tagged_state_only_th
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["thread", "room"])
+async def test_list_unresolved_standalone_alerts_uses_room_state_once(mode: str) -> None:
+    """Thread-mode rooms synthesize alerts; room-mode rooms keep native roots and explicit tags only."""
+    client = AsyncMock(access_token="test-token")  # noqa: S106
+    room_id = "!room:localhost"
+    client.room_get_state.return_value = _thread_tags_room_state_response(
+        {"type": ROOM_THREAD_MODE_EVENT_TYPE, "state_key": "", "content": {"mode": mode}},
+        _thread_tag_state_event("$resolved", "resolved"),
+        _thread_tag_state_event("$tagged", "blocked"),
+    )
+
+    def root(event_id: str, ts: int) -> dict[str, object]:
+        return {
+            "event_id": event_id,
+            "origin_server_ts": ts,
+            "sender": "@user:localhost",
+            "room_id": room_id,
+            "type": "m.room.message",
+            "content": {"msgtype": "m.text", "body": "Alert"},
+        }
+
+    async def send(response_class: type, _method: str, path: str, response_data: tuple[str]) -> object:
+        if urlparse(path).path.endswith("/messages"):
+            assert mode == "thread"
+            wire = {"chunk": [root("$standalone", 3), root("$resolved", 2)], "start": "head"}
+        else:
+            wire = {"chunk": [root("$native", 1)]}
+        return response_class.from_dict(wire, *response_data)
+
+    client._send.side_effect = send
+    listing = await list_tagged_threads(client, room_id, include_untagged=True, exclude_tag="resolved")
+
+    assert list(listing.tag_state) == (["$standalone"] if mode == "thread" else []) + ["$native", "$tagged"]
+    assert not listing.truncated
+    assert set(listing.tag_state["$tagged"].tags) == {"blocked"}
+    client.room_get_state.assert_awaited_once_with(room_id)
+    client.room_get_state_event.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_enumerate_room_thread_root_ids_reads_ids_without_building_events() -> None:
     """Enumeration takes each /threads page's root IDs without parsing a root, and fails on a page nio's schema refuses.
 
@@ -1598,7 +1639,12 @@ async def test_enumerate_room_thread_root_ids_reads_ids_without_building_events(
 
     assert thread_root_ids == [root["event_id"] for root in roots]
     assert truncated is False
-    events, page_token = await get_room_threads_page(client, "!room:localhost", limit=100)
+    events, page_token = await get_room_threads_page(
+        client,
+        "!room:localhost",
+        limit=100,
+        include_standalone_roots=False,
+    )
     assert [event.event_id for event in events] == thread_root_ids[:2]
     assert page_token == "A"  # noqa: S105
     pages["A"] = {"chunk": [{**roots[2], "origin_server_ts": "yesterday"}]}
@@ -1615,9 +1661,9 @@ async def test_enumerate_room_thread_root_ids_fetches_all_pages() -> None:
         _ROOT_IDS_PAGE,
         new=AsyncMock(
             side_effect=[
-                (["$thread-one:localhost"], "A"),
-                (["$thread-two:localhost"], "B"),
-                (["$thread-three:localhost"], None),
+                ([("$thread-one:localhost", 0)], "A"),
+                ([("$thread-two:localhost", 0)], "B"),
+                ([("$thread-three:localhost", 0)], None),
             ],
         ),
     ) as mock_get_page:
@@ -1639,7 +1685,7 @@ async def test_enumerate_room_thread_root_ids_skips_blank_event_ids() -> None:
         _ROOT_IDS_PAGE,
         new=AsyncMock(
             return_value=(
-                ["", "$root:localhost"],
+                [("", 0), ("$root:localhost", 0)],
                 None,
             ),
         ),
@@ -1660,7 +1706,7 @@ async def test_enumerate_room_thread_root_ids_truncates_empty_page_with_next_tok
         new=AsyncMock(
             side_effect=[
                 ([], "next_token_1"),
-                (["$root_A", "$root_B"], None),
+                ([("$root_A", 0), ("$root_B", 0)], None),
             ],
         ),
     ) as mock_get_page:
@@ -1681,8 +1727,8 @@ async def test_enumerate_room_thread_root_ids_exact_cap_on_final_page_is_not_tru
         _ROOT_IDS_PAGE,
         new=AsyncMock(
             side_effect=[
-                (["$thread-one:localhost", "$thread-two:localhost"], "A"),
-                (["$thread-three:localhost", "$thread-four:localhost"], None),
+                ([("$thread-one:localhost", 0), ("$thread-two:localhost", 0)], "A"),
+                ([("$thread-three:localhost", 0), ("$thread-four:localhost", 0)], None),
             ],
         ),
     ):
@@ -1708,7 +1754,7 @@ async def test_enumerate_room_thread_root_ids_truncates_at_cap() -> None:
     client = AsyncMock()
     pages = []
     for page_index in range(25):
-        roots = [f"$thread-{page_index * 100 + root_index}:localhost" for root_index in range(100)]
+        roots = [(f"$thread-{page_index * 100 + root_index}:localhost", 0) for root_index in range(100)]
         pages.append((roots, f"token-{page_index}"))
 
     with patch(
@@ -1733,8 +1779,8 @@ async def test_enumerate_room_thread_root_ids_repeated_token_guard_truncates() -
         _ROOT_IDS_PAGE,
         new=AsyncMock(
             side_effect=[
-                (["$thread-one:localhost"], "A"),
-                (["$thread-two:localhost"], "A"),
+                ([("$thread-one:localhost", 0)], "A"),
+                ([("$thread-two:localhost", 0)], "A"),
             ],
         ),
     ):
@@ -1753,8 +1799,8 @@ async def test_enumerate_room_thread_root_ids_zero_new_roots_guard_truncates() -
         _ROOT_IDS_PAGE,
         new=AsyncMock(
             side_effect=[
-                (["$thread-one:localhost"], "A"),
-                (["$thread-one:localhost"], "B"),
+                ([("$thread-one:localhost", 0)], "A"),
+                ([("$thread-one:localhost", 0)], "B"),
             ],
         ),
     ):
@@ -1773,8 +1819,8 @@ async def test_enumerate_room_thread_root_ids_duplicate_final_page_completes() -
         _ROOT_IDS_PAGE,
         new=AsyncMock(
             side_effect=[
-                (["$thread-one:localhost", "$thread-two:localhost"], "A"),
-                (["$thread-one:localhost", "$thread-two:localhost"], None),
+                ([("$thread-one:localhost", 0), ("$thread-two:localhost", 0)], "A"),
+                ([("$thread-one:localhost", 0), ("$thread-two:localhost", 0)], None),
             ],
         ),
     ):
@@ -1801,7 +1847,9 @@ async def test_enumerate_room_thread_root_ids_cap_below_one_truncates_without_fe
 async def test_enumerate_room_thread_root_ids_truncates_at_page_cap() -> None:
     """Room thread enumeration should stop at the page cap while more pages remain."""
     client = AsyncMock()
-    pages = [([f"$thread-{index}:localhost"], f"token-{index}") for index in range(_MAX_THREAD_ENUMERATION_PAGES + 1)]
+    pages = [
+        ([(f"$thread-{index}:localhost", 0)], f"token-{index}") for index in range(_MAX_THREAD_ENUMERATION_PAGES + 1)
+    ]
 
     with patch(
         _ROOT_IDS_PAGE,
@@ -2204,7 +2252,7 @@ async def test_enumerate_room_thread_root_ids_roots_past_the_cap_on_the_final_pa
     with patch(
         _ROOT_IDS_PAGE,
         new=AsyncMock(
-            return_value=([f"$thread-{index}:localhost" for index in range(3)], None),
+            return_value=([(f"$thread-{index}:localhost", 0) for index in range(3)], None),
         ),
     ):
         thread_root_ids, truncated = await enumerate_room_thread_root_ids(
