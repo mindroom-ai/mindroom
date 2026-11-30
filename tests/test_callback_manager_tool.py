@@ -9,13 +9,16 @@ import re
 import shutil
 import stat
 import subprocess
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
 
 import pytest
 
+from mindroom.callbacks import script as callback_script
 from mindroom.callbacks.script import prune_orphaned_callback_scripts
 from mindroom.config.main import Config
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
@@ -409,6 +412,24 @@ def test_pruning_lists_candidates_before_reading_live_ids(tmp_path: Path) -> Non
 
     assert prune_orphaned_callback_scripts(tmp_path, Path(), live_callback_ids=live_ids) == 1
     assert concurrent_script.is_file()
+
+
+def test_pruning_caps_examined_entries_before_filtering(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Even non-matching filenames count toward the scan limit."""
+    within_limit = tmp_path / "callback_1111111111111111.sh"
+    beyond_limit = tmp_path / "callback_2222222222222222.sh"
+    names = ("notes.txt", within_limit.name, "scratch.txt", beyond_limit.name)
+    for name in names:
+        (tmp_path / name).touch()
+    entries = (SimpleNamespace(name=name) for name in names)
+
+    monkeypatch.setattr(callback_script, "_MAX_SCANNED_CALLBACK_ENTRIES", 3)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", lambda _fd: nullcontext(entries))
+        assert prune_orphaned_callback_scripts(tmp_path, Path(), live_callback_ids=set) == 1
+
+    assert next(entries).name == beyond_limit.name
+    assert beyond_limit.is_file()
 
 
 def test_pruning_continues_after_an_orphan_cannot_be_removed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

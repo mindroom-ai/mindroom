@@ -23661,7 +23661,7 @@ They stop counting toward `triggers.max_triggers_per_owner` as soon as they expi
 
 ### Tool Result
 
-`mint_callback(label)` returns a script path and an instruction like this:
+`mint_callback(label)` returns the `script_path`, its expiry time (`expires_at`, in Unix seconds), and an instruction like this:
 
 ```text
 When finished, run: bash /path/to/callback_0123456789abcdef.sh "<short result summary>"
@@ -23672,7 +23672,7 @@ The [Docker Compose `static_runner` sandbox](https://docs.mindroom.chat/deployme
 The script needs only Bash and curl.
 It posts the summary to the room and thread where the callback was minted, which wakes the agent.
 After a successful delivery the callback is used up and the script deletes itself; if delivery fails, the script remains so it can be run again.
-Minting a new callback also cleans up leftover scripts in the same workspace for callbacks that are no longer usable.
+Minting a new callback also tries to clean up leftover scripts in the same workspace for callbacks that are no longer usable.
 Legacy callbacks minted before expiry was supported have no `expires_at`; if unused, delete them manually with `triggers_write(action="delete", trigger_id=...)`.
 
 ### Network Access

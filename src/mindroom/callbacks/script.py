@@ -7,6 +7,7 @@ import re
 import shlex
 import stat
 from contextlib import suppress
+from itertools import islice
 from typing import TYPE_CHECKING
 
 from mindroom.path_confinement import open_directory_within_root, write_file_within_root
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 _GITIGNORE_CONTENT = "*\n"
+_MAX_SCANNED_CALLBACK_ENTRIES = 1024
 _CALLBACK_SCRIPT_NAME_PATTERN = re.compile(r"^callback_[0-9a-f]{16}\.sh$")
 
 
@@ -105,8 +107,13 @@ def prune_orphaned_callback_scripts(
     """Remove regular callback scripts that no longer have a live trigger."""
     removed = 0
     with suppress(FileNotFoundError), open_directory_within_root(workspace_root, callbacks_dir, create=False) as dir_fd:
-        # Keep listing relative to the pinned descriptor rather than resolving a path again.
-        candidates = [name for name in os.listdir(dir_fd) if _CALLBACK_SCRIPT_NAME_PATTERN.fullmatch(name)]  # noqa: PTH208
+        # Count all examined entries, not just matching scripts, in this worker-controlled directory.
+        with os.scandir(dir_fd) as entries:
+            candidates = [
+                entry.name
+                for entry in islice(entries, _MAX_SCANNED_CALLBACK_ENTRIES)
+                if _CALLBACK_SCRIPT_NAME_PATTERN.fullmatch(entry.name)
+            ]
         if not candidates:
             return 0
         # Mints register the trigger before writing the script, so read live IDs after listing candidates.
