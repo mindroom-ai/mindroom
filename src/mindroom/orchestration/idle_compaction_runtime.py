@@ -546,7 +546,7 @@ class _IdleCompactionWorker:
                     for cursor in sessions.values():
                         if not cursor["failures"]:
                             cursor["retry_at"] = 0
-            if (enabled or previous) and (reload or entities != previous):
+            if entities and (reload or entities != previous):
                 await self._persist({**self._state, "entities": entities})
         return bool(enabled)
 
