@@ -181,6 +181,11 @@ def normalize_ed25519_public_key(value: str) -> tuple[str, bytes]:
     return base64.b64encode(public_key_bytes).decode("ascii"), public_key_bytes
 
 
+_IGNORE_UNMATCHED_DESCRIPTION = (
+    "Answer authenticated deliveries outside this source's allowlists with 202 instead of an error"
+)
+
+
 class GitHubEventSourceConfig(BaseModel):
     """Shared GitHub webhook event source configuration."""
 
@@ -215,9 +220,7 @@ class GitHubEventSourceConfig(BaseModel):
     )
     ignore_unmatched: bool = Field(
         default=False,
-        description=(
-            "Acknowledge signed deliveries without an allowed repository or event type with 202 instead of an error"
-        ),
+        description=_IGNORE_UNMATCHED_DESCRIPTION,
     )
 
     @field_validator("secret_env")
@@ -292,6 +295,10 @@ class Ed25519EventSourceConfig(BaseModel):
         le=262144,
         description="Maximum accepted request body size in bytes",
     )
+    ignore_unmatched: bool = Field(
+        default=False,
+        description=_IGNORE_UNMATCHED_DESCRIPTION,
+    )
 
     @field_validator("public_key")
     @classmethod
@@ -358,6 +365,10 @@ class HmacEventSourceConfig(BaseModel):
         ge=1024,
         le=1048576,
         description="Maximum accepted webhook body size in bytes",
+    )
+    ignore_unmatched: bool = Field(
+        default=False,
+        description=_IGNORE_UNMATCHED_DESCRIPTION,
     )
 
     @field_validator("secret_env")

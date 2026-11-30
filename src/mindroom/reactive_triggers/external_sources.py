@@ -41,7 +41,7 @@ _MAX_GITHUB_DELIVERY_BYTES = 256
 _MAX_TITLE_CHARS = 500
 _MAX_SUMMARY_CHARS = 2000
 
-GitHubIgnoredReason = Literal["repository_missing", "repository_not_allowed", "event_not_allowed"]
+EventSourceIgnoredReason = Literal["repository_missing", "repository_not_allowed", "event_not_allowed"]
 
 
 class ExternalSourceAuthError(RuntimeError):
@@ -69,11 +69,11 @@ class ExternalSourceUnavailableError(RuntimeError):
 
 
 class ExternalSourceIgnoredError(RuntimeError):
-    """Raised when a verified GitHub delivery is out of scope for a source with ``ignore_unmatched`` (HTTP 202)."""
+    """Raised when an authenticated delivery is out of scope for a source with ``ignore_unmatched`` (HTTP 202)."""
 
-    def __init__(self, reason: GitHubIgnoredReason, *, event_id: str) -> None:
+    def __init__(self, reason: EventSourceIgnoredReason, *, event_id: str) -> None:
         super().__init__(reason)
-        self.reason: GitHubIgnoredReason = reason
+        self.reason: EventSourceIgnoredReason = reason
         self.event_id = event_id
 
 
@@ -207,11 +207,11 @@ def verify_and_normalize_github_webhook(
 
     if gh_event not in source.allowed_events:
         msg = "GitHub event type is not allowed for this event source"
-        raise _out_of_scope_github_error(
+        raise _out_of_scope_error(
             ExternalSourceBadRequestError(msg),
             reason="event_not_allowed",
             source=source,
-            delivery_id=delivery_id,
+            event_id=delivery_id,
         )
 
     kind, data, title, summary = _normalize_github_payload(gh_event, repo, payload)
@@ -285,15 +285,21 @@ def verify_and_normalize_ed25519_event(
         msg = "Invalid event source payload"
         raise ExternalSourceBadRequestError(msg, status_code=422)
 
+    event_id = payload.event_id or signature_headers.nonce
     if source.allowed_kinds and payload.kind not in source.allowed_kinds:
         msg = "Event kind is not allowed for this event source"
-        raise ExternalSourceBadRequestError(msg, status_code=422)
+        raise _out_of_scope_error(
+            ExternalSourceBadRequestError(msg, status_code=422),
+            reason="event_not_allowed",
+            source=source,
+            event_id=event_id,
+        )
 
     return TriggerEvent(
         source_type="external_event",
         source_id=source_id,
         kind=payload.kind,
-        event_id=payload.event_id or signature_headers.nonce,
+        event_id=event_id,
         timestamp=current_time,
         title=payload.title,
         text=payload.message,
@@ -340,14 +346,19 @@ def verify_and_normalize_hmac_webhook(
             raise ExternalSourceBadRequestError(msg)
         resolved_kind = raw_kind.strip()
 
-    if source.allowed_kinds and resolved_kind not in source.allowed_kinds:
-        msg = "Event kind is not allowed for this event source"
-        raise ExternalSourceBadRequestError(msg)
-
     event_id = _resolve_hmac_event_id(normalized_headers, source=source, payload=payload, body=body)
     if len(event_id.encode("utf-8")) > _MAX_GITHUB_DELIVERY_BYTES:
         msg = "Event ID exceeds maximum length"
         raise ExternalSourceBadRequestError(msg)
+
+    if source.allowed_kinds and resolved_kind not in source.allowed_kinds:
+        msg = "Event kind is not allowed for this event source"
+        raise _out_of_scope_error(
+            ExternalSourceBadRequestError(msg),
+            reason="event_not_allowed",
+            source=source,
+            event_id=event_id,
+        )
 
     return TriggerEvent(
         source_type="external_event",
@@ -476,11 +487,11 @@ def _extract_allowed_github_repo(
     repo = _optional_str(repository.get("full_name"))
     if repo is None:
         msg = "Missing repository.full_name in GitHub webhook payload"
-        raise _out_of_scope_github_error(
+        raise _out_of_scope_error(
             ExternalSourceBadRequestError(msg),
             reason="repository_missing",
             source=source,
-            delivery_id=delivery_id,
+            event_id=delivery_id,
         )
     repo_lower = repo.lower()
     canonical_repo = next(
@@ -489,24 +500,24 @@ def _extract_allowed_github_repo(
     )
     if canonical_repo is None:
         msg = "Repository is not allowed for this event source"
-        raise _out_of_scope_github_error(
+        raise _out_of_scope_error(
             ExternalSourceForbiddenError(msg),
             reason="repository_not_allowed",
             source=source,
-            delivery_id=delivery_id,
+            event_id=delivery_id,
         )
     return canonical_repo
 
 
-def _out_of_scope_github_error(
+def _out_of_scope_error(
     error: ExternalSourceBadRequestError | ExternalSourceForbiddenError,
     *,
-    reason: GitHubIgnoredReason,
-    source: GitHubEventSourceConfig,
-    delivery_id: str,
+    reason: EventSourceIgnoredReason,
+    source: ExternalEventSourceConfig,
+    event_id: str,
 ) -> ExternalSourceBadRequestError | ExternalSourceForbiddenError | ExternalSourceIgnoredError:
     if source.ignore_unmatched:
-        return ExternalSourceIgnoredError(reason, event_id=delivery_id)
+        return ExternalSourceIgnoredError(reason, event_id=event_id)
     return error
 
 

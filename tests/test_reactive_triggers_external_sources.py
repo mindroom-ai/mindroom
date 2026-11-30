@@ -2097,3 +2097,240 @@ def test_hmac_event_source_api_fanout_dedupe_and_access_recheck(tmp_path: Path) 
         )
         == "source_grant_revoked"
     )
+
+
+_ALERT_SECRET_ENV = "ALERT_HMAC_SECRET"  # noqa: S105 - env var name, not a secret
+_ALERT_SECRET = "alert-hmac-secret"  # noqa: S105 - test fixture secret
+
+
+def _setup_hmac_ignore_unmatched_api(
+    tmp_path: Path,
+    *,
+    ignore_unmatched: bool,
+    woke: list[bool],
+) -> ReactiveTriggerStore:
+    runtime_paths, _ = _setup_event_source_api(
+        tmp_path,
+        event_sources={
+            "alerts": {
+                "kind": "hmac",
+                "secret_env": _ALERT_SECRET_ENV,
+                "allowed_kinds": ["page.triggered"],
+                "subscribers": [_ALICE],
+                "max_body_bytes": 4096,
+                "ignore_unmatched": ignore_unmatched,
+            },
+        },
+        env={_ALERT_SECRET_ENV: _ALERT_SECRET},
+        on_reactive_event=lambda: woke.append(True),
+    )
+    store = ReactiveTriggerStore(runtime_paths)
+    store.create_trigger(_make_external_rule(trigger_id="hmac_page", source_id="alerts", kind="page.triggered"))
+    return store
+
+
+@pytest.mark.parametrize("ignore_unmatched", [True, False])
+def test_event_sources_endpoint_hmac_ignore_unmatched_acknowledges_disallowed_kind(
+    tmp_path: Path,
+    ignore_unmatched: bool,
+) -> None:
+    """ignore_unmatched answers a signed HMAC delivery outside allowed_kinds with 202; otherwise it fails with 400."""
+    woke: list[bool] = []
+    store = _setup_hmac_ignore_unmatched_api(tmp_path, ignore_unmatched=ignore_unmatched, woke=woke)
+    body = json.dumps({"kind": "page.resolved", "id": "alert-7"}).encode("utf-8")
+    try:
+        with TestClient(api_main.app) as client:
+            resp = client.post(
+                "/api/event-sources/alerts",
+                content=body,
+                headers={"X-Webhook-Signature-256": _hmac_sig(body, _ALERT_SECRET)},
+            )
+    finally:
+        api_main.unbind_external_trigger_runtime(api_main.app)
+
+    if ignore_unmatched:
+        assert resp.status_code == 202
+        assert resp.json() == {
+            "accepted": True,
+            "source_id": "alerts",
+            "event_id": "alert-7",
+            "matched_rules": 0,
+            "ignored": "event_not_allowed",
+        }
+    else:
+        assert resp.status_code == 400
+    assert store.list_due_firings() == []
+    assert woke == []
+
+
+def test_event_sources_endpoint_hmac_ignore_unmatched_keeps_request_errors(tmp_path: Path) -> None:
+    """ignore_unmatched never acknowledges unsigned or malformed HMAC deliveries and still fans out in-scope ones."""
+    woke: list[bool] = []
+    store = _setup_hmac_ignore_unmatched_api(tmp_path, ignore_unmatched=True, woke=woke)
+    out_of_scope_body = json.dumps({"kind": "page.resolved", "id": "alert-7"}).encode("utf-8")
+    in_scope_body = json.dumps({"kind": "page.triggered", "id": "alert-8"}).encode("utf-8")
+    try:
+        with TestClient(api_main.app) as client:
+            bad_sig = client.post(
+                "/api/event-sources/alerts",
+                content=out_of_scope_body,
+                headers={"X-Webhook-Signature-256": _hmac_sig(out_of_scope_body, "wrong-secret")},
+            )
+            assert bad_sig.status_code == 401
+
+            unsigned = client.post("/api/event-sources/alerts", content=out_of_scope_body)
+            assert unsigned.status_code == 401
+
+            invalid_json = client.post(
+                "/api/event-sources/alerts",
+                content=b"not json",
+                headers={"X-Webhook-Signature-256": _hmac_sig(b"not json", _ALERT_SECRET)},
+            )
+            assert invalid_json.status_code == 400
+
+            missing_kind_body = json.dumps({"id": "alert-9"}).encode("utf-8")
+            missing_kind = client.post(
+                "/api/event-sources/alerts",
+                content=missing_kind_body,
+                headers={"X-Webhook-Signature-256": _hmac_sig(missing_kind_body, _ALERT_SECRET)},
+            )
+            assert missing_kind.status_code == 400
+            assert store.list_due_firings() == []
+
+            in_scope = client.post(
+                "/api/event-sources/alerts",
+                content=in_scope_body,
+                headers={"X-Webhook-Signature-256": _hmac_sig(in_scope_body, _ALERT_SECRET)},
+            )
+            assert in_scope.status_code == 202
+            assert in_scope.json() == {
+                "accepted": True,
+                "source_id": "alerts",
+                "event_id": "alert-8",
+                "matched_rules": 1,
+            }
+    finally:
+        api_main.unbind_external_trigger_runtime(api_main.app)
+    assert [firing.trigger_id for firing in store.list_due_firings()] == ["hmac_page"]
+    assert woke == [True]
+
+
+def _setup_ed25519_ignore_unmatched_api(
+    tmp_path: Path,
+    private_key: Ed25519PrivateKey,
+    *,
+    ignore_unmatched: bool,
+    woke: list[bool],
+) -> ReactiveTriggerStore:
+    runtime_paths, _ = _setup_event_source_api(
+        tmp_path,
+        event_sources={
+            "ci": {
+                "kind": "ed25519",
+                "public_key": _public_key_b64(private_key),
+                "key_id": "ci-main",
+                "allowed_kinds": ["build.failed"],
+                "subscribers": [_ALICE],
+                "ignore_unmatched": ignore_unmatched,
+            },
+        },
+        on_reactive_event=lambda: woke.append(True),
+    )
+    store = ReactiveTriggerStore(runtime_paths)
+    store.create_trigger(_make_external_rule(trigger_id="ci_build_failed", source_id="ci", kind="build.failed"))
+    return store
+
+
+def _signed_ci_request(
+    private_key: Ed25519PrivateKey,
+    payload: dict[str, object],
+    *,
+    nonce: str,
+) -> tuple[bytes, dict[str, str]]:
+    body = json.dumps(payload).encode("utf-8")
+    headers = sign_trigger_request(
+        method="POST",
+        path="/api/event-sources/ci",
+        body=body,
+        key_id="ci-main",
+        timestamp=str(int(time.time())),
+        nonce=nonce,
+        private_key=private_key,
+    )
+    return body, headers
+
+
+@pytest.mark.parametrize("ignore_unmatched", [True, False])
+def test_event_sources_endpoint_ed25519_ignore_unmatched_acknowledges_disallowed_kind(
+    tmp_path: Path,
+    ignore_unmatched: bool,
+) -> None:
+    """ignore_unmatched answers a signed Ed25519 event outside allowed_kinds with 202; otherwise it fails with 422."""
+    private_key = Ed25519PrivateKey.generate()
+    woke: list[bool] = []
+    store = _setup_ed25519_ignore_unmatched_api(tmp_path, private_key, ignore_unmatched=ignore_unmatched, woke=woke)
+    body, headers = _signed_ci_request(
+        private_key,
+        {"kind": "deploy.finished", "message": "Deployed", "event_id": "deploy-3"},
+        nonce="ci-nonce-ignored",
+    )
+    try:
+        with TestClient(api_main.app) as client:
+            resp = client.post("/api/event-sources/ci", content=body, headers=headers)
+    finally:
+        api_main.unbind_external_trigger_runtime(api_main.app)
+
+    if ignore_unmatched:
+        assert resp.status_code == 202
+        assert resp.json() == {
+            "accepted": True,
+            "source_id": "ci",
+            "event_id": "deploy-3",
+            "matched_rules": 0,
+            "ignored": "event_not_allowed",
+        }
+    else:
+        assert resp.status_code == 422
+    assert store.list_due_firings() == []
+    assert woke == []
+
+
+def test_event_sources_endpoint_ed25519_ignore_unmatched_keeps_auth_replay_and_payload_errors(tmp_path: Path) -> None:
+    """ignore_unmatched never acknowledges bad signatures, replays, or invalid Ed25519 payloads."""
+    private_key = Ed25519PrivateKey.generate()
+    woke: list[bool] = []
+    store = _setup_ed25519_ignore_unmatched_api(tmp_path, private_key, ignore_unmatched=True, woke=woke)
+    out_of_scope = {"kind": "deploy.finished", "message": "Deployed", "event_id": "deploy-3"}
+    try:
+        with TestClient(api_main.app) as client:
+            wrong_key_body, wrong_key_headers = _signed_ci_request(
+                Ed25519PrivateKey.generate(),
+                out_of_scope,
+                nonce="ci-nonce-wrong-key",
+            )
+            wrong_key = client.post("/api/event-sources/ci", content=wrong_key_body, headers=wrong_key_headers)
+            assert wrong_key.status_code == 401
+
+            unsigned = client.post("/api/event-sources/ci", content=wrong_key_body)
+            assert unsigned.status_code == 401
+
+            body, headers = _signed_ci_request(private_key, out_of_scope, nonce="ci-nonce-ignored")
+            ignored = client.post("/api/event-sources/ci", content=body, headers=headers)
+            assert ignored.status_code == 202
+            assert ignored.json()["ignored"] == "event_not_allowed"
+
+            # The ignored delivery consumed its nonce, so replaying it is still rejected.
+            replay = client.post("/api/event-sources/ci", content=body, headers=headers)
+            assert replay.status_code == 409
+
+            no_message_body, no_message_headers = _signed_ci_request(
+                private_key,
+                {"kind": "deploy.finished", "event_id": "deploy-4"},
+                nonce="ci-nonce-no-message",
+            )
+            no_message = client.post("/api/event-sources/ci", content=no_message_body, headers=no_message_headers)
+            assert no_message.status_code == 422
+    finally:
+        api_main.unbind_external_trigger_runtime(api_main.app)
+    assert store.list_due_firings() == []
+    assert woke == []

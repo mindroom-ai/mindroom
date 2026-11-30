@@ -2262,6 +2262,12 @@
           "minimum": 1024,
           "title": "Max Body Bytes",
           "type": "integer"
+        },
+        "ignore_unmatched": {
+          "default": false,
+          "description": "Answer authenticated deliveries outside this source's allowlists with 202 instead of an error",
+          "title": "Ignore Unmatched",
+          "type": "boolean"
         }
       },
       "required": [
@@ -2898,7 +2904,7 @@
         },
         "ignore_unmatched": {
           "default": false,
-          "description": "Acknowledge signed deliveries without an allowed repository or event type with 202 instead of an error",
+          "description": "Answer authenticated deliveries outside this source's allowlists with 202 instead of an error",
           "title": "Ignore Unmatched",
           "type": "boolean"
         }
@@ -3002,6 +3008,12 @@
           "minimum": 1024,
           "title": "Max Body Bytes",
           "type": "integer"
+        },
+        "ignore_unmatched": {
+          "default": false,
+          "description": "Answer authenticated deliveries outside this source's allowlists with 202 instead of an error",
+          "title": "Ignore Unmatched",
+          "type": "boolean"
         }
       },
       "required": [

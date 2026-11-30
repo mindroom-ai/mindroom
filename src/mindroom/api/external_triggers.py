@@ -55,13 +55,13 @@ from mindroom.external_triggers.store import (
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_room_admin import get_joined_rooms
 from mindroom.reactive_triggers.external_sources import (
+    EventSourceIgnoredReason,
     ExternalSourceAuthError,
     ExternalSourceBadRequestError,
     ExternalSourceForbiddenError,
     ExternalSourceIgnoredError,
     ExternalSourceReplayError,
     ExternalSourceUnavailableError,
-    GitHubIgnoredReason,
     event_source_replay_store,
     fan_out_external_event,
     verify_and_normalize_ed25519_event,
@@ -681,7 +681,7 @@ class ExternalEventSourceAcceptedResponse(BaseModel):
     source_id: str
     event_id: str
     matched_rules: int
-    ignored: GitHubIgnoredReason | None = None
+    ignored: EventSourceIgnoredReason | None = None
 
 
 @event_sources_router.post(
