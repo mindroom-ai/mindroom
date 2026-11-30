@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import overload
+
 from mindroom.desktop.protocol import DesktopProtocolError
 
 _MAX_PARAMETER_IDENTIFIER_LENGTH = 256
@@ -70,7 +72,15 @@ def required_object_parameter(parameters: dict[str, object], key: str) -> dict[s
     return result
 
 
-def optional_str_parameter(parameters: dict[str, object], key: str, *, default: str) -> str:
+@overload
+def optional_str_parameter(parameters: dict[str, object], key: str, *, default: str) -> str: ...
+
+
+@overload
+def optional_str_parameter(parameters: dict[str, object], key: str, *, default: None = None) -> str | None: ...
+
+
+def optional_str_parameter(parameters: dict[str, object], key: str, *, default: str | None = None) -> str | None:
     """Return the string parameter ``key``, or ``default`` when it is absent."""
     if key not in parameters:
         return default

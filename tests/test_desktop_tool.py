@@ -855,7 +855,15 @@ def test_desktop_exposes_folder_actions_and_separate_run_desktop_shell_tool() ->
     assert (control_fn.offer_background_after, control_fn.offer_output_path) == (False, False)
     assert read_fn.parameters["required"] == ["action"]
     assert control_fn.parameters["required"] == ["action", "app"]
-    assert (len(properties), len(control_properties)) == (14, 22)
+    assert (len(properties), len(control_properties)) == (18, 22)
+    assert "wait_for" in properties["action"]["enum"]
+    assert (
+        properties["text"]["type"],
+        properties["role"]["type"],
+        properties["state"]["enum"],
+        properties["timeout_ms"]["minimum"],
+        properties["timeout_ms"]["maximum"],
+    ) == ("string", "string", ["present", "absent"], 1, 10000)
     assert (properties["window_id"]["type"], properties["window_id"]["minimum"]) == ("integer", 1)
     assert (properties["full_state"]["type"], properties["full_state"]["default"]) == ("boolean", False)
     assert "batch" in control_properties["action"]["enum"]
@@ -1931,7 +1939,7 @@ async def test_observation_none_settle_ms_validation_wire_omission_and_legacy_co
     assert (short_payload["status"], "shorter than the request timeout" in short_payload["message"]) == ("error", True)
     request.assert_not_awaited()
 
-    none_res = await click(observation="none", settle_ms=0)
+    none_res = await click(observation="none")
     assert (json.loads(none_res.content)["status"], bool(none_res.images)) == ("ok", False)
     assert request.await_args_list[0].args[1].parameters == {
         "app": "com.example.Editor",
@@ -1943,12 +1951,12 @@ async def test_observation_none_settle_ms_validation_wire_omission_and_legacy_co
     }
 
     assert json.loads((await click(observation="tree", settle_ms=0)).content)["status"] == "ok"
-    assert "settle_ms" not in request.await_args_list[1].args[1].parameters
+    assert request.await_args_list[1].args[1].parameters["settle_ms"] == 0
 
     assert json.loads((await click(observation="tree", settle_ms=500)).content)["status"] == "ok"
     assert request.await_args_list[2].args[1].parameters["settle_ms"] == 500
 
-    for idx_count, kwargs in ((4, {"observation": "none"}), (5, {"settle_ms": 500})):
+    for idx_count, kwargs in ((4, {"observation": "none"}), (5, {"settle_ms": 0})):
         legacy = json.loads((await click(**kwargs)).content)
         assert legacy["status"] == "error"
         assert "older version" in legacy["message"]
@@ -1957,6 +1965,109 @@ async def test_observation_none_settle_ms_validation_wire_omission_and_legacy_co
 
     assert json.loads((await click(observation="both")).content)["status"] == "partial"
     assert json.loads((await click(observation="none")).content)["status"] == "partial"
+
+
+@pytest.mark.asyncio
+async def test_desktop_read_wait_for_validation_encoding_results_and_partial_degradation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """wait_for validates condition/timeout locally, encodes parameters cleanly, and handles matched/timeout/partial replies."""
+    matched_both = {
+        "action": "wait_for",
+        "matched": True,
+        "elapsed_ms": 120,
+        "observation": {"mode": "both"},
+        "state": {
+            "state_id": "s-match",
+            "elements": [{"index": 0, "role": "AXButton", "name": "Confirm", "ref": "r0"}],
+        },
+    }
+    timeout_tree = {
+        "action": "wait_for",
+        "matched": False,
+        "elapsed_ms": 3000,
+        "observation": {"mode": "tree"},
+        "state": {"state_id": "s-timeout", "elements": []},
+    }
+    degraded_warn = {
+        "action": "wait_for",
+        "matched": True,
+        "elapsed_ms": 80,
+        "observation": {"mode": "both"},
+        "follow_up_screenshot": "failed",
+        "warning": "Accessibility state was read, but its app-window screenshot failed.",
+        "state": {"state_id": "s-warn", "elements": []},
+    }
+    request = _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse("r1", "s", True, result=matched_both, screenshot=MEDIA),
+        DesktopResponse("r2", "s", True, result=timeout_tree),
+        DesktopResponse("r3", "s", True, result=degraded_warn),
+    )
+    monkeypatch.setattr(
+        "mindroom.custom_tools.desktop.download_encrypted_screenshot",
+        AsyncMock(return_value=b"jpeg-bytes"),
+    )
+    tool = _configured_tool(monkeypatch)
+
+    # Validation errors never hit the wire.
+    for call in (
+        tool.desktop_read("wait_for", text="Confirm"),
+        tool.desktop_read("wait_for", app="com.example.Editor"),
+        tool.desktop_read("wait_for", app="com.example.Editor", text=""),
+        tool.desktop_read("wait_for", app="com.example.Editor", role=""),
+        tool.desktop_read("wait_for", app="com.example.Editor", text="Confirm", state="hidden"),
+        tool.desktop_read("wait_for", app="com.example.Editor", text="Confirm", timeout_ms=0),
+        tool.desktop_read("wait_for", app="com.example.Editor", text="Confirm", timeout_ms=10_001),
+        tool.desktop_read("wait_for", app="com.example.Editor", text="Confirm", timeout_ms=True),
+        tool.desktop_read("wait_for", app="com.example.Editor", text="Confirm", observation="none"),
+        tool.desktop_read("get_app_state", app="com.example.Editor", text="Confirm"),
+        tool.desktop_read("get_app_state", app="com.example.Editor", role="AXButton"),
+        tool.desktop_read("list_folders", timeout_ms=1000),
+    ):
+        assert json.loads((await call).content)["status"] == "error"
+    request.assert_not_awaited()
+
+    # Matched wait_for with default observation="both" returns image + matched payload.
+    res1 = await tool.desktop_read(
+        "wait_for",
+        app="com.example.Editor",
+        text="Confirm",
+        role="AXButton",
+        state="present",
+        timeout_ms=2500,
+    )
+    payload1 = json.loads(res1.content)
+    assert (payload1["status"], payload1["result"]["matched"], len(res1.images)) == ("ok", True, 1)
+    assert request.await_args_list[0].args[1].parameters == {
+        "app": "com.example.Editor",
+        "text": "Confirm",
+        "role": "AXButton",
+        "state": "present",
+        "timeout_ms": 2500,
+    }
+
+    # Timed-out wait_for with observation="tree" returns ok with matched=False and fresh state.
+    res2 = await tool.desktop_read(
+        "wait_for",
+        app="com.example.Editor",
+        role="AXProgressIndicator",
+        state="absent",
+        observation="tree",
+    )
+    payload2 = json.loads(res2.content)
+    assert (payload2["status"], payload2["result"]["matched"], len(res2.images)) == ("ok", False, 0)
+    assert request.await_args_list[1].args[1].parameters == {
+        "app": "com.example.Editor",
+        "role": "AXProgressIndicator",
+        "state": "absent",
+        "observation": "tree",
+    }
+
+    # Warning without screenshot degrades cleanly to partial.
+    res3 = await tool.desktop_read("wait_for", app="com.example.Editor", text="Confirm")
+    payload3 = json.loads(res3.content)
+    assert (payload3["status"], payload3["result"]["matched"], len(res3.images)) == ("partial", True, 0)
 
 
 @pytest.mark.asyncio
@@ -2460,3 +2571,128 @@ async def test_batch_partial_outcome_maps_screenshot_and_state_to_partial_tool_v
     assert (payload3["status"], bool(dec_fail.images)) == ("partial", False)
     assert "1 of 2 steps" in payload3["message"]
     assert "The desktop action completed," not in payload3["message"]
+
+
+@pytest.mark.asyncio
+async def test_desktop_tool_wait_for_window_id_diff_filter_guards_and_batch_settle_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """wait_for forwards window_id, rejects get_app_state-only filters, degrades on decrypt error; batch forwards settle_ms=0."""
+    matched_tree = {
+        "action": "wait_for",
+        "matched": True,
+        "elapsed_ms": 90,
+        "observation": {"mode": "tree"},
+        "state": {"state_id": "s-wait", "window_id": 202, "elements": []},
+    }
+    matched_both = {
+        "action": "wait_for",
+        "matched": True,
+        "elapsed_ms": 90,
+        "observation": {"mode": "both"},
+        "state": {"state_id": "s-wait-2", "window_id": 202, "elements": []},
+    }
+    batch_ok = {
+        "action": "batch",
+        "action_completed": True,
+        "completed_steps": 1,
+        "total_steps": 1,
+        "observation": {"mode": "tree"},
+        "state": {"state_id": "s-batch", "elements": []},
+    }
+    request = _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse("r1", "s", True, result=matched_tree),
+        DesktopResponse("r2", "s", False, error="Unexpected desktop parameters: window_id."),
+        DesktopResponse("r3", "s", True, result=matched_both, screenshot=MEDIA),
+        DesktopResponse("r4", "s", True, result=batch_ok),
+        DesktopResponse("r5", "s", True, result=batch_ok),
+    )
+    monkeypatch.setattr(
+        "mindroom.custom_tools.desktop.download_encrypted_screenshot",
+        AsyncMock(side_effect=DesktopMediaError("bad key")),
+    )
+    tool = _configured_tool(monkeypatch)
+
+    for invalid_call in (
+        tool.desktop_read("wait_for", app="com.example.Editor", text="Ready", window_id=0),
+        tool.desktop_read("wait_for", app="com.example.Editor", text="Ready", full_state=True),
+        tool.desktop_read("wait_for", app="com.example.Editor", text="Ready", interactive_only=True),
+        tool.desktop_read("wait_for", app="com.example.Editor", text="Ready", query="x"),
+        tool.desktop_read("wait_for", app="com.example.Editor", text="Ready", include_bounds=True),
+    ):
+        assert json.loads((await invalid_call).content)["status"] == "error"
+    request.assert_not_awaited()
+
+    res_pinned = await tool.desktop_read(
+        "wait_for",
+        app="com.example.Editor",
+        window_id=202,
+        role="AXSheet",
+        timeout_ms=2500,
+        observation="tree",
+    )
+    assert json.loads(res_pinned.content)["status"] == "ok"
+    assert request.await_args_list[0].args[1].parameters == {
+        "app": "com.example.Editor",
+        "window_id": 202,
+        "role": "AXSheet",
+        "timeout_ms": 2500,
+        "observation": "tree",
+    }
+
+    legacy = json.loads(
+        (
+            await tool.desktop_read(
+                "wait_for",
+                app="com.example.Editor",
+                window_id=202,
+                text="Ready",
+                observation="tree",
+            )
+        ).content,
+    )
+    assert (legacy["status"], "older version" in legacy["message"], "window_id" in legacy["message"]) == (
+        "error",
+        True,
+        True,
+    )
+
+    decrypt_fail = await tool.desktop_read("wait_for", app="com.example.Editor", window_id=202, text="Ready")
+    decrypt_payload = json.loads(decrypt_fail.content)
+    assert (decrypt_payload["status"], bool(decrypt_fail.images)) == ("partial", False)
+    assert "could not be decrypted" in decrypt_payload["message"]
+
+    steps = [{"action": "click_element", "element_ref": "r0"}]
+    assert (
+        json.loads(
+            (
+                await tool.desktop_control(
+                    "batch",
+                    app="com.example.Editor",
+                    state_id="s1",
+                    steps=steps,
+                    observation="tree",
+                    settle_ms=0,
+                )
+            ).content,
+        )["status"]
+        == "ok"
+    )
+    assert request.await_args_list[3].args[1].parameters["settle_ms"] == 0
+
+    assert (
+        json.loads(
+            (
+                await tool.desktop_control(
+                    "batch",
+                    app="com.example.Editor",
+                    state_id="s1",
+                    steps=steps,
+                    observation="tree",
+                )
+            ).content,
+        )["status"]
+        == "ok"
+    )
+    assert "settle_ms" not in request.await_args_list[4].args[1].parameters

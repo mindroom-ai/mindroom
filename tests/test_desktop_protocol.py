@@ -9,7 +9,10 @@ import pytest
 
 from mindroom.desktop.protocol import (
     BATCH_STEP_ACTIONS,
+    DEFAULT_WAIT_FOR_TIMEOUT_MS,
+    DESKTOP_APP_ACTIONS,
     DESKTOP_APP_CONTROL_ACTIONS,
+    DESKTOP_CONTROL_ACTIONS,
     DESKTOP_DISCONNECT_CONFIRMED_EVENT_TYPE,
     DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE,
     DESKTOP_PAIRING_CONFIRM_EVENT_TYPE,
@@ -22,6 +25,7 @@ from mindroom.desktop.protocol import (
     MAX_COMMAND_TTL_MS,
     MAX_SETTLE_MS,
     MAX_SHELL_OUTPUT_BYTES,
+    MAX_WAIT_FOR_TIMEOUT_MS,
     SHELL_OUTPUT_MIME_TYPE,
     DesktopAppStateOptions,
     DesktopCommand,
@@ -42,6 +46,8 @@ from mindroom.desktop.protocol import (
     desktop_observation_mode,
     desktop_pairing_verification,
     desktop_settle_ms,
+    desktop_wait_for_timeout_ms,
+    desktop_wait_state,
     desktop_window_id,
     validate_batch_steps,
 )
@@ -469,10 +475,52 @@ def test_observation_mode_and_settle_ms_validation() -> None:
             desktop_settle_ms(action, value, supplied=supplied, mode=mode)
 
 
+def test_wait_for_protocol_classification_and_parameter_validators() -> None:
+    """wait_for is a read-only app action with bounded timeout_ms and present/absent state validation."""
+    assert "wait_for" in DESKTOP_APP_ACTIONS
+    assert "wait_for" not in DESKTOP_CONTROL_ACTIONS
+    assert "wait_for" not in DESKTOP_APP_CONTROL_ACTIONS
+
+    command = DesktopCommand(
+        request_id="req-wait-1",
+        session_id="sess-1",
+        sequence=1,
+        issued_at_ms=1_000,
+        expires_at_ms=11_000,
+        action="wait_for",
+        requester_id="@alice:example.org",
+        agent_name="computer",
+        parameters={"app": "com.example.Editor", "text": "Confirm", "state": "present", "timeout_ms": 2_000},
+    )
+    assert DesktopCommand.from_content(command.to_content()) == command
+
+    for mode in ("tree", "screenshot", "both"):
+        assert desktop_observation_mode("wait_for", mode) == mode
+    with pytest.raises(DesktopProtocolError, match="wait_for action requires an observation"):
+        desktop_observation_mode("wait_for", "none")
+    with pytest.raises(DesktopProtocolError, match="requires an application control action"):
+        desktop_settle_ms("wait_for", 100, supplied=True, mode="both")
+
+    assert desktop_wait_state() == "present"
+    assert desktop_wait_state("present") == "present"
+    assert desktop_wait_state("absent") == "absent"
+    for bad_state in ("", "visible", None, 1):
+        with pytest.raises(DesktopProtocolError, match="present or absent"):
+            desktop_wait_state(bad_state)
+
+    assert desktop_wait_for_timeout_ms() == DEFAULT_WAIT_FOR_TIMEOUT_MS
+    assert desktop_wait_for_timeout_ms(1, supplied=True) == 1
+    assert desktop_wait_for_timeout_ms(MAX_WAIT_FOR_TIMEOUT_MS, supplied=True) == MAX_WAIT_FOR_TIMEOUT_MS
+    for bad_timeout in (None, True, False, 0, -5, MAX_WAIT_FOR_TIMEOUT_MS + 1, "1000"):
+        with pytest.raises(DesktopProtocolError, match=f"integer from 1 to {MAX_WAIT_FOR_TIMEOUT_MS}"):
+            desktop_wait_for_timeout_ms(bad_timeout, supplied=True)
+
+
 def test_window_id_protocol_validation() -> None:
-    """window_id is accepted only as a positive 32-bit integer on get_app_state and screenshot."""
+    """window_id is accepted only as a positive 32-bit integer on get_app_state, wait_for, and screenshot."""
     assert desktop_window_id("get_app_state", None, supplied=False) is None
     assert desktop_window_id("get_app_state", 1, supplied=True) == 1
+    assert desktop_window_id("wait_for", 42, supplied=True) == 42
     assert desktop_window_id("screenshot", 0xFFFFFFFF, supplied=True) == 0xFFFFFFFF
 
     for action, value, supplied, pattern in (
@@ -482,9 +530,10 @@ def test_window_id_protocol_validation() -> None:
         ("get_app_state", True, True, "positive integer"),
         ("get_app_state", 0x100000000, True, "positive integer"),
         ("get_app_state", "42", True, "positive integer"),
-        ("click", 42, True, "only supported for get_app_state and screenshot"),
-        ("status", 42, True, "only supported for get_app_state and screenshot"),
-        ("list_folders", 42, True, "only supported for get_app_state and screenshot"),
+        ("wait_for", 0, True, "positive integer"),
+        ("click", 42, True, "only supported for get_app_state, wait_for, and screenshot"),
+        ("status", 42, True, "only supported for get_app_state, wait_for, and screenshot"),
+        ("list_folders", 42, True, "only supported for get_app_state, wait_for, and screenshot"),
     ):
         with pytest.raises(DesktopProtocolError, match=pattern):
             desktop_window_id(action, value, supplied=supplied)

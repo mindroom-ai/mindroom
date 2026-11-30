@@ -3064,7 +3064,7 @@ async def test_oversized_ax_state_fits_inline_and_drops_unreturned_elements(
     )
     state_seq = iter(f"big-state-{n}" for n in range(1, 5))
     provider = FakeProvider()
-    provider.get_app_state = lambda _app_id, *, include_elements=True, **_kw: AccessibilityState(  # type: ignore[method-assign]
+    provider.get_app_state = lambda _app_id, *, include_elements=True, **_kwargs: AccessibilityState(  # type: ignore[method-assign]
         next(state_seq),
         APP_ID,
         "Editor",
@@ -3405,9 +3405,21 @@ async def test_wire_trimmed_screenshot_backed_click_succeeds_after_unrelated_ax_
             *,
             include_elements: bool = True,
             window_id: int | None = None,
+            previous_fingerprint: str | None = None,
+            wait_budget_ms: int = 0,
+            deadline_monotonic: float | None = None,
+            replace_state_id: str | None = None,
             **_kw: object,
         ) -> AccessibilityState:
-            return backend.get_app_state(app_id, include_elements=include_elements, window_id=window_id)
+            return backend.get_app_state(
+                app_id,
+                include_elements=include_elements,
+                window_id=window_id,
+                previous_fingerprint=previous_fingerprint,
+                wait_budget_ms=wait_budget_ms,
+                deadline_monotonic=deadline_monotonic,
+                replace_state_id=replace_state_id,
+            )
 
         def click(
             self,
@@ -3628,10 +3640,22 @@ async def test_chained_observation_none_and_settle_ms_sequence(transport: AsyncM
             *,
             include_elements: bool = True,
             window_id: int | None = None,
+            previous_fingerprint: str | None = None,
+            wait_budget_ms: int = 0,
+            deadline_monotonic: float | None = None,
+            replace_state_id: str | None = None,
             **_kw: object,
         ) -> AccessibilityState:
             timeline.append(("get_app_state", app_id))
-            return super().get_app_state(app_id, include_elements=include_elements, window_id=window_id)
+            return super().get_app_state(
+                app_id,
+                include_elements=include_elements,
+                window_id=window_id,
+                previous_fingerprint=previous_fingerprint,
+                wait_budget_ms=wait_budget_ms,
+                deadline_monotonic=deadline_monotonic,
+                replace_state_id=replace_state_id,
+            )
 
         def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:
             timeline.append(("screenshot", state_id))
@@ -3756,23 +3780,65 @@ async def test_none_and_settle_ms_validation_and_stale_or_cross_scope_fail_close
 
 
 @pytest.mark.asyncio
-async def test_settle_ms_sleep_revocation_and_expiry_return_completed_receipts(transport: AsyncMock) -> None:
-    """Scope revocation or command expiry during settle_ms sleep yields a completed partial receipt, not an error."""
-    now, on_sleep = [NOW_SECONDS], []
+@pytest.mark.parametrize("observation", ["both", "tree", "screenshot"])
+async def test_settle_ms_sleep_revocation_and_expiry_return_completed_receipts(
+    transport: AsyncMock,
+    observation: str,
+) -> None:
+    """Revocation or expiry during settle sleep or change-aware wait discards fresh state and returns a receipt."""
+    now, on_wait = [NOW_SECONDS], []
 
     async def fake_sleep(_seconds: float) -> None:
-        if on_sleep:
-            on_sleep.pop(0)()
+        if on_wait:
+            on_wait.pop(0)()
 
-    provider = FakeProvider(running_apps=[DesktopApp(OTHER_APP_ID, "Terminal", True)])
+    class _HookedProvider(FakeProvider):
+        def get_app_state(
+            self,
+            app_id: str,
+            *,
+            include_elements: bool = True,
+            previous_fingerprint: str | None = None,
+            wait_budget_ms: int = 0,
+            deadline_monotonic: float | None = None,
+            replace_state_id: str | None = None,
+            **_kw: object,
+        ) -> AccessibilityState:
+            state = super().get_app_state(
+                app_id,
+                include_elements=include_elements,
+                previous_fingerprint=previous_fingerprint,
+                wait_budget_ms=wait_budget_ms,
+                deadline_monotonic=deadline_monotonic,
+                replace_state_id=replace_state_id,
+            )
+            if previous_fingerprint is not None and on_wait:
+                on_wait.pop(0)()
+            return state
+
+    provider = _HookedProvider(running_apps=[DesktopApp(OTHER_APP_ID, "Terminal", True)])
     bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: now[0], sleep=fake_sleep)
-    bridge.grant_local_control(computer=True)
-    await _send(bridge, "get_app_state", 1, app=OTHER_APP_ID, observation="tree")
-    s1 = _response(transport).result["state"]["state_id"]
+    seq = 1
 
-    calls_before = len(provider.calls)
-    on_sleep.append(bridge.revoke_local_control)
-    await _send(bridge, "click", 2, app=OTHER_APP_ID, state_id=s1, x=10, y=10, settle_ms=200)
+    # Revocation during post-action wait discards fresh state and never remembers it in DesktopObservations.
+    bridge.grant_local_control(computer=True)
+    await _send(bridge, "get_app_state", seq, app=OTHER_APP_ID, observation="tree")
+    seq += 1
+    s1 = _response(transport).result["state"]["state_id"]
+    retained_before = set(bridge._observations._states)
+    on_wait.append(bridge.revoke_local_control)
+    await _send(
+        bridge,
+        "click",
+        seq,
+        app=OTHER_APP_ID,
+        state_id=s1,
+        x=10,
+        y=10,
+        observation=observation,
+        settle_ms=200,
+    )
+    seq += 1
     rev_resp = _response(transport)
     assert (rev_resp.ok, rev_resp.result["action_completed"], "warning" in rev_resp.result, rev_resp.screenshot) == (
         True,
@@ -3780,12 +3846,27 @@ async def test_settle_ms_sleep_revocation_and_expiry_return_completed_receipts(t
         True,
         None,
     )
-    assert [name for name, _ in provider.calls[calls_before:]] == ["click"]
+    assert "state" not in rev_resp.result
+    assert set(bridge._observations._states) == retained_before
 
+    # Command TTL expiry during post-action wait also discards fresh state and returns follow_up_state='expired'.
     bridge.grant_local_control(computer=True)
-    calls_before = len(provider.calls)
-    on_sleep.append(lambda: now.__setitem__(0, NOW_SECONDS + 100.0))
-    await _send(bridge, "click", 3, app=OTHER_APP_ID, state_id=s1, x=10, y=10, settle_ms=200)
+    await _send(bridge, "get_app_state", seq, app=OTHER_APP_ID, observation="tree")
+    seq += 1
+    s2 = _response(transport).result["state"]["state_id"]
+    retained_before = set(bridge._observations._states)
+    on_wait.append(lambda: now.__setitem__(0, NOW_SECONDS + 100.0))
+    await _send(
+        bridge,
+        "click",
+        seq,
+        app=OTHER_APP_ID,
+        state_id=s2,
+        x=10,
+        y=10,
+        observation=observation,
+        settle_ms=200,
+    )
     exp_resp = _response(transport)
     assert (
         exp_resp.ok,
@@ -3793,7 +3874,8 @@ async def test_settle_ms_sleep_revocation_and_expiry_return_completed_receipts(t
         exp_resp.result["follow_up_state"],
         exp_resp.screenshot,
     ) == (True, True, "expired", None)
-    assert [name for name, _ in provider.calls[calls_before:]] == ["click"]
+    assert "state" not in exp_resp.result
+    assert set(bridge._observations._states) == retained_before
     bridge.close()
 
 
@@ -3815,10 +3897,22 @@ async def test_launch_app_with_observation_none_invalidates_prior_state_id(
             *,
             include_elements: bool = True,
             window_id: int | None = None,
+            previous_fingerprint: str | None = None,
+            wait_budget_ms: int = 0,
+            deadline_monotonic: float | None = None,
+            replace_state_id: str | None = None,
             **_kw: object,
         ) -> AccessibilityState:
             self.calls.append(("get_app_state", app_id))
-            return backend.get_app_state(app_id, include_elements=include_elements, window_id=window_id)
+            return backend.get_app_state(
+                app_id,
+                include_elements=include_elements,
+                window_id=window_id,
+                previous_fingerprint=previous_fingerprint,
+                wait_budget_ms=wait_budget_ms,
+                deadline_monotonic=deadline_monotonic,
+                replace_state_id=replace_state_id,
+            )
 
         def launch_app(self, app_id: str) -> None:
             self.calls.append(("launch_app", app_id))
@@ -3846,6 +3940,893 @@ async def test_launch_app_with_observation_none_invalidates_prior_state_id(
     assert _response(transport).ok is False
     assert "request get_app_state" in (_response(transport).error or "")
     assert [name for name, _ in provider.calls] == ["get_app_state", "screenshot", "launch_app"]
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_follow_up_passes_pre_action_fingerprint_adaptive_budget_and_strict_deadline(
+    transport: AsyncMock,
+) -> None:
+    """Tree/both follow-ups use change-aware wait_budget_ms with zero blind sleep; screenshot/launch keep bounded sleep."""
+    sleeps: list[float] = []
+    monotonic = [500.0]
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(round(seconds, 4))
+
+    provider = FakeProvider()
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=lambda: monotonic[0],
+        sleep=fake_sleep,
+    )
+    expires = round((NOW_SECONDS + 10.0) * 1000)
+
+    # 1) Direct get_app_state receives a monotonic deadline strictly earlier than command expiry.
+    await _send(bridge, "get_app_state", 1, expires_at_ms=expires, app=APP_ID, observation="tree")
+    s1 = _response(transport).result["state"]["state_id"]
+    direct_kwargs = provider.get_app_state_kwargs[-1]
+    assert direct_kwargs["previous_fingerprint"] is None
+    assert direct_kwargs["wait_budget_ms"] == 0
+    assert isinstance(direct_kwargs["deadline_monotonic"], float)
+    assert monotonic[0] < direct_kwargs["deadline_monotonic"] < monotonic[0] + 10.0
+
+    # 2) Default control follow-up passes pre-action fingerprint and default 450ms budget without blind sleep.
+    expected_fp = replace(STATE, app_id=APP_ID, state_id=s1).fingerprint
+    await _send(bridge, "click_element", 2, expires_at_ms=expires, app=APP_ID, state_id=s1, element_index=0)
+    default_kwargs = provider.get_app_state_kwargs[-1]
+    assert default_kwargs["previous_fingerprint"] == expected_fp
+    assert default_kwargs["wait_budget_ms"] == 450
+    assert isinstance(default_kwargs["deadline_monotonic"], float)
+    assert monotonic[0] < default_kwargs["deadline_monotonic"] < monotonic[0] + 10.0
+    assert sleeps == []
+
+    # 3) Explicit settle_ms overrides wait_budget_ms on tree/both without blind asyncio.sleep.
+    s2 = _response(transport).result["state"]["state_id"]
+    await _send(
+        bridge,
+        "click_element",
+        3,
+        expires_at_ms=expires,
+        app=APP_ID,
+        state_id=s2,
+        element_ref=replace(STATE, app_id=APP_ID, state_id=s2).element_ref(0),
+        observation="tree",
+        settle_ms=1500,
+    )
+    override_kwargs = provider.get_app_state_kwargs[-1]
+    assert (
+        _response(transport).ok,
+        override_kwargs["previous_fingerprint"],
+        override_kwargs["wait_budget_ms"],
+        sleeps,
+    ) == (
+        True,
+        expected_fp,
+        1500,
+        [],
+    )
+
+    # 4) Explicit settle_ms=0 on tree sets wait_budget_ms=0.
+    s3 = _response(transport).result["state"]["state_id"]
+    await _send(
+        bridge,
+        "click_element",
+        4,
+        expires_at_ms=expires,
+        app=APP_ID,
+        state_id=s3,
+        element_ref=replace(STATE, app_id=APP_ID, state_id=s3).element_ref(0),
+        observation="tree",
+        settle_ms=0,
+    )
+    assert (_response(transport).ok, provider.get_app_state_kwargs[-1]["wait_budget_ms"], sleeps) == (True, 0, [])
+
+    # 5) observation="screenshot" keeps bounded sleep honoring settle_ms and passes previous_fingerprint=None.
+    await _send(
+        bridge,
+        "click",
+        5,
+        expires_at_ms=expires,
+        app=APP_ID,
+        state_id=s3,
+        x=10,
+        y=10,
+        observation="screenshot",
+        settle_ms=600,
+    )
+    assert sleeps == [0.6]
+    assert provider.get_app_state_kwargs[-1]["previous_fingerprint"] is None
+    assert provider.get_app_state_kwargs[-1]["wait_budget_ms"] == 0
+
+    # 6) launch_app has no pre-action state_id -> bounded sleep when settle_ms > 0.
+    sleeps.clear()
+    await _send(bridge, "launch_app", 6, expires_at_ms=expires, app=APP_ID, observation="tree", settle_ms=300)
+    assert sleeps == [0.3]
+    assert provider.get_app_state_kwargs[-1]["previous_fingerprint"] is None
+    assert provider.get_app_state_kwargs[-1]["wait_budget_ms"] == 0
+
+    # 7) Screenshot-only pre-action observation has no tree fingerprint -> bounded sleep even with observation="both".
+    sleeps.clear()
+    await _send(bridge, "screenshot", 7, expires_at_ms=expires, app=APP_ID, observation="screenshot")
+    s_shot = _response(transport).result["state"]["state_id"]
+    await _send(
+        bridge,
+        "click",
+        8,
+        expires_at_ms=expires,
+        app=APP_ID,
+        state_id=s_shot,
+        x=10,
+        y=10,
+        observation="both",
+        settle_ms=250,
+    )
+    assert sleeps == [0.25]
+    assert provider.get_app_state_kwargs[-1]["previous_fingerprint"] is None
+    assert provider.get_app_state_kwargs[-1]["wait_budget_ms"] == 0
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_change_aware_settle_ms_exits_early_with_mac_backend(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With tree observation, settle_ms=1500 exits immediately when the dialog appears at 80ms."""
+    now = [100.0]
+    ax_sleeps: list[float] = []
+    bridge_sleeps: list[float] = []
+
+    def fake_ax_sleep(seconds: float) -> None:
+        ax_sleeps.append(round(seconds, 4))
+        now[0] += seconds
+
+    async def fake_bridge_sleep(seconds: float) -> None:
+        bridge_sleeps.append(seconds)
+
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", fake_ax_sleep)
+    backend, services, _ = _fake_mac_backend()
+    services.attributes["dialog"] = {"role": "AXSheet", "title": "Confirm Export"}
+
+    class _DelayedDialogProvider(FakeProvider):
+        def get_app_state(
+            self,
+            app_id: str,
+            *,
+            include_elements: bool = True,
+            previous_fingerprint: str | None = None,
+            wait_budget_ms: int = 0,
+            deadline_monotonic: float | None = None,
+            replace_state_id: str | None = None,
+            **_kw: object,
+        ) -> AccessibilityState:
+            return backend.get_app_state(
+                app_id,
+                include_elements=include_elements,
+                previous_fingerprint=previous_fingerprint,
+                wait_budget_ms=wait_budget_ms,
+                deadline_monotonic=deadline_monotonic,
+                replace_state_id=replace_state_id,
+            )
+
+        def click_element(self, *, app_id: str, state_id: str, element_index: int) -> None:
+            backend.click_element(app_id, state_id, element_index)
+            services.collection_count = 0
+
+            def open_dialog_on_third_walk(count: int) -> None:
+                if count == 3:
+                    services.attributes["window-1"]["children"] = UserList(["button", "password", "dialog"])
+
+            services.collection_hook = open_dialog_on_third_walk
+
+    bridge = DesktopBridge(
+        object(),
+        _DelayedDialogProvider(),
+        _policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=lambda: now[0],
+        sleep=fake_bridge_sleep,
+    )
+    expires = round((NOW_SECONDS + 10.0) * 1000)
+    await _send(bridge, "get_app_state", 1, expires_at_ms=expires, app=APP_ID, observation="tree")
+    state1 = _response(transport).result["state"]
+    button_ref = next(el["ref"] for el in state1["elements"] if el["role"] == "AXButton")
+
+    ax_sleeps.clear()
+    await _send(
+        bridge,
+        "click_element",
+        2,
+        expires_at_ms=expires,
+        app=APP_ID,
+        state_id=state1["state_id"],
+        element_ref=button_ref,
+        observation="tree",
+        settle_ms=1500,
+    )
+    resp = _response(transport)
+    assert resp.ok is True
+    assert any(el["role"] == "AXSheet" and el["name"] == "Confirm Export" for el in resp.result["state"]["elements"])
+    assert resp.result["state"]["stability"] == "stable"
+    assert bridge_sleeps == []
+    assert ax_sleeps == [0.04, 0.08, 0.04]
+    assert sum(ax_sleeps) < 0.25
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_observe_only_matches_and_remembers_actionable_refs(transport: AsyncMock) -> None:
+    """wait_for works without a control lease, polls until present/absent, and stores actionable refs."""
+    now = [100.0]
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(round(seconds, 4))
+        now[0] += seconds
+
+    spinner = AccessibilityElement(1, 1, 0, "AXProgressIndicator", None, "Loading", 50, True, False, None, ())
+    confirm = AccessibilityElement(1, 1, 0, "AXButton", None, "Confirm Export", None, True, False, WINDOW, ("AXPress",))
+    states = [
+        AccessibilityState("w-1", APP_ID, "Editor", WINDOW, (STATE.elements[0], spinner), False),
+        AccessibilityState("w-2", APP_ID, "Editor", WINDOW, (STATE.elements[0], spinner), False),
+        AccessibilityState("w-3", APP_ID, "Editor", WINDOW, (STATE.elements[0], confirm), False),
+    ]
+
+    class _SequenceProvider(FakeProvider):
+        def get_app_state(
+            self,
+            app_id: str,
+            *,
+            include_elements: bool = True,
+            previous_fingerprint: str | None = None,
+            wait_budget_ms: int = 0,
+            deadline_monotonic: float | None = None,
+            replace_state_id: str | None = None,
+            **_kw: object,
+        ) -> AccessibilityState:
+            self.calls.append(("get_app_state", app_id))
+            self.include_elements_calls.append(include_elements)
+            self.get_app_state_kwargs.append(
+                {
+                    "include_elements": include_elements,
+                    "previous_fingerprint": previous_fingerprint,
+                    "wait_budget_ms": wait_budget_ms,
+                    "deadline_monotonic": deadline_monotonic,
+                    "replace_state_id": replace_state_id,
+                },
+            )
+            return states.pop(0) if len(states) > 1 else states[0]
+
+    provider = _SequenceProvider()
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(allow_control=False),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=lambda: now[0],
+        sleep=fake_sleep,
+    )
+    expires = round((NOW_SECONDS + 10.0) * 1000)
+
+    # Disallowed app is rejected like get_app_state.
+    await _send(bridge, "wait_for", 1, expires_at_ms=expires, app=OTHER_APP_ID, text="Confirm")
+    assert _response(transport).ok is False
+    assert "allowlist" in (_response(transport).error or "")
+
+    # Matches on third poll in observe-only mode with observation="both" (default) -> includes screenshot & refs.
+    await _send(
+        bridge,
+        "wait_for",
+        2,
+        expires_at_ms=expires,
+        app=APP_ID,
+        text="confirm",
+        role="AXButton",
+        timeout_ms=2000,
+    )
+    resp = _response(transport)
+    assert resp.ok is True
+    assert resp.screenshot is not None
+    assert resp.result["matched"] is True
+    assert resp.result["elapsed_ms"] == 150
+    assert resp.result["observation"] == {"mode": "both"}
+    assert sleeps == [0.05, 0.1]
+    assert provider.include_elements_calls == [True, True, True]
+    confirm_el = next(el for el in resp.result["state"]["elements"] if el["name"] == "Confirm Export")
+    matched_state_id = resp.result["state"]["state_id"]
+
+    # State from wait_for is remembered in DesktopObservations so refs are immediately actionable once control is granted.
+    bridge.grant_local_control(600)
+    await _send(
+        bridge,
+        "click_element",
+        3,
+        expires_at_ms=expires,
+        app=APP_ID,
+        state_id=matched_state_id,
+        element_ref=confirm_el["ref"],
+        observation="none",
+    )
+    assert _response(transport).ok is True
+    assert ("click_element", (APP_ID, matched_state_id, 1)) in provider.calls
+
+    # state="absent" matches immediately once spinner is gone, with observation="tree" skipping screenshot.
+    sleeps.clear()
+    await _send(
+        bridge,
+        "wait_for",
+        4,
+        expires_at_ms=expires,
+        app=APP_ID,
+        role="AXProgressIndicator",
+        state="absent",
+        observation="tree",
+    )
+    absent_resp = _response(transport)
+    assert (absent_resp.ok, absent_resp.screenshot, absent_resp.result["matched"]) == (True, None, True)
+    assert absent_resp.result["observation"] == {"mode": "tree"}
+    assert sleeps == []
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_timeout_ttl_bound_screenshot_mode_and_validation(transport: AsyncMock) -> None:
+    """wait_for returns matched=False cleanly at timeout/TTL bound, supports screenshot mode, and validates params."""
+    now = [200.0]
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(round(seconds, 4))
+        now[0] += seconds
+
+    provider = FakeProvider()
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(allow_control=False),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=lambda: now[0],
+        sleep=fake_sleep,
+    )
+
+    # Validation errors fail closed before polling.
+    for seq, params, expected in (
+        (1, {"app": APP_ID}, "at least one of text or role"),
+        (2, {"app": APP_ID, "text": "Save", "state": "gone"}, "present or absent"),
+        (3, {"app": APP_ID, "text": "Save", "timeout_ms": 0}, "integer from 1 to 10000"),
+        (4, {"app": APP_ID, "text": "Save", "observation": "none"}, "wait_for action requires an observation"),
+        (5, {"app": APP_ID, "text": "Save", "settle_ms": 100}, "requires an application control action"),
+        (6, {"app": APP_ID, "text": "Save", "bogus": 1}, "Unexpected desktop parameters: bogus."),
+    ):
+        await _send(bridge, "wait_for", seq, **params)
+        assert _response(transport).ok is False
+        assert expected in (_response(transport).error or "")
+    assert provider.calls == []
+
+    # Timeout capped strictly earlier than command.expires_at_ms even when timeout_ms=10_000 (1s TTL -> 0.75s ceiling).
+    short_expires = round((NOW_SECONDS + 1.0) * 1000)
+    await _send(
+        bridge,
+        "wait_for",
+        7,
+        expires_at_ms=short_expires,
+        app=APP_ID,
+        text="Never Appears",
+        timeout_ms=10_000,
+        observation="tree",
+    )
+    timeout_resp = _response(transport)
+    assert timeout_resp.ok is True
+    assert timeout_resp.result["matched"] is False
+    assert timeout_resp.result["elapsed_ms"] == 750
+    assert "state" in timeout_resp.result
+    assert round(sum(sleeps), 4) == 0.75
+    assert all(
+        isinstance(kw["deadline_monotonic"], float) and kw["deadline_monotonic"] < 200.0 + 1.0
+        for kw in provider.get_app_state_kwargs
+    )
+
+    # observation="screenshot" evaluates AX tree condition, attaches screenshot, and omits elements from state.
+    sleeps.clear()
+    long_expires = round((NOW_SECONDS + 10.0) * 1000)
+    await _send(
+        bridge,
+        "wait_for",
+        8,
+        expires_at_ms=long_expires,
+        app=APP_ID,
+        text="Save",
+        observation="screenshot",
+    )
+    shot_resp = _response(transport)
+    assert shot_resp.ok is True
+    assert shot_resp.screenshot is not None
+    assert shot_resp.result["matched"] is True
+    assert "elements" not in shot_resp.result["state"]
+
+    # Screenshot capture failure degrades cleanly with warning while keeping matched/elapsed_ms/state.
+    provider.screenshot_error = True
+    await _send(
+        bridge,
+        "wait_for",
+        9,
+        expires_at_ms=long_expires,
+        app=APP_ID,
+        text="Save",
+        observation="both",
+    )
+    degraded = _response(transport)
+    assert degraded.ok is True
+    assert degraded.screenshot is None
+    assert degraded.result["matched"] is True
+    assert degraded.result["follow_up_screenshot"] == "failed"
+    assert "warning" in degraded.result
+    assert "state" in degraded.result
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_reused_state_id_invalidates_fingerprint_and_falls_back_to_bounded_settle(
+    transport: AsyncMock,
+) -> None:
+    """Mutating an app invalidates retained fingerprints so a reused state_id honors settle_ms instead of exiting early."""
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(round(seconds, 4))
+
+    provider = FakeProvider()
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+        sleep=fake_sleep,
+    )
+    expires = round((NOW_SECONDS + 10.0) * 1000)
+    await _send(bridge, "get_app_state", 1, expires_at_ms=expires, app=APP_ID, observation="tree")
+    s1 = _response(transport).result["state"]["state_id"]
+
+    # First control action against s1 runs with observation="none" and invalidates s1's stored fingerprint.
+    await _send(
+        bridge,
+        "type_text",
+        2,
+        expires_at_ms=expires,
+        app=APP_ID,
+        state_id=s1,
+        text="hello",
+        observation="none",
+    )
+    assert _response(transport).ok is True
+
+    # Reusing s1 on the next action must NOT pass the stale pre-type_text fingerprint; it honors settle_ms=1000.
+    await _send(
+        bridge,
+        "click",
+        3,
+        expires_at_ms=expires,
+        app=APP_ID,
+        state_id=s1,
+        x=10,
+        y=10,
+        observation="tree",
+        settle_ms=1000,
+    )
+    assert _response(transport).ok is True
+    assert sleeps == [1.0]
+    assert provider.get_app_state_kwargs[-1]["previous_fingerprint"] is None
+    assert provider.get_app_state_kwargs[-1]["wait_budget_ms"] == 0
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_explicit_settle_ms_zero_skips_phase_one_wait_with_mac_backend(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit settle_ms=0 disables phase-1 wait (2 walks / 40ms) whereas omitted settle_ms runs the 450ms wait."""
+    now = [100.0]
+    ax_sleeps: list[float] = []
+
+    def fake_ax_sleep(seconds: float) -> None:
+        ax_sleeps.append(round(seconds, 4))
+        now[0] += seconds
+
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", fake_ax_sleep)
+    backend, _, _ = _fake_mac_backend()
+
+    class _NoopMacProvider(FakeProvider):
+        def get_app_state(
+            self,
+            app_id: str,
+            *,
+            include_elements: bool = True,
+            previous_fingerprint: str | None = None,
+            wait_budget_ms: int = 0,
+            deadline_monotonic: float | None = None,
+            replace_state_id: str | None = None,
+            **_kw: object,
+        ) -> AccessibilityState:
+            return backend.get_app_state(
+                app_id,
+                include_elements=include_elements,
+                previous_fingerprint=previous_fingerprint,
+                wait_budget_ms=wait_budget_ms,
+                deadline_monotonic=deadline_monotonic,
+                replace_state_id=replace_state_id,
+            )
+
+        def click_element(self, *, app_id: str, state_id: str, element_index: int) -> None:
+            backend.click_element(app_id, state_id, element_index)
+
+    bridge = DesktopBridge(
+        object(),
+        _NoopMacProvider(),
+        _policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=lambda: now[0],
+    )
+    expires = round((NOW_SECONDS + 10.0) * 1000)
+
+    # 1) Explicit settle_ms=0 skips phase-1 wait on an unchanged tree (only 40ms phase-2 confirmation).
+    await _send(bridge, "get_app_state", 1, expires_at_ms=expires, app=APP_ID, observation="tree")
+    state1 = _response(transport).result["state"]
+    btn_ref = next(el["ref"] for el in state1["elements"] if el["role"] == "AXButton")
+    ax_sleeps.clear()
+    await _send(
+        bridge,
+        "click_element",
+        2,
+        expires_at_ms=expires,
+        app=APP_ID,
+        state_id=state1["state_id"],
+        element_ref=btn_ref,
+        observation="tree",
+        settle_ms=0,
+    )
+    assert _response(transport).ok is True
+    assert ax_sleeps == [0.04]
+
+    # 2) Omitting settle_ms runs the default 450ms phase-1 change-detection wait on an unchanged tree
+    # (even when clicking an unchanged element via diff.base_state_id after a delta follow-up).
+    state2 = _response(transport).result["state"]
+    assert state2["diff"]["base_state_id"] == state1["state_id"]
+    ax_sleeps.clear()
+    await _send(
+        bridge,
+        "click_element",
+        3,
+        expires_at_ms=expires,
+        app=APP_ID,
+        state_id=state2["diff"]["base_state_id"],
+        element_ref=btn_ref,
+        observation="tree",
+    )
+    assert _response(transport).ok is True
+    assert round(sum(ax_sleeps), 4) == 0.45
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_rejects_primary_screen_and_never_proves_absence_on_truncated_tree(
+    transport: AsyncMock,
+) -> None:
+    """wait_for fails closed on primary-screen and refuses to match absent on truncated trees."""
+    now = [300.0]
+
+    async def fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    truncated_state = AccessibilityState("t-1", APP_ID, "Editor", WINDOW, (STATE.elements[0],), True, "truncated")
+    complete_state = AccessibilityState("t-2", APP_ID, "Editor", WINDOW, (STATE.elements[0],), False, "stable")
+    queued_states: list[AccessibilityState] = [truncated_state, truncated_state]
+
+    class _TruncatedProvider(FakeProvider):
+        def get_app_state(
+            self,
+            app_id: str,
+            *,
+            include_elements: bool = True,
+            previous_fingerprint: str | None = None,
+            wait_budget_ms: int = 0,
+            deadline_monotonic: float | None = None,
+            replace_state_id: str | None = None,
+            **_kw: object,
+        ) -> AccessibilityState:
+            del include_elements, previous_fingerprint, wait_budget_ms, deadline_monotonic, replace_state_id
+            self.calls.append(("get_app_state", app_id))
+            return queued_states.pop(0) if len(queued_states) > 1 else queued_states[0]
+
+    provider = _TruncatedProvider()
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=lambda: now[0],
+        sleep=fake_sleep,
+    )
+    bridge.grant_local_control(computer=True)
+    expires = round((NOW_SECONDS + 10.0) * 1000)
+
+    # primary-screen is rejected cleanly before polling.
+    await _send(bridge, "wait_for", 1, expires_at_ms=expires, app="primary-screen", text="Save")
+    primary_resp = _response(transport)
+    assert primary_resp.ok is False
+    assert "primary-screen is not supported" in (primary_resp.error or "")
+    assert provider.calls == []
+
+    # Truncated tree stays matched=False for state="absent" and includes a clear warning at timeout.
+    await _send(
+        bridge,
+        "wait_for",
+        2,
+        expires_at_ms=expires,
+        app=APP_ID,
+        role="AXProgressIndicator",
+        state="absent",
+        timeout_ms=150,
+        observation="tree",
+    )
+    trunc_resp = _response(transport)
+    assert trunc_resp.ok is True
+    assert trunc_resp.result["matched"] is False
+    assert "truncated" in str(trunc_resp.result.get("warning", "")).lower()
+    assert len(provider.calls) >= 2
+
+    # Once the tree becomes non-truncated without the element, state="absent" matches cleanly without warning.
+    queued_states[:] = [truncated_state, complete_state]
+    await _send(
+        bridge,
+        "wait_for",
+        3,
+        expires_at_ms=expires,
+        app=APP_ID,
+        role="AXProgressIndicator",
+        state="absent",
+        timeout_ms=500,
+        observation="tree",
+    )
+    ok_resp = _response(transport)
+    assert ok_resp.ok is True
+    assert ok_resp.result["matched"] is True
+    assert "warning" not in ok_resp.result
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_multi_poll_adds_at_most_one_retained_backend_state(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-poll wait_for replaces intermediate poll states so live refs in the 128-entry backend cache are not evicted."""
+    now = [400.0]
+
+    async def fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    backend, _, _ = _fake_mac_backend()
+    preserved = [backend.get_app_state(APP_ID).state_id for _ in range(127)]
+    assert len(backend._states) == 127
+
+    class _MacWaitProvider(FakeProvider):
+        def get_app_state(
+            self,
+            app_id: str,
+            *,
+            include_elements: bool = True,
+            previous_fingerprint: str | None = None,
+            wait_budget_ms: int = 0,
+            deadline_monotonic: float | None = None,
+            replace_state_id: str | None = None,
+            **_kw: object,
+        ) -> AccessibilityState:
+            self.calls.append(("get_app_state", app_id))
+            return backend.get_app_state(
+                app_id,
+                include_elements=include_elements,
+                previous_fingerprint=previous_fingerprint,
+                wait_budget_ms=wait_budget_ms,
+                deadline_monotonic=deadline_monotonic,
+                replace_state_id=replace_state_id,
+            )
+
+    provider = _MacWaitProvider()
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(allow_control=False),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=lambda: now[0],
+        sleep=fake_sleep,
+    )
+    expires = round((NOW_SECONDS + 10.0) * 1000)
+    await _send(
+        bridge,
+        "wait_for",
+        1,
+        expires_at_ms=expires,
+        app=APP_ID,
+        text="Never Appears",
+        timeout_ms=600,
+        observation="tree",
+    )
+    resp = _response(transport)
+    assert resp.ok is True
+    assert resp.result["matched"] is False
+    assert len(provider.calls) >= 5
+    assert len(backend._states) == 128
+    assert all(state_id in backend._states for state_id in preserved)
+    assert resp.result["state"]["state_id"] in backend._states
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_does_not_poll_or_match_after_timeout_elapses(transport: AsyncMock) -> None:
+    """wait_for starts no new poll after wait_deadline, but evaluates any in-flight poll that started before it."""
+    wall = [NOW_SECONDS]
+    monotonic = [500.0]
+    on_sleep, on_poll = [], []
+    confirm = AccessibilityElement(1, 1, 0, "AXButton", None, "Confirm", None, True, False, WINDOW, ("AXPress",))
+    states = [
+        AccessibilityState("w-init", APP_ID, "Editor", WINDOW, (STATE.elements[0],), False),
+        AccessibilityState("w-match", APP_ID, "Editor", WINDOW, (STATE.elements[0], confirm), False),
+    ]
+
+    async def fake_sleep(seconds: float) -> None:
+        if on_sleep:
+            on_sleep.pop(0)(seconds)
+        else:
+            monotonic[0] += seconds
+
+    class _TimedProvider(FakeProvider):
+        def get_app_state(
+            self,
+            app_id: str,
+            *,
+            include_elements: bool = True,
+            previous_fingerprint: str | None = None,
+            wait_budget_ms: int = 0,
+            deadline_monotonic: float | None = None,
+            replace_state_id: str | None = None,
+            **_kw: object,
+        ) -> AccessibilityState:
+            del include_elements, previous_fingerprint, wait_budget_ms, deadline_monotonic, replace_state_id
+            self.calls.append(("get_app_state", app_id))
+            if on_poll:
+                on_poll.pop(0)()
+            return states.pop(0) if len(states) > 1 else states[0]
+
+    provider = _TimedProvider()
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(allow_control=False),
+        clock=lambda: wall[0],
+        monotonic_clock=lambda: monotonic[0],
+        sleep=fake_sleep,
+    )
+    expires = round((NOW_SECONDS + 10.0) * 1000)
+
+    # 1) Backoff sleep overshoots timeout_ms=50 (60ms elapsed): must NOT start poll 2 or match w-match.
+    on_sleep.append(lambda _seconds: monotonic.__setitem__(0, monotonic[0] + 0.06))
+    await _send(
+        bridge,
+        "wait_for",
+        1,
+        expires_at_ms=expires,
+        app=APP_ID,
+        text="Confirm",
+        timeout_ms=50,
+        observation="tree",
+    )
+    resp1 = _response(transport)
+    assert (resp1.ok, resp1.result["matched"], resp1.result["elapsed_ms"]) == (True, False, 60)
+    assert resp1.result["state"]["state_id"] == "w-init"
+    assert len(provider.calls) == 1
+
+    # 2) Poll started before wait_deadline takes > timeout_ms=50 and returns a matching state -> reports matched=True.
+    on_poll.append(lambda: monotonic.__setitem__(0, monotonic[0] + 0.06))
+    await _send(
+        bridge,
+        "wait_for",
+        2,
+        expires_at_ms=expires,
+        app=APP_ID,
+        text="Confirm",
+        timeout_ms=50,
+        observation="tree",
+    )
+    resp2 = _response(transport)
+    assert (resp2.ok, resp2.result["matched"], resp2.result["state"]["state_id"]) == (True, True, "w-match")
+
+    # 3) If command TTL expires during a matching poll, state is still discarded with matched=False and expiry warning.
+    retained_before = set(bridge._observations._states)
+    on_poll.append(lambda: wall.__setitem__(0, NOW_SECONDS + 20.0))
+    await _send(
+        bridge,
+        "wait_for",
+        3,
+        expires_at_ms=expires,
+        app=APP_ID,
+        text="Confirm",
+        timeout_ms=50,
+        observation="tree",
+    )
+    resp3 = _response(transport)
+    assert (resp3.ok, resp3.result["matched"], "state" in resp3.result) == (True, False, False)
+    assert "expired" in str(resp3.result.get("warning", "")).lower()
+    assert set(bridge._observations._states) == retained_before
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_tree_discards_state_on_backoff_revocation_and_ttl_expiry(transport: AsyncMock) -> None:
+    """Revocation or command TTL expiry during wait_for backoff sleep discards last_state and warns in tree mode."""
+    wall = [NOW_SECONDS]
+    monotonic = [600.0]
+    on_sleep = []
+
+    async def fake_sleep(seconds: float) -> None:
+        monotonic[0] += seconds
+        if on_sleep:
+            on_sleep.pop(0)()
+
+    provider = FakeProvider(running_apps=[DesktopApp(OTHER_APP_ID, "Terminal", True)])
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(allow_control=True),
+        clock=lambda: wall[0],
+        monotonic_clock=lambda: monotonic[0],
+        sleep=fake_sleep,
+    )
+    expires = round((NOW_SECONDS + 10.0) * 1000)
+
+    # 1) Access revoked during backoff sleep in tree mode: clears last_state and returns access-ended warning.
+    bridge.grant_local_control(computer=True)
+    retained_before = set(bridge._observations._states)
+    on_sleep.append(bridge.revoke_local_control)
+    await _send(
+        bridge,
+        "wait_for",
+        1,
+        expires_at_ms=expires,
+        app=OTHER_APP_ID,
+        text="Never",
+        timeout_ms=500,
+        observation="tree",
+    )
+    rev_resp = _response(transport)
+    assert (rev_resp.ok, rev_resp.result["matched"], "state" in rev_resp.result) == (True, False, False)
+    assert "Access to this application ended" in str(rev_resp.result.get("warning", ""))
+    assert set(bridge._observations._states) == retained_before
+
+    # 2) Command TTL expires during backoff sleep: discards last_state cleanly with expiry warning.
+    retained_before = set(bridge._observations._states)
+    on_sleep.append(lambda: wall.__setitem__(0, NOW_SECONDS + 20.0))
+    await _send(
+        bridge,
+        "wait_for",
+        2,
+        expires_at_ms=expires,
+        app=APP_ID,
+        text="Never",
+        timeout_ms=500,
+        observation="tree",
+    )
+    exp_resp = _response(transport)
+    assert (exp_resp.ok, exp_resp.result["matched"], "state" in exp_resp.result) == (True, False, False)
+    assert "expired" in str(exp_resp.result.get("warning", "")).lower()
+    assert set(bridge._observations._states) == retained_before
     bridge.close()
 
 
@@ -4091,6 +5072,7 @@ async def test_bridge_scoped_and_filtered_get_app_state_end_to_end(
             query: str | None = None,
             root_state_id: str | None = None,
             root_element_index: int | None = None,
+            **_kw: object,
         ) -> AccessibilityState:
             return backend.get_app_state(
                 app_id,
@@ -4685,6 +5667,7 @@ async def test_bridge_diff_interaction_with_filtered_reads_delta_root_ref_and_in
             query: str | None = None,
             root_state_id: str | None = None,
             root_element_index: int | None = None,
+            **_kw: object,
         ) -> AccessibilityState:
             return backend.get_app_state(
                 app_id,
@@ -4821,6 +5804,7 @@ async def test_bridge_diff_cache_isolates_window_pinning_active_switches_title_d
             query: str | None = None,
             root_state_id: str | None = None,
             root_element_index: int | None = None,
+            **_kw: object,
         ) -> AccessibilityState:
             del root_state_id
             self.state_count += 1
@@ -6001,4 +6985,530 @@ async def test_batch_stops_safely_on_title_and_sheet_drift_across_click_fallback
         "Settings - Browser",
         True,
     )
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_preserves_diff_base_isolates_pinned_windows_and_handles_sheets(
+    transport: AsyncMock,
+) -> None:
+    """wait_for intermediate polls never overwrite diff bases; window_id isolation, filtered reads, full_state, and sheets work cleanly."""
+    now = [100.0]
+
+    async def fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    win_101 = AccessibilityElement(0, 0, None, "AXWindow", None, "Main", None, True, False, WINDOW, ())
+    save_101 = AccessibilityElement(1, 1, 0, "AXButton", None, "Save", None, True, False, None, ("AXPress",))
+    win_202 = AccessibilityElement(0, 0, None, "AXWindow", None, "Prefs", None, True, False, WINDOW, ())
+    apply_202 = AccessibilityElement(1, 1, 0, "AXButton", None, "Apply", None, True, False, None, ("AXPress",))
+
+    queued_by_window: dict[int, list[tuple[str, bool]]] = {
+        101: [
+            ("idle", False),  # 1: initial full read
+            ("idle", False),  # 2: filtered read
+            ("loading-1", False),  # 3: wait_for poll 1 (intermediate)
+            ("loading-2", False),  # 4: wait_for poll 2 (intermediate)
+            ("ready", False),  # 5: wait_for poll 3 (matched)
+            ("ready", False),  # 6: full_state=True read
+        ],
+        202: [
+            ("prefs-loading", False),  # 1: pinned wait_for poll 1 (intermediate)
+            ("prefs-ready", False),  # 2: pinned wait_for poll 2 (matched -> full render)
+            ("prefs-after-click", False),  # 3: follow-up after click on wait_for state_id
+            ("prefs-after-click", True),  # 4: pinned wait_for sheet present (full render)
+            ("prefs-after-click", False),  # 5: pinned wait_for sheet absent (full render)
+        ],
+    }
+
+    class _MultiWindowWaitProvider(FakeProvider):
+        def get_app_state(
+            self,
+            app_id: str,
+            *,
+            include_elements: bool = True,
+            window_id: int | None = None,
+            interactive_only: bool = False,
+            query: str | None = None,
+            root_state_id: str | None = None,
+            root_element_index: int | None = None,
+            previous_fingerprint: str | None = None,
+            wait_budget_ms: int = 0,
+            deadline_monotonic: float | None = None,
+            replace_state_id: str | None = None,
+        ) -> AccessibilityState:
+            del root_state_id, previous_fingerprint, wait_budget_ms, deadline_monotonic, replace_state_id
+            self.calls.append(("get_app_state", (app_id, window_id)))
+            self.window_id_calls.append(window_id)
+            self.state_count += 1
+            wid = 101 if window_id is None else window_id
+            queue = queued_by_window[wid]
+            status_text, has_sheet = queue.pop(0) if len(queue) > 1 else queue[0]
+            root_el, btn_el = (win_101, save_101) if wid == 101 else (win_202, apply_202)
+            status_el = AccessibilityElement(
+                2,
+                1,
+                0,
+                "AXStaticText",
+                None,
+                "Status",
+                status_text,
+                True,
+                False,
+                None,
+                (),
+            )
+            elements: tuple[AccessibilityElement, ...] = (root_el, btn_el, status_el)
+            if has_sheet:
+                sheet_el = AccessibilityElement(3, 1, 0, "AXSheet", None, "Confirm", None, True, False, None, ())
+                elements = (*elements, sheet_el)
+            base = AccessibilityState(
+                state_id=f"mw-{self.state_count}",
+                app_id=app_id,
+                app_name="Editor",
+                window=WINDOW,
+                elements=elements if include_elements else (),
+                truncated=False,
+                window_id=wid,
+                window_title=root_el.name,
+                has_attached_sheet=has_sheet,
+            )
+            return filter_accessibility_state(
+                base,
+                interactive_only=interactive_only,
+                query=query,
+                root_index=root_element_index,
+            )
+
+    provider = _MultiWindowWaitProvider()
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=lambda: now[0],
+        sleep=fake_sleep,
+    )
+    expires = round((NOW_SECONDS + 10.0) * 1000)
+
+    # 1. Full read on unpinned window 101 sets diff base S1.
+    await _send(bridge, "get_app_state", 1, expires_at_ms=expires, app=APP_ID, observation="tree")
+    s1 = _response(transport).result["state"]
+    assert ("diff" not in s1, s1["window_id"], len(s1["elements"])) == (True, 101, 3)
+
+    # 2. Filtered read does not overwrite diff base S1.
+    await _send(
+        bridge,
+        "get_app_state",
+        2,
+        expires_at_ms=expires,
+        app=APP_ID,
+        interactive_only=True,
+        observation="tree",
+    )
+    filtered = _response(transport).result["state"]
+    assert (filtered["filtered"], "diff" not in filtered) == (True, True)
+
+    # 3. Multi-poll wait_for on unpinned window 101 diffs against S1 (not intermediate polls or filtered read).
+    await _send(bridge, "wait_for", 3, expires_at_ms=expires, app=APP_ID, text="ready", observation="tree")
+    wait_101 = _response(transport)
+    assert (wait_101.ok, wait_101.result["matched"]) == (True, True)
+    wait_101_state = wait_101.result["state"]
+    assert wait_101_state["diff"] == {
+        "base_state_id": s1["state_id"],
+        "added": 0,
+        "changed": 1,
+        "removed": 0,
+        "unchanged": 2,
+    }
+    assert len(wait_101_state["elements"]) == 1
+    assert wait_101_state["elements"][0]["value"] == "ready"
+
+    # 4. Pinned wait_for on window 202 forwards window_id=202 on every poll, renders full (isolated from 101), and pins follow-ups.
+    calls_before = len(provider.window_id_calls)
+    await _send(
+        bridge,
+        "wait_for",
+        4,
+        expires_at_ms=expires,
+        app=APP_ID,
+        window_id=202,
+        text="prefs-ready",
+        observation="tree",
+    )
+    wait_202 = _response(transport)
+    assert (wait_202.ok, wait_202.result["matched"]) == (True, True)
+    assert provider.window_id_calls[calls_before:] == [202, 202]
+    wait_202_state = wait_202.result["state"]
+    assert ("diff" not in wait_202_state, wait_202_state["window_id"], len(wait_202_state["elements"])) == (
+        True,
+        202,
+        3,
+    )
+
+    apply_ref = next(el["ref"] for el in wait_202_state["elements"] if el["name"] == "Apply")
+    await _send(
+        bridge,
+        "click_element",
+        5,
+        expires_at_ms=expires,
+        app=APP_ID,
+        state_id=wait_202_state["state_id"],
+        element_ref=apply_ref,
+        observation="tree",
+    )
+    click_202 = _response(transport)
+    assert (click_202.ok, provider.window_id_calls[-1]) == (True, 202)
+    assert click_202.result["state"]["diff"]["base_state_id"] == wait_202_state["state_id"]
+
+    # 5. Sheet appearance and dismissal on pinned window 202 via wait_for both render full (never diff across sheet state).
+    await _send(
+        bridge,
+        "wait_for",
+        6,
+        expires_at_ms=expires,
+        app=APP_ID,
+        window_id=202,
+        role="AXSheet",
+        observation="tree",
+    )
+    sheet_present = _response(transport)
+    assert (sheet_present.ok, sheet_present.result["matched"], "diff" not in sheet_present.result["state"]) == (
+        True,
+        True,
+        True,
+    )
+    assert any(el["role"] == "AXSheet" for el in sheet_present.result["state"]["elements"])
+
+    await _send(
+        bridge,
+        "wait_for",
+        7,
+        expires_at_ms=expires,
+        app=APP_ID,
+        window_id=202,
+        role="AXSheet",
+        state="absent",
+        observation="tree",
+    )
+    sheet_absent = _response(transport)
+    assert (sheet_absent.ok, sheet_absent.result["matched"], "diff" not in sheet_absent.result["state"]) == (
+        True,
+        True,
+        True,
+    )
+
+    # 6. full_state=True on window 101 forces full render without disturbing pinned window 202.
+    await _send(bridge, "get_app_state", 8, expires_at_ms=expires, app=APP_ID, full_state=True, observation="tree")
+    full_101 = _response(transport).result["state"]
+    assert ("diff" not in full_101, full_101["window_id"], len(full_101["elements"])) == (True, 101, 3)
+    bridge.close()
+
+
+def _mac_autowait_cross_pr_harness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[DesktopBridge, object, list[float], list[float]]:
+    now = [200.0]
+    ax_sleeps: list[float] = []
+    bridge_sleeps: list[float] = []
+
+    def fake_ax_sleep(seconds: float) -> None:
+        ax_sleeps.append(round(seconds, 4))
+        now[0] += seconds
+
+    async def fake_bridge_sleep(seconds: float) -> None:
+        bridge_sleeps.append(round(seconds, 4))
+        now[0] += seconds
+
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", fake_ax_sleep)
+
+    backend, services, _ = _fake_mac_backend()
+    window_ids = {"window-1": 101, "window-2": 202, "modal-sheet": 303}
+    monkeypatch.setattr(
+        "mindroom.desktop.accessibility.macos_skylight.ax_window_id",
+        lambda ref: window_ids.get(ref),
+    )
+    services.attributes["window-1"].update(title="Main", children=UserList(["search-box", "submit-btn"]))
+    services.attributes.update(
+        {
+            "search-box": {
+                "role": "AXSearchField",
+                "title": "Search",
+                "value": "",
+                "enabled": True,
+                "settable": True,
+                "position": SimpleNamespace(x=20, y=20),
+                "size": SimpleNamespace(width=200, height=28),
+            },
+            "submit-btn": {
+                "role": "AXButton",
+                "title": "Submit",
+                "enabled": True,
+                "position": SimpleNamespace(x=230, y=20),
+                "size": SimpleNamespace(width=80, height=28),
+            },
+            "window-2": {
+                "role": "AXWindow",
+                "title": "Prefs",
+                "position": SimpleNamespace(x=100, y=100),
+                "size": SimpleNamespace(width=500, height=400),
+                "children": UserList(["close-btn"]),
+            },
+            "close-btn": {"role": "AXButton", "title": "Close", "enabled": True},
+            "modal-sheet": {
+                "role": "AXSheet",
+                "title": "Saved Sheet",
+                "position": SimpleNamespace(x=40, y=40),
+                "size": SimpleNamespace(width=300, height=180),
+                "children": UserList(["sheet-done"]),
+            },
+            "sheet-done": {"role": "AXButton", "title": "Done", "enabled": True},
+        },
+    )
+    services.actions.update(
+        {
+            "submit-btn": UserList(["AXPress"]),
+            "close-btn": UserList(["AXPress"]),
+            "sheet-done": UserList(["AXPress"]),
+        },
+    )
+    services.windows = ["window-1", "window-2"]
+
+    class _FullMacProvider(FakeProvider):
+        def get_app_state(
+            self,
+            app_id: str,
+            *,
+            include_elements: bool = True,
+            window_id: int | None = None,
+            interactive_only: bool = False,
+            query: str | None = None,
+            root_state_id: str | None = None,
+            root_element_index: int | None = None,
+            previous_fingerprint: str | None = None,
+            wait_budget_ms: int = 0,
+            deadline_monotonic: float | None = None,
+            replace_state_id: str | None = None,
+        ) -> AccessibilityState:
+            return backend.get_app_state(
+                app_id,
+                include_elements=include_elements,
+                window_id=window_id,
+                interactive_only=interactive_only,
+                query=query,
+                root_state_id=root_state_id,
+                root_element_index=root_element_index,
+                previous_fingerprint=previous_fingerprint,
+                wait_budget_ms=wait_budget_ms,
+                deadline_monotonic=deadline_monotonic,
+                replace_state_id=replace_state_id,
+            )
+
+        def click_element(self, *, app_id: str, state_id: str, element_index: int) -> None:
+            backend.click_element(app_id, state_id, element_index)
+            super().click_element(app_id=app_id, state_id=state_id, element_index=element_index)
+
+        def set_value(self, *, app_id: str, state_id: str, element_index: int, value: str) -> None:
+            backend.set_value(app_id, state_id, element_index, value)
+            super().set_value(app_id=app_id, state_id=state_id, element_index=element_index, value=value)
+
+        def keypress(
+            self,
+            *,
+            app_id: str,
+            state_id: str,
+            keys: list[str],
+            element_index: int | None = None,
+            allow_window_fallback: bool = False,
+        ) -> None:
+            target = (
+                backend.prepare_element_keypress(app_id, state_id, element_index)
+                if element_index is not None
+                else backend.prepare_keyboard(app_id, state_id, allow_window_fallback=allow_window_fallback)
+            )
+            target()
+            super().keypress(
+                app_id=app_id,
+                state_id=state_id,
+                keys=keys,
+                element_index=element_index,
+                allow_window_fallback=allow_window_fallback,
+            )
+
+    bridge = DesktopBridge(
+        object(),
+        _FullMacProvider(),
+        _policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=lambda: now[0],
+        sleep=fake_bridge_sleep,
+    )
+    return bridge, services, ax_sleeps, bridge_sleeps
+
+
+@pytest.mark.asyncio
+async def test_batch_and_diff_base_reuse_with_change_aware_autowait(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single-step batch exits early on delayed AXSheet, multi-step batch honors settle, and diff.base_state_id reuses fresh fingerprint."""
+    bridge, services, ax_sleeps, bridge_sleeps = _mac_autowait_cross_pr_harness(monkeypatch)
+    expires = round((NOW_SECONDS + 10.0) * 1000)
+
+    # 1. Single-mutation batch with settle_ms=1500 exits early at 120ms when delayed AXSheet opens and renders full.
+    await _send(bridge, "get_app_state", 1, expires_at_ms=expires, app=APP_ID, observation="tree")
+    s1 = _response(transport).result["state"]
+    submit_ref1 = next(el["ref"] for el in s1["elements"] if el["name"] == "Submit")
+    ax_sleeps.clear()
+    bridge_sleeps.clear()
+    services.collection_count = 0  # type: ignore[attr-defined]
+    services.collection_hook = (  # type: ignore[attr-defined]
+        lambda count: (
+            services.attributes["window-1"].__setitem__("sheets", UserList(["modal-sheet"]))  # type: ignore[attr-defined]
+            if count == 4
+            else None
+        )
+    )
+    await _send(
+        bridge,
+        "batch",
+        2,
+        expires_at_ms=expires,
+        app=APP_ID,
+        state_id=s1["state_id"],
+        observation="tree",
+        settle_ms=1500,
+        steps=[{"action": "click_element", "element_ref": submit_ref1}],
+    )
+    batch1 = _response(transport)
+    assert (batch1.ok, batch1.result["completed_steps"], "diff" not in batch1.result["state"]) == (True, 1, True)
+    assert any(el["role"] == "AXSheet" for el in batch1.result["state"]["elements"])
+    assert (bridge_sleeps, ax_sleeps) == ([], [0.04, 0.08, 0.04])
+
+    # 2. Multi-mutation batch invalidates pre-batch fingerprint and honors bounded settle_ms.
+    services.collection_hook = None  # type: ignore[attr-defined]
+    services.attributes["window-1"]["sheets"] = UserList([])  # type: ignore[attr-defined]
+    await _send(bridge, "get_app_state", 3, expires_at_ms=expires, app=APP_ID, observation="tree")
+    s2 = _response(transport).result["state"]
+    search_ref2 = next(el["ref"] for el in s2["elements"] if el["role"] == "AXSearchField")
+    submit_ref2 = next(el["ref"] for el in s2["elements"] if el["name"] == "Submit")
+    ax_sleeps.clear()
+    bridge_sleeps.clear()
+    await _send(
+        bridge,
+        "batch",
+        4,
+        expires_at_ms=expires,
+        app=APP_ID,
+        state_id=s2["state_id"],
+        observation="tree",
+        settle_ms=250,
+        steps=[
+            {"action": "set_value", "element_ref": search_ref2, "value": "Alice"},
+            {"action": "wait", "ms": 100},
+            {"action": "keypress", "element_ref": search_ref2, "keys": ["Return"]},
+        ],
+    )
+    batch2 = _response(transport)
+    assert (batch2.ok, batch2.result["completed_steps"], batch2.result["state"]["diff"]["base_state_id"]) == (
+        True,
+        3,
+        s2["state_id"],
+    )
+    assert bridge_sleeps == [0.1, 0.25]
+
+    # 3. Clicking unchanged Submit via diff.base_state_id (s2) uses post-batch fingerprint ("Alice"), catching delayed sheet at 120ms.
+    ax_sleeps.clear()
+    bridge_sleeps.clear()
+    services.collection_count = 0  # type: ignore[attr-defined]
+    services.collection_hook = (  # type: ignore[attr-defined]
+        lambda count: (
+            services.attributes["window-1"].__setitem__("sheets", UserList(["modal-sheet"]))  # type: ignore[attr-defined]
+            if count == 4
+            else None
+        )
+    )
+    await _send(
+        bridge,
+        "click_element",
+        5,
+        expires_at_ms=expires,
+        app=APP_ID,
+        state_id=batch2.result["state"]["diff"]["base_state_id"],
+        element_ref=submit_ref2,
+        observation="tree",
+        settle_ms=1500,
+    )
+    base_click = _response(transport)
+    assert (base_click.ok, "diff" not in base_click.result["state"], bridge_sleeps, ax_sleeps) == (
+        True,
+        True,
+        [],
+        [0.04, 0.08, 0.04],
+    )
+    assert any(el["role"] == "AXSheet" for el in base_click.result["state"]["elements"])
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_filtered_read_and_mid_wait_pinned_window_close_with_change_aware_autowait(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Filtered reads skip bogus fingerprints (bounded settle_ms) and mid-wait pinned window close falls back with warning and full render."""
+    bridge, services, _, bridge_sleeps = _mac_autowait_cross_pr_harness(monkeypatch)
+    expires = round((NOW_SECONDS + 10.0) * 1000)
+
+    # 1. Filtered observation skips bogus filtered previous_fingerprint and uses bounded settle_ms sleep.
+    await _send(
+        bridge,
+        "get_app_state",
+        1,
+        expires_at_ms=expires,
+        app=APP_ID,
+        interactive_only=True,
+        observation="tree",
+    )
+    s_filt = _response(transport).result["state"]
+    filt_submit_ref = next(el["ref"] for el in s_filt["elements"] if el["name"] == "Submit")
+    bridge_sleeps.clear()
+    await _send(
+        bridge,
+        "click_element",
+        2,
+        expires_at_ms=expires,
+        app=APP_ID,
+        state_id=s_filt["state_id"],
+        element_ref=filt_submit_ref,
+        observation="tree",
+        settle_ms=200,
+    )
+    assert (_response(transport).ok, bridge_sleeps) == (True, [0.2])
+
+    # 2. Pinned window 202 closes during Phase 1 change-aware wait -> falls back to active window 101 with warning & full render.
+    await _send(bridge, "get_app_state", 3, expires_at_ms=expires, app=APP_ID, window_id=202, observation="tree")
+    s_win2 = _response(transport).result["state"]
+    close_ref = next(el["ref"] for el in s_win2["elements"] if el["name"] == "Close")
+    services.collection_count = 0  # type: ignore[attr-defined]
+    services.collection_hook = (  # type: ignore[attr-defined]
+        lambda count: setattr(services, "windows", ["window-1"]) if count == 3 else None
+    )
+    await _send(
+        bridge,
+        "click_element",
+        4,
+        expires_at_ms=expires,
+        app=APP_ID,
+        state_id=s_win2["state_id"],
+        element_ref=close_ref,
+        observation="tree",
+        settle_ms=1000,
+    )
+    closed_resp = _response(transport)
+    assert closed_resp.ok is True
+    assert "Pinned window 202 closed; follow-up fell back to the active window." in str(
+        closed_resp.result.get("warning"),
+    )
+    assert (closed_resp.result["state"]["window_id"], "diff" not in closed_resp.result["state"]) == (101, True)
     bridge.close()

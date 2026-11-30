@@ -200,6 +200,7 @@ class FakeProvider:
     state_error_after: int | None = None
     state_count: int = 0
     include_elements_calls: list[bool] = field(default_factory=list)
+    get_app_state_kwargs: list[dict[str, object]] = field(default_factory=list)
     window_id_calls: list[int | None] = field(default_factory=list)
     window_fallback_calls: list[tuple[str, bool]] = field(default_factory=list)
 
@@ -234,11 +235,25 @@ class FakeProvider:
         query: str | None = None,
         root_state_id: str | None = None,
         root_element_index: int | None = None,
+        previous_fingerprint: str | None = None,
+        wait_budget_ms: int = 0,
+        deadline_monotonic: float | None = None,
+        replace_state_id: str | None = None,
     ) -> AccessibilityState:
         """Return a fresh state or fail after the configured number of reads."""
         del root_state_id
         self.calls.append(("get_app_state", app_id))
         self.include_elements_calls.append(include_elements)
+        self.get_app_state_kwargs.append(
+            {
+                "include_elements": include_elements,
+                "window_id": window_id,
+                "previous_fingerprint": previous_fingerprint,
+                "wait_budget_ms": wait_budget_ms,
+                "deadline_monotonic": deadline_monotonic,
+                "replace_state_id": replace_state_id,
+            },
+        )
         self.window_id_calls.append(window_id)
         if self.state_error_after is not None and self.state_count >= self.state_error_after:
             msg = "App state failed."

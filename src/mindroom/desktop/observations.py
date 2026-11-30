@@ -7,7 +7,13 @@ from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
-from mindroom.desktop.accessibility import MAX_RETAINED_STATES, STATE_TTL_SECONDS, AccessibilityState
+from mindroom.desktop.accessibility import (
+    MAX_RETAINED_STATES,
+    PRIMARY_SCREEN_APP_ID,
+    STATE_TTL_SECONDS,
+    AccessibilityState,
+    state_fingerprint,
+)
 from mindroom.desktop.protocol import DESKTOP_CONTROL_ACTIONS, DesktopCommand, DesktopProtocolError
 
 if TYPE_CHECKING:
@@ -41,6 +47,7 @@ class _Observation:
     expires_at: float
     screenshot_captured: bool = False
     tree_captured: bool = True
+    fingerprint_valid: bool = True
     pinned_window_id: int | None = None
     rendered_full: bool = True
     diff_base_eligible: bool = True
@@ -224,6 +231,47 @@ class DesktopObservations:
             and observed.screenshot_captured
             and (not observed.tree_captured or observed.state.truncated or observed.state.stability != "stable")
         )
+
+    def state_fingerprint(self, state_id: object) -> str | None:
+        """Return the structural fingerprint for an unmutated complete unfiltered retained tree observation.
+
+        When ``state_id`` is an earlier diff base whose own fingerprint was invalidated by a prior action,
+        reuse the newest unmutated complete tree observation for the exact same scope and window target so
+        subsequent actions on unchanged ``diff.base_state_id`` refs still get change-aware auto-wait.
+        """
+        if not isinstance(state_id, str):
+            return None
+        observed = self._states.get(state_id)
+        if observed is None:
+            return None
+        target = observed
+        if not target.fingerprint_valid:
+            target = next(
+                (
+                    candidate
+                    for candidate in reversed(self._states.values())
+                    if candidate.scope == observed.scope
+                    and candidate.state.app_id == observed.state.app_id
+                    and candidate.state.window_id == observed.state.window_id
+                    and candidate.pinned_window_id == observed.pinned_window_id
+                ),
+                observed,
+            )
+        if (
+            not target.fingerprint_valid
+            or not target.tree_captured
+            or target.state.truncated
+            or target.state.filtered
+            or target.state.app_id == PRIMARY_SCREEN_APP_ID
+        ):
+            return None
+        return state_fingerprint(target.state)
+
+    def invalidate_fingerprints(self, app_id: str) -> None:
+        """Mark retained fingerprints for ``app_id`` stale after a mutating control action runs."""
+        for state_id, observed in list(self._states.items()):
+            if observed.state.app_id == app_id and observed.fingerprint_valid:
+                self._states[state_id] = replace(observed, fingerprint_valid=False)
 
     def pinned_window_id(self, state_id: object) -> int | None:
         """Return the explicit window_id pinned to this retained observation, if any."""

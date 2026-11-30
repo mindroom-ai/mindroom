@@ -26,6 +26,7 @@ from mindroom.desktop.input import DESKTOP_SCROLL_DIRECTIONS, normalize_key_chor
 from mindroom.desktop.media import DesktopMediaError, download_encrypted_media, download_encrypted_screenshot
 from mindroom.desktop.protocol import (
     BATCH_STEP_ACTIONS,
+    DEFAULT_WAIT_FOR_TIMEOUT_MS,
     DESKTOP_APP_CONTROL_ACTIONS,
     DESKTOP_CONTROL_ACTIONS,
     DESKTOP_FILE_ACTIONS,
@@ -34,6 +35,7 @@ from mindroom.desktop.protocol import (
     MAX_BATCH_STEPS,
     MAX_BATCH_TOTAL_WAIT_MS,
     MAX_SETTLE_MS,
+    MAX_WAIT_FOR_TIMEOUT_MS,
     DesktopCommand,
     DesktopObservationMode,
     DesktopProtocolError,
@@ -44,6 +46,8 @@ from mindroom.desktop.protocol import (
     desktop_full_state,
     desktop_observation_mode,
     desktop_settle_ms,
+    desktop_wait_for_timeout_ms,
+    desktop_wait_state,
     desktop_window_id,
     validate_batch_steps,
 )
@@ -67,6 +71,7 @@ _READ_ACTIONS = [
     "request_status",
     "list_apps",
     "get_app_state",
+    "wait_for",
     "screenshot",
     "list_folders",
     "list_directory",
@@ -105,14 +110,14 @@ _DESKTOP_READ_PARAMETERS: dict[str, object] = {
         "window_id": {
             "type": "integer",
             "minimum": 1,
-            "description": "Optional window_id from state.windows to pin get_app_state or screenshot to one app window.",
+            "description": "Optional window_id from state.windows to pin get_app_state, wait_for, or screenshot to one app window.",
         },
         "observation": {
             "type": "string",
             "enum": ["tree", "screenshot", "both"],
             "description": (
                 "App observation: tree, screenshot, or both (tree skips screenshot; "
-                "defaults to screenshot for action=screenshot, both for get_app_state)."
+                "defaults to screenshot for action=screenshot, both for get_app_state/wait_for)."
             ),
         },
         "full_state": {
@@ -151,6 +156,32 @@ _DESKTOP_READ_PARAMETERS: dict[str, object] = {
             "type": "boolean",
             "default": False,
             "description": "screenshot only: return att_* handle for matrix_message (no plaintext saved).",
+        },
+        "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000,
+            "description": "wait_for: case-insensitive substring match against element name or value.",
+        },
+        "role": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "wait_for: exact AX role match (e.g. AXSheet, AXButton).",
+        },
+        "state": {
+            "type": "string",
+            "enum": ["present", "absent"],
+            "description": "wait_for: wait for match to be present (default) or absent.",
+        },
+        "timeout_ms": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": MAX_WAIT_FOR_TIMEOUT_MS,
+            "description": (
+                f"wait_for: max milliseconds to wait (1-{MAX_WAIT_FOR_TIMEOUT_MS}, "
+                f"default {DEFAULT_WAIT_FOR_TIMEOUT_MS}; bounded by request timeout)."
+            ),
         },
         "root_id": {"type": "string", "description": "Folder ID from list_folders."},
         "path": {
@@ -282,8 +313,10 @@ _DESKTOP_CONTROL_PARAMETERS: dict[str, object] = {
             "minimum": 0,
             "maximum": MAX_SETTLE_MS,
             "description": (
-                "Optional milliseconds (0-2000) to wait after a control action before capturing "
-                "the follow-up observation (positive values are rejected when observation=none; 0 is omitted)."
+                "Optional max milliseconds (0-2000) to wait for the UI to change before capturing "
+                "the follow-up observation (exits early when the tree changes; omit for adaptive wait, "
+                "0 disables wait; use desktop_read(action='wait_for') for slower loads; "
+                "positive values are rejected when observation=none)."
             ),
         },
     },
@@ -294,7 +327,8 @@ _DESKTOP_READ_DESCRIPTION = (
     "Status: status reports enabled capabilities (apps, folders, shell); gui_mode (observe_only/control) covers app "
     "control only. Use action='request_status' with request_id to recover unknown/timed-out desktop or shell outcomes "
     "without repeating the action.\n"
-    "Apps: list_apps -> get_app_state or screenshot (pass window_id from state.windows to target a specific window). "
+    "Apps: list_apps -> get_app_state, wait_for (poll until text/role is present or absent), or screenshot "
+    "(pass window_id from state.windows to target a specific window). "
     "get_app_state returns condensed elements (omits enabled=true, settable=false, empty actions, and passive node "
     "bounds unless include_bounds=true; bounds are [x, y, w, h] normalized 0-1000 relative to window) and accepts "
     "optional window_id, full_state, interactive_only, query, root_ref, and include_bounds. Repeated unfiltered reads "
@@ -315,7 +349,8 @@ _DESKTOP_CONTROL_DESCRIPTION = (
     "use action='batch' with steps=[...] (up to 10 steps, one follow-up observation) instead of separate calls. "
     "Coordinate steps (click, double_click, hover, drag, scroll) only work before the first step that changes the UI. "
     "Never issue multiple desktop_control calls in parallel in the same turn—concurrent calls to the same device "
-    "are rejected. Use settle_ms (e.g., 500-1500) after state-changing actions instead of extra screenshot calls. "
+    "are rejected. Use settle_ms (0-2000; 0 disables wait) to cap post-action change wait, or "
+    "desktop_read(action='wait_for') for slower loads instead of extra screenshot calls. "
     "Follow-up tree observations return a delta relative to the last full observation "
     "(diff.base_state_id); use refs from the latest reply or base refs paired with diff.base_state_id "
     "(element_index is only valid paired with the full state_id that issued it; pass full_state=true to "
@@ -376,6 +411,10 @@ class DesktopTools(Toolkit):
         root_ref: str | None = None,
         include_bounds: bool = False,
         return_attachment: bool = False,
+        text: str | None = None,
+        role: str | None = None,
+        state: str | None = None,
+        timeout_ms: int | None = None,
         root_id: str | None = None,
         path: str | None = None,
         offset: int | None = None,
@@ -395,6 +434,10 @@ class DesktopTools(Toolkit):
                 query=query,
                 root_ref=root_ref,
                 include_bounds=include_bounds,
+                text=text,
+                role=role,
+                state=state,
+                timeout_ms=timeout_ms,
             ),
             local_arguments=_LocalArguments(root_id=root_id, path=path, offset=offset),
             observation=observation,
@@ -515,13 +558,13 @@ class DesktopTools(Toolkit):
                 parameters = _action_parameters(
                     action,
                     app_arguments,
-                    settle_ms=resolved_settle_ms,
+                    settle_ms=resolved_settle_ms or 0,
                     timeout_seconds=transport_timeout,
                 )
             desktop_app_state_options(action, parameters, mode=mode)
             if mode != "both":
                 parameters["observation"] = mode
-            if resolved_settle_ms > 0:
+            if resolved_settle_ms is not None:
                 parameters["settle_ms"] = resolved_settle_ms
             now_ms = round(time.time() * 1000)
             desktop_command = DesktopCommand(
@@ -672,12 +715,14 @@ def _resolve_observation_and_settle(
     observation: str | None,
     settle_ms: int | None,
     timeout_seconds: float,
-) -> tuple[DesktopObservationMode, int]:
+) -> tuple[DesktopObservationMode, int | None]:
     resolved_observation: object = (
         ("screenshot" if action == "screenshot" else "both") if observation is None else observation
     )
     mode = desktop_observation_mode(action, resolved_observation)
     resolved_settle_ms = desktop_settle_ms(action, settle_ms, supplied=settle_ms is not None, mode=mode)
+    if settle_ms is None:
+        return mode, None
     if resolved_settle_ms > 0 and resolved_settle_ms >= round(timeout_seconds * 1000):
         msg = "Desktop settle_ms must be shorter than the request timeout."
         raise DesktopProtocolError(msg)
@@ -689,13 +734,13 @@ def _failed_response_error(
     response: DesktopResponse,
     *,
     requested_mode: DesktopObservationMode,
-    requested_settle_ms: int,
+    requested_settle_ms: int | None,
     requested_window_id: int | None = None,
 ) -> ToolValue:
     legacy_option: str | None = None
     if requested_mode == "none" and response.error == "Desktop observation must be tree, screenshot, or both.":
         legacy_option = "observation='none'"
-    elif requested_settle_ms > 0 and response.error == "Unexpected desktop parameters: settle_ms.":
+    elif requested_settle_ms is not None and response.error == "Unexpected desktop parameters: settle_ms.":
         legacy_option = "settle_ms"
     elif requested_window_id is not None and response.error == "Unexpected desktop parameters: window_id.":
         legacy_option = "window_id"
@@ -717,7 +762,7 @@ async def _tool_result_from_response(
     context: ToolRuntimeContext,
     return_attachment: bool,
     requested_mode: DesktopObservationMode = "both",
-    requested_settle_ms: int = 0,
+    requested_settle_ms: int | None = None,
     requested_window_id: int | None = None,
 ) -> ToolValue:
     if not response.ok:
@@ -791,7 +836,7 @@ def _screenshot_decryption_error_result(
     is_partial: bool,
 ) -> ToolValue:
     partial_payload = _result_without_screenshot_dependent_state_id(result)
-    if action == "get_app_state":
+    if action in {"get_app_state", "wait_for"}:
         return _partial_result(
             action,
             result=partial_payload,
@@ -843,7 +888,7 @@ def _result_without_screenshot(
         and "warning" not in response.result
     ):
         return ToolValue(content=content)
-    if action == "get_app_state" and isinstance(response.result.get("warning"), str):
+    if action in {"get_app_state", "wait_for"} and isinstance(response.result.get("warning"), str):
         return _partial_result(action, result=response.result, message=_partial_warning(response.result))
     action_may_have_run = response.result.get("action_completed") is True or response.result.get("action_outcome") in {
         "partial",
@@ -884,6 +929,9 @@ class _AppArguments:
     duration_ms: int = 500
     steps: list[dict[str, object]] | None = None
     settle_ms: int | None = None
+    role: str | None = None
+    state: str | None = None
+    timeout_ms: int | None = None
     full_state: bool = False
     interactive_only: bool = False
     query: str | None = None
@@ -968,6 +1016,19 @@ def _bounded_integer(value: int, *, name: str, minimum: int, maximum: int | None
 _BATCH_TOP_LEVEL_ARGUMENTS = frozenset({"app", "state_id", "steps", "settle_ms"})
 
 
+def _reject_unexpected_wait_arguments(action: str, arguments: _AppArguments) -> None:
+    if action == "wait_for":
+        return
+    checks: list[tuple[str, object]] = [
+        ("role", arguments.role),
+        ("state", arguments.state),
+        ("timeout_ms", arguments.timeout_ms),
+    ]
+    if action != "type_text":
+        checks.append(("text", arguments.text))
+    _reject_supplied(action, [name for name, value in checks if value is not None])
+
+
 def _reject_unexpected_app_state_filters(action: str, arguments: _AppArguments) -> None:
     if action == "get_app_state":
         return
@@ -989,6 +1050,7 @@ def _action_parameters(
     settle_ms: int = 0,
     timeout_seconds: float = 30.0,
 ) -> dict[str, object]:
+    _reject_unexpected_wait_arguments(action, arguments)
     _reject_unexpected_app_state_filters(action, arguments)
     resolved_window_id = desktop_window_id(
         action,
@@ -1014,6 +1076,15 @@ def _action_parameters(
             arguments,
             full_state=resolved_full_state,
             window_id=resolved_window_id,
+        )
+    if action == "wait_for":
+        return _wait_for_parameters(
+            app_id=app_id,
+            window_id=resolved_window_id,
+            text=arguments.text,
+            role=arguments.role,
+            state=arguments.state,
+            timeout_ms=arguments.timeout_ms,
         )
     if action == "batch":
         return _batch_action_parameters(app_id, arguments, settle_ms=settle_ms, timeout_seconds=timeout_seconds)
@@ -1061,6 +1132,32 @@ def _stateful_action_parameters(action: str, app_id: str, arguments: _AppArgumen
         pages=arguments.pages,
         keys=arguments.keys,
     )
+
+
+def _wait_for_parameters(
+    *,
+    app_id: str,
+    window_id: int | None,
+    text: str | None,
+    role: str | None,
+    state: str | None,
+    timeout_ms: int | None,
+) -> dict[str, object]:
+    parameters: dict[str, object] = {"app": app_id}
+    if window_id is not None:
+        parameters["window_id"] = window_id
+    if text is not None:
+        parameters["text"] = _required_argument(text, name="text")
+    if role is not None:
+        parameters["role"] = _required_argument(role, name="role")
+    if "text" not in parameters and "role" not in parameters:
+        msg = "wait_for requires at least one of text or role."
+        raise ValueError(msg)
+    if state is not None:
+        parameters["state"] = desktop_wait_state(state)
+    if timeout_ms is not None:
+        parameters["timeout_ms"] = desktop_wait_for_timeout_ms(timeout_ms, supplied=True)
+    return parameters
 
 
 def _batch_action_parameters(

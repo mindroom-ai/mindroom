@@ -31,8 +31,9 @@ from mindroom.desktop.accessibility import (
     MacAccessibilityBackend,
     ScreenshotOnlyAccessibilityBackend,
     _element_signature,
-    _state_fingerprint,
     diff_accessibility_states,
+    matches_wait_condition,
+    state_fingerprint,
 )
 
 
@@ -558,7 +559,7 @@ def test_mac_state_ignores_non_actionable_image_animation() -> None:
     state = backend.get_app_state("com.example.Editor")
 
     assert next(element for element in state.elements if element.role == "AXImage").name == "trash"
-    assert services.collection_count == 4
+    assert services.collection_count == 2
 
 
 def test_mac_semantic_action_rejects_disabled_element_before_invocation() -> None:
@@ -578,7 +579,7 @@ def test_mac_state_waits_for_stable_observations(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
 
     def update_after_initial_matching_observation(collection_count: int) -> None:
-        if collection_count == 3:
+        if collection_count == 2:
             services.attributes["button"]["title"] = "Publish"
 
     services.collection_hook = update_after_initial_matching_observation
@@ -586,7 +587,7 @@ def test_mac_state_waits_for_stable_observations(monkeypatch: pytest.MonkeyPatch
     state = backend.get_app_state("com.example.Editor")
 
     assert next(element for element in state.elements if element.role == "AXButton").name == "Publish"
-    assert services.collection_count == 6
+    assert services.collection_count == 3
 
 
 def test_mac_semantic_action_rejects_changed_target_value() -> None:
@@ -1525,6 +1526,218 @@ def test_mac_flatten_discounts_unnamed_wrappers_up_to_raw_depth_cap() -> None:
     assert max(el.depth for el in semantic_state.elements) == 12
 
 
+def test_mac_idle_fast_path_uses_two_walks_and_adaptive_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Idle reads finish in 2 AX walks (40ms), while active transitions back off 40 -> 80 -> 120 -> 200ms."""
+    now = [100.0]
+    sleeps: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(round(seconds, 4))
+        now[0] += seconds
+
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", fake_sleep)
+
+    backend, services, _ = _fake_mac_backend()
+    idle = backend.get_app_state("com.example.Editor")
+    assert idle.stability == "stable"
+    assert idle.fingerprint == state_fingerprint(idle)
+    assert services.collection_count == 2
+    assert sleeps == [0.04]
+
+    sleeps.clear()
+    services.collection_count = 0
+    services.collection_hook = lambda count: services.attributes["button"].update(title=f"Tick {count}")
+    unstable = backend.get_app_state("com.example.Editor")
+    assert unstable.stability == "unstable"
+    assert sleeps[:4] == [0.04, 0.08, 0.12, 0.2]
+    assert round(sum(sleeps), 4) == 1.5
+
+
+def test_mac_post_action_two_phase_wait_detects_early_delayed_and_window_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Phase 1 exits immediately on change (sync, delayed, or window switch) and settles via Phase 2."""
+    now = [10.0]
+    sleeps: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(round(seconds, 4))
+        now[0] += seconds
+
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", fake_sleep)
+
+    backend, services, _ = _fake_mac_backend()
+    before = backend.get_app_state("com.example.Editor")
+    previous_fp = before.fingerprint
+
+    # 1) Immediate sync change on walk 1: zero Phase 1 wait, single 40ms Phase 2 confirmation walk.
+    sleeps.clear()
+    services.collection_count = 0
+    services.attributes["button"]["title"] = "Saved"
+    immediate = backend.get_app_state("com.example.Editor", previous_fingerprint=previous_fp, wait_budget_ms=1500)
+    assert immediate.stability == "stable"
+    assert next(el for el in immediate.elements if el.role == "AXButton").name == "Saved"
+    assert services.collection_count == 2
+    assert sleeps == [0.04]
+
+    # 2) Delayed dialog opening after ~120ms: Phase 1 catches it on walk 3, exits early, Phase 2 confirms.
+    sleeps.clear()
+    services.collection_count = 0
+    services.attributes["button"]["title"] = "Save"
+    services.attributes["dialog"] = {"role": "AXSheet", "title": "Confirm"}
+
+    def open_dialog_later(count: int) -> None:
+        if count == 3:
+            services.attributes["window-1"]["children"] = UserList(["button", "password", "dialog"])
+
+    services.collection_hook = open_dialog_later
+    delayed = backend.get_app_state("com.example.Editor", previous_fingerprint=previous_fp, wait_budget_ms=1500)
+    assert delayed.stability == "stable"
+    assert any(el.role == "AXSheet" and el.name == "Confirm" for el in delayed.elements)
+    assert services.collection_count == 4
+    assert sleeps == [0.04, 0.08, 0.04]
+
+    # 3) Window switch during Phase 1 (even with identical tree/bounds): switches cleanly to window-2.
+    sleeps.clear()
+    services.collection_count = 0
+    services.attributes["window-1"]["children"] = UserList(["button", "password"])
+    services.attributes["window-2"]["children"] = UserList(["button", "password"])
+
+    def switch_window(count: int) -> None:
+        if count == 2:
+            services.window = "window-2"
+
+    services.collection_hook = switch_window
+    switched = backend.get_app_state("com.example.Editor", previous_fingerprint=previous_fp, wait_budget_ms=450)
+    assert switched.stability == "stable"
+    assert backend._states[switched.state_id].window_reference == "window-2"
+    assert services.collection_count == 3
+    assert sleeps == [0.04, 0.04]
+
+
+def test_mac_post_action_noop_wait_and_passive_volatile_roles_never_stall(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No-op clicks exit cleanly at wait_budget_ms as stable; passive animations neither trigger nor stall."""
+    now = [50.0]
+    sleeps: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(round(seconds, 4))
+        now[0] += seconds
+
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", fake_sleep)
+
+    backend, services, _ = _fake_mac_backend()
+    services.attributes["window-1"]["children"] = UserList(["button", "clock", "spinner"])
+    services.attributes["clock"] = {"role": "AXStaticText", "title": "10:00:00"}
+    services.attributes["spinner"] = {"role": "AXBusyIndicator", "value": 1}
+    before = backend.get_app_state("com.example.Editor")
+    previous_fp = before.fingerprint
+
+    sleeps.clear()
+    services.collection_count = 0
+
+    def tick_passive(count: int) -> None:
+        services.attributes["clock"]["title"] = f"10:00:0{count}"
+        services.attributes["spinner"]["value"] = count
+
+    services.collection_hook = tick_passive
+    after = backend.get_app_state("com.example.Editor", previous_fingerprint=previous_fp, wait_budget_ms=450)
+    assert after.stability == "stable"
+    assert round(sum(sleeps), 4) == 0.45
+
+
+def test_mac_get_app_state_obeys_monotonic_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Polling never sleeps past deadline_monotonic (and skips sleeps entirely when already expired)."""
+    now = [200.0]
+    sleeps: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(round(seconds, 4))
+        now[0] += seconds
+
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", fake_sleep)
+
+    backend, services, _ = _fake_mac_backend()
+    services.collection_hook = lambda count: services.attributes["button"].update(title=f"Step {count}")
+
+    bounded = backend.get_app_state("com.example.Editor", deadline_monotonic=now[0] + 0.15)
+    assert bounded.stability == "unstable"
+    assert now[0] <= 200.15 + 1e-9
+    assert sleeps == [0.04, 0.08, 0.03]
+
+    sleeps.clear()
+    services.collection_count = 0
+    expired = backend.get_app_state("com.example.Editor", deadline_monotonic=now[0] - 0.01)
+    assert expired.stability == "unstable"
+    assert sleeps == []
+    assert services.collection_count == 1
+
+
+def test_matches_wait_condition_pure_semantics() -> None:
+    """matches_wait_condition evaluates case-insensitive text on name/value, exact role, conjunction, and absent."""
+    window = DesktopRect(0, 0, 800, 600)
+    state = AccessibilityState(
+        state_id="s1",
+        app_id="com.example.Editor",
+        app_name="Editor",
+        window=window,
+        elements=(
+            AccessibilityElement(0, 0, None, "AXWindow", None, "Editor", None, True, False, window, ()),
+            AccessibilityElement(1, 1, 0, "AXButton", None, "Save Changes", None, True, False, None, ("AXPress",)),
+            AccessibilityElement(2, 1, 0, "AXTextField", None, "Title", "Quarterly Report", True, True, None, ()),
+            AccessibilityElement(3, 1, 0, "AXCheckBox", None, "Auto-save", False, True, True, None, ("AXPress",)),
+            AccessibilityElement(4, 1, 0, "AXProgressIndicator", None, None, 50, True, False, None, ()),
+        ),
+        truncated=False,
+    )
+
+    assert matches_wait_condition(state, text="save changes") is True
+    assert matches_wait_condition(state, text="QUARTERLY") is True
+    assert matches_wait_condition(state, text="false") is False  # non-string bool value is not substring-matched
+    assert matches_wait_condition(state, text="50") is False  # non-string int value is not substring-matched
+    assert matches_wait_condition(state, role="AXProgressIndicator") is True
+    assert matches_wait_condition(state, role="AXSheet") is False
+    assert matches_wait_condition(state, text="Save", role="AXButton") is True
+    assert matches_wait_condition(state, text="Quarterly", role="AXButton") is False  # must match same element
+    assert matches_wait_condition(state, role="AXProgressIndicator", absent=True) is False
+    assert matches_wait_condition(state, role="AXSheet", absent=True) is True
+    assert matches_wait_condition(state, text="Loading...", absent=True) is True
+    assert matches_wait_condition(state, text="Save", absent=True) is False
+
+    # Truncated trees can still confirm presence in the visible prefix, but can never prove absence.
+    truncated = replace(state, truncated=True, stability="truncated")
+    assert matches_wait_condition(truncated, text="Save Changes", absent=False) is True
+    assert matches_wait_condition(truncated, role="AXSheet", absent=True) is False
+    assert matches_wait_condition(truncated, text="Never Present", absent=True) is False
+
+    with pytest.raises(ValueError, match="at least one of text or role"):
+        matches_wait_condition(state)
+
+
+def test_mac_get_app_state_replace_state_id_avoids_evicting_retained_states(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replacing intermediate poll state_ids keeps the retained state cache from evicting live refs."""
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    backend, _, _ = _fake_mac_backend()
+    preserved = [backend.get_app_state("com.example.Editor").state_id for _ in range(127)]
+    assert len(backend._states) == 127
+
+    poll_state_id: str | None = None
+    for _ in range(10):
+        poll_state_id = backend.get_app_state("com.example.Editor", replace_state_id=poll_state_id).state_id
+
+    assert len(backend._states) == 128
+    assert all(state_id in backend._states for state_id in preserved)
+    assert poll_state_id in backend._states
+
+
 def test_mac_window_title_exposure_and_fallback_drift_guard(monkeypatch: pytest.MonkeyPatch) -> None:
     """Window title is exposed, fallback fails closed on tab/title drift, untitled windows stay usable, and semantic actions survive noise."""
     backend, services, _ = _fake_mac_backend()
@@ -2177,7 +2390,7 @@ def test_accessibility_diff_classification_duplicates_moves_and_identical() -> N
     passive_a = _el(1, depth=1, parent_index=0, role="AXStaticText", name="12:00", value="12:00")
     passive_b = _el(1, depth=1, parent_index=0, role="AXStaticText", name="12:01", value="12:01")
     assert _element_signature(passive_a) == _element_signature(passive_b)
-    assert _state_fingerprint(_state("f1", (passive_a,))) == _state_fingerprint(_state("f2", (passive_b,)))
+    assert state_fingerprint(_state("f1", (passive_a,))) == state_fingerprint(_state("f2", (passive_b,)))
 
 
 def test_accessibility_to_result_diff_guards_and_window_change() -> None:
@@ -2777,3 +2990,113 @@ def test_prepare_element_keypress_with_condensed_filtered_sheets_and_window_pinn
     services.windows = ["window-1"]
     with pytest.raises(AccessibilityWindowChangedError, match="target window changed"):
         backend.prepare_element_keypress("com.example.Editor", win2_state.state_id, pref_index)
+
+
+def test_mac_change_aware_wait_pins_window_and_detects_delayed_attached_sheet_transition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Change-aware Phase 1 stays pinned to window_id, exits early on attached AXSheet transitions, and fails closed if closed."""
+    now = [100.0]
+    sleeps: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(round(seconds, 4))
+        now[0] += seconds
+
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", fake_sleep)
+
+    backend, services, _ = _fake_mac_backend()
+    window_ids = {"window-1": 101, "window-2": 202, "sheet-a": 301, "sheet-b": 302}
+    monkeypatch.setattr(
+        "mindroom.desktop.accessibility.macos_skylight.ax_window_id",
+        lambda ref: window_ids.get(ref),
+    )
+    services.attributes["window-1"]["title"] = "Main"
+    services.attributes.update(
+        {
+            "window-2": {
+                "role": "AXWindow",
+                "title": "Preferences",
+                "position": SimpleNamespace(x=100, y=100),
+                "size": SimpleNamespace(width=500, height=400),
+                "children": UserList(["pref-btn"]),
+            },
+            "pref-btn": {"role": "AXButton", "title": "Export", "enabled": True},
+            "sheet-a": {
+                "role": "AXSheet",
+                "title": "Export Sheet",
+                "position": SimpleNamespace(x=120, y=120),
+                "size": SimpleNamespace(width=300, height=180),
+                "children": UserList(["sheet-ok"]),
+            },
+            "sheet-ok": {"role": "AXButton", "title": "Confirm Export", "enabled": True},
+            "sheet-b": {
+                "role": "AXSheet",
+                "title": "Export Sheet",
+                "position": SimpleNamespace(x=140, y=130),
+                "size": SimpleNamespace(width=320, height=200),
+                "children": UserList(["sheet-ok"]),
+            },
+        },
+    )
+    services.actions.update({"pref-btn": UserList(["AXPress"]), "sheet-ok": UserList(["AXPress"])})
+    services.window, services.windows = "window-1", ["window-1", "window-2"]
+
+    before = backend.get_app_state("com.example.Editor", window_id=202)
+    assert (before.window_id, before.has_attached_sheet) == (202, False)
+
+    # 1) Delayed AXSheet attaches on pinned window 202 at walk 3 while window-1 remains focused -> exits early at 120ms.
+    sleeps.clear()
+    services.collection_count = 0
+
+    def attach_sheet_later(count: int) -> None:
+        if count == 3:
+            services.attributes["window-2"]["sheets"] = UserList(["sheet-a"])
+
+    services.collection_hook = attach_sheet_later
+    with_sheet = backend.get_app_state(
+        "com.example.Editor",
+        window_id=202,
+        previous_fingerprint=before.fingerprint,
+        wait_budget_ms=1500,
+    )
+    assert (with_sheet.stability, with_sheet.window_id, with_sheet.has_attached_sheet) == ("stable", 202, True)
+    assert any(el.role == "AXSheet" and el.name == "Export Sheet" for el in with_sheet.elements)
+    assert [w.window_id for w in with_sheet.windows] == [101, 202]
+    assert sleeps == [0.04, 0.08, 0.04]
+
+    # 2) Replacing sheet-a with sheet-b (different rect/window_id, same visible text) still triggers Phase 1 exit via sheet signature.
+    sleeps.clear()
+    services.collection_count = 0
+
+    def swap_sheet(count: int) -> None:
+        if count == 2:
+            services.attributes["window-2"]["sheets"] = UserList(["sheet-b"])
+
+    services.collection_hook = swap_sheet
+    swapped = backend.get_app_state(
+        "com.example.Editor",
+        window_id=202,
+        previous_fingerprint=with_sheet.fingerprint,
+        wait_budget_ms=1500,
+    )
+    assert (swapped.stability, swapped.window_id, swapped.has_attached_sheet) == ("stable", 202, True)
+    assert sleeps == [0.04, 0.04]
+
+    # 3) Closing pinned window 202 during Phase 1 fails closed instead of silently drifting to window-1.
+    sleeps.clear()
+    services.collection_count = 0
+
+    def close_pinned(count: int) -> None:
+        if count == 2:
+            services.windows = ["window-1"]
+
+    services.collection_hook = close_pinned
+    with pytest.raises(AccessibilityError, match="window_id 202"):
+        backend.get_app_state(
+            "com.example.Editor",
+            window_id=202,
+            previous_fingerprint=swapped.fingerprint,
+            wait_budget_ms=1500,
+        )

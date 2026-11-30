@@ -152,6 +152,7 @@ class FakeAccessibilityBackend:
     keyboard_focus_checks_left: int | None = None
     fallback_window_flags: list[tuple[str, bool]] = field(default_factory=list)
     include_elements_calls: list[bool] = field(default_factory=list)
+    get_app_state_kwargs: list[dict[str, object]] = field(default_factory=list)
     window_id_calls: list[int | None] = field(default_factory=list)
 
     def launch_app(self, app_id: str) -> None:
@@ -168,12 +169,26 @@ class FakeAccessibilityBackend:
         query: str | None = None,
         root_state_id: str | None = None,
         root_element_index: int | None = None,
+        previous_fingerprint: str | None = None,
+        wait_budget_ms: int = 0,
+        deadline_monotonic: float | None = None,
+        replace_state_id: str | None = None,
     ) -> AccessibilityState:
-        """Record state capture and include_elements/window_id arguments."""
+        """Record state capture, window_id, and adaptive wait keyword arguments."""
         del interactive_only, query, root_state_id, root_element_index
         self.calls.append(("get_app_state", app_id))
         self.include_elements_calls.append(include_elements)
         self.window_id_calls.append(window_id)
+        self.get_app_state_kwargs.append(
+            {
+                "include_elements": include_elements,
+                "window_id": window_id,
+                "previous_fingerprint": previous_fingerprint,
+                "wait_budget_ms": wait_budget_ms,
+                "deadline_monotonic": deadline_monotonic,
+                "replace_state_id": replace_state_id,
+            },
+        )
         return AccessibilityState("state-1", app_id, "Editor", self.window, (), False, window_id=window_id)
 
     def prepare_capture(self, app_id: str, state_id: str) -> AccessibilityCapture:
@@ -1176,6 +1191,30 @@ def test_provider_forwards_include_elements_and_allow_window_fallback() -> None:
         ("fallback", True),
         ("keyboard", True),
         ("keyboard", True),
+    ]
+
+
+def test_provider_forwards_change_aware_wait_kwargs_to_accessibility_backend() -> None:
+    """PyAutoGuiDesktopProvider passes window_id, previous_fingerprint, wait_budget_ms, and deadline_monotonic through."""
+    provider, _, accessibility = _provider()
+    provider.get_app_state(
+        "com.example.Editor",
+        include_elements=True,
+        window_id=202,
+        previous_fingerprint="abc123",
+        wait_budget_ms=450,
+        deadline_monotonic=123.5,
+        replace_state_id="prev-1",
+    )
+    assert accessibility.get_app_state_kwargs == [
+        {
+            "include_elements": True,
+            "window_id": 202,
+            "previous_fingerprint": "abc123",
+            "wait_budget_ms": 450,
+            "deadline_monotonic": 123.5,
+            "replace_state_id": "prev-1",
+        },
     ]
 
 
