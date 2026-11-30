@@ -386,10 +386,19 @@ def _record_matches(record: Mapping[str, Any], ids: _DebugReportIds) -> bool:
 
 def _llm_request_log_paths(log_dir: Path) -> list[Path]:
     """List the daily logs oldest first, reading an archive before any same-day late appends."""
-    return sorted(
-        [*log_dir.glob("llm-requests-*.jsonl.gz"), *log_dir.glob("llm-requests-*.jsonl")],
-        key=lambda path: (path.name.removesuffix(".gz"), path.suffix != ".gz", path.name),
-    )
+    try:
+        return sorted(
+            (
+                path
+                for path in log_dir.iterdir()
+                if path.name.startswith("llm-requests-") and path.name.endswith((".jsonl", ".jsonl.gz"))
+            ),
+            key=lambda path: (path.name.removesuffix(".gz"), path.suffix != ".gz", path.name),
+        )
+    except (FileNotFoundError, NotADirectoryError):
+        if log_dir.exists():
+            raise
+        return []
 
 
 def _open_jsonl(path: Path) -> TextIO:

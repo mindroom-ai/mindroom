@@ -173,13 +173,24 @@ def test_no_work_creates_no_thread_or_lock_and_caches_the_scan(tmp_path: Path, m
     retention.schedule_request_log_maintenance(tmp_path, today=_TODAY, retention_days=7)
 
 
-def test_archive_preserves_source_permissions(tmp_path: Path) -> None:
-    """A group-readable daily log stays group-readable after compression."""
+@pytest.mark.parametrize(("acl_inspection", "mode"), [(True, 0o640), (False, 0o600)])
+def test_archive_mode_requires_acl_inspection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    acl_inspection: bool,
+    mode: int,
+) -> None:
+    """A group-readable log keeps its mode only if we can rule out access ACLs."""
+    if acl_inspection:
+        monkeypatch.setattr(os, "listxattr", lambda _fd: [], raising=False)
+    else:
+        monkeypatch.delattr(os, "listxattr", raising=False)
     log = _log(tmp_path, 1)
     log.write_bytes(_DATA)
     log.chmod(0o640)
     assert retention.maintain_request_logs(tmp_path, today=_TODAY, retention_days=7)
-    assert stat.S_IMODE(log.with_suffix(".jsonl.gz").stat().st_mode) == 0o640
+    assert stat.S_IMODE(log.with_suffix(".jsonl.gz").stat().st_mode) == mode
 
 
 @pytest.mark.parametrize("acl_on_temp", [False, True])
@@ -344,11 +355,14 @@ async def test_midnight_release_preserves_logs_under_the_reloaded_policy(
 
 
 @pytest.mark.asyncio
-async def test_old_provider_tool_loop_cannot_reinstate_its_retention_policy(
+@pytest.mark.parametrize("lazy_fallback", [False, True], ids=["existing-provider", "lazy-fallback"])
+async def test_old_config_cannot_reinstate_its_retention_policy(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    lazy_fallback: bool,
 ) -> None:
-    """A's second dispatch on Oct 4 must not delete the Oct 2 archive B elected to keep."""
+    """An old provider or a lazily built fallback must not delete the archive B elected to keep."""
     now = datetime(2026, 10, 3, 23, 59).astimezone()
     monkeypatch.setattr(request_log_stage, "datetime", SimpleNamespace(now=lambda: now))
     oct_2_archive = tmp_path / "llm-requests-2026-10-02.jsonl.gz"
@@ -364,6 +378,14 @@ async def test_old_provider_tool_loop_cannot_reinstate_its_retention_policy(
     assert await asyncio.to_thread(retention.wait_for_request_log_maintenance, tmp_path)
     assert oct_2_archive.is_file()
 
+    if lazy_fallback:
+        provider_a = ScriptedModel([[TextDelta("A, second turn")]])
+        older_log = RequestLog(
+            model_name="fallback",
+            configured_provider=older_log.configured_provider,
+            debug=older_log.debug,
+            storage_root=tmp_path,
+        )
     events = [event async for event in logged_stream(provider_a, _request(), log=older_log)]
     assert events == [TextDelta("A, second turn")]
     assert await asyncio.to_thread(retention.wait_for_request_log_maintenance, tmp_path)
@@ -413,6 +435,29 @@ async def test_finishing_request_does_not_block_the_loop_on_a_held_active_lock(
             await holder
             if finishing is not None:
                 assert await finishing is None
+
+
+@pytest.mark.asyncio
+async def test_finish_releases_the_claim_when_the_executor_has_shut_down(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An executor that rejects work during shutdown must not leak the active log claim."""
+    _freeze_today(monkeypatch)
+    path = _log(tmp_path.resolve(), 0)
+    loop = asyncio.get_running_loop()
+
+    def reject_executor_work(*_args: object) -> NoReturn:
+        msg = "Executor shutdown has been called"
+        raise RuntimeError(msg)
+
+    stream = _stream(ScriptedModel([[TextDelta("no usage")]]), tmp_path)
+    async with closing_async_stream(stream):
+        assert await anext(stream) == TextDelta("no usage")
+        assert path in retention._active_log_paths
+        monkeypatch.setattr(loop, "run_in_executor", reject_executor_work)
+        assert await anext(stream, None) is None
+    assert path not in retention._active_log_paths
 
 
 @pytest.mark.asyncio

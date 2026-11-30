@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import PurePath, PureWindowsPath
@@ -196,10 +197,19 @@ class BackgroundToolJobsConfig(BaseModel):
     )
 
 
+_DEBUG_POLICY_GENERATIONS = itertools.count(1)
+
+
+def _next_debug_policy_generation() -> int:
+    return next(_DEBUG_POLICY_GENERATIONS)
+
+
 class DebugConfig(BaseModel):
     """Debug and diagnostic settings."""
 
+    __hash__ = None  # type: ignore[assignment]
     model_config = ConfigDict(extra="forbid")
+    _llm_request_log_policy_generation: int = PrivateAttr(default_factory=_next_debug_policy_generation)
 
     log_llm_requests: bool = Field(
         default=False,
@@ -225,6 +235,17 @@ class DebugConfig(BaseModel):
             msg = "LLM request log retention days must be an integer, not a boolean"
             raise ValueError(msg)  # noqa: TRY004 - Pydantic requires ValueError for structured validation errors
         return value
+
+    @property
+    def llm_request_log_policy_generation(self) -> int:
+        """Monotonic generation of this debug config snapshot for request-log retention ordering."""
+        return self._llm_request_log_policy_generation
+
+    def __eq__(self, other: object) -> bool:
+        """Compare authored settings, not the private generation that Pydantic would otherwise include."""
+        if not isinstance(other, DebugConfig) or type(self) is not type(other):
+            return NotImplemented
+        return self.model_dump() == other.model_dump()
 
 
 def _normalize_tool_entry_overrides(

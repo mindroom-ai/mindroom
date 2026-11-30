@@ -57,7 +57,7 @@ from tests.session_storage.agno_layout import recorded_owner
 from tests.session_storage.goldens import golden_stores
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
     from typing import TextIO
 
 ROOM = "!room:example.com"
@@ -585,6 +585,30 @@ def test_debug_report_reads_archived_and_live_request_logs_in_order(tmp_path: Pa
     assert source["status"] == "ok"
     assert source["paths"] == [str(path) for path in expected]
     assert [item["request_log_id"] for item in source["items"]] == [path.name for path in expected]
+
+
+@pytest.mark.parametrize("error_type", [FileNotFoundError, NotADirectoryError, PermissionError])
+def test_debug_report_surfaces_discovery_errors_for_an_existing_log_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error_type: type[OSError],
+) -> None:
+    """Only a missing directory is a missing source; other listing errors reach the report's guard."""
+    sources = _sources(tmp_path)
+    sources.llm_request_log_dir.mkdir(parents=True)
+    iterdir = Path.iterdir
+
+    def fail_on_request_logs(path: Path) -> Iterator[Path]:
+        if path == sources.llm_request_log_dir:
+            msg = "Cannot list request logs"
+            raise error_type(msg)
+        return iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", fail_on_request_logs)
+    result = build_debug_report(sources, collect_ids(None, event_ids=["$user"]), generated_at="now")
+    source = result["sources"]["llm_requests"]
+    assert source["status"] == "error"
+    assert "Cannot list request logs" in source["error"]
 
 
 @pytest.mark.parametrize("archive_listed", [False, True])

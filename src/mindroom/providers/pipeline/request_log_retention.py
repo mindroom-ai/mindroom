@@ -13,7 +13,6 @@ import threading
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import date
-from itertools import count
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -26,7 +25,6 @@ if TYPE_CHECKING:
 __all__ = [
     "acquire_active_log_path",
     "maintain_request_logs",
-    "next_policy_generation",
     "release_active_log_path",
     "schedule_request_log_maintenance",
     "wait_for_request_log_maintenance",
@@ -37,8 +35,6 @@ _DAILY_LOG = re.compile(r"llm-requests-(\d{4}-\d{2}-\d{2})\.jsonl(?:\.gz)?")
 _TEMP_LOG = re.compile(r"\.llm-requests-\d{4}-\d{2}-\d{2}\.jsonl\.gz\..+\.tmp")
 _active_lock = threading.Lock()
 _active_log_paths: dict[Path, int] = {}
-_policy_generations = count(1)
-_policy_lock = threading.Lock()
 
 
 @dataclass(slots=True)
@@ -52,12 +48,6 @@ class _MaintenanceState:
 
 _maintenance = threading.Condition()
 _states: dict[Path, _MaintenanceState] = {}
-
-
-def next_policy_generation() -> int:
-    """Order provider log policies by construction, not by when a provider next dispatches."""
-    with _policy_lock:
-        return next(_policy_generations)
 
 
 def _log_date(path: Path) -> date | None:
@@ -131,15 +121,17 @@ def _archive_exists(target: Path) -> bool:
 
 def _copy_safe_mode(source_fd: int, tmp_fd: int, before: os.stat_result) -> None:
     """Widen the temp file's owner-only mode only if it won't grant access to new readers."""
-    if hasattr(os, "listxattr"):
-        # A temporary file may also have inherited an access ACL from the log directory.
-        for fd in (source_fd, tmp_fd):
-            try:
-                if "system.posix_acl_access" in os.listxattr(fd):
-                    return
-            except OSError as error:
-                if error.errno not in {errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.ENODATA}:
-                    return
+    if not hasattr(os, "listxattr"):
+        # Keep owner-only mode on platforms such as macOS where we cannot inspect native ACLs.
+        return
+    # A temporary file may also have inherited an access ACL from the log directory.
+    for fd in (source_fd, tmp_fd):
+        try:
+            if "system.posix_acl_access" in os.listxattr(fd):
+                return
+        except OSError as error:
+            if error.errno not in {errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.ENODATA}:
+                return
     if before.st_gid != os.fstat(tmp_fd).st_gid:
         if not hasattr(os, "fchown"):
             return
@@ -270,14 +262,13 @@ def schedule_request_log_maintenance(
     *,
     today: date,
     retention_days: int,
-    policy_generation: int | None = None,
+    policy_generation: int = 0,
 ) -> None:
-    """Record the latest policy for a resolved directory and schedule its check from the writer thread."""
-    generation = next_policy_generation() if policy_generation is None else policy_generation
+    """Schedule a check for a resolved directory; unversioned callers cannot replace a config snapshot's policy."""
     with _maintenance:
         state = _states.setdefault(log_dir, _MaintenanceState())
-        if generation >= state.policy_generation:
-            state.policy_generation = generation
+        if policy_generation >= state.policy_generation:
+            state.policy_generation = policy_generation
             state.retention_days = retention_days
         if state.retention_days is None:
             return

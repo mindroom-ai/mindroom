@@ -25,7 +25,6 @@ from mindroom.model_usage import metrics_context_tokens
 from mindroom.providers.names import ROUTE_PROVIDERS, is_openrouter_gemini_model
 from mindroom.providers.pipeline.request_log_retention import (
     acquire_active_log_path,
-    next_policy_generation,
     release_active_log_path,
     schedule_request_log_maintenance,
 )
@@ -60,7 +59,6 @@ class RequestLog:
     configured_provider: str
     debug: DebugConfig
     storage_root: Path
-    policy_generation: int = field(default_factory=next_policy_generation, compare=False, repr=False)
 
 
 def _attribution(context: Mapping[str, Any]) -> dict[str, Any]:
@@ -245,11 +243,8 @@ async def _finish_log_write(write: Coroutine[Any, Any, None]) -> None:
 
 
 def _release_log_path(path: Path, log: RequestLog) -> None:
-    release_active_log_path(
-        path,
-        today=datetime.now().astimezone().date(),
-        default_retention_days=log.debug.llm_request_log_retention_days,
-    )
+    today = datetime.now().astimezone().date()
+    release_active_log_path(path, today=today, default_retention_days=log.debug.llm_request_log_retention_days)
 
 
 def _log_usage(
@@ -427,7 +422,10 @@ class _RequestAttempt:
             )
         finally:
             if active_log_path is not None:
-                await _finish_log_write(asyncio.to_thread(_release_log_path, active_log_path, log))
+                try:
+                    await _finish_log_write(asyncio.to_thread(_release_log_path, active_log_path, log))
+                except RuntimeError:
+                    _release_log_path(active_log_path, log)  # The executor may have already shut down.
 
 
 async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: RequestLog) -> AsyncIterator[StreamEvent]:
@@ -463,7 +461,7 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
                     canonical_path.parent,
                     today=now.date(),
                     retention_days=log.debug.llm_request_log_retention_days,
-                    policy_generation=log.policy_generation,
+                    policy_generation=log.debug.llm_request_log_policy_generation,
                 )
                 _write_request_record(
                     canonical_path,

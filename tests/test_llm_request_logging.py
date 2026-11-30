@@ -27,11 +27,13 @@ def test_debug_config_parses() -> None:
             },
         },
     )
-    assert config.debug == DebugConfig(
+    same_settings = DebugConfig(
         log_llm_requests=True,
         llm_request_log_dir="custom-logs",
         llm_request_log_retention_days=14,
     )
+    assert config.debug.llm_request_log_policy_generation < same_settings.llm_request_log_policy_generation
+    assert config.debug == same_settings
     assert DebugConfig().llm_request_log_retention_days == 7
     assert DebugConfig(llm_request_log_retention_days=0).llm_request_log_retention_days == 0
     assert (
