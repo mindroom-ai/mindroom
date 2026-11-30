@@ -42,6 +42,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.providers import registry as provider_registry
 from mindroom.requester_identity import agent_instances
 from mindroom.runtime_resolution import resolve_agent_storage
+from mindroom.thread_tags import RESOLVED_THREAD_TAG, get_thread_tag_content, parse_thread_tag_record
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
@@ -224,11 +225,7 @@ class _IdleCompactionWorker:
             execution_identity=identity,
         )
         cursors = scope.progress["scopes"].get(scope.state_key, {})
-        contact = (
-            contact_session_check(config, self.runtime_paths, scope.entity_name)
-            if scope.scope.kind == "agent"
-            else None
-        )
+        contact = contact_session_check(config, paths, scope.entity_name) if key.kind == "agent" else None
         return session_runs.scan_idle_sessions(
             storage,
             cursors,
@@ -297,7 +294,7 @@ class _IdleCompactionWorker:
                 scope.progress["scopes"].setdefault(scope.state_key, {})[session_id] = entry
         return spent
 
-    async def _attempt(  # noqa: C901, PLR0911
+    async def _attempt(  # noqa: C901, PLR0911, PLR0912
         self,
         config: Config,
         scope: _CompactionScope,
@@ -375,6 +372,12 @@ class _IdleCompactionWorker:
             or fast_below_idle_threshold(runs, model_config=model_config, idle_threshold=threshold)
         ):
             return _AttemptResult()
+        if thread_id is not None:
+            if (client := _ready_client(bot)) is None:
+                return _AttemptResult(deferred=True)
+            content = await get_thread_tag_content(client, room_id, thread_id, RESOLVED_THREAD_TAG)
+            if parse_thread_tag_record(RESOLVED_THREAD_TAG, content) is not None:
+                return _AttemptResult()
         model = await asyncio.to_thread(
             provider_registry.build_model_provider,
             config,

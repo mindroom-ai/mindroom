@@ -5267,6 +5267,7 @@ depends_on = [
     "mindroom.providers.registry",
     "mindroom.requester_identity",
     "mindroom.runtime_resolution",
+    "mindroom.thread_tags",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.worker_routing",
     "mindroom.turn_model",
