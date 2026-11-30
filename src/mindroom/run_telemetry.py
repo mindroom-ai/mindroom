@@ -9,7 +9,7 @@ from math import isfinite
 from typing import TYPE_CHECKING, Any
 
 from mindroom.ai_run_metadata import ReplyUsage, prior_usage_by_run, turn_usage
-from mindroom.budgets.pricing import format_cost_usd, model_prices, price_provider_calls, run_cost_summary
+from mindroom.budgets.pricing import format_cost_usd, model_prices, price_provider_calls, price_run_usage
 from mindroom.constants import AI_RUN_METADATA_VERSION, CONTINUED_RUNS_METADATA_KEY, LEGACY_COST_ID
 from mindroom.delegation.cost import (
     received_delegation_ids,
@@ -114,16 +114,19 @@ def project_run_telemetry(
     resolved_name = record.model_name or model_name
     configured = config.models.get(resolved_name) if resolved_name is not None else None
     model_id = record.model or (configured.id if configured is not None else None)
-    provider, prices = record.model_provider, model_prices(config)
-    cost, usage_unknown = run_cost_summary(metrics, model_provider=provider, model_id=model_id, prices=prices)
+    provider = record.model_provider
     subagents_unknown = subagents_cost_unknown or bool(received_delegation_ids(record.metadata))
     if subagents_usd is None and (receipts := stored_receipts(record.metadata)):
         subagents_usd = sum(receipts.values())
     tools = run_tool_executions(record)
-    calls = {call.provider_attempt_id: call for call in earlier_calls}
-    for run in (*members, record):
-        calls.update((call.provider_attempt_id, call) for call in run.provider_calls)
-    provider_calls, calls_unknown = price_provider_calls(sorted(calls.values(), key=_dispatch_order), prices)
+    cost, usage_unknown, provider_calls = price_run_usage(
+        metrics,
+        (*earlier_calls, *(call for run in (*members, record) for call in run.provider_calls)),
+        model_provider=provider,
+        model_id=model_id,
+        prices=model_prices(config),
+        zero_when_known_empty=False,
+    )
     workflow_run_id = (record.metadata or {}).get("workflow_run_id")
     return RunTelemetry(
         run_id=record.run_id,
@@ -138,11 +141,11 @@ def project_run_telemetry(
         time_to_first_token_ms=_milliseconds(metrics.time_to_first_token) if metrics is not None else None,
         duration_ms=_milliseconds(metrics.duration) if metrics is not None else None,
         cost_usd=_usd(cost),
-        cost_unknown=usage_unknown or calls_unknown or subagents_unknown,
+        cost_unknown=usage_unknown or subagents_unknown,
         subagents_cost_usd=_usd(subagents_usd),
         tool_count=len(tools),
         tool_error_count=sum(tool.is_error is True for tool in tools),
-        provider_calls=provider_calls,
+        provider_calls=tuple(sorted(provider_calls, key=_dispatch_order)),
     )
 
 

@@ -37,6 +37,7 @@ from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.session_storage.agent_storage import create_session_storage
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, install_model_providers
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
+from tests.providers.gemini_ollama_support import gemini_without_final_usage
 from tests.providers.golden_support import pipeline_provider
 from tests.response_runner_helpers import _plain_request, _target
 from tests.test_reply_endings_characterization import (  # noqa: F401 - echo_tool is a pytest fixture
@@ -128,6 +129,37 @@ async def test_terminal_hooks_share_usage_and_recorded_tool_errors(
     attempt_ids = {call.provider_attempt_id for call in run.provider_calls}
     assert len(run.provider_calls) == len(attempt_ids) == 2
     assert {call.run_id for call in run.provider_calls} == {run.run_id}
+
+
+@pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize("with_tool", [False, True], ids=["one-request", "two-requests"])
+async def test_terminal_hook_keeps_gemini_provisional_usage_without_final_metrics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    with_tool: bool,
+) -> None:
+    """A missing final usage report does not erase a priced subtotal, even after a fully priced request."""
+    turn = await _turn(tmp_path, monkeypatch, streaming=False, tools=[_ECHO_TOOL], scripts={"default": []})
+    model = ModelConfig(
+        provider="gemini",
+        id="gemini-test",
+        api_key="test-key",
+        pricing=ModelPricing(input=1, output=2),
+    )
+    turn.bot.config.models["default"] = model
+    provider = gemini_without_final_usage(model, tmp_path / "gemini", with_tool=with_tool)
+    install_model_providers(monkeypatch, {"default": provider})
+    seen = _observe(turn.bot)
+    await turn.runner.generate_response(_plain_request(_target()))
+
+    event, run = seen[-1]
+    assert event == EVENT_TURN_ENDED
+    assert run is not None
+    assert run.tool_count == int(with_tool)
+    assert run.tool_error_count == 0
+    assert [call.cost_usd for call in run.provider_calls] == ([0.10, 0.02] if with_tool else [0.02])
+    assert run.cost_usd == pytest.approx(Decimal("0.12" if with_tool else "0.02"))
+    assert run.cost_unknown
 
 
 async def test_budget_selection_and_provider_failover_have_distinct_predecessors(

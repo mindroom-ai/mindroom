@@ -57,7 +57,7 @@ from tests.providers.golden_support import pipeline_provider
 from tests.response_runner_helpers import _plain_request, _target
 from tests.scripted_agent_helpers import raising
 from tests.streaming_metadata_helpers import ai_run, assert_no_json_floats
-from tests.test_reply_endings_characterization import _turn
+from tests.test_reply_endings_characterization import _ECHO_TOOL, _turn, echo_tool  # noqa: F401 - pytest fixture
 from tests.test_turn_lifecycle_events import _publish_hooks
 from tests.test_workflow_nested import _nested, _report
 from tests.tool_job_helpers import job_child, wait_for_status
@@ -334,12 +334,15 @@ async def test_workflow_settles_attempt_cost_once(
     assert not replayed.cost_unknown
 
 
+@pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize("named", [True, False], ids=["named", "unnamed"])
 async def test_workflow_reply_keeps_gemini_provisional_spend_and_redacts_node_name(
     direct: tuple[_Turn, WorkflowStack],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    named: bool,
 ) -> None:
-    """The ledger and terminal hook keep the same lower bound and never expose a credential in a node name."""
+    """Keep the final and provisional subtotals without exposing credentials in the node name or fallback key."""
     turn, stack = direct
     _, ended = _planner(turn)
     model = ModelConfig(
@@ -349,13 +352,17 @@ async def test_workflow_reply_keeps_gemini_provisional_spend_and_redacts_node_na
         pricing=ModelPricing(input=1, output=2),
     )
     turn.bot.config.models["default"] = model
-    install_model_providers(monkeypatch, {"default": gemini_without_final_usage(model, tmp_path / "gemini")})
+    turn.bot.config.agents["general"].tools = ["workflow", _ECHO_TOOL]
+    provider = gemini_without_final_usage(model, tmp_path / "gemini", with_tool=True)
+    install_model_providers(monkeypatch, {"default": provider})
     task = await _start(turn, stack)
     sample = "sk-inventedinventedinvented1234"
-    name = f"Review api_key={sample}"
-    assert await stack.result("@0", "agent", {"prompt": "Work."}, {"name": name}) == "Done."
+    label = "x" * 60 + f" Review api_key={sample}"
+    key, meta = ("@0", {"name": label}) if named else (f"{label}@0", {})
+    assert await stack.result(key, "agent", {"prompt": "Work."}, meta) == "Done."
     [entry] = stack.store.tree_usage_entries(stack.run_id)
-    assert entry["cost_usd"] == pytest.approx(0.000016)
+    assert entry["cost_usd"] == pytest.approx(0.12)
+    assert entry["tool_calls"] == 1
     assert entry["cost_unknown"] is True
     await stack.finish_attempt("Done.")
     await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
@@ -363,11 +370,13 @@ async def test_workflow_reply_keeps_gemini_provisional_spend_and_redacts_node_na
     report = ended[-1].run
     assert report is not None
     assert report.cost_unknown
-    assert report.subagents_cost_usd == Decimal("0.000016")
-    [call] = report.provider_calls
-    assert call.cost_usd == pytest.approx(0.000016)
-    assert call.node_name == redacted_title(name)
-    assert sample not in str(call.node_name)
+    assert report.subagents_cost_usd == pytest.approx(Decimal("0.12"))
+    assert [call.cost_usd for call in report.provider_calls] == [0.10, 0.02]
+    expected_label = redacted_title(label if named else key)
+    assert expected_label is not None
+    assert sample not in expected_label
+    assert len(expected_label) == 80
+    assert {call.node_name for call in report.provider_calls} == {expected_label}
 
 
 @pytest.mark.parametrize("entry_flag", [True, False], ids=["ledger-flag", "unpriced-attempt"])

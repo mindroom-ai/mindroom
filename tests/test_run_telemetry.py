@@ -70,6 +70,7 @@ def test_attempts_with_billable_usage_or_a_missing_report_mark_cost_unknown(
     )
 
     assert run.provider_calls == (call,)
+    assert run.cost_usd is None
     assert run.cost_unknown is unknown
 
 

@@ -113,15 +113,26 @@ def gemini_sse(*chunks: dict[str, Any], status: int = 200) -> httpx.Response:
     return sse_response(chunks, status=status)
 
 
-def gemini_without_final_usage(model: ModelConfig, root: Path) -> ModelProvider:
-    """Stream an actual Gemini reply with usage on a text chunk but not on its terminal STOP."""
+def gemini_without_final_usage(model: ModelConfig, root: Path, *, with_tool: bool) -> ModelProvider:
+    """Stream a provisional $0.02 reply, optionally after a tool call with $0.10 final usage at $1/M input."""
     root.mkdir()
+    sends = 0
 
     def respond(_request: httpx.Request) -> httpx.Response:
+        nonlocal sends
+        sends += 1
+        if with_tool and sends == 1:
+            call = {"id": "echo-id", "name": "echo", "args": {"text": "example"}}
+            candidate = {
+                "index": 0,
+                "finishReason": "STOP",
+                "content": {"role": "model", "parts": [{"functionCall": call}]},
+            }
+            return gemini_sse({"candidates": [candidate], "usageMetadata": {"promptTokenCount": 100_000}})
         return gemini_sse(
             {
                 "candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": "Done."}]}}],
-                "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 3},
+                "usageMetadata": {"promptTokenCount": 20_000},
             },
             {"candidates": [{"index": 0, "finishReason": "STOP"}]},
         )

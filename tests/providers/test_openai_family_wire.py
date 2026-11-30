@@ -510,10 +510,14 @@ async def test_openrouter_generic_error_finish_reason_retries_uncommitted_and_fa
     committed_dir = tmp_path / "committed"
     committed_dir.mkdir()
     committed = _Built(committed_dir, model_cfg, committed_error)
+    attempts: list[ProviderCall] = []
+    request = ModelRequest(messages=[_user()], provider_call_sink=ProviderCallSink(record=attempts.append))
     with pytest.raises(ProviderUnavailable) as raised:
-        await _turn(committed, ModelRequest(messages=[_user()]))
+        await _turn(committed, request)
     assert raised.value.provider_code == "error"
     assert len(committed.requests) == 1
+    [call] = attempts
+    assert call.outcome == "failed"
 
 
 @pytest.mark.asyncio

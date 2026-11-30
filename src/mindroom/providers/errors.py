@@ -262,16 +262,15 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
     client_side = status is None or status in _HTTP_CLIENT_ERROR_RANGE
 
     def typed(kind: type[ProviderError], *, marker: str | None = None) -> ProviderError:
-        failure = kind(
+        return kind(
             message,
             provider=provider,
             status_code=status_code,
             code=marker,
             provider_code=code,
             retry_after_seconds=retry_after_seconds,
+            explicit_rejection=True,
         )
-        failure.explicit_rejection = True
-        return failure
 
     if (
         status == _PAYMENT_REQUIRED_STATUS

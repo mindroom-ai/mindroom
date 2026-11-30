@@ -67,6 +67,7 @@ from tests.identity_helpers import entity_ids
 from tests.providers.gemini_ollama_support import gemini_without_final_usage
 from tests.providers.golden_support import pipeline_provider
 from tests.team_turn_helpers import collect_team_reply
+from tests.test_reply_endings_characterization import _ECHO_TOOL, echo_tool  # noqa: F401 - pytest fixture
 from tests.tool_job_helpers import (
     DELEGATING_REQUESTER,
     JOB_TEST_TIMEOUT,
@@ -370,9 +371,10 @@ async def test_missing_usage_on_a_childs_empty_retry_makes_its_priced_receipt_in
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("conversation", ["native"], indirect=True)
+@pytest.mark.usefixtures("echo_tool")
 async def test_a_child_keeps_provisional_gemini_spend_without_final_usage(conversation: _Conversation) -> None:
-    """A successful child with only a provisional report gives its parent the known lower bound, not zero."""
-    await conversation.open()
+    """The child hands off both the settled first request and the provisional second request after a tool call."""
+    await conversation.open(mid_tools=(_ECHO_TOOL,))
     model = ModelConfig(
         provider="gemini",
         id="gemini-test",
@@ -380,15 +382,16 @@ async def test_a_child_keeps_provisional_gemini_spend_without_final_usage(conver
         pricing=ModelPricing(input=1, output=2),
     )
     conversation.config.models["cheap"] = model
-    conversation.agents.models = {"mid": gemini_without_final_usage(model, conversation.tmp_path / "gemini")}
+    provider = gemini_without_final_usage(model, conversation.tmp_path / "gemini", with_tool=True)
+    conversation.agents.models = {"mid": provider}
     telemetry = TurnTelemetry(conversation.config, "default", None)
     await conversation.reply(_delegate("delegate", "mid"), answer("Done", _LEADER_REQUEST), telemetry=telemetry)
 
     [child] = conversation.saved_children()
-    assert child.cost_usd == pytest.approx(0.000016)
+    assert child.cost_usd == pytest.approx(0.12)
     assert child.own_cost_unknown
     assert telemetry.run is not None
-    assert telemetry.run.subagents_cost_usd == Decimal("0.000016")
+    assert telemetry.run.subagents_cost_usd == pytest.approx(Decimal("0.12"))
     assert telemetry.run.cost_unknown
 
 

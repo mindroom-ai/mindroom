@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from math import isfinite
+from math import isclose, isfinite
 from typing import TYPE_CHECKING
 
 from mindroom.llm.usage import TokenCounts
@@ -187,17 +187,18 @@ def price_run_usage(
     model_provider: str | None,
     model_id: str | None,
     prices: Mapping[tuple[str, str], PricedModel],
+    zero_when_known_empty: bool = True,
 ) -> tuple[float | None, bool, tuple[ProviderCall, ...]]:
     """Price a run's own usage and attempts without adding the same spend twice."""
     cost, unknown = run_cost_summary(metrics, model_provider=model_provider, model_id=model_id, prices=prices)
     priced, calls_unknown = price_provider_calls({call.provider_attempt_id: call for call in calls}.values(), prices)
     unknown |= calls_unknown
-    if not cost:
-        # A provisional report can be priced even if the provider ended the run without final usage.
-        if (calls_usd := sum((call.cost_usd or 0.0 for call in priced), 0.0)) > 0.0:
-            return calls_usd, True, priced
-        if cost is None and priced and not unknown:
-            cost = 0.0
+    # A request can have a priced provisional report that never made it into the run metrics.
+    calls_usd = sum((call.cost_usd for call in priced if call.cost_usd is not None), 0.0)
+    if calls_usd > (cost or 0.0) and not isclose(calls_usd, cost or 0.0, rel_tol=1e-9, abs_tol=1e-12):
+        return calls_usd, True, priced
+    if cost is None and zero_when_known_empty and priced and not unknown:
+        cost = 0.0
     return cost, unknown, priced
 
 

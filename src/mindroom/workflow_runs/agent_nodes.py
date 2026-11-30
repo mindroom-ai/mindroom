@@ -667,7 +667,7 @@ async def _job_outcome(
         else (record.handover_content if record is not None else None) or job.result or _NO_ANSWER
     )
     usage: _TurnUsage = []
-    node_name = redacted_title(node.name) or node.key
+    node_name = redacted_title(node.name or node.key)
     for turn, rec in zip(turns, (*cut_short, record), strict=True):
         is_final = turn is child
         # A continued job charges a cut-short turn to the preceding attempt.
@@ -765,7 +765,7 @@ async def _spent(
     runtime: AgentRuntime,
     workflow: str,
     *,
-    node_name: str,
+    node_name: str | None,
     evidence: ChildToolEvidence,
     cost_unknown: bool = False,
 ) -> dict[str, object]:

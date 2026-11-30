@@ -142,6 +142,7 @@ def chat_turn_error(parts: ChatTurnParts, *, provider: str) -> ProviderError | N
             f"Provider ended stream with finish_reason=error{detail}",
             provider=provider,
             provider_code=parts.native_finish_reason or "error",
+            explicit_rejection=True,
         )
     return None
 
