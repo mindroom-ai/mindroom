@@ -25,6 +25,8 @@ class DomNodeInfo:
     bounds: tuple[float, float, float, float] | None
     selector: str | None
     in_shadow_dom: bool
+    is_contenteditable: bool = False
+    has_onclick: bool = False
 
 
 def _safe_str(strings: list[str], index: object) -> str:
@@ -276,6 +278,10 @@ def _index_single_document(
             bounds=bounds,
             selector=selector,
             in_shadow_dom=in_shadow,
+            is_contenteditable=(
+                "contenteditable" in attr_map and attr_map["contenteditable"].strip().lower() != "false"
+            ),
+            has_onclick="onclick" in attr_map,
         )
     return frame_id, frame_nodes, node_parent_bids
 

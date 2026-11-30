@@ -1,4 +1,4 @@
-"""Data models, privacy redaction, and line formatters for browser AX snapshots."""
+"""Data models, privacy redaction, AX node extraction, and formatters for browser snapshots."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from playwright.async_api import Frame
+
+    from mindroom.browser.browser_dom_snapshot import DomNodeInfo
 
 REDACTED_VALUE = "[REDACTED]"
 MAX_SNAPSHOT_NAME_CHARS = 140
@@ -62,26 +64,6 @@ _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}")
 _AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
 _SK_KEY_RE = re.compile(r"\bsk[-_][A-Za-z0-9_-]{12,}\b")
 _CARD_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
-
-
-@dataclass(frozen=True, slots=True)
-class ActiveDialog:
-    """An active JavaScript dialog currently open on a browser tab."""
-
-    dialog_type: str
-    message: str
-    default_value: str | None = None
-
-    @classmethod
-    def from_playwright(cls, dialog: object) -> ActiveDialog:
-        """Build an ``ActiveDialog`` snapshot from a Playwright ``Dialog`` object."""
-        raw_type = getattr(dialog, "type", None)
-        dialog_type = raw_type.strip() if isinstance(raw_type, str) and raw_type.strip() else "alert"
-        raw_message = getattr(dialog, "message", None)
-        message = raw_message if isinstance(raw_message, str) else ""
-        raw_default = getattr(dialog, "default_value", None)
-        default_value = raw_default if isinstance(raw_default, str) and raw_default else None
-        return cls(dialog_type=dialog_type, message=message, default_value=default_value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,7 +139,18 @@ class CapturedAXSnapshot:
     title: str
     elements: tuple[SnapshotElement, ...]
     frame_refs: dict[str, weakref.ref[Frame]]
-    active_dialog: ActiveDialog | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FrameAXContext:
+    """Per-frame DOMSnapshot lookup context used while extracting AX tree elements."""
+
+    frame_id: str
+    frame_url: str
+    is_main_frame: bool
+    is_oopif: bool
+    dom_nodes: Mapping[int, DomNodeInfo] | None
+    allowed_bids: set[int] | None
 
 
 def is_luhn_valid(digits: str) -> bool:
@@ -211,17 +204,6 @@ def is_sensitive_field(
     return False
 
 
-def format_virtual_dialog(dialog: ActiveDialog) -> str:
-    """Format an active blocking JS dialog as a concise virtual ``[dialog]`` snapshot line."""
-    message = redact_secrets(" ".join(dialog.message.split()))[:MAX_SNAPSHOT_VALUE_CHARS]
-    default_part = ""
-    if dialog.default_value:
-        default_text = redact_secrets(" ".join(dialog.default_value.split()))[:80]
-        default_part = f' [default: "{default_text}"]'
-    msg_part = f": {message}" if message else ""
-    return f"[dialog] {dialog.dialog_type}{msg_part}{default_part} (actions: dialog(accept=True/False))"
-
-
 def _element_state_flags(element: SnapshotElement) -> list[str]:
     return [
         label
@@ -252,6 +234,171 @@ def format_snapshot_element_line(element: SnapshotElement) -> str:
     return f"{base} [{', '.join(flags)}]" if flags else base
 
 
+def _ax_str(field_obj: object) -> str:
+    if not isinstance(field_obj, dict):
+        return ""
+    val = field_obj.get("value")
+    return "" if val is None or isinstance(val, bool) else str(val)
+
+
+def _ax_props(node: Mapping[str, Any]) -> dict[str, Any]:
+    raw_props = node.get("properties")
+    if not isinstance(raw_props, list):
+        return {}
+    return {
+        entry["name"]: entry["value"].get("value")
+        for entry in raw_props
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str) and isinstance(entry.get("value"), dict)
+    }
+
+
+def _compute_ax_depths(ax_nodes: list[dict[str, Any]]) -> dict[str, int]:
+    by_id = {str(n["nodeId"]): n for n in ax_nodes if isinstance(n, dict) and "nodeId" in n}
+    depths: dict[str, int] = {}
+
+    def _depth(node_id: str) -> int:
+        if node_id in depths:
+            return depths[node_id]
+        node = by_id.get(node_id)
+        if node is None:
+            return 0
+        parent_id = node.get("parentId")
+        if not isinstance(parent_id, str) or parent_id not in by_id:
+            depths[node_id] = 0
+            return 0
+        depths[node_id] = 0
+        step = 0 if node.get("ignored") or _ax_str(node.get("role")).lower() in IGNORED_DEPTH_ROLES else 1
+        depths[node_id] = _depth(parent_id) + step
+        return depths[node_id]
+
+    for nid in by_id:
+        _depth(nid)
+    return depths
+
+
+def _collect_direct_child_text(ax_nodes: list[dict[str, Any]]) -> dict[str, str]:
+    texts: dict[str, list[str]] = {}
+    for node in ax_nodes:
+        if not isinstance(node, dict) or node.get("ignored"):
+            continue
+        if _ax_str(node.get("role")).lower() != "statictext":
+            continue
+        parent_id = node.get("parentId")
+        label = _ax_str(node.get("name")).strip()
+        if isinstance(parent_id, str) and label:
+            texts.setdefault(parent_id, []).append(label)
+    return {pid: " ".join(parts) for pid, parts in texts.items()}
+
+
+def _parse_checked(raw_checked: object) -> bool | str | None:
+    if raw_checked in {True, "true"}:
+        return True
+    if raw_checked == "mixed":
+        return "mixed"
+    return False if raw_checked in {False, "false"} else None
+
+
+def _build_snapshot_element(
+    node: Mapping[str, Any],
+    ctx: FrameAXContext,
+    child_text_by_id: Mapping[str, str],
+    *,
+    interactive_only: bool,
+) -> SnapshotElement | None:
+    role = _ax_str(node.get("role")).strip()
+    role_lower = role.lower()
+    if not role:
+        return None
+    raw_bid = node.get("backendDOMNodeId")
+    bid = raw_bid if isinstance(raw_bid, int) else None
+    dom = ctx.dom_nodes.get(bid) if (ctx.dom_nodes is not None and bid is not None) else None
+    props = _ax_props(node)
+
+    is_text_leaf = role_lower in {"statictext", "inlinetextbox"}
+    is_editable_host = (not is_text_leaf and bool(props.get("editable"))) or (
+        dom is not None and dom.is_contenteditable
+    )
+    is_clickable_generic = role_lower == "generic" and dom is not None and dom.has_onclick
+    if role_lower == "generic" and (is_editable_host or is_clickable_generic):
+        role = "textbox" if is_editable_host else "button"
+        role_lower = role
+    elif role_lower in SKIPPED_CONTENT_ROLES:
+        return None
+
+    is_interactive = role_lower in INTERACTIVE_AX_ROLES or is_editable_host or is_clickable_generic
+    if interactive_only and not is_interactive:
+        return None
+    if (ctx.allowed_bids is not None and (bid is None or bid not in ctx.allowed_bids)) or (
+        ctx.dom_nodes is not None and bid is not None and (dom is None or not dom.visible)
+    ):
+        return None
+
+    raw_name = _ax_str(node.get("name")) or (
+        child_text_by_id.get(str(node.get("nodeId", "")), "") if is_clickable_generic else ""
+    )
+    name = redact_secrets(" ".join(raw_name.split())[:MAX_SNAPSHOT_NAME_CHARS])
+    ax_val = _ax_str(node.get("value"))
+    raw_val = ax_val if ax_val != "" else (dom.raw_value if dom is not None else None)
+    if not interactive_only and not name and not raw_val and not is_interactive:
+        return None
+
+    sensitive = is_sensitive_field(
+        input_type=dom.input_type if dom is not None else "",
+        autocomplete=dom.autocomplete if dom is not None else "",
+        ax_properties=props,
+        role=role,
+    )
+    value = (
+        REDACTED_VALUE
+        if raw_val and sensitive
+        else (redact_secrets(" ".join(raw_val.split()))[:MAX_SNAPSHOT_VALUE_CHARS] if raw_val else None)
+    )
+    return SnapshotElement(
+        ref="",
+        role=role,
+        name=name,
+        value=value,
+        focused=bool(props.get("focused")),
+        selected=bool(props.get("selected")),
+        checked=_parse_checked(props.get("checked")),
+        disabled=bool(props.get("disabled")),
+        expanded=props.get("expanded") if isinstance(props.get("expanded"), bool) else None,
+        frame_id=ctx.frame_id,
+        backend_dom_node_id=bid,
+        bounds=dom.bounds if dom is not None else None,
+        selector=dom.selector if dom is not None else None,
+        tag=dom.tag if dom is not None else "",
+        input_type=dom.input_type if dom is not None else "",
+        in_shadow_dom=dom.in_shadow_dom if dom is not None else False,
+        is_main_frame=ctx.is_main_frame,
+        is_oopif=ctx.is_oopif,
+        frame_url=ctx.frame_url,
+    )
+
+
+def extract_ax_elements(
+    ax_nodes: list[dict[str, Any]],
+    ctx: FrameAXContext,
+    *,
+    interactive_only: bool,
+    max_depth: int,
+    remaining_limit: int,
+) -> list[SnapshotElement]:
+    """Extract filtered, redacted ``SnapshotElement`` records from one frame's AX tree."""
+    depths = _compute_ax_depths(ax_nodes)
+    child_text = _collect_direct_child_text(ax_nodes)
+    results: list[SnapshotElement] = []
+    for node in ax_nodes:
+        if len(results) >= remaining_limit:
+            break
+        if not isinstance(node, dict) or node.get("ignored") or depths.get(str(node.get("nodeId", "")), 0) > max_depth:
+            continue
+        element = _build_snapshot_element(node, ctx, child_text, interactive_only=interactive_only)
+        if element is not None:
+            results.append(element)
+    return results
+
+
 __all__ = [
     "IGNORED_DEPTH_ROLES",
     "INTERACTIVE_AX_ROLES",
@@ -259,11 +406,11 @@ __all__ = [
     "MAX_SNAPSHOT_VALUE_CHARS",
     "REDACTED_VALUE",
     "SKIPPED_CONTENT_ROLES",
-    "ActiveDialog",
     "CapturedAXSnapshot",
+    "FrameAXContext",
     "SnapshotElement",
+    "extract_ax_elements",
     "format_snapshot_element_line",
-    "format_virtual_dialog",
     "is_luhn_valid",
     "is_sensitive_field",
     "redact_secrets",

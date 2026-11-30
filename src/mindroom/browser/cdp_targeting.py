@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
@@ -14,23 +15,31 @@ if TYPE_CHECKING:
 
     from mindroom.browser.browser_snapshot_models import SnapshotElement
 
+CDP_ACTION_TIMEOUT_SECONDS = 30.0
+_CDP_DETACH_TIMEOUT_SECONDS = 2.0
+
 _FILL_ELEMENT_JS = """function(val) {
-  this.focus();
+  if (typeof this.focus === 'function') this.focus();
   if (this.isContentEditable) {
     this.textContent = val;
-  } else {
+  } else if (this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement) {
     const proto = this instanceof HTMLTextAreaElement
       ? HTMLTextAreaElement.prototype
       : HTMLInputElement.prototype;
     const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
     if (setter) setter.call(this, val);
     else this.value = val;
+  } else {
+    throw new TypeError('Target element is not an input, textarea, or contenteditable element');
   }
   this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
   this.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
 }"""
 
 _SELECT_OPTIONS_JS = """function(values) {
+  if (!(this instanceof HTMLSelectElement)) {
+    throw new TypeError('Target element is not a <select> element');
+  }
   const wanted = new Set(values);
   let matched = false;
   for (const opt of Array.from(this.options || [])) {
@@ -45,9 +54,10 @@ _SELECT_OPTIONS_JS = """function(values) {
       opt.selected = false;
     }
   }
+  if (!matched) return false;
   this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
   this.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-  return matched;
+  return true;
 }"""
 
 
@@ -78,12 +88,7 @@ class ResolvedRef:
         return self.selector or (f"ref:{self.ref}" if self.ref else "")
 
     @classmethod
-    def from_element(
-        cls,
-        element: SnapshotElement,
-        *,
-        oopif_frame: weakref.ref[Frame] | None = None,
-    ) -> ResolvedRef:
+    def from_element(cls, element: SnapshotElement, *, oopif_frame: weakref.ref[Frame] | None = None) -> ResolvedRef:
         """Build a ``ResolvedRef`` from one ``SnapshotElement``."""
         return cls(
             ref=element.ref,
@@ -98,6 +103,43 @@ class ResolvedRef:
         )
 
 
+async def _cdp_send(
+    cdp: CDPSession,
+    method: str,
+    params: dict[str, Any] | None = None,
+    *,
+    timeout_s: float = CDP_ACTION_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    call = cdp.send(method, params) if params is not None else cdp.send(method)
+    return await asyncio.wait_for(call, timeout=timeout_s)
+
+
+async def _call_cdp_function(
+    cdp: CDPSession,
+    object_id: str,
+    function_declaration: str,
+    *,
+    arguments: list[dict[str, Any]] | None = None,
+    return_by_value: bool = True,
+    await_promise: bool = False,
+    timeout_s: float = CDP_ACTION_TIMEOUT_SECONDS,
+) -> Any:  # noqa: ANN401 - JS return value
+    payload: dict[str, Any] = {
+        "objectId": object_id,
+        "functionDeclaration": function_declaration,
+        "returnByValue": return_by_value,
+        "awaitPromise": await_promise,
+    }
+    if arguments is not None:
+        payload["arguments"] = arguments
+    response = await _cdp_send(cdp, "Runtime.callFunctionOn", payload, timeout_s=timeout_s)
+    if "exceptionDetails" in response:
+        details = response["exceptionDetails"]
+        description = (details.get("exception") or {}).get("description") or details.get("text") or "CDP JS call failed"
+        raise RuntimeError(str(description))
+    return (response.get("result") or {}).get("value")
+
+
 def _find_live_oopif_frame(page: Page, target: ResolvedRef) -> Frame | None:
     if target.oopif_frame is not None:
         live = target.oopif_frame()
@@ -110,18 +152,14 @@ def _find_live_oopif_frame(page: Page, target: ResolvedRef) -> Frame | None:
     return None
 
 
-async def _oopif_offset(frame: Frame) -> tuple[float, float]:
-    ox, oy = 0.0, 0.0
-    curr: Frame | None = frame
-    while curr is not None and getattr(curr, "parent_frame", None) is not None:
-        with suppress(Exception):
-            fe = await curr.frame_element()
-            box = await fe.bounding_box()
-            if isinstance(box, dict):
-                ox += float(box.get("x", 0.0))
-                oy += float(box.get("y", 0.0))
-        curr = curr.parent_frame
-    return ox, oy
+async def _oopif_offset(frame: Frame, *, timeout_s: float = CDP_ACTION_TIMEOUT_SECONDS) -> tuple[float, float]:
+    """Return ``frame``'s viewport offset (``frame_element().bounding_box()`` is already main-viewport relative)."""
+    with suppress(Exception):
+        fe = await asyncio.wait_for(frame.frame_element(), timeout=timeout_s)
+        box = await asyncio.wait_for(fe.bounding_box(), timeout=timeout_s)
+        if isinstance(box, dict):
+            return float(box.get("x", 0.0)), float(box.get("y", 0.0))
+    return 0.0, 0.0
 
 
 @asynccontextmanager
@@ -136,20 +174,20 @@ async def _open_target_cdp(page: Page, target: ResolvedRef) -> AsyncIterator[tup
         if frame is None:
             msg = f"Target iframe for ref {target.ref!r} is no longer attached"
             raise RuntimeError(msg)
-        cdp: CDPSession = await new_cdp_session(frame)
+        cdp: CDPSession = await asyncio.wait_for(new_cdp_session(frame), timeout=CDP_ACTION_TIMEOUT_SECONDS)
         try:
             yield cdp, await _oopif_offset(frame)
         finally:
             with suppress(Exception):
-                await cdp.detach()
+                await asyncio.wait_for(cdp.detach(), timeout=_CDP_DETACH_TIMEOUT_SECONDS)
         return
 
-    cdp = await new_cdp_session(page)
+    cdp = await asyncio.wait_for(new_cdp_session(page), timeout=CDP_ACTION_TIMEOUT_SECONDS)
     try:
         yield cdp, (0.0, 0.0)
     finally:
         with suppress(Exception):
-            await cdp.detach()
+            await asyncio.wait_for(cdp.detach(), timeout=_CDP_DETACH_TIMEOUT_SECONDS)
 
 
 async def _scroll_and_box(
@@ -158,8 +196,8 @@ async def _scroll_and_box(
     offset: tuple[float, float],
 ) -> tuple[float, float, float, float, float, float]:
     with suppress(Exception):
-        await cdp.send("DOM.scrollIntoViewIfNeeded", {"backendNodeId": backend_node_id})
-    box = await cdp.send("DOM.getBoxModel", {"backendNodeId": backend_node_id})
+        await _cdp_send(cdp, "DOM.scrollIntoViewIfNeeded", {"backendNodeId": backend_node_id})
+    box = await _cdp_send(cdp, "DOM.getBoxModel", {"backendNodeId": backend_node_id})
     model = box.get("model") or {}
     quad = model.get("content") or model.get("border")
     if not isinstance(quad, list) or len(quad) < 8:
@@ -174,7 +212,7 @@ async def _scroll_and_box(
 
 
 async def _resolve_object_id(cdp: CDPSession, backend_node_id: int) -> str:
-    resolved = await cdp.send("DOM.resolveNode", {"backendNodeId": backend_node_id})
+    resolved = await _cdp_send(cdp, "DOM.resolveNode", {"backendNodeId": backend_node_id})
     obj_id = (resolved.get("object") or {}).get("objectId")
     if not obj_id or not isinstance(obj_id, str):
         msg = f"Could not resolve DOM node {backend_node_id}"
@@ -190,17 +228,13 @@ async def _cdp_click(
     button: Literal["left", "middle", "right"] = "left",
     modifiers: Sequence[str] = (),
 ) -> None:
-    """Click a CDP-addressed element via viewport coordinates, falling back to ``DOM.resolveNode``."""
     assert target.backend_dom_node_id is not None
     async with _open_target_cdp(page, target) as (cdp, offset):
         try:
             cx, cy, _, _, _, _ = await _scroll_and_box(cdp, target.backend_dom_node_id, offset)
         except Exception:
             obj_id = await _resolve_object_id(cdp, target.backend_dom_node_id)
-            await cdp.send(
-                "Runtime.callFunctionOn",
-                {"objectId": obj_id, "functionDeclaration": "function() { this.click(); }"},
-            )
+            await _call_cdp_function(cdp, obj_id, "function() { this.click(); }")
             return
     held: list[str] = []
     try:
@@ -215,7 +249,6 @@ async def _cdp_click(
 
 
 async def _cdp_hover(page: Page, target: ResolvedRef) -> None:
-    """Hover over a CDP-addressed element using its viewport center."""
     assert target.backend_dom_node_id is not None
     async with _open_target_cdp(page, target) as (cdp, offset):
         cx, cy, _, _, _, _ = await _scroll_and_box(cdp, target.backend_dom_node_id, offset)
@@ -223,37 +256,25 @@ async def _cdp_hover(page: Page, target: ResolvedRef) -> None:
 
 
 async def _cdp_fill(page: Page, target: ResolvedRef, value: str) -> None:
-    """Focus and fill a CDP-addressed input/textarea/contenteditable element."""
     assert target.backend_dom_node_id is not None
     async with _open_target_cdp(page, target) as (cdp, _):
         with suppress(Exception):
-            await cdp.send("DOM.scrollIntoViewIfNeeded", {"backendNodeId": target.backend_dom_node_id})
+            await _cdp_send(cdp, "DOM.scrollIntoViewIfNeeded", {"backendNodeId": target.backend_dom_node_id})
         obj_id = await _resolve_object_id(cdp, target.backend_dom_node_id)
-        await cdp.send(
-            "Runtime.callFunctionOn",
-            {
-                "objectId": obj_id,
-                "functionDeclaration": _FILL_ELEMENT_JS,
-                "arguments": [{"value": value}],
-            },
-        )
+        await _call_cdp_function(cdp, obj_id, _FILL_ELEMENT_JS, arguments=[{"value": value}])
 
 
 async def _cdp_type(page: Page, target: ResolvedRef, text: str, *, slowly: bool, submit: bool) -> None:
-    """Type or fill into a CDP-addressed element, optionally submitting with Enter."""
     assert target.backend_dom_node_id is not None
     if slowly:
         async with _open_target_cdp(page, target) as (cdp, _):
             with suppress(Exception):
-                await cdp.send("DOM.scrollIntoViewIfNeeded", {"backendNodeId": target.backend_dom_node_id})
+                await _cdp_send(cdp, "DOM.scrollIntoViewIfNeeded", {"backendNodeId": target.backend_dom_node_id})
             try:
-                await cdp.send("DOM.focus", {"backendNodeId": target.backend_dom_node_id})
+                await _cdp_send(cdp, "DOM.focus", {"backendNodeId": target.backend_dom_node_id})
             except Exception:
                 obj_id = await _resolve_object_id(cdp, target.backend_dom_node_id)
-                await cdp.send(
-                    "Runtime.callFunctionOn",
-                    {"objectId": obj_id, "functionDeclaration": "function() { this.focus(); }"},
-                )
+                await _call_cdp_function(cdp, obj_id, "function() { this.focus(); }")
         await page.keyboard.type(text, delay=75)
     else:
         await _cdp_fill(page, target, text)
@@ -275,7 +296,6 @@ async def _target_center(page: Page, target: ResolvedRef) -> tuple[float, float]
 
 
 async def _cdp_drag(page: Page, start: ResolvedRef, end: ResolvedRef) -> None:
-    """Drag from ``start`` to ``end`` when either endpoint uses CDP targeting."""
     sx, sy = await _target_center(page, start)
     ex, ey = await _target_center(page, end)
     await page.mouse.move(sx, sy)
@@ -285,19 +305,13 @@ async def _cdp_drag(page: Page, start: ResolvedRef, end: ResolvedRef) -> None:
 
 
 async def _cdp_select(page: Page, target: ResolvedRef, values: list[str]) -> None:
-    """Select option values on a CDP-addressed ``<select>`` element."""
     assert target.backend_dom_node_id is not None
     async with _open_target_cdp(page, target) as (cdp, _):
         obj_id = await _resolve_object_id(cdp, target.backend_dom_node_id)
-        await cdp.send(
-            "Runtime.callFunctionOn",
-            {
-                "objectId": obj_id,
-                "functionDeclaration": _SELECT_OPTIONS_JS,
-                "arguments": [{"value": values}],
-                "returnByValue": True,
-            },
-        )
+        matched = await _call_cdp_function(cdp, obj_id, _SELECT_OPTIONS_JS, arguments=[{"value": values}])
+    if not matched:
+        msg = f"No matching <option> found for values {values!r}"
+        raise ValueError(msg)
 
 
 async def cdp_evaluate(page: Page, target: ResolvedRef, fn: str) -> Any:  # noqa: ANN401 - JS value
@@ -305,22 +319,12 @@ async def cdp_evaluate(page: Page, target: ResolvedRef, fn: str) -> Any:  # noqa
     assert target.backend_dom_node_id is not None
     async with _open_target_cdp(page, target) as (cdp, _):
         obj_id = await _resolve_object_id(cdp, target.backend_dom_node_id)
-        response = await cdp.send(
-            "Runtime.callFunctionOn",
-            {
-                "objectId": obj_id,
-                "functionDeclaration": f"function() {{ const __fn = ({fn}); return typeof __fn === 'function' ? __fn(this) : __fn; }}",
-                "returnByValue": True,
-                "awaitPromise": True,
-            },
+        return await _call_cdp_function(
+            cdp,
+            obj_id,
+            f"function() {{ const __fn = ({fn}); return typeof __fn === 'function' ? __fn(this) : __fn; }}",
+            await_promise=True,
         )
-    if "exceptionDetails" in response:
-        details = response["exceptionDetails"]
-        description = (
-            (details.get("exception") or {}).get("description") or details.get("text") or "JS evaluation failed"
-        )
-        raise RuntimeError(str(description))
-    return (response.get("result") or {}).get("value")
 
 
 async def cdp_screenshot(
@@ -343,7 +347,11 @@ async def cdp_set_input_files(page: Page, target: ResolvedRef, staged_paths: lis
     """Attach files to a CDP-addressed ``<input type=file>`` element."""
     assert target.backend_dom_node_id is not None
     async with _open_target_cdp(page, target) as (cdp, _):
-        await cdp.send("DOM.setFileInputFiles", {"files": staged_paths, "backendNodeId": target.backend_dom_node_id})
+        await _cdp_send(
+            cdp,
+            "DOM.setFileInputFiles",
+            {"files": staged_paths, "backendNodeId": target.backend_dom_node_id},
+        )
 
 
 async def dispatch_click(page: Page, target: ResolvedRef, request: Mapping[str, Any]) -> None:
@@ -426,6 +434,7 @@ async def dispatch_fill(page: Page, target: ResolvedRef, value: str) -> None:
 
 
 __all__ = [
+    "CDP_ACTION_TIMEOUT_SECONDS",
     "ResolvedRef",
     "cdp_evaluate",
     "cdp_screenshot",

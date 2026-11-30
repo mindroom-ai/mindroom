@@ -1001,6 +1001,10 @@
               "type": "boolean",
               "description": "Compact snapshot output (desktop requires stable targeting)."
             },
+            "diff": {
+              "type": "boolean",
+              "description": "Return compact incremental snapshot diff against previous snapshot (default False; desktop requires stable targeting)."
+            },
             "depth": {
               "type": "integer",
               "description": "Snapshot depth."

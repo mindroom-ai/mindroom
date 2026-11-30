@@ -55,6 +55,10 @@ _async_playwright: Callable[[], Any] | None = None
 _LOCAL_BROWSER_MODES = frozenset({"profile", "cdp"})
 
 
+def _preserve_unarmed_dialog(_dialog: Dialog) -> None:
+    """Keep Playwright from auto-dismissing JS dialogs or auto-accepting beforeunload on pre-existing user tabs."""
+
+
 class LocalPlaywrightDesktopBrowser:
     """Stable-identity desktop browser provider backed by local Playwright persistent profile or CDP.
 
@@ -470,21 +474,11 @@ class LocalPlaywrightDesktopBrowser:
                 self.registry.register(page, attach_dialog_handler=True)
                 await self.install_page_route(page)
 
-    def _on_cdp_context_dialog(self, dialog: Dialog) -> None:
-        """Preserve unarmed user dialogs while recording open dialog metadata for snapshot virtualization."""
-        dialog_page = getattr(dialog, "page", None)
-        if dialog_page is None:
-            return
-        for tab in self.registry.tabs.values():
-            if tab.page is dialog_page and not tab.dialog_listener_attached and tab._armed_dialog_handler is None:
-                pc.record_active_dialog(tab, dialog)
-                return
-
     async def _attach_cdp_context(self, context: BrowserContext) -> None:
         context_id = id(context)
         if context_id not in self._watched_context_ids:
             self._watched_context_ids.add(context_id)
-            context.on("dialog", self._on_cdp_context_dialog)
+            context.on("dialog", _preserve_unarmed_dialog)
 
             def _on_cdp_page(page: Page) -> None:
                 self._handle_cdp_new_page(page)

@@ -7,12 +7,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from mindroom.browser.browser_snapshot_models import (
-    ActiveDialog,
-    SnapshotElement,
-    format_snapshot_element_line,
-    format_virtual_dialog,
-)
+from mindroom.browser.browser_snapshot_models import SnapshotElement, format_snapshot_element_line
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -20,21 +15,21 @@ if TYPE_CHECKING:
 DIFF_FULL_FALLBACK_RATIO = 0.60
 
 type _ElementKey = tuple[str | None, str, str, int | None]
-type _QueryKey = tuple[str, bool, str | None]
+type _QueryKey = tuple[str, bool, str | None, int, int]
 
 
 @dataclass(frozen=True, slots=True)
 class SnapshotBaseline:
-    """Previous snapshot state retained per tab for incremental diffing."""
+    """Previous snapshot state retained per tab for opt-in incremental diffing."""
 
     url: str
     origin: str
     title: str
     elements: tuple[SnapshotElement, ...]
-    active_dialog: ActiveDialog | None
     revision: int
     next_ref_number: int
     query_key: _QueryKey
+    truncated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,7 +42,6 @@ class BrowserSnapshotDiff:
     changed: tuple[SnapshotElement, ...]
     removed: tuple[SnapshotElement, ...]
     unchanged_count: int
-    dialog_changed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,18 +61,12 @@ def _url_origin(url: str) -> str:
     return f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else url
 
 
-def _full_body_lines(elements: Sequence[SnapshotElement], active_dialog: ActiveDialog | None) -> list[str]:
-    lines = [format_virtual_dialog(active_dialog)] if active_dialog is not None else []
-    lines.extend(format_snapshot_element_line(el) for el in elements)
-    return lines
+def _full_body_lines(elements: Sequence[SnapshotElement]) -> list[str]:
+    return [format_snapshot_element_line(el) for el in elements]
 
 
-def _delta_body_lines(diff: BrowserSnapshotDiff, active_dialog: ActiveDialog | None) -> list[str]:
+def _delta_body_lines(diff: BrowserSnapshotDiff) -> list[str]:
     lines: list[str] = []
-    if active_dialog is not None:
-        lines.append(format_virtual_dialog(active_dialog))
-    elif diff.dialog_changed:
-        lines.append("Dialog: closed")
     for heading, prefix, items in (
         ("Added:", "+", diff.added),
         ("Changed:", "~", diff.changed),
@@ -89,10 +77,13 @@ def _delta_body_lines(diff: BrowserSnapshotDiff, active_dialog: ActiveDialog | N
     return lines
 
 
-def _render_delta_text(url: str, title: str, diff: BrowserSnapshotDiff, active_dialog: ActiveDialog | None) -> str:
-    body = _delta_body_lines(diff, active_dialog)
-    if not (diff.added or diff.changed or diff.removed or diff.dialog_changed):
-        summary = f"Snapshot diff (rev {diff.revision}, base rev {diff.base_revision}): no changes ({diff.unchanged_count} unchanged)"
+def _render_delta_text(url: str, title: str, diff: BrowserSnapshotDiff) -> str:
+    body = _delta_body_lines(diff)
+    if not (diff.added or diff.changed or diff.removed):
+        summary = (
+            f"Snapshot diff (rev {diff.revision}, base rev {diff.base_revision}): "
+            f"no changes ({diff.unchanged_count} unchanged)"
+        )
     else:
         summary = (
             f"Snapshot diff (rev {diff.revision}, base rev {diff.base_revision}): "
@@ -107,14 +98,15 @@ def _match_and_assign_refs(
     current_elements: Sequence[SnapshotElement],
     *,
     revision: int,
-    dialog_changed: bool,
 ) -> tuple[tuple[SnapshotElement, ...], BrowserSnapshotDiff, int]:
     prev_buckets: dict[_ElementKey, list[SnapshotElement]] = defaultdict(list)
     curr_buckets: dict[_ElementKey, list[tuple[int, SnapshotElement]]] = defaultdict(list)
     for prev_el in previous.elements:
         prev_buckets[(prev_el.frame_id, prev_el.role, prev_el.name, prev_el.backend_dom_node_id)].append(prev_el)
     for idx, curr_el in enumerate(current_elements):
-        curr_buckets[(curr_el.frame_id, curr_el.role, curr_el.name, curr_el.backend_dom_node_id)].append((idx, curr_el))
+        curr_buckets[(curr_el.frame_id, curr_el.role, curr_el.name, curr_el.backend_dom_node_id)].append(
+            (idx, curr_el),
+        )
 
     reassigned: list[SnapshotElement | None] = [None] * len(current_elements)
     added_idx: set[int] = set()
@@ -148,7 +140,6 @@ def _match_and_assign_refs(
         changed=tuple(live[i] for i in range(len(live)) if i in changed_idx),
         removed=tuple(removed),
         unchanged_count=unchanged,
-        dialog_changed=dialog_changed,
     )
     return live, diff, next_ref
 
@@ -159,43 +150,39 @@ def compute_snapshot_diff(
     url: str,
     title: str,
     elements: Sequence[SnapshotElement],
-    active_dialog: ActiveDialog | None,
     snapshot_format: str,
     interactive: bool,
     compact: bool,
     selector: str | None,
-    diff_enabled: bool = True,
+    limit: int = 200,
+    depth: int = 12,
+    diff_enabled: bool = False,
 ) -> BrowserSnapshotDiffResult:
-    """Compute a full snapshot or compact incremental delta against ``previous``."""
+    """Compute a full snapshot or opt-in compact incremental delta against ``previous``."""
     revision = 1 if previous is None else previous.revision + 1
     origin = _url_origin(url)
-    query_key: _QueryKey = (snapshot_format, interactive, selector)
+    query_key: _QueryKey = (snapshot_format, interactive, selector, limit, depth)
     if (
         diff_enabled
         and previous is not None
+        and not previous.truncated
         and previous.url == url
         and previous.origin == origin
         and previous.query_key == query_key
     ):
-        dialog_changed = previous.active_dialog != active_dialog
-        live, diff, next_ref = _match_and_assign_refs(
-            previous,
-            elements,
-            revision=revision,
-            dialog_changed=dialog_changed,
-        )
+        live, diff, next_ref = _match_and_assign_refs(previous, elements, revision=revision)
         has_el_changes = bool(diff.added or diff.changed or diff.removed)
-        full_body = "\n".join(_full_body_lines(live, active_dialog))
-        delta_body = "\n".join(_delta_body_lines(diff, active_dialog))
+        full_body = "\n".join(_full_body_lines(live))
+        delta_body = "\n".join(_delta_body_lines(diff))
         if (not has_el_changes) or (bool(full_body) and len(delta_body) <= DIFF_FULL_FALLBACK_RATIO * len(full_body)):
-            baseline = SnapshotBaseline(url, origin, title, live, active_dialog, revision, next_ref, query_key)
-            text = _render_delta_text(url, title, diff, active_dialog)
+            baseline = SnapshotBaseline(url, origin, title, live, revision, next_ref, query_key)
+            text = _render_delta_text(url, title, diff)
             return BrowserSnapshotDiffResult(True, revision, live, text, diff, baseline)
 
     sequential = tuple(replace(el, ref=f"e{idx}") for idx, el in enumerate(elements, start=1))
-    baseline = SnapshotBaseline(url, origin, title, sequential, active_dialog, revision, len(sequential) + 1, query_key)
+    baseline = SnapshotBaseline(url, origin, title, sequential, revision, len(sequential) + 1, query_key)
     header = [f"URL: {url}", f"Title: {title}"] if compact else [f"URL: {url}", f"Title: {title}", "Elements:"]
-    text = "\n".join([*header, *_full_body_lines(sequential, active_dialog)])
+    text = "\n".join([*header, *_full_body_lines(sequential)])
     return BrowserSnapshotDiffResult(False, revision, sequential, text, None, baseline)
 
 

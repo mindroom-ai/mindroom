@@ -23,7 +23,6 @@ from mindroom.browser.page_snapshot import (
     MAX_STAGED_UPLOAD_BYTES,
     VIEWPORT_HEIGHT,
     VIEWPORT_WIDTH,
-    ActiveDialog,
     BrowserTabState,
     PendingDialog,
     attach_staged_upload,
@@ -31,14 +30,11 @@ from mindroom.browser.page_snapshot import (
     capture_screenshot,
     capture_snapshot,
     clean_str,
-    clear_active_dialog,
     collect_console,
     copy_within_limit,
     friendly_playwright_browser_error_message,
-    get_active_dialog,
     give_chromium_a_short_tmpdir,
     is_playwright_error,
-    record_active_dialog,
     record_console,
     record_page_error,
     resolve_ref,
@@ -315,19 +311,15 @@ async def list_tabs(
 
 async def handle_dialog(tab: BrowserTabState, dialog: Dialog) -> None:
     """Answer one browser dialog using any armed behavior or dismiss by default."""
-    record_active_dialog(tab, dialog)
-    try:
-        behavior = tab.pending_dialog
-        if behavior is None:
-            await dialog.dismiss()
-            return
-        tab.pending_dialog = None
-        if behavior.accept:
-            await dialog.accept(behavior.prompt_text or "")
-            return
+    behavior = tab.pending_dialog
+    if behavior is None:
         await dialog.dismiss()
-    finally:
-        clear_active_dialog(tab)
+        return
+    tab.pending_dialog = None
+    if behavior.accept:
+        await dialog.accept(behavior.prompt_text or "")
+        return
+    await dialog.dismiss()
 
 
 def arm_dialog(
@@ -559,7 +551,6 @@ __all__ = [
     "TAB_TITLE_TIMEOUT_SECONDS",
     "VIEWPORT_HEIGHT",
     "VIEWPORT_WIDTH",
-    "ActiveDialog",
     "BrowserTabRegistry",
     "BrowserTabState",
     "PendingDialog",
@@ -572,21 +563,18 @@ __all__ = [
     "capture_screenshot",
     "capture_snapshot",
     "clean_str",
-    "clear_active_dialog",
     "collect_console",
     "copy_within_limit",
     "evaluate_script",
     "execute_act",
     "find_existing_tab",
     "friendly_playwright_browser_error_message",
-    "get_active_dialog",
     "give_chromium_a_short_tmpdir",
     "goto_page",
     "handle_dialog",
     "is_playwright_error",
     "list_tabs",
     "navigate_tab",
-    "record_active_dialog",
     "register_tab",
     "remove_tab",
     "resolve_ref",

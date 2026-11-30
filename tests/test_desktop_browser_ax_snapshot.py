@@ -1,15 +1,16 @@
-"""Unit and real headless Chromium tests for CDP AX + DOMSnapshot snapshots and incremental diffing."""
+"""Unit and real headless Chromium tests for CDP AX + DOMSnapshot snapshots and opt-in diffing."""
 
 from __future__ import annotations
 
 import asyncio
 import http.server
+import json
 import os
 import shutil
 import threading
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from playwright.async_api import async_playwright
@@ -17,17 +18,18 @@ from playwright.async_api import async_playwright
 from mindroom.browser import page_controller as pc
 from mindroom.browser.browser_ax_snapshot import (
     REDACTED_VALUE,
-    ActiveDialog,
     SnapshotElement,
     capture_cdp_ax_snapshot,
-    format_virtual_dialog,
     is_luhn_valid,
     is_sensitive_field,
     redact_secrets,
 )
 from mindroom.browser.browser_dom_snapshot import index_dom_snapshot_documents
 from mindroom.browser.browser_state_diff import compute_snapshot_diff
+from mindroom.browser.cdp_targeting import ResolvedRef, dispatch_fill, dispatch_select
 from mindroom.browser.page_snapshot import BrowserTabState, capture_snapshot, give_chromium_a_short_tmpdir
+from mindroom.constants import resolve_primary_runtime_paths
+from mindroom.custom_tools.browser import BrowserTools
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -146,7 +148,7 @@ def test_secret_pattern_redaction_and_luhn_validation() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Unit tests: Incremental Snapshot Diffing
+# Unit tests: Opt-In Incremental Snapshot Diffing & Query Key Isolation
 # ---------------------------------------------------------------------------
 
 
@@ -166,7 +168,7 @@ def _sample_elements(count: int = 8) -> list[SnapshotElement]:
 
 
 def test_snapshot_diff_unchanged_minor_change_60pct_fallback_and_url_reset() -> None:
-    """Snapshot diffing covers first full, unchanged delta, minor delta, >60% fallback, diff=False, and navigation."""
+    """Opt-in diffing covers first full, unchanged delta, minor delta, >60% fallback, diff=False, and navigation."""
     elements = _sample_elements(8)
 
     # 1. First snapshot -> full, revision 1
@@ -175,28 +177,28 @@ def test_snapshot_diff_unchanged_minor_change_60pct_fallback_and_url_reset() -> 
         url="https://app.example/dashboard",
         title="Dashboard",
         elements=elements,
-        active_dialog=None,
         snapshot_format="ai",
         interactive=True,
         compact=False,
         selector=None,
+        diff_enabled=True,
     )
     assert first.is_diff is False
     assert first.revision == 1
     assert "[e1] button: Control 1" in first.text
     assert "[e8] textbox: Control 8" in first.text
 
-    # 2. Unchanged -> compact delta, revision 2
+    # 2. Unchanged with diff_enabled=True -> compact delta, revision 2
     second = compute_snapshot_diff(
         first.baseline,
         url="https://app.example/dashboard",
         title="Dashboard",
         elements=elements,
-        active_dialog=None,
         snapshot_format="ai",
         interactive=True,
         compact=False,
         selector=None,
+        diff_enabled=True,
     )
     assert second.is_diff is True
     assert second.revision == 2
@@ -232,11 +234,11 @@ def test_snapshot_diff_unchanged_minor_change_60pct_fallback_and_url_reset() -> 
         url="https://app.example/dashboard",
         title="Dashboard",
         elements=mutated,
-        active_dialog=None,
         snapshot_format="ai",
         interactive=True,
         compact=False,
         selector=None,
+        diff_enabled=True,
     )
     assert third.is_diff is True
     assert third.revision == 3
@@ -249,7 +251,6 @@ def test_snapshot_diff_unchanged_minor_change_60pct_fallback_and_url_reset() -> 
     assert "+ [e9] button: Save Now" in third.text
     assert '~ [e2] textbox: Control 2 = "updated-value"' in third.text
     assert "- [e1] button: Control 1" in third.text
-    # Unchanged control 3 kept its exact original ref e3!
     ref_by_name = {el.name: el.ref for el in third.elements}
     assert ref_by_name["Control 3"] == "e3"
     assert ref_by_name["Save Now"] == "e9"
@@ -271,101 +272,277 @@ def test_snapshot_diff_unchanged_minor_change_60pct_fallback_and_url_reset() -> 
         url="https://app.example/dashboard",
         title="Dashboard",
         elements=mostly_new,
-        active_dialog=None,
         snapshot_format="ai",
         interactive=True,
         compact=False,
         selector=None,
+        diff_enabled=True,
     )
     assert fourth.is_diff is False
     assert fourth.revision == 4
     assert [el.ref for el in fourth.elements] == [f"e{i}" for i in range(1, 9)]
 
-    # 5. diff_enabled=False -> full snapshot even when unchanged
+    # 5. Default (diff_enabled=False) -> full snapshot even when unchanged
     fifth = compute_snapshot_diff(
         fourth.baseline,
         url="https://app.example/dashboard",
         title="Dashboard",
         elements=mostly_new,
-        active_dialog=None,
         snapshot_format="ai",
         interactive=True,
         compact=False,
         selector=None,
-        diff_enabled=False,
     )
     assert fifth.is_diff is False
     assert fifth.revision == 5
 
-    # 6. URL / origin change -> full snapshot even if elements happen to match
+    # 6. URL / origin change -> full snapshot even when diff_enabled=True
     sixth = compute_snapshot_diff(
         fifth.baseline,
         url="https://other.example/settings",
         title="Settings",
         elements=mostly_new,
-        active_dialog=None,
         snapshot_format="ai",
         interactive=True,
         compact=False,
         selector=None,
+        diff_enabled=True,
     )
     assert sixth.is_diff is False
     assert sixth.revision == 6
 
 
+@pytest.mark.asyncio
+async def test_snapshot_diff_defaults_opt_in_and_resets_on_limit_depth_and_truncation() -> None:
+    """Default capture_snapshot returns full snapshots; limit/depth changes and truncated baselines force full snapshots."""
+    elements = _sample_elements(6)
+    base = compute_snapshot_diff(
+        None,
+        url="https://app.example/",
+        title="App",
+        elements=elements,
+        snapshot_format="ai",
+        interactive=True,
+        compact=False,
+        selector=None,
+        limit=50,
+        depth=12,
+        diff_enabled=True,
+    )
+    assert base.is_diff is False
+
+    # Decreasing limit forces full snapshot instead of reporting clipped items as Removed
+    smaller_limit = compute_snapshot_diff(
+        base.baseline,
+        url="https://app.example/",
+        title="App",
+        elements=elements[:3],
+        snapshot_format="ai",
+        interactive=True,
+        compact=False,
+        selector=None,
+        limit=3,
+        depth=12,
+        diff_enabled=True,
+    )
+    assert smaller_limit.is_diff is False
+    assert "Removed:" not in smaller_limit.text
+
+    # Increasing limit forces full snapshot instead of reporting newly included items as Added
+    larger_limit = compute_snapshot_diff(
+        smaller_limit.baseline,
+        url="https://app.example/",
+        title="App",
+        elements=elements,
+        snapshot_format="ai",
+        interactive=True,
+        compact=False,
+        selector=None,
+        limit=100,
+        depth=12,
+        diff_enabled=True,
+    )
+    assert larger_limit.is_diff is False
+    assert "Added:" not in larger_limit.text
+
+    # Decreasing or increasing depth forces full snapshot
+    shallower = compute_snapshot_diff(
+        larger_limit.baseline,
+        url="https://app.example/",
+        title="App",
+        elements=elements[:4],
+        snapshot_format="ai",
+        interactive=True,
+        compact=False,
+        selector=None,
+        limit=100,
+        depth=4,
+        diff_enabled=True,
+    )
+    assert shallower.is_diff is False
+
+    deeper = compute_snapshot_diff(
+        shallower.baseline,
+        url="https://app.example/",
+        title="App",
+        elements=elements,
+        snapshot_format="ai",
+        interactive=True,
+        compact=False,
+        selector=None,
+        limit=100,
+        depth=16,
+        diff_enabled=True,
+    )
+    assert deeper.is_diff is False
+
+    # capture_snapshot defaults to diff=False and never diffs against a truncated baseline
+    rows = [
+        {"selector": f"#b{i}", "role": "button", "name": f"Long Button Label {i}", "tag": "button", "type": ""}
+        for i in range(1, 7)
+    ]
+    page: Any = SimpleNamespace(
+        evaluate=AsyncMock(return_value=rows),
+        title=AsyncMock(return_value="Page"),
+        url="https://app.example/",
+    )
+    tab = BrowserTabState(target_id="tab-optin", page=page)
+    s1 = await capture_snapshot(tab)
+    s2 = await capture_snapshot(tab)
+    assert s1["diff"] is False
+    assert s2["diff"] is False
+    assert "[e1] button: Long Button Label 1" in str(s2["snapshot"])
+
+    # Truncated baseline must force full snapshot on subsequent diff=True
+    s3 = await capture_snapshot(tab, max_chars=80)
+    assert str(s3["snapshot"]).endswith("…")
+    assert tab.snapshot_baseline is not None
+    assert tab.snapshot_baseline.truncated is True
+    s4 = await capture_snapshot(tab, diff=True)
+    assert s4["diff"] is False
+    assert "[e6] button: Long Button Label 6" in str(s4["snapshot"])
+
+
 # ---------------------------------------------------------------------------
-# Unit tests: Virtual JS Dialogs, Fallback, CDP Timeouts, DOMSnapshot Indexing
+# Unit tests: CDP Fallback, Main-Frame Timeout, Checked CDP Invocation
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_virtual_js_dialog_entry_in_ai_and_aria_snapshots_and_blocked_fallback() -> None:
-    """Active JS dialogs tracked on PageController appear as prepended virtual [dialog] entries."""
+async def test_main_frame_ax_timeout_falls_back_to_dom_walk_instead_of_zero_elements() -> None:
+    """When main-frame Accessibility.getFullAXTree times out, capture_snapshot falls back to SNAPSHOT_JS."""
+    detached = False
+
+    class _SlowMainFrameCDP:
+        async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            _ = params
+            if method == "Page.getFrameTree":
+                return {"frameTree": {"frame": {"id": "main", "url": "https://large.example/"}, "childFrames": []}}
+            if method == "DOMSnapshot.captureSnapshot":
+                return {"documents": [], "strings": []}
+            if method == "Accessibility.getFullAXTree":
+                await asyncio.sleep(5.0)
+            return {}
+
+        async def detach(self) -> None:
+            nonlocal detached
+            detached = True
+
+    ctx = SimpleNamespace(new_cdp_session=AsyncMock(return_value=_SlowMainFrameCDP()))
     page: Any = SimpleNamespace(
+        context=ctx,
+        frames=[],
+        main_frame=None,
+        url="https://large.example/",
+        title=AsyncMock(return_value="Large Page"),
         evaluate=AsyncMock(
-            return_value=[{"selector": "#ok", "role": "button", "name": "OK", "tag": "button", "type": ""}],
+            return_value=[
+                {"selector": "#btn-1", "role": "button", "name": "Recovered Button", "tag": "button", "type": ""},
+            ],
         ),
-        title=AsyncMock(return_value="Checkout"),
-        url="https://shop.example/pay",
     )
-    tab = BrowserTabState(target_id="tab-dlg", page=page)
-    dialog_obj = SimpleNamespace(type="prompt", message="Confirm token sk-test1234567890abcdef?", default_value="yes")
-    recorded = pc.record_active_dialog(tab, dialog_obj)
-    assert pc.get_active_dialog(tab) == recorded
-    assert "sk-test1234567890abcdef" not in format_virtual_dialog(recorded)
 
-    ai_snap = await capture_snapshot(tab, snapshot_format="ai")
-    assert ai_snap["diff"] is False
-    assert ai_snap["revision"] == 1
-    assert ai_snap["refCount"] == 1
-    snap_text = str(ai_snap["snapshot"])
-    assert "[dialog] prompt: Confirm token [REDACTED]?" in snap_text
-    assert "(actions: dialog(accept=True/False))" in snap_text
-    assert snap_text.index("[dialog]") < snap_text.index("[e1]")
-
-    aria_snap = await capture_snapshot(tab, snapshot_format="aria")
-    assert aria_snap["elements"][0]["ref"] == "dialog"
-    assert aria_snap["elements"][0]["role"] == "dialog"
-
-    # Even if page.evaluate hangs/fails because the modal dialog blocks JS execution, snapshot still surfaces [dialog]!
-    blocked_page: Any = SimpleNamespace(
-        evaluate=AsyncMock(side_effect=TimeoutError("blocked by modal dialog")),
-        title=AsyncMock(side_effect=TimeoutError("blocked")),
-        url="https://shop.example/pay",
+    # Direct CDP call returns None and cleanly detaches
+    cdp_result = await capture_cdp_ax_snapshot(
+        page,
+        limit=50,
+        depth=12,
+        interactive_only=True,
+        main_frame_timeout_s=0.05,
+        per_frame_timeout_s=0.05,
+        total_timeout_s=0.1,
     )
-    blocked_tab = BrowserTabState(target_id="tab-blocked", page=blocked_page)
-    pc.record_active_dialog(blocked_tab, SimpleNamespace(type="confirm", message="Delete item?"))
-    blocked_snap = await capture_snapshot(blocked_tab)
-    assert "[dialog] confirm: Delete item? (actions: dialog(accept=True/False))" in str(blocked_snap["snapshot"])
+    assert cdp_result is None
+    assert detached is True
 
-    pc.clear_active_dialog(tab)
-    assert pc.get_active_dialog(tab) is None
+    # End-to-end capture_snapshot falls back to SNAPSHOT_JS instead of returning 0 elements
+    detached = False
+    tab = BrowserTabState(target_id="tab-timeout", page=page)
+    from mindroom.browser import page_snapshot as ps  # noqa: PLC0415
+
+    orig = ps.capture_cdp_ax_snapshot
+
+    async def _fast_timeout_cdp(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        return await orig(*args, **kwargs, main_frame_timeout_s=0.05, per_frame_timeout_s=0.05, total_timeout_s=0.1)
+
+    ps.capture_cdp_ax_snapshot = _fast_timeout_cdp  # type: ignore[assignment]
+    try:
+        snap = await capture_snapshot(tab)
+    finally:
+        ps.capture_cdp_ax_snapshot = orig  # type: ignore[assignment]
+
+    assert detached is True
+    assert snap["refCount"] == 1
+    assert "[e1] button: Recovered Button" in str(snap["snapshot"])
+
+
+@pytest.mark.asyncio
+async def test_empty_cdp_ax_on_non_empty_dom_falls_back_to_dom_walk() -> None:
+    """If CDP returns 0 AX elements while DOMSnapshot sees real DOM content, return None to trigger DOM fallback."""
+
+    class _EmptyAXCDP:
+        async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            _ = params
+            if method == "Page.getFrameTree":
+                return {"frameTree": {"frame": {"id": "main", "url": "https://spa.example/"}, "childFrames": []}}
+            if method == "DOMSnapshot.captureSnapshot":
+                return {
+                    "strings": ["main", "DIV", "BUTTON"],
+                    "documents": [
+                        {
+                            "frameId": 0,
+                            "nodes": {
+                                "parentIndex": [-1, 0],
+                                "nodeType": [1, 1],
+                                "nodeName": [1, 2],
+                                "backendNodeId": [1, 2],
+                                "attributes": [[], []],
+                            },
+                            "layout": {"nodeIndex": [], "styles": [], "bounds": []},
+                        },
+                    ],
+                }
+            if method == "Accessibility.getFullAXTree":
+                return {"nodes": [{"nodeId": "1", "role": {"value": "RootWebArea"}}]}
+            return {}
+
+        async def detach(self) -> None:
+            pass
+
+    ctx = SimpleNamespace(new_cdp_session=AsyncMock(return_value=_EmptyAXCDP()))
+    page: Any = SimpleNamespace(
+        context=ctx,
+        frames=[],
+        main_frame=None,
+        url="https://spa.example/",
+        title=AsyncMock(return_value="SPA"),
+    )
+    assert await capture_cdp_ax_snapshot(page, limit=50, depth=12, interactive_only=True) is None
 
 
 @pytest.mark.asyncio
 async def test_cdp_unavailable_falls_back_cleanly_and_detaches_on_error() -> None:
     """When new_cdp_session is missing or errors, snapshot falls back to DOM walk and detaches cleanly."""
-    # Missing context -> returns None -> capture_snapshot uses DOM walk fallback
     no_cdp_page: Any = SimpleNamespace(
         evaluate=AsyncMock(
             return_value=[
@@ -390,7 +567,6 @@ async def test_cdp_unavailable_falls_back_cleanly_and_detaches_on_error() -> Non
     assert "secret" not in str(fallback_snap["snapshot"])
     assert REDACTED_VALUE in str(fallback_snap["snapshot"])
 
-    # CDP session raises during Page.getFrameTree -> cleanly detaches in finally and falls back!
     detached = False
 
     class _FailingCDP:
@@ -433,11 +609,7 @@ async def test_cdp_per_frame_timeout_skips_slow_child_frame_and_keeps_main_frame
                     await asyncio.sleep(5.0)
                 return {
                     "nodes": [
-                        {
-                            "nodeId": "1",
-                            "role": {"value": "RootWebArea"},
-                            "childIds": ["2"],
-                        },
+                        {"nodeId": "1", "role": {"value": "RootWebArea"}, "childIds": ["2"]},
                         {
                             "nodeId": "2",
                             "parentId": "1",
@@ -466,14 +638,63 @@ async def test_cdp_per_frame_timeout_skips_slow_child_frame_and_keeps_main_frame
         limit=50,
         depth=12,
         interactive_only=True,
+        main_frame_timeout_s=0.3,
         per_frame_timeout_s=0.05,
-        total_timeout_s=0.2,
+        total_timeout_s=0.4,
     )
     assert detached is True
     assert captured is not None
     assert len(captured.elements) == 1
     assert captured.elements[0].name == "Still Works"
     assert captured.elements[0].backend_dom_node_id == 42
+
+
+@pytest.mark.asyncio
+async def test_cdp_checked_function_call_raises_on_exception_details_and_unmatched_select() -> None:
+    """CDP fill and select always check exceptionDetails and reject unmatched options instead of succeeding silently."""
+
+    class _ExceptionCDP:
+        def __init__(self, call_response: dict[str, Any]) -> None:
+            self._call_response = call_response
+
+        async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            _ = params
+            if method == "DOM.resolveNode":
+                return {"object": {"objectId": "obj-1"}}
+            if method == "Runtime.callFunctionOn":
+                return self._call_response
+            return {}
+
+        async def detach(self) -> None:
+            pass
+
+    target = ResolvedRef(ref="e1", selector=None, backend_dom_node_id=99, in_shadow_dom=True)
+
+    # 1. JS exception during fill raises RuntimeError
+    exc_page: Any = SimpleNamespace(
+        context=SimpleNamespace(
+            new_cdp_session=AsyncMock(
+                return_value=_ExceptionCDP(
+                    {"exceptionDetails": {"text": "Uncaught", "exception": {"description": "TypeError: not editable"}}},
+                ),
+            ),
+        ),
+    )
+    with pytest.raises(RuntimeError, match="TypeError: not editable"):
+        await dispatch_fill(exc_page, target, "hello")
+
+    # 2. JS exception during select raises RuntimeError
+    with pytest.raises(RuntimeError, match="TypeError: not editable"):
+        await dispatch_select(exc_page, target, ["pro"])
+
+    # 3. Unmatched option during select raises ValueError
+    unmatched_page: Any = SimpleNamespace(
+        context=SimpleNamespace(
+            new_cdp_session=AsyncMock(return_value=_ExceptionCDP({"result": {"value": False}})),
+        ),
+    )
+    with pytest.raises(ValueError, match="No matching <option>"):
+        await dispatch_select(unmatched_page, target, ["nonexistent"])
 
 
 def test_dom_snapshot_handles_negative_string_index_and_ancestor_opacity_zero() -> None:
@@ -502,9 +723,75 @@ def test_dom_snapshot_handles_negative_string_index_and_ancestor_opacity_zero() 
     by_frame, _ = index_dom_snapshot_documents(payload)
     nodes = by_frame["frame-1"]
     assert nodes[10].visible is False
-    assert nodes[11].visible is False  # Child inherits hiddenness from opacity:0 parent!
+    assert nodes[11].visible is False
     assert nodes[12].visible is True
-    assert nodes[12].raw_value == ""  # -1 MUST NOT wrap around to strings[-1] ("not-empty")!
+    assert nodes[12].raw_value == ""
+
+
+@pytest.mark.asyncio
+async def test_browser_read_forwards_opt_in_diff_and_upload_forwards_resolved_ref(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """browser_read(action='snapshot', diff=True) forwards diff, and BrowserTools._upload forwards ResolvedRef."""
+    runtime_paths = resolve_primary_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "storage",
+        process_env={},
+    )
+    tool = BrowserTools(runtime_paths)
+    rows = [{"selector": "#go", "role": "button", "name": "Go", "tag": "button", "type": ""}]
+    page: Any = SimpleNamespace(
+        evaluate=AsyncMock(return_value=rows),
+        title=AsyncMock(return_value="Page"),
+        url="https://example.com/",
+    )
+    tab = BrowserTabState(target_id="tab-1", page=page)
+    monkeypatch.setattr(tool, "_running_profile", AsyncMock(return_value=SimpleNamespace(active_target_id=None)))
+    monkeypatch.setattr(tool, "_resolve_read_tab", MagicMock(return_value=("tab-1", tab)))
+
+    first = json.loads(await tool.browser_read(action="snapshot"))
+    second_default = json.loads(await tool.browser_read(action="snapshot"))
+    third_diff = json.loads(await tool.browser_read(action="snapshot", diff=True))
+    assert first["diff"] is False
+    assert second_default["diff"] is False
+    assert third_diff["diff"] is True
+    assert "no changes (1 unchanged)" in third_diff["snapshot"]
+
+    # Host upload resolves Shadow DOM ref via pc.resolve_ref and forwards target=ResolvedRef
+    upload_file = tmp_path / "sample.txt"
+    upload_file.write_text("payload", encoding="utf-8")
+    shadow_target = ResolvedRef(ref="e1", selector=None, backend_dom_node_id=77, in_shadow_dom=True)
+    tab.ref_targets["e1"] = shadow_target
+    fake_state = SimpleNamespace(tabs={"tab-1": tab}, cleanup_required=False)
+    monkeypatch.setattr(tool, "_ensure_profile", AsyncMock(return_value=fake_state))
+    monkeypatch.setattr(tool, "_resolve_tab", AsyncMock(return_value=("tab-1", tab)))
+    monkeypatch.setattr(
+        tool,
+        "_resolve_upload_path",
+        MagicMock(
+            return_value=SimpleNamespace(
+                name="sample.txt",
+                display_path=str(upload_file),
+                open=lambda: upload_file.open("rb"),
+            ),
+        ),
+    )
+    attach_mock = AsyncMock()
+    monkeypatch.setattr(pc, "attach_staged_upload", attach_mock)
+
+    upload_res = await tool._upload(
+        profile_name="mindroom",
+        target_id="tab-1",
+        paths=[str(upload_file)],
+        ref="e1",
+        input_ref=None,
+        element=None,
+        timeout_ms=5000,
+    )
+    assert upload_res["selector"] == "ref:e1"
+    assert attach_mock.await_args is not None
+    assert attach_mock.await_args.kwargs["target"] == shadow_target
 
 
 # ---------------------------------------------------------------------------
@@ -584,14 +871,77 @@ async def test_chromium_shadow_dom_discovered_and_clicked_and_filled_by_ref(tmp_
 
 
 @pytest.mark.asyncio
-async def test_chromium_same_origin_and_cross_origin_iframes_discovered_and_actionable(tmp_path: Path) -> None:
-    """Real Chromium discovers elements in same-origin, cross-port, and cross-site OOPIF iframes and clicks them."""
+async def test_chromium_contenteditable_filled_by_ref_in_main_dom_and_shadow_dom(tmp_path: Path) -> None:
+    """Real Chromium assigns refs to <div contenteditable='true'> itself (not StaticText) and fills it cleanly."""
+    server = _LocalHtmlServer(
+        {
+            "/": """<!doctype html>
+            <html><head><title>ContentEditable</title></head><body>
+              <div id="main-editor" contenteditable="true" aria-label="Main Editor">Old main text</div>
+              <div id="sh-host"></div>
+              <script>
+                const root = document.getElementById("sh-host").attachShadow({ mode: "open" });
+                root.innerHTML = `<div id="sh-editor" contenteditable="true" aria-label="Shadow Editor">Old shadow text</div>`;
+              </script>
+            </body></html>""",
+        },
+    )
+    try:
+        async for _, _, page in _launch_headless_chromium(tmp_path):
+            await page.goto(f"http://127.0.0.1:{server.port}/", wait_until="networkidle")
+            tab = BrowserTabState(target_id="tab-ce", page=page)
+            snap = await capture_snapshot(tab, snapshot_format="ai")
+            text = str(snap["snapshot"])
+
+            assert "textbox: Main Editor" in text
+            assert "textbox: Shadow Editor" in text
+            assert "StaticText" not in text
+
+            main_ref = next(ref for ref in tab.ref_targets if f"[{ref}] textbox: Main Editor" in text)
+            shadow_ref = next(
+                ref
+                for ref, target in tab.ref_targets.items()
+                if target.in_shadow_dom and f"[{ref}] textbox: Shadow Editor" in text
+            )
+
+            await pc.execute_act(
+                tab,
+                {"kind": "fill", "fields": [{"ref": main_ref, "value": "Updated main content"}]},
+                on_close=lambda: None,
+            )
+            await pc.execute_act(
+                tab,
+                {"kind": "fill", "fields": [{"ref": shadow_ref, "value": "Updated shadow content"}]},
+                on_close=lambda: None,
+            )
+
+            assert (
+                await page.evaluate("() => document.getElementById('main-editor').textContent")
+                == "Updated main content"
+            )
+            assert (
+                await page.evaluate(
+                    "() => document.getElementById('sh-host').shadowRoot.getElementById('sh-editor').textContent",
+                )
+                == "Updated shadow content"
+            )
+    finally:
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_chromium_same_origin_cross_origin_and_nested_oopif_iframes(tmp_path: Path) -> None:
+    """Real Chromium discovers and clicks elements in same-origin, cross-origin, and nested OOPIF iframes."""
     server_b = _LocalHtmlServer(
         {
             "/cross": """<!doctype html>
-            <html><body>
+            <html><body style="margin:10px">
               <button id="xbtn" onclick="window.__clicked=(window.__clicked||0)+1">Cross Origin Button</button>
               <input id="xin" type="text" aria-label="Cross Input" value="" />
+            </body></html>""",
+            "/deep": """<!doctype html>
+            <html><body style="margin:10px">
+              <button id="deep-btn" onclick="window.__deepClicked=(window.__deepClicked||0)+1">Deep Nested Button</button>
             </body></html>""",
         },
     )
@@ -601,12 +951,16 @@ async def test_chromium_same_origin_and_cross_origin_iframes_discovered_and_acti
             <html><body>
               <button id="sbtn" onclick="window.__sameClicked=(window.__sameClicked||0)+1">Same Origin Button</button>
             </body></html>""",
+            "/outer": f"""<!doctype html>
+            <html><body style="margin:40px">
+              <iframe src="http://localhost:{server_b.port}/deep" width="240" height="80" style="border:0"></iframe>
+            </body></html>""",
             "/": f"""<!doctype html>
-            <html><head><title>Iframe Host</title></head><body>
+            <html><head><title>Iframe Host</title></head><body style="margin:60px">
               <button id="main-btn">Main Frame Button</button>
-              <iframe src="/same" width="320" height="100"></iframe>
-              <iframe src="http://127.0.0.1:{server_b.port}/cross" width="320" height="100"></iframe>
-              <iframe src="http://localhost:{server_b.port}/cross" width="320" height="100"></iframe>
+              <iframe src="/same" width="300" height="80" style="border:0"></iframe>
+              <iframe src="http://localhost:{server_b.port}/cross" width="300" height="80" style="border:0"></iframe>
+              <iframe src="/outer" width="360" height="180" style="border:0"></iframe>
             </body></html>""",
         },
     )
@@ -620,8 +974,8 @@ async def test_chromium_same_origin_and_cross_origin_iframes_discovered_and_acti
             assert "Main Frame Button" in text
             assert "Same Origin Button" in text
             assert "Cross Origin Button" in text
+            assert "Deep Nested Button" in text
 
-            # Identify same-origin iframe button and OOPIF localhost cross-origin button
             same_ref = next(
                 ref
                 for ref, target in tab.ref_targets.items()
@@ -640,6 +994,11 @@ async def test_chromium_same_origin_and_cross_origin_iframes_discovered_and_acti
                 for ref, target in tab.ref_targets.items()
                 if target.is_oopif and f"[{ref}] textbox: Cross Input" in text
             )
+            deep_btn_ref = next(
+                ref
+                for ref, target in tab.ref_targets.items()
+                if target.is_oopif and f"[{ref}] button: Deep Nested Button" in text
+            )
 
             await pc.execute_act(tab, {"kind": "click", "ref": same_ref}, on_close=lambda: None)
             await pc.execute_act(tab, {"kind": "click", "ref": oopif_btn_ref}, on_close=lambda: None)
@@ -648,12 +1007,15 @@ async def test_chromium_same_origin_and_cross_origin_iframes_discovered_and_acti
                 {"kind": "type", "ref": oopif_in_ref, "text": "cross-site-ok"},
                 on_close=lambda: None,
             )
+            await pc.execute_act(tab, {"kind": "click", "ref": deep_btn_ref}, on_close=lambda: None)
 
             same_frame = next(f for f in page.frames if "/same" in f.url)
-            oopif_frame = next(f for f in page.frames if "localhost" in f.url)
+            cross_frame = next(f for f in page.frames if "/cross" in f.url)
+            deep_frame = next(f for f in page.frames if "/deep" in f.url)
             assert await same_frame.evaluate("() => window.__sameClicked") == 1
-            assert await oopif_frame.evaluate("() => window.__clicked") == 1
-            assert await oopif_frame.evaluate("() => document.getElementById('xin').value") == "cross-site-ok"
+            assert await cross_frame.evaluate("() => window.__clicked") == 1
+            assert await cross_frame.evaluate("() => document.getElementById('xin').value") == "cross-site-ok"
+            assert await deep_frame.evaluate("() => window.__deepClicked") == 1
     finally:
         server_a.close()
         server_b.close()
@@ -700,8 +1062,8 @@ async def test_chromium_password_otp_and_secret_redaction_in_snapshot(tmp_path: 
 
 
 @pytest.mark.asyncio
-async def test_chromium_incremental_diff_and_navigation_reset(tmp_path: Path) -> None:
-    """Real Chromium returns compact deltas on unchanged/minor DOM changes and full snapshot on navigation."""
+async def test_chromium_opt_in_incremental_diff_and_navigation_reset(tmp_path: Path) -> None:
+    """Real Chromium returns full snapshots by default, compact deltas with diff=True, and full snapshot on navigation."""
     buttons_html = "\n".join(f'<button id="btn-{i}">Action Button {i}</button>' for i in range(1, 11))
     server = _LocalHtmlServer(
         {
@@ -727,39 +1089,36 @@ async def test_chromium_incremental_diff_and_navigation_reset(tmp_path: Path) ->
             assert s1["diff"] is False
             assert s1["revision"] == 1
             assert s1["refCount"] == 11
-            assert "Action Button 1" in str(s1["snapshot"])
-            assert "Action Button 10" in str(s1["snapshot"])
 
-            # 2. Unchanged -> compact delta
-            s2 = await capture_snapshot(tab)
-            assert s2["diff"] is True
-            assert s2["revision"] == 2
-            assert s2["refCount"] == 11
-            assert "no changes (11 unchanged)" in str(s2["snapshot"])
-            assert len(str(s2["snapshot"])) < len(str(s1["snapshot"]))
+            # 2. Default repeated call (diff=False) -> still full
+            s2_full = await capture_snapshot(tab)
+            assert s2_full["diff"] is False
+            assert s2_full["revision"] == 2
+            assert "Action Button 1" in str(s2_full["snapshot"])
 
-            # 3. Minor DOM change: add 1 button -> compact delta referencing only the new button
+            # 3. Opt-in diff=True on unchanged DOM -> compact delta
+            s3 = await capture_snapshot(tab, diff=True)
+            assert s3["diff"] is True
+            assert s3["revision"] == 3
+            assert s3["refCount"] == 11
+            assert "no changes (11 unchanged)" in str(s3["snapshot"])
+            assert len(str(s3["snapshot"])) < len(str(s1["snapshot"]))
+
+            # 4. Minor DOM change with diff=True -> compact delta referencing only the new button
             await page.evaluate(
                 "() => { const b = document.createElement('button'); b.id = 'added'; b.textContent = 'Brand New'; document.getElementById('extra').appendChild(b); }",
             )
-            s3 = await capture_snapshot(tab)
-            assert s3["diff"] is True
-            assert s3["revision"] == 3
-            assert s3["refCount"] == 12
-            assert "+ [e12] button: Brand New" in str(s3["snapshot"])
-            assert "11 unchanged" in str(s3["snapshot"])
-            assert len(str(s3["snapshot"])) < len(str(s1["snapshot"]))
-
-            # 4. Explicit diff=False -> full snapshot
-            s4 = await capture_snapshot(tab, diff=False)
-            assert s4["diff"] is False
+            s4 = await capture_snapshot(tab, diff=True)
+            assert s4["diff"] is True
             assert s4["revision"] == 4
-            assert "Brand New" in str(s4["snapshot"])
-            assert "Action Button 1" in str(s4["snapshot"])
+            assert s4["refCount"] == 12
+            assert "+ [e12] button: Brand New" in str(s4["snapshot"])
+            assert "11 unchanged" in str(s4["snapshot"])
+            assert len(str(s4["snapshot"])) < len(str(s1["snapshot"]))
 
-            # 5. Navigate to /page2 -> automatic full snapshot reset
+            # 5. Navigate to /page2 with diff=True -> automatic full snapshot reset
             await page.goto(f"http://127.0.0.1:{server.port}/page2", wait_until="networkidle")
-            s5 = await capture_snapshot(tab)
+            s5 = await capture_snapshot(tab, diff=True)
             assert s5["diff"] is False
             assert s5["revision"] == 5
             assert s5["refCount"] == 1
@@ -798,17 +1157,14 @@ async def test_chromium_shadow_select_evaluate_screenshot_selector_and_non_inter
             await page.goto(f"http://127.0.0.1:{server.port}/", wait_until="networkidle")
             tab = BrowserTabState(target_id="tab-ext", page=page)
 
-            # interactive=False includes semantic headings
-            full_content = await capture_snapshot(tab, interactive=False, diff=False)
+            full_content = await capture_snapshot(tab, interactive=False)
             assert "Welcome Heading" in str(full_content["snapshot"])
 
-            # selector scoping restricts to descendants of #scoped
-            scoped = await capture_snapshot(tab, selector="#scoped", diff=False)
+            scoped = await capture_snapshot(tab, selector="#scoped")
             assert "Scoped Button" in str(scoped["snapshot"])
             assert "Outside Button" not in str(scoped["snapshot"])
 
-            # Shadow DOM <select>: select option, evaluate on element, and element screenshot via CDP
-            snap = await capture_snapshot(tab, diff=False)
+            snap = await capture_snapshot(tab)
             text = str(snap["snapshot"])
             select_ref = next(
                 ref
@@ -829,43 +1185,3 @@ async def test_chromium_shadow_select_evaluate_screenshot_selector_and_non_inter
             assert display == f"ref:{select_ref}"
     finally:
         server.close()
-
-
-@pytest.mark.asyncio
-async def test_local_browser_cdp_passive_dialog_virtualized_in_snapshot_without_auto_dismiss(tmp_path: Path) -> None:
-    """CDP passive context dialog listener records open user dialogs for snapshots without dismissing them."""
-    from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser  # noqa: PLC0415
-
-    provider = LocalPlaywrightDesktopBrowser(
-        mode="cdp",
-        output_dir=tmp_path / "cdp-out",
-        cdp_url="http://127.0.0.1:9222",
-    )
-    user_page: Any = SimpleNamespace(
-        url="https://bank.example/transfer",
-        is_closed=lambda: False,
-        on=lambda _ev, _fn: None,
-        evaluate=AsyncMock(
-            return_value=[{"selector": "#send", "role": "button", "name": "Send", "tag": "button", "type": "button"}],
-        ),
-        title=AsyncMock(return_value="Transfer"),
-    )
-    target_id = provider.registry.register(user_page, attach_dialog_handler=False)
-    tab = provider.registry.tabs[target_id]
-
-    dialog = SimpleNamespace(
-        page=user_page,
-        type="confirm",
-        message="Send $500?",
-        default_value="",
-        accept=AsyncMock(),
-        dismiss=AsyncMock(),
-    )
-    provider._on_cdp_context_dialog(dialog)
-    dialog.accept.assert_not_awaited()
-    dialog.dismiss.assert_not_awaited()
-    assert pc.get_active_dialog(tab) == ActiveDialog(dialog_type="confirm", message="Send $500?", default_value=None)
-
-    snap = await capture_snapshot(tab, diff=False)
-    assert "[dialog] confirm: Send $500? (actions: dialog(accept=True/False))" in str(snap["snapshot"])
-    await provider.close()

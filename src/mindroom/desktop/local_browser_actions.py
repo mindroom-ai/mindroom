@@ -211,7 +211,7 @@ async def _run_snapshot(host: LocalBrowserActionHost, parameters: dict[str, obje
             compact=optional_browser_bool(parameters, "compact"),
             depth=optional_browser_positive_int(parameters, "depth"),
             selector=optional_browser_str(parameters, "selector"),
-            diff=(diff_param if (diff_param := optional_browser_bool(parameters, "diff")) is not None else True),
+            diff=optional_browser_bool(parameters, "diff") or False,
         ),
     )
     if "snapshot" in snapshot_payload and isinstance(snapshot_payload["snapshot"], str):

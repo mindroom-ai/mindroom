@@ -6,8 +6,7 @@ import asyncio
 import os
 import re
 import sys
-from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, Literal, Protocol
 
@@ -15,9 +14,7 @@ from mindroom.browser.browser_ax_snapshot import capture_cdp_ax_snapshot
 from mindroom.browser.browser_dom_snapshot import SNAPSHOT_JS
 from mindroom.browser.browser_snapshot_models import (
     REDACTED_VALUE,
-    ActiveDialog,
     SnapshotElement,
-    format_virtual_dialog,
     is_sensitive_field,
     redact_secrets,
 )
@@ -83,7 +80,6 @@ class BrowserTabState:
     refs: dict[str, str] = field(default_factory=dict)
     ref_targets: dict[str, ResolvedRef] = field(default_factory=dict)
     snapshot_baseline: SnapshotBaseline | None = None
-    active_dialog: ActiveDialog | None = None
     pending_dialog: PendingDialog | None = None
     console: list[dict[str, Any]] = field(default_factory=list)
     upload_staging: list[TemporaryDirectory[str]] = field(default_factory=list)
@@ -199,23 +195,6 @@ def friendly_playwright_browser_error_message(
     )
 
 
-def record_active_dialog(tab: BrowserTabState, dialog: object) -> ActiveDialog:
-    """Record an open JS dialog on ``tab`` so snapshots can virtualize it."""
-    active = ActiveDialog.from_playwright(dialog)
-    tab.active_dialog = active
-    return active
-
-
-def get_active_dialog(tab: BrowserTabState) -> ActiveDialog | None:
-    """Return the active JS dialog currently tracked on ``tab``, if any."""
-    return tab.active_dialog
-
-
-def clear_active_dialog(tab: BrowserTabState) -> None:
-    """Clear any active JS dialog recorded on ``tab``."""
-    tab.active_dialog = None
-
-
 def resolve_ref(tab: BrowserTabState, ref_or_selector: str | None) -> ResolvedRef | None:
     """Resolve a snapshot ref (including CDP ``backend_dom_node_id`` targets) or raw CSS selector."""
     if ref_or_selector is None:
@@ -326,18 +305,11 @@ async def _capture_dom_fallback(
     interactive_only: bool,
     selector: str | None,
 ) -> tuple[str, str, tuple[SnapshotElement, ...]]:
-    try:
-        rows = await tab.page.evaluate(
-            SNAPSHOT_JS,
-            {"depth": depth, "interactiveOnly": interactive_only, "limit": limit, "selector": selector},
-        )
-    except Exception:
-        if tab.active_dialog is None:
-            raise
-        rows = []
-    title = ""
-    with suppress(Exception):
-        title = await (within_seconds(1.0, tab.page.title()) if tab.active_dialog is not None else tab.page.title())
+    rows = await tab.page.evaluate(
+        SNAPSHOT_JS,
+        {"depth": depth, "interactiveOnly": interactive_only, "limit": limit, "selector": selector},
+    )
+    title = await tab.page.title()
     return str(tab.page.url), title, _fallback_rows_to_elements(rows if isinstance(rows, list) else [])
 
 
@@ -353,7 +325,7 @@ async def capture_snapshot(
     compact: bool | None = None,
     depth: int | None = None,
     selector: str | None = None,
-    diff: bool = True,
+    diff: bool = False,
 ) -> dict[str, Any]:
     """Capture a CDP AX + DOMSnapshot (or DOM fallback) snapshot and refresh tab ref targets."""
     fmt = "aria" if snapshot_format == "aria" else "ai"
@@ -367,7 +339,6 @@ async def capture_snapshot(
         depth=resolved_depth,
         interactive_only=interactive_only,
         selector=selector,
-        active_dialog=tab.active_dialog,
     )
     frame_refs: dict[str, weakref.ref[Frame]] = {}
     if cdp_snap is not None:
@@ -386,11 +357,12 @@ async def capture_snapshot(
         url=url,
         title=title,
         elements=raw_elements,
-        active_dialog=tab.active_dialog,
         snapshot_format=fmt,
         interactive=interactive_only,
         compact=bool(compact),
         selector=selector,
+        limit=resolved_limit,
+        depth=resolved_depth,
         diff_enabled=diff,
     )
     tab.snapshot_baseline = diff_result.baseline
@@ -415,25 +387,13 @@ async def capture_snapshot(
         "url": url,
     }
     if fmt == "aria":
-        aria_elements = [el.to_aria_dict() for el in diff_result.elements]
-        if tab.active_dialog is not None:
-            aria_elements.insert(
-                0,
-                {
-                    "name": format_virtual_dialog(tab.active_dialog),
-                    "ref": "dialog",
-                    "role": "dialog",
-                    "selector": "",
-                    "tag": "",
-                    "type": tab.active_dialog.dialog_type,
-                },
-            )
-        return {**payload, "elements": aria_elements}
+        return {**payload, "elements": [el.to_aria_dict() for el in diff_result.elements]}
 
     snapshot_text = diff_result.text
     resolved_max_chars = resolve_snapshot_max_chars(max_chars=max_chars, mode=mode)
     if resolved_max_chars is not None and len(snapshot_text) > resolved_max_chars:
         snapshot_text = snapshot_text[:resolved_max_chars].rstrip() + "\n…"
+        tab.snapshot_baseline = replace(diff_result.baseline, truncated=True)
     return {**payload, "snapshot": snapshot_text}
 
 
@@ -534,7 +494,6 @@ __all__ = [
     "SNAPSHOT_JS",
     "VIEWPORT_HEIGHT",
     "VIEWPORT_WIDTH",
-    "ActiveDialog",
     "BrowserTabState",
     "PendingDialog",
     "ResolvedRef",
@@ -545,15 +504,12 @@ __all__ = [
     "capture_screenshot",
     "capture_snapshot",
     "clean_str",
-    "clear_active_dialog",
     "collect_console",
     "copy_within_limit",
     "friendly_playwright_browser_error_message",
-    "get_active_dialog",
     "give_chromium_a_short_tmpdir",
     "is_playwright_error",
     "playwright_error_types",
-    "record_active_dialog",
     "record_console",
     "record_page_error",
     "resolve_ref",
