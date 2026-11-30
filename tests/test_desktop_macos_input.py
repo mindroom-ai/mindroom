@@ -342,22 +342,30 @@ def test_type_text_background_chunks_utf16_as_unicode_only_and_guards_before_act
     ]
     assert all(ev["keycode"] == 0 for _, ev, _ in skylight.posts)
     assert all(ev["flags"] == 0 for _, ev, _ in skylight.posts)
+    assert all(ev["sl_fields"] == {40: 42, 51: 99, 91: 99, 92: 99} for _, ev, _ in skylight.posts)
 
 
 def test_keypress_background_maps_keycodes_clears_command_on_up_and_falls_back(
     quartz: SimpleNamespace,
     skylight: SimpleNamespace,
 ) -> None:
-    """Background chords attach auth, clear Command on key-up (Catalyst safety), and fall back to CGEventPostToPid."""
+    """Background chords include device modifier masks, stamp window fields, clear Command on up, and fall back."""
     keypress_background(42, 99, ("command", "shift", "z"))
     assert skylight.activations == [(42, 99)]
     assert [auth for _, _, auth in skylight.posts] == [True, True]
     down, up = skylight.posts[0][1], skylight.posts[1][1]
     assert (down["keycode"], up["keycode"]) == (6, 6)
-    assert down["flags"] == quartz.kCGEventFlagMaskCommand | quartz.kCGEventFlagMaskShift
-    assert up["flags"] == quartz.kCGEventFlagMaskShift  # Command cleared on key-up!
+    assert down["flags"] == (quartz.kCGEventFlagMaskCommand | 0x00000008 | quartz.kCGEventFlagMaskShift | 0x00000002)
+    assert up["flags"] == (quartz.kCGEventFlagMaskShift | 0x00000002)  # Both generic & device Command cleared!
+    assert down["sl_fields"] == {40: 42, 51: 99, 91: 99, 92: 99}
+    assert up["sl_fields"] == {40: 42, 51: 99, 91: 99, 92: 99}
 
-    # Fallback to CGEventPostToPid when SkyLight is unavailable.
+    skylight.posts.clear()
+    keypress_background(42, 99, ("ctrl", "a"))
+    assert skylight.posts[0][1]["flags"] == (quartz.kCGEventFlagMaskControl | 0x00000001)
+
+    # Fallback to CGEventPostToPid when SkyLight is unavailable; window_id=None omits window stamping.
     skylight.post_returns = False
     keypress_background(42, None, ("enter",))
     assert [(pid, ev["keycode"], ev["down"]) for pid, ev in quartz.pid_posted] == [(42, 36, True), (42, 36, False)]
+    assert all("sl_fields" not in ev and "fields" not in ev for _, ev in quartz.pid_posted)

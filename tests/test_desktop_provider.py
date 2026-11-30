@@ -18,6 +18,7 @@ from mindroom.desktop.accessibility import (
     AccessibilityElement,
     AccessibilityError,
     AccessibilityState,
+    AttachedSheetCapture,
     DesktopRect,
     ElementActionTarget,
     KeyboardTarget,
@@ -145,8 +146,9 @@ class FakeAccessibilityBackend:
     window: DesktopRect = field(default_factory=lambda: DesktopRect(100, 50, 800, 600))
     process_id: int | None = 42
     window_id: int | None = 3
-    attached_sheet_rects: tuple[DesktopRect, ...] = ()
+    attached_sheets: tuple[AttachedSheetCapture, ...] = ()
     allow_xpc_panel: bool = False
+    menu_shortcut_result: bool = False
     element_bounds: DesktopRect | None = None
     calls: list[tuple[str, object]] = field(default_factory=list)
     keyboard_focus_checks_left: int | None = None
@@ -202,13 +204,13 @@ class FakeAccessibilityBackend:
             (),
             False,
             window_id=self.window_id,
-            has_attached_sheet=bool(self.attached_sheet_rects),
+            has_attached_sheet=bool(self.attached_sheets),
         )
         return AccessibilityCapture(
             state,
             self.process_id,
             window_id=self.window_id,
-            attached_sheet_rects=self.attached_sheet_rects,
+            attached_sheets=self.attached_sheets,
             allow_xpc_panel=self.allow_xpc_panel,
         )
 
@@ -292,6 +294,20 @@ class FakeAccessibilityBackend:
             window_id=self.window_id,
             window=self.window,
         )
+
+    def perform_menu_shortcut(
+        self,
+        app_id: str,
+        state_id: str,
+        keys: tuple[str, ...],
+        *,
+        target: KeyboardTarget | None = None,
+    ) -> bool:
+        """Record menu shortcut dispatch and optionally run the target guard."""
+        self.calls.append(("perform_menu_shortcut", (app_id, state_id, tuple(keys))))
+        if self.menu_shortcut_result and target is not None:
+            target()
+        return self.menu_shortcut_result
 
     def set_value(self, app_id: str, state_id: str, element_index: int, value: str) -> None:
         """Record semantic values, including the empty string used to clear a field."""
@@ -925,6 +941,7 @@ def test_untargeted_macos_typing_stops_once_the_allowed_app_loses_keyboard_focus
     quartz = SimpleNamespace(
         CGEventCreateKeyboardEvent=lambda _source, _code, down: {"down": down},
         CGEventSetFlags=lambda _event, _flags: None,
+        CGEventSetIntegerValueField=lambda *_args: None,
         CGEventKeyboardSetUnicodeString=lambda event, _length, text: event.update(text=text),
         CGEventPostToPid=lambda _pid, event: posted.append(event),
     )
@@ -1225,8 +1242,8 @@ def test_provider_forwards_window_id_and_attached_sheet_capture_flags() -> None:
     assert state.window_id == 202
     assert accessibility.window_id_calls == [202]
 
-    sheet_rect = DesktopRect(150, 80, 500, 400)
-    accessibility.attached_sheet_rects = (sheet_rect,)
+    sheet = AttachedSheetCapture(window_id=77, rect=DesktopRect(150, 80, 500, 400))
+    accessibility.attached_sheets = (sheet,)
     accessibility.allow_xpc_panel = True
     capture_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
 
@@ -1237,7 +1254,7 @@ def test_provider_forwards_window_id_and_attached_sheet_capture_flags() -> None:
     provider._capture_app_window = capture_window
     provider.screenshot(app_id="com.example.Editor", state_id="state-1")
     assert capture_calls == [
-        ((42, DesktopRect(100, 50, 800, 600), 3), {"attached_sheet_rects": (sheet_rect,), "allow_xpc_panel": True}),
+        ((42, DesktopRect(100, 50, 800, 600), 3), {"attached_sheets": (sheet,), "allow_xpc_panel": True}),
     ]
 
 
@@ -1300,12 +1317,13 @@ def test_macos_window_capture_handles_xpc_save_panel_safely(monkeypatch: pytest.
         _capture_macos_window(42, panel_rect, window_id=78)
 
     # Exact AX-derived window_id + allow_xpc_panel + verified NSRunningApplication bundleIdentifier succeeds.
+    panel_sheet = AttachedSheetCapture(window_id=78, rect=panel_rect)
     assert (
-        _capture_macos_window(42, panel_rect, window_id=78, attached_sheet_rects=(panel_rect,), allow_xpc_panel=True)
+        _capture_macos_window(42, panel_rect, window_id=78, attached_sheets=(panel_sheet,), allow_xpc_panel=True)
         is expected
     )
     assert captured_calls == [
-        ((78, 42, panel_rect), {"attached_sheet_rects": (panel_rect,), "allow_xpc_panel": True}),
+        ((78, 42, panel_rect), {"attached_sheets": (panel_sheet,), "allow_xpc_panel": True}),
     ]
 
     # Foreign PID with spoofed owner_name but non-XPC bundleIdentifier is rejected even with allow_xpc_panel=True.
@@ -1515,3 +1533,43 @@ async def test_execute_batch_step_relaxes_only_untargeted_keyboard_after_prior_m
         ("fallback", False),
     ]
     assert ("prepare_element_keypress", ("com.example.Editor", "state-1", 1)) in accessibility.calls
+
+
+def test_macos_keypress_dispatches_command_shortcuts_via_menu_bar_and_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Command chords on macOS try AXMenuBar first, fall back to keypress_background, and non-Command chords bypass menus."""
+    provider, _, accessibility = _provider()
+    bg_keys: list[tuple[int, int | None, tuple[str, ...]]] = []
+    monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "darwin")
+    monkeypatch.setattr(
+        "mindroom.desktop.provider._macos_window_id",
+        lambda _pid, _region, *, expected_window_id=None: 3 if expected_window_id is None else expected_window_id,
+    )
+    monkeypatch.setattr(
+        "mindroom.desktop.macos_input.keypress_background",
+        lambda pid, wid, keys: bg_keys.append((pid, wid, tuple(keys))),
+    )
+
+    accessibility.menu_shortcut_result = True
+    provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["command", "shift", "z"])
+    assert bg_keys == []
+    assert (
+        "perform_menu_shortcut",
+        ("com.example.Editor", "state-1", ("command", "shift", "z")),
+    ) in accessibility.calls
+
+    # When AXMenuBar dispatch returns False for a Command chord, provider falls back to keypress_background.
+    accessibility.calls.clear()
+    accessibility.menu_shortcut_result = False
+    provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["command", "a"])
+    assert ("perform_menu_shortcut", ("com.example.Editor", "state-1", ("command", "a"))) in accessibility.calls
+    assert bg_keys == [(42, 3, ("command", "a"))]
+
+    # Non-command chords go straight to keypress_background without touching AXMenuBar.
+    accessibility.calls.clear()
+    bg_keys.clear()
+    for chord in (["enter"], ["backspace"], ["shift", "left"], ["ctrl", "a"]):
+        provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=chord)
+    assert not any(call[0] == "perform_menu_shortcut" for call in accessibility.calls)
+    assert [keys for _, _, keys in bg_keys] == [("enter",), ("backspace",), ("shift", "left"), ("ctrl", "a")]

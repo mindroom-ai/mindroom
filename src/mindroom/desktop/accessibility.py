@@ -67,6 +67,12 @@ _MIN_POST_CHANGE_SETTLE_SECONDS = 0.5
 _DEADLINE_EPSILON_SECONDS = 1e-6
 _VALUE_VERIFICATION_ATTEMPTS = 4
 _LAUNCH_ATTEMPTS = 100
+_ELEMENT_FOCUS_BACKOFF_SECONDS = (0.015, 0.015, 0.02, 0.025, 0.025)
+_ELEMENT_FOCUS_CONFIRM_TIMEOUT_SECONDS = 0.1
+_LAUNCH_WINDOW_BACKOFF_SECONDS = (0.05, 0.1, 0.15, 0.2)
+_LAUNCH_WINDOW_TIMEOUT_SECONDS = 3.0
+_MAX_MENU_BAR_DEPTH = 5
+_MAX_MENU_BAR_ITEMS = 400
 _FOCUS_BEFORE_SET_ROLES = frozenset({"AXComboBox", "AXSearchField", "AXTextField"})
 CHROMIUM_APP_IDS = frozenset(
     {
@@ -376,13 +382,21 @@ class AccessibilityState:
 
 
 @dataclass(frozen=True, slots=True)
+class AttachedSheetCapture:
+    """One verified attached sheet window bound to a parent capture."""
+
+    window_id: int | None
+    rect: DesktopRect
+
+
+@dataclass(frozen=True, slots=True)
 class AccessibilityCapture:
     """One revalidated capture or pointer target kept local to the desktop bridge."""
 
     state: AccessibilityState
     process_id: int | None
     window_id: int | None = None
-    attached_sheet_rects: tuple[DesktopRect, ...] = ()
+    attached_sheets: tuple[AttachedSheetCapture, ...] = ()
     allow_xpc_panel: bool = False
 
 
@@ -509,6 +523,17 @@ class AccessibilityBackend(Protocol):
         """Focus one exact nonsecure element and return a background keyboard target and guard."""
         ...
 
+    def perform_menu_shortcut(
+        self,
+        app_id: str,
+        state_id: str,
+        keys: Sequence[str],
+        *,
+        target: KeyboardTarget | None = None,
+    ) -> bool:
+        """Invoke a matching enabled macOS menu item for a Command chord, returning whether it ran."""
+        ...
+
     def set_value(self, app_id: str, state_id: str, element_index: int, value: str) -> None:
         """Set one accessibility value after verifying it is writable."""
         ...
@@ -613,6 +638,7 @@ class MacAccessibilityBackend:
         if app_id == PRIMARY_SCREEN_APP_ID:
             msg = "The primary-screen fallback cannot be launched as an application."
             raise AccessibilityError(msg)
+        launched_or_unhidden = False
         try:
             application = self._running_application(app_id)
         except AccessibilityError:
@@ -625,13 +651,35 @@ class MacAccessibilityBackend:
             except AccessibilityError as exc:
                 msg = "Application launch was requested, but its outcome is unknown; request list_apps before retrying."
                 raise AccessibilityActionOutcomeUnknownError(msg) from exc
+            launched_or_unhidden = True
         is_hidden = getattr(application, "isHidden", None)
         unhide = getattr(application, "unhide", None)
         if callable(is_hidden) and callable(unhide) and bool(is_hidden()):
             unhide()
+            launched_or_unhidden = True
+        if launched_or_unhidden:
+            self._wait_for_accessible_window(application)
         for state_id, stored in list(self._states.items()):
             if stored.public.app_id == app_id:
                 del self._states[state_id]
+
+    def _has_accessible_window(self, app_element: object) -> bool:
+        try:
+            window_element, _ = self._window_element(app_element)
+        except AccessibilityError:
+            return False
+        return self._element_rect(window_element) is not None
+
+    def _wait_for_accessible_window(self, application: _RunningApplication) -> None:
+        is_trusted = getattr(self._services, "AXIsProcessTrusted", None)
+        if not callable(is_trusted) or not is_trusted():
+            return
+        app_element = self._services.AXUIElementCreateApplication(int(application.processIdentifier()))
+        _poll_until(
+            lambda: self._has_accessible_window(app_element),
+            delays=_LAUNCH_WINDOW_BACKOFF_SECONDS,
+            timeout_seconds=_LAUNCH_WINDOW_TIMEOUT_SECONDS,
+        )
 
     def get_app_state(
         self,
@@ -1024,8 +1072,12 @@ class MacAccessibilityBackend:
         """Revalidate app identity and window geometry without raising the app."""
         current = self._current_capture_state(app_id, state_id)
         process_id = None if current.application is None else int(current.application.processIdentifier())
-        attached_sheet_rects = (
-            tuple(sheet.rect for sheet in current.attached_sheets if sheet.rect is not None)
+        attached_sheets = (
+            tuple(
+                AttachedSheetCapture(window_id=sheet.window_id, rect=sheet.rect)
+                for sheet in current.attached_sheets
+                if sheet.rect is not None
+            )
             if current.attached_sheets and all(sheet.rect is not None for sheet in current.attached_sheets)
             else ()
         )
@@ -1033,7 +1085,7 @@ class MacAccessibilityBackend:
             current.public,
             process_id,
             window_id=current.window_id,
-            attached_sheet_rects=attached_sheet_rects,
+            attached_sheets=attached_sheets,
             allow_xpc_panel=current.allow_xpc_panel,
         )
 
@@ -1131,11 +1183,13 @@ class MacAccessibilityBackend:
             raise AccessibilityWindowChangedError(msg)
         reference = self._focusable_keyboard_target(current, index, typing=typing)
         expected_metadata = current.identities[index].metadata_fingerprint
+        app_reference = self._ensure_window_main_for_focus(current)
         error = self._services.AXUIElementSetAttributeValue(reference, self._services.kAXFocusedAttribute, True)
         if error != self._services.kAXErrorSuccess:
             target_kind = "text-field" if typing else "element"
             msg = f"macOS did not confirm {target_kind} focus; the action outcome is unknown."
             raise AccessibilityActionOutcomeUnknownError(msg)
+        self._wait_for_element_focus(app_reference, reference)
 
         def guard() -> None:
             try:
@@ -1163,6 +1217,197 @@ class MacAccessibilityBackend:
             window_id=current.window_id,
             window=current.public.window,
         )
+
+    def _ensure_window_main_for_focus(self, current: _StoredMacState) -> object | None:
+        if current.application is None:
+            return None
+        pid = int(current.application.processIdentifier())
+        app_reference = self._services.AXUIElementCreateApplication(pid)
+        window_reference = current.window_reference
+        if window_reference is None:
+            return app_reference
+        focused_window = self._copy_attribute(app_reference, self._services.kAXFocusedWindowAttribute)
+        main_window_attr = getattr(self._services, "kAXMainWindowAttribute", "AXMainWindow")
+        main_window = self._copy_attribute(app_reference, main_window_attr)
+        if window_reference not in (focused_window, main_window):
+            main_attr = getattr(self._services, "kAXMainAttribute", "AXMain")
+            self._services.AXUIElementSetAttributeValue(window_reference, main_attr, True)
+            if current.window_id is not None:
+                macos_skylight.activate_without_raise(pid, current.window_id)
+        return app_reference
+
+    def _wait_for_element_focus(self, app_reference: object | None, reference: object) -> None:
+        if app_reference is None:
+            return
+        _poll_until(
+            lambda: self._copy_attribute(app_reference, self._services.kAXFocusedUIElementAttribute) == reference,
+            delays=_ELEMENT_FOCUS_BACKOFF_SECONDS,
+            timeout_seconds=_ELEMENT_FOCUS_CONFIRM_TIMEOUT_SECONDS,
+        )
+
+    def perform_menu_shortcut(
+        self,
+        app_id: str,
+        state_id: str,
+        keys: Sequence[str],
+        *,
+        target: KeyboardTarget | None = None,
+    ) -> bool:
+        """Invoke a matching enabled AXMenuItem for a Command chord without stealing focus."""
+        shortcut = _expected_menu_shortcut(keys)
+        if shortcut is None or app_id == PRIMARY_SCREEN_APP_ID:
+            return False
+        stored = self._stored_state(app_id, state_id)
+        pid = (
+            target.process_id
+            if target is not None and target.process_id is not None
+            else (None if stored.application is None else int(stored.application.processIdentifier()))
+        )
+        if pid is None:
+            return False
+        if stored.allow_xpc_panel:
+            if shortcut != ("A", 0):
+                return False
+            app_reference = self._services.AXUIElementCreateApplication(pid)
+            return self._select_all_focused_text_via_ax(app_reference, target=target)
+        app_reference = self._ensure_window_main_for_focus(stored)
+        if app_reference is None:
+            app_reference = self._services.AXUIElementCreateApplication(pid)
+        if self._press_menu_bar_shortcut(app_reference, shortcut, target=target):
+            return True
+        return shortcut == ("A", 0) and self._select_all_focused_text_via_ax(app_reference, target=target)
+
+    def _press_menu_bar_shortcut(
+        self,
+        app_reference: object,
+        shortcut: tuple[str, int],
+        *,
+        target: KeyboardTarget | None,
+    ) -> bool:
+        menu_bar = self._copy_attribute(app_reference, getattr(self._services, "kAXMenuBarAttribute", "AXMenuBar"))
+        item = self._find_menu_shortcut_item(menu_bar, *shortcut) if menu_bar is not None else None
+        if item is None:
+            return False
+        if target is not None:
+            target()
+        error = self._services.AXUIElementPerformAction(item, self._services.kAXPressAction)
+        if error == self._services.kAXErrorSuccess:
+            return True
+        unsupported_errors = {
+            getattr(self._services, "kAXErrorActionUnsupported", -25206),
+            getattr(self._services, "kAXErrorNotImplemented", -25208),
+        }
+        if error in unsupported_errors:
+            return False
+        msg = f"macOS accessibility menu shortcut returned error {error}; the outcome is unknown."
+        raise AccessibilityActionOutcomeUnknownError(msg)
+
+    def _create_cf_range_ax_value(self, location: int, length: int) -> object | None:
+        ax_value_create = getattr(self._services, "AXValueCreate", None)
+        if not callable(ax_value_create):
+            return None
+        cf_range_type = getattr(self._services, "kAXValueCFRangeType", 4)
+        cf_range_ctor = getattr(self._services, "CFRange", None)
+        if not callable(cf_range_ctor):
+            try:
+                import Quartz  # noqa: PLC0415
+
+                cf_range_ctor = getattr(Quartz, "CFRange", None)
+            except ImportError:
+                cf_range_ctor = None
+        if not callable(cf_range_ctor):
+            return None
+        return ax_value_create(cf_range_type, cf_range_ctor(location, length))
+
+    def _select_all_focused_text_via_ax(
+        self,
+        app_reference: object,
+        *,
+        target: KeyboardTarget | None,
+    ) -> bool:
+        focused = self._copy_attribute(app_reference, self._services.kAXFocusedUIElementAttribute)
+        if focused is None:
+            return False
+        selected_range_attr = getattr(self._services, "kAXSelectedTextRangeAttribute", "AXSelectedTextRange")
+        if not self._attribute_settable(focused, selected_range_attr):
+            return False
+        num_chars_attr = getattr(self._services, "kAXNumberOfCharactersAttribute", "AXNumberOfCharacters")
+        num_chars = self._copy_attribute(focused, num_chars_attr)
+        if isinstance(num_chars, bool) or not isinstance(num_chars, int) or num_chars < 0:
+            return False
+        ax_range = self._create_cf_range_ax_value(0, num_chars)
+        if ax_range is None:
+            return False
+        if target is not None:
+            target()
+        error = self._services.AXUIElementSetAttributeValue(focused, selected_range_attr, ax_range)
+        return error == self._services.kAXErrorSuccess
+
+    def _menu_item_matches_shortcut(self, node: object, expected_char: str, expected_mask: int) -> bool:
+        cmd_char_attr = getattr(self._services, "kAXMenuItemCmdCharAttribute", "AXMenuItemCmdChar")
+        cmd_char = self._copy_attribute(node, cmd_char_attr)
+        if not isinstance(cmd_char, str) or len(cmd_char) != 1 or cmd_char.upper() != expected_char:
+            return False
+        cmd_virtual_key_attr = getattr(self._services, "kAXMenuItemCmdVirtualKeyAttribute", "AXMenuItemCmdVirtualKey")
+        if self._copy_attribute(node, cmd_virtual_key_attr) is not None:
+            return False
+        cmd_modifiers_attr = getattr(self._services, "kAXMenuItemCmdModifiersAttribute", "AXMenuItemCmdModifiers")
+        raw_modifiers = self._copy_attribute(node, cmd_modifiers_attr)
+        if raw_modifiers is None:
+            modifiers_mask = 0
+        elif isinstance(raw_modifiers, bool) or not isinstance(raw_modifiers, int):
+            return False
+        else:
+            modifiers_mask = raw_modifiers
+        return modifiers_mask == expected_mask
+
+    def _ordered_menu_bar_roots(self, menu_bar: object) -> list[object]:
+        top_children = self._copy_attribute(menu_bar, self._services.kAXChildrenAttribute)
+        if not isinstance(top_children, Sequence) or isinstance(top_children, str):
+            return []
+        edit_menus: list[object] = []
+        other_menus: list[object] = []
+        seen: set[object] = {menu_bar}
+        for child in top_children:
+            if child in seen:
+                continue
+            seen.add(child)
+            if self._copy_attribute(child, self._services.kAXTitleAttribute) == "Edit":
+                edit_menus.append(child)
+            else:
+                other_menus.append(child)
+        return [*edit_menus, *other_menus]
+
+    def _find_menu_shortcut_item(
+        self,
+        menu_bar: object,
+        expected_char: str,
+        expected_mask: int,
+    ) -> object | None:
+        roots = self._ordered_menu_bar_roots(menu_bar)
+        seen: set[object] = {menu_bar, *roots}
+        stack: list[tuple[object, int]] = [(root, 1) for root in reversed(roots)]
+        visited = 0
+        while stack and visited < _MAX_MENU_BAR_ITEMS:
+            node, depth = stack.pop()
+            visited += 1
+            role = self._copy_attribute(node, self._services.kAXRoleAttribute)
+            if role in {"AXMenuItem", "AXMenuBarItem"}:
+                enabled = self._copy_attribute(node, self._services.kAXEnabledAttribute)
+                if enabled is not None and not bool(enabled):
+                    continue
+                if role == "AXMenuItem" and self._menu_item_matches_shortcut(node, expected_char, expected_mask):
+                    return node
+            if depth >= _MAX_MENU_BAR_DEPTH:
+                continue
+            children = self._copy_attribute(node, self._services.kAXChildrenAttribute)
+            if not isinstance(children, Sequence) or isinstance(children, str):
+                continue
+            for child in reversed(children):
+                if child not in seen:
+                    seen.add(child)
+                    stack.append((child, depth + 1))
+        return None
 
     def _focusable_keyboard_target(self, stored: _StoredMacState, index: int, *, typing: bool) -> object:
         if typing:
@@ -1812,10 +2057,21 @@ class MacAccessibilityBackend:
 
     def _attached_sheets(self, reference: object) -> tuple[object, ...]:
         sheets_attr = getattr(self._services, "kAXSheetsAttribute", "AXSheets")
-        sheets = self._copy_attribute(reference, sheets_attr)
-        if not isinstance(sheets, Sequence) or isinstance(sheets, str):
-            return ()
-        return tuple(sheets)
+        raw_sheets = self._copy_attribute(reference, sheets_attr)
+        discovered: list[object] = []
+        seen: set[object] = set()
+        if isinstance(raw_sheets, Sequence) and not isinstance(raw_sheets, str):
+            for sheet in raw_sheets:
+                if sheet not in seen:
+                    seen.add(sheet)
+                    discovered.append(sheet)
+        raw_children = self._copy_attribute(reference, self._services.kAXChildrenAttribute)
+        if isinstance(raw_children, Sequence) and not isinstance(raw_children, str):
+            for child in raw_children:
+                if child not in seen and self._copy_attribute(child, self._services.kAXRoleAttribute) == "AXSheet":
+                    seen.add(child)
+                    discovered.append(child)
+        return tuple(discovered)
 
     def _attached_sheet_info(self, window_element: object) -> tuple[_AttachedSheet, ...]:
         return tuple(
@@ -2086,6 +2342,18 @@ class ScreenshotOnlyAccessibilityBackend:
         self._require_primary(app_id)
         msg = "Element-targeted keypress requires macOS accessibility."
         raise AccessibilityError(msg)
+
+    def perform_menu_shortcut(
+        self,
+        app_id: str,
+        state_id: str,
+        keys: Sequence[str],
+        *,
+        target: KeyboardTarget | None = None,
+    ) -> bool:
+        """Report no native menu bar shortcut on screenshot-only backends."""
+        del app_id, state_id, keys, target
+        return False
 
     def set_value(self, app_id: str, state_id: str, element_index: int, value: str) -> None:
         """Reject semantic value changes on a screenshot-only backend."""
@@ -2540,6 +2808,34 @@ def _unique_window_candidates(raw_windows: object, focused: object | None) -> li
     return candidates
 
 
+def _poll_until(
+    predicate: Callable[[], bool],
+    *,
+    delays: tuple[float, ...],
+    timeout_seconds: float,
+) -> bool:
+    if predicate():
+        return True
+    backoff = BoundedBackoff(delays=delays, budget_seconds=timeout_seconds, deadline=time.monotonic() + timeout_seconds)
+    while (delay := backoff.next_delay(time.monotonic())) is not None:
+        time.sleep(delay)
+        if predicate():
+            return True
+    return False
+
+
+def _expected_menu_shortcut(keys: Sequence[str]) -> tuple[str, int] | None:
+    if len(keys) < 2 or "command" not in keys[:-1]:
+        return None
+    key = keys[-1]
+    if len(key) != 1 or not key.isalpha():
+        return None
+    modifiers = set(keys[:-1])
+    if not modifiers <= {"command", "shift"}:
+        return None
+    return key.upper(), 1 if "shift" in modifiers else 0
+
+
 __all__ = [
     "CHROMIUM_APP_IDS",
     "MAX_ACCESSIBILITY_ELEMENTS",
@@ -2554,6 +2850,7 @@ __all__ = [
     "AccessibilityState",
     "AccessibilityStateDiff",
     "AccessibilityWindowChangedError",
+    "AttachedSheetCapture",
     "BoundedBackoff",
     "DesktopApp",
     "DesktopRect",

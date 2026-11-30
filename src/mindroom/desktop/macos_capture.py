@@ -9,7 +9,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from mindroom.desktop import macos_skylight
-from mindroom.desktop.accessibility import DesktopRect
+from mindroom.desktop.accessibility import AttachedSheetCapture, DesktopRect
 
 # Objective-C framework and callback types are synthesized by PyObjC at runtime.
 # ruff: noqa: ANN401
@@ -173,51 +173,137 @@ def _hw_capture_window(window_id: int, region: DesktopRect) -> object:
     return image
 
 
+def _matching_window(
+    windows: Any,
+    window_id: int,
+    process_id: int,
+    region: DesktopRect,
+    *,
+    allow_xpc_panel: bool,
+) -> Any | None:
+    matching = [
+        w
+        for w in windows
+        if int(w.windowID()) == window_id
+        and w.owningApplication() is not None
+        and (
+            int(w.owningApplication().processID()) == process_id
+            or (allow_xpc_panel and _is_xpc_panel_application(w.owningApplication()))
+        )
+        and _rect(w.frame()) == region
+    ]
+    return matching[0] if len(matching) == 1 else None
+
+
+def _capture_sc_window(
+    framework: Any,
+    window: Any,
+    region: DesktopRect,
+    deadline: float,
+    *,
+    include_child_windows: bool,
+    bounds_error: str,
+) -> object:
+    if not window.isOnScreen():
+        return _hw_capture_window(int(window.windowID()), region)
+    content_filter = framework.SCContentFilter.alloc().initWithDesktopIndependentWindow_(window)
+    content_rect = _rect(content_filter.contentRect())
+    if content_rect.width != region.width or content_rect.height != region.height:
+        raise MacOSCaptureError(bounds_error)
+    return _image(framework, content_filter, deadline, window=True, include_child_windows=include_child_windows)
+
+
+def _composite_attached_sheets(
+    parent_image: object,
+    region: DesktopRect,
+    sheet_images: list[tuple[DesktopRect, object]],
+) -> object:
+    import Quartz  # noqa: PLC0415
+
+    pw = int(Quartz.CGImageGetWidth(parent_image))  # ty: ignore[missing-attribute]
+    ph = int(Quartz.CGImageGetHeight(parent_image))  # ty: ignore[missing-attribute]
+    if pw <= 0 or ph <= 0 or region.width <= 0 or region.height <= 0:
+        msg = "ScreenCaptureKit returned unexpected pixel dimensions; request fresh app state."
+        raise MacOSCaptureError(msg)
+    scale_x, scale_y = pw / region.width, ph / region.height
+    bitmap_info = int(Quartz.kCGBitmapByteOrder32Little) | int(Quartz.kCGImageAlphaPremultipliedFirst)  # ty: ignore[missing-attribute]
+    color_space = Quartz.CGImageGetColorSpace(parent_image)  # ty: ignore[missing-attribute]
+    context = Quartz.CGBitmapContextCreate(None, pw, ph, 8, 0, color_space, bitmap_info) if color_space else None  # ty: ignore[missing-attribute]
+    if context is None:
+        rgb = Quartz.CGColorSpaceCreateDeviceRGB()  # ty: ignore[missing-attribute]
+        context = Quartz.CGBitmapContextCreate(None, pw, ph, 8, 0, rgb, bitmap_info)  # ty: ignore[missing-attribute]
+    if context is None:
+        msg = "macOS could not create a bitmap context for attached sheet compositing."
+        raise MacOSCaptureError(msg)
+    Quartz.CGContextDrawImage(context, Quartz.CGRectMake(0, 0, pw, ph), parent_image)  # ty: ignore[missing-attribute]
+    for sheet_rect, sheet_image in sheet_images:
+        sx = max(0, round((sheet_rect.x - region.x) * scale_x))
+        sw, sh = round(sheet_rect.width * scale_x), round(sheet_rect.height * scale_y)
+        # CoreGraphics bitmap contexts place (0, 0) at bottom-left while AX/SCWindow rects are top-left.
+        sy = max(0, ph - round((sheet_rect.y - region.y) * scale_y) - sh)
+        Quartz.CGContextDrawImage(context, Quartz.CGRectMake(sx, sy, sw, sh), sheet_image)  # ty: ignore[missing-attribute]
+    composited = Quartz.CGBitmapContextCreateImage(context)  # ty: ignore[missing-attribute]
+    if composited is None:
+        msg = "macOS could not finalize the composited attached sheet screenshot."
+        raise MacOSCaptureError(msg)
+    return composited
+
+
 def capture_window(
     window_id: int,
     process_id: int,
     region: DesktopRect,
     *,
-    attached_sheet_rects: tuple[DesktopRect, ...] = (),
+    attached_sheets: tuple[AttachedSheetCapture, ...] = (),
     allow_xpc_panel: bool = False,
 ) -> object:
-    """Capture only the SCWindow matching the already validated CG window, including occluded or off-Space windows."""
+    """Capture only the SCWindow matching the already validated CG window, compositing verified attached sheets."""
     framework, objc = _frameworks()
     deadline = time.monotonic() + _CAPTURE_TIMEOUT_SECONDS
     with objc.autorelease_pool():
-        content = _content(framework, deadline, on_screen_only=False)
-        matching = [
-            window
-            for window in content.windows()
-            if int(window.windowID()) == window_id
-            and window.owningApplication() is not None
-            and (
-                int(window.owningApplication().processID()) == process_id
-                or (allow_xpc_panel and _is_xpc_panel_application(window.owningApplication()))
-            )
-            and _rect(window.frame()) == region
-        ]
-        if len(matching) != 1:
+        windows = _content(framework, deadline, on_screen_only=False).windows()
+        parent_window = _matching_window(windows, window_id, process_id, region, allow_xpc_panel=allow_xpc_panel)
+        if parent_window is None:
             msg = "ScreenCaptureKit could not bind one exact application window; request fresh app state."
             raise MacOSCaptureError(msg)
-        if not matching[0].isOnScreen():
-            return _hw_capture_window(window_id, region)
-        content_filter = framework.SCContentFilter.alloc().initWithDesktopIndependentWindow_(matching[0])
-        if _rect(content_filter.contentRect()).width != region.width or (
-            _rect(content_filter.contentRect()).height != region.height
-        ):
-            msg = "ScreenCaptureKit window bounds changed; request fresh app state."
-            raise MacOSCaptureError(msg)
-        include_child_windows = bool(attached_sheet_rects) and all(
-            _rect_contained(sheet_rect, region) for sheet_rect in attached_sheet_rects
+        contained = tuple(sheet for sheet in attached_sheets if _rect_contained(sheet.rect, region))
+        include_children = (
+            bool(attached_sheets)
+            and len(contained) == len(attached_sheets)
+            and any(sheet.window_id is None for sheet in contained)
         )
-        return _image(
+        parent_image = _capture_sc_window(
             framework,
-            content_filter,
+            parent_window,
+            region,
             deadline,
-            window=True,
-            include_child_windows=include_child_windows,
+            include_child_windows=include_children,
+            bounds_error="ScreenCaptureKit window bounds changed; request fresh app state.",
         )
+        sheet_images: list[tuple[DesktopRect, object]] = []
+        for sheet in contained:
+            if sheet.window_id is None or sheet.window_id == window_id:
+                continue
+            sheet_window = _matching_window(
+                windows,
+                sheet.window_id,
+                process_id,
+                sheet.rect,
+                allow_xpc_panel=allow_xpc_panel,
+            )
+            if sheet_window is None:
+                msg = "ScreenCaptureKit could not bind one exact attached sheet window; request fresh app state."
+                raise MacOSCaptureError(msg)
+            sheet_image = _capture_sc_window(
+                framework,
+                sheet_window,
+                sheet.rect,
+                deadline,
+                include_child_windows=False,
+                bounds_error="ScreenCaptureKit attached sheet bounds changed; request fresh app state.",
+            )
+            sheet_images.append((sheet.rect, sheet_image))
+        return _composite_attached_sheets(parent_image, region, sheet_images) if sheet_images else parent_image
 
 
 def capture_display(display_id: int) -> object:
