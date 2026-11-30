@@ -45,7 +45,9 @@ _WORKDIR_OUTPUT_PATH_ARGUMENT_DESCRIPTION = "Optional path under saved tool outp
 _MAX_BYTES_ENV = "MINDROOM_TOOL_OUTPUT_REDIRECT_MAX_BYTES"
 _AUTO_SAVE_PREVIEW_BYTES = 8192
 _AUTO_SAVE_ROOT = "mindroom_tool_outputs"
-_AUTO_SAVE_NAME = re.compile(r"[A-Za-z0-9_-]{1,80}-[0-9a-f]{32}\.(?:txt|json|bin)")
+_AUTO_SAVE_NAME = re.compile(
+    r"(?:[A-Za-z0-9_-]{1,80}-auto-[0-9a-f]{32}\.(?:txt|json|bin)|shell-spill-[0-9a-f]{32}\.txt)",
+)
 _AUTO_SAVE_READ_HINT = (
     "Do not read this whole file into the conversation. Read a line range with read_file offset/limit, "
     "or use grep or sed to inspect just what you need."
@@ -276,7 +278,7 @@ def _path_has_environment_expansion(raw_path: str) -> bool:
     return raw_path.startswith("~") or "$" in raw_path or "%" in raw_path
 
 
-def _relative_output_path_error(relative_path: Path) -> str | None:
+def _relative_output_path_error(relative_path: Path, *, tools_use_workdir: bool = False) -> str | None:
     if relative_path.is_absolute():
         return "mindroom_output_path must be relative to the workspace."
     if relative_path == Path():
@@ -285,10 +287,14 @@ def _relative_output_path_error(relative_path: Path) -> str | None:
         return "mindroom_output_path must stay inside the workspace."
     if is_git_metadata_path(relative_path):
         return "mindroom_output_path must not target Git metadata ('.git')."
+    # Reserve generated names at every mount root, including an implicit output directory under a workdir.
+    parts = (_AUTO_SAVE_ROOT, *relative_path.parts) if tools_use_workdir else relative_path.parts
+    if len(parts) >= 2 and parts[-2] == _AUTO_SAVE_ROOT and _AUTO_SAVE_NAME.fullmatch(relative_path.name):
+        return "mindroom_output_path must not use a reserved auto-save filename."
     return None
 
 
-def _validate_raw_output_path(raw_path: object) -> tuple[str, Path] | str:
+def _validate_raw_output_path(raw_path: object, *, tools_use_workdir: bool = False) -> tuple[str, Path] | str:
     if not isinstance(raw_path, str):
         return "mindroom_output_path must be a workspace-relative string path."
     if raw_path.strip() == "":
@@ -302,24 +308,21 @@ def _validate_raw_output_path(raw_path: object) -> tuple[str, Path] | str:
             "then copy the file elsewhere with shell tools if needed."
         )
     relative_path = Path(raw_path)
-    error = _relative_output_path_error(relative_path)
+    error = _relative_output_path_error(relative_path, tools_use_workdir=tools_use_workdir)
     return error if error is not None else (raw_path, relative_path)
 
 
-def _validate_output_path(  # noqa: PLR0911 - Keep each invalid path diagnostic distinct.
+def _validate_output_path(
     policy: ToolOutputFilePolicy,
     raw_path: object,
 ) -> _ValidatedOutputPath | str:
-    raw_validation = _validate_raw_output_path(raw_path)
+    raw_validation = _validate_raw_output_path(raw_path, tools_use_workdir=policy.tools_use_workdir)
     if isinstance(raw_validation, str):
         return raw_validation
 
     requested_path, relative_path = raw_validation
     if policy.tools_use_workdir:
         relative_path = Path(_AUTO_SAVE_ROOT, relative_path)
-    # The sweeper identifies generated files by name alone; explicit redirects cannot claim that namespace.
-    if relative_path.parent == Path(_AUTO_SAVE_ROOT) and _AUTO_SAVE_NAME.fullmatch(relative_path.name):
-        return "mindroom_output_path must not use a reserved auto-save filename."
     try:
         candidate = resolve_relative_path_within_root_preserving_leaf(
             policy.workspace_root,
@@ -437,7 +440,7 @@ def _auto_output_path(
     output_format: Literal["text", "json", "binary"],
 ) -> _ValidatedOutputPath:
     suffix = {"text": "txt", "json": "json", "binary": "bin"}[output_format]
-    relative = Path(_AUTO_SAVE_ROOT, f"{_safe_tool_name(tool_name)}-{uuid.uuid4().hex}.{suffix}")
+    relative = Path(_AUTO_SAVE_ROOT, f"{_safe_tool_name(tool_name)}-auto-{uuid.uuid4().hex}.{suffix}")
     return _ValidatedOutputPath(
         str(relative),
         relative,
@@ -485,7 +488,7 @@ def _write_atomic(
                         _output_size_error(byte_count, policy.max_bytes, auto_save=auto_save),
                     )
             if auto_save:
-                sweep_generated_output(dir_fd, name_pattern=_AUTO_SAVE_NAME, active_names={name})
+                sweep_generated_output(dir_fd, name_pattern=_AUTO_SAVE_NAME, active_names={name}, max_files=128)
     except _OutputTooLargeError as exc:
         return str(exc)
     except OSError as exc:
@@ -556,24 +559,7 @@ def publish_output_stream(
     return {"mindroom_tool_output": {**(metadata or {}), **receipt}}
 
 
-def _redirect_result_to_file(result: object, request: ToolOutputFileRequest) -> dict[str, object]:
-    serialized = _serialize_tool_output(result)
-    if isinstance(serialized, str):
-        return output_error_receipt(serialized)
-    return publish_output_stream(
-        request.policy,
-        request.tool_name,
-        serialized.payload,
-        output_path=request.path,
-        output_format=serialized.format,
-    )
-
-
-def _serialized_auto_save_payload(
-    result: object,
-    *,
-    policy: ToolOutputFilePolicy,
-) -> _SerializedToolOutput | None:
+def _auto_save_payload(result: object, policy: ToolOutputFilePolicy) -> _SerializedToolOutput | None:
     if structured_result_requested():
         return None
     try:
@@ -586,29 +572,20 @@ def _serialized_auto_save_payload(
     return serialized
 
 
-def _auto_save_large_result(
-    result: object,
-    *,
-    policy: ToolOutputFilePolicy,
-    tool_name: str,
-) -> object:
-    serialized = _serialized_auto_save_payload(result, policy=policy)
-    if serialized is None:
-        return result
+def _publish_serialized(request: ToolOutputFileRequest, serialized: _SerializedToolOutput, original: object) -> object:
     try:
-        return _write_auto_saved_result(serialized, policy=policy, tool_name=tool_name)
+        return publish_output_stream(
+            request.policy,
+            request.tool_name,
+            serialized.payload,
+            output_path=request.path,
+            output_format=serialized.format,
+        )
     except Exception as exc:
+        if request.path is not None:
+            raise
         logger.warning("tool_output_auto_save_write_failed", error_type=type(exc).__name__)
-        return result
-
-
-def _write_auto_saved_result(
-    serialized: _SerializedToolOutput,
-    *,
-    policy: ToolOutputFilePolicy,
-    tool_name: str,
-) -> dict[str, object]:
-    return publish_output_stream(policy, tool_name, serialized.payload, output_format=serialized.format)
+        return original
 
 
 def prepare_tool_output_file(
@@ -642,10 +619,15 @@ def finalize_tool_output_file(request: ToolOutputFileRequest, result: object) ->
     """Apply the shared explicit redirect or large-result policy after execution."""
     if isinstance(result, ToolOutputFileHandled):
         return result.result
+    serialized = (
+        _serialize_tool_output(result) if request.path is not None else _auto_save_payload(result, request.policy)
+    )
+    if serialized is None:
+        return result
     finalized = (
-        _auto_save_large_result(result, policy=request.policy, tool_name=request.tool_name)
-        if request.path is None
-        else _redirect_result_to_file(result, request)
+        output_error_receipt(serialized)
+        if isinstance(serialized, str)
+        else _publish_serialized(request, serialized, result)
     )
     return _wrap_finalized_outcome(result, finalized)
 
@@ -655,25 +637,10 @@ async def _finalize_tool_output_file_async(request: ToolOutputFileRequest, resul
     if isinstance(result, ToolOutputFileHandled):
         return result.result
     if request.path is not None:
-        finalized = await asyncio.to_thread(
-            _redirect_result_to_file,
-            result,
-            request,
-        )
-        return _wrap_finalized_outcome(result, finalized)
-    serialized = _serialized_auto_save_payload(result, policy=request.policy)
-    if serialized is None:
+        return await asyncio.to_thread(finalize_tool_output_file, request, result)
+    if (serialized := _auto_save_payload(result, request.policy)) is None:
         return result
-    try:
-        finalized = await asyncio.to_thread(
-            _write_auto_saved_result,
-            serialized,
-            policy=request.policy,
-            tool_name=request.tool_name,
-        )
-    except Exception as exc:
-        logger.warning("tool_output_auto_save_write_failed", error_type=type(exc).__name__)
-        return result
+    finalized = await asyncio.to_thread(_publish_serialized, request, serialized, result)
     return _wrap_finalized_outcome(result, finalized)
 
 

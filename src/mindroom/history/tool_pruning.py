@@ -129,7 +129,7 @@ def is_inline_prunable_tool_output(message: Message) -> bool:
     return text is not None and _tool_output_source(text) == "inline"
 
 
-def _saved_output(text: str) -> tuple[str, int, str] | None:
+def _saved_output(text: str) -> tuple[str, int, dict[str, object]] | None:
     text = text.lstrip()
     if not text.startswith("{"):
         return None
@@ -151,20 +151,32 @@ def _saved_output(text: str) -> tuple[str, int, str] | None:
     if isinstance(envelope, dict) and envelope.get("status") == "saved_to_file":
         path, size = envelope.get("path"), envelope.get("bytes")
         if isinstance(path, str) and path.strip() and type(size) is int and size >= 0:
-            code = envelope.get("exit_code")
-            status = "Timed out.\n" if envelope.get("timed_out") is True else ""
-            if type(code) is int and code:
-                status += f"Exit code {code}\n"
-            return path, size, status
+            return path, size, envelope
     return None
 
 
-def _tool_output_source(text: str) -> tuple[str, int, str] | re.Match[str] | Literal["inline", "verbatim"]:
+def _tool_output_source(
+    text: str,
+) -> tuple[str, int, dict[str, object]] | re.Match[str] | Literal["inline", "verbatim"]:
     if saved := _saved_output(text):
         return saved
     if spill := _LEGACY_SPILL.match(text):
         return spill
     return "verbatim" if _AUTO_BACKGROUND.match(text) is not None or _looks_like_saved_output(text) else "inline"
+
+
+def _render_saved_output(path: str, size: int, envelope: dict[str, object]) -> str:
+    status = ""
+    saved = f"saved to {path}, {size:,} bytes"
+    if envelope.get("auto_saved") is True:
+        code, cap = envelope.get("exit_code"), envelope.get("truncated_at_bytes")
+        if envelope.get("timed_out") is True:
+            status = "Timed out.\n"
+        if type(code) is int and code:
+            status += f"Exit code {code}\n"
+        if type(cap) is int and cap > 0:
+            saved = f"first {size:,} bytes saved to {path} (capture limit {cap:,} bytes)"
+    return f"{status}{_PLACEHOLDER}{saved}); inspect in parts with read_file if needed.]"
 
 
 def render_pruned_tool_output(
@@ -180,8 +192,7 @@ def render_pruned_tool_output(
     text = message.content
     source = _tool_output_source(text)
     if isinstance(source, tuple):
-        path, size, status = source
-        return f"{status}{_PLACEHOLDER}saved to {path}, {size:,} bytes); inspect in parts with read_file if needed.]"
+        return _render_saved_output(*source)
     if isinstance(source, re.Match):
         return (
             f"{source['header']}{_PLACEHOLDER}{_byte_size(text):,} bytes). {source['saved_clause']}"

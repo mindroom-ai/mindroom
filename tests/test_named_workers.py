@@ -1065,6 +1065,24 @@ async def test_a_shell_call_runs_in_the_worker_it_names(
     assert await _retired(backend) == [named_spec.worker_key]
 
 
+@pytest.mark.asyncio
+async def test_named_explicit_redirect_reports_worker_start_without_a_preview(
+    runtime_paths: RuntimePaths,
+    backend: _FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicit receipt still reports that the named worker started on the first call."""
+    saved: dict[str, object] = {"status": "saved_to_file", "path": "out.txt", "bytes": 3, "format": "text"}
+    _route_through(monkeypatch, backend, responder=lambda *_: {"ok": True, "result": {"mindroom_tool_output": saved}})
+    shell, _ = _shell(runtime_paths)
+    with tool_runtime_context(_tool_context(runtime_paths)):
+        async with execution_resources(response=True):
+            first = await shell("echo hi", worker="build", mindroom_output_path="out.txt")
+            again = await shell("echo hi", worker="build", mindroom_output_path="out.txt")
+    assert first == {"mindroom_tool_output": {**saved, "worker": "[worker: build, started]"}}
+    assert again == {"mindroom_tool_output": {**saved, "worker": "[worker: build]"}}
+
+
 _MISSING = "/missing-program-xyz"
 _LONG_MISSING = "/" + "/".join(["d" * 200] * 15)
 _NEVER_SAVED = 1_000_000

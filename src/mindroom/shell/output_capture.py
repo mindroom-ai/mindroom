@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, cast
 
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.path_confinement import MAX_READ_BYTES
-from mindroom.shell.output import ShellOutputBuffer, SpoolCapture
+from mindroom.shell.output import ShellOutputBuffer, SpoolCapture, format_shell_completion
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -118,7 +118,7 @@ class ShellOutputCapture:
                 tools_use_workdir=self.destination.tools_use_workdir,
             ),
             SHELL_FUNCTION,
-            partial(_write_spill, self.spool, return_code=return_code),
+            partial(_write_redirect, self.spool, return_code=return_code),
             output_path=self.destination.path,
             metadata=metadata,
         )
@@ -181,10 +181,12 @@ class ShellOutputSpill:
 
     def append(self, text: str, *, is_stderr: bool = False) -> None:
         """Receive a decoded chunk before it is appended to its rolling buffer."""
-        if self._closed or not text:
+        if self._closed or self._tail == 0 or not text:
             return
         if (spool := self._spool) is None:
-            if not self._needs_spool(text, is_stderr):
+            buf = self._stderr_buf if is_stderr else self._stdout_buf
+            lines = buf.retained_newlines + text.count("\n") + (not text.endswith("\n"))
+            if lines <= buf.max_lines and buf.byte_count + len(text.encode()) <= buf.max_bytes:
                 return
             try:
                 spool = self._spool = SpoolCapture(
@@ -199,22 +201,6 @@ class ShellOutputSpill:
             self._append_spooled(spool, self._stdout_buf.text(), is_stderr=False)
             self._append_spooled(spool, self._stderr_buf.text(), is_stderr=True)
         self._append_spooled(spool, text, is_stderr=is_stderr)
-
-    def _needs_spool(self, text: str, is_stderr: bool) -> bool:
-        buf, other = (self._stderr_buf, self._stdout_buf) if is_stderr else (self._stdout_buf, self._stderr_buf)
-        size = buf.byte_count + len(text.encode())
-        lines = buf.retained_newlines + text.count("\n") + (not text.endswith("\n"))
-        if size > buf.max_bytes or lines > buf.max_lines:
-            return True
-        if self._tail is not None:
-            return False
-        has_stderr = is_stderr or bool(other.byte_count)
-        if has_stderr:
-            size += len(_SPILL_STDERR_HEADER) + (other.open_line if is_stderr else not text.endswith("\n"))
-        return (
-            size + other.byte_count > self._policy.auto_save_threshold_bytes
-            or lines + len(other) + has_stderr > ShellOutputBuffer.max_lines
-        )
 
     def _append_spooled(self, spool: SpoolCapture, text: str, *, is_stderr: bool) -> None:
         if not text or spool.stdout.truncated or spool.stderr.truncated:
@@ -245,88 +231,117 @@ class ShellOutputSpill:
         timed_out: bool = False,
     ) -> dict[str, object] | None:
         """Publish over-limit output, transferring spool ownership to the thread even on cancellation."""
-        if self._closed:
+        if self._closed or self._tail == 0:
             return None
+        out, err = self._stdout_buf, self._stderr_buf
         status = message.partition("\n")[0] if timed_out or return_code else ""
-        if self._tail is not None:
-            # Omission notices describe earlier lines, not the selected tail's size.
-            stdout, stderr = (buf.render_parts(tail=self._tail)[1] for buf in (self._stdout_buf, self._stderr_buf))
-            parts = [status] if status else []
-            if stdout:
-                parts.extend(("Output:", stdout) if status else (stdout,))
-            if self._tail and self._stderr_buf:
-                parts.extend(("Stderr:", stderr))
-            message = "\n".join(parts)
-        over_budget = len(message.encode("utf-8")) > self._policy.auto_save_threshold_bytes
-        if not over_budget and (
-            self._spool is None
-            or (
-                self._tail is not None
-                and all(buf.contains_tail(self._tail) for buf in (self._stdout_buf, self._stderr_buf))
-            )
-        ):
-            return None
-        self._closed = True
-        spool, self._spool = self._spool, None
+        spool = self._spool
         if self._tail is None:
-            stdout, stderr = (buf.text().rstrip("\n") for buf in (self._stdout_buf, self._stderr_buf))
-        preview = self._preview(status, stdout, stderr)
-        return await asyncio.shield(asyncio.to_thread(self._publish, spool, preview, return_code, timed_out))
-
-    def _preview(self, status: str, stdout: str, stderr: str) -> str:
-        limit = min(8192, self._policy.auto_save_threshold_bytes)
-        # Preserve status and the stderr label even if a long diagnostic consumes the rest of the budget.
-        if len(status) > limit:
-            status = ""  # The receipt still carries the status in metadata.
-        room = limit - len(status) - bool(status)
-        label = _SPILL_STDERR_HEADER.decode() if stderr and room > len(_SPILL_STDERR_HEADER) else ""
-        suffix = label + _utf8_tail(stderr, room - len(label))
-        output = _utf8_tail(stdout, room - len(suffix.encode()) - bool(suffix))
-        return "\n".join(filter(None, (status, output, suffix)))
-
-    def _publish(
-        self,
-        spool: SpoolCapture | None,
-        preview: str,
-        return_code: int | None,
-        timed_out: bool,
-    ) -> dict[str, object] | None:
-        from mindroom.tool_system.output_files import (  # noqa: PLC0415
-            ToolOutputFilePolicy,
-            publish_output_stream,
-            saved_output_envelope,
+            stdout, stderr = out.text(), err.text()
+            data = b"" if spool else _framed_output(stdout, stderr)
+            if spool is None and (
+                max(len(data), len(message.encode())) <= self._policy.auto_save_threshold_bytes
+                and len(out) + len(err) + bool(stderr) <= ShellOutputBuffer.max_lines
+            ):
+                return None
+        else:
+            stderr_tail = None if status else self._tail
+            stdout, stderr = out.render_parts(tail=self._tail)[1], err.render_parts(tail=stderr_tail)[1]
+            # Ignore omitted-line notices; on failure stderr is not tailed.
+            selected = format_shell_completion(stdout, stderr if err else None, return_code=0)
+            size = len(selected.encode()) + (len(status) + 1 + (len("Output:\n") if stdout else 0) if status else 0)
+            stderr_fits = err.contains_tail(stderr_tail) if stderr_tail is not None else not err._capped
+            if out.contains_tail(self._tail) and stderr_fits and size <= self._policy.auto_save_threshold_bytes:
+                return None
+            data = b"" if spool else _framed_output(out.text(), err.text())
+        self._closed, self._spool = True, None
+        preview = _tail_preview(
+            self._policy.auto_save_threshold_bytes,
+            status,
+            stdout.rstrip("\n"),
+            stderr.rstrip("\n"),
+        )
+        return await asyncio.shield(
+            asyncio.to_thread(
+                _publish_capture,
+                self._policy,
+                spool,
+                data,
+                preview,
+                return_code,
+                timed_out,
+            ),
         )
 
-        metadata: dict[str, object] = {"preview_position": "tail"}
-        if return_code:
-            metadata["exit_code"] = return_code
-        if timed_out:
-            metadata["timed_out"] = True
-        try:
-            if spool is not None:
-                if spool.stdout.error or spool.stderr.error:
-                    return None
-                source: bytes | Callable[[BinaryIO], object] = partial(_write_spill, spool)
-                clipped = spool.stdout.truncated or spool.stderr.truncated
-            else:
-                stdout, stderr = self._stdout_buf.text(), self._stderr_buf.text()
-                data = stdout.encode() + _stderr_separator(stdout[-1:].encode(), bool(stderr)) + stderr.encode()
-                clipped = len(data) > self._cap
-                source = data[: self._cap].decode("utf-8", errors="ignore").encode() if clipped else data
-            if clipped:
-                metadata["truncated_at_bytes"] = self._cap
-            policy = ToolOutputFilePolicy(
-                Path(self._policy.workspace_root),
-                self._cap,
-                self._policy.auto_save_threshold_bytes,
-                self._policy.tools_use_workdir,
-            )
-            return saved_output_envelope(
-                publish_output_stream(policy, SHELL_FUNCTION, source, preview=preview, metadata=metadata),
-            )
-        finally:
-            if spool is not None:
-                spool.close()
+
+def publish_launch_failure(policy: ShellSpillPolicy, message: str, return_code: int) -> dict[str, object] | None:
+    """Publish a launch diagnostic over budget without creating a spool or rolling buffers."""
+    status, _, stderr = message.partition("\nStderr:\n")
+    data = _framed_output("", stderr + "\n")
+    if len(message.encode()) <= policy.auto_save_threshold_bytes:
+        return None
+    preview = _tail_preview(policy.auto_save_threshold_bytes, status, "", stderr)
+    return _publish_capture(policy, None, data, preview, return_code, False)
+
+
+def _tail_preview(threshold: int, status: str, stdout: str, stderr: str) -> str:
+    limit = min(8192, threshold)
+    if len(status) > limit:
+        status = ""  # The receipt still carries the status in metadata.
+    room = limit - len(status) - bool(status)
+    label = _SPILL_STDERR_HEADER.decode() if stderr and room > len(_SPILL_STDERR_HEADER) else ""
+    suffix = label + _utf8_tail(stderr, room - len(label))
+    output = _utf8_tail(stdout, room - len(suffix.encode()) - bool(suffix))
+    return "\n".join(filter(None, (status, output, suffix)))
+
+
+def _framed_output(stdout: str, stderr: str) -> bytes:
+    return stdout.encode() + _stderr_separator(stdout[-1:].encode(), bool(stderr)) + stderr.encode()
+
+
+def _publish_capture(
+    spill: ShellSpillPolicy,
+    spool: SpoolCapture | None,
+    data: bytes,
+    preview: str,
+    return_code: int | None,
+    timed_out: bool,
+) -> dict[str, object] | None:
+    from mindroom.tool_system.output_files import (  # noqa: PLC0415
+        ToolOutputFilePolicy,
+        publish_output_stream,
+        saved_output_envelope,
+    )
+
+    metadata: dict[str, object] = {"preview_position": "tail"}
+    if return_code:
+        metadata["exit_code"] = return_code
+    if timed_out:
+        metadata["timed_out"] = True
+    cap = min(spill.max_bytes, MAX_READ_BYTES)
+    try:
+        if spool is not None:
+            if spool.stdout.error or spool.stderr.error:
+                return None
+            source: bytes | Callable[[BinaryIO], object] = partial(_write_spill, spool)
+            clipped = spool.stdout.truncated or spool.stderr.truncated
+        else:
+            clipped = len(data) > cap
+            source = data[:cap].decode("utf-8", errors="ignore").encode() if clipped else data
+        if clipped:
+            metadata["truncated_at_bytes"] = cap
+        policy = ToolOutputFilePolicy(
+            Path(spill.workspace_root),
+            cap,
+            spill.auto_save_threshold_bytes,
+            spill.tools_use_workdir,
+        )
+        return saved_output_envelope(
+            publish_output_stream(policy, SHELL_FUNCTION, source, preview=preview, metadata=metadata),
+        )
+    finally:
+        if spool is not None:
+            spool.close()
 
 
 def _utf8_tail(text: str, limit: int) -> str:
@@ -344,12 +359,19 @@ def _stderr_separator(stdout_ending: bytes, has_stderr: bool) -> bytes:
     return b"\n" + _SPILL_STDERR_HEADER if stdout_ending and stdout_ending != b"\n" else _SPILL_STDERR_HEADER
 
 
-def _write_spill(spool: SpoolCapture, target: BinaryIO, *, return_code: int | None = None) -> None:
+def _write_redirect(spool: SpoolCapture, target: BinaryIO, *, return_code: int | None) -> None:
     if return_code:
         target.write(f"Exit code {return_code}".encode())
         if spool.stdout.byte_count:
             target.write(b"\nOutput:\n")
     _copy_stream(spool.stdout, target)
-    if return_code != 0 and spool.stderr.size:
-        target.write(b"\n" + _SPILL_STDERR_HEADER if return_code else _stderr_separator(spool.stdout.tail(1), True))
+    if return_code and spool.stderr.byte_count:
+        target.write(b"\n" + _SPILL_STDERR_HEADER)
+        _copy_stream(spool.stderr, target)
+
+
+def _write_spill(spool: SpoolCapture, target: BinaryIO) -> None:
+    _copy_stream(spool.stdout, target)
+    if spool.stderr.size:
+        target.write(_stderr_separator(spool.stdout.tail(1), True))
         _copy_stream(spool.stderr, target)

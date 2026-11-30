@@ -24,6 +24,9 @@ if TYPE_CHECKING:
 
 _DEFAULT_MAX_OUTPUT_LINES = 2_000
 _MAX_OUTPUT_BYTES = 50 * 1024
+SUPERVISOR_MAX_LINE_BYTES = 4 * 1024 * 1024
+# Two buffers can appear in one JSON frame, with up to six encoded bytes per raw byte.
+MAX_BUFFER_BYTES = SUPERVISOR_MAX_LINE_BYTES // 16
 _STREAM_READ_CHUNK_BYTES = 65536
 # Pause pipe reads briefly after each burst once an uncapped redirect is not active and the buffer is rotating.
 _CAPPED_STREAM_BURST_READS = 16

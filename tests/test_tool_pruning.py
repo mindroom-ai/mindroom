@@ -252,29 +252,24 @@ def test_shell_parser_and_projection_preserve_status_and_the_spill_reference(
         assert pruned.content == expected
 
 
-def test_canonical_shell_receipt_preserves_timeout_and_exit_status() -> None:
-    """Both replay versions retain a structured spill path and its failure metadata."""
-    path = "mindroom_tool_outputs/run_shell_command-a.txt"
-    text = repr(
-        {
-            "mindroom_tool_output": {
-                "status": "saved_to_file",
-                "path": path,
-                "bytes": 4000,
-                "preview": _RESULT,
-                "timed_out": True,
-                "exit_code": -15,
-            },
-        },
-    )
-    raw = _result("shell", text)
-    for version in (1, 2):
-        [pruned] = apply_pruned_tool_outputs([raw], {raw.id: version})
-        assert pruned.content == (
-            f"Timed out.\nExit code -15\n[Earlier tool output omitted from replay (saved to {path}, 4,000 bytes); "
-            "inspect in parts with read_file if needed.]"
-        )
-        assert not is_prunable_tool_output(pruned)
+def test_canonical_shell_receipts_preserve_partial_capture_and_legacy_projection() -> None:
+    """Add status and truncation only for auto-saves; old explicit receipts keep a byte-identical projection."""
+    path = "mindroom_tool_outputs/command.txt"
+    explicit = {"status": "saved_to_file", "path": path, "bytes": 4000, "preview": _RESULT, "exit_code": 7}
+    auto = {**explicit, "auto_saved": True, "truncated_at_bytes": 64 << 20, "timed_out": True, "exit_code": -15}
+    for receipt, expected in (
+        (explicit, f"[Earlier tool output omitted from replay (saved to {path}, 4,000 bytes)"),
+        (
+            auto,
+            f"Timed out.\nExit code -15\n[Earlier tool output omitted from replay "
+            f"(first 4,000 bytes saved to {path} (capture limit 67,108,864 bytes))",
+        ),
+    ):
+        raw = _result("shell", repr({"mindroom_tool_output": receipt}))
+        for version in (1, 2):
+            [pruned] = apply_pruned_tool_outputs([raw], {raw.id: version})
+            assert pruned.content == expected + "; inspect in parts with read_file if needed.]"
+            assert not is_prunable_tool_output(pruned)
 
 
 @pytest.mark.parametrize("header", ["", "[worker: sandbox]\n"], ids=["local", "worker"])

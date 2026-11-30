@@ -371,6 +371,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.agent_cli.projection"
 depends_on = [
+    "mindroom.agent_cli.shell_contract",
+    "mindroom.tool_system.progress",
     "mindroom.tool_system.output_files",
     "mindroom.tool_system.tool_function",
     "mindroom.llm",
@@ -15465,6 +15467,7 @@ visibility = [
     "mindroom.shell.output_capture",
     "mindroom.shell.registry",
     "mindroom.shell.runner",
+    "mindroom.shell.supervisor",
 ]
 
 [[modules]]
@@ -15579,6 +15582,7 @@ depends_on = [
 path = "mindroom.shell.supervisor"
 depends_on = [
     "mindroom.shell.background_log",
+    "mindroom.shell.output",
     "mindroom.shell.output_capture",
     "mindroom.shell.registry",
     "mindroom.shell.runner",

@@ -819,10 +819,12 @@ def _format_named_worker_result(
     updated_saved = dict(saved)
     if isinstance(preview := saved.get("preview"), str):
         updated_saved["preview"] = f"{header}\n{preview}"
+    else:
+        updated_saved["worker"] = header
     mount_dir = admitted_sandbox.mount_dir if admitted_sandbox is not None else None
     if mount_dir is not None and isinstance(saved_path := saved.get("path"), str):
         updated_saved["path"] = _sandbox_agent_workspace_output_path(saved_path, mount_dir)
-    return {**result, "mindroom_tool_output": updated_saved} if updated_saved != saved else result
+    return {**result, "mindroom_tool_output": updated_saved}
 
 
 def _build_execute_request(

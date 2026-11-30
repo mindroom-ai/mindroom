@@ -9,14 +9,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.llm.media import File
 from mindroom.tool_system.output_files import (
     ToolOutputFileRequest,
     finalize_tool_output_file,
+    publish_output_stream,
     saved_output_envelope,
     write_bytes_to_output_path,
 )
+from mindroom.tool_system.progress import structured_result_requested
 from mindroom.tool_system.tool_function import media_reference
 
 if TYPE_CHECKING:
@@ -61,14 +64,37 @@ def project_cli_result(
         return result
     # ToolExecution already separated media. Don't save an existing receipt as another output file.
     threshold = min(policy.auto_save_threshold_bytes, _INLINE_BUDGET)
-    if isinstance(result, str) and _encoded_size(result) > _INLINE_BUDGET:
-        threshold = 0
+    if isinstance(result, str):
+        over_wire_budget = _encoded_size(result) > _INLINE_BUDGET
+        if tool_name == SHELL_FUNCTION and not structured_result_requested():
+            payload = result.encode()
+            if over_wire_budget or len(payload) > threshold:
+                header = _tail_header(result)
+                prefix_bytes = len(header.encode())
+                preview = header + payload[max(prefix_bytes, len(payload) - 8192 + prefix_bytes) :].decode(
+                    errors="ignore",
+                )
+                saved = publish_output_stream(
+                    replace(policy, auto_save_threshold_bytes=threshold),
+                    tool_name,
+                    payload,
+                    preview=preview,
+                    metadata={"preview_position": "tail"},
+                )
+                return _bound_saved_preview(saved)
+        if over_wire_budget:
+            threshold = 0
     bounded = replace(policy, auto_save_threshold_bytes=threshold)
     projected = saved_output_envelope(result) or finalize_tool_output_file(
         ToolOutputFileRequest(bounded, tool_name, None),
         result,
     )
     return _bound_saved_preview(projected)
+
+
+def _tail_header(text: str) -> str:
+    match = _TAIL_HEADER.match(text)
+    return match[0] if match else ""
 
 
 def _bound_saved_preview(result: object) -> object:
@@ -78,10 +104,9 @@ def _bound_saved_preview(result: object) -> object:
     if not isinstance(preview, str) or _encoded_size(result) <= _INLINE_BUDGET:
         return result
     tail = receipt.get("preview_position") == "tail"
-    match = _TAIL_HEADER.match(preview) if tail else None
-    header = match[0] if match else ""
+    header = _tail_header(preview) if tail else ""
     preview = preview[len(header) :]
-    notice = "[Preview shortened for CLI. Full tool output was saved to file.]"
+    notice = "[Preview shortened for CLI. Saved output file is unchanged.]"
     while _encoded_size(result) > _INLINE_BUDGET:
         half = len(preview) // 2
         preview = preview[len(preview) - half :] if tail else preview[:half]

@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mindroom.logging_config import get_logger
 from mindroom.shell.background_log import BackgroundLogPolicy
+from mindroom.shell.output import SUPERVISOR_MAX_LINE_BYTES
 from mindroom.shell.output_capture import ShellOutputDestination, ShellSpillPolicy
 from mindroom.shell.registry import ProcessRegistry, ProcessStatus, SignalResult
 from mindroom.shell.runner import ShellRunResult, run_foreground
@@ -42,7 +43,6 @@ logger = get_logger(__name__)
 
 SHELL_SUPERVISOR_SOCKET_ENV = "MINDROOM_SANDBOX_SHELL_SUPERVISOR_SOCKET"
 
-_REQUEST_LIMIT_BYTES = 4 * 1024 * 1024
 _PARENT_POLL_INTERVAL_SECONDS = 1.0
 _READY_PROBE_INTERVAL_SECONDS = 0.05
 _STARTUP_TIMEOUT_SECONDS = 30.0
@@ -243,11 +243,17 @@ async def _handle_connection(
         result = await _dispatch_request(registry, json.loads(line), reader, writer)
         if result is None:
             return
-        writer.write(json.dumps(asdict(result)).encode("utf-8") + b"\n")
+        payload = asdict(result)
+        frame = json.dumps(payload).encode()
+        # Bounded shell buffers fit each frame even with escaping. Guard other fields too (e.g. an echoed handle).
+        if len(frame) >= SUPERVISOR_MAX_LINE_BYTES:
+            payload["message"] = "Error: Shell supervisor reply exceeds its wire limit."
+            frame = json.dumps(payload).encode()
+        writer.write(frame + b"\n")
         await writer.drain()
     except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
         with suppress(OSError):
-            err = ShellRunResult(f"Error: Invalid shell supervisor request: {exc}", execution_error=True)
+            err = ShellRunResult(f"Error: Invalid shell supervisor request: {str(exc)[:4096]}", execution_error=True)
             writer.write(json.dumps(asdict(err)).encode() + b"\n")
             await writer.drain()
     except OSError:
@@ -266,7 +272,7 @@ async def _serve(socket_path: str) -> int:
     server = await asyncio.start_unix_server(
         partial(_handle_connection, registry),
         path=socket_path,
-        limit=_REQUEST_LIMIT_BYTES,
+        limit=SUPERVISOR_MAX_LINE_BYTES,
     )
     orphaned = False
     async with server:
@@ -301,7 +307,7 @@ async def _send_async_request(
     post_send_output_handled: bool = False,
 ) -> ShellRunResult:
     try:
-        reader, writer = await asyncio.open_unix_connection(socket_path, limit=_REQUEST_LIMIT_BYTES)
+        reader, writer = await asyncio.open_unix_connection(socket_path, limit=SUPERVISOR_MAX_LINE_BYTES)
     except OSError as exc:
         return ShellRunResult(message=f"Error: Shell supervisor is unavailable: {exc}", execution_error=True)
     loop = asyncio.get_running_loop()
@@ -466,7 +472,7 @@ def _sync_supervisor_exchange(socket_path: str, request: dict[str, object]) -> b
         conn.connect(socket_path)
         conn.sendall(json.dumps(request).encode("utf-8") + b"\n")
         buffer = bytearray()
-        while b"\n" not in buffer and len(buffer) < _REQUEST_LIMIT_BYTES:
+        while b"\n" not in buffer and len(buffer) < SUPERVISOR_MAX_LINE_BYTES:
             if not (chunk := conn.recv(65536)):
                 break
             buffer.extend(chunk)

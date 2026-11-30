@@ -877,7 +877,7 @@ async def test_wrapped_shell_spills_both_streams_once(
     assert preview.endswith("err-end")
     output_dir = tmp_path / "mindroom_tool_outputs"
     (saved,) = output_dir.iterdir()
-    assert re.fullmatch(r"run_shell_command-[0-9a-f]{32}\.txt", saved.name)
+    assert re.fullmatch(r"run_shell_command-auto-[0-9a-f]{32}\.txt", saved.name)
     assert stat.S_IMODE(saved.stat().st_mode) == 0o600
     shown_path = saved if stderr_cap else saved.relative_to(tmp_path)
     assert receipt["path"] == str(shown_path)
@@ -967,13 +967,30 @@ def test_cli_shortens_shell_preview_text_that_only_resembles_a_status(tmp_path: 
                 "path": "out.txt",
                 "preview_position": "tail",
                 "preview": "Exit code " + "\x01" * 8192 + "last",
+                "truncated_at_bytes": 64 << 20,
             },
         },
         ToolOutputFilePolicy(tmp_path),
         "run_shell_command",
     )
     assert len(json.dumps(result, ensure_ascii=False).encode()) <= _INLINE_BUDGET
-    assert str(_receipt(result)["preview"]).endswith("\x01last")
+    receipt = _receipt(result)
+    preview = str(receipt["preview"])
+    assert preview.endswith("\x01last")
+    assert "Saved output file is unchanged." in preview
+    assert "Full tool output" not in preview
+    assert receipt["truncated_at_bytes"] == 64 << 20
+
+
+def test_cli_projects_large_inline_shell_output_as_a_tail(tmp_path: Path) -> None:
+    """The smaller CLI budget should not turn a shell tail into a generic head preview."""
+    text = "Exit code 7\nOutput:\nhead\n" + "x" * 20_000 + "\nlast"
+    result = project_cli_result(text, ToolOutputFilePolicy(tmp_path), "run_shell_command")
+    receipt = _receipt(result)
+    assert receipt["preview_position"] == "tail"
+    assert str(receipt["preview"]).startswith("Exit code 7\n")
+    assert str(receipt["preview"]).endswith("\nlast")
+    assert (tmp_path / str(receipt["path"])).read_text() == text
 
 
 def test_cli_auto_saves_unspilled_output_with_a_spill_notice_in_its_body(tmp_path: Path) -> None:
@@ -1013,7 +1030,10 @@ async def _run_with_spill(
 
 
 @pytest.mark.asyncio
-async def test_combined_bytes_and_lines_trigger_before_either_buffer_rotates(tmp_path: Path) -> None:
+async def test_combined_bytes_and_lines_trigger_before_either_buffer_rotates(
+    tmp_path: Path,
+    spill_files: tuple[list[BinaryIO], asyncio.Event],
+) -> None:
     """The combined stream budget includes the stderr label, even if neither buffer is full."""
     bytes_result = await _run_with_spill(
         tmp_path,
@@ -1029,6 +1049,7 @@ async def test_combined_bytes_and_lines_trigger_before_either_buffer_rotates(tmp
     line_receipt = _receipt(line_result.saved_output)
     assert line_receipt["bytes"] == 4008
     assert "line range" in str(line_receipt["hint"])
+    assert not spill_files[0]
 
 
 @pytest.mark.asyncio
@@ -1059,6 +1080,14 @@ async def test_explicit_tail_spills_only_when_the_requested_lines_do_not_fit(tmp
     tail_zero = await _run_with_spill(tmp_path, "print('not shown')", tail=0)
     assert tail_zero.saved_output is None
     assert "not shown" not in tail_zero.message
+
+
+@pytest.mark.asyncio
+async def test_tail_zero_never_opens_a_spool(tmp_path: Path, spill_files: tuple[list[BinaryIO], asyncio.Event]) -> None:
+    """An explicitly empty tail can discard output before capture without touching the workspace."""
+    result = await _run_with_spill(tmp_path, tail=0)
+    assert not spill_files[0]
+    assert result.saved_output is None
 
 
 @pytest.mark.asyncio
@@ -1196,7 +1225,7 @@ async def test_spill_errors_fall_back_without_writing_outside_workspace(
 
 @pytest.mark.asyncio
 async def test_spill_sweep_limits_only_generated_regular_files(tmp_path: Path) -> None:
-    """Expire old spills, keep at most 64 otherwise, and protect new files and unrelated entries."""
+    """Expire old spills, keep at most 128 otherwise, and protect new files and unrelated entries."""
     output_dir = tmp_path / "mindroom_tool_outputs"
     output_dir.mkdir()
     now = time.time()
@@ -1208,16 +1237,16 @@ async def test_spill_sweep_limits_only_generated_regular_files(tmp_path: Path) -
         return path
 
     expired = make(f"shell-spill-{0:032x}.txt", 25 * 3600)
-    expired_json = make(f"web_api-{0:032x}.json", 25 * 3600)
+    expired_json = make(f"web_api-auto-{0:032x}.json", 25 * 3600)
     attachment = make(f"media-{0:032x}", 25 * 3600)
-    directory = output_dir / f"shell-spill-{70:032x}.txt"
+    directory = output_dir / f"shell-spill-{134:032x}.txt"
     directory.mkdir()
     oldest = make(f"shell-spill-{1:032x}.txt", 3600)
-    for index in range(2, 66):
+    for index in range(2, 130):
         make(f"shell-spill-{index:032x}.txt", 600)
-    recent = make(f"shell-spill-{66:032x}.txt", 30)
-    custom = make(f"shell-spill-{67:032x}.txt.backup", 25 * 3600)
-    linked = output_dir / f"shell-spill-{68:032x}.txt"
+    recent = make(f"shell-spill-{130:032x}.txt", 30)
+    custom = make(f"shell-spill-{131:032x}.txt.backup", 25 * 3600)
+    linked = output_dir / f"shell-spill-{132:032x}.txt"
     linked.symlink_to(custom)
 
     result = await _run_with_spill(tmp_path)
@@ -1229,7 +1258,7 @@ async def test_spill_sweep_limits_only_generated_regular_files(tmp_path: Path) -
     assert not oldest.exists()
     assert recent.read_text() == custom.read_text() == "previous"
     assert linked.is_symlink()
-    assert len([path for path in output_dir.glob("*.txt") if not path.is_symlink() and path.is_file()]) == 64
+    assert len([path for path in output_dir.glob("*.txt") if not path.is_symlink() and path.is_file()]) == 128
 
 
 @pytest.mark.asyncio

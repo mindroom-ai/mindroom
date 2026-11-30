@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from mindroom.background_tasks import run_blocking_or_compensate
 from mindroom.shell.local_sandbox import LocalSandboxError, prepare_local_sandbox
 from mindroom.shell.output import (
+    MAX_BUFFER_BYTES,
     ShellOutputBuffer,
     ShellOutputProgress,
     SpoolCapture,
@@ -21,7 +22,7 @@ from mindroom.shell.output import (
     format_shell_success,
     format_shell_timeout,
 )
-from mindroom.shell.output_capture import ShellOutputCapture, ShellOutputSpill
+from mindroom.shell.output_capture import ShellOutputCapture, ShellOutputSpill, publish_launch_failure
 from mindroom.shell.process import ManagedProcess, classify_launch_failure
 
 if TYPE_CHECKING:
@@ -87,12 +88,13 @@ async def _launch_failure(
         return None
     return_code, said = failure
     if capture is None:
-        spill = None
-        if spill_policy is not None:
-            errors = ShellOutputBuffer()
-            errors.append(f"{said}\n")
-            spill = ShellOutputSpill(spill_policy, ShellOutputBuffer(), errors)
-        return await _inline_result(format_shell_completion("", said, return_code=return_code), spill, return_code)
+        message = format_shell_completion("", said, return_code=return_code)
+        saved = (
+            await asyncio.to_thread(publish_launch_failure, spill_policy, message, return_code)
+            if spill_policy
+            else None
+        )
+        return _result_with_output(message, return_code, saved)
     capture.stderr.append(f"{said}\n")
     capture.stdout.reached_eof = capture.stderr.reached_eof = True
     return _redirected_result(capture, return_code)
@@ -209,15 +211,16 @@ class ActiveCommand:
                     capture.close()
 
         active_spool = capture.spool if capture is not None else spool
-        buffer_bytes = (
-            min(spill_policy.auto_save_threshold_bytes, 1024 * 1024) if spill_policy else ShellOutputBuffer.max_bytes
-        )
+        buffer_bytes = ShellOutputBuffer.max_bytes
+        if spill_policy is not None:
+            # Progress redaction needs the context above its visible tail, independent of the save threshold.
+            buffer_bytes = max(buffer_bytes, min(spill_policy.auto_save_threshold_bytes, MAX_BUFFER_BYTES))
         buffer_lines = max(ShellOutputBuffer.max_lines, min(tail or 0, 10_000))
         stdout_buf, stderr_buf = (ShellOutputBuffer(max_bytes=buffer_bytes, max_lines=buffer_lines) for _ in range(2))
         stdout_sinks: list[Callable[[str], None]] = []
         stderr_sinks: list[Callable[[str], None]] = []
         spill = None
-        if spill_policy is not None and active_spool is None:
+        if spill_policy is not None and active_spool is None and tail != 0:
             # A dynamic sink observes pre-trim text without bypassing capped-read pacing.
             spill = ShellOutputSpill(spill_policy, stdout_buf, stderr_buf, tail)
             stdout_sinks.append(spill.append)
@@ -306,7 +309,7 @@ class ActiveCommand:
     def _render_partial(self) -> tuple[str, str | None]:
         return (
             self.stdout_buf.render(tail=self.tail),
-            self.stderr_buf.render(tail=self.tail) if self.stderr_buf else None,
+            self.stderr_buf.render() if self.stderr_buf else None,
         )
 
     async def _stop_timed_out(self, *, timeout: float) -> ShellRunResult:  # noqa: ASYNC109
@@ -401,6 +404,16 @@ async def _inline_result(
     timed_out: bool = False,
 ) -> ShellRunResult:
     saved = await spill.publish(message, return_code=code, timed_out=timed_out) if spill else None
+    return _result_with_output(message, code, saved, timed_out=timed_out)
+
+
+def _result_with_output(
+    message: str,
+    code: int | None,
+    saved: dict[str, object] | None,
+    *,
+    timed_out: bool = False,
+) -> ShellRunResult:
     return ShellRunResult(
         "" if saved else message,
         return_code=code,

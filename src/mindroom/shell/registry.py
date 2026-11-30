@@ -288,7 +288,7 @@ class ProcessRegistry:
         if record.finished:
             failed = record.return_code != 0
             output = record.stdout_buf.render(tail=record.tail)
-            errors = record.stderr_buf.render(tail=record.tail)
+            errors = record.stderr_buf.render(tail=None if failed else record.tail)
             result = f"Status: FINISHED (exit code {record.return_code}, ran for {elapsed:.1f}s)\n"
             if failed and record.stderr_buf:
                 result += f"Stderr:\n{errors}\n"
