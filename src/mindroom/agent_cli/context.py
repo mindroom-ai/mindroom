@@ -9,6 +9,13 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+_PYTHON_CLI_NOTE = (
+    "For 3+ calls or to filter large output, use `mindroom-agent python`: "
+    "`tool()`, `foreach()`, `parallel()`, `search_tools()`, and `describe_tool()` are pre-imported. "
+    "Run `mindroom-agent python --help` for examples."
+)
+
+
 def minimal_system_message(
     *,
     agent_name: str,
@@ -78,9 +85,11 @@ def minimal_system_message(
             subagent_context,
             "Bash starts in your workspace.",
             *guidance,
-            "Other tools and full agent context: mindroom-agent --help; "
-            "call a tool with `mindroom-agent tools call TOOLKIT.FUNCTION '<json>'` "
-            "or batch in Python with `mindroom-agent python`.",
+            (
+                "Other tools and full agent context: `mindroom-agent --help`; "
+                "call a tool with `mindroom-agent tools call TOOLKIT.FUNCTION '<json>'`."
+            ),
+            _PYTHON_CLI_NOTE,
             roster,
             runtime_context,
             *instructions,

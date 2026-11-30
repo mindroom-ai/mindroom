@@ -145,6 +145,39 @@ def test_plain_script_tool_translates_gateway_failures(
     assert [(method, path) for method, path, *_ in seen] == [("POST", "/api/script-gateway/calls")]
 
 
+def test_background_tool_ignores_cached_keyword_but_accepts_it_in_payload_mapping(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An inherited inline token does not change background's established cache-keyword handling."""
+
+    def respond(handler: BaseHTTPRequestHandler) -> None:
+        request = json.loads(seen[-1][-1])
+        response = {
+            **request,
+            "arguments_digest": digest_arguments(
+                request["arguments"],
+                structured_shell=request.get("structured_shell", False),
+            ),
+            "state": "completed",
+            "result": {"exit_code": 0, "output": "ok"},
+        }
+        _send(handler, 200, json.dumps(response).encode())
+
+    with _serve(respond) as (url, seen):
+        _configure(monkeypatch, tmp_path, gateway_url=url)
+        monkeypatch.setenv(ENTRY_ENV, "script")
+        monkeypatch.setenv("MINDROOM_AGENT_CLI_TOKEN", "unused")
+        workflow_sdk.tool("files", "read", path="a", cached=False)
+        workflow_sdk.tool("files", "read", {"cached": "payload"}, path="b", cached=False)
+        assert workflow_sdk.shell("true", cached=False).ok
+    assert [json.loads(body)["arguments"] for _, _, _, _, body in seen] == [
+        {"path": "a"},
+        {"cached": "payload", "path": "b"},
+        {"args": "true", "timeout": 3600, "tail": 2000},
+    ]
+
+
 @pytest.mark.parametrize("accepted", [False, True])
 def test_plain_script_gateway_refusal_after_acceptance_preserves_uncertainty(
     monkeypatch: pytest.MonkeyPatch,

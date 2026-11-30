@@ -153,13 +153,29 @@ def test_shell_reads_the_exit_status_from_the_receipt_and_sends_the_command_unch
 ) -> None:
     """The exit status comes from the receipt, so nothing in the command can fake it."""
     gateway.respond = lambda _request: completed({"output": "2 failed\n", "exit_code": 1})
-    result = sdk.shell("pytest -x  # a trailing comment")
+    result = sdk.shell("pytest -x  # a trailing comment", cached=False)
     assert (result.ok, result.exit_code, result.output) == (False, 1, "2 failed\n")
     assert gateway.nodes[0]["args"] == {
         "toolkit": "shell",
         "function": "run_shell_command",
         "arguments": {"args": "pytest -x  # a trailing comment", "timeout": 3600, "tail": 2000},
     }
+
+    assert gateway.nodes[0]["meta"] == {"cached": False}
+
+
+@pytest.mark.usefixtures("in_main")
+def test_tool_payload_mapping_can_include_cached_without_changing_replay(
+    gateway: FakeWorkflowGateway,
+    sdk: ModuleType,
+) -> None:
+    """The escape hatch reserves no extra keyword names and cannot silently shadow another tool argument."""
+    sdk.tool("files", "read", {"cached": "payload"}, cached=False, tool_arguments="literal keyword")
+    assert gateway.nodes[0]["args"]["arguments"] == {"cached": "payload", "tool_arguments": "literal keyword"}
+    assert gateway.nodes[0]["meta"] == {"cached": False}
+    with pytest.raises(TypeError, match="duplicate tool arguments: path"):
+        sdk.tool("files", "read", {"path": "a"}, path="b")
+    assert len(gateway.nodes) == 1
 
 
 @pytest.mark.usefixtures("in_main")
@@ -169,6 +185,7 @@ def test_failed_tool_raises_tool_error_with_kind(gateway: FakeWorkflowGateway, s
     with pytest.raises(sdk.ToolError, match=r"The call may have run\.") as raised:
         sdk.tool("files", "write", path="a.txt")
     assert raised.value.kind == "indeterminate"
+    assert raised.value.call_id is raised.value.status is None
     assert isinstance(raised.value, sdk.WorkflowError)
 
 

@@ -72,10 +72,11 @@ def test_only_the_bootstrap_and_required_context_reach_the_provider(tmp_path: Pa
     system = system_text(turn.system_messages)
     assert system.startswith("You are Helper (helper) in minimal mode.\nBash starts in your workspace.")
     assert (
-        "Other tools and full agent context: mindroom-agent --help; "
-        "call a tool with `mindroom-agent tools call TOOLKIT.FUNCTION '<json>'` "
-        "or batch in Python with `mindroom-agent python`."
+        "Other tools and full agent context: `mindroom-agent --help`; "
+        "call a tool with `mindroom-agent tools call TOOLKIT.FUNCTION '<json>'`."
     ) in system.splitlines()
+    assert "For 3+ calls or to filter large output, use `mindroom-agent python`" in system
+    assert "`tool()`, `foreach()`, `parallel()`, `search_tools()`, and `describe_tool()` are pre-imported" in system
     assert "Assigned task: rotate the logs." in system
     # The build's turn context, such as the current date, stays inline.
     assert build.prompt.turn_context

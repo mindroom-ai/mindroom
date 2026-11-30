@@ -23,8 +23,10 @@ if TYPE_CHECKING:
 __all__ = ["STANDARD_CLI_NOTE", "standard_cli_eligible", "wrap_native_shell_window"]
 
 STANDARD_CLI_NOTE = (
-    "Inside shell commands, `mindroom-agent` calls your other tools by name, so one script can combine many calls; "
-    "run `mindroom-agent --help` for usage."
+    "Inside shell commands, use `mindroom-agent` to call other tools. "
+    "For 3+ calls or to filter large output, use `mindroom-agent python`: "
+    "`tool()`, `foreach()`, `parallel()`, `search_tools()`, and `describe_tool()` are pre-imported. "
+    "Run `mindroom-agent python --help` for examples."
 )
 
 

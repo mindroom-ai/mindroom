@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import selectors
 import shlex
+import signal
+import subprocess
+import sys
 import threading
 import time
 from contextlib import ExitStack, asynccontextmanager
@@ -21,6 +25,7 @@ import pytest
 from mindroom import ai, workflow
 from mindroom.agent_cli.client import AgentCliClient, AgentCliRefusedError
 from mindroom.agent_cli.json_io import MAX_RAW_RESULT_BYTES
+from mindroom.agent_cli.main import main
 from mindroom.agent_cli.session import CliTurnOwner
 from mindroom.agent_cli.shell_contract import (
     AGENT_CLI_TOKEN_ENV,
@@ -28,7 +33,7 @@ from mindroom.agent_cli.shell_contract import (
     AGENT_CLI_WINDOW_ENV,
     AGENT_CLI_WINDOW_HEADER,
 )
-from mindroom.agent_cli.workflow_bridge import CliBackend
+from mindroom.agent_cli.workflow_bridge import CliBackend, record_calls
 from mindroom.config.models import ToolConfigEntry
 from mindroom.llm.events import TextDelta, ToolCompleted
 from mindroom.llm.media import File
@@ -117,8 +122,8 @@ assert calculator["input_schema"]["properties"]["action"]
 schema = describe_tool("filesystem", "read_rows")["input_schema"]
 assert all(f"property_{{i}}" in schema["properties"] for i in range(100))
 assert schema["properties"]["property_99"]["description"] == {description!r}
-calculation = json.loads(tool("calculator", "calculate", action="add", a=2, b=3))["result"]
-rows, result = parallel([lambda: tool("filesystem", "read_rows"), lambda: shell("printf warning; exit 7")])
+calculation = json.loads(tool("calculator.calculate", action="add", a=2, b=3))["result"]
+rows, result = parallel([lambda: tool("filesystem"), lambda: shell("printf warning; exit 7", cached=False)])
 assert not result.ok and "warning" in result.output
 [next(row["id"] for row in rows if row["id"] == 999), len(rows), calculation, result.exit_code]
 """
@@ -480,6 +485,7 @@ def test_sdk_distinguishes_a_completed_call_without_a_result_from_failure(monkey
     assert caught.value.kind == "indeterminate"
     client.operation.assert_called_once()
     call_id = client.operation.call_args.args[0]["call_id"]
+    assert (caught.value.call_id, caught.value.status) == (call_id, "completed")
     assert call_id in str(caught.value)
     assert "strict JSON" in str(caught.value)
     client.receipt.assert_called_once_with(call_id, wait=25)
@@ -489,6 +495,7 @@ def test_sdk_distinguishes_a_completed_call_without_a_result_from_failure(monkey
     with pytest.raises(workflow.ToolError, match="Tool raised an error") as failed:
         backend.tool("test", "mutate", {})
     assert failed.value.kind == "failed"
+    assert failed.value.status == "failed"
 
 
 def test_refused_poll_is_indeterminate_and_names_the_submitted_call(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -503,7 +510,231 @@ def test_refused_poll_is_indeterminate_and_names_the_submitted_call(monkeypatch:
     call_id = client.operation.call_args.args[0]["call_id"]
     client.receipt.assert_called_once_with(call_id, wait=25)
     assert caught.value.kind == "indeterminate"
+    assert (caught.value.call_id, caught.value.status) == (call_id, "indeterminate")
     assert call_id in str(caught.value)
+
+
+def test_receipt_is_recorded_before_a_result_fetch_can_be_interrupted(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Even if the fetch fails, the completed call is neither cancelled nor marked unknown."""
+    client = Mock(spec=AgentCliClient)
+    client.operation.return_value = {"status": "completed", "result_ref": True}
+    monkeypatch.setattr("mindroom.agent_cli.workflow_bridge.AgentCliClient", Mock(return_value=client))
+
+    with record_calls() as recorder:
+
+        def fetch_result(_call_id: str) -> object:
+            recorder.stop()
+            msg = "lost result"
+            raise AgentCliRefusedError(msg)
+
+        client.call_result.side_effect = fetch_result
+        with pytest.raises(workflow.ToolError, match="lost result") as caught:
+            CliBackend(workflow.ToolError).tool("test", "mutate", {})
+        recorder.report_failure()
+    assert (caught.value.kind, caught.value.status) == ("indeterminate", "completed")
+    client.cancel.assert_not_called()
+    assert "completed=1 failed=0 cancelled=0 indeterminate=0" in capsys.readouterr().err
+
+
+def test_inline_cache_control_is_ignored_but_mapping_can_pass_cached(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inline calls keep ignoring cache control; the positional mapping supplies the tool argument."""
+    monkeypatch.delenv(RUN_ID_ENV, raising=False)
+    monkeypatch.setenv(AGENT_CLI_TOKEN_ENV, "test-grant")
+    client = Mock(spec=AgentCliClient)
+    client.operation.return_value = {"status": "completed", "outcome": {"exit_code": 0, "output": "ok"}}
+    monkeypatch.setattr("mindroom.agent_cli.workflow_bridge.AgentCliClient", Mock(return_value=client))
+
+    workflow.tool("test.run", None, {"cached": "payload"}, cached=False)
+    workflow.tool("test.run", cached=False)
+    assert workflow.shell("true", cached=False).ok
+    first, second, shell = (call.args[0] for call in client.operation.call_args_list)
+    assert (first["toolkit"], first["function"], first["arguments"]) == (
+        "test",
+        "run",
+        {"cached": "payload"},
+    )
+    assert second["arguments"] == {}
+    assert shell["arguments"] == {"args": "true", "timeout": 3600, "tail": 2000}
+
+
+def test_python_failure_summary_names_noncompleted_calls_and_resets_next_run(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The script can recover locally, but a failed exit still reports the server facts for the whole run."""
+    monkeypatch.delenv(RUN_ID_ENV, raising=False)
+    monkeypatch.setenv(AGENT_CLI_TOKEN_ENV, "test-grant")
+    client = Mock(spec=AgentCliClient)
+    ids: dict[str, str] = {}
+
+    def submit(payload: dict[str, object]) -> dict[str, object]:
+        function = str(payload["function"])
+        ids[function] = str(payload["call_id"])
+        if function == "refused":
+            msg = "not submitted"
+            raise AgentCliRefusedError(msg)
+        if function == "unreadable":
+            return {"status": "completed", "error_kind": "result_unavailable"}
+        if function == "unknown":
+            return {"status": "queued"}
+        if function == "never_ran":
+            return {"status": "cancelled", "cancel_outcome": "never_ran"}
+        return {"status": function}
+
+    client.operation.side_effect = submit
+    client.receipt.side_effect = AgentCliRefusedError("grant expired")
+    monkeypatch.setattr("mindroom.agent_cli.workflow_bridge.AgentCliClient", Mock(return_value=client))
+    code = """\
+for fn, status in {"unreadable": "completed", "failed": "failed", "refused": "failed",
+                   "cancelled": "cancelled", "never_ran": "cancelled", "unknown": "indeterminate"}.items():
+    try:
+        tool("test", fn)
+    except ToolError as error:
+        assert error.status == status and error.call_id
+        if fn == "cancelled":
+            assert "effects may have occurred" in str(error)
+        if fn == "never_ran":
+            assert "never ran" in str(error)
+    else:
+        raise AssertionError(fn)
+raise RuntimeError("script failed")
+"""
+    assert main(["python", "-c", code]) == 1
+    summary = capsys.readouterr().err
+    assert "RuntimeError: script failed" in summary
+    assert "completed=1 failed=2 cancelled=2 indeterminate=1" in summary
+    for status, name in [
+        ("failed", "failed"),
+        ("failed", "refused"),
+        ("indeterminate", "unknown"),
+    ]:
+        assert f"{status}: {ids[name]} test.{name}" in summary
+    assert f"cancelled: {ids['cancelled']} test.cancelled (effects may have occurred; check before retrying)" in summary
+    assert f"cancelled: {ids['never_ran']} test.never_ran (never ran)" in summary
+    assert ids["unreadable"] not in summary
+    client.cancel.assert_not_called()
+    assert main(["python", "-c", "raise SystemExit(7)"]) == 7
+    assert capsys.readouterr().err == ""
+
+
+def test_python_sigterm_reports_and_flushes_while_receipt_workers_are_blocked() -> None:
+    """Withhold the poll release until the live subprocess has flushed stdout and the signal summary."""
+    code = """\
+import os
+import signal
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event
+
+from mindroom import workflow
+from mindroom.agent_cli import workflow_bridge
+from mindroom.agent_cli.main import main
+from mindroom.script_runs.launch_contract import RUN_ID_ENV
+
+os.environ.pop(RUN_ID_ENV, None)
+os.environ["MINDROOM_AGENT_CLI_TOKEN"] = "fake"
+waiting, cancelled, released, fetching = Event(), Event(), Event(), Event()
+pollers, cancellers = Barrier(2, timeout=10), Barrier(2, timeout=10)
+submitted = {}
+
+class ObservedPool(ThreadPoolExecutor):
+    def submit(self, fn, *args):
+        future = super().submit(fn, *args)
+        result = future.result
+        def observe():
+            waiting.set()
+            return result()
+        future.result = observe
+        return future
+
+class Client:
+    def operation(self, payload):
+        self.n = payload["arguments"]["n"]
+        submitted[self.n] = payload["call_id"]
+        if self.n == 2:
+            return {"status": "completed", "result_ref": True}
+        return {"status": "completed" if self.n in (-1, 99) else "waiting"}
+
+    def call_result(self, call_id):
+        fetching.set()
+        assert released.wait(10)
+        return "read finished"
+
+    def receipt(self, call_id, *, wait):
+        assert waiting.wait(10)
+        pollers.wait()
+        if self.n == 0:
+            assert fetching.wait(10)
+            os.kill(os.getpid(), signal.SIGTERM)
+            assert released.wait(10)
+        else:
+            assert sys.stdin.readline() == "release\\n"
+            released.set()
+        return {"status": "waiting"}
+
+    def cancel(self, call_id):
+        assert self.n in (0, 1) and call_id == submitted[self.n]
+        cancellers.wait()
+        cancelled.set()
+        return {"status": "waiting"}
+
+workflow.ThreadPoolExecutor = ObservedPool
+workflow_bridge.AgentCliClient = Client
+previous = signal.getsignal(signal.SIGTERM)
+script = '''
+print("HEAD:" + "x" * 70 + ":RETAINED")
+tool("tk.fn", n=-1)
+def lane(n):
+    tool("tk.fn", n=n)
+    if n == 2:
+        try:
+            tool("tk.write", n=99)
+        except ToolError as exc:
+            assert exc.kind == "cancelled"
+            print("LATE CALL BLOCKED", flush=True)
+foreach(range(5), lane, max_concurrent=3)
+'''
+status = main(["python", "--max-output", "128", "-c", script])
+assert signal.getsignal(signal.SIGTERM) == previous
+assert cancelled.wait(10) and not released.is_set() and submitted.keys() == {-1, 0, 1, 2}
+print("RELEASE-ID:", submitted[1], flush=True)
+raise SystemExit(status)
+"""
+    with (
+        subprocess.Popen(
+            [sys.executable, "-c", code],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+        ) as process,
+        selectors.DefaultSelector() as selector,
+    ):
+        try:
+            assert process.stdout is not None
+            selector.register(process.stdout, selectors.EVENT_READ)
+            seen = b""
+            while b"RELEASE-ID:" not in seen or not seen.endswith(b"\n"):
+                assert selector.select(timeout=5), seen.decode()
+                data = process.stdout.read(4096)
+                assert data, seen.decode()
+                seen += data
+            waiting_id = seen.split(b"RELEASE-ID: ", 1)[1].strip()
+            assert b":RETAINED\n" in seen
+            assert b"interrupted by SIGTERM" in seen
+            assert b"completed=2 failed=0 cancelled=0 indeterminate=2" in seen
+            assert b"indeterminate: " + waiting_id + b" tk.fn" in seen
+            output, _ = process.communicate(input=b"release\n", timeout=5)
+            assert b"LATE CALL BLOCKED" in output, output.decode()
+            assert process.returncode == 128 + signal.SIGTERM
+        finally:
+            if process.poll() is None:
+                process.kill()
 
 
 @pytest.mark.parametrize("durable", [False, True], ids=["inline", "durable"])
