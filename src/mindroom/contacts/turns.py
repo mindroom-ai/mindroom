@@ -10,16 +10,18 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.config.contacts import CONTACT_CONTROL_TOOLS
 from mindroom.config.resolution import authored_tool_entries
 from mindroom.contacts.parties import agent_party, party_matrix_ids, party_reference, personal_room_of
 from mindroom.contacts.policy import NO_CONTACT_RULES, effective_rules
-from mindroom.contacts.store import agent_contacts, contact_room_ids
+from mindroom.contacts.store import agent_contacts, contact_room_ids, read_contacts
 from mindroom.entity_resolution import current_entity_id
 from mindroom.hooks import EnrichmentItem
 from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.session_ids import session_in_room
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.turn_origin import TurnIntent
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -27,7 +29,31 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.contacts.store import ContactParty, ContactRecord, SideName
+    from mindroom.hooks import MessageEnvelope
     from mindroom.tool_system.registry import ToolRegistry
+
+
+CONTACT_ACCEPTANCE_HOOK_PREFIX = "native:contacts:"
+
+
+async def contact_kickoff_item(config: Config, paths: RuntimePaths, envelope: MessageEnvelope) -> EnrichmentItem | None:
+    """Resolve a trusted acceptance kickoff's opaque contact ID without putting a room ID on the Matrix event."""
+    source = envelope.hook_source or ""
+    if not source.startswith(CONTACT_ACCEPTANCE_HOOK_PREFIX) or envelope.origin.intent is not TurnIntent.HOOK_DISPATCH:
+        return None
+    if envelope.origin.sender_entity_name != envelope.agent_name:
+        return None
+    agent = agent_party(config, envelope.agent_name)
+    if agent is None or agent.owner != envelope.requester_id:
+        return None
+    contact_id = source.removeprefix(CONTACT_ACCEPTANCE_HOOK_PREFIX)
+    book = await run_blocking_until_complete(read_contacts, paths)
+    record = next((row for row in book.contacts if row.id == contact_id), None)
+    if record is None or record.room_id is None or record.status != "active":
+        return None
+    if record.requester != agent or record.origin_room_id != envelope.room_id:
+        return None
+    return EnrichmentItem("contact_kickoff", f"Contact room ID: {record.room_id}", persist=False, minimal_required=True)
 
 
 def contact_room(

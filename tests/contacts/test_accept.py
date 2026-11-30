@@ -317,18 +317,14 @@ async def test_accept_kicks_off_requesting_agent_as_its_owner(tmp_path: Path) ->
     assert log_contexts == [{"room_id": ORIGIN_ROOM, "thread_id": ORIGIN_THREAD}]
     runtime.sent("mind_alice").assert_awaited_once_with(
         ORIGIN_ROOM,
-        "@mind_alice mind_bob accepted your contact request. "
-        "Use `contacts_read` to find the contact room and continue the task there: Plan the dinner",
+        "@mind_alice mind_bob accepted your contact request. Continue the task in the contact room: Plan the dinner",
         ORIGIN_THREAD,
-        "native:contacts",
+        f"native:contacts:{record.id}",
         {ORIGINAL_SENDER_KEY: OWNER},
         trigger_dispatch=True,
     )
     for name in ("mind_bob", "mind_carol", "work_bob"):
         runtime.sent(name).assert_not_awaited()
-    with tool_runtime_context(_context(config, paths, "mind_alice", OWNER, runtime)):
-        [contact] = yaml.safe_load(await ContactsTools("mind_alice").contacts_read())["contacts"]
-    assert (contact["status"], contact["room_id"]) == ("active", CONTACT_ROOM)
 
 
 @pytest.mark.asyncio

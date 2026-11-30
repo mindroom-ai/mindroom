@@ -15266,6 +15266,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.contacts.turns"
 depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.turn_origin",
     "mindroom.config.contacts",
     "mindroom.config.resolution",
     "mindroom.contacts.parties",
