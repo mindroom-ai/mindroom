@@ -57,12 +57,12 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.history.conversation_text import Utterance
+    from mindroom.history.summary_call import SummaryUsageRecorder
     from mindroom.history.summary_fork import SummaryFork
     from mindroom.history.types import CompactionMode
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import ModelIdentity, ModelProvider
+    from mindroom.llm.provider import ModelProvider
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.llm.usage import MessageMetrics
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.summary_rows import Fold
     from mindroom.session_storage.types import ConversationSession
@@ -75,7 +75,7 @@ def scope_usage_recorder(
     session_id: str,
     *,
     initial_session: ConversationSession | None = None,
-) -> Callable[[ModelIdentity, MessageMetrics], Awaitable[None]]:
+) -> SummaryUsageRecorder:
     """Record each summary response's usage under the current request's requester, creating ``initial_session`` if needed."""
     return partial(
         record_summary_usage,

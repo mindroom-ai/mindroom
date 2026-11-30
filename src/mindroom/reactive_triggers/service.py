@@ -17,6 +17,7 @@ from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowe
 from mindroom.background_tasks import SupervisedLoop
 from mindroom.event_journal import ConversationCursor
 from mindroom.event_sources import EventSourceRegistry
+from mindroom.hooks.execution import judgment_observation
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.conversation_reads import projected_visible_messages
@@ -61,6 +62,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.hooks.context import HookBindings
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
 logger = get_logger(__name__)
@@ -180,12 +182,14 @@ class ReactiveTriggerService:
         memberships: AgentReplyMembershipIndex,
         store: ReactiveTriggerStore | None = None,
         script_check_runner: ScriptCheckTickRunner | None = None,
+        hook_bindings: Callable[[], HookBindings] | None = None,
     ) -> None:
         """Initialize the reactive trigger service and its supervised delivery loop."""
         self.runtime_paths = runtime_paths
         self.config_provider = config_provider
         self.bots = bots
         self.memberships = memberships
+        self._hook_bindings = hook_bindings
         if store is not None:
             self._store: ReactiveTriggerStore | None = store
         elif runtime_paths.control_state_root is not None:
@@ -1407,12 +1411,21 @@ class ReactiveTriggerService:
 
         triage_reason: str | None = None
         if rule.triage is not None:
-            outcome = await evaluate_triage(
-                rule,
-                firing.event,
-                config=config,
-                runtime_paths=self.runtime_paths,
-            )
+            with judgment_observation(
+                self._hook_bindings() if self._hook_bindings is not None else None,
+                config,
+                self.runtime_paths,
+                owner=self,
+                agent_name=rule.target.agent,
+                room_id=rule.target.room_id,
+                thread_id=rule.target.thread_id,
+            ):
+                outcome = await evaluate_triage(
+                    rule,
+                    firing.event,
+                    config=config,
+                    runtime_paths=self.runtime_paths,
+                )
             if not outcome.act:
                 await self._run_store_update_safe(store.mark_triaged_no, firing.id, outcome.failure or outcome.reason)
                 return False, None

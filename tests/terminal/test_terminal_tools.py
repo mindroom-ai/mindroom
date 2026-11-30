@@ -222,7 +222,7 @@ async def test_under_a_default_that_asks_no_path_offers_a_typing_call_to_approve
             user_id="@alice:localhost",
             session=ConversationSession(session_id="session", kind="agent", owner_id="code"),
         ),
-        runtime_context=make_test_tool_runtime_context(
+        authority=make_test_tool_runtime_context(
             agent_name="code",
             target=MessageTarget("!room:localhost", None, None, "$event", "session"),
             requester_id="@alice:localhost",

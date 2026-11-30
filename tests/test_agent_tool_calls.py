@@ -124,7 +124,7 @@ async def _catalog(
     session = ConversationSession(session_id="session", kind="agent", owner_id="helper")
     catalog = agent_tool_calls.PreparedAgentToolCatalog(
         run=RunContext(run_id="run", user_id="@alice:test", session=session),
-        runtime_context=_runtime(tmp_path),
+        authority=_runtime(tmp_path),
         store=None,
         middleware=middleware,
         max_tool_calls_per_turn=max_tool_calls_per_turn,
@@ -148,7 +148,7 @@ def test_a_catalog_cannot_be_built_for_a_run_without_a_session(tmp_path: Path) -
     with pytest.raises(TypeError, match="belongs to a session"):
         agent_tool_calls.PreparedAgentToolCatalog(
             run=RunContext(run_id="run", session=UnstoredSession("session"), user_id="@alice:test"),
-            runtime_context=_runtime(tmp_path),
+            authority=_runtime(tmp_path),
             store=None,
             middleware=(),
             max_tool_calls_per_turn=None,
@@ -1020,7 +1020,7 @@ async def test_shared_cli_authorizer_rejects_revoked_prepared_call(
         config_provider=lambda: current,
         tool_function_filter=lambda _: revocation != "filter",
     )
-    catalog.runtime_context = runtime
+    catalog.authority = runtime
     binding = await catalog.bind(ToolKey("actions", "action"))
     monkeypatch.setattr(
         approval_tools,
@@ -1048,7 +1048,7 @@ async def test_a_prepared_cli_call_survives_the_placement_its_subagent_turn_adds
     catalog = await _catalog(tmp_path, [_function(action)])
     config = Config(agents={"helper": AgentConfig(display_name="Helper", tools=["shell"])})
     runtime = replace(catalog.runtime_context, config=config, config_provider=lambda: config)
-    catalog.runtime_context = runtime
+    catalog.authority = runtime
     binding = await catalog.bind(ToolKey("actions", "action"))
     monkeypatch.setattr(approval_tools, "is_sender_allowed_for_entity_replies_in_room", lambda *_a, **_k: True)
     expected = runtime.resolve_worker_target()
@@ -1255,7 +1255,7 @@ async def test_a_prepared_cli_call_survives_config_edits_that_leave_its_agent_un
     apply_edit, still_permitted = _CONFIG_EDITS[edit]
     apply_edit(current)
     runtime = replace(catalog.runtime_context, config=config, config_provider=lambda: current)
-    catalog.runtime_context = runtime
+    catalog.authority = runtime
     binding = await catalog.bind(ToolKey("actions", "action"))
     monkeypatch.setattr(
         approval_tools,
@@ -1332,7 +1332,7 @@ async def test_per_call_approval_and_own_personal_template_stay_fail_closed(
             plugins=cast("Any", SimpleNamespace(tools=old_tools)),
             config_provider=lambda: current,
         )
-        catalog.runtime_context = runtime
+        catalog.authority = runtime
         return runtime
 
     # A rule matching the alias's judged_as target refuses.
@@ -1424,7 +1424,7 @@ async def test_generated_cli_authorization_keeps_exact_owner(
 
     catalog = await _catalog(tmp_path, [_toolkit("generated", update_session_state)], owners={})
     runtime = replace(catalog.runtime_context, config=config, config_provider=lambda: config)
-    catalog.runtime_context = runtime
+    catalog.authority = runtime
     binding = await catalog.bind(ToolKey("agent", "update_session_state"))
     target = runtime.resolve_worker_target()
     monkeypatch.setattr(
@@ -1435,7 +1435,7 @@ async def test_generated_cli_authorization_keeps_exact_owner(
     if revocation == "config":
         current = config.model_copy(deep=True)
         current.agents["helper"].tools = ["shell"]
-        catalog.runtime_context = replace(runtime, config_provider=lambda: current)
+        catalog.authority = replace(runtime, config_provider=lambda: current)
     if revocation == "forged":
 
         def arbitrary() -> str:

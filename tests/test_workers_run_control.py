@@ -1555,7 +1555,7 @@ async def test_cancel_during_approval_is_deferred_and_approving_the_card_runs_no
                     settle_terminal=True,
                 ) as pause,
             ):
-                catalog.runtime_context = replace(
+                catalog.authority = replace(
                     catalog.runtime_context,
                     agent_name="general",
                     cli_approval_handler=pause,

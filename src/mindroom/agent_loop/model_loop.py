@@ -43,6 +43,7 @@ from mindroom.llm.events import ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
 from mindroom.llm.provider import (
     ModelRequest,
+    ProviderCallSink,
     ReasoningDelta,
     StreamTracker,
     TextDelta,
@@ -159,7 +160,7 @@ class LoopHooks:
       turn is accepted, after a tool batch is recorded, and after a cut-off request's usage is kept. Errors raised by
       this telemetry hook are logged and ignored so they never disrupt a run.
     - ``on_loop_end``: called once when the loop ends without an exception, with the final state and the last
-      request as sent, when any was (the skill review's capture).
+      request as sent, minus its run-local sink, when any was (the skill review's capture).
     """
 
     before_request: tuple[BeforeRequestHook, ...] = ()
@@ -226,6 +227,7 @@ async def run_model_loop(  # noqa: C901
     identity = model.identity
     metrics = record.metrics
     assert metrics is not None
+    workflow_run_id = (record.metadata or {}).get("workflow_run_id")
     state = LoopState(
         messages=messages,
         offered=tools,
@@ -233,7 +235,15 @@ async def run_model_loop(  # noqa: C901
         run=run,
         record=record,
         request_index=0,
-        request_template=request_template,
+        request_template=replace(
+            request_template,
+            provider_call_sink=ProviderCallSink(
+                record=record.provider_calls.append,
+                run_id=record.run_id,
+                parent_run_id=record.parent_run_id,
+                workflow_run_id=workflow_run_id if isinstance(workflow_run_id, str) else None,
+            ),
+        ),
     )
     max_requests = None if max_tool_calls_per_turn is None else max_tool_calls_per_turn + _EXTRA_MODEL_REQUESTS
     # A resume continues its run, so the calls that run already made count toward its limit; the refusals that never
@@ -292,7 +302,7 @@ async def run_model_loop(  # noqa: C901
             async for event in batch_events:
                 yield event
     if hooks.on_loop_end is not None and progress.last_request is not None:
-        hooks.on_loop_end(state, progress.last_request)
+        hooks.on_loop_end(state, replace(progress.last_request, provider_call_sink=None))
     yield LoopEnded(paused=progress.paused)
 
 

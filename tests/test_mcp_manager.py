@@ -8,6 +8,7 @@ import contextlib
 import contextvars
 import hashlib
 import json
+import pickle
 import threading
 import time
 import traceback
@@ -38,6 +39,7 @@ from mindroom.credentials.manager import (
 from mindroom.mcp.config import MCPServerConfig
 from mindroom.mcp.errors import (
     MCPConnectionError,
+    MCPError,
     MCPProtocolError,
     MCPTimeoutError,
     MCPToolCallError,
@@ -3681,6 +3683,24 @@ async def test_mcp_manager_reraises_recorded_failure_without_growing_its_traceba
 
     assert len(traceback.extract_tb(stored_error.__traceback__)) == stored_traceback_depth
     await manager.shutdown()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        MCPConnectionError("demo", "connection failed"),
+        MCPTimeoutError("demo", "timed out"),
+        MCPProtocolError("demo", "invalid response"),
+        MCPToolUnavailableError("demo", "missing", ("demo_echo",)),
+        MCPToolCallError("demo", "bad arguments", input_schema={"type": "object"}),
+    ],
+)
+def test_mcp_errors_round_trip_through_pickle(error: MCPError) -> None:
+    """Process-pool callers can receive every typed error with its message and MCP-specific fields."""
+    restored = pickle.loads(pickle.dumps(error))  # noqa: S301 - trusted exception serialized by this test.
+    assert type(restored) is type(error)
+    assert restored.args == error.args
+    assert vars(restored) == vars(error)
 
 
 @pytest.mark.asyncio

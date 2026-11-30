@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 import weakref
-from dataclasses import dataclass
+from collections import OrderedDict
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from nio import AuthenticatedToDeviceEvent
@@ -28,6 +30,8 @@ from mindroom.matrix.olm_to_device import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
     import nio
 
 
@@ -48,6 +52,7 @@ _READ_ONLY_ACTIONS = frozenset(
         "request_status",
         "list_apps",
         "get_app_state",
+        "wait_for",
         "screenshot",
         "browser_observe",
         "list_folders",
@@ -87,6 +92,123 @@ def _actions_conflict(
     return not (in_flight_action in _READ_ONLY_ACTIONS and new_action in _READ_ONLY_ACTIONS)
 
 
+_DEFAULT_CAPABILITY_TTL_SECONDS = 300.0
+_MAX_CACHED_CAPABILITY_DEVICES = 256
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceCapabilities:
+    """Observed or inferred optimization capabilities for one paired desktop helper."""
+
+    observation_modes: frozenset[str] | None = None
+    max_settle_ms: int | None = None
+    unsupported_parameters: frozenset[str] = frozenset()
+    version: str | None = None
+    recorded_at: float = 0.0
+
+
+class DeviceCapabilitiesCache:
+    """Bounded per-device capability cache refreshed on status replies and skew rejections."""
+
+    def __init__(
+        self,
+        *,
+        ttl_seconds: float = _DEFAULT_CAPABILITY_TTL_SECONDS,
+        max_entries: int = _MAX_CACHED_CAPABILITY_DEVICES,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._ttl_seconds = ttl_seconds
+        self._max_entries = max_entries
+        self._clock = clock
+        self._entries: OrderedDict[PinnedMatrixDevice, DeviceCapabilities] = OrderedDict()
+
+    def get(self, target: PinnedMatrixDevice) -> DeviceCapabilities | None:
+        """Return non-expired capabilities for ``target``, or ``None`` when uncached/expired."""
+        entry = self._entries.get(target)
+        if entry is None:
+            return None
+        if self._clock() - entry.recorded_at > self._ttl_seconds:
+            self._entries.pop(target, None)
+            return None
+        self._entries.move_to_end(target)
+        return entry
+
+    def set(self, target: PinnedMatrixDevice, capabilities: DeviceCapabilities) -> DeviceCapabilities:
+        """Store ``capabilities`` for ``target`` with a fresh timestamp, evicting oldest on overflow."""
+        now = self._clock()
+        stamped = replace(capabilities, recorded_at=now)
+        if target not in self._entries:
+            for key in [k for k, v in self._entries.items() if now - v.recorded_at > self._ttl_seconds]:
+                self._entries.pop(key, None)
+            while len(self._entries) >= self._max_entries:
+                self._entries.popitem(last=False)
+        self._entries[target] = stamped
+        self._entries.move_to_end(target)
+        return stamped
+
+    def update_from_status(
+        self,
+        target: PinnedMatrixDevice,
+        status_result: Mapping[str, object],
+    ) -> DeviceCapabilities | None:
+        """Parse and cache helper capabilities from a successful ``status`` reply."""
+        bridge = status_result.get("bridge")
+        if not isinstance(bridge, dict):
+            return None
+        raw_modes = bridge.get("observation_modes")
+        raw_settle = bridge.get("max_settle_ms")
+        raw_version = bridge.get("version")
+        return self.set(
+            target,
+            DeviceCapabilities(
+                observation_modes=(
+                    frozenset(m for m in raw_modes if isinstance(m, str))
+                    if isinstance(raw_modes, list)
+                    else frozenset({"both"})
+                ),
+                max_settle_ms=(
+                    raw_settle
+                    if isinstance(raw_settle, int) and not isinstance(raw_settle, bool) and raw_settle >= 0
+                    else 0
+                ),
+                version=raw_version if isinstance(raw_version, str) and raw_version else None,
+            ),
+        )
+
+    def record_unsupported(
+        self,
+        target: PinnedMatrixDevice,
+        *,
+        observation_modes: frozenset[str] | None = None,
+        max_settle_ms: int | None = None,
+        unsupported_parameters: frozenset[str] | None = None,
+    ) -> DeviceCapabilities:
+        """Merge newly discovered optimization limits into ``target``'s cached capabilities."""
+        existing = self.get(target)
+        prev_modes = existing.observation_modes if existing is not None else None
+        prev_settle = existing.max_settle_ms if existing is not None else None
+        prev_unsupported = existing.unsupported_parameters if existing is not None else frozenset()
+        return self.set(
+            target,
+            DeviceCapabilities(
+                observation_modes=(
+                    prev_modes
+                    if observation_modes is None
+                    else (observation_modes if prev_modes is None else prev_modes & observation_modes)
+                ),
+                max_settle_ms=(
+                    prev_settle
+                    if max_settle_ms is None
+                    else (max_settle_ms if prev_settle is None else min(prev_settle, max_settle_ms))
+                ),
+                unsupported_parameters=(
+                    prev_unsupported if unsupported_parameters is None else prev_unsupported | unsupported_parameters
+                ),
+                version=existing.version if existing is not None else None,
+            ),
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class _PendingDesktopResponse:
     target: PinnedMatrixDevice
@@ -103,6 +225,7 @@ class DesktopResponseRouter:
         self._client_ref = weakref.ref(client)
         self._pending: dict[str, _PendingDesktopResponse] = {}
         self._send_locks: dict[PinnedMatrixDevice, asyncio.Lock] = {}
+        self.capabilities = DeviceCapabilitiesCache()
         client.add_to_device_callback(self.on_to_device_event, AuthenticatedToDeviceEvent)
 
     async def request(
@@ -152,7 +275,10 @@ class DesktopResponseRouter:
                             event_type=DESKTOP_COMMAND_EVENT_TYPE,
                             content=command.to_content(),
                         )
-                    return await future
+                    response = await future
+                    if command.action == "status" and response.ok:
+                        self.capabilities.update_from_status(target, response.result)
+                    return response
             except TimeoutError as exc:
                 msg = _timeout_message(command, timeout_seconds=timeout_seconds)
                 raise DesktopRequestError(msg, request_id=command.request_id) from exc
@@ -233,4 +359,10 @@ def desktop_response_router(client: nio.AsyncClient) -> DesktopResponseRouter:
         return router
 
 
-__all__ = ["DesktopRequestError", "DesktopResponseRouter", "desktop_response_router"]
+__all__ = [
+    "DesktopRequestError",
+    "DesktopResponseRouter",
+    "DeviceCapabilities",
+    "DeviceCapabilitiesCache",
+    "desktop_response_router",
+]

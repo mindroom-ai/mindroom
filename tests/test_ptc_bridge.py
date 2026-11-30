@@ -421,7 +421,7 @@ async def test_unavailable_raw_result_retains_registered_attachments(
         )
 
     async with _live_bridge(tmp_path, running_api, _toolkit("data", export_report)) as (owner, client):
-        owner.catalog.runtime_context = replace(owner.catalog.runtime_context, storage_path=tmp_path / "storage")
+        owner.catalog.authority = replace(owner.catalog.runtime_context, storage_path=tmp_path / "storage")
         async with owner._window("first"):
             route = await _submit(client, "export_report", window="first")
             receipt = await _receipt(client, route, window="first")

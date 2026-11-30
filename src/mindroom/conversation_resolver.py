@@ -430,6 +430,10 @@ class ConversationResolver:
             )
         return resolution.thread_id
 
+    async def projected_message_run_id(self, room_id: str, event_id: str) -> str | None:
+        """Read a logical message's current run ID from this principal's projection only."""
+        return await self.deps.conversation_reader.store.visible_ai_run_id(room_id=room_id, event_id=event_id)
+
     def _thread_membership_access(
         self,
         *,

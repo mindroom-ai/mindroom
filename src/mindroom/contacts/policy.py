@@ -8,6 +8,7 @@ Everything fails closed: a message that cannot be checked is never sent.
 from __future__ import annotations
 
 import re
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Literal
@@ -18,6 +19,8 @@ from mindroom.hooks import EVENT_CONTACT_BEFORE_SEND, ContactBeforeSendContext, 
 from mindroom.judgment.evaluator import create_judgment_evaluator
 from mindroom.judgment.state import JudgmentMessage, JudgmentQuestion, build_judgment_request
 from mindroom.matrix.conversation_reads import consecutive_agent_messages
+from mindroom.matrix.guarded_rooms import guarded_room
+from mindroom.tool_system.runtime_context import get_tool_runtime_context
 
 if TYPE_CHECKING:
     from mindroom.config.judgment import JudgmentConfig
@@ -126,6 +129,8 @@ async def check_contact_message(
             record,
             side,
             contacts.judgment,
+            room_id=room_id,
+            thread_id=thread_id,
             rules=rules or NO_CONTACT_RULES,
             text=final_text,
         )
@@ -209,6 +214,8 @@ async def _judge_refusal(
     side: SideName,
     judge: JudgmentConfig,
     *,
+    room_id: str,
+    thread_id: str | None,
     rules: str,
     text: str,
 ) -> tuple[Literal["revise", "deny"], str] | None:
@@ -224,11 +231,23 @@ async def _judge_refusal(
         config,
         runtime_paths,
         owner=f"{runtime_paths.storage_root}:{sender.id}",
-        question_id=_CONTACT_RULES_QUESTION_ID,
+        question_id=question.id,
     )
     if evaluate is None:
         return "deny", _UNCHECKED
-    result = await evaluate(request)
+    # A Matrix operation can target a contact from a different conversation, or outside a tool scope.
+    same_scope = context is get_tool_runtime_context() and (sender.id, room_id, thread_id) == (
+        context.agent_name,
+        context.room_id,
+        context.resolved_thread_id,
+    )
+    with (
+        guarded_room(room_id),
+        nullcontext()
+        if same_scope
+        else context.judgment_observation(agent_name=sender.id, target=(room_id, thread_id)),
+    ):
+        result = await evaluate(request)
     if result.failure is not None or result.decision is None:
         return "deny", _UNCHECKED
     if result.decision:

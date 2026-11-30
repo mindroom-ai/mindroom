@@ -4,8 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.egress_broker.env import EGRESS_TOOL_NAME
-from mindroom.runtime_env_policy import EGRESS_BROKER_ENV_BY_KEY
+from mindroom.egress_broker.env import EGRESS_TOOL_NAME, egress_broker_serves_workers
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.plugins import config_plugins
@@ -70,7 +69,7 @@ def _uses_broker(agent_tools: AgentTools, runtime_paths: RuntimePaths) -> bool:
 
     The default broker, without a port, has no worker-facing URL, so only a `shell` in the primary uses it.
     """
-    if not runtime_paths.env_value(EGRESS_BROKER_ENV_BY_KEY["port"], default="").strip():
+    if not egress_broker_serves_workers(runtime_paths):
         return _primary_shell_uses_broker(agent_tools, runtime_paths)
     return EGRESS_TOOL_NAME in agent_tools.tool_names and "shell" in agent_tools.tool_names
 

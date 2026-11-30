@@ -2,10 +2,10 @@
 
 Outermost first: the conversation's held system prompt, portable deferred tool search, media fallback, remote media
 downloads, the malformed tool-call guidance retry, stream retry with the idle limit, the safeguard refusal, and request
-logging. Each attempt the adapter sends is therefore logged, a refused one included; a URL that cannot be downloaded
-fails inside the media fallback, which sends its note instead; retries never resend media a route rejected or download
-media again, since the guidance retry resends the request the downloads produced; and every attempt of a request
-sends the system prompt its conversation held when the request began.
+logging. Stages close their inner streams so request logging sees each dispatch end even on early close or cancellation.
+Refused attempts are logged too. A URL that cannot be downloaded fails inside the media fallback, which sends its
+note instead. Retries never resend media a route rejected or download media again, since the guidance retry resends
+the request the downloads produced. Every attempt sends the system prompt its conversation held when the request began.
 """
 
 from __future__ import annotations

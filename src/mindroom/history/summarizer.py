@@ -29,15 +29,16 @@ from mindroom.timing import timed
 from mindroom.token_counting.counts import count
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Callable, Sequence
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.history.summary_call import SummaryUsageRecorder
     from mindroom.history.summary_fork import SummaryFork
     from mindroom.history.types import HistoryScope, ResolvedHistoryExecutionPlan, ResolvedHistorySettings
     from mindroom.llm.provider import ModelIdentity, ModelProvider
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.llm.usage import MessageMetrics
+    from mindroom.llm.usage import MessageMetrics, ProviderCall
 
 logger = get_logger(__name__)
 
@@ -71,7 +72,7 @@ class Summarizer:
     history_settings: ResolvedHistorySettings
     session_id: str
     scope: HistoryScope
-    on_usage: Callable[[ModelIdentity, MessageMetrics], Awaitable[None]] | None
+    on_usage: SummaryUsageRecorder | None
 
 
 @dataclass
@@ -133,7 +134,7 @@ def load_summarizer(
     runtime_paths: RuntimePaths,
     session_id: str,
     scope: HistoryScope,
-    on_usage: Callable[[ModelIdentity, MessageMetrics], Awaitable[None]] | None,
+    on_usage: SummaryUsageRecorder | None,
 ) -> Summarizer:
     """Load the summary model and, when distinct and loadable, its safeguard fallback."""
     plan = execution_plan
@@ -244,10 +245,16 @@ async def _try_fork_summary(
     reported_usage: list[MessageMetrics] = []
     started = asyncio.get_running_loop().time()
 
-    async def on_usage(identity: ModelIdentity, usage: MessageMetrics) -> None:
-        reported_usage.append(usage)
+    async def on_usage(
+        identity: ModelIdentity,
+        usage: MessageMetrics,
+        *,
+        provider_calls: tuple[ProviderCall, ...] = (),
+    ) -> None:
+        if usage.reported:
+            reported_usage.append(usage)
         if summarizer.on_usage is not None:
-            await summarizer.on_usage(identity, usage)
+            await summarizer.on_usage(identity, usage, provider_calls=provider_calls)
 
     def log_outcome(event: str, *, info: bool = False, **extra: object) -> None:
         tok = reported_usage[-1].tokens if reported_usage else None

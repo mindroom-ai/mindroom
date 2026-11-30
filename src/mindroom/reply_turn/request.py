@@ -276,4 +276,5 @@ class PreparedResponseRuntime:
     show_tool_calls: bool
     tool_context: ToolRuntimeContext
     participation: ParticipationGate | None = None
+    budget_fallback_from: str | None = None
     skill_review_capture: SkillReviewCapture | None = None

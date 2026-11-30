@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from mindroom.ai_run_metadata import prior_usage_by_run
 from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.cancellation import request_task_cancel
@@ -17,7 +18,7 @@ from mindroom.config.main import Config
 from mindroom.config.participation import ParticipationConfig
 from mindroom.event_journal import DepartureSource
 from mindroom.event_journal.approval_signals import EndedApproval
-from mindroom.final_delivery import AwaitingApproval, Cancelled, Completed, FinalDeliveryOutcome, Owed
+from mindroom.final_delivery import AwaitingApproval, Cancelled, Completed, FinalDeliveryOutcome, Owed, TurnEnd
 from mindroom.hooks import (
     BUILTIN_EVENT_NAMES,
     EVENT_MESSAGE_AFTER_RESPONSE,
@@ -34,25 +35,29 @@ from mindroom.hooks import (
     validate_event_name,
 )
 from mindroom.llm.provider import TextDelta
+from mindroom.llm.runs import provider_calls_from_dicts
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.plugin_api import TurnOutcome
 from mindroom.post_response_effects import ResponseOutcome
 from mindroom.reply_lifecycle import ReplyState
 from mindroom.response_turn import CompletedApprovalRun
+from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from tests.approval_continuation_helpers import approval_continuation, dispatch_approval
 from tests.bot_helpers import _hook_plugin
 from tests.conftest import (
     SETTLE_TIMEOUT_SECONDS,
     bind_runtime_paths,
+    install_model_providers,
     patch_response_runner_module,
     publish_hook_plugin,
     runtime_paths_for,
     test_runtime_paths,
     unwrap_extracted_collaborator,
 )
-from tests.fakes.scripted_model import Await, ScriptStep, answer, calls, tool_call
+from tests.fakes.scripted_model import Await, ScriptStep, answer, calls, tool_call, usage
 from tests.journal_membership_helpers import admit_room_membership
+from tests.providers.golden_support import pipeline_provider
 from tests.response_runner_helpers import _noop_typing, _plain_request, _target
 from tests.test_cancelled_response_hook import _lifecycle_with, _no_effects, _response_hook_service
 from tests.test_reply_endings_characterization import (  # noqa: F401 - echo_tool is a pytest fixture
@@ -78,6 +83,7 @@ from tests.test_reply_records_approvals import (
     _run_approval_wakes,
 )
 from tests.test_reply_records_turns import _model_stream, _stop
+from tests.usage_helpers import usage_rows
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -94,13 +100,20 @@ _TURN_EVENTS = (EVENT_TURN_STARTED, EVENT_TURN_PAUSED, EVENT_TURN_RESUMED, EVENT
 type _Seen = list[tuple[str, str | None, str | None]]
 
 
-def _recorders(seen: _Seen, events: tuple[str, ...] = _TURN_EVENTS) -> list[object]:
+def _recorders(
+    seen: _Seen,
+    events: tuple[str, ...] = _TURN_EVENTS,
+    *,
+    contexts: list[TurnLifecycleContext] | None = None,
+) -> list[object]:
     """Return one hook per event that records the event, its turn ID, and the outcome a turn event carries."""
 
     def recorder(event_name: str) -> object:
         @hook(event_name, name=f"record_{event_name.replace(':', '_')}")
         async def record(ctx: HookContext) -> None:
             outcome = ctx.outcome if isinstance(ctx, TurnLifecycleContext) else None
+            if contexts is not None and isinstance(ctx, TurnLifecycleContext):
+                contexts.append(ctx)
             seen.append((ctx.event_name, ctx.turn_id, outcome))
 
         return record
@@ -441,16 +454,48 @@ async def test_a_stop_during_a_resume_ends_the_turn_cancelled_once(tmp_path: Pat
     ]
 
 
-async def test_a_stop_on_a_paused_reply_ends_its_turn_cancelled(tmp_path: Path) -> None:
-    """A paused turn whose approval a Stop settles without resuming ends cancelled, under its own turn ID."""
+@pytest.mark.usefixtures("echo_tool")
+async def test_a_stop_on_a_paused_reply_ends_its_turn_cancelled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Stop before resume reports both the paused run and its usage-only empty retry."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        tools=[_ECHO_TOOL],
+        scripts={"default": [answer("", usage(3, 0)), calls(tool_call("echo", "waiting", text="hi"))]},
+    )
+    install_model_providers(monkeypatch, {"default": pipeline_provider(turn.models["default"])})
+    _require_echo_approval(turn)
     seen: _Seen = []
-    async with _approval_turns(tmp_path, seen, requires_human=True) as bot:
-        request = _plain_request(_target())
-        await _respond(bot, request=request)
-        with _journal_wakes(bot) as wakes:
-            assert await asyncio.wait_for(await _stop(bot, "$sent1", 5), timeout=5)
-        await _run_approval_wakes(bot, wakes)
+    contexts: list[TurnLifecycleContext] = []
+    _publish_hooks(turn.bot, _recorders(seen, contexts=contexts))
+    unfollow = turn.bot._journal_store.approval_signals.follow_ended_approvals(turn.bot.end_paused_turn)
+    request = _plain_request(_target())
+    try:
+        await turn.runner.generate_response(request)
+        [persisted] = turn.agent_runs()
+        [pre_pause] = persisted.provider_calls
+        [spent_id] = prior_usage_by_run(persisted.metadata)
+        storage = create_session_storage("general", turn.bot.config, turn.bot.runtime_paths, execution_identity=None)
+        [snapshot] = usage_rows(storage, spent_id)
+        [earlier] = provider_calls_from_dicts(snapshot["provider_calls"]) or ()
+        with _journal_wakes(turn.bot) as wakes:
+            assert await _stop_turn(turn)
+        await _run_approval_wakes(turn.bot, wakes)
+        assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=turn.bot._runtime_view)
+    finally:
+        unfollow()
+        await shutdown_approval_runtime()
 
+    _, paused, ended = contexts
+    assert pre_pause.outcome == "completed"
+    assert paused.run is None
+    assert ended.run is not None
+    assert ended.run.run_id == pre_pause.run_id == persisted.run_id
+    assert ended.run.provider_calls == (earlier, pre_pause)
     assert seen == [
         (EVENT_TURN_STARTED, request.turn_id, None),
         (EVENT_TURN_PAUSED, request.turn_id, None),
@@ -504,7 +549,7 @@ async def test_an_approval_ends_its_turn_as_its_reply_ended_unless_a_completed_r
         runner = unwrap_extracted_collaborator(bot._response_runner)
         continuation = approval_continuation(turn_id="turn-1")
         if settled is not None:
-            runner.locked._turn_ends["turn-1"] = settled
+            runner.locked._turn_ends["turn-1"] = TurnEnd(settled)
         await runner.approvals.end_paused_turn(EndedApproval(continuation, reply_state))
 
     assert seen == [(EVENT_TURN_ENDED, "turn-1", outcome)]
@@ -730,11 +775,11 @@ async def test_a_hook_scoped_to_agents_or_rooms_sees_only_their_turns(tmp_path: 
     assert seen == ["this_agent", "this_room"]
 
 
-async def _no_approval(_end: TurnOutcome) -> bool:
+async def _no_approval(_end: TurnEnd) -> bool:
     return False
 
 
-async def _an_approval(_end: TurnOutcome) -> bool:
+async def _an_approval(_end: TurnEnd) -> bool:
     return True
 
 

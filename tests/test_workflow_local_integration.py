@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
-import sys
 from contextlib import closing
 from functools import partial
 from typing import TYPE_CHECKING
@@ -27,6 +26,7 @@ from mindroom.script_runs.manager import ScriptRunManager, ScriptRunManagerError
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptRunState
 from mindroom.script_runs.reasons import MAX_RUNTIME_EXCEEDED, RUNTIME_RESTARTED
 from mindroom.script_runs.worker_client import ScriptWorkerClient
+from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, bound_worker_launch_config
@@ -41,7 +41,10 @@ if TYPE_CHECKING:
 
     from mindroom.tool_jobs.runtime import BackgroundJob
 
-pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Local workflow runs are Linux only.")
+pytestmark = pytest.mark.skipif(
+    not background_script_supervision_supported(),
+    reason="Local workflow runs require process supervision.",
+)
 
 _SCRIPT = """\
 from mindroom.workflow import log, shell, tool

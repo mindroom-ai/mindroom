@@ -132,6 +132,7 @@ def _decode_choice(root: object, question_id: str) -> WireAnswer[WireChoice]:
 
 
 OPENAI_DECISIONS = JudgmentWire(
+    provider="openai_decisions",
     endpoint=_ENDPOINT,
     encode=_encode,
     decode_probabilities=_decode_probabilities,

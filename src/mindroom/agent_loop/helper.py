@@ -17,7 +17,7 @@ from pydantic import BaseModel
 from mindroom.agent_loop.prompt import join_sections
 from mindroom.agent_loop.structured import output_format_prompt, parse_structured, structured_answer_text
 from mindroom.llm.messages import Message, ModelProvenance
-from mindroom.llm.provider import ModelRequest, RequestOverrides, complete, count_turn_usage
+from mindroom.llm.provider import ModelRequest, ProviderCallSink, RequestOverrides, complete, count_turn_usage
 from mindroom.llm.usage import HelperUsage, RequestUsage, RunMetrics
 from mindroom.logging_config import get_logger
 
@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from mindroom.llm.provider import ModelProvider
+    from mindroom.llm.usage import ProviderCall
 
 logger = get_logger(__name__)
 
@@ -61,6 +62,8 @@ async def complete_prompt[T: BaseModel](
     """
     system = join_sections((*instructions, output_format_prompt(provider.capabilities, schema)))
     messages = (*([Message(role="system", content=system)] if system else []), Message(role="user", content=prompt))
+    usage_id = run_id or str(uuid4())
+    provider_calls: list[ProviderCall] = []
     started = perf_counter()
     turn = await complete(
         provider,
@@ -68,6 +71,7 @@ async def complete_prompt[T: BaseModel](
             messages=messages,
             output_schema=schema,
             overrides=overrides,
+            provider_call_sink=ProviderCallSink(record=provider_calls.append, run_id=usage_id),
         ),
     )
     reply = turn.message
@@ -87,11 +91,12 @@ async def complete_prompt[T: BaseModel](
         )
         requests = (RequestUsage(created_at=reply.created_at, metrics=turn.usage, model=answering_provenance),)
     usage = HelperUsage(
-        run_id=run_id or str(uuid4()),
+        run_id=usage_id,
         model=answered.id,
         provider=answered.provider,
         metrics=metrics,
         requests=requests,
+        provider_calls=tuple(provider_calls),
     )
     return HelperResult(content=text if parsed is None else parsed, usage=usage)
 

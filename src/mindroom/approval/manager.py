@@ -13,8 +13,11 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, cast
 from weakref import WeakValueDictionary
 
+from yaml import YAMLError
+
 from mindroom.approval.events import card_approvable
 from mindroom.constants import ROUTER_AGENT_NAME
+from mindroom.contacts.parties import party_name, resolve_target
 from mindroom.entity_resolution import owner_matrix_id
 from mindroom.event_journal import (
     SCHEDULED_APPROVAL_WINDOW_NS,
@@ -34,6 +37,7 @@ from mindroom.event_journal import (
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker
 from mindroom.logging_config import get_logger
+from mindroom.matrix_identifiers import is_concrete_matrix_user_id
 from mindroom.redaction import nests_beyond_redaction_depth, redact_sensitive_data, truncate_review_text
 from mindroom.tool_approval_grants import (
     AUTO_APPROVE_OPTIONS,
@@ -52,6 +56,7 @@ if TYPE_CHECKING:
     from mindroom.approval.recovery import ApprovalRecovery
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
     from mindroom.approval.transport import ApprovalMatrixTransport
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal import (
         ApprovalDeliveryView,
@@ -191,6 +196,29 @@ def _build_event_arguments(arguments: dict[str, Any]) -> _EventArguments:
     return _EventArguments(preview=_build_event_arguments_preview(arguments, placeholders), full=full)
 
 
+def _contact_argument_labels(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    raw: dict[str, Any],
+    preview: dict[str, Any],
+) -> dict[str, str] | None:
+    """Label a contacts request only when its exact target is visible in the preview."""
+    target = raw.get("target")
+    if raw.get("action") != "request" or not isinstance(target, str) or target != preview.get("target"):
+        return None
+    try:
+        party = resolve_target(config, runtime_paths, target)
+    except (OSError, ValueError, YAMLError):
+        return None
+    name = party_name(config, party).strip()
+    if not name.isprintable() or name in ("", party.id, target) or is_concrete_matrix_user_id(name):
+        return None
+    # Unlike argument text, a display name need not preserve credential assignments or URLs with secrets.
+    if sanitize_failure_text(name) != name or sanitize_failure_value(name, token_placeholders={}) != name:
+        return None
+    return {"target": name}
+
+
 @dataclass(frozen=True, slots=True)
 class _ApprovalStartupSweep:
     """What one generic recovery pass settled and still owes."""
@@ -224,6 +252,7 @@ class ApprovalManager:
     transport: ApprovalMatrixTransport
     cards: ApprovalDeliveryView | None = None
     recovery: ApprovalRecovery | None = None
+    config_getter: Callable[[], Config] | None = None
     _resolving_card_event_ids: set[str] = field(default_factory=set, init=False, repr=False)
     _live_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _deadline_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
@@ -261,12 +290,14 @@ class ApprovalManager:
         thread_id: str | None,
         grant_operation: ApprovalOperation | None,
         explicit_confirmation: bool = False,
+        toolkit_name: str | None = None,
     ) -> ApprovalCardReservation | None:
         """Prepare the frozen card payload of one paused-reply call without creating delivery debt."""
         return await self._prepare_approval_card(
             approval_id=approval_id,
             tool_call_id=tool_call_id,
             tool_name=tool_name,
+            toolkit_name=toolkit_name,
             raw_arguments=arguments,
             agent_name=agent_name,
             sender_entity=entity_name,
@@ -337,6 +368,7 @@ class ApprovalManager:
             approval_id=delivery_id,
             tool_call_id=origin.call_id,
             tool_name=tool_name,
+            toolkit_name=origin.toolkit_name,
             raw_arguments=arguments,
             agent_name=agent_name,
             sender_entity=entity_name or agent_name,
@@ -444,6 +476,7 @@ class ApprovalManager:
             approval_id=delivery_id,
             tool_call_id=binding.task_id,
             tool_name=binding.tool_name,
+            toolkit_name=binding.toolkit_name,
             raw_arguments=json.loads(binding.arguments_json),
             agent_name=binding.agent_name,
             sender_entity=binding.agent_name,
@@ -493,6 +526,7 @@ class ApprovalManager:
             approval_id=delivery_id,
             tool_call_id=call.task_id,
             tool_name=call.tool_name,
+            toolkit_name=call.toolkit_name,
             raw_arguments=json.loads(arguments_json),
             agent_name=call.agent_name,
             sender_entity=call.agent_name,
@@ -545,6 +579,7 @@ class ApprovalManager:
         approval_id: str,
         tool_call_id: str,
         tool_name: str,
+        toolkit_name: str | None,
         raw_arguments: dict[str, Any],
         agent_name: str | None,
         sender_entity: str,
@@ -584,6 +619,11 @@ class ApprovalManager:
         content.update(target_fields)
         if grant_operation is None:
             content.pop("approval_scope", None)
+        if (toolkit_name, tool_name) == ("contacts", "contacts_write") and self.config_getter is not None:
+            preview = event_arguments.preview
+            labels = _contact_argument_labels(self.config_getter(), self.runtime_paths, raw_arguments, preview)
+            if labels is not None:
+                content["argument_labels"] = labels
         prepared = await self.transport.prepare_approval_event(room_id, thread_id, content, sender_entity)
         # A reload can remove the sender's bot while the card is prepared; a card without a sender is a legacy router's.
         sender_principal_id = self.transport.responder_principal_id(sender_entity)
@@ -1290,6 +1330,7 @@ def initialize_approval_store(
     transport: ApprovalMatrixTransport,
     cards: ApprovalDeliveryView | None,
     recovery: ApprovalRecovery | None,
+    config_getter: Callable[[], Config] | None = None,
 ) -> ApprovalManager:
     """Initialize the module-level approval domain for one runtime context, or rebind it after a reload.
 
@@ -1298,6 +1339,8 @@ def initialize_approval_store(
     global _MANAGER
     if _MANAGER is not None and _MANAGER.runtime_paths.storage_root == runtime_paths.storage_root:
         _MANAGER.transport = transport
+        if config_getter is not None:
+            _MANAGER.config_getter = config_getter
         if cards is not None:
             _MANAGER.cards = cards
         if recovery is not None:
@@ -1307,7 +1350,7 @@ def initialize_approval_store(
     if _MANAGER is not None and _MANAGER._has_live_work():
         msg = "Cannot reinitialize approval store while a decision is committing"
         raise RuntimeError(msg)
-    _MANAGER = ApprovalManager(runtime_paths, transport=transport, cards=cards, recovery=recovery)
+    _MANAGER = ApprovalManager(runtime_paths, transport, cards=cards, recovery=recovery, config_getter=config_getter)
     return _MANAGER
 
 
