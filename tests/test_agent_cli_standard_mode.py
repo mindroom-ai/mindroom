@@ -9,7 +9,7 @@ import re
 import weakref
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import pytest
 
@@ -65,10 +65,10 @@ def _helper_runtime(
     return runtime
 
 
-async def _respond(runtime: ToolRuntimeContext) -> str:
+async def _respond(runtime: ToolRuntimeContext, *, agent_mode: Literal["standard", "minimal"] = "standard") -> str:
     turn = replace(
         _turn_context(),
-        agent_mode="standard",
+        agent_mode=agent_mode,
         run_id=None,
         prompt="Add two and three",
         execution_identity=runtime.execution_identity,
@@ -434,17 +434,24 @@ def test_cli_shell_agent_needs_a_matrix_response_turn_and_the_running_api(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cancel", [False, True], ids=["finished", "parent-cancelled"])
+@pytest.mark.parametrize(
+    ("parent_mode", "cancel"),
+    [("standard", False), ("standard", True), ("minimal", False)],
+    ids=["standard-parent", "parent-cancelled", "minimal-parent"],
+)
 async def test_subagent_shell_gets_its_own_cli_and_closes_with_its_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+    parent_mode: Literal["standard", "minimal"],
     *,
     cancel: bool,
 ) -> None:
     """The child calls a tool under its own grant, which cannot outlive the parent."""
-    runtime = _helper_runtime(tmp_path, running_api)
-    runtime = replace(runtime, orchestrator=SimpleNamespace(agent_cli_registry=running_api, budgets=None))
+    runtime = replace(
+        _helper_runtime(tmp_path, running_api),
+        orchestrator=SimpleNamespace(agent_cli_registry=running_api, budgets=None),
+    )
     runtime.config.agents["helper"].delegate_to = ["code"]
     runtime.config.agents["code"] = AgentConfig(display_name="Code", tools=["shell", "calculator"])
     with_responder_access(runtime.config, "code", users=[runtime.requester_id])
@@ -475,12 +482,19 @@ async def test_subagent_shell_gets_its_own_cli_and_closes_with_its_run(
     monkeypatch.setattr(toolkit_builder, "get_tool_by_name", build)
     command = _call_and_wait("00000000-0000-4000-8000-000000000020", "calculator", "lookup", {})
     child = ScriptedProvider(steps=[[("run_shell_command", {"args": command})], "child done"])
-    parent = ScriptedProvider(steps=[[("run_subagent", {"agent_name": "code", "task": "work"})], "parent done"])
+    delegation = {"agent_name": "code", "task": "work", "title": "Read child report"}
+    parent_call = ("run_subagent", delegation)
+    if parent_mode == "minimal":
+        parent_call = (
+            "bash",
+            {"command": _call_and_wait("00000000-0000-4000-8000-000000000021", "delegate", "run_subagent", delegation)},
+        )
+    parent = ScriptedProvider(steps=[[parent_call], "parent done"])
     ScriptedAgents({"helper": parent, "code": child}).install(monkeypatch)
 
     async with asyncio.timeout(20):
         if cancel:
-            task = asyncio.create_task(_respond(runtime))
+            task = asyncio.create_task(_respond(runtime, agent_mode=parent_mode))
             try:
                 await running.wait()
             finally:
@@ -488,7 +502,9 @@ async def test_subagent_shell_gets_its_own_cli_and_closes_with_its_run(
                 with pytest.raises(asyncio.CancelledError):
                     await task
         else:
-            assert "parent done" in await _respond(runtime)
+            assert "parent done" in await _respond(runtime, agent_mode=parent_mode)
+            parent_result = _tool_output(parent)
+            assert "child done" in parent_result, parent_result
             assert "from the child" in _tool_output(child)
     assert STANDARD_CLI_NOTE in str(child.requests[0].messages)
     assert stopped.is_set()

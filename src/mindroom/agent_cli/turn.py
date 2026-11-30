@@ -17,7 +17,12 @@ from mindroom.agent_cli.checkpoint import BatchCheckpoint
 from mindroom.agent_cli.delegation import advance_cli_delegation, approval_calls_for_cli_pause
 from mindroom.agent_cli.events import emit_cli_run_event, emit_cli_tool_event
 from mindroom.agent_cli.json_io import MAX_ENVELOPE_BYTES, MAX_RAW_RESULT_BYTES, canonical_json, read_json
-from mindroom.agent_cli.projection import project_cli_result, register_cli_media, schema_context_document
+from mindroom.agent_cli.projection import (
+    project_cli_result,
+    project_tool_search,
+    register_cli_media,
+    schema_context_document,
+)
 from mindroom.agent_cli.protocol import (
     ContextListOperation,
     ContextReadOperation,
@@ -48,6 +53,7 @@ from mindroom.tool_system.agent_tool_calls import (
     AgentToolCallMedia,
     AgentToolCallStep,
     AgentToolCallWaiting,
+    cli_dispatch_scope,
     execute_agent_shell_call,
     execute_agent_tool_call,
     structured_result_preview,
@@ -81,7 +87,6 @@ if TYPE_CHECKING:
 # The catalog separately refuses calls past the agent's per-turn tool-call budget.
 _MAX_CALL_RECEIPTS = 1024
 _MAX_TURN_RAW_RESULT_BYTES = 32 * 1024 * 1024
-_MAX_SEARCH_BYTES = 16 * 1024
 _MAX_ACTIVE_OPERATIONS = 64
 _MAX_LONG_POLL_SECONDS = 25.0
 _MAX_LONG_POLL_WAITERS = 64
@@ -160,27 +165,6 @@ def _page(items: list[dict[str, object]], cursor: str | None, limit: int) -> dic
         selected.append(item)
     end = offset + len(selected)
     return {"items": selected, "next_cursor": str(end) if end < len(items) else None}
-
-
-def _search_page(items: list[dict[str, object]]) -> dict[str, object]:
-    size = len(canonical_json({"items": []}))
-    truncation_bytes = len(canonical_json({"items": [], "truncated": True})) - size
-    fitting = 0
-    for index, item in enumerate(items):
-        try:
-            size += len(canonical_json(item).encode()) + bool(index)  # Comma between items.
-        except ValueError:
-            break  # This item alone exceeds a whole wire envelope.
-        if size > _MAX_SEARCH_BYTES:
-            break
-        if size + truncation_bytes <= _MAX_SEARCH_BYTES:
-            fitting = index + 1
-    else:
-        return {"items": items}
-    if not fitting:
-        msg = "Tool search exceeds 16 KiB; narrow the query"
-        raise CliOperationError(msg)
-    return {"items": items[:fitting], "truncated": True}
 
 
 def _with_media(content: object, media_results: list[ToolValue]) -> ToolValue:
@@ -326,10 +310,7 @@ class LiveTurnTools(TurnToolBridge):
         if isinstance(operation, ToolListOperation):
             return _page(self.catalog.metadata(), operation.cursor, operation.limit)
         if isinstance(operation, ToolSearchOperation):
-            metadata = self.catalog.metadata()
-            if operation.toolkit:
-                metadata = [item for item in metadata if item["toolkit"] == operation.toolkit]
-            return _search_page(search_tool_metadata(metadata, operation.query, operation.limit))
+            return self._search(operation)
         if isinstance(operation, ContextListOperation):
             return _page(
                 [{"name": key, "length": len(value)} for key, value in self._context.items()],
@@ -356,6 +337,16 @@ class LiveTurnTools(TurnToolBridge):
             future = asyncio.get_running_loop().create_future()
             self._admit(_Queued(operation, future), window)
         return await future
+
+    def _search(self, operation: ToolSearchOperation) -> dict[str, object]:
+        metadata = self.catalog.metadata()
+        if operation.toolkit:
+            metadata = [item for item in metadata if item["toolkit"] == operation.toolkit]
+        page = project_tool_search(search_tool_metadata(metadata, operation.query, operation.limit))
+        if page is None:
+            msg = "Tool search exceeds 16 KiB; narrow the query"
+            raise CliOperationError(msg)
+        return page
 
     def _submit_call(self, operation: ToolCallOperation, window: str | None) -> _Call:
         """Rejoin the existing call for a repeated call ID, or admit a new call."""
@@ -1047,8 +1038,8 @@ class LiveTurnTools(TurnToolBridge):
                 if not started:
                     started = True
                     yield AgentToolCallStep("started", binding.key, requirement.tool_execution.call)
-                # The child's worker progress and refusals belong to its own calls, not to this call's receipt.
-                with call_progress_sink_scope(None):
+                # The child owns its response and native shell windows, not the parent's dispatch and progress.
+                with cli_dispatch_scope(active=False), call_progress_sink_scope(None):
                     result = await advance_cli_delegation(
                         binding,
                         requirement,

@@ -48,14 +48,14 @@ def bind_agent_cli_registry(app: FastAPI, registry: TurnToolRegistry | None) -> 
     state.agent_cli_registry = registry
 
 
-def _owner(request: Request) -> CliOperationOwner:
+def _owner(request: Request, *, failure_status: int = 401) -> CliOperationOwner:
     registry = ensure_app_state(request.app).agent_cli_registry
     try:
         if registry is not None:
             return registry.resolve(request.headers.get("authorization"), now_ns=time.time_ns())
     except CliAuthenticationError:
         pass
-    raise HTTPException(status_code=401, detail="Agent CLI authority is unavailable")
+    raise HTTPException(status_code=failure_status, detail="Agent CLI authority is unavailable")
 
 
 def _response(payload: dict[str, object]) -> Response:
@@ -82,14 +82,17 @@ async def submit_operation(request: Request) -> Response:
     """Authenticate before streaming/parsing any untrusted discriminated body."""
     owner = _owner(request)
     body = await _bounded_body(request)
+    waits = False
     try:
         operation = parse_operation(read_json(body))
+        waits = operation.operation == "tools.call" and not operation.stream and bool(operation.wait)
         result = await owner.operation(operation, window=request.headers.get(AGENT_CLI_WINDOW_HEADER))
-        if operation.operation == "tools.call" and operation.wait:
-            return _waited_response(request, result)
+        if waits:
+            # The grant can expire during the wait. Hide the receipt without claiming the call never ran.
+            _owner(request, failure_status=503)
         return _response(result)
     except CliAuthenticationError:
-        raise HTTPException(status_code=401, detail="Agent CLI authority is unavailable") from None
+        raise HTTPException(status_code=503 if waits else 401, detail="Agent CLI authority is unavailable") from None
     except (CliCallConflictError, CliBashWindowRequiredError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
     except CliOperationError as exc:

@@ -116,6 +116,9 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     read.add_argument("name")
     read.add_argument("--offset", type=int, default=0)
     read.add_argument("--limit", type=int, default=8000)
+    media = groups.add_parser("media", help="emit ID [ID ...] (attach deferred media to this shell result)")
+    emit = media.add_subparsers(dest="action", required=True).add_parser("emit")
+    emit.add_argument("attachment_ids", nargs="+", metavar="ID")
     _add_workers_run(groups)
     groups.add_parser(
         "python",
@@ -758,6 +761,22 @@ def _run_inline_python(argv: list[str]) -> int:
     return run_python(argv)
 
 
+def _live_operation(args: argparse.Namespace, remember_call_id: Callable[[str], None]) -> dict[str, object]:
+    """Use the live turn's CLI grant, preserving known call IDs in errors from receipt reads and submits."""
+    if args.group == "calls":
+        call_id = str(args.call_id)
+        remember_call_id(call_id)
+        client = AgentCliClient()
+        return _wait(client, call_id, None, args.timeout) if args.action == "wait" else client.receipt(call_id)
+    if args.group == "media":
+        return AgentCliClient().emit_media(args.attachment_ids)
+    payload = {key: value for key, value in vars(args).items() if key not in _LOCAL_ARGUMENTS and value is not None}
+    payload["operation"] = f"{args.group}.{args.action}"
+    if args.action == "call":
+        return _submit_tool_call(args, payload, remember_call_id)
+    return AgentCliClient().operation(payload)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run a local command or print one bounded JSON envelope for a gateway operation."""
     argv = sys.argv[1:] if argv is None else argv
@@ -783,19 +802,7 @@ def main(argv: list[str] | None = None) -> int:
             # The gateway bounded the outcome already; its receipt may still pass the CLI's 64 KiB wire limit.
             print(json.dumps(result, allow_nan=False, ensure_ascii=False, separators=(",", ":"), sort_keys=True))
             return _exit_code(result)
-        if args.group == "calls":
-            call_id = str(args.call_id)
-            client = AgentCliClient()
-            result = _wait(client, call_id, None, args.timeout) if args.action == "wait" else client.receipt(call_id)
-        else:
-            payload = {
-                key: value for key, value in vars(args).items() if key not in _LOCAL_ARGUMENTS and value is not None
-            }
-            payload["operation"] = f"{args.group}.{args.action}"
-            if args.action == "call":
-                result = _submit_tool_call(args, payload, remember_call_id)
-            else:
-                result = AgentCliClient().operation(payload)
+        result = _live_operation(args, remember_call_id)
         print(canonical_json(result))
         return _exit_code(result)
     except (AgentCliUnavailableError, ValueError, OSError) as exc:

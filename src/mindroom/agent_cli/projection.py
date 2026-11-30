@@ -9,9 +9,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from mindroom.agent_cli.json_io import canonical_json
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.attachments.storage import register_local_attachment
-from mindroom.llm.media import Audio, File, Image, Video
+from mindroom.llm.media import Audio, File, Image, Video, named_by_resource
 from mindroom.tool_system.output_files import (
     ToolOutputFileRequest,
     finalize_tool_output_file,
@@ -102,6 +103,25 @@ def _bound_saved_preview(result: object) -> object:
     return result
 
 
+def project_tool_search(items: list[dict[str, object]]) -> dict[str, object] | None:
+    """Keep the largest ranked prefix that fits the wire budget, or None if no item can fit."""
+    size = len(canonical_json({"items": []}))
+    truncation_bytes = len(canonical_json({"items": [], "truncated": True})) - size
+    fitting = 0
+    for index, item in enumerate(items):
+        try:
+            size += len(canonical_json(item).encode()) + bool(index)  # Comma between items.
+        except ValueError:
+            break  # This item alone exceeds a whole wire envelope.
+        if size > _INLINE_BUDGET:
+            break
+        if size + truncation_bytes <= _INLINE_BUDGET:
+            fitting = index + 1
+    else:
+        return {"items": items}
+    return {"items": items[:fitting], "truncated": True} if fitting else None
+
+
 def register_cli_media(
     response: ToolValue,
     *,
@@ -113,12 +133,18 @@ def register_cli_media(
     """Retain scoped local references while leaving the call's media objects intact."""
     references: list[dict[str, object]] = []
     for kind, item in response.media():
-        reference = media_reference(kind, item)
+        # Inferred names and types must survive replacing the source with an opaque retained path.
+        medium = (
+            named_by_resource(item, Path(item.filepath).name)
+            if deferred is not None and item.filepath is not None
+            else item
+        )
+        reference = media_reference(kind, medium)
         retained = None
-        if not item.url:
+        if not medium.url:
             retained = _register_local_media(
                 reference,
-                item,
+                medium,
                 kind=kind,
                 context=context,
                 policy=policy,
@@ -126,15 +152,14 @@ def register_cli_media(
             )
         if deferred is not None:
             # Promotion may happen after the shell has overwritten or removed the original file.
-            medium = (
-                replace(item, filepath=str(retained)) if retained is not None and item.filepath is not None else item
-            )
+            if retained is not None and medium.filepath is not None:
+                medium = replace(medium, filepath=str(retained))
             attachment_id = reference.get("attachment_id")
             if not isinstance(attachment_id, str):
                 # URL media (or media that cannot be saved) can still be selected for this shell result.
                 attachment_id = f"emit_{uuid4().hex}"
                 reference["attachment_id"] = attachment_id
-                if not item.url:
+                if not medium.url:
                     reference["error"] = "Only available for media.emit in this shell command"
             deferred[attachment_id] = ToolValue(
                 content="",

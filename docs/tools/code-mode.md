@@ -93,24 +93,25 @@ Bare `python3` does not pre-import the helpers and may not have the SDK installe
 
 `tool()` returns the tool's raw JSON-compatible value to Python, not the formatted preview from `mindroom-agent tools call` or a result inserted into the model's context.
 A tool that returns a string still gives Python a string, even if it contains JSON.
-Only the shell window that requested a raw result can read it, and MindRoom discards it when that window closes.
-Raw results count against the [size limits](#limits-approvals-and-security) even when the program does not print them.
+Only the shell window that requested a raw result can read it.
+A referenced result counts against the [live-turn size limit](#limits-approvals-and-security) until Python reads and acknowledges it or the shell window closes.
 
 When tool traces are shown in a streamed reply, each CLI tool call gets its own entry.
 For a tool that returns media, Python receives `{"content": ..., "attachments": [...]}` with attachment references rather than media bytes.
-The media itself attaches to the shell result even if the program prints no summary.
+By default, the media itself attaches to the shell result even if the program prints no summary.
+For deferred media, `mindroom-agent media emit ID [ID ...]` attaches only the selected items from that shell command.
 If a completed call's result cannot be delivered, for example because it exceeded the size limit, `tool()` raises `ToolError` with `kind="indeterminate"` and the call ID in the message.
 Check the original call's effects before retrying, because an unavailable result does not undo what the tool did.
 
 ## Standard Mode And Minimal Mode
 
-In standard mode, code mode is available automatically in `run_shell_command` for an agent's direct Matrix reply when its shell meets the [deployment requirements](agent-cli.md#deployment-requirements).
+A standard-mode agent gets code mode automatically in `run_shell_command` when replying or running as a subagent in a Matrix conversation, provided its shell meets the [deployment requirements](agent-cli.md#deployment-requirements).
 MindRoom mentions `mindroom-agent` in the agent's instructions when this access is available.
 The agent keeps all its normal tools, so it can call them directly or batch the eligible ones from Python.
 Tools that may require approval, delegate, manage background jobs, or end the turn stay direct-only in standard mode.
 Standard-mode CLI access is unavailable when `run_shell_command` is configured to pause the reply for approval or after the reply has paused for any approval.
 A shell approval handled by a managed background job does not by itself disable CLI access.
-Standard subagents, team members, call agents, silent listening turns, OpenAI-compatible API requests, and local OS-sandboxed shells (`local_sandbox != "off"`) do not get this standard-mode CLI access.
+Team members, call agents, silent listening turns, OpenAI-compatible API requests, and local OS-sandboxed shells (`local_sandbox != "off"`) do not get this standard-mode CLI access.
 A [sandboxed named worker](execution-and-coding.md#named-workers) (`sandbox=True` or `mount_dir=...`) also receives no CLI grant, so code mode cannot call tools there.
 
 Minimal mode normally replaces the full prompt and tool schemas with a short prompt and one Bash tool.

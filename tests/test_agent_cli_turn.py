@@ -20,6 +20,7 @@ import pytest
 from fastapi import FastAPI
 
 from mindroom.agent_cli import turn
+from mindroom.agent_cli.client import AgentCliClient, AgentCliRefusedError, AgentCliUnavailableError
 from mindroom.agent_cli.json_io import MAX_RAW_RESULT_BYTES, canonical_json
 from mindroom.agent_cli.lifetime import current_cli_lifetime, response_cli_lifetime
 from mindroom.agent_cli.main import main as cli_main
@@ -49,6 +50,7 @@ from mindroom.api.agent_cli import bind_agent_cli_registry, router
 from mindroom.cancellation import request_task_cancel
 from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, ToolBeforeCallContext, hook
 from mindroom.llm.media import File, Image
+from mindroom.runtime_state import get_api_server_address
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.store import ConversationStore
 from mindroom.tool_jobs.control import JobControl, job_control_context, job_owns_execution
@@ -62,6 +64,7 @@ from mindroom.tool_system.toolkits import adapt_toolkit
 from tests.agent_tool_helpers import detached_policy
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, live_turn_tools_for_test, stored_session_state
 from tests.minimal_agent_fixtures import capture_bash_batch, cli_window, run_bash_batch, settled_receipt
+from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
 from tests.test_agent_tool_calls import _catalog, _function, _toolkit
 from tests.test_tool_hooks import _plugin
 
@@ -2612,8 +2615,65 @@ async def test_search_keeps_the_largest_ranked_prefix_within_16_kib(tmp_path: Pa
         await owner.close()
 
 
+def _register_http_owner(owner: LiveTurnTools, registry: TurnToolRegistry) -> AgentCliShellEnv:
+    registry.register(owner)
+    grant = owner.issue(now_ns=time.time_ns(), expires_at_ns=time.time_ns() + 10**12)
+    address = get_api_server_address()
+    assert address is not None
+    return AgentCliShellEnv(address.base_url, grant.raw_token)
+
+
 @pytest.mark.asyncio
-async def test_deferred_media_only_emits_selected_attachments_in_the_owning_window(tmp_path: Path) -> None:
+@pytest.mark.parametrize("revoke_owner", [True, False], ids=["owner-revoked", "owner-unregistered"])
+async def test_waited_tool_submit_loses_authority_without_claiming_refusal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+    *,
+    revoke_owner: bool,
+) -> None:
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def write() -> str:
+        started.set()
+        await release.wait()
+        return "private result"
+
+    owner = await _native_owner(tmp_path, [write], _allow)
+    shell_env = replace(_register_http_owner(owner, running_api), window="waited")
+    for key, value in shell_env.env().items():
+        monkeypatch.setenv(key, value)
+    client = AgentCliClient()
+    call_id = str(uuid4())
+    payload = {"operation": "tools.call", "call_id": call_id, "toolkit": "calls", "function": "write", "wait": 5}
+    try:
+        async with asyncio.timeout(6), owner._window("waited"):
+            submit = asyncio.create_task(asyncio.to_thread(client.operation, payload))
+            try:
+                await started.wait()
+                if revoke_owner:
+                    owner.revoke()
+                else:
+                    running_api.unregister(owner)
+            finally:
+                release.set()
+            with pytest.raises(AgentCliUnavailableError) as exc:
+                await submit
+            assert not isinstance(exc.value, AgentCliRefusedError)
+            assert "private result" not in str(exc.value)
+            # Before admission, the same lost grant can still be reported as a definite rejection.
+            with pytest.raises(AgentCliRefusedError):
+                await asyncio.to_thread(client.operation, {**payload, "call_id": str(uuid4())})
+    finally:
+        release.set()
+        await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_deferred_media_only_emits_selected_attachments_in_the_owning_window(
+    tmp_path: Path,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
     image = Image(content=b"inspect but do not emit", mime_type="image/png")
     source = tmp_path / "report.txt"
     source.write_text("report")
@@ -2623,6 +2683,7 @@ async def test_deferred_media_only_emits_selected_attachments_in_the_owning_wind
         return ToolValue(content="report found", images=(image,), files=(file,))
 
     owner = await _native_owner(tmp_path, [produce], _allow)
+    owner.shell_env = _register_http_owner(owner, running_api)
 
     async def command() -> str:
         window = cli_window()
@@ -2650,7 +2711,11 @@ async def test_deferred_media_only_emits_selected_attachments_in_the_owning_wind
         invalid = parse_operation({"operation": "media.emit", "attachment_ids": [skipped, "att_unknown"]})
         with pytest.raises(CliOperationError):
             await owner.operation(invalid, window=window)
-        assert await owner.operation(emit, window=window) == await owner.operation(emit, window=window)
+        shell_env = current_agent_cli_shell_env()
+        assert shell_env is not None
+        emitted = await asyncio.to_thread(_run_cli, os.environ | shell_env.env(), "media", "emit", selected)
+        assert emitted.returncode == 0, emitted.stderr
+        assert json.loads(emitted.stdout) == await owner.operation(emit, window=window)
         return "shell done"
 
     try:
@@ -2661,6 +2726,7 @@ async def test_deferred_media_only_emits_selected_attachments_in_the_owning_wind
     assert result.content == "shell done"
     (promoted,) = result.files
     assert promoted.filename == file.filename
+    assert promoted.mime_type == "text/plain"
     assert promoted.filepath is not None
     assert Path(promoted.filepath).read_text() == "report"
     assert not result.images
