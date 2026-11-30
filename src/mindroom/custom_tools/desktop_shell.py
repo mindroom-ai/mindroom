@@ -186,7 +186,7 @@ class _DesktopShellRunner:
         self.timed_out = False
         self.exit_code: int | None = None
         self.warning: str | None = None
-        self.buffers = (ShellOutputBuffer(max_lines=10_000), ShellOutputBuffer(max_lines=10_000))
+        self.buffers = (ShellOutputBuffer(), ShellOutputBuffer())
         self.offsets = [0, 0]
 
     async def _raw(self, action: DesktopAction, params: _Params, wait: float) -> DesktopResponse:

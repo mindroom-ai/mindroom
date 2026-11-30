@@ -1018,6 +1018,30 @@ def test_large_json_result_auto_saved_without_output_path(tmp_path: Path) -> Non
     assert "z" * 30 in saved_text
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [False, True], ids=["receipt", "error-outcome"])
+async def test_wait_result_does_not_auto_save_a_shell_receipt_again(tmp_path: Path, failed: bool) -> None:
+    """A preview plus metadata can exceed the job's budget but must still point to the shell artifact."""
+    policy = ToolOutputFilePolicy(tmp_path, auto_save_threshold_bytes=4096)
+    policy.saved_output_dir.mkdir()
+    original = policy.saved_output_dir / "run_shell_command-auto-0123456789abcdef0123456789abcdef.txt"
+    original.write_text("x" * 8000)
+    saved = saved_tool_output_receipt(
+        path=original.relative_to(tmp_path).as_posix(),
+        byte_count=8000,
+        output_format="text",
+    )
+    saved.update(auto_saved=True, preview="x" * 4096, preview_position="tail")
+    receipt: dict[str, object] = {"mindroom_tool_output": saved}
+    expected = ToolOutcome(content=str(receipt), is_error=True, saved_output=receipt) if failed else receipt
+
+    async def job() -> object:
+        return expected
+
+    assert await _with_output_files(job, policy).entrypoint() is expected
+    assert list(policy.saved_output_dir.iterdir()) == [original]
+
+
 def test_explicit_output_path_takes_precedence_over_auto_save_threshold(tmp_path: Path) -> None:
     policy = ToolOutputFilePolicy(workspace_root=tmp_path, max_bytes=10_000, auto_save_threshold_bytes=10)
     toolkit = _EchoToolkit(result="x" * 200)

@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, BinaryIO, NamedTuple
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-_DEFAULT_MAX_OUTPUT_LINES = 2_000
+_MAX_OUTPUT_LINES = 10_000
 _MAX_OUTPUT_BYTES = 50 * 1024
 _STREAM_READ_CHUNK_BYTES = 65536
 # Pause pipe reads briefly after each burst once an uncapped redirect is not active and the buffer is rotating.
@@ -46,7 +46,7 @@ class _OutputChunk(NamedTuple):
 class ShellOutputBuffer:
     """Bound shell output by both line count and encoded byte size."""
 
-    max_lines: int = _DEFAULT_MAX_OUTPUT_LINES
+    max_lines: int = _MAX_OUTPUT_LINES
     max_bytes: int = _MAX_OUTPUT_BYTES
     chunks: deque[_OutputChunk] = field(default_factory=deque)
     byte_count: int = 0

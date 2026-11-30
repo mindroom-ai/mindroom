@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
     from mindroom.shell.output import SpoolStream
 
+_AUTO_SAVE_MAX_LINES = 2_000
 _SPILL_STDERR_HEADER = b"Stderr:\n"
 
 
@@ -224,7 +225,7 @@ class ShellOutputSpill:
             source = spool or _framed_output(stdout, stderr)
             if isinstance(source, bytes) and (
                 max(len(source), len(message.encode())) <= self._policy.auto_save_threshold_bytes
-                and len(out) + len(err) + bool(stderr) <= ShellOutputBuffer.max_lines
+                and len(out) + len(err) + bool(stderr) <= _AUTO_SAVE_MAX_LINES
             ):
                 return None
         else:

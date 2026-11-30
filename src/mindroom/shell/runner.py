@@ -213,8 +213,7 @@ class ActiveCommand:
         if spill_policy is not None:
             # Progress redaction needs the context above its visible tail, independent of the save threshold.
             buffer_bytes = max(buffer_bytes, min(spill_policy.auto_save_threshold_bytes, _MAX_BUFFER_BYTES))
-        buffer_lines = max(ShellOutputBuffer.max_lines, min(tail or 0, 10_000))
-        stdout_buf, stderr_buf = (ShellOutputBuffer(max_bytes=buffer_bytes, max_lines=buffer_lines) for _ in range(2))
+        stdout_buf, stderr_buf = (ShellOutputBuffer(max_bytes=buffer_bytes) for _ in range(2))
         stdout_sinks: list[Callable[[str], None]] = []
         stderr_sinks: list[Callable[[str], None]] = []
         spill = None

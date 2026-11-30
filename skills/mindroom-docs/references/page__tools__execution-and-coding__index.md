@@ -48,6 +48,7 @@ Supported tools also take an optional `mindroom_output_path` argument.
 Set it to a workspace-relative file path to save the tool's full output to that file and return a short receipt to the model instead.
 The path must name a file inside the workspace; absolute paths, `..`, paths that start with `~` or contain `$` or `%`, symlinks, and paths inside a `.git` directory are refused.
 Without `mindroom_output_path`, outputs larger than `defaults.tool_output_auto_save_threshold_bytes` (integer, at least 1, default `51200`, which is 50 KiB) are saved under `mindroom_tool_outputs/` in the workspace, and the model receives the path, size, format, a preview, and a note to read the file in parts, because reading it whole would only save it again.
+Later auto-saves sweep generated files in `mindroom_tool_outputs/` older than 24 hours and normally retain at most 128; use `mindroom_output_path` for files you need to keep.
 `MINDROOM_TOOL_OUTPUT_REDIRECT_MAX_BYTES` sets the largest output either kind of save writes (default 64 MiB).
 
 ```yaml
@@ -147,7 +148,6 @@ Set `tail=N` to request the last `N` lines of each stream; earlier lines alone d
 Failed or timed-out commands still show all retained stderr.
 An auto-save returns the file path and a bounded tail preview; use `read_file` with `offset` and `limit`, or search the file for what you need.
 Shell buffers at most 256 KiB per stream for inline output.
-Later auto-saves sweep generated files in `mindroom_tool_outputs/` older than 24 hours and normally retain at most 128; use `mindroom_output_path` for files you need to keep.
 Stdout and stderr share the saved-output byte limit, and the receipt reports if only the first part was saved.
 When `tail` or the cap leaves lines out of a successful result, it starts with a notice for each stream that lost lines, such as `[Showing the last 100 of 230 lines. Pass a larger tail, or narrow the command.]` or `[Showing the last 100 of 230 stderr lines. ...]`.
 Blank lines count as lines in a notice and in the tail; output shown whole loses only its trailing newlines, and stderr of only blank lines still gets its `Stderr:` heading.

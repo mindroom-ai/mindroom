@@ -25,6 +25,7 @@ from mindroom.api import sandbox_runner
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_MAX_BYTES, resolve_runtime_paths
 from mindroom.custom_tools.filesystem import FilesystemTools
 from mindroom.shell import output_capture
+from mindroom.shell.background_log import BackgroundLogPolicy
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.shell.output import ShellOutputBuffer, SpoolCapture
 from mindroom.shell.output_capture import (
@@ -1050,6 +1051,42 @@ async def test_combined_bytes_and_lines_trigger_before_either_buffer_rotates(
     assert line_receipt["bytes"] == 4008
     assert "line range" in str(line_receipt["hint"])
     assert not spill_files[0]
+
+
+@pytest.mark.asyncio
+async def test_foreground_line_limit_does_not_trim_background_log_seed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same short lines spill on foreground exit but survive intact in the background log seed."""
+    script = "for line in range(1, 3001): print(f'line-{line:04d}')"
+    transcript = "".join(f"line-{line:04d}\n" for line in range(1, 3001))
+    result = await _run_with_spill(tmp_path, script, threshold=50 * 1024)
+    assert (tmp_path / str(_receipt(result.saved_output)["path"])).read_text() == transcript
+
+    async def adopt(active: ActiveCommand, **_kwargs: object) -> bool:
+        await asyncio.wait_for(asyncio.shield(active.stdout_reader), timeout=5)
+        return True
+
+    monkeypatch.setattr(ActiveCommand, "wait_or_timeout", adopt)
+    script = f"import os, sys, time\n{script}\nsys.stdout.flush(); os.close(1); time.sleep(30)"
+    log_dir = tmp_path / ".mindroom" / "shell"
+    registry = ProcessRegistry()
+    try:
+        result = await registry.run_or_background(
+            namespace="line-retention",
+            argv=[sys.executable, "-c", script],
+            env={},
+            cwd=str(tmp_path),
+            timeout=1,
+            spill_policy=ShellSpillPolicy(str(tmp_path), 100_000, 50 * 1024),
+            background_log=BackgroundLogPolicy(log_dir=str(log_dir)),
+        )
+        assert result.handle is not None
+        [log] = log_dir.glob("*.log")
+        assert log.read_text() == transcript
+    finally:
+        registry.kill_all()
 
 
 @pytest.mark.asyncio

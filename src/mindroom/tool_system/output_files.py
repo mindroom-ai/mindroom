@@ -560,7 +560,11 @@ def publish_output_stream(
 
 
 def _auto_save_payload(result: object, policy: ToolOutputFilePolicy) -> _SerializedToolOutput | None:
-    if structured_result_requested():
+    if (
+        structured_result_requested()
+        or saved_output_envelope(result) is not None
+        or (isinstance(result, ToolOutcome) and result.saved_output is not None and not any(result.media()))
+    ):
         return None
     try:
         serialized = _serialize_tool_output(result)
