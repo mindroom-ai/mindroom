@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 from mindroom.attachments.storage import parse_attachment_ids_from_event_source
-from mindroom.authorization import addressable_responder_names, is_requester_joined_to_room
+from mindroom.authorization import ReplyMembershipPendingError, addressable_responder_names, is_requester_joined_to_room
 from mindroom.background_tasks import create_background_task
 from mindroom.bot_runtime_view import RunPhase
 from mindroom.constants import (
@@ -24,6 +24,7 @@ from mindroom.constants import (
     ROUTE_TOO_LARGE_KEY,
     ROUTE_TOO_LARGE_NOTICE,
     ROUTE_VOICE_TRANSCRIPTS_KEY,
+    ROUTER_AGENT_NAME,
     SCHEDULED_HISTORY_LIMIT_KEY,
     SCHEDULED_MODEL_KEY,
     VOICE_PREFIX,
@@ -40,7 +41,7 @@ from mindroom.dispatch_source import (
     ScheduledHistoryBudget,
     scheduled_history_limit_from_content,
 )
-from mindroom.entity_resolution import entity_identity_registry
+from mindroom.entity_resolution import current_internal_sender_ids, entity_identity_registry
 from mindroom.hooks import MessageEnvelope, hook_ingress_policy
 from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.logging_config import bound_log_context
@@ -61,9 +62,17 @@ from mindroom.router.relay import execute_router_relay
 from mindroom.teams.formation import TeamIntent, select_ad_hoc_team_mode
 from mindroom.teams.spec import TeamMode
 from mindroom.thread_models import apply_root_thread_model, copy_thread_model_override
-from mindroom.thread_summary.automatic import maybe_generate_prompt_summary
-from mindroom.thread_summary.schedule import first_reply_reaches_first_threshold
-from mindroom.thread_utils import mentions_another_participant
+from mindroom.thread_summary.automatic import (
+    maybe_generate_prompt_summary,
+    maybe_generate_thread_summary,
+    read_countable_thread_history,
+)
+from mindroom.thread_summary.schedule import (
+    first_reply_reaches_first_threshold,
+    should_queue_thread_summary,
+    thread_summary_message_count_hint,
+)
+from mindroom.thread_utils import get_agents_in_thread, mentions_another_participant
 from mindroom.timestamp_formatting import normalize_timestamp_ms
 from mindroom.timing import (
     DispatchPipelineTiming,
@@ -113,6 +122,9 @@ def _room_level_context_event(event: PreparedIngress) -> PreparedIngress:
     stripped_content = dict(content)
     stripped_content.pop("m.relates_to", None)
     return replace(event, source={**event.source, "content": stripped_content})
+
+
+_PASSIVE_THREAD_SUMMARY_MAX_EVENT_AGE_MS = 3_600_000
 
 
 # Ingress treats only a human's router relay as a handoff, so the router's relay of a
@@ -538,6 +550,86 @@ class TurnDispatcher:
             owner=self.deps.runtime,
         )
 
+    async def _maybe_queue_passive_thread_summary(
+        self,
+        prepared: _PreparedTextDispatch,
+        *,
+        after_route: bool = False,
+    ) -> None:
+        """Title a live Matrix thread reply when the room steward has nobody to answer it."""
+        turn, dispatch = prepared.turn, prepared.dispatch
+        room, event = turn.room, turn.event
+        room_id = room.room_id
+        config, paths = self.deps.runtime.config, self.deps.runtime_paths
+        policy = self.deps.turn_policy
+        if (
+            not config.defaults.thread_summary_passive
+            or not policy.is_room_steward(room_id)
+            or turn.command is not None
+            or turn.facts.sender_is_managed
+            or turn.facts.routed_event_ids
+            or dispatch.context.mentioned_agents
+        ):
+            return
+        event_info = EventInfo.from_event(event.source)
+        thread_id = event_info.thread_id
+        timestamp_ms = normalize_timestamp_ms(event.server_timestamp)
+        if (
+            not event_info.is_thread
+            or thread_id is None
+            or thread_id == event.event_id
+            or (
+                timestamp_ms is not None
+                and time.time() * 1000 - timestamp_ms > _PASSIVE_THREAD_SUMMARY_MAX_EVENT_AGE_MS
+            )
+        ):
+            return
+
+        # A successful handoff also returns None, but records its sources as answered.
+        source_ids = prepared.handled_turn.source_event_ids
+        # An active reply may belong to a different requester, so check before looking up candidates.
+        if (after_route and await self.deps.turn_store.handled_among(room_id, source_ids)) or any(
+            thread_id in bot.active_thread_ids_for_room(room_id)
+            for name, bot in self.deps.runtime.orchestrator.agent_bots.items()
+            if name != ROUTER_AGENT_NAME
+        ):
+            return
+        try:
+            available_responders = await policy.responder_candidates_for_room(room, dispatch.requester_user_id)
+        except ReplyMembershipPendingError:
+            return  # Unknown membership does not mean nobody will answer.
+        if available_responders and config.get_room_reply_mode(paths, room_id) != "mentions":
+            return
+
+        reader = self.deps.resolver.deps.conversation_reader
+        history = dispatch.context.thread_history if dispatch.target.source_thread_id == thread_id else None
+        if available_responders and history is None:
+            # Room-level dispatch context cannot prove who has replied in a native thread.
+            history = await read_countable_thread_history(reader, room_id, thread_id)
+        if available_responders and (history is None or get_agents_in_thread(history, config, paths, room_id=room_id)):
+            return
+
+        count_hint = None
+        if history is not None:
+            trusted_sender_ids = current_internal_sender_ids(config, paths)
+            count_hint = max(0, thread_summary_message_count_hint(history, trusted_sender_ids=trusted_sender_ids) - 1)
+        if should_queue_thread_summary(room_id, thread_id, config, paths, message_count_hint=count_hint):
+            create_background_task(
+                maybe_generate_thread_summary(
+                    self._client(),
+                    room_id,
+                    thread_id,
+                    config,
+                    paths,
+                    conversation_reader=reader,
+                    entity_name=self.deps.agent_name,
+                    membership_index=self.deps.runtime.agent_reply_memberships,
+                    delivered_response=None,
+                ),
+                name=f"passive_thread_summary_{room_id}_{thread_id}",
+                owner=self.deps.runtime,
+            )
+
     async def _with_routed_text(self, turn: PreparedTurn) -> PreparedTurn | None:
         """Return a routed turn with its steward's prompt, the route's text or its long-text file's, or None while unread."""
         if not turn.facts.routed_event_ids:
@@ -671,11 +763,13 @@ class TurnDispatcher:
         visible_responses = self.deps.visible_responses
         if plan.kind == "ignore":
             await visible_responses.settle_source_events_ignored(prepared.handled_turn)
+            await self._maybe_queue_passive_thread_summary(prepared)
             return
         message_attachment_ids, trusted_attachment_ids, route_extra_content = _attachment_parts(prepared)
         if plan.kind == "route":
             local_action = await self._execute_route_plan(prepared, route_extra_content or None)
             if local_action is None:
+                await self._maybe_queue_passive_thread_summary(prepared, after_route=True)
                 return
             response_action = local_action
             self._queue_prompt_summary(prepared)

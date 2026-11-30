@@ -763,6 +763,13 @@ class DefaultsConfig(BaseModel):
         default_factory=StreamingConfig,
         description="Streaming response timing parameters",
     )
+    thread_summary_passive: bool = Field(
+        default=False,
+        description=(
+            "Automatically title Matrix threads (m.thread) in joined rooms even when no agent responds, "
+            "handled by the room steward."
+        ),
+    )
     thread_summary_model: str | None = Field(
         default=None,
         description="Model config name for generating thread summaries (e.g., 'haiku'). Uses 'default' if not set.",

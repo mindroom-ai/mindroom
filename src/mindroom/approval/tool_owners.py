@@ -219,8 +219,9 @@ def _catalog_authority(config: Config, agent_name: str) -> dict[str, Any] | None
 
     Other agents' and teams' entries are excluded; calls re-authorize the requester live.
     ``models``, ``room_models``, ``room_thread_summary_models``, ``defaults.thread_summary_model``, and
-    ``router.model`` pick models only. ``prompts`` shapes prompt text only, and ``debug.log_llm_requests`` is read
-    live when recording tool calls. The agent's own ``rooms`` are checked as a subset on reload. ``calls``,
+    ``router.model`` pick models only. ``defaults.thread_summary_passive`` enables passive thread titling only.
+    ``prompts`` shapes prompt text only, and ``debug.log_llm_requests`` is read live when recording tool calls.
+    The agent's own ``rooms`` are checked as a subset on reload. ``calls``,
     ``voice``, ``matrix_space``, ``server_emoji``, ``event_journal``, ``slack``, ``tailnet_ssh``, and
     ``scheduler_catch_up_grace_seconds`` configure no prepared CLI tool or its permissions (runtime services,
     ingress, or gateway code read them; per-agent ``slack`` tool overrides and ``tailnet_ssh`` opt-ins stay on the
@@ -250,7 +251,7 @@ def _catalog_authority(config: Config, agent_name: str) -> dict[str, Any] | None
             "scheduler_catch_up_grace_seconds": True,
             "personal_agents": True,
             "tool_approval": True,
-            "defaults": {"thread_summary_model"},
+            "defaults": {"thread_summary_model", "thread_summary_passive"},
             "router": {"model"},
         },
     )

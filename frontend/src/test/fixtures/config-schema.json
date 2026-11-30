@@ -2064,6 +2064,12 @@
           },
           "description": "Streaming response timing parameters"
         },
+        "thread_summary_passive": {
+          "default": false,
+          "description": "Automatically title Matrix threads (m.thread) in joined rooms even when no agent responds, handled by the room steward.",
+          "title": "Thread Summary Passive",
+          "type": "boolean"
+        },
         "thread_summary_model": {
           "anyOf": [
             {
@@ -6949,6 +6955,7 @@
           "min_update_interval": 0.5,
           "update_interval": 5.0
         },
+        "thread_summary_passive": false,
         "thread_summary_model": null,
         "thread_summary_temperature": 0.2,
         "thread_summary_first_threshold": 1,

@@ -2207,6 +2207,7 @@ These settings are global-only:
 | `tool_output_auto_save_threshold_bytes` | `51200` | Larger tool outputs are saved to the workspace; see [Workspace and tool output files](https://docs.mindroom.chat/tools/execution-and-coding/#workspace-and-tool-output-files) |
 | `allow_shell_without_worker` | `false` | Let the [`shell`](https://docs.mindroom.chat/tools/execution-and-coding/#shell) tool run commands in the MindRoom process for agents whose `shell` does not run in a worker; when `false`, each such call is refused with a message naming this setting. `mindroom config init` sets it to `true` |
 | `worker_grantable_credentials` | `null` | Shared credential services available inside isolated workers (`null` grants none); Google OAuth client and token services, `google_vertex_adc`, and `slack_app` cannot be granted. See [Credential leases](https://docs.mindroom.chat/deployment/sandbox-proxy/#credential-leases) |
+| `thread_summary_passive` | `false` | Let the room steward title native Matrix threads even when no agent replies |
 | `thread_summary_model`, `thread_summary_temperature`, `thread_summary_first_threshold`, `thread_summary_subsequent_interval` | `null`, `0.2`, `1`, `4` | Automatic thread summaries; see [Automatic Thread Summaries](https://docs.mindroom.chat/tools/matrix-and-attachments/#automatic-thread-summaries) |
 
 # Model Configuration
@@ -14584,6 +14585,12 @@ personal_agents:
 MindRoom starts a background title for a new thread from its first prompt, using the transcription for voice messages, without waiting for the agent's reply.
 It only does so when the first threshold below is 1 or 2, so the first reply would already title the thread. This provisional title does not change the summary or topic-tag refresh schedule below.
 MindRoom generates a thread's title after a response brings it to `defaults.thread_summary_first_threshold` ordinary messages (default `1`), then runs one final title check and initial tagging pass after `defaults.thread_summary_subsequent_interval` further ordinary messages (default `4`), after which automatic retitling stops.
+
+Set `defaults.thread_summary_passive: true` to also title threads in joined rooms where no agent answers, such as bridged or human-only rooms where the room steward is present.
+Only native Matrix thread replies (`m.thread`) trigger this mode, including in rooms configured for room-level agent replies. Standalone posts, ordinary replies, and replies more than an hour old do not trigger it.
+The steward generates the first title at the configured threshold or two ordinary messages, whichever is higher. The final title and tagging pass follows the same schedule as for threads with an agent reply.
+In rooms with available responders, passive titles only run in `mentions` reply mode when no agent is mentioned or has already replied in the thread.
+
 MindRoom meta notices such as compaction, skill-review, and canvas UI-action notices do not count as ordinary messages.
 Threads that are pinned with [`thread_summary`] or marked `resolved` are skipped, as are threads whose full history cannot be read, which always includes threads longer than 2,000 messages or 16 MiB of content.
 For threads with more than 50 ordinary messages with non-empty text after tool-marker removal, the summary model sees the first 5, 12 evenly spaced messages from the middle, and the last 5 (with omission notes for each gap), and overlong message bodies in that sample are clipped to 600 characters while keeping both head and tail.
