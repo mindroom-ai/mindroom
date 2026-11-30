@@ -681,11 +681,15 @@ async def _received_runs(run: RunRecord, runtime: AgentRuntime, seen: set[str]) 
     children.extend((run.metadata or {}).get(DIRECT_CHILD_RUNS_KEY, {}).values())
     records = []
     for child in children:
-        run_id = child.run_id if isinstance(child, DelegationChild) else child["run_id"]
-        if run_id not in seen:
-            seen.add(run_id)
-            if (record := await read_child_run(child, runtime.config, runtime.paths, evidence=True)) is not None:
-                records.extend((record, *await _received_runs(record, runtime, seen)))
+        try:
+            run_id = child.run_id if isinstance(child, DelegationChild) else child["run_id"]
+            if run_id not in seen:
+                seen.add(run_id)
+                if (record := await read_child_run(child, runtime.config, runtime.paths, evidence=True)) is not None:
+                    records.append(record)
+                    records.extend(await _received_runs(record, runtime, seen))
+        except Exception:
+            logger.exception("workflow_child_evidence_unavailable", parent_run_id=run.run_id)
     return records
 
 
@@ -698,7 +702,11 @@ async def _spent(
 ) -> dict[str, object]:
     """Keep content-free evidence separately from the charges already attributed to the child turns."""
     own_tokens = tokens = used.tokens if used is not None else TokenCounts()
-    records = [run, *await _received_runs(run, runtime, {run.run_id})]
+    records = [run]
+    try:
+        records.extend(await _received_runs(run, runtime, {run.run_id}))
+    except Exception:
+        logger.exception("workflow_child_evidence_unavailable", parent_run_id=run.run_id)
     for child in records[1:]:
         if metrics := turn_usage(tuple(prior_usage_by_run(child.metadata).values()), child.metrics):
             tokens += metrics.tokens

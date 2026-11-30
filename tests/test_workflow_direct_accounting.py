@@ -19,7 +19,7 @@ from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.cost import DIRECT_CHILD_RUNS_KEY, RECEIVED_DELEGATIONS_KEY
 from mindroom.delegation.recovery import read_child_run
-from mindroom.delegation.state import DelegationState
+from mindroom.delegation.state import DelegationChild, DelegationState
 from mindroom.hooks import (
     EVENT_TURN_ENDED,
     EVENT_TURN_PAUSED,
@@ -31,6 +31,7 @@ from mindroom.hooks import (
 from mindroom.llm.errors import ProviderError
 from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.script_runs import manager
+from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs.models import WorkflowRunState
 from mindroom.workflow_runs.saved import save_source
 from tests.conftest import SETTLE_TIMEOUT_SECONDS
@@ -59,7 +60,11 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import Any
 
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
+    from mindroom.delegation.cost import DirectChildRun
     from mindroom.hooks import TurnLifecycleContext, TurnPlanContext
+    from mindroom.llm.runs import RunRecord
     from mindroom.response_sources import SourceFate
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from tests.test_reply_endings_characterization import _Turn
@@ -210,9 +215,11 @@ async def test_parallel_and_nested_attempt_evidence_is_not_billed_to_reply(
     assert budget.spend_usd[stack.context.requester_id] == pytest.approx(float(telemetry.subagents_cost_usd))
 
 
+@pytest.mark.parametrize("unreadable", [False, True], ids=["readable", "unreadable"])
 async def test_unpriced_received_grandchild_attempt_is_reported_without_granting_workflow_authority(
     direct: tuple[_Turn, WorkflowStack],
     monkeypatch: pytest.MonkeyPatch,
+    unreadable: bool,
 ) -> None:
     """A result received through an ordinary delegation contributes evidence without relabelling its child grant."""
     turn, stack = direct
@@ -227,6 +234,20 @@ async def test_unpriced_received_grandchild_attempt_is_reported_without_granting
     grandchild = stack.child_script([raising(ProviderError("Rejected", provider="OpenAI"))], agent="writer")
     stack.script_agents(monkeypatch)
     ScriptedAgents({"general": pipeline_provider(parent), "writer": pipeline_provider(grandchild)}).install(monkeypatch)
+
+    async def read(
+        child: DelegationChild | DirectChildRun,
+        config: Config,
+        paths: RuntimePaths,
+        *,
+        evidence: bool = False,
+    ) -> RunRecord | None:
+        if unreadable and isinstance(child, DelegationChild) and child.child_agent_name == "writer":
+            msg = "Child evidence could not be read"
+            raise OSError(msg)
+        return await read_child_run(child, config, paths, evidence=evidence)
+
+    monkeypatch.setattr(agent_nodes, "read_child_run", read)
     task = await _start(turn, stack)
     assert await stack.result("@0", "agent", {"prompt": "Use a collaborator."}) == "Finished."
     record = await read_child_run(delegation_child(stack.node_job("@0")), turn.bot.config, turn.bot.runtime_paths)
@@ -242,12 +263,14 @@ async def test_unpriced_received_grandchild_attempt_is_reported_without_granting
     await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
     report = ended[-1].run
     assert report is not None
-    assert {call.provider_attempt_id for call in report.provider_calls} == {
-        failed.provider_attempt_id,
-        *(call.provider_attempt_id for call in record.provider_calls),
-    }
-    projected = next(call for call in report.provider_calls if call.provider_attempt_id == failed.provider_attempt_id)
-    assert projected.workflow_run_id == stack.run_id
+    expected = {call.provider_attempt_id for call in record.provider_calls}
+    if not unreadable:
+        expected.add(failed.provider_attempt_id)
+        projected = next(
+            call for call in report.provider_calls if call.provider_attempt_id == failed.provider_attempt_id
+        )
+        assert projected.workflow_run_id == stack.run_id
+    assert {call.provider_attempt_id for call in report.provider_calls} == expected
 
 
 @pytest.mark.usefixtures("agent_cli_api")

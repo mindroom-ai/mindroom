@@ -9,7 +9,9 @@ from time import perf_counter
 from typing import TYPE_CHECKING
 
 from mindroom.cancellation import current_task_is_process_shutdown
+from mindroom.config.resolution import entity_timezone
 from mindroom.constants import AI_RUN_METADATA_KEY
+from mindroom.execution_preparation import render_current_prompt
 from mindroom.history.interrupted_replay import persist_interrupted_replay_snapshot
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -153,8 +155,17 @@ async def stream_workflow_reply(
     recorder = sinks.turn_recorder
     assert recorder is not None
     recorder.start(
-        user_message=request.prompt,
-        user_message_is_structured=request.current_prompt_is_structured,
+        user_message=render_current_prompt(
+            request.prompt,
+            config=context.config,
+            timezone=entity_timezone(context.config, context.agent_name),
+            sender_id=request.response_envelope.origin.speaker_id or context.requester_id,
+            timestamp_ms=request.current_timestamp_ms,
+            event_id=request.reply_to_event_id,
+            structured=request.current_prompt_is_structured,
+            member_display_names=request.member_display_names,
+        ),
+        user_message_is_structured=True,
         run_metadata=metadata,
     )
     scope_id = history_scope.scope_id
@@ -183,7 +194,7 @@ async def stream_workflow_reply(
 
         text = _workflow_text(await engine.attend(origin, reserve, context, limits))
         record.content, record.status = text, RunStatus.completed
-        record.messages = [Message(role="user", content=request.prompt), Message(role="assistant", content=text)]
+        record.messages = [Message(role="user", content=recorder.user_message), Message(role="assistant", content=text)]
         await run_session_storage_operation(storage, lambda store: store.save_run(session, record, record_usage=False))
         recorder.record_completed(run_id=run_id, run_metadata=metadata, assistant_text=text, completed_tools=())
         result = text

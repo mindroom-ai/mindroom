@@ -44,10 +44,10 @@ NO_ACCESS = "The requester no longer has access."
 _JOB_STOPPED = "The run's job was stopped before its next attempt started."
 
 
-def _root_run(engine: WorkflowEngine, run: WorkflowRun) -> WorkflowRun | None:
-    """Read the root without following corrupt parent cycles."""
+def _owning_run(engine: WorkflowEngine, run: WorkflowRun) -> WorkflowRun | None:
+    """Follow nested ownership, not ancestry left by a run resumed as its own job."""
     seen = {run.run_id}
-    while (parent := run.parent_run_id) is not None:
+    while (run.owner or "").startswith("nested:") and (parent := run.parent_run_id) is not None:
         if parent in seen:
             return None
         seen.add(parent)
@@ -81,11 +81,12 @@ async def recover_runs(  # noqa: C901
     for listed in await asyncio.to_thread(engine.store.list_runs, include_finished=False):
         try:
             run = engine.store.get_run(listed.run_id)
-            if (root := _root_run(engine, run)) is None:
+            if (owner_run := _owning_run(engine, run)) is None:
                 continue
-            reply_owner = root.owner if (root.owner or "").startswith("turn:") else None
+            reply_owner = owner_run.owner if (owner_run.owner or "").startswith("turn:") else None
+            nested = owner_run.run_id != run.run_id
             if reply_owner is not None and not engine.attended(reply_owner):
-                if run.parent_run_id is not None and root.state in LIVE_RUN_STATES:
+                if nested and owner_run.state in LIVE_RUN_STATES:
                     # Ending the root stops its nested runs too. Do not start any while waiting for its turn in this pass.
                     continue
                 settled = await engine.settle(run)
@@ -113,7 +114,7 @@ async def recover_runs(  # noqa: C901
             elif (settled := await engine.settle(run, replay=True)).state is WorkflowRunState.STARTING:
                 # What was asked about is the owner the run had: a run that another one took since is left to it.
                 mine = standing in ("ended", "absent") and settled.owner == run.owner and not engine.attended(run.owner)
-                may_launch = reply_owner is None or (run.parent_run_id is not None and engine.attended(reply_owner))
+                may_launch = reply_owner is None or (nested and engine.attended(reply_owner))
                 launched = mine and may_launch and await engine.launch(run.run_id, owner=run.owner, epoch=settled.epoch)
                 if launched and launched.attempt > settled.attempt:
                     resumed.append(run.run_id)

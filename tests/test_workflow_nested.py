@@ -269,6 +269,28 @@ async def test_recovery_does_not_launch_a_nested_run_of_an_unattended_reply(stac
 
 
 @pytest.mark.asyncio
+async def test_maintenance_leaves_a_nested_run_resumed_as_a_separate_job(stack: WorkflowStack) -> None:
+    """A later explicit resume owns the run, regardless of its historical parent."""
+    root = await stack.start(_SOURCE, owner="turn:reply:delivery")
+    call = await stack.submit("@0", "tool", tool_args("workflow", "workflow_write", action="start", source=_SOURCE))
+    child = await _nested(stack, root.run_id)
+    await _report(stack, child.run_id, None, error="Nested script failed.")
+    await _settled(stack, call)
+    assert stack.store.get_run(child.run_id).state is WorkflowRunState.FAILED
+    await stack.finish_attempt("Reply finished.")
+    assert stack.store.get_run(root.run_id).state is WorkflowRunState.COMPLETED
+
+    job = json.loads(await stack.call("workflow_write", action="resume", run_id=child.run_id))
+    await stack.until(lambda: stack.store.get_run(child.run_id).state is WorkflowRunState.RUNNING)
+    resumed = stack.store.get_run(child.run_id)
+    assert resumed.owner == resumed.job_id == job["job_id"]
+    assert resumed.parent_run_id == root.run_id
+    assert await stack.maintain() == []
+    assert stack.store.get_run(child.run_id).state is WorkflowRunState.RUNNING
+    await _report(stack, child.run_id, "Resumed child finished.")
+
+
+@pytest.mark.asyncio
 async def test_nested_run_cost_is_in_the_parent_total_once(stack: WorkflowStack) -> None:
     """What the agents of a nested run cost is in the parent's sums once, and in no agent's own cost."""
     await stack.start()

@@ -5540,6 +5540,8 @@ expose = [
 [[modules]]
 path = "mindroom.reply_turn.workflow"
 depends_on = [
+    "mindroom.config.resolution",
+    "mindroom.execution_preparation",
     "mindroom.llm",
     "mindroom.logging_config",
     "mindroom.workflow_runs.start",

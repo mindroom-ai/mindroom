@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
@@ -13,6 +14,7 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
+from mindroom.history.request_messages import scope_history_messages
 from mindroom.history.run_visibility import replays_in_scope
 from mindroom.history.storage import remove_history_of_redacted_events
 from mindroom.hooks import (
@@ -29,6 +31,7 @@ from mindroom.hooks import (
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.matrix.visible_body import visible_content_from_content
+from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.reply_lifecycle import ReplyState
 from mindroom.script_runs import manager
 from mindroom.script_runs.store import ScriptRunStore
@@ -56,6 +59,7 @@ if TYPE_CHECKING:
     from typing import Any
 
     from mindroom.hooks import BeforeResponseContext, ReactionReceivedContext
+    from mindroom.reply_turn.request import ResponseRequest
     from tests.test_reply_endings_characterization import _Turn
     from tests.test_workflow_local_integration import LocalWorkflowStack
     from tests.workflow_helpers import WorkflowStack
@@ -89,6 +93,21 @@ def _after_start(events: list[ToolBeforeCallContext | ToolAfterCallContext]) -> 
     return after
 
 
+def _attributed_request(*, structured: bool) -> tuple[ResponseRequest, str]:
+    request = _plain_request(_target())
+    speaker = "@relay:localhost"
+    block = render_msg_tag(sender=speaker, body=request.prompt, event_id="$event", display_name="Relay")
+    origin = replace(request.response_envelope.origin, transport_sender_id=speaker, acts_for_requester=True)
+    return replace(
+        request,
+        response_envelope=replace(request.response_envelope, origin=origin),
+        prompt=block if structured else request.prompt,
+        current_prompt_is_structured=structured,
+        member_display_names={speaker: "Relay"},
+    ), block
+
+
+@pytest.mark.parametrize("structured", [False, True], ids=["plain", "structured"])
 @pytest.mark.skipif(
     not manager.background_script_supervision_supported(),
     reason="Local execution requires process supervision",
@@ -97,6 +116,7 @@ async def test_saved_workflow_creates_one_reply_and_an_independent_graph_card(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     local_stack: LocalWorkflowStack,  # noqa: F811 - pytest fixture
+    structured: bool,
 ) -> None:
     """An actual saved Python process receives JSON and ends in a linked no-model session record."""
     turn = await _turn(tmp_path / "bot", monkeypatch, streaming=True, scripts={"default": []}, tools=("workflow",))
@@ -105,7 +125,7 @@ async def test_saved_workflow_creates_one_reply_and_an_independent_graph_card(
     context = _wire(turn, local_stack)
     events: list[ToolBeforeCallContext | ToolAfterCallContext] = []
     plans, ended = _planner(turn, *_tool_hooks(events))
-    request = _plain_request(_target())
+    request, prompt_block = _attributed_request(structured=structured)
     views = RunViews(
         local_stack.engine,
         client=lambda _: turn.bot.client,
@@ -131,7 +151,7 @@ async def test_saved_workflow_creates_one_reply_and_an_independent_graph_card(
     assert record.metadata is not None
     assert record.metadata["workflow_run_id"] == run.run_id
     assert record.metadata[MATRIX_RESPONSE_EVENT_ID_METADATA_KEY] == (await turn.reply()).event_id
-    assert [(m.role, m.content) for m in record.messages] == [("user", request.prompt), ("assistant", "Saved answer")]
+    assert record.messages[0].role == "user"
     after = _after_start(events)
     assert (after.result, after.error, after.blocked) == ("Saved answer", None, False)
     payload = _payload(turn)
@@ -144,7 +164,15 @@ async def test_saved_workflow_creates_one_reply_and_an_independent_graph_card(
     scope = turn.runner.deps.state_writer.history_scope()
     session = storage.load_session(context.session_id)
     assert session is not None
-    assert [run.run_id for run in session.runs if replays_in_scope(run, scope)] == [record.run_id]
+    history = scope_history_messages(
+        session.runs,
+        scope=scope,
+        num_history_runs=1,
+        num_history_messages=None,
+        max_tool_calls_from_history=None,
+    )
+    intro = turn.bot.config.get_prompt("CURRENT_MESSAGE_PROMPT_INTRO")
+    assert [(m.role, m.content) for m in history] == [("user", intro + prompt_block), ("assistant", "Saved answer")]
 
     async def redacted(event_ids: tuple[str, ...]) -> dict[str, str | None]:
         assert "$event" in event_ids
@@ -199,14 +227,16 @@ async def test_start_boundary_never_runs_a_refused_workflow(
     plans, ended = _planner(turn, *_tool_hooks(events, veto=reason))
     if refusal in ("jobs", "tool"):
         turn.models["default"].turns.append(answer("Normal reply"))
-    await turn.runner.generate_response(_plain_request(_target()))
+    request, prompt_block = _attributed_request(structured=refusal == "veto")
+    await turn.runner.generate_response(request)
     assert stack.store.list_runs() == []
     if refusal in ("jobs", "tool"):
         assert plans[0].available_workflows == ()
         assert turn.homeserver.bodies[-1] == "Normal reply"
     else:
         assert ended[-1].outcome is TurnOutcome.FAILED
-        await _assert_interruption(turn, stack, RunStatus.error)
+        record = await _assert_interruption(turn, stack, RunStatus.error)
+        assert record.messages[0].content == config.get_prompt("CURRENT_MESSAGE_PROMPT_INTRO") + prompt_block
         assert turn.models["default"].requests == []
         assert _payload(turn)["status"] == "error"
         assert "model" not in _payload(turn)
