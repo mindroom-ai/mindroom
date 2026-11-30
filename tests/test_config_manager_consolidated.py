@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import MagicMock, patch
@@ -187,6 +188,7 @@ def test_membership_config_mutations_require_platform_administrator(
                 config_manager,
                 operation="patch",
                 changes=[{"op": "replace", "path": "/agents/talent/role", "value": "Changed"}],
+                expected_config_sha256="malformed",
             ),
             config_manager.manage_agent(operation="update", agent_name="talent", role="Changed"),
             config_manager.manage_team(
@@ -673,6 +675,29 @@ class TestConsolidatedConfigManager:
         assert "plain-local-secret" not in result
         assert "```yaml\n'***redacted***'\n```" in result
 
+    @pytest.mark.parametrize("path", ["", "/models/default"], ids=["root", "subtree"])
+    def test_manage_config_inspects_with_whole_source_sha256(self, tmp_path: Path, path: str) -> None:
+        """Inspection reports the same source snapshot fingerprint at any pointer depth."""
+        cm = _config_manager(_minimal_config_path(tmp_path))
+        config, error = load_config_or_user_error(cm.runtime_paths)
+        assert error is None
+        assert config is not None
+        assert config.source_fingerprint is not None
+
+        result = _manage_config(cm, operation="inspect", path=path)
+
+        header, _, _ = result.partition("```yaml")
+        assert f"- Config SHA-256: `{config.source_fingerprint}`" in header.splitlines()
+
+    @pytest.mark.parametrize("digest", ["", "a" * 64], ids=["empty", "valid"])
+    def test_manage_config_inspect_rejects_expected_sha256(self, tmp_path: Path, digest: str) -> None:
+        """The expected fingerprint is only a patch precondition."""
+        cm = _config_manager(_minimal_config_path(tmp_path))
+
+        result = _manage_config(cm, operation="inspect", expected_config_sha256=digest)
+
+        assert result == "Error: expected_config_sha256 is only valid with operation='patch'."
+
     def test_manage_config_schema_accepts_arbitrary_json_values(self, tmp_path: Path) -> None:
         """The model-facing patch schema must allow scalars, lists, objects, and null."""
         parameters = toolkit_offers(_config_manager(_minimal_config_path(tmp_path)), "manage_config").parameters
@@ -684,6 +709,8 @@ class TestConsolidatedConfigManager:
         assert entry_schema["properties"]["op"]["enum"] == ["add", "replace", "remove"]
         assert entry_schema["additionalProperties"] is False
         assert entry_schema["properties"]["value"] == {}
+        assert parameters["properties"]["expected_config_sha256"]["type"] == "string"
+        assert "expected_config_sha256" not in parameters["required"]
 
     def test_manage_config_patches_full_schema_atomically(self, tmp_path: Path) -> None:
         """One patch should update unrelated Config sections through shared validation."""
@@ -752,7 +779,91 @@ class TestConsolidatedConfigManager:
 
         assert "patch validated" in result
         assert "Persisted: no (dry run)" in result
+        assert f"- Base Config SHA-256: `{sha256(original).hexdigest()}`" in result.splitlines()
         assert config_path.read_bytes() == original
+
+    @pytest.mark.parametrize("digest", ["", "a" * 63, "g" * 64, "a" * 65], ids=["empty", "short", "non-hex", "long"])
+    def test_manage_config_patch_rejects_malformed_expected_sha256(self, tmp_path: Path, digest: str) -> None:
+        """A supplied precondition must be a full hexadecimal SHA-256 digest."""
+        config_path = _minimal_config_path(tmp_path)
+        original = config_path.read_bytes()
+
+        result = _manage_config(
+            _config_manager(config_path),
+            operation="patch",
+            changes=[{"op": "replace", "path": "/models/default/id", "value": "gpt-5.6-sol"}],
+            expected_config_sha256=digest,
+        )
+
+        assert "expected_config_sha256 must be a 64-character hexadecimal SHA-256 digest" in result
+        assert "Changes were NOT applied." in result
+        assert config_path.read_bytes() == original
+
+    def test_manage_config_patch_with_matching_sha256_reports_base_and_committed_hashes(self, tmp_path: Path) -> None:
+        """A dry run returns its normalized base, which callers can pass to apply the validated patch."""
+        config_path = _minimal_config_path(tmp_path)
+        cm = _config_manager(config_path)
+        original = config_path.read_bytes()
+        base = sha256(original).hexdigest()
+        changes = [{"op": "replace", "path": "/models/default/id", "value": "gpt-5.6-sol"}]
+
+        preview = _manage_config(
+            cm,
+            operation="patch",
+            changes=changes,
+            dry_run=True,
+            expected_config_sha256=f" \t{base.upper()}\n",
+        )
+
+        assert "patch validated" in preview
+        assert f"- Base Config SHA-256: `{base}`" in preview.splitlines()
+        assert "\n- Config SHA-256:" not in preview
+        assert config_path.read_bytes() == original
+
+        applied = _manage_config(cm, operation="patch", changes=changes, expected_config_sha256=base)
+
+        assert "patch updated" in applied
+        committed = config_path.read_bytes()
+        assert yaml.safe_load(committed)["models"]["default"]["id"] == "gpt-5.6-sol"
+        committed_hash = sha256(committed).hexdigest()
+        assert committed_hash != base
+        assert f"- Config SHA-256: `{committed_hash}`" in applied.splitlines()
+        assert "Base Config SHA-256" not in applied
+
+    @pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "apply"])
+    def test_manage_config_patch_rejects_stale_inspection(self, tmp_path: Path, dry_run: bool) -> None:
+        """Even an edit outside the inspected subtree invalidates both dry runs and writes."""
+        config_path = _minimal_config_path(tmp_path)
+        cm = _config_manager(config_path)
+        original = config_path.read_bytes()
+        expected = sha256(original).hexdigest()
+        inspected = _manage_config(cm, operation="inspect", path="/models/default")
+        assert f"- Config SHA-256: `{expected}`" in inspected.splitlines()
+
+        edited = original + b"# External edit\n"
+        config_path.write_bytes(edited)
+        current = sha256(edited).hexdigest()
+
+        with (
+            patch("mindroom.custom_tools.config_manager._apply_config_patch") as apply_patch,
+            patch("mindroom.custom_tools.config_manager.commit_config") as commit_config,
+        ):
+            result = _manage_config(
+                cm,
+                operation="patch",
+                changes=[{"op": "replace", "path": "/models/default/id", "value": "gpt-5.6-sol"}],
+                dry_run=dry_run,
+                expected_config_sha256=expected,
+            )
+
+        assert "configuration file changed" in result
+        assert f"expected SHA-256: `{expected}`" in result
+        assert f"current SHA-256: `{current}`" in result
+        assert "Inspect again" in result
+        assert "Changes were NOT applied." in result
+        assert config_path.read_bytes() == edited
+        apply_patch.assert_not_called()
+        commit_config.assert_not_called()
 
     def test_manage_config_rejects_invalid_batch_without_writing(self, tmp_path: Path) -> None:
         """A later bad pointer should roll back the whole in-memory patch."""
@@ -899,7 +1010,8 @@ class TestConsolidatedConfigManager:
         assert "approved_egress" not in str(saved)
         assert "tool_approval" not in saved
 
-    def test_manage_config_surfaces_include_boundary_on_inspect_and_patch(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("path", ["", "/models/default"], ids=["root", "subtree"])
+    def test_manage_config_surfaces_include_boundary_on_inspect_and_patch(self, tmp_path: Path, path: str) -> None:
         """Composed configs should remain inspectable but reject structured writes."""
         config_path = tmp_path / "config.yaml"
         models_path = tmp_path / "models.yaml"
@@ -907,17 +1019,20 @@ class TestConsolidatedConfigManager:
         models_path.write_text("default:\n  provider: openai\n  id: gpt-5.6-terra\n", encoding="utf-8")
         cm = _config_manager(config_path)
 
-        inspected = cm.manage_config(operation="inspect", path="/models/default")
+        inspected = cm.manage_config(operation="inspect", path=path)
         rejected = _manage_config(
             cm,
             operation="patch",
             changes=[{"op": "replace", "path": "/models/default/id", "value": "gpt-5.6-sol"}],
+            expected_config_sha256="malformed",
         )
 
         assert "composed from multiple files" in inspected
         assert "structured patching is unavailable" in inspected
+        assert "Config SHA-256:" not in inspected
         assert "composed from multiple files" in rejected
         assert "Changes were NOT applied" in rejected
+        assert config_path.read_text(encoding="utf-8") == "models: !include models.yaml\n"
         assert "gpt-5.6-terra" in models_path.read_text(encoding="utf-8")
 
     def test_init_uses_explicit_config_path(self, tmp_path: Path) -> None:
@@ -2410,6 +2525,7 @@ def test_config_write_refuses_a_file_edited_while_it_validated(
         },
     )
     write_config_yaml(config, config_path)
+    expected = sha256(config_path.read_bytes()).hexdigest()
     concurrent_source = write_concurrent_edit_while_validating(monkeypatch, config_path, "talent")
     config_manager = _config_manager(config_path)
     writers = {
@@ -2417,6 +2533,7 @@ def test_config_write_refuses_a_file_edited_while_it_validated(
             config_manager,
             operation="patch",
             changes=[{"op": "replace", "path": "/agents/talent/role", "value": "Agent change"}],
+            expected_config_sha256=expected,
         ),
         "update_agent": lambda: config_manager.manage_agent(
             operation="update",
@@ -2443,3 +2560,5 @@ def test_config_write_refuses_a_file_edited_while_it_validated(
         result = writers[writer]()
 
     assert_refused_for_concurrent_edit(result, config_path, concurrent_source)
+    if writer == "patch":
+        assert "Inspect again" in result
