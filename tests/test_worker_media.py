@@ -107,13 +107,43 @@ async def test_worker_outcome_without_media_preserves_explicit_json(
         storage_path=tmp_path / "storage",
         process_env={"MINDROOM_SANDBOX_RUNNER_MODE": "true"},
     )
-    request = sandbox_runner.PreparedSandboxRunnerExecuteRequest(tool_name="calculator", function_name="calculate")
+    request = sandbox_runner.PreparedSandboxRunnerExecuteRequest(
+        tool_name="calculator",
+        function_name="calculate",
+        structured_result=True,
+    )
     config = validate_config_with_runtime({}, paths)
 
     response = await sandbox_runner._execute_prepared_request_inprocess(request, paths, config, builtin_tool_registry())
 
     assert response.ok
     assert decode_media_result(response.result) == ToolValue(content="Nothing found", structured_content=[])
+
+
+@pytest.mark.asyncio
+async def test_worker_text_call_does_not_encode_a_large_unrequested_structured_payload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A text result still fits the worker budget when its unrequested JSON would not fit beside it."""
+    content = "x" * (3 * 1024 * 1024)
+
+    async def answer(*_args: object, **_kwargs: object) -> ToolValue:
+        return ToolValue(content=content, structured_content={"text": content})
+
+    monkeypatch.setattr(sandbox_runner, "_run_toolkit_entrypoint", answer)
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "storage",
+        process_env={"MINDROOM_SANDBOX_RUNNER_MODE": "true"},
+    )
+    request = sandbox_runner.PreparedSandboxRunnerExecuteRequest(tool_name="calculator", function_name="calculate")
+    config = validate_config_with_runtime({}, paths)
+
+    response = await sandbox_runner._execute_prepared_request_inprocess(request, paths, config, builtin_tool_registry())
+
+    assert response.ok
+    assert decode_media_result(response.result) == ToolValue(content=content)
 
 
 def test_worker_file_result_becomes_inline_bytes(tmp_path: Path) -> None:

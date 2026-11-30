@@ -59,6 +59,7 @@ from mindroom.tool_system.tool_environment import (
     collected_tool_environment,
 )
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
+from mindroom.tool_system.worker_proxy_client import to_json_compatible
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
@@ -448,8 +449,8 @@ def _checked_results(
 ) -> Callable[..., Awaitable[_ToolHookResult]]:
     """Return ``func`` with each returned result (including failed tool outcomes) checked by result-transform hooks.
 
-    The call's record then gets only the checked result. A ``ToolValue`` keeps its media and flags; rewriting
-    its text drops any stale ``structured_content`` or ``saved_output``.
+    The call's record then gets only the checked result. A ``ToolValue`` keeps its media and flags, but any
+    hook that checks its text invalidates the separate, unchecked JSON. A rewrite also drops stale saved output.
     A control result, an OAuth connection prompt or an outcome that stops the run, is read after the call, so a hook
     can keep or withhold it but not rewrite it.
     """
@@ -461,16 +462,22 @@ def _checked_results(
         control = stops or is_oauth_connection_required_result(text if isinstance(result, ToolValue) else result)
         context_kwargs = resolved_context.call_hook_context_kwargs(EVENT_TOOL_RESULT_TRANSFORM, arguments)
         context = ToolResultTransformContext(**context_kwargs, tool_name=tool_name, result=text)
-        transformed = await emit_tool_result_transform(resolved_context.hooks.registry, context, rewritable=not control)
+        transformed, hooks_ran = await emit_tool_result_transform(
+            resolved_context.hooks.registry,
+            context,
+            rewritable=not control,
+        )
         if transformed is None:
             withheld = _WITHHELD_RESULT_TEMPLATE.format(tool_name=tool_name)
             return ToolOutcome(content=withheld, is_error=True, stop_after_call=stops)
+        if hooks_ran and isinstance(result, ToolValue) and result.structured_content is not None:
+            result = replace(result, structured_content=None)
         if transformed == text:
             return result
         if isinstance(result, ToolOutcome):
-            return replace(result, content=transformed, saved_output=None, structured_content=None)
+            return replace(result, content=transformed, saved_output=None)
         if isinstance(result, ToolValue):
-            return replace(result, content=transformed, structured_content=None)
+            return replace(result, content=transformed)
         return transformed
 
     return checked
@@ -850,7 +857,7 @@ def _without_given_secrets(
             redacted = masked_text(text)
             return result if redacted == text else redacted
         if isinstance(result, ToolValue):
-            structured_content = masked(result.structured_content, structured=True)
+            structured_content = masked(to_json_compatible(result.structured_content), structured=True)
             if isinstance(result, ToolOutcome) and result.saved_output is not None:
                 masked_saved = cast("dict[str, object]", masked(result.saved_output))
                 return replace(

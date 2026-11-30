@@ -349,6 +349,7 @@ A parameter with a default, such as `title: str | None = None`, receives a model
 Other parameters receive a model's `"none"`, `"null"`, `"true"`, or `"false"` string, in any case, as `None` or a boolean.
 To return media alongside text, return a `ToolValue` carrying `Image`, `Audio`, `Video`, or `File` values imported from `mindroom.plugin_api` (a plugin that imports `Image`, `Audio`, `Video`, or `File` states `"mindroom_plugin_api": "1.37"`).
 For structured callers, pass a non-null JSON value as `structured_content` when constructing a `ToolValue`; text callers still receive `content`.
+If a `tool:result_transform` hook checks the text, callers get the checked text and any media, not the separate JSON value.
 Plugins using `returns` or `structured_content` declare `"mindroom_plugin_api": "1.46"` in their manifest.
 
 Assign the tool to agents like any built-in tool:

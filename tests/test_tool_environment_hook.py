@@ -1024,7 +1024,10 @@ async def test_a_structured_result_loses_a_given_secret_too(tmp_path: Path, give
     [
         ToolValue(
             content="raw:open-sesame-123, PIN: 184627",
-            structured_content={"open-sesame-123": ["raw:open-sesame-123", 184627, {"ok": True, "count": 3}]},
+            structured_content={
+                "open-sesame-123": ["raw:open-sesame-123", 184627, {"ok": True, "count": 3}],
+                "rows": [("fixture-pin-123",)],
+            },
         ),
         ToolOutcome(content="failed with open-sesame-123", is_error=True, stop_after_call=True),
     ],
@@ -1038,6 +1041,7 @@ async def test_a_tool_value_loses_a_given_secret_in_text_and_structured_content(
     """ToolValue has no unmasked payload beside its checked presentation text."""
     given("PASSPHRASE", "open-sesame-123")
     given("PIN", "184627")
+    given("ROW_PIN", "fixture-pin-123")
     shell = _local_shell(tmp_path)
     recorded: list[object] = []
 
@@ -1056,7 +1060,7 @@ async def test_a_tool_value_loses_a_given_secret_in_text_and_structured_content(
     structured = (
         None
         if value.structured_content is None
-        else {REDACTED: [f"raw:{REDACTED}", REDACTED, {"ok": True, "count": 3}]}
+        else {REDACTED: [f"raw:{REDACTED}", REDACTED, {"ok": True, "count": 3}], "rows": [[REDACTED]]}
     )
     with structured_tool_result(), recording_tool_calls(_Recorder()):
         outcome = await shell.call(HookRegistry.empty(), {"args": ["true"]}, function=function)

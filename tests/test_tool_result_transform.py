@@ -199,23 +199,26 @@ async def test_a_replaced_structured_result_becomes_its_new_text() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rewrite", [False, True])
-async def test_result_transform_invalidates_structured_content_only_on_rewrite(*, rewrite: bool) -> None:
-    """A structured caller can see the checked payload, but never the original when a hook replaced its text."""
+@pytest.mark.parametrize("scope", ["passthrough", "rewrite", "other-room"])
+async def test_result_transform_releases_only_the_payload_it_checked(scope: str) -> None:
+    """A matching text check cannot approve unseen JSON; a hook outside the call's scope has no effect."""
     image = Image(content=b"png", mime_type="image/png")
-    value = ToolValue(content="raw page", structured_content={"page": "raw"}, images=(image,))
+    payload = {"email": "patient@example.test"}
+    value = ToolValue(content="Found one patient", structured_content=payload, images=(image,))
+    checked_text = "Checked patient count" if scope == "rewrite" else value.content
 
-    @hook(EVENT_TOOL_RESULT_TRANSFORM)
+    @hook(EVENT_TOOL_RESULT_TRANSFORM, rooms=["!other:example.test"] if scope == "other-room" else None)
     async def check(ctx: ToolResultTransformContext) -> str:
-        return "checked page" if rewrite else ctx.result
+        assert ctx.result == value.content
+        return checked_text
 
     with structured_tool_result():
         outcome = await _model_reads(_registry(check), value)
         assert client_tool_result(outcome) == {
-            "content": "checked page" if rewrite else {"page": "raw"},
+            "content": payload if scope == "other-room" else checked_text,
             "attachments": [{"kind": "image", "mime_type": "image/png"}],
         }
-    assert outcome.content == ("checked page" if rewrite else "raw page")
+    assert outcome.content == checked_text
     assert outcome.images == (image,)
 
 
