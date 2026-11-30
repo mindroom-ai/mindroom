@@ -21,7 +21,7 @@ Set up and run the bridge from the [macOS app](https://docs.mindroom.chat/instal
   On Linux and Windows, coordinate input is not bound to an app window, so whatever window covers the point receives it.
 - **Read-only folders and shell commands**: These need no application selection or macOS permissions, and they require macOS or Linux.
   On Windows, `mindroom desktop access` refuses to save them and `mindroom desktop run` refuses to start while either is saved; run `mindroom desktop access --clear-folders --no-shell` to turn them off.
-- **Signed-in browser profile** (optional): Node.js 18 or newer, Chrome or Brave, and the official Playwright MCP Bridge extension in the browser profile MindRoom will use.
+- **Signed-in browser profile** (optional): A Chromium-based browser (Chrome, Brave, Edge, Arc, Vivaldi, or Chromium) with the first-party **MindRoom Browser Control** MV3 extension installed via `mindroom desktop install-browser-extension` (no Node.js, `npx`, or reconnect token required).
 
 Application access needs an unlocked graphical session; folder and shell access also work on a headless computer or when macOS display mapping is unavailable (for example, with the lid closed).
 
@@ -234,23 +234,28 @@ See [Local Approval](#local-approval) for what each choice covers.
 
 ### Use the Signed-In Browser Profile
 
-The `browser` tool's desktop target drives the user's real browser profile through the official [Playwright MCP Bridge extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm).
-Install the extension in the local browser profile, then start the bridge with `--browser-extension`.
-The bridge also needs at least one allowed application, saved or passed with `--allow-app`; without one, starting browser control fails with `Desktop GUI is unavailable for browser control`.
-For Brave on macOS, also pass its executable and user-data root:
+The `browser` tool's desktop target drives your signed-in Chromium-based browser (Chrome, Brave, Edge, Arc, Vivaldi, or Chromium) through the first-party **MindRoom Browser Control** MV3 extension and a local Native Messaging CDP relay.
+No Node.js, `npx`, or `PLAYWRIGHT_MCP_EXTENSION_TOKEN` environment variable is required.
+
+1. Install the extension files and register Native Messaging host manifests for detected browsers:
+
+```bash
+mindroom desktop install-browser-extension
+```
+
+2. Open your browser's extensions page (for example `chrome://extensions` or `brave://extensions`), turn on **Developer mode**, click **Load unpacked**, and select the extension directory printed by the installer.
+   If you want agents to access local `file://` pages or upload local files through the browser, also enable **Allow access to file URLs** on the extension's details page.
+3. Start the desktop bridge with `--browser-extension` (and `--allow-control` plus at least one saved or `--allow-app` application when using `browser_control`; without an allowed app, browser control fails with `Desktop GUI is unavailable for browser control`):
 
 ```bash
 mindroom desktop run \
   --allow-control \
-  --browser-extension \
-  --browser-executable "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser" \
-  --browser-user-data-dir "$HOME/Library/Application Support/BraveSoftware/Brave-Browser"
+  --browser-extension
 ```
 
-For Chrome, omit the two path options to use normal Chrome discovery, or provide the matching Chrome paths.
-`browser_control(action="start", target="desktop")` requires the local control lease, starts Playwright MCP locally through `npx`, and opens the extension's connection page, where the user chooses an initial tab.
-To reconnect after bridge restarts without another browser prompt, store the reconnect token that page shows as `PLAYWRIGHT_MCP_EXTENSION_TOKEN` in the local MindRoom `.env` file with owner-only permissions.
-Treat that token as a browser-control credential, never commit it, and regenerate it from the extension page if it is exposed.
+The extension connects automatically over local per-user Native Messaging and reconnects across bridge restarts without prompts or reconnect tokens.
+Open the **MindRoom Browser Control** toolbar popup to check connection status, pause or resume automation, attach or detach tabs, or click **Use This Browser** to switch the active browser when more than one Chromium browser is connected.
+Listing tabs (`browser_read(action="tabs", target="desktop")`) discovers open tabs without attaching the Chrome debugger; MindRoom attaches lazily to a specific tab only when an action targets it, keeping the tab's `targetId` stable.
 
 See [`browser`](https://docs.mindroom.chat/tools/web-scraping-and-browser/#browser) for the desktop target's configuration and supported actions.
 For app-level control of the browser window, or for Safari and other browsers, allowlist the browser as an application.
