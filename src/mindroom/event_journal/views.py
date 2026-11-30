@@ -102,6 +102,10 @@ class ReplayView(PrincipalRows):
         """Return whether one event still owes semantic work."""
         return await self._read(journal.is_pending, event_id)
 
+    async def has_pending_for_conversation(self, *, room_id: str, thread_id: str | None) -> bool:
+        """Return whether a room or thread still owes journal work; None means the whole room."""
+        return await self._read(journal.has_pending_for_conversation, room_id=room_id, thread_id=thread_id)
+
     async def is_settled(self, event_id: str) -> bool:
         """Return whether one event has already settled."""
         return await self._read(journal.is_settled, event_id)
