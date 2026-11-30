@@ -412,7 +412,9 @@ async def capture_screenshot(
         return await tab.page.screenshot(type=resolved_type, full_page=full_page), resolved_type, None
     if target.needs_cdp_targeting:
         return await cdp_screenshot(tab.page, target, image_type=resolved_type), resolved_type, target.display_target
-    assert target.selector is not None
+    if target.selector is None:
+        msg = f"ref {target.ref!r} is not targetable (missing DOM node and CSS selector)"
+        raise ValueError(msg)
     return await tab.page.locator(target.selector).first.screenshot(type=resolved_type), resolved_type, target.selector
 
 
@@ -472,7 +474,12 @@ async def attach_staged_upload(
         if target is not None and target.needs_cdp_targeting:
             await cdp_set_input_files(tab.page, target, staged_paths)
         else:
-            await tab.page.locator(selector).first.set_input_files(
+            resolved_selector = target.selector if target is not None else selector
+            if not resolved_selector:
+                ref_label = target.ref if target is not None else selector
+                msg = f"ref {ref_label!r} is not targetable (missing DOM node and CSS selector)"
+                raise ValueError(msg)
+            await tab.page.locator(resolved_selector).first.set_input_files(
                 staged_paths,
                 timeout=timeout_ms or DEFAULT_TIMEOUT_MS,
             )

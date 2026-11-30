@@ -365,6 +365,7 @@ def index_dom_snapshot_documents(
     snapshot_payload: dict[str, Any],
     *,
     base_offset: tuple[float, float] = (0.0, 0.0),
+    is_oopif: bool = False,
 ) -> tuple[dict[str, dict[int, DomNodeInfo]], dict[str, dict[int, int]]]:
     """Index ``DOMSnapshot.captureSnapshot`` documents by ``frame_id -> {backend_node_id: DomNodeInfo}``."""
     strings = snapshot_payload.get("strings")
@@ -382,7 +383,7 @@ def index_dom_snapshot_documents(
             doc,
             strings=strings,
             offset=doc_offsets.get(doc_idx, base_offset),
-            is_main_doc=doc_idx == 0 and base_offset == (0.0, 0.0),
+            is_main_doc=doc_idx == 0 and not is_oopif,
         )
         if indexed is None:
             continue
@@ -486,9 +487,9 @@ SNAPSHOT_JS = """
   const rows = [];
   for (const el of candidates) {
     if (!(el instanceof HTMLElement)) continue;
-    if (!isVisible(el)) continue;
-    if (depthFromRoot(el) > maxDepth) continue;
     if (interactiveOnly && !isInteractive(el)) continue;
+    if (depthFromRoot(el) > maxDepth) continue;
+    if (!isVisible(el)) continue;
     const inputType = (el.getAttribute("type") || "").trim();
     const autocomplete = (el.getAttribute("autocomplete") || "").trim();
     const isSensitive =

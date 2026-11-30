@@ -17,6 +17,24 @@ if TYPE_CHECKING:
 
 CDP_ACTION_TIMEOUT_SECONDS = 30.0
 _CDP_DETACH_TIMEOUT_SECONDS = 2.0
+_OOPIF_PAINT_SYNC_TIMEOUT_SECONDS = 0.25
+
+_IFRAME_CONTENT_BOX_ORIGIN_JS = """el => {
+  const rect = el.getBoundingClientRect();
+  const cs = window.getComputedStyle(el);
+  return [
+    rect.left + el.clientLeft + (parseFloat(cs.paddingLeft) || 0),
+    rect.top + el.clientTop + (parseFloat(cs.paddingTop) || 0),
+  ];
+}"""
+
+_SYNC_PAINT_FRAME_JS = """() => new Promise(resolve => {
+  const timer = setTimeout(resolve, 60);
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    clearTimeout(timer);
+    resolve();
+  }));
+})"""
 
 _FILL_ELEMENT_JS = """function(val) {
   if (typeof this.focus === 'function') this.focus();
@@ -76,6 +94,11 @@ class ResolvedRef:
     oopif_frame: weakref.ref[Frame] | None = None
 
     @property
+    def is_targetable(self) -> bool:
+        """Return whether this ref has either a CDP ``backend_dom_node_id`` or a CSS ``selector``."""
+        return self.backend_dom_node_id is not None or self.selector is not None
+
+    @property
     def needs_cdp_targeting(self) -> bool:
         """Return whether Playwright main-frame CSS locators cannot reliably address this target."""
         return self.backend_dom_node_id is not None and (
@@ -101,6 +124,14 @@ class ResolvedRef:
             is_oopif=element.is_oopif,
             oopif_frame=oopif_frame,
         )
+
+
+def _require_selector(target: ResolvedRef) -> str:
+    if target.selector is None:
+        label = target.display_target or repr(target.ref)
+        msg = f"Target {label} is not targetable (missing DOM node and CSS selector)"
+        raise ValueError(msg)
+    return target.selector
 
 
 async def _cdp_send(
@@ -152,18 +183,70 @@ def _find_live_oopif_frame(page: Page, target: ResolvedRef) -> Frame | None:
     return None
 
 
+def _oopif_frame_chain(frame: Frame) -> list[Frame]:
+    """Return ``[frame, parent, ...]`` from ``frame`` up to (excluding) the main frame."""
+    chain: list[Frame] = []
+    seen: set[int] = set()
+    curr: Frame | None = frame
+    while curr is not None and id(curr) not in seen:
+        seen.add(id(curr))
+        parent: Frame | None = getattr(curr, "parent_frame", None)
+        if parent is None and chain:
+            break
+        chain.append(curr)
+        curr = parent
+    return chain
+
+
+async def _scroll_frame_chain_into_view(
+    frame: Frame,
+    *,
+    timeout_s: float = CDP_ACTION_TIMEOUT_SECONDS,
+) -> None:
+    """Scroll ``frame`` and any ancestor iframes into view from outermost to innermost."""
+    for ancestor in reversed(_oopif_frame_chain(frame)):
+        with suppress(Exception):
+            fe = await asyncio.wait_for(ancestor.frame_element(), timeout=timeout_s)
+            try:
+                await asyncio.wait_for(fe.scroll_into_view_if_needed(), timeout=timeout_s)
+            finally:
+                with suppress(Exception):
+                    await fe.dispose()
+
+
+async def _sync_oopif_paint(page: Page) -> None:
+    """Wait briefly for two animation frames so cross-process scroll and hit-test surfaces commit."""
+    if hasattr(page, "evaluate"):
+        with suppress(Exception):
+            await asyncio.wait_for(page.evaluate(_SYNC_PAINT_FRAME_JS), timeout=_OOPIF_PAINT_SYNC_TIMEOUT_SECONDS)
+
+
 async def _oopif_offset(frame: Frame, *, timeout_s: float = CDP_ACTION_TIMEOUT_SECONDS) -> tuple[float, float]:
-    """Return ``frame``'s viewport offset (``frame_element().bounding_box()`` is already main-viewport relative)."""
-    with suppress(Exception):
-        fe = await asyncio.wait_for(frame.frame_element(), timeout=timeout_s)
-        box = await asyncio.wait_for(fe.bounding_box(), timeout=timeout_s)
-        if isinstance(box, dict):
-            return float(box.get("x", 0.0)), float(box.get("y", 0.0))
-    return 0.0, 0.0
+    """Return ``frame``'s live main-viewport content-box origin (accounting for borders, padding, and nesting)."""
+    total_x = 0.0
+    total_y = 0.0
+    for ancestor in _oopif_frame_chain(frame):
+        with suppress(Exception):
+            fe = await asyncio.wait_for(ancestor.frame_element(), timeout=timeout_s)
+            try:
+                origin: Any = None
+                with suppress(Exception):
+                    origin = await asyncio.wait_for(fe.evaluate(_IFRAME_CONTENT_BOX_ORIGIN_JS), timeout=timeout_s)
+                if isinstance(origin, list | tuple) and len(origin) >= 2:
+                    total_x += float(origin[0])
+                    total_y += float(origin[1])
+                    continue
+                box = await asyncio.wait_for(fe.bounding_box(), timeout=timeout_s)
+                if isinstance(box, dict):
+                    return float(box.get("x", 0.0)), float(box.get("y", 0.0))
+            finally:
+                with suppress(Exception):
+                    await fe.dispose()
+    return total_x, total_y
 
 
 @asynccontextmanager
-async def _open_target_cdp(page: Page, target: ResolvedRef) -> AsyncIterator[tuple[CDPSession, tuple[float, float]]]:
+async def _open_target_cdp(page: Page, target: ResolvedRef) -> AsyncIterator[tuple[CDPSession, Frame | None]]:
     context = getattr(page, "context", None)
     new_cdp_session = getattr(context, "new_cdp_session", None)
     if new_cdp_session is None or not callable(new_cdp_session):
@@ -176,7 +259,7 @@ async def _open_target_cdp(page: Page, target: ResolvedRef) -> AsyncIterator[tup
             raise RuntimeError(msg)
         cdp: CDPSession = await asyncio.wait_for(new_cdp_session(frame), timeout=CDP_ACTION_TIMEOUT_SECONDS)
         try:
-            yield cdp, await _oopif_offset(frame)
+            yield cdp, frame
         finally:
             with suppress(Exception):
                 await asyncio.wait_for(cdp.detach(), timeout=_CDP_DETACH_TIMEOUT_SECONDS)
@@ -184,26 +267,33 @@ async def _open_target_cdp(page: Page, target: ResolvedRef) -> AsyncIterator[tup
 
     cdp = await asyncio.wait_for(new_cdp_session(page), timeout=CDP_ACTION_TIMEOUT_SECONDS)
     try:
-        yield cdp, (0.0, 0.0)
+        yield cdp, None
     finally:
         with suppress(Exception):
             await asyncio.wait_for(cdp.detach(), timeout=_CDP_DETACH_TIMEOUT_SECONDS)
 
 
 async def _scroll_and_box(
+    page: Page,
     cdp: CDPSession,
     backend_node_id: int,
-    offset: tuple[float, float],
+    oopif_frame: Frame | None,
 ) -> tuple[float, float, float, float, float, float]:
+    if oopif_frame is not None:
+        await _scroll_frame_chain_into_view(oopif_frame)
     with suppress(Exception):
         await _cdp_send(cdp, "DOM.scrollIntoViewIfNeeded", {"backendNodeId": backend_node_id})
+    if oopif_frame is not None:
+        await _sync_oopif_paint(page)
+        ox, oy = await _oopif_offset(oopif_frame)
+    else:
+        ox, oy = 0.0, 0.0
     box = await _cdp_send(cdp, "DOM.getBoxModel", {"backendNodeId": backend_node_id})
     model = box.get("model") or {}
     quad = model.get("content") or model.get("border")
     if not isinstance(quad, list) or len(quad) < 8:
         msg = "Target element has no visible box model"
         raise RuntimeError(msg)
-    ox, oy = offset
     xs = [float(quad[i]) + ox for i in range(0, 8, 2)]
     ys = [float(quad[i]) + oy for i in range(1, 8, 2)]
     min_x, max_x = min(xs), max(xs)
@@ -229,9 +319,9 @@ async def _cdp_click(
     modifiers: Sequence[str] = (),
 ) -> None:
     assert target.backend_dom_node_id is not None
-    async with _open_target_cdp(page, target) as (cdp, offset):
+    async with _open_target_cdp(page, target) as (cdp, oopif_frame):
         try:
-            cx, cy, _, _, _, _ = await _scroll_and_box(cdp, target.backend_dom_node_id, offset)
+            cx, cy, _, _, _, _ = await _scroll_and_box(page, cdp, target.backend_dom_node_id, oopif_frame)
         except Exception:
             obj_id = await _resolve_object_id(cdp, target.backend_dom_node_id)
             await _call_cdp_function(cdp, obj_id, "function() { this.click(); }")
@@ -250,14 +340,16 @@ async def _cdp_click(
 
 async def _cdp_hover(page: Page, target: ResolvedRef) -> None:
     assert target.backend_dom_node_id is not None
-    async with _open_target_cdp(page, target) as (cdp, offset):
-        cx, cy, _, _, _, _ = await _scroll_and_box(cdp, target.backend_dom_node_id, offset)
+    async with _open_target_cdp(page, target) as (cdp, oopif_frame):
+        cx, cy, _, _, _, _ = await _scroll_and_box(page, cdp, target.backend_dom_node_id, oopif_frame)
     await page.mouse.move(cx, cy)
 
 
 async def _cdp_fill(page: Page, target: ResolvedRef, value: str) -> None:
     assert target.backend_dom_node_id is not None
-    async with _open_target_cdp(page, target) as (cdp, _):
+    async with _open_target_cdp(page, target) as (cdp, oopif_frame):
+        if oopif_frame is not None:
+            await _scroll_frame_chain_into_view(oopif_frame)
         with suppress(Exception):
             await _cdp_send(cdp, "DOM.scrollIntoViewIfNeeded", {"backendNodeId": target.backend_dom_node_id})
         obj_id = await _resolve_object_id(cdp, target.backend_dom_node_id)
@@ -267,7 +359,9 @@ async def _cdp_fill(page: Page, target: ResolvedRef, value: str) -> None:
 async def _cdp_type(page: Page, target: ResolvedRef, text: str, *, slowly: bool, submit: bool) -> None:
     assert target.backend_dom_node_id is not None
     if slowly:
-        async with _open_target_cdp(page, target) as (cdp, _):
+        async with _open_target_cdp(page, target) as (cdp, oopif_frame):
+            if oopif_frame is not None:
+                await _scroll_frame_chain_into_view(oopif_frame)
             with suppress(Exception):
                 await _cdp_send(cdp, "DOM.scrollIntoViewIfNeeded", {"backendNodeId": target.backend_dom_node_id})
             try:
@@ -284,13 +378,16 @@ async def _cdp_type(page: Page, target: ResolvedRef, text: str, *, slowly: bool,
 
 async def _target_center(page: Page, target: ResolvedRef) -> tuple[float, float]:
     if target.needs_cdp_targeting and target.backend_dom_node_id is not None:
-        async with _open_target_cdp(page, target) as (cdp, offset):
-            cx, cy, _, _, _, _ = await _scroll_and_box(cdp, target.backend_dom_node_id, offset)
+        async with _open_target_cdp(page, target) as (cdp, oopif_frame):
+            cx, cy, _, _, _, _ = await _scroll_and_box(page, cdp, target.backend_dom_node_id, oopif_frame)
             return cx, cy
-    assert target.selector is not None
-    box = await page.locator(target.selector).first.bounding_box()
+    selector = _require_selector(target)
+    locator = page.locator(selector).first
+    with suppress(Exception):
+        await locator.scroll_into_view_if_needed()
+    box = await locator.bounding_box()
     if box is None:
-        msg = f"Target element {target.selector!r} has no bounding box"
+        msg = f"Target element {selector!r} has no bounding box"
         raise RuntimeError(msg)
     return float(box["x"]) + float(box["width"]) / 2.0, float(box["y"]) + float(box["height"]) / 2.0
 
@@ -335,8 +432,8 @@ async def cdp_screenshot(
 ) -> bytes:
     """Capture an element screenshot via viewport clipping for a CDP-addressed target."""
     assert target.backend_dom_node_id is not None
-    async with _open_target_cdp(page, target) as (cdp, offset):
-        _, _, x, y, width, height = await _scroll_and_box(cdp, target.backend_dom_node_id, offset)
+    async with _open_target_cdp(page, target) as (cdp, oopif_frame):
+        _, _, x, y, width, height = await _scroll_and_box(page, cdp, target.backend_dom_node_id, oopif_frame)
     return await page.screenshot(
         type=image_type,
         clip={"x": max(0.0, x), "y": max(0.0, y), "width": max(1.0, width), "height": max(1.0, height)},
@@ -377,8 +474,7 @@ async def dispatch_click(page: Page, target: ResolvedRef, request: Mapping[str, 
             modifiers=modifiers,
         )
         return
-    assert target.selector is not None
-    await page.locator(target.selector).first.click(**click_kwargs)
+    await page.locator(_require_selector(target)).first.click(**click_kwargs)
 
 
 async def dispatch_type(page: Page, target: ResolvedRef, *, text: str, slowly: bool, submit: bool) -> None:
@@ -386,8 +482,7 @@ async def dispatch_type(page: Page, target: ResolvedRef, *, text: str, slowly: b
     if target.needs_cdp_targeting:
         await _cdp_type(page, target, text, slowly=slowly, submit=submit)
         return
-    assert target.selector is not None
-    locator = page.locator(target.selector).first
+    locator = page.locator(_require_selector(target)).first
     if slowly:
         await locator.type(text, delay=75)
     else:
@@ -401,8 +496,7 @@ async def dispatch_hover(page: Page, target: ResolvedRef) -> None:
     if target.needs_cdp_targeting:
         await _cdp_hover(page, target)
         return
-    assert target.selector is not None
-    await page.locator(target.selector).first.hover()
+    await page.locator(_require_selector(target)).first.hover()
 
 
 async def dispatch_drag(page: Page, start: ResolvedRef, end: ResolvedRef) -> None:
@@ -410,9 +504,7 @@ async def dispatch_drag(page: Page, start: ResolvedRef, end: ResolvedRef) -> Non
     if start.needs_cdp_targeting or end.needs_cdp_targeting:
         await _cdp_drag(page, start, end)
         return
-    assert start.selector is not None
-    assert end.selector is not None
-    await page.drag_and_drop(start.selector, end.selector)
+    await page.drag_and_drop(_require_selector(start), _require_selector(end))
 
 
 async def dispatch_select(page: Page, target: ResolvedRef, values: list[str]) -> None:
@@ -420,8 +512,7 @@ async def dispatch_select(page: Page, target: ResolvedRef, values: list[str]) ->
     if target.needs_cdp_targeting:
         await _cdp_select(page, target, values)
         return
-    assert target.selector is not None
-    await page.select_option(target.selector, values)
+    await page.select_option(_require_selector(target), values)
 
 
 async def dispatch_fill(page: Page, target: ResolvedRef, value: str) -> None:
@@ -429,8 +520,7 @@ async def dispatch_fill(page: Page, target: ResolvedRef, value: str) -> None:
     if target.needs_cdp_targeting:
         await _cdp_fill(page, target, value)
         return
-    assert target.selector is not None
-    await page.locator(target.selector).first.fill(value)
+    await page.locator(_require_selector(target)).first.fill(value)
 
 
 __all__ = [

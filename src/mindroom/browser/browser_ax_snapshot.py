@@ -31,7 +31,9 @@ if TYPE_CHECKING:
 DEFAULT_AX_MAIN_FRAME_TIMEOUT_SECONDS = 1.5
 DEFAULT_AX_FRAME_TIMEOUT_SECONDS = 0.5
 DEFAULT_AX_TOTAL_TIMEOUT_SECONDS = 2.5
+_MAX_CDP_AX_DOM_NODES = 10_000
 _CDP_DETACH_TIMEOUT_SECONDS = 2.0
+_CDP_TIMEOUT_DETACH_TIMEOUT_SECONDS = 0.2
 
 _DOM_SNAPSHOT_PARAMS: dict[str, Any] = {
     "computedStyles": ["opacity", "visibility", "display"],
@@ -41,10 +43,27 @@ _DOM_SNAPSHOT_PARAMS: dict[str, Any] = {
 _NON_CONTENT_DOM_TAGS = frozenset(
     {"", "#document", "#text", "#comment", "html", "head", "body", "script", "style", "meta", "link", "title"},
 )
+_IFRAME_CONTENT_BOX_ORIGIN_JS = """el => {
+  const rect = el.getBoundingClientRect();
+  const cs = window.getComputedStyle(el);
+  return [
+    rect.left + el.clientLeft + (parseFloat(cs.paddingLeft) || 0),
+    rect.top + el.clientTop + (parseFloat(cs.paddingTop) || 0),
+  ];
+}"""
+
+_BACKGROUND_DETACH_TASKS: set[asyncio.Task[None]] = set()
 
 
 class _MainFrameAXUnavailableError(RuntimeError):
-    """Raised when the main-frame AX tree fails or times out so callers fall back to DOM walk."""
+    """Raised when CDP AX capture is unavailable, oversized, or timed out so callers fall back to DOM walk."""
+
+
+@dataclass(slots=True)
+class _SessionStatus:
+    """Mutable per-session status tracking whether any CDP request timed out."""
+
+    timed_out: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +80,23 @@ class _CollectConfig:
         return min(cap, max(0.05, self.deadline - time.monotonic()))
 
 
+async def _detach_cdp_session(cdp: CDPSession, *, fast: bool = False) -> None:
+    """Detach ``cdp`` with a bounded wait; on timeout let cleanup finish asynchronously."""
+    wait_s = (
+        min(_CDP_TIMEOUT_DETACH_TIMEOUT_SECONDS, _CDP_DETACH_TIMEOUT_SECONDS) if fast else _CDP_DETACH_TIMEOUT_SECONDS
+    )
+
+    async def _do_detach() -> None:
+        with suppress(Exception):
+            await asyncio.wait_for(cdp.detach(), timeout=_CDP_DETACH_TIMEOUT_SECONDS)
+
+    task = asyncio.create_task(_do_detach())
+    _BACKGROUND_DETACH_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_DETACH_TASKS.discard)
+    with suppress(TimeoutError, Exception):
+        await asyncio.wait_for(asyncio.shield(task), timeout=wait_s)
+
+
 def _walk_frame_tree(tree_node: Mapping[str, Any], *, is_main: bool = True) -> list[tuple[str, str, bool]]:
     frame = tree_node.get("frame")
     result: list[tuple[str, str, bool]] = []
@@ -70,6 +106,80 @@ def _walk_frame_tree(tree_node: Mapping[str, Any], *, is_main: bool = True) -> l
         if isinstance(child, dict):
             result.extend(_walk_frame_tree(child, is_main=False))
     return result
+
+
+def _count_dom_snapshot_nodes(dom_snap: Mapping[str, Any]) -> int:
+    """Return total DOM node count across all documents in a ``DOMSnapshot.captureSnapshot`` payload."""
+    documents = dom_snap.get("documents")
+    if not isinstance(documents, list):
+        return 0
+    total = 0
+    for doc in documents:
+        if not isinstance(doc, dict):
+            continue
+        nodes = doc.get("nodes")
+        if isinstance(nodes, dict):
+            node_names = nodes.get("nodeName")
+            if isinstance(node_names, list):
+                total += len(node_names)
+    return total
+
+
+async def _dom_element_count_exceeds_limit(
+    cdp: CDPSession,
+    timeout_s: float,
+    status: _SessionStatus,
+) -> bool:
+    """Fast O(1) element-count guard so giant pages skip heavy DOMSnapshot/AX construction."""
+    try:
+        eval_res = await asyncio.wait_for(
+            cdp.send(
+                "Runtime.evaluate",
+                {"expression": "document.getElementsByTagName('*').length", "returnByValue": True},
+            ),
+            timeout=timeout_s,
+        )
+    except TimeoutError as exc:
+        status.timed_out = True
+        raise _MainFrameAXUnavailableError from exc
+    except Exception:
+        return False
+    value = (eval_res.get("result") or {}).get("value") if isinstance(eval_res, dict) else None
+    return isinstance(value, int) and not isinstance(value, bool) and value > _MAX_CDP_AX_DOM_NODES
+
+
+async def _capture_dom_snapshot(
+    cdp: CDPSession,
+    cfg: _CollectConfig,
+    *,
+    base_offset: tuple[float, float],
+    is_oopif: bool,
+    status: _SessionStatus,
+) -> tuple[dict[str, dict[int, DomNodeInfo]], dict[str, dict[int, int]]]:
+    """Capture and index DOMSnapshot documents, aborting early if oversized or timed out."""
+    try:
+        dom_snap = await asyncio.wait_for(
+            cdp.send("DOMSnapshot.captureSnapshot", _DOM_SNAPSHOT_PARAMS),
+            timeout=cfg.budget(is_main=not is_oopif),
+        )
+    except TimeoutError as exc:
+        status.timed_out = True
+        raise _MainFrameAXUnavailableError from exc
+    except Exception:
+        return {}, {}
+
+    if not isinstance(dom_snap, dict):
+        return {}, {}
+    if _count_dom_snapshot_nodes(dom_snap) > _MAX_CDP_AX_DOM_NODES:
+        raise _MainFrameAXUnavailableError
+    with suppress(Exception):
+        return await asyncio.to_thread(
+            index_dom_snapshot_documents,
+            dom_snap,
+            base_offset=base_offset,
+            is_oopif=is_oopif,
+        )
+    return {}, {}
 
 
 async def _resolve_selector_bids(
@@ -104,6 +214,52 @@ def _main_dom_appears_non_empty(
     return any(info.tag not in _NON_CONTENT_DOM_TAGS for info in dom_by_frame[main_frame_id].values())
 
 
+async def _resolve_allowed_main_bids(
+    cdp: CDPSession,
+    cfg: _CollectConfig,
+    frames: list[tuple[str, str, bool]],
+    parents_by_frame: Mapping[str, dict[int, int]],
+    *,
+    is_oopif: bool,
+    status: _SessionStatus,
+) -> set[int] | None:
+    if cfg.selector is None or is_oopif or not frames:
+        return None
+    try:
+        return await _resolve_selector_bids(
+            cdp,
+            cfg.selector,
+            parents_by_frame.get(frames[0][0], {}),
+            cfg.budget(is_main=True),
+        )
+    except TimeoutError:
+        status.timed_out = True
+        return set()
+    except Exception:
+        return set()
+
+
+async def _fetch_frame_ax_nodes(
+    cdp: CDPSession,
+    frame_id: str,
+    *,
+    timeout_s: float,
+    status: _SessionStatus,
+) -> list[dict[str, Any]] | None:
+    try:
+        ax_res = await asyncio.wait_for(
+            cdp.send("Accessibility.getFullAXTree", {"frameId": frame_id}),
+            timeout=timeout_s,
+        )
+    except TimeoutError:
+        status.timed_out = True
+        return None
+    except Exception:
+        return None
+    ax_nodes = ax_res.get("nodes") if isinstance(ax_res, dict) else None
+    return ax_nodes if isinstance(ax_nodes, list) else None
+
+
 async def _collect_session_snapshot(
     cdp: CDPSession,
     cfg: _CollectConfig,
@@ -111,42 +267,38 @@ async def _collect_session_snapshot(
     base_offset: tuple[float, float],
     is_oopif: bool,
     remaining_limit: int,
+    status: _SessionStatus,
 ) -> tuple[list[SnapshotElement], set[str], set[str], bool]:
-    frame_tree = await asyncio.wait_for(cdp.send("Page.getFrameTree"), timeout=cfg.budget(is_main=not is_oopif))
+    if await _dom_element_count_exceeds_limit(cdp, cfg.budget(is_main=not is_oopif), status):
+        raise _MainFrameAXUnavailableError
+
+    try:
+        frame_tree = await asyncio.wait_for(cdp.send("Page.getFrameTree"), timeout=cfg.budget(is_main=not is_oopif))
+    except TimeoutError as exc:
+        status.timed_out = True
+        raise _MainFrameAXUnavailableError from exc
     frames = _walk_frame_tree(frame_tree.get("frameTree") or {}, is_main=not is_oopif)
 
-    dom_by_frame: dict[str, dict[int, DomNodeInfo]] = {}
-    parents_by_frame: dict[str, dict[int, int]] = {}
-    with suppress(Exception):
-        dom_snap = await asyncio.wait_for(
-            cdp.send("DOMSnapshot.captureSnapshot", _DOM_SNAPSHOT_PARAMS),
-            timeout=cfg.budget(is_main=not is_oopif),
-        )
-        dom_by_frame, parents_by_frame = await asyncio.to_thread(
-            index_dom_snapshot_documents,
-            dom_snap,
-            base_offset=base_offset,
-        )
-
-    allowed_main_bids: set[int] | None = None
-    if cfg.selector is not None and not is_oopif and frames:
-        try:
-            allowed_main_bids = await _resolve_selector_bids(
-                cdp,
-                cfg.selector,
-                parents_by_frame.get(frames[0][0], {}),
-                cfg.budget(is_main=True),
-            )
-        except Exception:
-            allowed_main_bids = set()
+    dom_by_frame, parents_by_frame = await _capture_dom_snapshot(
+        cdp,
+        cfg,
+        base_offset=base_offset,
+        is_oopif=is_oopif,
+        status=status,
+    )
+    allowed_main_bids = await _resolve_allowed_main_bids(
+        cdp,
+        cfg,
+        frames,
+        parents_by_frame,
+        is_oopif=is_oopif,
+        status=status,
+    )
 
     collected: list[SnapshotElement] = []
-    seen_frame_ids: set[str] = set()
-    seen_urls: set[str] = set()
+    seen_frame_ids = {fid for fid, _, _ in frames}
+    seen_urls = {url for _, url, _ in frames if url}
     for frame_id, frame_url, is_main in frames:
-        seen_frame_ids.add(frame_id)
-        if frame_url:
-            seen_urls.add(frame_url)
         if len(collected) >= remaining_limit or (cfg.selector is not None and not is_main):
             continue
         rem = cfg.deadline - time.monotonic()
@@ -155,14 +307,8 @@ async def _collect_session_snapshot(
                 raise _MainFrameAXUnavailableError
             break
         frame_cap = cfg.main_frame_timeout_s if is_main else cfg.per_frame_timeout_s
-        ax_res: dict[str, Any] | None = None
-        with suppress(Exception):
-            ax_res = await asyncio.wait_for(
-                cdp.send("Accessibility.getFullAXTree", {"frameId": frame_id}),
-                timeout=min(frame_cap, rem),
-            )
-        ax_nodes = ax_res.get("nodes") if isinstance(ax_res, dict) else None
-        if not isinstance(ax_nodes, list):
+        ax_nodes = await _fetch_frame_ax_nodes(cdp, frame_id, timeout_s=min(frame_cap, rem), status=status)
+        if ax_nodes is None:
             if is_main:
                 raise _MainFrameAXUnavailableError
             continue
@@ -188,14 +334,43 @@ async def _collect_session_snapshot(
     return collected, seen_frame_ids, seen_urls, _main_dom_appears_non_empty(dom_by_frame, main_fid)
 
 
+def _oopif_frame_chain(frame: Frame) -> list[Frame]:
+    """Return ``[frame, parent, ...]`` from ``frame`` up to (excluding) the main frame."""
+    chain: list[Frame] = []
+    seen: set[int] = set()
+    curr: Frame | None = frame
+    while curr is not None and id(curr) not in seen:
+        seen.add(id(curr))
+        parent: Frame | None = getattr(curr, "parent_frame", None)
+        if parent is None and chain:
+            break
+        chain.append(curr)
+        curr = parent
+    return chain
+
+
 async def _frame_viewport_offset(frame: Frame, *, timeout_s: float) -> tuple[float, float]:
-    """Return ``frame``'s viewport offset (``frame_element().bounding_box()`` is already main-viewport relative)."""
-    with suppress(Exception):
-        fe = await asyncio.wait_for(frame.frame_element(), timeout=timeout_s)
-        box = await asyncio.wait_for(fe.bounding_box(), timeout=timeout_s)
-        if isinstance(box, dict):
-            return float(box.get("x", 0.0)), float(box.get("y", 0.0))
-    return 0.0, 0.0
+    """Return ``frame``'s main-viewport content-box origin (accounting for borders, padding, and nesting)."""
+    total_x = 0.0
+    total_y = 0.0
+    for ancestor in _oopif_frame_chain(frame):
+        with suppress(Exception):
+            fe = await asyncio.wait_for(ancestor.frame_element(), timeout=timeout_s)
+            try:
+                origin: Any = None
+                with suppress(Exception):
+                    origin = await asyncio.wait_for(fe.evaluate(_IFRAME_CONTENT_BOX_ORIGIN_JS), timeout=timeout_s)
+                if isinstance(origin, list | tuple) and len(origin) >= 2:
+                    total_x += float(origin[0])
+                    total_y += float(origin[1])
+                    continue
+                box = await asyncio.wait_for(fe.bounding_box(), timeout=timeout_s)
+                if isinstance(box, dict):
+                    return float(box.get("x", 0.0)), float(box.get("y", 0.0))
+            finally:
+                with suppress(Exception):
+                    await fe.dispose()
+    return total_x, total_y
 
 
 async def _collect_oopif_frames(
@@ -227,6 +402,7 @@ async def _collect_oopif_frames(
             )
         if frame_cdp is None:
             continue
+        frame_status = _SessionStatus()
         try:
             with suppress(Exception):
                 offset = await _frame_viewport_offset(frame, timeout_s=cfg.budget())
@@ -236,14 +412,14 @@ async def _collect_oopif_frames(
                     base_offset=offset,
                     is_oopif=True,
                     remaining_limit=limit - len(elements),
+                    status=frame_status,
                 )
                 elements.extend(sub_elements)
                 for fid in sub_fids:
                     if fid not in seen_frame_ids:
                         frame_refs[fid] = weakref.ref(frame)
         finally:
-            with suppress(Exception):
-                await asyncio.wait_for(frame_cdp.detach(), timeout=_CDP_DETACH_TIMEOUT_SECONDS)
+            await _detach_cdp_session(frame_cdp, fast=frame_status.timed_out)
 
 
 async def capture_cdp_ax_snapshot(
@@ -278,6 +454,7 @@ async def capture_cdp_ax_snapshot(
         return None
 
     frame_refs: dict[str, weakref.ref[Frame]] = {}
+    main_status = _SessionStatus()
     try:
         elements, seen_frame_ids, seen_urls, dom_non_empty = await _collect_session_snapshot(
             cdp,
@@ -285,12 +462,12 @@ async def capture_cdp_ax_snapshot(
             base_offset=(0.0, 0.0),
             is_oopif=False,
             remaining_limit=limit,
+            status=main_status,
         )
     except Exception:
         return None
     finally:
-        with suppress(Exception):
-            await asyncio.wait_for(cdp.detach(), timeout=_CDP_DETACH_TIMEOUT_SECONDS)
+        await _detach_cdp_session(cdp, fast=main_status.timed_out)
 
     if selector is None and len(elements) < limit:
         await _collect_oopif_frames(

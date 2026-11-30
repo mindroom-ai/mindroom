@@ -384,7 +384,7 @@ def _build_snapshot_element(
         return None
 
     is_interactive = role_lower in INTERACTIVE_AX_ROLES or is_editable_host or is_clickable_generic
-    if interactive_only and not is_interactive:
+    if (interactive_only and not is_interactive) or (is_interactive and bid is None):
         return None
     if (ctx.allowed_bids is not None and (bid is None or bid not in ctx.allowed_bids)) or (
         ctx.dom_nodes is not None and bid is not None and (dom is None or not dom.visible)

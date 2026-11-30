@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import http.server
+import io
 import json
 import os
 import shutil
@@ -14,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from PIL import Image
 from playwright.async_api import async_playwright
 
 from mindroom.browser import browser_ax_snapshot as bas
@@ -34,9 +36,11 @@ from mindroom.browser.cdp_targeting import ResolvedRef, dispatch_fill, dispatch_
 from mindroom.browser.page_snapshot import BrowserTabState, capture_snapshot, give_chromium_a_short_tmpdir
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.custom_tools.browser import BrowserTools
+from mindroom.desktop.local_browser_actions import ACTION_HANDLERS
+from mindroom.desktop.playwright_mcp import PlaywrightBrowserError
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Sequence
     from pathlib import Path
 
     from playwright.async_api import Browser, BrowserContext, Page
@@ -80,14 +84,18 @@ class _LocalHtmlServer:
         self._server.server_close()
 
 
-async def _launch_headless_chromium(tmp_path: Path) -> AsyncIterator[tuple[Browser, BrowserContext, Page]]:
+async def _launch_headless_chromium(
+    tmp_path: Path,
+    *,
+    extra_args: Sequence[str] = (),
+) -> AsyncIterator[tuple[Browser, BrowserContext, Page]]:
     chromium = _find_chromium_executable()
     if chromium is None:
         pytest.skip("Chromium binary required for real CDP AX snapshot integration tests")
     launch_kwargs: dict[str, Any] = {
         "executable_path": chromium,
         "headless": True,
-        "args": ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"],
+        "args": ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", *extra_args],
     }
     give_chromium_a_short_tmpdir(launch_kwargs)
     _ = tmp_path
@@ -886,7 +894,13 @@ def test_extract_ax_elements_traverses_preorder_document_order_with_cycle_guard_
     # Deliberately arranged in BFS order (shallow footer links appear before deep form controls).
     bfs_nodes: list[dict[str, Any]] = [
         {"nodeId": "root", "role": {"value": "RootWebArea"}, "childIds": ["nav", "deep-1", "footer"]},
-        {"nodeId": "nav", "parentId": "root", "role": {"value": "link"}, "name": {"value": "Home"}},
+        {
+            "nodeId": "nav",
+            "parentId": "root",
+            "role": {"value": "link"},
+            "name": {"value": "Home"},
+            "backendDOMNodeId": 1,
+        },
         {"nodeId": "deep-1", "parentId": "root", "role": {"value": "generic"}, "childIds": ["deep-2"]},
         {
             "nodeId": "footer",
@@ -895,11 +909,41 @@ def test_extract_ax_elements_traverses_preorder_document_order_with_cycle_guard_
             "childIds": ["f1", "f2", "f3"],
         },
         {"nodeId": "deep-2", "parentId": "deep-1", "role": {"value": "form"}, "childIds": ["email", "order"]},
-        {"nodeId": "f1", "parentId": "footer", "role": {"value": "link"}, "name": {"value": "Footer 1"}},
-        {"nodeId": "f2", "parentId": "footer", "role": {"value": "link"}, "name": {"value": "Footer 2"}},
-        {"nodeId": "f3", "parentId": "footer", "role": {"value": "link"}, "name": {"value": "Footer 3"}},
-        {"nodeId": "email", "parentId": "deep-2", "role": {"value": "textbox"}, "name": {"value": "Email"}},
-        {"nodeId": "order", "parentId": "deep-2", "role": {"value": "button"}, "name": {"value": "Place order"}},
+        {
+            "nodeId": "f1",
+            "parentId": "footer",
+            "role": {"value": "link"},
+            "name": {"value": "Footer 1"},
+            "backendDOMNodeId": 2,
+        },
+        {
+            "nodeId": "f2",
+            "parentId": "footer",
+            "role": {"value": "link"},
+            "name": {"value": "Footer 2"},
+            "backendDOMNodeId": 3,
+        },
+        {
+            "nodeId": "f3",
+            "parentId": "footer",
+            "role": {"value": "link"},
+            "name": {"value": "Footer 3"},
+            "backendDOMNodeId": 4,
+        },
+        {
+            "nodeId": "email",
+            "parentId": "deep-2",
+            "role": {"value": "textbox"},
+            "name": {"value": "Email"},
+            "backendDOMNodeId": 5,
+        },
+        {
+            "nodeId": "order",
+            "parentId": "deep-2",
+            "role": {"value": "button"},
+            "name": {"value": "Place order"},
+            "backendDOMNodeId": 6,
+        },
     ]
     ordered = extract_ax_elements(bfs_nodes, ctx, interactive_only=True, max_depth=12, remaining_limit=4)
     assert [el.name for el in ordered] == ["Home", "Email", "Place order", "Footer 1"]
@@ -909,12 +953,19 @@ def test_extract_ax_elements_traverses_preorder_document_order_with_cycle_guard_
         {"nodeId": "root", "role": {"value": "RootWebArea"}, "childIds": ["grp-1", "self-loop", "cyc-entry"]},
         {"nodeId": "grp-1", "parentId": "root", "role": {"value": "group"}, "childIds": ["grp-2"]},
         {"nodeId": "grp-2", "parentId": "grp-1", "role": {"value": "group"}, "childIds": ["too-deep"]},
-        {"nodeId": "too-deep", "parentId": "grp-2", "role": {"value": "button"}, "name": {"value": "Too Deep"}},
+        {
+            "nodeId": "too-deep",
+            "parentId": "grp-2",
+            "role": {"value": "button"},
+            "name": {"value": "Too Deep"},
+            "backendDOMNodeId": 10,
+        },
         {
             "nodeId": "self-loop",
             "parentId": "root",
             "role": {"value": "button"},
             "name": {"value": "Self Loop"},
+            "backendDOMNodeId": 11,
             "childIds": ["self-loop"],
         },
         {
@@ -922,6 +973,7 @@ def test_extract_ax_elements_traverses_preorder_document_order_with_cycle_guard_
             "parentId": "root",
             "role": {"value": "button"},
             "name": {"value": "Cycle Entry"},
+            "backendDOMNodeId": 12,
             "childIds": ["cyc-back"],
         },
         {
@@ -929,11 +981,24 @@ def test_extract_ax_elements_traverses_preorder_document_order_with_cycle_guard_
             "parentId": "cyc-entry",
             "role": {"value": "button"},
             "name": {"value": "Cycle Back"},
+            "backendDOMNodeId": 13,
             "childIds": ["cyc-entry"],
         },
-        {"nodeId": "cyc-a", "role": {"value": "button"}, "name": {"value": "Cycle A"}, "childIds": ["cyc-b"]},
-        {"nodeId": "cyc-b", "role": {"value": "button"}, "name": {"value": "Cycle B"}, "childIds": ["cyc-a"]},
-        {"role": {"value": "button"}, "name": {"value": "Unkeyed Orphan"}},
+        {
+            "nodeId": "cyc-a",
+            "role": {"value": "button"},
+            "name": {"value": "Cycle A"},
+            "backendDOMNodeId": 14,
+            "childIds": ["cyc-b"],
+        },
+        {
+            "nodeId": "cyc-b",
+            "role": {"value": "button"},
+            "name": {"value": "Cycle B"},
+            "backendDOMNodeId": 15,
+            "childIds": ["cyc-a"],
+        },
+        {"role": {"value": "button"}, "name": {"value": "Unkeyed Orphan"}, "backendDOMNodeId": 16},
     ]
     extracted = extract_ax_elements(tricky_nodes, ctx, interactive_only=True, max_depth=2, remaining_limit=20)
     assert [el.name for el in extracted] == [
@@ -1456,5 +1521,312 @@ async def test_chromium_deep_top_form_preserved_before_250_shallow_footer_links_
 
             positions = [text.index(label) for label in expected_labels]
             assert positions == sorted(positions)
+    finally:
+        server.close()
+
+
+def test_dom_snapshot_is_oopif_flag_disables_main_doc_selectors_even_at_zero_offset() -> None:
+    """Explicit is_oopif=True prevents main-document CSS selector generation even when base_offset is (0, 0)."""
+    payload: dict[str, Any] = {
+        "strings": ["oopif-1", "BUTTON", "id", "save-btn", "1", "visible", "block"],
+        "documents": [
+            {
+                "frameId": 0,
+                "nodes": {
+                    "parentIndex": [-1],
+                    "nodeType": [1],
+                    "nodeName": [1],
+                    "backendNodeId": [99],
+                    "attributes": [[2, 3]],
+                },
+                "layout": {
+                    "nodeIndex": [0],
+                    "styles": [[4, 5, 6]],
+                    "bounds": [[0, 0, 80, 30]],
+                },
+            },
+        ],
+    }
+    main_frames, _ = index_dom_snapshot_documents(payload, base_offset=(0.0, 0.0), is_oopif=False)
+    oopif_frames, _ = index_dom_snapshot_documents(payload, base_offset=(0.0, 0.0), is_oopif=True)
+
+    assert main_frames["oopif-1"][99].selector == "#save-btn"
+    assert oopif_frames["oopif-1"][99].selector is None
+
+
+@pytest.mark.asyncio
+async def test_large_dom_snapshot_exceeding_node_cap_skips_indexing_and_ax_tree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When DOMSnapshot reports more than _MAX_CDP_AX_DOM_NODES nodes, skip indexing and getFullAXTree."""
+    called_methods: list[str] = []
+    index_called = False
+    orig_index = bas.index_dom_snapshot_documents
+
+    def _spy_index(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        nonlocal index_called
+        index_called = True
+        return orig_index(*args, **kwargs)
+
+    monkeypatch.setattr(bas, "index_dom_snapshot_documents", _spy_index)
+    node_count = bas._MAX_CDP_AX_DOM_NODES + 1
+
+    class _LargeDOMSnapshotCDP:
+        async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            _ = params
+            called_methods.append(method)
+            if method == "Page.getFrameTree":
+                return {"frameTree": {"frame": {"id": "main", "url": "https://huge.example/"}, "childFrames": []}}
+            if method == "DOMSnapshot.captureSnapshot":
+                return {
+                    "strings": ["main", "DIV"],
+                    "documents": [{"frameId": 0, "nodes": {"nodeName": [1] * node_count}}],
+                }
+            if method == "Accessibility.getFullAXTree":
+                msg = "Accessibility.getFullAXTree must not be called for oversized DOMs"
+                raise AssertionError(msg)
+            return {}
+
+        async def detach(self) -> None:
+            pass
+
+    ctx = SimpleNamespace(new_cdp_session=AsyncMock(return_value=_LargeDOMSnapshotCDP()))
+    page: Any = SimpleNamespace(
+        context=ctx,
+        frames=[],
+        main_frame=None,
+        url="https://huge.example/",
+        title=AsyncMock(return_value="Huge"),
+    )
+
+    result = await capture_cdp_ax_snapshot(page, limit=200, depth=12, interactive_only=True)
+    assert result is None
+    assert "DOMSnapshot.captureSnapshot" in called_methods
+    assert "Accessibility.getFullAXTree" not in called_methods
+    assert index_called is False
+
+
+@pytest.mark.asyncio
+async def test_ax_timeout_detaches_cdp_session_asynchronously_without_stalling_fallback() -> None:
+    """If Accessibility.getFullAXTree times out, a stalled detach() does not block fallback for 2s."""
+
+    class _StalledDetachOnTimeoutCDP:
+        async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            _ = params
+            if method == "Page.getFrameTree":
+                return {"frameTree": {"frame": {"id": "main", "url": "https://slow.example/"}, "childFrames": []}}
+            if method == "DOMSnapshot.captureSnapshot":
+                return {"documents": [], "strings": []}
+            if method == "Accessibility.getFullAXTree":
+                await asyncio.sleep(5.0)
+            return {}
+
+        async def detach(self) -> None:
+            await asyncio.sleep(5.0)
+
+    ctx = SimpleNamespace(new_cdp_session=AsyncMock(return_value=_StalledDetachOnTimeoutCDP()))
+    page: Any = SimpleNamespace(
+        context=ctx,
+        frames=[],
+        main_frame=None,
+        url="https://slow.example/",
+        title=AsyncMock(return_value="Slow"),
+    )
+
+    start = time.perf_counter()
+    result = await capture_cdp_ax_snapshot(
+        page,
+        limit=50,
+        depth=12,
+        interactive_only=True,
+        main_frame_timeout_s=0.05,
+        per_frame_timeout_s=0.05,
+        total_timeout_s=0.1,
+    )
+    elapsed = time.perf_counter() - start
+
+    assert result is None
+    assert elapsed < 0.8
+
+
+@pytest.mark.asyncio
+async def test_untargetable_ref_skipped_when_interactive_and_rejected_cleanly_by_act_and_screenshot() -> None:
+    """Interactive AX nodes without backendDOMNodeId are skipped, and untargetable refs raise clean errors."""
+    ctx = FrameAXContext(
+        frame_id="main",
+        frame_url="https://app.example/",
+        is_main_frame=True,
+        is_oopif=False,
+        dom_nodes=None,
+        allowed_bids=None,
+    )
+    ax_nodes: list[dict[str, Any]] = [
+        {"nodeId": "1", "role": {"value": "RootWebArea"}, "childIds": ["2", "3", "4"]},
+        {"nodeId": "2", "parentId": "1", "role": {"value": "button"}, "name": {"value": "Ghost Button"}},
+        {
+            "nodeId": "3",
+            "parentId": "1",
+            "role": {"value": "button"},
+            "name": {"value": "Real Button"},
+            "backendDOMNodeId": 42,
+        },
+        {"nodeId": "4", "parentId": "1", "role": {"value": "StaticText"}, "name": {"value": "Read Only Copy"}},
+    ]
+
+    interactive = extract_ax_elements(ax_nodes, ctx, interactive_only=True, max_depth=12, remaining_limit=20)
+    assert [el.name for el in interactive] == ["Real Button"]
+
+    all_elements = extract_ax_elements(ax_nodes, ctx, interactive_only=False, max_depth=12, remaining_limit=20)
+    assert [el.name for el in all_elements] == ["Real Button", "Read Only Copy"]
+
+    tab = BrowserTabState(target_id="tab-untargetable", page=MagicMock())
+    tab.ref_targets["e9"] = ResolvedRef(ref="e9", selector=None, backend_dom_node_id=None)
+
+    for request in (
+        {"kind": "click", "ref": "e9"},
+        {"kind": "hover", "ref": "e9"},
+        {"kind": "type", "ref": "e9", "text": "hi"},
+        {"kind": "drag", "startRef": "e9", "endRef": "#dst"},
+        {"kind": "select", "ref": "e9", "values": ["a"]},
+        {"kind": "fill", "fields": [{"ref": "e9", "value": "v"}]},
+        {"kind": "evaluate", "ref": "e9", "fn": "el => el.tagName"},
+    ):
+        with pytest.raises(ValueError, match="not targetable"):
+            pc.validate_act_request(tab, request)
+
+    with pytest.raises(ValueError, match="not targetable"):
+        await pc.capture_screenshot(tab, ref="e9")
+
+    host: Any = SimpleNamespace(
+        require_bound_tab=AsyncMock(return_value=("tab-untargetable", tab)),
+    )
+    with pytest.raises(PlaywrightBrowserError, match="not targetable"):
+        await ACTION_HANDLERS["act"](host, {"request": {"kind": "click", "ref": "e9"}})
+
+
+@pytest.mark.asyncio
+async def test_chromium_below_fold_bordered_padded_cross_origin_iframe_first_click(tmp_path: Path) -> None:
+    """Real Chromium (--site-per-process) hits a below-the-fold bordered+padded OOPIF button on the very first click."""
+    server_b = _LocalHtmlServer(
+        {
+            "/cross": """<!doctype html>
+            <html><body style="margin:0;padding:0;background:white">
+              <button
+                id="below-btn"
+                style="width:24px;height:24px;padding:0;border:0;display:block;background:rgb(0,255,0)"
+                aria-label="Below Fold Cross Button"
+                onclick="window.__clicked=(window.__clicked||0)+1"
+                onmouseenter="window.__hovered=(window.__hovered||0)+1"
+              ></button>
+            </body></html>""",
+        },
+    )
+    server_a = _LocalHtmlServer(
+        {
+            "/": f"""<!doctype html>
+            <html><head><title>Below Fold OOPIF</title></head><body style="margin:0;padding:0">
+              <iframe
+                id="cross-frame"
+                src="http://localhost:{server_b.port}/cross"
+                style="margin-top:1600px;margin-left:40px;border:12px solid #222;padding:10px;width:240px;height:100px;display:block;box-sizing:content-box"
+              ></iframe>
+            </body></html>""",
+        },
+    )
+    try:
+        async for _, _, page in _launch_headless_chromium(tmp_path, extra_args=("--site-per-process",)):
+            await page.goto(f"http://127.0.0.1:{server_a.port}/", wait_until="networkidle")
+            tab = BrowserTabState(target_id="tab-below-oopif", page=page)
+            snap = await capture_snapshot(tab, snapshot_format="ai")
+            text = str(snap["snapshot"])
+
+            assert "Below Fold Cross Button" in text
+            below_ref = next(
+                ref
+                for ref, target in tab.ref_targets.items()
+                if target.is_oopif and f"[{ref}] button: Below Fold Cross Button" in text
+            )
+            cross_frame = next(f for f in page.frames if "/cross" in f.url)
+
+            # Confirm page is still at top before the very first act click.
+            assert await page.evaluate("() => window.scrollY") == 0
+
+            await pc.execute_act(tab, {"kind": "click", "ref": below_ref}, on_close=lambda: None)
+            assert await cross_frame.evaluate("() => window.__clicked") == 1
+
+            # Reset scroll to top and verify hover + element screenshot also scroll and hit content-box origin.
+            await page.evaluate("() => window.scrollTo(0, 0)")
+            await page.mouse.move(0, 0)
+            await pc.execute_act(tab, {"kind": "hover", "ref": below_ref}, on_close=lambda: None)
+            assert (await cross_frame.evaluate("() => window.__hovered || 0")) >= 1
+
+            await page.evaluate("() => window.scrollTo(0, 0)")
+            png_bytes, img_type, display = await pc.capture_screenshot(tab, ref=below_ref, image_type="png")
+            assert img_type == "png"
+            assert display == f"ref:{below_ref}"
+            assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+            with Image.open(io.BytesIO(png_bytes)) as img:
+                rgb = img.convert("RGB")
+                assert rgb.size == (24, 24)
+                assert rgb.getpixel((12, 12)) == (0, 255, 0)
+    finally:
+        server_a.close()
+        server_b.close()
+
+
+@pytest.mark.asyncio
+async def test_chromium_large_5000_row_page_skips_get_full_ax_tree_and_completes_fast(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real Chromium skips Accessibility.getFullAXTree on a 5,000-row page and completes well under 2.5s."""
+    rows_html = "\n".join(
+        f'<tr><td>{i}</td><td><span>Item {i}</span></td><td><a href="#item-{i}">View {i}</a></td>'
+        f"<td><button>Edit {i}</button></td><td><span>Active</span></td></tr>"
+        for i in range(1, 5001)
+    )
+    server = _LocalHtmlServer(
+        {
+            "/": f"<!doctype html><html><head><title>Large Table</title></head>"
+            f"<body><table><tbody>{rows_html}</tbody></table></body></html>",
+        },
+    )
+    try:
+        async for _, context, page in _launch_headless_chromium(tmp_path):
+            await page.goto(f"http://127.0.0.1:{server.port}/", wait_until="domcontentloaded")
+            tab = BrowserTabState(target_id="tab-5k", page=page)
+
+            cdp_methods: list[str] = []
+            orig_new_cdp = context.new_cdp_session
+
+            def _make_spy_session_factory(
+                factory: Any,  # noqa: ANN401
+                recorded: list[str],
+            ) -> Any:  # noqa: ANN401
+                async def _spy_new_cdp_session(target_obj: Any) -> Any:  # noqa: ANN401
+                    session = await factory(target_obj)
+                    orig_send = session.send
+
+                    async def _spy_send(method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+                        recorded.append(method)
+                        return await (orig_send(method, params) if params is not None else orig_send(method))
+
+                    monkeypatch.setattr(session, "send", _spy_send)
+                    return session
+
+                return _spy_new_cdp_session
+
+            monkeypatch.setattr(context, "new_cdp_session", _make_spy_session_factory(orig_new_cdp, cdp_methods))
+
+            start = time.perf_counter()
+            snap = await capture_snapshot(tab, snapshot_format="ai")
+            elapsed = time.perf_counter() - start
+
+            assert "Accessibility.getFullAXTree" not in cdp_methods
+            assert elapsed < 2.5, f"5,000-row snapshot took {elapsed:.3f}s (expected < 2.5s)"
+            assert snap["refCount"] == 200
+            text = str(snap["snapshot"])
+            assert "View 1" in text
+            assert "Edit 1" in text
     finally:
         server.close()

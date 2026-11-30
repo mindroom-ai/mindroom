@@ -380,6 +380,42 @@ async def evaluate_script(
         raise
 
 
+def _require_targetable_ref(
+    tab: BrowserTabState,
+    raw_ref: str | None,
+    *,
+    missing_message: str,
+) -> ResolvedRef:
+    target = resolve_ref(tab, raw_ref)
+    if target is None:
+        raise ValueError(missing_message)
+    if not target.is_targetable:
+        msg = f"ref {target.ref or raw_ref!r} is not targetable (missing DOM node and CSS selector)"
+        raise ValueError(msg)
+    return target
+
+
+def _validate_fill_fields(tab: BrowserTabState, fields: object) -> None:
+    if not isinstance(fields, list) or not fields:
+        msg = "fill requires request.fields"
+        raise ValueError(msg)
+    has_valid = False
+    for item in fields:
+        if not isinstance(item, dict):
+            continue
+        raw_target = clean_str(item.get("ref")) or clean_str(item.get("selector"))
+        target = resolve_ref(tab, raw_target)
+        if target is None:
+            continue
+        if not target.is_targetable:
+            msg = f"ref {target.ref or raw_target!r} is not targetable (missing DOM node and CSS selector)"
+            raise ValueError(msg)
+        has_valid = True
+    if not has_valid:
+        msg = "fill requires at least one field with a valid ref or selector"
+        raise ValueError(msg)
+
+
 def validate_act_request(tab: BrowserTabState, request: Mapping[str, Any]) -> str:  # noqa: C901, PLR0912
     """Validate an ``act`` request against a bound tab before dispatching any mutation."""
     kind = clean_str(request.get("kind"))
@@ -387,38 +423,34 @@ def validate_act_request(tab: BrowserTabState, request: Mapping[str, Any]) -> st
         msg = "request.kind required"
         raise ValueError(msg)
     if kind in {"click", "type", "hover"}:
-        if resolve_ref(tab, clean_str(request.get("ref"))) is None:
-            msg = f"{kind} requires request.ref"
-            raise ValueError(msg)
+        _require_targetable_ref(tab, clean_str(request.get("ref")), missing_message=f"{kind} requires request.ref")
     elif kind == "press":
         if clean_str(request.get("key")) is None:
             msg = "press requires request.key"
             raise ValueError(msg)
     elif kind == "drag":
-        if (
-            resolve_ref(tab, clean_str(request.get("startRef"))) is None
-            or resolve_ref(tab, clean_str(request.get("endRef"))) is None
-        ):
-            msg = "drag requires request.startRef and request.endRef"
-            raise ValueError(msg)
+        _require_targetable_ref(
+            tab,
+            clean_str(request.get("startRef")),
+            missing_message="drag requires request.startRef and request.endRef",
+        )
+        _require_targetable_ref(
+            tab,
+            clean_str(request.get("endRef")),
+            missing_message="drag requires request.startRef and request.endRef",
+        )
     elif kind == "select":
         values = request.get("values")
-        if resolve_ref(tab, clean_str(request.get("ref"))) is None or not isinstance(values, list) or not values:
+        if not isinstance(values, list) or not values:
             msg = "select requires request.ref and request.values"
             raise ValueError(msg)
-    elif kind == "fill":
-        fields = request.get("fields")
-        if not isinstance(fields, list) or not fields:
-            msg = "fill requires request.fields"
-            raise ValueError(msg)
-        has_valid = any(
-            isinstance(item, dict)
-            and resolve_ref(tab, clean_str(item.get("ref")) or clean_str(item.get("selector"))) is not None
-            for item in fields
+        _require_targetable_ref(
+            tab,
+            clean_str(request.get("ref")),
+            missing_message="select requires request.ref and request.values",
         )
-        if not has_valid:
-            msg = "fill requires at least one field with a valid ref or selector"
-            raise ValueError(msg)
+    elif kind == "fill":
+        _validate_fill_fields(tab, request.get("fields"))
     elif kind == "resize":
         width, height = request.get("width"), request.get("height")
         if (
@@ -435,6 +467,8 @@ def validate_act_request(tab: BrowserTabState, request: Mapping[str, Any]) -> st
         if clean_str(request.get("fn")) is None:
             msg = "evaluate requires request.fn"
             raise ValueError(msg)
+        if (raw_ref := clean_str(request.get("ref"))) is not None:
+            _require_targetable_ref(tab, raw_ref, missing_message="evaluate requires a valid request.ref")
     elif kind not in {"wait", "close"}:
         msg = f"Unsupported act kind: {kind}"
         raise ValueError(msg)

@@ -357,6 +357,9 @@ async def _run_upload(host: LocalBrowserActionHost, parameters: dict[str, object
     if target is None:
         msg = "upload requires ref (snapshot ref or CSS selector)."
         raise PlaywrightBrowserError(msg)
+    if not target.is_targetable:
+        msg = f"ref {target.ref!r} is not targetable (missing DOM node and CSS selector)."
+        raise PlaywrightBrowserError(msg)
     selector = target.display_target
     try:
         sources = [host.filesystem.resolve_upload_source(cast("str", path)) for path in raw_paths]
