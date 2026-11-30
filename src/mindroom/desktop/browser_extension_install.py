@@ -154,21 +154,37 @@ def resolve_native_messaging_host_executable(
     return wrapper_path
 
 
+_MACOS_CHROME_HOST_DIR_PARTS = ("Library", "Application Support", "Google", "Chrome", "NativeMessagingHosts")
+
+
 def detect_browser_native_messaging_dirs(
     *,
     home: Path | None = None,
     platform: str | None = None,
     include_missing: bool = False,
+    applications_dir: Path | None = None,
 ) -> list[tuple[str, Path]]:
     """Detect installed Chromium-family browser ``NativeMessagingHosts`` directories."""
     base_home = Path.home() if home is None else home
     target_platform = sys.platform if platform is None else platform
     entries = _MACOS_BROWSER_HOST_DIRS if target_platform == "darwin" else _LINUX_BROWSER_HOST_DIRS
     found: list[tuple[str, Path]] = []
+    seen_dirs: set[Path] = set()
     for browser_name, parts in entries:
         host_dir = base_home.joinpath(*parts)
-        if include_missing or host_dir.parent.is_dir():
+        if (include_missing or host_dir.parent.is_dir()) and host_dir not in seen_dirs:
             found.append((browser_name, host_dir))
+            seen_dirs.add(host_dir)
+    if target_platform == "darwin":
+        apps_dir = Path("/Applications") if applications_dir is None and home is None else applications_dir
+        brave_detected = any(name == "Brave" for name, _ in found) or (
+            apps_dir is not None and (apps_dir / "Brave Browser.app").is_dir()
+        )
+        chrome_host_dir = base_home.joinpath(*_MACOS_CHROME_HOST_DIR_PARTS)
+        # Brave on macOS reads Native Messaging manifests from Chrome's NativeMessagingHosts directory.
+        if brave_detected and chrome_host_dir not in seen_dirs:
+            found.append(("Brave (Chrome)", chrome_host_dir))
+            seen_dirs.add(chrome_host_dir)
     return found
 
 

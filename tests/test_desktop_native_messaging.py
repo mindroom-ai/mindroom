@@ -544,3 +544,44 @@ def test_installer_launcher_preserves_venv_symlink_and_executes_cleanly(
         check=False,
     )
     assert invalid.returncode != 0
+
+
+def test_macos_brave_only_install_writes_chrome_native_messaging_manifest(tmp_path: Path) -> None:
+    """Brave-only macOS installs also write Google/Chrome/NativeMessagingHosts/chat.mindroom.browser.json."""
+    from mindroom.desktop.browser_extension_install import detect_browser_native_messaging_dirs  # noqa: PLC0415
+
+    brave_home = tmp_path / "brave-only-home"
+    (brave_home / "Library" / "Application Support" / "BraveSoftware" / "Brave-Browser").mkdir(parents=True)
+    host_exe = tmp_path / "MindRoom Desktop Helper"
+    host_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    result = install_browser_extension(home=brave_home, platform="darwin", host_executable=host_exe)
+    chrome_manifest = (
+        brave_home
+        / "Library"
+        / "Application Support"
+        / "Google"
+        / "Chrome"
+        / "NativeMessagingHosts"
+        / f"{NATIVE_MESSAGING_HOST_NAME}.json"
+    )
+    assert chrome_manifest.is_file()
+    manifest_paths = [item.manifest_path for item in result.manifests]
+    assert manifest_paths.count(chrome_manifest) == 1
+    data = json.loads(chrome_manifest.read_text(encoding="utf-8"))
+    assert data["name"] == NATIVE_MESSAGING_HOST_NAME
+    assert data["path"] == str(host_exe.absolute())
+    assert data["allowed_origins"] == [f"chrome-extension://{MINDROOM_BROWSER_EXTENSION_ID}/"]
+
+    # Also detects /Applications/Brave Browser.app even before Brave creates its Application Support profile dir.
+    fresh_home = tmp_path / "fresh-home"
+    apps_dir = tmp_path / "Applications"
+    (apps_dir / "Brave Browser.app").mkdir(parents=True)
+    detected_dirs = detect_browser_native_messaging_dirs(
+        home=fresh_home,
+        platform="darwin",
+        applications_dir=apps_dir,
+    )
+    assert [path for _, path in detected_dirs] == [
+        fresh_home / "Library" / "Application Support" / "Google" / "Chrome" / "NativeMessagingHosts",
+    ]

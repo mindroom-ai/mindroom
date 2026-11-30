@@ -330,7 +330,7 @@ function connectNative() {
     const nextPort = chrome.runtime.connectNative(HOST_NAME);
     port = nextPort;
     nextPort.onMessage.addListener((msg) => { handleIncomingMessage(msg).catch(() => {}); });
-    nextPort.onDisconnect.addListener(() => { if (port === nextPort) handlePortDisconnect(); });
+    nextPort.onDisconnect.addListener(() => { void chrome.runtime.lastError; if (port === nextPort) handlePortDisconnect(); });
     heartbeatTimer = setInterval(() => sendMessage({ t: "ping", ts: Date.now() }), HEARTBEAT_INTERVAL_MS);
     sendHello().catch(() => {});
     updateBadge();
