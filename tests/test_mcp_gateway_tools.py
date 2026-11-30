@@ -125,8 +125,8 @@ async def test_metadata_search_never_constructs_toolkit(
 
 
 @pytest.mark.asyncio
-async def test_agent_query_finds_later_selection_after_default_result_limit(context: AgentToolContext) -> None:
-    """Query filtering reaches a later agent even when the first fills an unfiltered search."""
+async def test_agent_search_ranks_selected_agents_before_applying_limit(context: AgentToolContext) -> None:
+    """An earlier partial match cannot crowd out a better match on a later agent."""
     config = context.config.model_copy(deep=True)
     config.agents["later"] = config.agents["personal"].model_copy(
         update={"private": None, "credential_managers": [context.requester_id]},
@@ -143,9 +143,18 @@ async def test_agent_query_finds_later_selection_after_default_result_limit(cont
     initial = await gateway.search_agents(contexts, limit=1)
     assert "error" not in initial
     assert [item["agent"] for item in initial["results"]] == ["personal"]
-    later = await gateway.search_agents(contexts, query="later", limit=1)
+    later = await gateway.search_agents(contexts, query="later calculator", limit=1)
     assert "error" not in later
-    assert [item["agent"] for item in later["results"]] == ["later"]
+    assert [(item["agent"], item["toolkit"]) for item in later["results"]] == [("later", "calculator")]
+
+    restricted = await gateway.search_agents(
+        contexts,
+        query="later calculator",
+        limit=1,
+        toolkits_by_agent={"personal": ("calculator",), "later": ()},
+    )
+    assert "error" not in restricted
+    assert [(item["agent"], item["toolkit"]) for item in restricted["results"]] == [("personal", "calculator")]
 
 
 @pytest.mark.asyncio

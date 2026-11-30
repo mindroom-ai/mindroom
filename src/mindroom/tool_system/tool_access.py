@@ -182,7 +182,8 @@ def validate_tool_arguments(
         raise InvalidToolArgumentsError from None
 
 
-_CHUNK_RE = re.compile(r"[A-Za-z0-9]+")
+_ASCII_WORD_RE = re.compile(r"[A-Za-z0-9]+")
+_UNICODE_WORD_RE = re.compile(r"[^\W_]+")
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
 _CAMEL_UPPER_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _STOP_WORDS = frozenset(
@@ -229,10 +230,11 @@ def _stem(word: str) -> str:
     return word
 
 
-def tokenize_search_text(text: str) -> list[str]:
+def tokenize_search_text(text: str, *, unicode_words: bool = False) -> list[str]:
     """Split identifiers and prose into stemmed search terms, retaining whole camelCase words."""
     tokens: list[str] = []
-    for chunk in _CHUNK_RE.findall(text):
+    word_pattern = _UNICODE_WORD_RE if unicode_words else _ASCII_WORD_RE
+    for chunk in word_pattern.findall(text):
         parts = _camel_parts(chunk)
         tokens.extend(_stem(part) for part in parts if part not in _STOP_WORDS)
         if len(parts) > 1 and (whole := chunk.lower()) not in _STOP_WORDS:
@@ -271,9 +273,11 @@ def bm25_query_groups(
     query: str,
     *,
     aliases: Callable[[str, str], set[str]] | None = None,
+    unicode_words: bool = False,
 ) -> list[frozenset[str]]:
     """Build groups of alternative terms per query word, optionally expanding toolkit aliases."""
-    chunks = _CHUNK_RE.findall(query)
+    word_pattern = _UNICODE_WORD_RE if unicode_words else _ASCII_WORD_RE
+    chunks = word_pattern.findall(query)
     if not chunks:
         return []
     raw_groups = [group for chunk in chunks for group in _chunk_query_groups(chunk, aliases, drop_stop_words=True)]
@@ -324,6 +328,25 @@ def _metadata_exact_match(item: Mapping[str, object], query: str) -> int:
     return int(query in (toolkit, function))
 
 
+def _metadata_search_document(
+    item: Mapping[str, object],
+    non_ascii_terms: set[str],
+) -> tuple[Counter[str], int]:
+    counts = Counter(
+        term
+        for key, value in item.items()
+        if key != "next" and isinstance(value, str)
+        for term in tokenize_search_text(value, unicode_words=True)
+    )
+    length = counts.total()
+    # Scripts like Chinese don't delimit every word with spaces. Credit a substring hit
+    # without adding synthetic tokens to the document's length or inflating term frequency.
+    for term in non_ascii_terms - counts.keys():
+        if any(term in token for token in counts):
+            counts[term] = 1
+    return counts, length
+
+
 def search_tool_metadata[T: Mapping[str, object]](
     items: Sequence[T],
     query: str,
@@ -333,11 +356,9 @@ def search_tool_metadata[T: Mapping[str, object]](
     raw_query = query.strip().lower()
     if not raw_query:
         return list(items[:limit])
-    query_groups = bm25_query_groups(query)
-    documents = []
-    for item in items:
-        tokens = [term for value in item.values() if isinstance(value, str) for term in tokenize_search_text(value)]
-        documents.append((Counter(tokens), len(tokens)))
+    query_groups = bm25_query_groups(query, unicode_words=True)
+    non_ascii_terms = {term for group in query_groups for term in group if not term.isascii()}
+    documents = [_metadata_search_document(item, non_ascii_terms) for item in items]
     idfs, average_length = bm25_corpus_stats(((counts.keys(), length) for counts, length in documents), query_groups)
 
     matches: list[tuple[int, float, T]] = []

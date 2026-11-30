@@ -67,6 +67,28 @@ def test_search_tool_metadata_recalls_either_word_and_ranks_relevance() -> None:
     assert search_tool_metadata(items, "socks", 5) == []
 
 
+def test_search_tool_metadata_does_not_index_follow_up_hints() -> None:
+    """Generic MCP navigation text is returned but cannot make an unrelated toolkit match."""
+    hint = "Search this agent and toolkit to see its functions."
+    calculator = {"toolkit": "calculator", "description": "Do arithmetic", "next": hint}
+    agenda = {"toolkit": "agenda", "description": "Browse calendar events", "next": hint}
+
+    assert search_tool_metadata([calculator, agenda], "search calendar", 5) == [agenda]
+
+
+@pytest.mark.parametrize(
+    ("description", "query"),
+    [("Погода на неделю", "погода"), ("查看日历事件", "日历")],
+    ids=["cyrillic-word", "cjk-substring"],
+)
+def test_search_tool_metadata_matches_non_latin_descriptions(description: str, query: str) -> None:
+    """Terms in non-Latin prose work even without spaces between words."""
+    matching = {"toolkit": "matching", "description": description}
+    unrelated = {"toolkit": "calculator", "description": "Do arithmetic"}
+
+    assert search_tool_metadata([unrelated, matching], query, 5) == [matching]
+
+
 @pytest.mark.parametrize("query", [" ARCHIVE.MoveFile ", "movefile", "archive"])
 def test_search_tool_metadata_boosts_exact_identities(query: str) -> None:
     """An exact toolkit, qualified function, or bare function beats matching prose."""
