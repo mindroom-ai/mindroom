@@ -338,10 +338,10 @@ class _IdleCompactionWorker:
         elif not failed:
             caught_up(entry, updated_at)
         async with self._state_lock:
-            if deadline is not None and config is not self.config_provider():
-                return spent  # A reload may have changed the quiet-time policy while history was loading.
-            # Disable retires the record itself, so a rapid re-enable cannot revive an old attempt.
-            if self._state["entities"].get(scope.entity_name) is scope.progress:
+            # Do not revive retired progress or save deadlines calculated under a replaced config.
+            if self._state["entities"].get(scope.entity_name) is scope.progress and (
+                deadline is None or config is self.config_provider()
+            ):
                 scope.progress["scopes"].setdefault(scope.state_key, {})[session_id] = entry
                 await self._persist(self._state)
         return spent
