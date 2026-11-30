@@ -8,11 +8,9 @@ The `script` tool lets an agent start a Python program that keeps running after 
 
 ## Choose The Right Tool
 
-- Use [native event sources or webhooks](../external-triggers.md) first when the system can notify MindRoom of a change.
-- Use [`triggers_write(action="watch_script")`](../external-triggers.md#scheduled-python-checks-actionwatch_script) for periodic checks that wake an agent only when something changes.
-- Use [`workflow`](workflows.md) for multi-step or multi-agent work that should resume after an interruption without repeating completed calls.
-- Use [Code Mode](code-mode.md#choose-the-right-python-mode) (`mindroom-agent python`) for quick tool batches during the current turn or to compare all Python modes.
-- Use `script` for a process that must stay live, such as a stream, socket connection, or sub-minute loop, and should not be restarted from the beginning automatically.
+Use `script` for a process that must stay live, such as a stream, socket connection, or sub-minute loop.
+Use [`triggers_write(action="watch_script")`](../external-triggers.md#scheduled-python-checks-actionwatch_script) for periodic checks that wake an agent only when needed.
+See [Code Mode](code-mode.md#choose-the-right-python-mode) for a comparison of all Python execution modes.
 
 A background script can call a chosen subset of the agent's tools under the same approval rules as an ordinary tool call.
 

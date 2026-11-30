@@ -9897,7 +9897,7 @@ The agent lists and calls its deferred tools through `mindroom-agent` like its o
 
 MindRoom's **code mode** is programmatic tool calling: run Python with `mindroom-agent python` inside `shell` to discover tools, loop over calls with `foreach()` or fan out with `parallel()`, and filter raw structured results without loading intermediate payloads into the model context.
 Print only the final summary back to the model.
-Code mode is not a separate toolkit; eligible Matrix agents get it automatically in **standard mode** alongside their normal tools and in **minimal mode** (`!mode <agent> minimal` or `run_subagent(minimal=True)`).
+Code mode is not a separate toolkit; eligible shells get it automatically in [standard mode and minimal mode](#standard-mode-and-minimal-mode).
 Use it for tool batches in a reply, not for a long-running process, a workflow that resumes, a scheduled poll, or computation that needs an isolated Python sandbox without tools.
 
 ## Choose The Right Python Mode
@@ -9907,7 +9907,7 @@ Use it for tool batches in a reply, not for a long-running process, a workflow t
 | Code mode (inline Python) | `mindroom-agent python` in `shell` | Yes, through the current shell's CLI grant | Lives with the shell command; no durable replay | Batch and filter tool results for the current reply |
 | [Sandboxed Python](https://docs.mindroom.chat/tools/execution-and-coding/#python_sandbox) | `python_sandbox` | No | Fresh sandbox per call; no saved state | Parse or compute on data already in hand without shell access |
 | [Scheduled Python checks](https://docs.mindroom.chat/external-triggers/#scheduled-python-checks-actionwatch_script) | `triggers_write(action="watch_script")` | Yes, through the check's permitted tools | Fresh `check()` each tick; JSON `state` persists across ticks and restarts | Poll on a schedule and wake an agent only when needed |
-| [Durable workflows](https://docs.mindroom.chat/tools/workflows/) | `workflow` | Yes, including agent calls through the workflow SDK | Resumes after interruption and reuses saved calls | Orchestrate multiple steps or agents without repeating completed work |
+| [Durable workflows](https://docs.mindroom.chat/tools/workflows/) | `workflow` | Yes, including agent calls through the workflow SDK | Resumes after interruption and reuses saved calls | Orchestrate multiple steps or agents without repeating saved calls |
 | [Background Python scripts](https://docs.mindroom.chat/tools/background-scripts/) | `script` | Yes, through the script's tool grants | Process outlives the reply; no automatic relaunch or replay | Keep a stream, socket, or tight polling loop alive |
 
 Prefer a [shared event source or webhook](https://docs.mindroom.chat/external-triggers/#shared-external-event-sources) when the external system can push notifications instead of being polled.
@@ -9918,7 +9918,9 @@ Prefer a [shared event source or webhook](https://docs.mindroom.chat/external-tr
 
 This example uses the `website` toolkit to compare free-threading coverage across Python release notes and guides.
 `foreach()` runs the same function for every URL, while `parallel()` runs a fixed list of independent functions with no arguments.
-The website tool returns a JSON string, so the script decodes it and prints only hit counts and one short excerpt per source.
+The website tool returns a JSON string with chunks from the requested page and any same-host pages it follows.
+The script filters chunks by their actual page URL in `meta_data["url"]`, then prints only the count of matching chunks and one short excerpt per requested page.
+A `null` count means the crawl returned no chunks under that exact URL, for example after a redirect.
 
 ```bash
 mindroom-agent python - <<'PYTHON'
@@ -9928,10 +9930,13 @@ import re
 
 def summarize(url, term):
     chunks = json.loads(tool("website", "website_read_url", url=url))
+    page_text = [chunk["content"] for chunk in chunks if chunk["meta_data"]["url"] == url]
+    if not page_text:
+        return {"url": url, "matching_chunks": None, "sample": None}
+
     hits = 0
     sample = None
-    for chunk in chunks:
-        text = chunk["content"]
+    for text in page_text:
         match = re.search(re.escape(term), text, re.IGNORECASE)
         if match:
             hits += 1
@@ -9953,7 +9958,7 @@ guides = parallel([
 PYTHON
 ```
 
-Use `list_tools()` or `search_tools()` to find a function the current grant allows, then use `describe_tool()` to read its input schema before calling it.
+Use `list_tools()` or `search_tools("website")` to find a function the current grant allows, then use `describe_tool()` to read its input schema before calling it.
 
 ```bash
 mindroom-agent python -c 'describe_tool("website.website_read_url")'
@@ -9972,7 +9977,7 @@ The snippet and stdin forms print a non-`None` trailing expression as JSON when 
 The file form does not echo a trailing expression, so use `print()` for the summary.
 Run `mindroom-agent python --help` for usage.
 
-Use `mindroom-agent python` instead of bare `python3` to run under MindRoom's runtime interpreter with the turn's CLI grant and the SDK helpers already bound, without importing them yourself.
+Use `mindroom-agent python` instead of bare `python3` to run in the installed `mindroom-agent` environment with the turn's CLI grant and the SDK helpers already bound.
 
 ### Keep raw results out of model context
 
@@ -9982,19 +9987,25 @@ Only the shell window that requested a raw result can read it, and MindRoom disc
 Raw results count against the [size limits](#limits-approvals-and-security) even when the program does not print them.
 
 When tool traces are shown in a streamed reply, each CLI tool call gets its own entry.
-Returned media attaches to the shell result even if the program prints no summary.
+For a tool that returns media, Python receives `{"content": ..., "attachments": [...]}` with attachment references rather than media bytes.
+The media itself attaches to the shell result even if the program prints no summary.
 If a completed call's result cannot be delivered, for example because it exceeded the size limit, `tool()` raises `ToolError` with `kind="indeterminate"` and the call ID in the message.
 Check the original call's effects before retrying, because an unavailable result does not undo what the tool did.
 
 ## Standard Mode And Minimal Mode
 
-In standard mode, code mode is available automatically in `run_shell_command` for an agent's direct Matrix reply (`delegation_depth == 0`) when its shell meets the [deployment requirements](https://docs.mindroom.chat/tools/agent-cli/#deployment-requirements).
+In standard mode, code mode is available automatically in `run_shell_command` for an agent's direct Matrix reply when its shell meets the [deployment requirements](https://docs.mindroom.chat/tools/agent-cli/#deployment-requirements).
+MindRoom mentions `mindroom-agent` in the agent's instructions when this access is available.
 The agent keeps all its normal tools, so it can call them directly or batch the eligible ones from Python.
 Tools that may require approval, ask the requester a question, delegate, manage background jobs, or end the turn stay direct-only in standard mode.
-Code mode is unavailable in standard mode when `run_shell_command` itself may require approval or after the reply has paused for any approval.
-Standard subagents, team members, call agents, `room_agent` workflow participants, OpenAI-compatible API requests, and local OS-sandboxed shells (`local_sandbox != "off"`) do not get this standard-mode CLI access.
+Standard-mode CLI access is unavailable when `run_shell_command` is configured to pause the reply for approval or after the reply has paused for any approval.
+A shell approval handled by a managed background job does not by itself disable CLI access.
+Standard subagents, team members, call agents, silent listening turns, OpenAI-compatible API requests, and local OS-sandboxed shells (`local_sandbox != "off"`) do not get this standard-mode CLI access.
 
-Minimal mode replaces the full prompt and tool schemas with a short prompt and one Bash tool, so the agent uses `mindroom-agent`, including `mindroom-agent python`, to discover and call its other tools.
+Minimal mode replaces the full prompt and tool schemas with a short prompt and one Bash tool.
+Use `!mode <agent> minimal` in a Matrix conversation, `run_subagent(minimal=True)` for an eligible child, or `minimal=True` for a [headless run](https://docs.mindroom.chat/headless/#minimal-mode).
+With CLI access, the agent uses `mindroom-agent`, including `mindroom-agent python`, to discover and call its other tools.
+A sandboxed minimal child (`run_subagent(..., minimal=True, sandbox=True)`) gets a Bash tool but no CLI grant, so it cannot use code mode to call tools.
 See [Minimal Agent Mode](https://docs.mindroom.chat/tools/agent-cli/) for `!mode`, `minimal_instructions`, and the CLI subcommands.
 
 Add `shell` and the toolkits your code will call to the agent's configuration:
@@ -10006,9 +10017,9 @@ agents:
     tools: [shell, website]
 ```
 
-Keep the MindRoom API server enabled regardless of where the shell runs.
+For Matrix replies, keep the MindRoom API server enabled regardless of where the shell runs.
 Route `shell` through a worker, or set `defaults.allow_shell_without_worker: true` if you explicitly trust the agent to run commands in MindRoom's own process.
-See [deployment requirements](https://docs.mindroom.chat/tools/agent-cli/#deployment-requirements) for worker connectivity and authentication.
+See [deployment requirements](https://docs.mindroom.chat/tools/agent-cli/#deployment-requirements) for worker connectivity, authentication, and the headless setup.
 
 ## Shared Python SDK
 
@@ -10019,13 +10030,13 @@ Code mode pre-imports its helpers and error types from `mindroom.workflow`; back
 | `tool(toolkit, function, **arguments)` | Concurrent calls with the [raw-result cap](#limits-approvals-and-security) | Calls serialize per script; result cap about 64 KiB | Saves and reuses completed calls by default; `cached=False` runs them again on resume |
 | `shell(command, ...)` | `ShellResult(ok, exit_code, output)` | Same result type | Same result type with `cached=` replay control |
 | `foreach(items, fn, max_concurrent=None)` and `parallel(fns, max_concurrent=None)` | 16 threads by default, capped at 32 per batch | Same thread limit; tool calls still serialize | Up to 256 active replayable lanes per batch |
-| `list_tools()`, `search_tools()`, `describe_tool(toolkit, function=None)` | Lists, searches, or reads descriptions and schemas | No | No |
+| `list_tools()`, `search_tools(query, ...)`, `describe_tool(toolkit, function=None)` | Lists, searches, or reads descriptions and schemas | No | No |
 | `agent()`, `spawn()`, `ask_user()`, `sleep()`, `sleep_until()`, `phase()`, `log()`, `now()`, `random()`, `send()`, `inbox()`, `state`, `run()` | No | No | Yes, see the [workflow helper reference](https://docs.mindroom.chat/tools/workflows/#what-the-script-can-call) |
 | Error classes | `ToolError`, `PartialFailure`, `WorkflowError` | Same | Same, plus `AgentError` for agent calls |
 
 `tool()` takes `toolkit` and `function` positionally and tool arguments by keyword; `cached=` only affects durable workflows.
 `shell()` returns a command's final nonzero exit code without raising for that exit, but can raise `ToolError` if the shell call fails or does not report a final exit status.
-The default is `tail=2000` with up to 50 KiB of inline shell output; redirect to a file if you need the full output.
+The default is `tail=2000` with up to 50 KiB of inline output per stream (stdout and stderr separately); redirect to a file if you need the full output.
 Both fan-out helpers take `max_concurrent` by keyword and return results in input order.
 If an item fails, the other items finish before the helper raises `PartialFailure`, whose `.results` and `.errors` identify the results and exceptions by position.
 `describe_tool()` accepts `TOOLKIT`, `TOOLKIT, FUNCTION`, or `TOOLKIT.FUNCTION`; omit the function only for a single-function toolkit, including a deferred one.
@@ -10034,22 +10045,20 @@ Scheduled `watch_script` checks use pre-bound `tool()` and `state` in `def check
 ## Limits, Approvals, And Security
 
 MindRoom retains up to 8 MiB per raw result and 32 MiB across the turn's open shell windows, so split batches that exceed the turn cap across sequential shell commands.
-The agent's `max_tool_calls_per_turn` applies to CLI calls separately from direct tool calls, and a call over that budget returns a failed receipt without running.
-One response keeps up to 1024 CLI call receipts and permits up to 64 active CLI operations at once, rejecting new submissions when either limit is reached.
-CLI receipts and raw results do not survive a MindRoom restart.
+Raw results do not survive a MindRoom restart.
 
 The CLI grant gives code the tools available to that agent for that reply and does not bypass [tool approval](https://docs.mindroom.chat/tool-approval/).
 Code mode runs with `shell` authority, not with the restrictions of `python_sandbox`; use a worker to isolate code from the primary runtime as described in the [security posture](https://docs.mindroom.chat/architecture/security-posture/).
-For shell lifetimes, approval behavior, and deployment setup, see [Approvals, shells, and limits](https://docs.mindroom.chat/tools/agent-cli/#approvals-shells-and-limits) and [Deployment requirements](https://docs.mindroom.chat/tools/agent-cli/#deployment-requirements).
+For shared CLI call budgets, receipt limits, and shell lifetimes, see [Approvals, shells, and limits](https://docs.mindroom.chat/tools/agent-cli/#approvals-shells-and-limits).
 
 # Minimal Agent Mode
 
 Minimal mode gives an existing agent a short prompt and one Bash tool instead of its full system prompt and tool schemas, so each request carries far fewer tokens.
-The agent uses `mindroom-agent` in that Bash to discover and call its other tools.
+With CLI access, the agent uses `mindroom-agent` in that Bash to discover and call its other tools.
 Its identity, model, workspace, memory, history, and tool permissions stay the same, and switching modes does not create a second workspace or memory store.
 Standard mode is the default.
 
-You can use minimal mode for one agent in one conversation with `!mode`, or for one subagent run with `run_subagent(minimal=True)`.
+You can use minimal mode with `!mode` in a Matrix conversation, `run_subagent(minimal=True)` for an eligible child, or `minimal=True` for a [headless run](https://docs.mindroom.chat/headless/#minimal-mode).
 [Code Mode](https://docs.mindroom.chat/tools/code-mode/) uses `mindroom-agent python` for programmatic tool calling in either minimal mode or an eligible standard-mode shell.
 See the [deployment requirements](#deployment-requirements) for CLI access in either mode.
 
@@ -10082,7 +10091,7 @@ If shell permissions or deployment settings change after minimal mode was select
 
 ### Prompt and `minimal_instructions`
 
-The minimal prompt identifies the agent, lists its loaded workspace context files, and names the toolkits available through `mindroom-agent`.
+When CLI access is available, the minimal prompt identifies the agent, lists its loaded workspace context files, and names the toolkits available through `mindroom-agent`.
 When the agent has skills, it names them; the agent reads one with `mindroom-agent context read skill:<name>`, which also gives the skill's directory.
 With file memory, it also names the workspace-relative `MEMORY.md` and `memory/` locations.
 When the agent may run [named workers](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers), it names [`mindroom-agent workers run`](#run-commands-in-named-workers), because Bash itself takes no `worker`.
@@ -10104,18 +10113,19 @@ Because guidance moved out of the prompt is seen only when the agent looks it up
 ## Minimal subagents
 
 A caller with the [`delegate`](https://docs.mindroom.chat/tools/agent-orchestration/#delegate) tool can pass `minimal=True` to `run_subagent` to run that child in minimal mode, and `continue_subagent` keeps the child's mode.
-Use it for self-contained tasks where the child does not need its role, instructions, and tool guidance up front; it can still read them with `mindroom-agent context`.
-The option is offered only in Matrix conversations, only for allowed subagents that have the `shell` tool and meet the [deployment requirements](#deployment-requirements), and never while shell commands require approval.
+Use it for self-contained tasks where the child does not need its role, instructions, and tool guidance up front; a child with CLI access can read them with `mindroom-agent context`.
+The option is available in Matrix conversations and [headless runs](https://docs.mindroom.chat/headless/#subagents) for allowed subagents with `shell` whose shell commands do not require approval.
+CLI-enabled children must meet the [deployment requirements](#deployment-requirements); see [Code Mode](https://docs.mindroom.chat/tools/code-mode/#standard-mode-and-minimal-mode) for the sandboxed exception.
 A minimal subagent cannot pause for approval, so approval-gated tools are hidden from it.
 A listed child whose shell permissions still rule out minimal mode fails with the reason and a hint to start a new subagent without minimal.
-A minimal [authored subagent](https://docs.mindroom.chat/tools/agent-orchestration/#authored-subagents) uses its authored prompt in place of the minimal prompt's identity line, keeps its workspace and `mindroom-agent` lines, and an explicit `tools` list for it must include `shell` or `shell.run_shell_command`.
-Its `mindroom-agent context` documents hold its own prompt, runtime guidance, and the skills it keeps, not the caller's configured role or instructions.
+A minimal [authored subagent](https://docs.mindroom.chat/tools/agent-orchestration/#authored-subagents) uses its authored prompt in place of the minimal prompt's identity line, keeps its workspace and any `mindroom-agent` lines, and an explicit `tools` list for it must include `shell` or `shell.run_shell_command`.
+When the child has CLI access, its `mindroom-agent context` documents hold its own prompt, runtime guidance, and the skills it keeps, not the caller's configured role or instructions.
 
 ## Standard mode
 
 Eligible standard-mode agents can use `mindroom-agent` inside `shell` without replacing their ordinary tools.
 See [Code Mode](https://docs.mindroom.chat/tools/code-mode/#standard-mode-and-minimal-mode) for when CLI access is available and which tools stay direct-only.
-With [background jobs](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) enabled, a shell command that continues as a managed job keeps the CLI until its job ends, including after the response finishes.
+With [background jobs](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) enabled, a shell command that continues as a managed job keeps the CLI until the job ends or the 24-hour grant limit is reached, even if the response has already finished.
 A [background script](https://docs.mindroom.chat/tools/background-scripts/#calling-agent-tools-from-a-script) can run `mindroom-agent tools call` with the script's own tool access, which outlives any response.
 
 ## Discover and call tools
@@ -10251,14 +10261,17 @@ A command can submit new `mindroom-agent` calls only while its Bash call is runn
 A command's `timeout` stops the command, not the calls it started: its Bash call returns once they finish, including a call that waits for an approval.
 `calls wait` on earlier receipts works until the response and its background jobs end.
 
-See [CLI call budgets and receipt limits](https://docs.mindroom.chat/tools/code-mode/#limits-approvals-and-security).
+The agent's `max_tool_calls_per_turn` applies to CLI calls separately from direct tool calls, and a call over that budget returns a failed receipt without running.
+One response keeps up to 1024 CLI call receipts and permits up to 64 active CLI operations at once, rejecting new submissions when either limit is reached.
+CLI call receipts do not survive a MindRoom restart.
 A pending approval still resumes after a restart once it is decided, but MindRoom does not rerun the Bash script that requested it; when the approval was for the Bash command itself, the agent is told the command did not run and can issue it again.
 
 ## Deployment requirements
 
 Minimal Bash runs where the agent's ordinary shell runs.
-Every mode that uses `mindroom-agent` needs the `shell` tool on the agent and MindRoom running with its API server, not `--no-api`.
-Minimal mode and minimal subagents also need the shell's `run_shell_command` allowed.
+CLI access needs the `shell` tool with `run_shell_command` enabled.
+In Matrix conversations, the CLI requires MindRoom running with its API server, not `--no-api`.
+[Headless minimal runs](https://docs.mindroom.chat/headless/#minimal-mode) use a private loopback listener instead and do not require Matrix or a running MindRoom API server.
 
 `!mode <agent> minimal` lists every missing requirement at once.
 Set environment settings in the runtime's `.env` and restart MindRoom.
@@ -10302,11 +10315,9 @@ The `script` tool lets an agent start a Python program that keeps running after 
 
 ## Choose The Right Tool
 
-- Use [native event sources or webhooks](https://docs.mindroom.chat/external-triggers/) first when the system can notify MindRoom of a change.
-- Use [`triggers_write(action="watch_script")`](https://docs.mindroom.chat/external-triggers/#scheduled-python-checks-actionwatch_script) for periodic checks that wake an agent only when something changes.
-- Use [`workflow`](https://docs.mindroom.chat/tools/workflows/) for multi-step or multi-agent work that should resume after an interruption without repeating completed calls.
-- Use [Code Mode](https://docs.mindroom.chat/tools/code-mode/#choose-the-right-python-mode) (`mindroom-agent python`) for quick tool batches during the current turn or to compare all Python modes.
-- Use `script` for a process that must stay live, such as a stream, socket connection, or sub-minute loop, and should not be restarted from the beginning automatically.
+Use `script` for a process that must stay live, such as a stream, socket connection, or sub-minute loop.
+Use [`triggers_write(action="watch_script")`](https://docs.mindroom.chat/external-triggers/#scheduled-python-checks-actionwatch_script) for periodic checks that wake an agent only when needed.
+See [Code Mode](https://docs.mindroom.chat/tools/code-mode/#choose-the-right-python-mode) for a comparison of all Python execution modes.
 
 A background script can call a chosen subset of the agent's tools under the same approval rules as an ordinary tool call.
 
@@ -10678,7 +10689,7 @@ def main(args):
 - `send(to, text)`, `inbox(wait_seconds=0)`, `state.get(key, default=None)` and `state.set(key, value)` exchange messages and shared state with the run's agents; see [Peer Messages And Shared State](#peer-messages-and-shared-state).
 - `shell(command)` runs a command with the agent's `shell` tool and returns `.ok`, `.exit_code`, and `.output`.
   Pass `workdir` to change the command's starting directory without changing the workspace.
-  It returns at most the last 50 KiB of output; redirect to a file and read it for more.
+  The default inline limit is 50 KiB per stream (stdout and stderr separately); redirect to a file and read it for more.
 - `tool(toolkit, function, **arguments)` calls any other tool of the agent and returns its result.
   Name the toolkit as it is registered: another name of it, such as `file` for `filesystem`, is refused as a tool the run does not have.
   `tool("delegate", "run_subagent", ...)` and `tool("workflow", "workflow_write", action="start", ...)` start an agent and a run; see [Runs Inside Runs](#runs-inside-runs).
@@ -12122,8 +12133,8 @@ delete_file("scratch/todo.txt")
 ## [`shell`]
 
 `shell` provides `run_shell_command()`, which accepts a shell command string or a list of argv strings.
-Eligible agents can run `mindroom-agent python` inside `shell` to batch tool calls in [Code Mode](https://docs.mindroom.chat/tools/code-mode/).
 It runs commands only in a worker unless [`defaults.allow_shell_without_worker: true`](https://docs.mindroom.chat/configuration/agents/#defaults) lets them run in the MindRoom process; otherwise each call there is refused.
+Eligible agents can run `mindroom-agent python` inside `shell` to batch tool calls in [Code Mode](https://docs.mindroom.chat/tools/code-mode/).
 Command strings run through non-login `bash -c`; pass `["bash", "-lc", "command"]` when login-shell startup files are needed, and use a multi-item argv list when exact argument boundaries matter.
 The tool returns stdout, then any stderr under `Stderr:`.
 Without `tail`, foreground output above 50 KiB (the default byte threshold) or 2,000 lines combined is saved to `mindroom_tool_outputs/` when a writable workspace is available.
@@ -23258,8 +23269,8 @@ The requester must be listed in that source's `subscribers` (or be a trigger/pla
 Use a [shared event source](#shared-external-event-sources) if the system can notify MindRoom instead of needing to be polled.
 `triggers_write(action="watch_script", ...)` schedules a short Python `check()` that can call permitted tools and keep JSON `state` across checks and restarts.
 For a continuous stream or socket connection, use a [background script](https://docs.mindroom.chat/tools/background-scripts/) instead.
-See [Code Mode](https://docs.mindroom.chat/tools/code-mode/#choose-the-right-python-mode) for a comparison of all Python execution modes.
 When `check()` returns `None`, updated `state` is saved and **zero LLM tokens** are spent; when `check()` returns a `dict`, it enters the reactive trigger pipeline (optional cheap triage, deduplication, rate limits, cooldown, expiry, `once`, and `reopen_on_fire`).
+See [Code Mode](https://docs.mindroom.chat/tools/code-mode/#choose-the-right-python-mode) for a comparison of all Python execution modes.
 
 Set `triggers.script_check_runtime` to choose how new checks run.
 

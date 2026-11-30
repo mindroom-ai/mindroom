@@ -1,11 +1,11 @@
 # Minimal Agent Mode
 
 Minimal mode gives an existing agent a short prompt and one Bash tool instead of its full system prompt and tool schemas, so each request carries far fewer tokens.
-The agent uses `mindroom-agent` in that Bash to discover and call its other tools.
+With CLI access, the agent uses `mindroom-agent` in that Bash to discover and call its other tools.
 Its identity, model, workspace, memory, history, and tool permissions stay the same, and switching modes does not create a second workspace or memory store.
 Standard mode is the default.
 
-You can use minimal mode for one agent in one conversation with `!mode`, or for one subagent run with `run_subagent(minimal=True)`.
+You can use minimal mode with `!mode` in a Matrix conversation, `run_subagent(minimal=True)` for an eligible child, or `minimal=True` for a [headless run](https://docs.mindroom.chat/headless/#minimal-mode).
 [Code Mode](https://docs.mindroom.chat/tools/code-mode/) uses `mindroom-agent python` for programmatic tool calling in either minimal mode or an eligible standard-mode shell.
 See the [deployment requirements](#deployment-requirements) for CLI access in either mode.
 
@@ -38,7 +38,7 @@ If shell permissions or deployment settings change after minimal mode was select
 
 ### Prompt and `minimal_instructions`
 
-The minimal prompt identifies the agent, lists its loaded workspace context files, and names the toolkits available through `mindroom-agent`.
+When CLI access is available, the minimal prompt identifies the agent, lists its loaded workspace context files, and names the toolkits available through `mindroom-agent`.
 When the agent has skills, it names them; the agent reads one with `mindroom-agent context read skill:<name>`, which also gives the skill's directory.
 With file memory, it also names the workspace-relative `MEMORY.md` and `memory/` locations.
 When the agent may run [named workers](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers), it names [`mindroom-agent workers run`](#run-commands-in-named-workers), because Bash itself takes no `worker`.
@@ -60,18 +60,19 @@ Because guidance moved out of the prompt is seen only when the agent looks it up
 ## Minimal subagents
 
 A caller with the [`delegate`](https://docs.mindroom.chat/tools/agent-orchestration/#delegate) tool can pass `minimal=True` to `run_subagent` to run that child in minimal mode, and `continue_subagent` keeps the child's mode.
-Use it for self-contained tasks where the child does not need its role, instructions, and tool guidance up front; it can still read them with `mindroom-agent context`.
-The option is offered only in Matrix conversations, only for allowed subagents that have the `shell` tool and meet the [deployment requirements](#deployment-requirements), and never while shell commands require approval.
+Use it for self-contained tasks where the child does not need its role, instructions, and tool guidance up front; a child with CLI access can read them with `mindroom-agent context`.
+The option is available in Matrix conversations and [headless runs](https://docs.mindroom.chat/headless/#subagents) for allowed subagents with `shell` whose shell commands do not require approval.
+CLI-enabled children must meet the [deployment requirements](#deployment-requirements); see [Code Mode](https://docs.mindroom.chat/tools/code-mode/#standard-mode-and-minimal-mode) for the sandboxed exception.
 A minimal subagent cannot pause for approval, so approval-gated tools are hidden from it.
 A listed child whose shell permissions still rule out minimal mode fails with the reason and a hint to start a new subagent without minimal.
-A minimal [authored subagent](https://docs.mindroom.chat/tools/agent-orchestration/#authored-subagents) uses its authored prompt in place of the minimal prompt's identity line, keeps its workspace and `mindroom-agent` lines, and an explicit `tools` list for it must include `shell` or `shell.run_shell_command`.
-Its `mindroom-agent context` documents hold its own prompt, runtime guidance, and the skills it keeps, not the caller's configured role or instructions.
+A minimal [authored subagent](https://docs.mindroom.chat/tools/agent-orchestration/#authored-subagents) uses its authored prompt in place of the minimal prompt's identity line, keeps its workspace and any `mindroom-agent` lines, and an explicit `tools` list for it must include `shell` or `shell.run_shell_command`.
+When the child has CLI access, its `mindroom-agent context` documents hold its own prompt, runtime guidance, and the skills it keeps, not the caller's configured role or instructions.
 
 ## Standard mode
 
 Eligible standard-mode agents can use `mindroom-agent` inside `shell` without replacing their ordinary tools.
 See [Code Mode](https://docs.mindroom.chat/tools/code-mode/#standard-mode-and-minimal-mode) for when CLI access is available and which tools stay direct-only.
-With [background jobs](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) enabled, a shell command that continues as a managed job keeps the CLI until its job ends, including after the response finishes.
+With [background jobs](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) enabled, a shell command that continues as a managed job keeps the CLI until the job ends or the 24-hour grant limit is reached, even if the response has already finished.
 A [background script](https://docs.mindroom.chat/tools/background-scripts/#calling-agent-tools-from-a-script) can run `mindroom-agent tools call` with the script's own tool access, which outlives any response.
 
 ## Discover and call tools
@@ -207,14 +208,17 @@ A command can submit new `mindroom-agent` calls only while its Bash call is runn
 A command's `timeout` stops the command, not the calls it started: its Bash call returns once they finish, including a call that waits for an approval.
 `calls wait` on earlier receipts works until the response and its background jobs end.
 
-See [CLI call budgets and receipt limits](https://docs.mindroom.chat/tools/code-mode/#limits-approvals-and-security).
+The agent's `max_tool_calls_per_turn` applies to CLI calls separately from direct tool calls, and a call over that budget returns a failed receipt without running.
+One response keeps up to 1024 CLI call receipts and permits up to 64 active CLI operations at once, rejecting new submissions when either limit is reached.
+CLI call receipts do not survive a MindRoom restart.
 A pending approval still resumes after a restart once it is decided, but MindRoom does not rerun the Bash script that requested it; when the approval was for the Bash command itself, the agent is told the command did not run and can issue it again.
 
 ## Deployment requirements
 
 Minimal Bash runs where the agent's ordinary shell runs.
-Every mode that uses `mindroom-agent` needs the `shell` tool on the agent and MindRoom running with its API server, not `--no-api`.
-Minimal mode and minimal subagents also need the shell's `run_shell_command` allowed.
+CLI access needs the `shell` tool with `run_shell_command` enabled.
+In Matrix conversations, the CLI requires MindRoom running with its API server, not `--no-api`.
+[Headless minimal runs](https://docs.mindroom.chat/headless/#minimal-mode) use a private loopback listener instead and do not require Matrix or a running MindRoom API server.
 
 `!mode <agent> minimal` lists every missing requirement at once.
 Set environment settings in the runtime's `.env` and restart MindRoom.

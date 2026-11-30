@@ -140,8 +140,8 @@ delete_file("scratch/todo.txt")
 ## [`shell`]
 
 `shell` provides `run_shell_command()`, which accepts a shell command string or a list of argv strings.
-Eligible agents can run `mindroom-agent python` inside `shell` to batch tool calls in [Code Mode](https://docs.mindroom.chat/tools/code-mode/).
 It runs commands only in a worker unless [`defaults.allow_shell_without_worker: true`](https://docs.mindroom.chat/configuration/agents/#defaults) lets them run in the MindRoom process; otherwise each call there is refused.
+Eligible agents can run `mindroom-agent python` inside `shell` to batch tool calls in [Code Mode](https://docs.mindroom.chat/tools/code-mode/).
 Command strings run through non-login `bash -c`; pass `["bash", "-lc", "command"]` when login-shell startup files are needed, and use a multi-item argv list when exact argument boundaries matter.
 The tool returns stdout, then any stderr under `Stderr:`.
 Without `tail`, foreground output above 50 KiB (the default byte threshold) or 2,000 lines combined is saved to `mindroom_tool_outputs/` when a writable workspace is available.
