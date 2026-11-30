@@ -359,7 +359,8 @@ _DESKTOP_CONTROL_DESCRIPTION = (
     "(diff.base_state_id); use refs from the latest reply or base refs paired with diff.base_state_id "
     "(element_index is only valid paired with the full state_id that issued it; pass full_state=true to "
     "get_app_state for a complete tree). Refs/indices expire with their state_id. "
-    "Never send passwords/tokens/secrets via set_value or type_text. Use run_desktop_shell for shell commands.\n"
+    "Never send passwords/tokens/secrets via set_value or type_text. "
+    "Never write back [REDACTED_*] markers into fields. Use run_desktop_shell for shell commands.\n"
     "Confirmation tiers: (1) read, focus, scroll, or navigation—proceed directly; (2) reversible local edits "
     "within the user's request—proceed and verify; (3) irreversible UI actions—always confirm with the user first "
     "(permanent deletion, external sends/posts, payments/purchases, account/security/permission changes; typing "
@@ -987,7 +988,7 @@ def _failed_response_error(
                 "desktop",
                 "error",
                 action=action,
-                message=error or "Control revoked by user pressing Esc — re-observe before asking to resume",
+                message=error or "Control interrupted by user pressing Esc — re-observe before asking to resume",
                 interrupted_by_user=True,
                 requires_requery=bool(response.result.get("requires_requery", True)),
                 **{

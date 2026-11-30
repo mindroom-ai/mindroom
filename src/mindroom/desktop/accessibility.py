@@ -16,9 +16,9 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 from uuid import uuid4
 
-from mindroom.desktop import macos_skylight
+from mindroom.desktop import macos_skylight, os_safety
 from mindroom.desktop.input import MINDROOM_APP_IDS
-from mindroom.desktop.os_safety import is_protected_system_app
+from mindroom.desktop.os_safety import is_protected_system_app, protected_security_app_error
 from mindroom.desktop.state_diff import AccessibilityStateDiff, diff_accessibility_states, diff_result_fields
 
 if TYPE_CHECKING:
@@ -998,6 +998,8 @@ class MacAccessibilityBackend:
         """Revalidate exact state without activating and return the process/window target."""
         revalidate = self._current_window_state if allow_window_fallback else self._fresh_state
         stored = revalidate(app_id, state_id)
+        if stored.application is None:
+            _require_no_visible_protected_security_app()
         process_id = None if stored.application is None else int(stored.application.processIdentifier())
         return AccessibilityCapture(stored.public, process_id, window_id=stored.window_id)
 
@@ -1013,6 +1015,7 @@ class MacAccessibilityBackend:
         stored = revalidate(app_id, state_id)
         application = stored.application
         if application is None:
+            _require_no_visible_protected_security_app()
             return KeyboardTarget(_primary_screen_keyboard_guard)
         if stored.window_reference is None:
             msg = "Accessibility target window is missing; request get_app_state again before typing."
@@ -1078,6 +1081,8 @@ class MacAccessibilityBackend:
     def prepare_capture(self, app_id: str, state_id: str) -> AccessibilityCapture:
         """Revalidate app identity and window geometry without raising the app."""
         current = self._current_capture_state(app_id, state_id)
+        if current.application is None:
+            _require_no_visible_protected_security_app()
         process_id = None if current.application is None else int(current.application.processIdentifier())
         attached_sheets = (
             tuple(
@@ -2312,6 +2317,7 @@ class ScreenshotOnlyAccessibilityBackend:
     def prepare_capture(self, app_id: str, state_id: str) -> AccessibilityCapture:
         """Validate that capture still targets the latest screen geometry."""
         self._require_primary(app_id)
+        _require_no_visible_protected_security_app()
         if self._state is None or self._state.state_id != state_id:
             msg = "Desktop state is stale; request get_app_state again before acting."
             raise AccessibilityError(msg)
@@ -2381,8 +2387,14 @@ class ScreenshotOnlyAccessibilityBackend:
             raise AccessibilityError(msg)
 
 
+def _require_no_visible_protected_security_app() -> None:
+    if (blocked := os_safety.find_visible_protected_security_app()) is not None:
+        raise AccessibilityError(protected_security_app_error(blocked, via_primary_screen=True))
+
+
 def _primary_screen_keyboard_guard() -> None:
-    """Accept any focused app: the primary-screen target already covers the whole screen."""
+    """Fail closed before any primary-screen keyboard input if a protected security app is visible."""
+    _require_no_visible_protected_security_app()
 
 
 def _application_name(application: _RunningApplication, app_id: str) -> str:

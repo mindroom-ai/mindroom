@@ -10,13 +10,17 @@ from unittest.mock import AsyncMock
 
 import pytest
 from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
+from PIL import Image
 
 from mindroom.desktop.accessibility import (
+    PRIMARY_SCREEN_APP_ID,
     AccessibilityElement,
+    AccessibilityError,
     AccessibilityState,
     DesktopApp,
     DesktopRect,
     DesktopWindowInfo,
+    ScreenshotOnlyAccessibilityBackend,
     app_targetable,
 )
 from mindroom.desktop.bridge import DesktopBridge, DesktopBridgePolicy
@@ -27,15 +31,17 @@ from mindroom.desktop.os_safety import (
     USER_INTERRUPTED_ERROR,
     DisplaySleepAssertion,
     EscapeInterruptMonitor,
+    find_visible_protected_security_app,
     is_macos_screen_locked,
     is_physical_escape_event,
     is_protected_system_app,
     per_app_guidance_hint,
+    protected_security_app_error,
     redact_sensitive_text,
     tag_macos_synthetic_event,
 )
 from mindroom.desktop.protocol import DESKTOP_COMMAND_EVENT_TYPE, DesktopCommand, DesktopResponse
-from mindroom.desktop.provider import DesktopProviderError
+from mindroom.desktop.provider import DesktopProviderError, PyAutoGuiDesktopProvider
 from mindroom.matrix.olm_to_device import PinnedMatrixDevice
 from tests.desktop_helpers import (
     APP_ID,
@@ -86,7 +92,7 @@ async def _handle(bridge: DesktopBridge, event: AuthenticatedToDeviceEvent) -> N
 
 
 # ---------------------------------------------------------------------------
-# 1. Protected macOS security apps
+# 1. Protected macOS security apps (direct + primary-screen)
 # ---------------------------------------------------------------------------
 
 
@@ -109,6 +115,119 @@ def test_protected_security_app_ids_and_targetability() -> None:
         assert app_targetable(app_id, frozenset(), all_apps=True) is False
     assert is_protected_system_app("com.apple.TextEdit") is False
     assert app_targetable("com.apple.TextEdit", frozenset(), all_apps=True) is True
+
+
+def _fake_app(bundle_id: str, pid: int) -> SimpleNamespace:
+    return SimpleNamespace(bundleIdentifier=lambda: bundle_id, processIdentifier=lambda: pid)
+
+
+def _fake_appkit(
+    *,
+    frontmost: SimpleNamespace | None,
+    running: list[SimpleNamespace],
+    pid_lookup: dict[int, SimpleNamespace] | None = None,
+) -> SimpleNamespace:
+    lookup = pid_lookup or {}
+    workspace = SimpleNamespace(frontmostApplication=lambda: frontmost, runningApplications=lambda: running)
+    return SimpleNamespace(
+        NSWorkspace=SimpleNamespace(sharedWorkspace=lambda: workspace),
+        NSRunningApplication=SimpleNamespace(runningApplicationWithProcessIdentifier_=lambda pid: lookup.get(pid)),
+    )
+
+
+def _fake_window_quartz(windows: list[dict[str, object]]) -> SimpleNamespace:
+    return SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGWindowListExcludeDesktopElements=16,
+        kCGNullWindowID=0,
+        kCGWindowOwnerPID="kCGWindowOwnerPID",
+        kCGWindowOwnerName="kCGWindowOwnerName",
+        kCGWindowAlpha="kCGWindowAlpha",
+        kCGWindowBounds="kCGWindowBounds",
+        CGWindowListCopyWindowInfo=lambda _opts, _rel: windows,
+    )
+
+
+def test_find_visible_protected_security_app_checks_frontmost_windows_and_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Visible protected-app detection checks frontmost app, on-screen window owners, hidden windows, and fails closed."""
+    monkeypatch.setattr("mindroom.desktop.os_safety.sys.platform", "linux")
+    assert find_visible_protected_security_app() is None
+
+    # Frontmost protected security app detected immediately.
+    appkit_front = _fake_appkit(frontmost=_fake_app("com.apple.SecurityAgent", 101), running=[])
+    assert (
+        find_visible_protected_security_app(
+            appkit_loader=lambda: appkit_front,
+            quartz_loader=lambda: _fake_window_quartz([]),
+        )
+        == "com.apple.SecurityAgent"
+    )
+
+    # Non-frontmost visible window resolved via runningApplications.
+    appkit_win = _fake_appkit(
+        frontmost=_fake_app("com.apple.TextEdit", 200),
+        running=[_fake_app("com.apple.TextEdit", 200), _fake_app("com.apple.keychainaccess", 301)],
+    )
+    quartz_win = _fake_window_quartz(
+        [
+            {"kCGWindowOwnerPID": 200, "kCGWindowAlpha": 1.0, "kCGWindowBounds": {"Width": 800, "Height": 600}},
+            {"kCGWindowOwnerPID": 301, "kCGWindowAlpha": 1.0, "kCGWindowBounds": {"Width": 500, "Height": 400}},
+        ],
+    )
+    assert (
+        find_visible_protected_security_app(
+            appkit_loader=lambda: appkit_win,
+            quartz_loader=lambda: quartz_win,
+        )
+        == "com.apple.keychainaccess"
+    )
+
+    # Non-frontmost background agent window resolved via NSRunningApplication PID lookup.
+    appkit_xpc = _fake_appkit(
+        frontmost=_fake_app("com.apple.TextEdit", 200),
+        running=[_fake_app("com.apple.TextEdit", 200)],
+        pid_lookup={404: _fake_app("com.apple.LocalAuthentication.UIAgent", 404)},
+    )
+    quartz_xpc = _fake_window_quartz(
+        [{"kCGWindowOwnerPID": 404, "kCGWindowAlpha": 1.0, "kCGWindowBounds": {"Width": 320, "Height": 200}}],
+    )
+    assert (
+        find_visible_protected_security_app(
+            appkit_loader=lambda: appkit_xpc,
+            quartz_loader=lambda: quartz_xpc,
+        )
+        == "com.apple.LocalAuthentication.UIAgent"
+    )
+
+    # Hidden (zero-alpha or zero-size) protected windows are ignored.
+    appkit_hidden = _fake_appkit(
+        frontmost=_fake_app("com.apple.TextEdit", 200),
+        running=[_fake_app("com.apple.Passwords", 505)],
+    )
+    quartz_hidden = _fake_window_quartz(
+        [
+            {"kCGWindowOwnerPID": 505, "kCGWindowAlpha": 0.0, "kCGWindowBounds": {"Width": 400, "Height": 400}},
+            {"kCGWindowOwnerPID": 505, "kCGWindowAlpha": 1.0, "kCGWindowBounds": {"Width": 0, "Height": 400}},
+        ],
+    )
+    assert (
+        find_visible_protected_security_app(
+            appkit_loader=lambda: appkit_hidden,
+            quartz_loader=lambda: quartz_hidden,
+        )
+        is None
+    )
+
+    # Framework error fails closed rather than silently permitting primary-screen access.
+    def _boom() -> object:
+        msg = "window server error"
+        raise RuntimeError(msg)
+
+    failed = find_visible_protected_security_app(appkit_loader=_boom, quartz_loader=lambda: _fake_window_quartz([]))
+    assert failed is not None
+    assert "could not verify" in protected_security_app_error(failed, via_primary_screen=True)
 
 
 @pytest.mark.asyncio
@@ -153,6 +272,118 @@ async def test_bridge_blocks_protected_security_apps_even_under_computer_scope(
         assert blocked_app in resp.error
     assert provider.calls == [("list_apps", None)]
     bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_bridge_blocks_primary_screen_screenshot_and_input_when_protected_app_visible(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """primary-screen screenshots and keyboard/coordinate input fail closed when a protected security app is visible."""
+    transport = _stub_bridge_transport(monkeypatch)
+    visible_protected: str | None = None
+    monkeypatch.setattr("mindroom.desktop.os_safety.find_visible_protected_security_app", lambda: visible_protected)
+    provider = FakeProvider()
+    bridge = DesktopBridge(
+        client=object(),
+        provider=provider,
+        policy=DesktopBridgePolicy(
+            controller=_CONTROLLER,
+            allowed_requester_ids=frozenset({"@alice:example.org"}),
+            allowed_agent_names=frozenset({"computer"}),
+            allowed_app_ids=frozenset({APP_ID}),
+        ),
+        clock=lambda: NOW_SECONDS,
+    )
+    bridge.grant_local_control(computer=True)
+
+    # First observe primary-screen while no protected app is visible to obtain a valid state_id.
+    await _handle(
+        bridge,
+        _event(_command("screenshot", request_id="ps-0", sequence=1, parameters={"app": PRIMARY_SCREEN_APP_ID})),
+    )
+    first_resp = _response(transport)
+    assert first_resp.ok is True
+    state_id = first_resp.result["state"]["state_id"]
+    provider.calls.clear()
+
+    # Now SecurityAgent appears on screen: screenshot, get_app_state, click, type_text, keypress, and batch all fail closed.
+    visible_protected = "com.apple.SecurityAgent"
+    cases = (
+        ("screenshot", {"app": PRIMARY_SCREEN_APP_ID}),
+        ("get_app_state", {"app": PRIMARY_SCREEN_APP_ID}),
+        ("click", {"app": PRIMARY_SCREEN_APP_ID, "state_id": state_id, "x": 500, "y": 500}),
+        ("type_text", {"app": PRIMARY_SCREEN_APP_ID, "state_id": state_id, "text": "hello"}),
+        ("keypress", {"app": PRIMARY_SCREEN_APP_ID, "state_id": state_id, "keys": ["enter"]}),
+        (
+            "batch",
+            {
+                "app": PRIMARY_SCREEN_APP_ID,
+                "state_id": state_id,
+                "steps": [{"action": "click", "x": 500, "y": 500}],
+            },
+        ),
+    )
+    for seq, (action, params) in enumerate(cases, start=2):
+        transport.reset_mock()
+        await _handle(bridge, _event(_command(action, request_id=f"ps-{seq}", sequence=seq, parameters=params)))
+        resp = _response(transport)
+        assert resp.ok is False, f"{action} should fail closed"
+        assert resp.error is not None
+        assert "Primary-screen access is blocked" in resp.error
+        assert "com.apple.SecurityAgent" in resp.error
+    assert provider.calls == []
+    bridge.close()
+
+
+def test_provider_and_accessibility_block_primary_screen_capture_and_input(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Direct provider and accessibility primary-screen guards block capture, clicks, and mid-typing keyboard input."""
+    visible_protected: str | None = None
+    monkeypatch.setattr("mindroom.desktop.os_safety.find_visible_protected_security_app", lambda: visible_protected)
+
+    backend = ScreenshotOnlyAccessibilityBackend(frozenset({PRIMARY_SCREEN_APP_ID}), lambda: (800, 600))
+    state = backend.get_app_state(PRIMARY_SCREEN_APP_ID)
+
+    # 1. Accessibility prepare_capture / prepare_fallback / prepare_keyboard fail closed.
+    visible_protected = "com.apple.Passwords"
+    with pytest.raises(AccessibilityError, match=r"Primary-screen access is blocked.*com\.apple\.Passwords"):
+        backend.prepare_capture(PRIMARY_SCREEN_APP_ID, state.state_id)
+    with pytest.raises(AccessibilityError, match=r"Primary-screen access is blocked.*com\.apple\.Passwords"):
+        backend.prepare_fallback(PRIMARY_SCREEN_APP_ID, state.state_id)
+    with pytest.raises(AccessibilityError, match=r"Primary-screen access is blocked.*com\.apple\.Passwords"):
+        backend.prepare_keyboard(PRIMARY_SCREEN_APP_ID, state.state_id)
+
+    # 2. Keyboard guard fails mid-input if a security prompt appears after prepare_keyboard succeeded.
+    visible_protected = None
+    kb_target = backend.prepare_keyboard(PRIMARY_SCREEN_APP_ID, state.state_id)
+    kb_target.guard()
+    visible_protected = "com.apple.LocalAuthentication.UIAgent"
+    with pytest.raises(AccessibilityError, match=r"Primary-screen access is blocked.*LocalAuthentication\.UIAgent"):
+        kb_target.guard()
+
+    # 3. PyAutoGuiDesktopProvider.screenshot fails closed even on post-capture TOCTOU (security prompt pops during grab).
+    visible_protected = None
+
+    def _capture_triggers_prompt() -> Image.Image:
+        nonlocal visible_protected
+        visible_protected = "com.apple.SecurityAgent"
+        return Image.new("RGB", (800, 600), color="white")
+
+    fake_pyautogui = SimpleNamespace(
+        FAILSAFE=True,
+        size=lambda: SimpleNamespace(width=800, height=600),
+        screenshot=_capture_triggers_prompt,
+        click=lambda **_kw: None,
+        press=lambda *_a: None,
+        write=lambda *_a, **_kw: None,
+    )
+    monkeypatch.setitem(sys.modules, "pyautogui", fake_pyautogui)
+    monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "linux")
+    provider = PyAutoGuiDesktopProvider(
+        allowed_app_ids=frozenset({PRIMARY_SCREEN_APP_ID}),
+        accessibility_backend=backend,
+    )
+    with pytest.raises(DesktopProviderError, match=r"Primary-screen access is blocked.*com\.apple\.SecurityAgent"):
+        provider.screenshot(app_id=PRIMARY_SCREEN_APP_ID, state_id=state.state_id)
 
 
 # ---------------------------------------------------------------------------
@@ -386,7 +617,7 @@ async def test_bridge_holds_display_sleep_assertion_only_during_control_executio
 
 
 # ---------------------------------------------------------------------------
-# 4. Secret/credential regex redaction (including Luhn validation)
+# 4. Secret/credential regex redaction (including Luhn validation & raw wait_for)
 # ---------------------------------------------------------------------------
 
 
@@ -399,9 +630,10 @@ async def test_bridge_holds_display_sleep_assertion_only_during_control_executio
         # AWS keys
         ("export AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE", "export AWS_ACCESS_KEY_ID=[REDACTED_AWS_KEY]"),
         ("Temp key ASIA1234567890ABCDEF", "Temp key [REDACTED_AWS_KEY]"),
-        # Common API key prefixes
+        # Common API key prefixes (prefixed and high-entropy bare sk-)
         ("key=sk-proj-1234567890abcdef1234", "key=[REDACTED_API_KEY]"),
         ("sk-ant-api03-abcdef1234567890", "[REDACTED_API_KEY]"),
+        ("key=sk-AbCdEf1234567890GhIjKl", "key=[REDACTED_API_KEY]"),
         ("token: ghp_1234567890abcdef1234567890abcdef1234", "token: [REDACTED_API_KEY]"),
         ("oauth gho_1234567890abcdef1234567890abcdef1234", "oauth [REDACTED_API_KEY]"),
         ("pat github_pat_11ABCDEFG_1234567890abcdef1234", "pat [REDACTED_API_KEY]"),
@@ -414,6 +646,7 @@ async def test_bridge_holds_display_sleep_assertion_only_during_control_executio
             "AWS_SECRET_ACCESS_KEY=[REDACTED_SECRET]",
         ),
         ('DB_PASSWORD="super_secret_password"', 'DB_PASSWORD="[REDACTED_SECRET]"'),
+        ("DB_PASSWORD=topsecretvalue99", "DB_PASSWORD=[REDACTED_SECRET]"),
         (
             "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",
             "[REDACTED_SECRET]",
@@ -441,6 +674,11 @@ def test_redact_sensitive_text_true_positives(raw: str, expected: str) -> None:
         "Bearer of bad news",
         "Bearer authentication",
         "disk-space-available-12345",
+        # Code annotations, UI labels, env lookups, and hyphenated tool names must NOT be mangled.
+        "passwordField: UITextField",
+        "Change password: Settings",
+        "api_key: os.environ.get",
+        "sk-learn-classifier-tool",
         # Non-Luhn 16-digit numbers, phones, dates/timestamps, all-zero numbers, UUIDs must NOT be mangled.
         "ID: 4111-1111-1111-1112",
         "Order 1234-5678-9012-3456",
@@ -452,7 +690,7 @@ def test_redact_sensitive_text_true_positives(raw: str, expected: str) -> None:
     ],
 )
 def test_redact_sensitive_text_avoids_false_positives(benign: str) -> None:
-    """Ordinary UI labels, phone numbers, timestamps, and non-Luhn numeric IDs are left intact."""
+    """Ordinary UI labels, code snippets, phone numbers, timestamps, and non-Luhn IDs are left intact."""
     assert redact_sensitive_text(benign) == benign
 
 
@@ -507,7 +745,8 @@ async def test_bridge_redacts_ax_observations_before_returning_to_model(
     class _SecretProvider(FakeProvider):
         def get_app_state(self, app_id: str, **_kwargs: object) -> AccessibilityState:
             self.calls.append(("get_app_state", app_id))
-            return secret_state
+            self.state_count += 1
+            return replace(secret_state, state_id=f"state-secret-{self.state_count}")
 
     bridge = DesktopBridge(
         client=object(),
@@ -529,42 +768,93 @@ async def test_bridge_redacts_ax_observations_before_returning_to_model(
     assert state_payload["elements"][0]["value"] == "Card [REDACTED_CREDIT_CARD] and Order 4111-1111-1111-1112"
     assert "value" not in state_payload["elements"][1]
     assert state_payload["elements"][1]["role"] == "AXSecureTextField"
+
+    # wait_for matches on the raw state first, then returns only the redacted observation.
+    transport.reset_mock()
+    await _handle(
+        bridge,
+        _event(
+            _command(
+                "wait_for",
+                request_id="r-wait",
+                sequence=1,
+                session_id="wait-session",
+                parameters={"app": APP_ID, "text": "sk-proj-1234567890abcdef1234", "timeout_ms": 100},
+            ),
+        ),
+    )
+    wait_result = _response(transport).result
+    assert wait_result["matched"] is True
+    assert wait_result["state"]["elements"][0]["name"] == "API key [REDACTED_API_KEY]"
     bridge.close()
 
 
 # ---------------------------------------------------------------------------
-# 5. Global passive macOS CGEventTap physical Esc kill-switch
+# 5. Global pass-through macOS CGEventTap physical Esc kill-switch
 # ---------------------------------------------------------------------------
 
 
-def _fake_escape_quartz(*, tap_available: bool = True) -> tuple[SimpleNamespace, dict[str, object]]:
-    """Build a synchronous controllable fake Quartz module for EscapeInterruptMonitor unit tests."""
-    run_stop = threading.Event()
+def _fake_escape_quartz(
+    *,
+    tap_available: bool = True,
+    release_gates: list[threading.Event] | None = None,
+) -> tuple[SimpleNamespace, dict[str, object]]:
+    """Build a controllable fake Quartz module for EscapeInterruptMonitor unit tests."""
+    tap_counter = 0
+    counter_lock = threading.Lock()
+    tls = threading.local()
+    loop_stops: dict[str, threading.Event] = {}
+    invalidated_events: dict[str, threading.Event] = {}
     state: dict[str, object] = {
-        "callback": None,
+        "callbacks": [],
+        "tap_options": [],
         "tap_enabled": [],
-        "invalidated": False,
-        "removed": False,
-        "stopped": False,
+        "invalidated": [],
+        "invalidated_events": invalidated_events,
+        "removed": [],
+        "stopped": [],
     }
 
-    def _create_tap(_tap: int, _place: int, _opt: int, _mask: int, callback: object, _ref: object) -> object | None:
+    def _create_tap(_tap: int, _place: int, opt: int, _mask: int, callback: object, _ref: object) -> object | None:
+        nonlocal tap_counter
+        state["tap_options"].append(opt)  # type: ignore[union-attr]
         if not tap_available:
             return None
-        state["callback"] = callback
-        return "fake-tap"
+        with counter_lock:
+            tap_counter += 1
+            idx = tap_counter
+        tap_id = f"fake-tap-{idx}"
+        tls.idx = idx
+        invalidated_events[tap_id] = threading.Event()
+        state["callbacks"].append(callback)  # type: ignore[union-attr]
+        return tap_id
+
+    def _get_current() -> str:
+        loop_id = f"fake-loop-{tls.idx}"
+        loop_stops[loop_id] = threading.Event()
+        return loop_id
 
     def _run() -> None:
-        run_stop.wait(timeout=2.0)
+        idx = int(tls.idx)
+        loop_id = f"fake-loop-{idx}"
+        loop_stops[loop_id].wait(timeout=2.0)
+        if release_gates is not None and idx - 1 < len(release_gates):
+            release_gates[idx - 1].wait(timeout=2.0)
 
-    def _stop(_loop: object) -> None:
-        state["stopped"] = True
-        run_stop.set()
+    def _stop(loop_id: str) -> None:
+        state["stopped"].append(loop_id)  # type: ignore[union-attr]
+        if loop_id in loop_stops:
+            loop_stops[loop_id].set()
+
+    def _invalidate(tap: str) -> None:
+        state["invalidated"].append(tap)  # type: ignore[union-attr]
+        if tap in invalidated_events:
+            invalidated_events[tap].set()
 
     quartz = SimpleNamespace(
         kCGHIDEventTap=0,
         kCGHeadInsertEventTap=0,
-        kCGEventTapOptionListenOnly=1,
+        kCGEventTapOptionDefault=0,
         kCGEventKeyDown=10,
         kCGKeyboardEventKeycode=9,
         kCGEventSourceUserData=42,
@@ -576,14 +866,14 @@ def _fake_escape_quartz(*, tap_available: bool = True) -> tuple[SimpleNamespace,
         kCFRunLoopCommonModes="common",
         CGEventMaskBit=lambda kind: 1 << kind,
         CGEventTapCreate=_create_tap,
-        CFMachPortCreateRunLoopSource=lambda _alloc, _tap, _order: "fake-source",
-        CFRunLoopGetCurrent=lambda: "fake-loop",
+        CFMachPortCreateRunLoopSource=lambda _alloc, tap, _order: f"source-{tap}",
+        CFRunLoopGetCurrent=_get_current,
         CFRunLoopAddSource=lambda _loop, _source, _mode: None,
-        CFRunLoopRemoveSource=lambda _loop, _source, _mode: state.__setitem__("removed", True),
+        CFRunLoopRemoveSource=lambda _loop, source, _mode: state["removed"].append(source),  # type: ignore[union-attr]
         CFRunLoopRun=_run,
         CFRunLoopStop=_stop,
-        CGEventTapEnable=lambda _tap, enabled: state["tap_enabled"].append(enabled),  # type: ignore[union-attr]
-        CFMachPortInvalidate=lambda _tap: state.__setitem__("invalidated", True),
+        CGEventTapEnable=lambda tap, enabled: state["tap_enabled"].append((tap, enabled)),  # type: ignore[union-attr]
+        CFMachPortInvalidate=_invalidate,
         CGEventGetIntegerValueField=lambda ev, field_id: ev.get(field_id, 0),
         CGEventSetIntegerValueField=lambda ev, field_id, value: ev.__setitem__(field_id, value),
     )
@@ -615,11 +905,16 @@ def test_is_physical_escape_event_filters_synthetic_and_non_escape() -> None:
     assert is_physical_escape_event(quartz, 11, physical_esc, own_pid=9999) is False
 
 
-def test_escape_interrupt_monitor_lifecycle_debounce_and_unavailable_tap(monkeypatch: pytest.MonkeyPatch) -> None:
-    """EscapeInterruptMonitor arms, debounces, re-enables timed-out taps, stops cleanly, and no-ops if unavailable."""
+def test_escape_interrupt_monitor_default_tap_debounce_restart_race_and_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Monitor uses Default pass-through tap, debounces, survives rapid stop/restart without clobbering, and no-ops if unavailable."""
     now = 10.0
     fired: list[float] = []
-    quartz, state = _fake_escape_quartz(tap_available=True)
+    gate1 = threading.Event()
+    gate2 = threading.Event()
+    gate2.set()
+    quartz, state = _fake_escape_quartz(tap_available=True, release_gates=[gate1, gate2])
     monitor = EscapeInterruptMonitor(
         lambda: fired.append(now),
         debounce_seconds=0.25,
@@ -628,72 +923,85 @@ def test_escape_interrupt_monitor_lifecycle_debounce_and_unavailable_tap(monkeyp
     )
 
     assert monitor.start() is True
-    cb = state["callback"]
-    assert callable(cb)
+    assert state["tap_options"] == [quartz.kCGEventTapOptionDefault]
+    cb1 = state["callbacks"][0]  # type: ignore[index]
+    assert callable(cb1)
 
     physical_esc = {9: 53, 42: 0, 41: 0, 45: 1}
-    cb(None, quartz.kCGEventKeyDown, physical_esc, None)
+    # Pass-through callback returns event untouched so Esc continues to target app.
+    assert cb1(None, quartz.kCGEventKeyDown, physical_esc, None) is physical_esc
     assert fired == [10.0]
 
     # Rapid repeat within debounce window is ignored.
     now = 10.1
-    cb(None, quartz.kCGEventKeyDown, physical_esc, None)
+    cb1(None, quartz.kCGEventKeyDown, physical_esc, None)
     assert fired == [10.0]
 
     # After debounce window, triggers again.
     now = 10.3
-    cb(None, quartz.kCGEventKeyDown, physical_esc, None)
+    cb1(None, quartz.kCGEventKeyDown, physical_esc, None)
     assert fired == [10.0, 10.3]
 
     # Tap disabled by timeout re-enables itself.
-    cb(None, quartz.kCGEventTapDisabledByTimeout, physical_esc, None)
-    assert state["tap_enabled"] == [True, True]
+    cb1(None, quartz.kCGEventTapDisabledByTimeout, physical_esc, None)
+    assert ("fake-tap-1", True) in state["tap_enabled"]  # type: ignore[operator]
 
-    monitor.stop()
-    assert state["stopped"] is True
-    assert state["removed"] is True
-    assert state["invalidated"] is True
-    assert state["tap_enabled"][-1] is False  # type: ignore[index]
+    # Non-blocking stop followed immediately by restart while thread 1 is still finishing cleanup:
+    # thread 1's finally MUST NOT clear thread 2's tap/run_loop handles!
+    monitor.stop(wait=False)
+    assert monitor.start() is True
+    gate1.set()  # Allow thread 1 to finish its finally block AFTER thread 2 started.
+    assert state["invalidated_events"]["fake-tap-1"].wait(timeout=1.0)  # type: ignore[index]
 
-    # Unavailable tap (missing permission) returns False gracefully.
+    # Stale callback from thread 1 must NOT fire; thread 2's callback MUST still fire!
+    now = 11.0
+    cb1(None, quartz.kCGEventKeyDown, physical_esc, None)
+    assert fired == [10.0, 10.3]
+    cb2 = state["callbacks"][1]  # type: ignore[index]
+    cb2(None, quartz.kCGEventKeyDown, physical_esc, None)
+    assert fired == [10.0, 10.3, 11.0]
+
+    monitor.stop(wait=True)
+    assert "fake-tap-1" in state["invalidated"]  # type: ignore[operator]
+    assert "fake-tap-2" in state["invalidated"]  # type: ignore[operator]
+    assert ("fake-tap-2", False) in state["tap_enabled"]  # type: ignore[operator]
+
+    # Unavailable tap (missing Accessibility permission) returns False gracefully.
     unavail_quartz, _ = _fake_escape_quartz(tap_available=False)
     unavail_monitor = EscapeInterruptMonitor(lambda: None, quartz_loader=lambda: unavail_quartz)
     assert unavail_monitor.start() is False
-    unavail_monitor.stop()
+    unavail_monitor.stop(wait=True)
 
     # Non-macOS without injected loader is a clean no-op.
     monkeypatch.setattr("mindroom.desktop.os_safety.sys.platform", "linux")
     noop_monitor = EscapeInterruptMonitor(lambda: None)
     assert noop_monitor.start() is False
-    noop_monitor.stop()
+    noop_monitor.stop(wait=True)
 
 
-@pytest.mark.asyncio
-async def test_bridge_escape_kill_switch_revokes_control_and_aborts_in_flight_batch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Physical Esc immediately revokes control, aborts in-flight batch/control, and sets interrupted_by_user."""
-    transport = _stub_bridge_transport(monkeypatch)
+def _make_escape_bridge(
+    *,
+    start_succeeds: bool,
+    interrupt_on_click: bool = False,
+) -> tuple[DesktopBridge, FakeProvider, list[str], list[object], list[bool]]:
     monitor_events: list[str] = []
     captured_callback: list[object] = []
+    armed_during_click: list[bool] = []
+    bridge_ref: list[DesktopBridge] = []
 
     class _FakeMonitor(EscapeInterruptMonitor):
         def start(self) -> bool:
             monitor_events.append("start")
-            return True
+            return start_succeeds
 
-        def stop(self) -> None:
-            monitor_events.append("stop")
-
-    def _factory(on_escape: object) -> EscapeInterruptMonitor:
-        captured_callback.append(on_escape)
-        return _FakeMonitor(on_escape)  # type: ignore[arg-type]
+        def stop(self, *, wait: bool = False) -> None:
+            monitor_events.append(f"stop:{wait}")
 
     class _InterruptingProvider(FakeProvider):
         def click_element(self, *, app_id: str, state_id: str, element_index: int) -> None:
+            armed_during_click.append(bool(bridge_ref[0].local_status()["escape_kill_switch_armed"]))
             super().click_element(app_id=app_id, state_id=state_id, element_index=element_index)
-            # Simulate user pressing physical Esc right after step 0 runs.
-            if callable(captured_callback[0]):
+            if interrupt_on_click and callable(captured_callback[0]):
                 captured_callback[0]()
 
     provider = _InterruptingProvider()
@@ -707,21 +1015,68 @@ async def test_bridge_escape_kill_switch_revokes_control_and_aborts_in_flight_ba
             allowed_app_ids=frozenset({APP_ID}),
         ),
         clock=lambda: NOW_SECONDS,
-        escape_monitor_factory=_factory,
+        escape_monitor_factory=lambda cb: (captured_callback.append(cb), _FakeMonitor(cb))[1],
     )
-    assert monitor_events == ["stop"]
-
-    # Granting control arms the Esc monitor.
+    bridge_ref.append(bridge)
     bridge.grant_local_control(computer=True)
-    assert monitor_events[-1] == "start"
-    assert bridge.user_interrupted is False
+    return bridge, provider, monitor_events, captured_callback, armed_during_click
 
-    # Observe state before running a 2-step batch.
+
+@pytest.mark.asyncio
+async def test_bridge_escape_kill_switch_never_arms_idle_and_reports_unarmed_honestly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Idle Full Control never arms Esc monitoring, ignores idle Esc, and reports unarmed when tap creation fails."""
+    transport = _stub_bridge_transport(monkeypatch)
+    bridge, _provider, monitor_events, captured_callback, armed_during_click = _make_escape_bridge(start_succeeds=False)
+
+    assert monitor_events == []
+    assert bridge.local_status()["escape_kill_switch_armed"] is False
+    assert callable(captured_callback[0])
+    captured_callback[0]()
+    assert bridge.user_interrupted is False
+    assert bridge.local_status()["control_available"] is True
+    assert bridge.local_status()["control_scope"] == "computer"
+
+    await _handle(bridge, _event(_command("get_app_state", request_id="r1", sequence=1)))
+    state_id = _response(transport).result["state"]["state_id"]
+    assert monitor_events == []
+
+    transport.reset_mock()
+    await _handle(
+        bridge,
+        _event(
+            _command(
+                "click_element",
+                request_id="r2",
+                sequence=2,
+                parameters={"app": APP_ID, "state_id": state_id, "element_index": 0},
+            ),
+        ),
+    )
+    assert _response(transport).ok is True
+    assert armed_during_click == [False]
+    assert bridge.local_status()["escape_kill_switch_armed"] is False
+    assert monitor_events == ["start", "stop:False"]
+    bridge.close()
+    assert monitor_events[-1] == "stop:True"
+
+
+@pytest.mark.asyncio
+async def test_bridge_escape_kill_switch_aborts_in_flight_batch_and_resumes_after_requery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Physical Esc during an active batch aborts remaining steps, preserves Full Control lease, and clears on re-observe."""
+    transport = _stub_bridge_transport(monkeypatch)
+    bridge, provider, monitor_events, _cb, armed_during_click = _make_escape_bridge(
+        start_succeeds=True,
+        interrupt_on_click=True,
+    )
+
     await _handle(bridge, _event(_command("get_app_state", request_id="r1", sequence=1)))
     state_id = _response(transport).result["state"]["state_id"]
     ref0 = replace(STATE, state_id=state_id).element_ref(0)
 
-    # Batch step 0 triggers physical Esc; step 1 must NOT execute!
     transport.reset_mock()
     await _handle(
         bridge,
@@ -742,6 +1097,7 @@ async def test_bridge_escape_kill_switch_revokes_control_and_aborts_in_flight_ba
         ),
     )
     batch_resp = _response(transport)
+    assert armed_during_click == [True]
     assert batch_resp.ok is False
     assert batch_resp.error == USER_INTERRUPTED_ERROR
     assert batch_resp.result["interrupted_by_user"] is True
@@ -750,11 +1106,12 @@ async def test_bridge_escape_kill_switch_revokes_control_and_aborts_in_flight_ba
     assert batch_resp.result["total_steps"] == 2
     assert len([call for call in provider.calls if call[0] == "click_element"]) == 1
     assert bridge.user_interrupted is True
-    assert bridge.local_status()["control_available"] is False
+    assert bridge.local_status()["control_available"] is True
+    assert bridge.local_status()["control_scope"] == "computer"
+    assert bridge.local_status()["escape_kill_switch_armed"] is False
     assert bridge.local_status()["interrupted_by_user"] is True
-    assert monitor_events[-1] == "stop"
 
-    # Subsequent control action also reports user-interrupted error with structured flags.
+    # Immediate control without re-observing is rejected with user-interrupted flags.
     transport.reset_mock()
     await _handle(bridge, _event(_command("launch_app", request_id="r3", sequence=3)))
     next_resp = _response(transport)
@@ -763,17 +1120,19 @@ async def test_bridge_escape_kill_switch_revokes_control_and_aborts_in_flight_ba
     assert next_resp.result["interrupted_by_user"] is True
     assert next_resp.result["requires_requery"] is True
 
-    # Read-only re-observation still works after Esc takeover.
+    # Re-observing satisfies requires_requery and clears user_interrupted cleanly.
     transport.reset_mock()
     await _handle(bridge, _event(_command("get_app_state", request_id="r4", sequence=4)))
     assert _response(transport).ok is True
-
-    # Re-granting control clears user_interrupted and re-arms the monitor.
-    bridge.grant_local_control(60)
     assert bridge.user_interrupted is False
-    assert monitor_events[-1] == "start"
+
+    # Control resumes without needing to re-toggle Full Control.
+    transport.reset_mock()
+    await _handle(bridge, _event(_command("launch_app", request_id="r5", sequence=5)))
+    assert _response(transport).ok is True
+    assert bridge.local_status()["escape_kill_switch_armed"] is False
     bridge.close()
-    assert monitor_events[-1] == "stop"
+    assert monitor_events[-1] == "stop:True"
 
 
 # ---------------------------------------------------------------------------

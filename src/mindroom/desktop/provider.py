@@ -9,7 +9,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
-from mindroom.desktop import macos_capture, macos_input
+from mindroom.desktop import macos_capture, macos_input, os_safety
 from mindroom.desktop.accessibility import (
     AccessibilityActionOutcomeUnknownError,
     AccessibilityBackend,
@@ -26,7 +26,7 @@ from mindroom.desktop.accessibility import (
 from mindroom.desktop.displays import DisplayGeometry, DisplayMappingError, display_for_region, macos_displays
 from mindroom.desktop.input import DESKTOP_SCROLL_DIRECTIONS, normalize_key_chord
 from mindroom.desktop.native_config import MAX_JPEG_QUALITY, MIN_JPEG_QUALITY
-from mindroom.desktop.os_safety import tag_macos_synthetic_event
+from mindroom.desktop.os_safety import protected_security_app_error, tag_macos_synthetic_event
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -373,7 +373,11 @@ class PyAutoGuiDesktopProvider:
         if target.process_id is None:
             _validate_region(region, screen_width=screen_width, screen_height=screen_height)
         if target.process_id is None:
+            if (blocked := os_safety.find_visible_protected_security_app()) is not None:
+                raise DesktopProviderError(protected_security_app_error(blocked, via_primary_screen=True))
             image = self._capture_screen()
+            if (blocked := os_safety.find_visible_protected_security_app()) is not None:
+                raise DesktopProviderError(protected_security_app_error(blocked, via_primary_screen=True))
             source_width, source_height = image.size
             left = round(region.x * source_width / screen_width)
             top = round(region.y * source_height / screen_height)

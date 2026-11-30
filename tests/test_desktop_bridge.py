@@ -1542,6 +1542,7 @@ async def test_list_apps_and_status_expose_only_coarse_local_authority(transport
         "max_settle_ms": 2000,
         "batch_max_steps": 10,
         "durable_commands": True,
+        "escape_kill_switch_armed": False,
     }
 
 

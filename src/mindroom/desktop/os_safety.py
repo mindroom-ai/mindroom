@@ -28,17 +28,27 @@ PROTECTED_SECURITY_APP_IDS: frozenset[str] = frozenset(
     },
 )
 _PROTECTED_SECURITY_APP_IDS_LOWER = frozenset(app_id.lower() for app_id in PROTECTED_SECURITY_APP_IDS)
+_PROTECTED_WINDOW_OWNER_NAMES: dict[str, str] = {
+    "securityagent": "com.apple.SecurityAgent",
+    "localauthenticationuiagent": "com.apple.LocalAuthentication.UIAgent",
+    "localauthenticationremoteservice": "com.apple.LocalAuthenticationRemoteService",
+    "passwords": "com.apple.Passwords",
+    "keychain access": "com.apple.keychainaccess",
+}
+_SECURITY_CHECK_UNAVAILABLE = "<unverified>"
 
 SCREEN_LOCKED_ERROR = "Screen is locked. Unlock the Mac before running desktop GUI actions."
-USER_INTERRUPTED_ERROR = "Control revoked by user pressing Esc — re-observe before asking to resume"
+USER_INTERRUPTED_ERROR = "Control interrupted by user pressing Esc — re-observe before asking to resume"
 MINDROOM_SYNTHETIC_EVENT_USER_DATA = 0x4D524454  # ASCII "MRDT" tag stamped on MindRoom synthetic CGEvents.
 
 _IOKIT_PATH = "/System/Library/Frameworks/IOKit.framework/IOKit"
 _CF_PATH = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
 
 _BEARER_VALUE = r"(?=[A-Za-z0-9._~+/=-]*[0-9._+/=-])[A-Za-z0-9._~+/=-]{8,}|[A-Za-z0-9._~+/=-]{20,}"
+_SK_PREFIXED = r"sk-(?:proj-|ant-|svcacct-|live-|test-)(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{12,}"
+_SK_BARE = r"sk-(?=[A-Za-z0-9]*[0-9])(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{20,}"
 _API_KEY_BODY = (
-    r"sk-(?:proj-|ant-|svcacct-|live-|test-)?[A-Za-z0-9_-]{12,}|sk_(?:live|test)_[A-Za-z0-9]{16,}"
+    rf"{_SK_PREFIXED}|{_SK_BARE}|sk_(?:live|test)_[A-Za-z0-9]{{16,}}"
     r"|gh[po]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}"
 )
 _PEM_KEY_RE = r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
@@ -48,16 +58,19 @@ _STATIC_REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Z0-9])"), "[REDACTED_AWS_KEY]"),
     (re.compile(rf"(?<![A-Za-z0-9_-])(?:{_API_KEY_BODY})(?![A-Za-z0-9_-])"), "[REDACTED_API_KEY]"),
 )
-_SECRET_ASSIGN_RE = re.compile(
-    r"(?i)(\b[A-Z0-9_]*?(?:password|passwd|secret|api[_-]?key|access[_-]?token|"
-    r"auth[_-]?token|refresh[_-]?token|private[_-]?key|client[_-]?secret)[A-Z0-9_-]*\s*[:=]\s*)"
-    r"([\"']?)([^\s\"'`,;}{]{8,})\2",
+_ASSIGNMENT_NAME_PATTERN = (
+    r"(?:[A-Z0-9]+[_-])*(?:password|passwd|secret|api[_-]?key|access[_-]?token|"
+    r"auth[_-]?token|refresh[_-]?token|private[_-]?key|client[_-]?secret)"
+    r"(?:[_-](?:key|token|value|val|hash|pass|pwd|secret|access_key|id))?"
 )
+_SECRET_ASSIGN_RE = re.compile(rf"(?i)(\b{_ASSIGNMENT_NAME_PATTERN}(\s*[:=]\s*))([\"']?)([^\s\"'`,;}}{{]{{8,}})\3")
+_DOTTED_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$")
 _CREDIT_CARD_RE = re.compile(r"(?<![0-9A-Za-z])(?:\d[ -]?){12,18}\d(?![0-9A-Za-z])")
 _BENIGN_PLACEHOLDERS = frozenset(
     {"required", "optional", "disabled", "enabled", "unchanged", "placeholder", "redacted"},
 )
 _MASK_CHARS = frozenset({"•", "*", "●"})
+_SECRET_PUNCT = frozenset("/+=$!@#%^&*~")
 
 _PER_APP_GUIDANCE_HINTS: dict[str, str] = {
     "com.tinyspeck.slackmacgap": (
@@ -85,9 +98,116 @@ def _load_quartz() -> Any:  # noqa: ANN401 - Optional PyObjC exposes a dynamic f
     return Quartz
 
 
+def _load_appkit() -> Any:  # noqa: ANN401 - Optional PyObjC exposes a dynamic framework module.
+    import AppKit  # noqa: PLC0415
+
+    return AppKit
+
+
 def is_protected_system_app(bundle_id: str) -> bool:
     """Return whether ``bundle_id`` is a hard-blocked macOS security or credential UI."""
     return bundle_id.strip().lower() in _PROTECTED_SECURITY_APP_IDS_LOWER
+
+
+def protected_security_app_error(bundle_id: str, *, via_primary_screen: bool = False) -> str:
+    """Return a clear fail-closed error for direct or primary-screen access to a protected macOS security app."""
+    if bundle_id == _SECURITY_CHECK_UNAVAILABLE:
+        return "Primary-screen access is blocked because macOS could not verify whether a protected security app is visible."
+    if via_primary_screen:
+        return (
+            f"Primary-screen access is blocked while protected macOS security app {bundle_id!r} "
+            "is frontmost or visible on screen."
+        )
+    return f"Desktop application {bundle_id!r} is a protected macOS security app and cannot be observed or controlled."
+
+
+def _resolve_owner_bundle_id(
+    info: dict[object, Any],
+    pid_key: object,
+    name_key: object,
+    pid_to_bundle: dict[int, str],
+    appkit: Any,  # noqa: ANN401
+) -> str | None:
+    if isinstance(owner_pid := info.get(pid_key), int):
+        pid = int(owner_pid)
+        if pid in pid_to_bundle:
+            return pid_to_bundle[pid]
+        running_cls = getattr(appkit, "NSRunningApplication", None) if appkit is not None else None
+        lookup = (
+            getattr(running_cls, "runningApplicationWithProcessIdentifier_", None) if running_cls is not None else None
+        )
+        if callable(lookup) and (app := lookup(pid)) is not None and isinstance(bid := app.bundleIdentifier(), str):
+            pid_to_bundle[pid] = bid
+            return bid
+    owner_name = info.get(name_key)
+    return _PROTECTED_WINDOW_OWNER_NAMES.get(owner_name.strip().lower()) if isinstance(owner_name, str) else None
+
+
+def _is_visible_window(info: dict[object, Any], alpha_key: object, bounds_key: object) -> bool:
+    alpha = info.get(alpha_key, 1.0)
+    if isinstance(alpha, (int, float)) and float(alpha) <= 0.0:
+        return False
+    bounds = info.get(bounds_key)
+    return not (
+        isinstance(bounds, dict) and (float(bounds.get("Width", 1)) <= 0 or float(bounds.get("Height", 1)) <= 0)
+    )
+
+
+def _find_onscreen_protected_window(
+    quartz_loader: Callable[[], Any] | None,
+    pid_to_bundle: dict[int, str],
+    appkit: Any,  # noqa: ANN401
+) -> str | None:
+    try:
+        quartz = (quartz_loader or _load_quartz)()
+        opts = int(quartz.kCGWindowListOptionOnScreenOnly) | int(quartz.kCGWindowListExcludeDesktopElements)
+        windows = quartz.CGWindowListCopyWindowInfo(opts, int(getattr(quartz, "kCGNullWindowID", 0))) or ()
+        pid_key = getattr(quartz, "kCGWindowOwnerPID", "kCGWindowOwnerPID")
+        name_key = getattr(quartz, "kCGWindowOwnerName", "kCGWindowOwnerName")
+        alpha_key = getattr(quartz, "kCGWindowAlpha", "kCGWindowAlpha")
+        bounds_key = getattr(quartz, "kCGWindowBounds", "kCGWindowBounds")
+        for info in windows:
+            if not _is_visible_window(info, alpha_key, bounds_key):
+                continue
+            bid = _resolve_owner_bundle_id(info, pid_key, name_key, pid_to_bundle, appkit)
+            if bid is not None and is_protected_system_app(bid):
+                return bid
+    except Exception:
+        logger.warning("desktop_protected_app_window_check_failed", exc_info=True)
+        return _SECURITY_CHECK_UNAVAILABLE
+    return None
+
+
+def find_visible_protected_security_app(
+    *,
+    appkit_loader: Callable[[], Any] | None = None,
+    quartz_loader: Callable[[], Any] | None = None,
+) -> str | None:
+    """Return a protected macOS security bundle ID if one is frontmost or has a visible on-screen window."""
+    if appkit_loader is None and quartz_loader is None and sys.platform != "darwin":
+        return None
+    appkit: Any = None
+    pid_to_bundle: dict[int, str] = {}
+    if appkit_loader is not None or sys.platform == "darwin":
+        try:
+            appkit = (appkit_loader or _load_appkit)()
+            workspace = appkit.NSWorkspace.sharedWorkspace()
+            frontmost = workspace.frontmostApplication()
+            if (
+                frontmost is not None
+                and isinstance(bid := frontmost.bundleIdentifier(), str)
+                and is_protected_system_app(bid)
+            ):
+                return bid
+            for app in workspace.runningApplications() or ():
+                if isinstance(bid := app.bundleIdentifier(), str):
+                    pid_to_bundle[int(app.processIdentifier())] = bid
+        except Exception:
+            logger.warning("desktop_protected_app_frontmost_check_failed", exc_info=True)
+            return _SECURITY_CHECK_UNAVAILABLE
+    if quartz_loader is not None or sys.platform == "darwin":
+        return _find_onscreen_protected_window(quartz_loader, pid_to_bundle, appkit)
+    return None
 
 
 def is_macos_screen_locked() -> bool:
@@ -205,10 +325,25 @@ def _is_luhn_valid(digits: str) -> bool:
 
 
 def _replace_secret_assignment(match: re.Match[str]) -> str:
-    prefix, quote, value = match.group(1), match.group(2), match.group(3)
-    if value.startswith("[REDACTED_") or value.lower() in _BENIGN_PLACEHOLDERS or set(value) <= _MASK_CHARS:
+    prefix, sep, quote, value = match.group(1), match.group(2), match.group(3), match.group(4)
+    if (
+        value.startswith("[REDACTED_")
+        or value.lower() in _BENIGN_PLACEHOLDERS
+        or set(value) <= _MASK_CHARS
+        or _DOTTED_IDENT_RE.fullmatch(value) is not None
+    ):
         return match.group(0)
-    return f"{prefix}{quote}[REDACTED_SECRET]{quote}"
+    has_digit = any(ch.isdigit() for ch in value)
+    has_punct = any(ch in _SECRET_PUNCT for ch in value)
+    has_sep = "_" in value or "-" in value
+    is_tight_eq = sep == "="
+    looks_secret = (
+        has_digit
+        or has_punct
+        or (bool(quote) and (has_sep or len(value) >= 12))
+        or (is_tight_eq and (has_sep or len(value) >= 16))
+    )
+    return f"{prefix}{quote}[REDACTED_SECRET]{quote}" if looks_secret else match.group(0)
 
 
 def _replace_credit_card(match: re.Match[str]) -> str:
@@ -236,7 +371,7 @@ def _cg_int(quartz: Any, event: object, attr: str, default_field: int) -> int:  
 
 
 def tag_macos_synthetic_event(quartz: Any, event: object) -> None:  # noqa: ANN401 - Dynamic PyObjC module.
-    """Stamp a synthetic macOS CGEvent so the passive Esc kill-switch ignores MindRoom input."""
+    """Stamp a synthetic macOS CGEvent so the Esc kill-switch ignores MindRoom input."""
     if callable(set_field := getattr(quartz, "CGEventSetIntegerValueField", None)):
         set_field(event, int(getattr(quartz, "kCGEventSourceUserData", 42)), MINDROOM_SYNTHETIC_EVENT_USER_DATA)
 
@@ -261,7 +396,7 @@ def is_physical_escape_event(
 
 
 class EscapeInterruptMonitor:
-    """Listen-only macOS CGEventTap watcher that fires ``on_escape`` on physical Esc presses."""
+    """Pass-through macOS CGEventTap watcher (Accessibility permission) that fires ``on_escape`` on physical Esc."""
 
     def __init__(
         self,
@@ -273,55 +408,75 @@ class EscapeInterruptMonitor:
     ) -> None:
         self._on_escape, self._debounce_seconds = on_escape, debounce_seconds
         self._monotonic_clock, self._quartz_loader = monotonic_clock, quartz_loader
-        self._lock, self._active, self._last_trigger = threading.Lock(), False, -math.inf
+        self._lock, self._active, self._generation, self._last_trigger = threading.Lock(), False, 0, -math.inf
         self._thread: threading.Thread | None = None
         self._run_loop: object | None = None
         self._tap: object | None = None
 
     def start(self) -> bool:
-        """Arm the passive Esc monitor on a daemon thread; graceful no-op off macOS or without permission."""
+        """Arm the Esc monitor on a daemon thread; graceful no-op off macOS or without Accessibility tap permission."""
         if self._quartz_loader is None and sys.platform != "darwin":
             return False
         with self._lock:
-            if self._active:
+            if self._active and self._tap is not None:
                 return True
-            self._active, ready = True, threading.Event()
-            thread = threading.Thread(target=self._run_tap_loop, args=(ready,), name="escape-monitor", daemon=True)
+            self._generation += 1
+            generation = self._generation
+            self._active, self._tap, self._run_loop = True, None, None
+            ready = threading.Event()
+            thread = threading.Thread(
+                target=self._run_tap_loop,
+                args=(generation, ready),
+                name="escape-monitor",
+                daemon=True,
+            )
             self._thread = thread
         thread.start()
         ready.wait(timeout=1.0)
         with self._lock:
-            return self._active and self._tap is not None
+            return self._active and self._generation == generation and self._tap is not None
 
-    def stop(self) -> None:
-        """Disarm the monitor and stop its CFRunLoop thread cleanly."""
+    def stop(self, *, wait: bool = False) -> None:
+        """Disarm the monitor and signal its CFRunLoop to stop; only joins when ``wait=True``."""
         with self._lock:
             self._active = False
-            run_loop, thread, self._thread = self._run_loop, self._thread, None
+            self._generation += 1
+            run_loop, thread = self._run_loop, self._thread
+            self._tap = self._run_loop = self._thread = None
         if run_loop is not None:
             try:
                 (self._quartz_loader or _load_quartz)().CFRunLoopStop(run_loop)
             except Exception:
                 logger.warning("desktop_escape_monitor_stop_failed", exc_info=True)
-        if thread is not None and thread is not threading.current_thread():
+        if wait and thread is not None and thread is not threading.current_thread():
             thread.join(timeout=1.0)
 
-    def handle_event(self, event_type: int, event: object, *, quartz: Any) -> object:  # noqa: ANN401
-        """Process one tapped event: re-enable disabled taps and fire debounced Esc callbacks."""
+    def handle_event(
+        self,
+        event_type: int,
+        event: object,
+        *,
+        quartz: Any,  # noqa: ANN401
+        tap: object | None = None,
+        generation: int | None = None,
+    ) -> object:
+        """Process one tapped event: re-enable disabled taps and fire debounced Esc callbacks, returning event."""
         disabled = (
             int(getattr(quartz, "kCGEventTapDisabledByTimeout", 0xFFFFFFFE)),
             int(getattr(quartz, "kCGEventTapDisabledByUserInput", 0xFFFFFFFF)),
         )
         if event_type in disabled:
             with self._lock:
-                tap = self._tap if self._active else None
-            if tap is not None:
-                quartz.CGEventTapEnable(tap, True)
+                is_current = self._active and (generation is None or self._generation == generation)
+                active_tap = (tap if tap is not None else self._tap) if is_current else None
+            if active_tap is not None:
+                quartz.CGEventTapEnable(active_tap, True)
             return event
         if is_physical_escape_event(quartz, event_type, event):
             with self._lock:
                 now = self._monotonic_clock()
-                should_fire = self._active and now - self._last_trigger >= self._debounce_seconds
+                is_current = self._active and (generation is None or self._generation == generation)
+                should_fire = is_current and now - self._last_trigger >= self._debounce_seconds
                 if should_fire:
                     self._last_trigger = now
             if should_fire:
@@ -331,41 +486,40 @@ class EscapeInterruptMonitor:
                     logger.exception("desktop_escape_interrupt_callback_failed")
         return event
 
-    def _run_tap_loop(self, ready: threading.Event) -> None:
+    def _run_tap_loop(self, generation: int, ready: threading.Event) -> None:
         quartz: Any = None
         tap = source = run_loop = None
         try:
             quartz = (self._quartz_loader or _load_quartz)()
+            tap_option = int(getattr(quartz, "kCGEventTapOptionDefault", 0))
             tap = quartz.CGEventTapCreate(
                 quartz.kCGHIDEventTap,
                 quartz.kCGHeadInsertEventTap,
-                quartz.kCGEventTapOptionListenOnly,
+                tap_option,
                 quartz.CGEventMaskBit(quartz.kCGEventKeyDown),
-                lambda _p, etype, ev, _r: self.handle_event(etype, ev, quartz=quartz),
+                lambda _p, etype, ev, _r: self.handle_event(etype, ev, quartz=quartz, tap=tap, generation=generation),
                 None,
             )
             if tap is None:
                 logger.warning("desktop_escape_tap_unavailable")
-                with self._lock:
-                    self._active = False
                 return
             source, run_loop = quartz.CFMachPortCreateRunLoopSource(None, tap, 0), quartz.CFRunLoopGetCurrent()
             quartz.CFRunLoopAddSource(run_loop, source, quartz.kCFRunLoopCommonModes)
             quartz.CGEventTapEnable(tap, True)
             with self._lock:
-                if not self._active:
+                if not self._active or self._generation != generation:
                     return
                 self._tap, self._run_loop = tap, run_loop
             ready.set()
             quartz.CFRunLoopRun()
         except Exception:
             logger.warning("desktop_escape_monitor_failed", exc_info=True)
-            with self._lock:
-                self._active = False
         finally:
             ready.set()
             with self._lock:
-                self._tap = self._run_loop = None
+                if self._generation == generation:
+                    self._tap = self._run_loop = None
+                    self._active = False
             if quartz is not None and tap is not None:
                 try:
                     quartz.CGEventTapEnable(tap, False)
@@ -389,10 +543,12 @@ __all__ = [
     "USER_INTERRUPTED_ERROR",
     "DisplaySleepAssertion",
     "EscapeInterruptMonitor",
+    "find_visible_protected_security_app",
     "is_macos_screen_locked",
     "is_physical_escape_event",
     "is_protected_system_app",
     "per_app_guidance_hint",
+    "protected_security_app_error",
     "redact_sensitive_text",
     "tag_macos_synthetic_event",
 ]
