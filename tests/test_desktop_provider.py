@@ -1559,8 +1559,16 @@ def test_macos_keypress_dispatches_command_shortcuts_via_menu_bar_and_falls_back
         ("com.example.Editor", "state-1", ("command", "shift", "z")),
     ) in accessibility.calls
 
+    # When AXMenuBar dispatch returns False for a Command chord, provider falls back to keypress_background.
+    accessibility.calls.clear()
+    accessibility.menu_shortcut_result = False
+    provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["command", "a"])
+    assert ("perform_menu_shortcut", ("com.example.Editor", "state-1", ("command", "a"))) in accessibility.calls
+    assert bg_keys == [(42, 3, ("command", "a"))]
+
     # Non-command chords go straight to keypress_background without touching AXMenuBar.
     accessibility.calls.clear()
+    bg_keys.clear()
     for chord in (["enter"], ["backspace"], ["shift", "left"], ["ctrl", "a"]):
         provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=chord)
     assert not any(call[0] == "perform_menu_shortcut" for call in accessibility.calls)

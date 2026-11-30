@@ -3275,17 +3275,53 @@ def test_mac_perform_menu_shortcut_matches_modifiers_skips_disabled_guards_and_f
         backend.perform_menu_shortcut("com.example.Editor", state.state_id, ("command", "z"), target=failing_target)
     assert services.performed_actions == []
 
-    # AXPress error or missing AXMenuBar falls back cleanly by returning False.
-    monkeypatch.setattr(services, "AXUIElementPerformAction", lambda _ref, _action: -25200)
+    # Active XPC panel skips host AXMenuBar dispatch completely so input falls back to keypress_background.
+    backend._states[state.state_id].allow_xpc_panel = True
     assert backend.perform_menu_shortcut("com.example.Editor", state.state_id, ("command", "z"), target=target) is False
+    assert services.performed_actions == []
+    backend._states[state.state_id].allow_xpc_panel = False
+
+    # Unsupported/not-implemented AXPress falls back (False); uncertain errors (e.g. kAXErrorCannotComplete) raise.
+    monkeypatch.setattr(services, "AXUIElementPerformAction", lambda _ref, _action: -25206)
+    assert backend.perform_menu_shortcut("com.example.Editor", state.state_id, ("command", "z"), target=target) is False
+    monkeypatch.setattr(services, "AXUIElementPerformAction", lambda _ref, _action: -25204)
+    with pytest.raises(AccessibilityActionOutcomeUnknownError, match="outcome is unknown"):
+        backend.perform_menu_shortcut("com.example.Editor", state.state_id, ("command", "z"), target=target)
     services.attributes[("app", 42)] = {}
     assert backend.perform_menu_shortcut("com.example.Editor", state.state_id, ("command", "z"), target=target) is False
+
+
+def test_mac_menu_shortcut_prioritizes_edit_menu_depth_first_past_large_menus(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Depth-first per-menu walk prioritizes Edit so large Bookmarks/History menus cannot starve Cmd+F."""
+    backend, services, _ = _fake_mac_backend()
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    bookmarks = [f"bm-{i}" for i in range(450)]
+    for bm in bookmarks:
+        services.attributes[bm] = {"role": "AXMenuItem", "title": bm}
+    services.attributes[("app", 42)] = {"AXMenuBar": "menubar"}
+    services.attributes.update(
+        {
+            "menubar": {"role": "AXMenuBar", "children": UserList(["bookmarks-bar", "edit-bar"])},
+            "bookmarks-bar": {"role": "AXMenuBarItem", "title": "Bookmarks", "children": UserList(["bookmarks-menu"])},
+            "bookmarks-menu": {"role": "AXMenu", "children": UserList(bookmarks)},
+            "edit-bar": {"role": "AXMenuBarItem", "title": "Edit", "children": UserList(["edit-menu"])},
+            "edit-menu": {"role": "AXMenu", "children": UserList(["find-sub"])},
+            "find-sub": {"role": "AXMenuItem", "title": "Find", "children": UserList(["find-menu"])},
+            "find-menu": {"role": "AXMenu", "children": UserList(["find-item"])},
+            "find-item": {"role": "AXMenuItem", "title": "Find...", "AXMenuItemCmdChar": "F"},
+        },
+    )
+    state = backend.get_app_state("com.example.Editor")
+    assert backend.perform_menu_shortcut("com.example.Editor", state.state_id, ("command", "f")) is True
+    assert services.performed_actions == [("find-item", "AXPress")]
 
 
 def test_mac_cold_launch_waits_for_initial_window_and_bounds_windowless_apps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cold launch polls BoundedBackoff until the initial AXWindow appears, and exits cleanly for windowless apps."""
+    """launch_app waits for a window on cold launch or unhide, skips wait when already visible, and bounds windowless apps."""
     sleeps = _fake_clock(monkeypatch, 50.0)
 
     backend, services, workspace = _fake_mac_backend()
@@ -3299,26 +3335,42 @@ def test_mac_cold_launch_waits_for_initial_window_and_bounds_windowless_apps(
 
     workspace.open_hook = open_app
 
-    # 1. Window appears on check #3 (after 50ms + 100ms) -> immediate follow-up get_app_state succeeds cleanly.
-    services.window = None
-    services.windows = []
+    # 1. Cold launch: window appears on check #3 (50ms + 100ms) -> follow-up get_app_state succeeds cleanly.
+    services.window, services.windows = None, []
 
     def create_window_on_third_check(count: int) -> None:
         if count >= 3:
-            services.window = "window-1"
-            services.windows = ["window-1"]
+            services.window, services.windows = "window-1", ["window-1"]
 
     services.collection_hook = create_window_on_third_check
     backend.launch_app("com.example.Editor")
     assert sleeps == [0.05, 0.1]
     services.collection_hook = None
-    state = backend.get_app_state("com.example.Editor")
-    assert state.app_id == "com.example.Editor"
+    assert backend.get_app_state("com.example.Editor").app_id == "com.example.Editor"
 
-    # 2. Genuinely windowless app times out boundedly at 3.0s without raising from launch_app.
+    # 2. Already-running, non-hidden app with no accessible window skips the 3s wait completely.
+    services.window, services.windows = None, []
+    sleeps.clear()
+    backend.launch_app("com.example.Editor")
+    assert sleeps == []
+
+    # 3. Already-running hidden app calls unhide() and waits for its window to appear on retry #2.
+    launched.hidden = True
+    services.collection_count = 0
+
+    def restore_window_on_second_check(count: int) -> None:
+        if count >= 2:
+            services.window, services.windows = "window-1", ["window-1"]
+
+    services.collection_hook = restore_window_on_second_check
+    backend.launch_app("com.example.Editor")
+    assert launched.unhide_calls == 1
+    assert sleeps == [0.05]
+    services.collection_hook = None
+
+    # 4. Cold launch of a genuinely windowless app times out boundedly at 3.0s without raising.
     workspace.applications = []
-    services.window = None
-    services.windows = []
+    services.window, services.windows = None, []
     sleeps.clear()
     backend.launch_app("com.example.Editor")
     assert sleeps[:4] == [0.05, 0.1, 0.15, 0.2]

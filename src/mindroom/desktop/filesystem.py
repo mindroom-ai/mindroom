@@ -186,6 +186,7 @@ class DesktopFilesystem:
             raise DesktopFilesystemError(message) from exc
 
     def _match_upload_root(self, candidate: Path) -> tuple[Path, int, Path] | None:
+        """Match symlinked ancestor prefixes up to an allowed root while rejecting internal or subdirectory symlinks."""
         roots_by_canonical = dict(self._roots.values())
         for prefix in candidate.parents:
             if (root_fd := roots_by_canonical.get(prefix)) is not None:

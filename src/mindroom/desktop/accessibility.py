@@ -638,6 +638,7 @@ class MacAccessibilityBackend:
         if app_id == PRIMARY_SCREEN_APP_ID:
             msg = "The primary-screen fallback cannot be launched as an application."
             raise AccessibilityError(msg)
+        launched_or_unhidden = False
         try:
             application = self._running_application(app_id)
         except AccessibilityError:
@@ -650,11 +651,14 @@ class MacAccessibilityBackend:
             except AccessibilityError as exc:
                 msg = "Application launch was requested, but its outcome is unknown; request list_apps before retrying."
                 raise AccessibilityActionOutcomeUnknownError(msg) from exc
+            launched_or_unhidden = True
         is_hidden = getattr(application, "isHidden", None)
         unhide = getattr(application, "unhide", None)
         if callable(is_hidden) and callable(unhide) and bool(is_hidden()):
             unhide()
-        self._wait_for_accessible_window(application)
+            launched_or_unhidden = True
+        if launched_or_unhidden:
+            self._wait_for_accessible_window(application)
         for state_id, stored in list(self._states.items()):
             if stored.public.app_id == app_id:
                 del self._states[state_id]
@@ -1259,23 +1263,28 @@ class MacAccessibilityBackend:
             if target is not None and target.process_id is not None
             else (None if stored.application is None else int(stored.application.processIdentifier()))
         )
-        if pid is None:
+        if stored.allow_xpc_panel or pid is None:
             return False
         app_reference = self._ensure_window_main_for_focus(stored)
         if app_reference is None:
             app_reference = self._services.AXUIElementCreateApplication(pid)
         menu_bar = self._copy_attribute(app_reference, getattr(self._services, "kAXMenuBarAttribute", "AXMenuBar"))
-        if menu_bar is None:
-            return False
-        item = self._find_menu_shortcut_item(menu_bar, *shortcut)
+        item = self._find_menu_shortcut_item(menu_bar, *shortcut) if menu_bar is not None else None
         if item is None:
             return False
         if target is not None:
             target()
-        return (
-            self._services.AXUIElementPerformAction(item, self._services.kAXPressAction)
-            == self._services.kAXErrorSuccess
-        )
+        error = self._services.AXUIElementPerformAction(item, self._services.kAXPressAction)
+        if error == self._services.kAXErrorSuccess:
+            return True
+        unsupported_errors = {
+            getattr(self._services, "kAXErrorActionUnsupported", -25206),
+            getattr(self._services, "kAXErrorNotImplemented", -25208),
+        }
+        if error in unsupported_errors:
+            return False
+        msg = f"macOS accessibility menu shortcut returned error {error}; the outcome is unknown."
+        raise AccessibilityActionOutcomeUnknownError(msg)
 
     def _menu_item_matches_shortcut(self, node: object, expected_char: str, expected_mask: int) -> bool:
         cmd_char_attr = getattr(self._services, "kAXMenuItemCmdCharAttribute", "AXMenuItemCmdChar")
@@ -1295,17 +1304,35 @@ class MacAccessibilityBackend:
             modifiers_mask = raw_modifiers
         return modifiers_mask == expected_mask
 
+    def _ordered_menu_bar_roots(self, menu_bar: object) -> list[object]:
+        top_children = self._copy_attribute(menu_bar, self._services.kAXChildrenAttribute)
+        if not isinstance(top_children, Sequence) or isinstance(top_children, str):
+            return []
+        edit_menus: list[object] = []
+        other_menus: list[object] = []
+        seen: set[object] = {menu_bar}
+        for child in top_children:
+            if child in seen:
+                continue
+            seen.add(child)
+            if self._copy_attribute(child, self._services.kAXTitleAttribute) == "Edit":
+                edit_menus.append(child)
+            else:
+                other_menus.append(child)
+        return [*edit_menus, *other_menus]
+
     def _find_menu_shortcut_item(
         self,
         menu_bar: object,
         expected_char: str,
         expected_mask: int,
     ) -> object | None:
-        queue: deque[tuple[object, int]] = deque([(menu_bar, 0)])
-        seen: set[object] = {menu_bar}
+        roots = self._ordered_menu_bar_roots(menu_bar)
+        seen: set[object] = {menu_bar, *roots}
+        stack: list[tuple[object, int]] = [(root, 1) for root in reversed(roots)]
         visited = 0
-        while queue and visited < _MAX_MENU_BAR_ITEMS:
-            node, depth = queue.popleft()
+        while stack and visited < _MAX_MENU_BAR_ITEMS:
+            node, depth = stack.pop()
             visited += 1
             role = self._copy_attribute(node, self._services.kAXRoleAttribute)
             if role in {"AXMenuItem", "AXMenuBarItem"}:
@@ -1319,10 +1346,10 @@ class MacAccessibilityBackend:
             children = self._copy_attribute(node, self._services.kAXChildrenAttribute)
             if not isinstance(children, Sequence) or isinstance(children, str):
                 continue
-            for child in children:
+            for child in reversed(children):
                 if child not in seen:
                     seen.add(child)
-                    queue.append((child, depth + 1))
+                    stack.append((child, depth + 1))
         return None
 
     def _focusable_keyboard_target(self, stored: _StoredMacState, index: int, *, typing: bool) -> object:
