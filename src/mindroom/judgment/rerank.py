@@ -14,7 +14,7 @@ from mindroom.redaction import REDACTION_FAILED, redact_sensitive_text
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from mindroom.config.judgment import ProbabilityJudgmentConfig
+    from mindroom.config.knowledge import ProbabilityRerankerConfig
     from mindroom.constants import RuntimePaths
     from mindroom.judgment.evaluator import BatchEvaluator
     from mindroom.judgment.state import JudgmentRequest
@@ -120,7 +120,7 @@ class _JudgmentReranker:
 
 
 def create_judgment_reranker(
-    settings: ProbabilityJudgmentConfig,
+    settings: ProbabilityRerankerConfig,
     runtime_paths: RuntimePaths,
 ) -> _JudgmentReranker | None:
     """Bind a judgment reranker to the backend's credential, or return None without one."""
@@ -130,5 +130,6 @@ def create_judgment_reranker(
         owner=f"{runtime_paths.storage_root}:rerank",
         capacity=_RERANK_CAPACITY,
         summary_question_id="knowledge_rerank",
+        threshold=settings.threshold,
     )
     return None if batch is None else _JudgmentReranker(batch)

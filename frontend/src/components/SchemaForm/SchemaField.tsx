@@ -12,6 +12,7 @@ import { Label } from "@/components/ui/label";
 import { useScopedConfigValidation } from "@/hooks/useScopedConfigValidation";
 import {
   classifySchemaNode,
+  configuredFeatureParent,
   fieldLabel,
   hasEmptyDefault,
   initialValue,
@@ -29,6 +30,7 @@ import {
   type ToolEntry,
 } from "@/lib/toolEntry";
 import { cn } from "@/lib/utils";
+import { useConfigStore } from "@/store/configStore";
 
 import {
   DEFAULT_OPTION,
@@ -44,6 +46,7 @@ import {
   Suggestions,
   YamlEditor,
   helperText,
+  inheritanceLabel,
   inlineLabel,
   moveItem,
   presenceMode,
@@ -145,6 +148,20 @@ export function SchemaField({
 }: SchemaFieldProps) {
   const node = classifySchemaNode(schema, root);
   const references = useReferenceOptions();
+  const config = useConfigStore((state) => state.config);
+  const parent = configuredFeatureParent(config, path);
+  const isJudgmentOverride =
+    parent !== undefined &&
+    (node.hint.reference === "judgment" ||
+      node.hint.reference === "judgment_or_disabled");
+  const unsetLabel =
+    (parent &&
+      inheritanceLabel(
+        parent.source,
+        parent.value,
+        isJudgmentOverride ? "use judgments.default" : undefined,
+      )) ??
+    (isJudgmentOverride ? "Default (judgments.default)" : undefined);
   const errorForPath = useScopedConfigValidation(path);
   // Plain-union errors carry a branch name in their location, so match any
   // error under the field; discriminated unions render tagged paths below.
@@ -244,7 +261,7 @@ export function SchemaField({
       <FieldChrome
         label={label}
         htmlFor={id}
-        helper={helperText(node)}
+        helper={helperText(node, unsetLabel)}
         error={error}
         actions={reset}
       >
@@ -256,6 +273,10 @@ export function SchemaField({
           required={required}
           presence={presence}
           references={references}
+          unsetLabel={unsetLabel}
+          noneLabel={
+            isJudgmentOverride ? "None (use judgments.default)" : undefined
+          }
           onChange={onChange}
         />
       </FieldChrome>

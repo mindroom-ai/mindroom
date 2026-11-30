@@ -23,6 +23,7 @@ from mindroom.approval.continuation_runner import ApprovalContinuationRunner
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.cancellation import SYNC_RESTART_CANCEL_MSG
 from mindroom.config.agent import AgentConfig
+from mindroom.config.judgment import LLMJudgmentConfig, TypeSafeJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.participation import ParticipationConfig
 from mindroom.config.room_activity import AgentRoomActivityConfig
@@ -3732,15 +3733,9 @@ class TestAdaptiveResponse(AgentBotTestBase):
                 user_id="@alice:localhost",
                 agent_name=bot.agent_name,
             ),
-            participation=ParticipationConfig.model_validate(
-                {
-                    "decline_reaction": reaction,
-                    "judgment": (
-                        {"provider": "typesafe"} if backend == "typesafe" else {"provider": "llm", "model": "judge"}
-                    )
-                    if backend != "model"
-                    else None,
-                },
+            participation=ParticipationConfig(
+                decline_reaction=reaction,
+                judgment=backend if backend != "model" else None,
             ),
         )
 
@@ -3756,6 +3751,8 @@ class TestAdaptiveResponse(AgentBotTestBase):
         config.memory.backend = "none"
         # The llm judgment backend decides on its own model.
         config.models["judge"] = config.models["default"]
+        config.judgments["llm"] = LLMJudgmentConfig(provider="llm", model="judge")
+        config.judgments["typesafe"] = TypeSafeJudgmentConfig(provider="typesafe")
         paths = replace(runtime_paths_for(config), process_env=process_env or {})
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=paths)
         install_direct_response_admission(bot)

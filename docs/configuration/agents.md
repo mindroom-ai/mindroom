@@ -76,9 +76,9 @@ agents:
 | `access` | object | `null` | Who may converse with the agent: `current_room_members`, `members_of_rooms`, and `users`. When omitted, members of the agent's own managed `rooms` have access. See [Responder access](../authorization.md#responder-access) |
 | `credential_managers` | list | `[]` | Concrete Matrix user IDs (no wildcards) allowed to manage this agent's credentials and shared OAuth connections; grants no conversation access. See [OAuth](../oauth-framework.md) |
 | `mcp_gateway_shared_credentials` | bool | `false` | Let users who may use this agent call its tools through the [MCP gateway](../deployment/mcp-gateway.md#agent-eligibility) even though its worker scope is `shared` or unset. Every caller then runs them with the agent's shared credentials and worker, without its instructions. Agents with `private` or `worker_scope: user` or `user_agent` are available without it |
-| `participation` | object | `null` | Opt into adaptive replies in existing multi-human threads; see [Adaptive Participation](threads.md#adaptive-participation) |
-| `mid_turn` | object | `null` | Judge whether messages queued during a response can wait until it finishes; see [Mid-Turn Coalescing](threads.md#mid-turn-coalescing) |
-| `cold_cache` | object | `null` | Move an idle thread to `cheap_model` for good when a judge accepts it; see [Cold-Cache Model](models.md#cold-cache-model) |
+| `participation` | object or null | `defaults.participation` | Override adaptive replies in existing multi-human threads or opt out with `enabled: false`; see [Adaptive Participation](threads.md#adaptive-participation) |
+| `mid_turn` | object or null | `defaults.mid_turn` | Override judgments of messages queued during a response or opt out with `enabled: false`; see [Mid-Turn Coalescing](threads.md#mid-turn-coalescing) |
+| `cold_cache` | object or null | `defaults.cold_cache` | Override switching idle threads to `cheap_model` or opt out with `enabled: false`; see [Cold-Cache Model](models.md#cold-cache-model) |
 | `room_activity` | object | `defaults.room_activity` | Note in thread replies listing the room's other threads with new messages; omitted fields inherit `defaults.room_activity`. See [Activity in Other Threads](threads.md#activity-in-other-threads) |
 | `listen` | object | `null` | Hear chosen rooms and act silently after a quiet period; see [Listening](#listening) |
 | `contacts` | object | `null` | Let a personal agent talk to other people's personal agents and people after both owners approve; see [Agent Contacts](../agent-contacts.md) |
@@ -326,6 +326,9 @@ These defaults apply to each agent that leaves the same field unset:
 |-------|---------|
 | `markdown` | `true` |
 | `cheap_model` | `null`; ignored for an agent whose `model` is the same. See [Cold-Cache Model](models.md#cold-cache-model) |
+| `participation` | `null` (off); see [Adaptive Participation](threads.md#adaptive-participation) |
+| `mid_turn` | `null` (off); see [Mid-Turn Coalescing](threads.md#mid-turn-coalescing) |
+| `cold_cache` | `null` (off); see [Cold-Cache Model](models.md#cold-cache-model) |
 | `knowledge_graph` | `false` |
 | `knowledge_graph_edits` | `true` |
 | `num_history_runs`, `num_history_messages`, `max_tool_calls_from_history` | `null` (no limit) |

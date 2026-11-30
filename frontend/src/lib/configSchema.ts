@@ -3,7 +3,13 @@
 // nullable, $ref, and union shapes into one node kind per form widget.
 
 export type ReferenceKind =
-  "model" | "agent" | "personal_room_agent" | "room" | "tool";
+  | "model"
+  | "agent"
+  | "personal_room_agent"
+  | "judgment"
+  | "judgment_or_disabled"
+  | "room"
+  | "tool";
 
 export type ReferenceOptions = Record<ReferenceKind, string[]>;
 
@@ -14,6 +20,8 @@ export interface SchemaHint {
   key_placeholder?: string;
   secret?: boolean;
   multiline?: boolean;
+  explicit_null?: boolean;
+  explicit_empty?: boolean;
   /** Error-path tag of a union variant whose discriminator has no fixed value. */
   union_tag?: string;
 }
@@ -426,6 +434,36 @@ export function getPathValue(value: unknown, path: ConfigPath): unknown {
     (node, key) => (isPlainObject(node) ? node[key] : undefined),
     value,
   );
+}
+
+/** Read an agent feature field's configured default, not its effective value. */
+export function configuredFeatureParent(
+  config: unknown,
+  path: readonly (string | number)[],
+): { source: string; value: unknown } | undefined {
+  const [root, id, layer] = path;
+  if (
+    typeof id !== "string" ||
+    (!(root === "agents" && path.length === 4) &&
+      !(root === "personal_agents" && layer === "agent" && path.length === 5))
+  ) {
+    return undefined;
+  }
+  const [feature, field] = path.slice(-2);
+  // An authored feature block opts in unless it sets enabled: false.
+  if (
+    typeof field !== "string" ||
+    field === "enabled" ||
+    (feature !== "participation" &&
+      feature !== "mid_turn" &&
+      feature !== "cold_cache")
+  ) {
+    return undefined;
+  }
+  return {
+    source: `defaults.${feature}`,
+    value: getPathValue(config, ["defaults", feature, field]),
+  };
 }
 
 /** Copy an object with the value at a key path set, or removed when next is undefined. */

@@ -21,8 +21,16 @@ if TYPE_CHECKING:
 
 # The dashboard's configSchema.ts understands exactly this hint vocabulary.
 HINT_KEY = "x-mindroom"
-_HINT_FIELDS = {"reference", "key_reference", "key_placeholder", "secret", "multiline"}
-_REFERENCE_KINDS = {"model", "agent", "personal_room_agent", "room", "tool"}
+_HINT_FIELDS = {
+    "reference",
+    "key_reference",
+    "key_placeholder",
+    "secret",
+    "multiline",
+    "explicit_null",
+    "explicit_empty",
+}
+_REFERENCE_KINDS = {"model", "agent", "personal_room_agent", "room", "tool", "judgment", "judgment_or_disabled"}
 
 
 def _nested_models(annotation: object) -> list[type[BaseModel]]:
@@ -112,6 +120,7 @@ def test_dashboard_hint_omits_unset_fields() -> None:
     }
     assert dashboard_hint(secret=True) == {HINT_KEY: {"secret": True}}
     assert dashboard_hint(multiline=True) == {HINT_KEY: {"multiline": True}}
+    assert dashboard_hint(explicit_empty=True) == {HINT_KEY: {"explicit_empty": True}}
     assert dashboard_hint(key_placeholder="mind") == {HINT_KEY: {"key_placeholder": "mind"}}
 
 
@@ -259,3 +268,32 @@ def test_needs_owner_account(sections: dict[str, object], needed: bool) -> None:
     """The owner account is needed for a configured room or the emoji room; an enabled Space with no room needs none."""
     base = {"models": {"default": {"provider": "openai", "id": "test-model"}}, "matrix_space": {"enabled": False}}
     assert Config.model_validate({**base, **sections}).needs_owner_account() is needed
+
+
+def test_judgment_aliases_use_judgment_pickers() -> None:
+    """Every judgment site offers aliases, and only optional backends offer the disabled sentinel."""
+    assert {model.__name__: _field_reference(field) for model, name, field in _walk_fields() if name == "judgment"} == {
+        "RouterConfig": "judgment_or_disabled",
+        "ParticipationConfig": "judgment_or_disabled",
+        "MidTurnConfig": "judgment",
+        "ColdCacheConfig": "judgment_or_disabled",
+        "ContactsConfig": "judgment_or_disabled",
+    }
+    assert Config.model_json_schema()["properties"]["judgments"][HINT_KEY] == {"key_placeholder": "default"}
+
+
+def test_inheritable_nullable_overrides_allow_explicit_null() -> None:
+    """Only fields where omission can inherit a different value advertise explicit null."""
+    assert {
+        (model.__name__, name)
+        for model, name, field in _walk_fields()
+        if cast("dict[str, dict[str, object]]", field.json_schema_extra or {}).get(HINT_KEY, {}).get("explicit_null")
+        is True
+    } == {
+        ("ParticipationConfig", "decline_reaction"),
+        ("ParticipationConfig", "judgment"),
+        ("MidTurnConfig", "defer_reaction"),
+        ("MidTurnConfig", "judgment"),
+        ("ColdCacheConfig", "idle_seconds"),
+        ("ColdCacheConfig", "judgment"),
+    }

@@ -430,7 +430,14 @@ def test_typesafe_reads_its_key_as_provider_keys_are_read(
     runtime_paths = replace(test_runtime_paths(tmp_path), process_env=process_env, env_file_values=env_file_values)
     settings = TypeSafeJudgmentConfig(provider="typesafe")
 
-    evaluator = create_choice_evaluator(settings, Config(), runtime_paths, owner="router", question_id="responder")
+    evaluator = create_choice_evaluator(
+        settings,
+        Config(),
+        runtime_paths,
+        owner="router",
+        question_id="responder",
+        threshold=0.8,
+    )
 
     assert (evaluator is not None) is has_key
 

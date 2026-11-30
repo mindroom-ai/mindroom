@@ -129,8 +129,9 @@ See [Skills](https://docs.mindroom.chat/skills/#installing-and-managing-skills).
 
 ### Settings
 
-The **Settings** tab edits every top-level configuration section without a dedicated tab, grouped into Responses, History and context, Tools and workers, Router, Personal rooms, Room defaults, Tool approval, Prompts, MCP servers, Plugins, Access and identity, Matrix and runtime, and Diagnostics.
+The **Settings** tab edits every top-level configuration section without a dedicated tab, grouped into Responses, History and context, Tools and workers, Search, Judgments, Router, Personal rooms, Room defaults, Tool approval, Prompts, MCP servers, Plugins, Access and identity, Matrix and runtime, and Diagnostics.
 Any option no tab claims appears under **Other**.
+**Judgments** edits the [named judgment backends](https://docs.mindroom.chat/configuration/threads/#judgment-backends) and the default participation, mid-turn, cold-cache, and cheap-model settings for agents.
 **Tools and workers** also edits per-tool overrides for the default tools every agent inherits; removing a tool from the default tools discards its overrides.
 
 ## Editing and Saving

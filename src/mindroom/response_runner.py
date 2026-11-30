@@ -26,7 +26,7 @@ from mindroom.approval.response import continuation_response_kind, continuation_
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
 from mindroom.bot_runtime_view import RunPhase
-from mindroom.config.resolution import cheap_model as agent_cheap_model
+from mindroom.config.judgment_resolution import cold_cache
 from mindroom.config.resolution import entity_timezone, show_reasoning, show_tool_calls
 from mindroom.constants import (
     AI_RUN_METADATA_KEY,
@@ -2600,11 +2600,8 @@ class ResponseRunner:
         resolved_model = runtime_model.model_name
         config = self.deps.runtime.config
         agent = config.agents.get(self.deps.agent_name)
-        cheap_model = agent_cheap_model(config, self.deps.agent_name) if agent is not None else None
         if (
             agent is None
-            or agent.cold_cache is None
-            or cheap_model is None
             # Scheduled, thread, and room choices are explicit, and an earlier switch is a thread choice.
             or runtime_model.overridden
             or resolved_model != agent.model
@@ -2617,8 +2614,12 @@ class ResponseRunner:
             or _request_has_media(request)
         ):
             return resolved_model
+        cold_cache_route = cold_cache(config, self.deps.agent_name)
+        if cold_cache_route is None:
+            return resolved_model
+        settings, cheap_model = cold_cache_route
         selected = await select_cold_cache_model(
-            agent.cold_cache,
+            settings,
             config=config,
             runtime_paths=self.deps.runtime_paths,
             agent_name=self.deps.agent_name,

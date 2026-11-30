@@ -8,6 +8,7 @@ import { useConfigStore } from "@/store/configStore";
 
 import { useConfigSchema } from "@/hooks/useConfigSchema";
 
+import { ReferenceOptionsProvider } from "./references";
 import { SchemaFields } from "./SchemaField";
 import { SchemaSection } from "./SchemaSection";
 
@@ -38,7 +39,6 @@ const ROOT: JsonSchema = {
       type: "object",
       properties: {
         provider: { const: "typesafe", type: "string" },
-        threshold: { type: "number", default: 0.8 },
         timeout_seconds: { type: "number", default: 1.5 },
       },
       required: ["provider"],
@@ -71,11 +71,20 @@ const ROOT: JsonSchema = {
           default: "",
           "x-mindroom": { multiline: true },
         },
-        judgment: {
-          anyOf: [{ $ref: "#/$defs/JudgmentConfig" }, { type: "null" }],
+        decline_reaction: {
+          anyOf: [{ type: "string" }, { type: "null" }],
           default: null,
-          description: "Judgment backend",
+          "x-mindroom": { explicit_null: true },
         },
+        judgment: {
+          anyOf: [{ type: "string" }, { type: "null" }],
+          default: null,
+          "x-mindroom": {
+            reference: "judgment_or_disabled",
+            explicit_null: true,
+          },
+        },
+        threshold: { type: "number", default: 0.5 },
       },
     },
     PluginEntryConfig: {
@@ -173,6 +182,10 @@ const ROOT: JsonSchema = {
           additionalProperties: { type: "array", items: { type: "string" } },
           "x-mindroom": { key_placeholder: "@alice:example.org" },
         },
+        judgments: {
+          type: "object",
+          additionalProperties: { $ref: "#/$defs/JudgmentConfig" },
+        },
         participation: {
           anyOf: [{ $ref: "#/$defs/ParticipationConfig" }, { type: "null" }],
           default: null,
@@ -255,13 +268,25 @@ function renderFixture(
   diagnostics: ConfigDiagnostic[] = [],
 ) {
   vi.mocked(useConfigStore).mockReturnValue({
-    config: { models: { default: {}, sonnet: {} } },
+    config: {
+      models: { default: {}, sonnet: {} },
+      judgments: { fast: { provider: "llm", model: "default" } },
+    },
     agents: [{ id: "helper" }],
     rooms: [{ id: "dev" }, { id: "lobby" }],
     diagnostics,
   } as never);
   const onValue = vi.fn();
-  render(<Harness initial={initial} onValue={onValue} />);
+  render(
+    <ReferenceOptionsProvider
+      options={{
+        judgment: ["default", "fast"],
+        judgment_or_disabled: ["disabled", "fast", "helper"],
+      }}
+    >
+      <Harness initial={initial} onValue={onValue} />
+    </ReferenceOptionsProvider>,
+  );
   const lastValue = () => onValue.mock.lastCall?.[0];
   return { onValue, lastValue };
 }
@@ -477,24 +502,43 @@ describe("SchemaFields", () => {
     expect(lastValue()).toEqual({});
   });
 
-  it("switches discriminated union variants", () => {
+  it("distinguishes an inherited reaction from an explicit none and a string", () => {
     const { lastValue } = renderFixture({ participation: {} });
-    fireEvent.click(
-      screen.getByRole("checkbox", { name: "Configure judgment" }),
-    );
-    expect(lastValue()).toEqual({
-      participation: { judgment: { provider: "llm", model: "default" } },
+    const reaction = screen.getByRole("textbox", { name: "Decline reaction" });
+    const none = screen.getByLabelText("Set to none", {
+      selector: `[id="${reaction.id}-none"]`,
     });
+    fireEvent.click(none);
+    expect(lastValue()).toEqual({ participation: { decline_reaction: null } });
+    expect(reaction).toBeDisabled();
 
-    fireEvent.change(screen.getByRole("combobox", { name: "Judgment type" }), {
-      target: { value: "1" },
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reset Decline reaction" }),
+    );
+    expect(lastValue()).toEqual({ participation: {} });
+    fireEvent.change(reaction, { target: { value: "👍" } });
+    expect(lastValue()).toEqual({ participation: { decline_reaction: "👍" } });
+  });
+
+  it("merges judgment aliases with extra references and keeps disabled last", () => {
+    const { lastValue } = renderFixture({ participation: {} });
+    const judgment = screen.getByRole<HTMLSelectElement>("combobox", {
+      name: "Judgment",
     });
-    expect(lastValue()).toEqual({
-      participation: { judgment: { provider: "typesafe" } },
-    });
-    expect(
-      screen.getByRole("spinbutton", { name: "Threshold" }),
-    ).toBeInTheDocument();
+    expect(Array.from(judgment.options, (option) => option.value)).toEqual([
+      "__default__",
+      "__none__",
+      "default",
+      "fast",
+      "helper",
+      "disabled",
+    ]);
+    fireEvent.change(judgment, { target: { value: "__none__" } });
+    expect(lastValue()).toEqual({ participation: { judgment: null } });
+    fireEvent.change(judgment, { target: { value: "__default__" } });
+    expect(lastValue()).toEqual({ participation: {} });
+    fireEvent.change(judgment, { target: { value: "disabled" } });
+    expect(lastValue()).toEqual({ participation: { judgment: "disabled" } });
   });
 
   it("switches plain unions between a boolean and a list", () => {
@@ -656,15 +700,15 @@ describe("SchemaFields", () => {
 
   it("prompts for a missing required choice instead of preselecting one", () => {
     const { lastValue } = renderFixture({
-      participation: { judgment: { provider: "llm" } },
+      judgments: { default: { provider: "llm" } },
     });
-    // The fixture's own model comes first; the judgment's required one second.
+    // The fixture's own model comes first; the registry entry's required one second.
     const [, select] = screen.getAllByRole("combobox", { name: "Model" });
     expect(select).toHaveDisplayValue("Choose…");
 
     fireEvent.change(select, { target: { value: "default" } });
     expect(lastValue()).toEqual({
-      participation: { judgment: { provider: "llm", model: "default" } },
+      judgments: { default: { provider: "llm", model: "default" } },
     });
     expect(
       within(select).queryByRole("option", { name: "Choose…" }),
@@ -673,15 +717,15 @@ describe("SchemaFields", () => {
 
   it("keeps fields both variants define when switching union variants", () => {
     const { lastValue } = renderFixture({
-      participation: {
-        judgment: { provider: "llm", model: "sonnet", timeout_seconds: 9 },
+      judgments: {
+        default: { provider: "llm", model: "sonnet", timeout_seconds: 9 },
       },
     });
-    fireEvent.change(screen.getByRole("combobox", { name: "Judgment type" }), {
+    fireEvent.change(screen.getByRole("combobox", { name: "default type" }), {
       target: { value: "1" },
     });
     expect(lastValue()).toEqual({
-      participation: { judgment: { provider: "typesafe", timeout_seconds: 9 } },
+      judgments: { default: { provider: "typesafe", timeout_seconds: 9 } },
     });
   });
 
@@ -768,12 +812,12 @@ describe("SchemaFields", () => {
 
   it("shows discriminated-union errors reported under the tag value", () => {
     renderFixture(
-      { participation: { judgment: { provider: "llm", model: "gone" } } },
+      { judgments: { default: { provider: "llm", model: "gone" } } },
       [
         {
           kind: "validation",
           issue: {
-            loc: ["fixture", "participation", "judgment", "llm", "model"],
+            loc: ["fixture", "judgments", "default", "llm", "model"],
             msg: "Unknown model alias",
             type: "value_error",
           },
@@ -890,7 +934,9 @@ describe("SchemaSection", () => {
     const { container } = renderSection([
       "debounce_seconds",
       "instructions",
+      "decline_reaction",
       "judgment",
+      "threshold",
     ]);
     expect(container).toBeEmptyDOMElement();
   });

@@ -354,6 +354,7 @@ export interface Config {
   memory: MemoryConfig;
   knowledge_bases?: Record<string, KnowledgeBaseConfig>;
   models: Record<string, ModelConfig>;
+  judgments?: Record<string, unknown>;
   agents: Record<string, AgentConfig>;
   defaults?: {
     markdown: boolean;

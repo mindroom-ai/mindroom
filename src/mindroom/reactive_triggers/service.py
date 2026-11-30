@@ -1234,6 +1234,27 @@ class ReactiveTriggerService:
                 self._in_flight_firing_ids.discard(firing.id)
                 self._in_flight_trigger_ids.discard(firing.trigger_id)
 
+    async def _load_firing_rule(
+        self,
+        store: ReactiveTriggerStore,
+        firing: FiringRecord,
+    ) -> ReactiveTriggerRecord | None:
+        rule = await asyncio.to_thread(store.get_trigger, firing.trigger_id)
+        if rule is not None:
+            if rule.rule_uid == firing.rule_uid:
+                return rule
+            reason = "rule_replaced"
+        else:
+            identity = await asyncio.to_thread(store.get_trigger_row_identity, firing.trigger_id)
+            if identity is not None and identity[0] == firing.rule_uid:
+                # The same rule is still present but unreadable. Fail its firing without retrying.
+                update = store.mark_delivery_retry if firing.status == "claimed" else store.defer_pending_firing
+                await self._run_store_update_safe(update, firing.id, "unreadable_rule", max_attempts=1)
+                return None
+            reason = "rule_missing" if identity is None else "rule_replaced"
+        await self._run_store_update_safe(store.mark_skipped, firing.id, reason)
+        return None
+
     async def _process_firing(self, firing: FiringRecord) -> None:
         """Run pre-checks, triage, atomic claim, and Matrix dispatch for one due firing."""
         assert self._store is not None
@@ -1241,12 +1262,8 @@ class ReactiveTriggerService:
         claimed_now = firing.status == "claimed"
         try:
             config = self.config_provider()
-            rule = await asyncio.to_thread(store.get_trigger, firing.trigger_id)
+            rule = await self._load_firing_rule(store, firing)
             if rule is None:
-                await self._run_store_update_safe(store.mark_skipped, firing.id, "rule_missing")
-                return
-            if rule.rule_uid != firing.rule_uid:
-                await self._run_store_update_safe(store.mark_skipped, firing.id, "rule_replaced")
                 return
 
             triage_reason = firing.triage_reason

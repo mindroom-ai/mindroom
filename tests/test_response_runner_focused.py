@@ -47,6 +47,7 @@ from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.cold_cache import ColdCacheConfig
+from mindroom.config.judgment import TypeSafeJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.mid_turn import MidTurnConfig
 from mindroom.config.models import ModelConfig
@@ -7542,6 +7543,7 @@ async def _cold_cache_reply_model(
     thread_model: str | None = None,
     media: MediaInputs | None = None,
     inherit_cheap_model: bool = False,
+    cold_cache_enabled: bool = True,
     thread_id: str | None = "$event",
     replies: int = 1,
 ) -> tuple[list[str | None], list[dict[str, object]]]:
@@ -7552,8 +7554,11 @@ async def _cold_cache_reply_model(
     config.models["cheap"] = ModelConfig(provider="openai", id="cheap-model")
     config.models["cheap2"] = ModelConfig(provider="openai", id="cheap2-model")
     config.agents["general"] = config.agents["general"].model_copy(
-        update={"cheap_model": None if inherit_cheap_model else "cheap", "cold_cache": ColdCacheConfig()},
+        update={"cheap_model": None if inherit_cheap_model else "cheap"},
     )
+    config.defaults.cold_cache = ColdCacheConfig(threshold=0.61)
+    if not cold_cache_enabled:
+        config.agents["general"].cold_cache = ColdCacheConfig(enabled=False)
     if inherit_cheap_model:
         config.defaults.cheap_model = "cheap"
     if room_model is not None:
@@ -7569,8 +7574,8 @@ async def _cold_cache_reply_model(
     selector_calls: list[dict[str, object]] = []
     active_models: list[str | None] = []
 
-    async def fake_select(_settings: ColdCacheConfig, *, cheap_model: str, **kwargs: object) -> str:
-        selector_calls.append({"cheap_model": cheap_model, **kwargs})
+    async def fake_select(settings: ColdCacheConfig, *, cheap_model: str, **kwargs: object) -> str:
+        selector_calls.append({"cheap_model": cheap_model, "threshold": settings.threshold, **kwargs})
         return cheap_model
 
     async def fake_ai_response(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> str:
@@ -7611,6 +7616,7 @@ async def test_cold_cache_model_used_for_reply(tmp_path: Path) -> None:
     assert call["agent_name"] == "general"
     assert call["agent_model"] == "default"
     assert call["cheap_model"] == "cheap"
+    assert call["threshold"] == 0.61
     assert call["idle_seconds"] is None
     assert call["context"] == ()
     assert call["prompt"] == "hello"
@@ -7639,6 +7645,14 @@ async def test_cold_cache_uses_default_cheap_model(tmp_path: Path) -> None:
     active_models, selector_calls = await _cold_cache_reply_model(tmp_path, inherit_cheap_model=True)
     assert active_models == ["cheap"]
     assert [call["cheap_model"] for call in selector_calls] == ["cheap"]
+
+
+@pytest.mark.asyncio
+async def test_cold_cache_can_disable_the_inherited_feature(tmp_path: Path) -> None:
+    """An agent that opts out keeps its main model even if defaults enable cold-cache switching."""
+    active_models, selector_calls = await _cold_cache_reply_model(tmp_path, cold_cache_enabled=False)
+    assert active_models == ["default"]
+    assert selector_calls == []
 
 
 @pytest.mark.asyncio
@@ -8502,9 +8516,9 @@ async def test_mid_turn_uses_refreshed_public_context_before_current_sources(
 async def test_approval_continuation_refreshes_mid_turn_context_without_replacing_native_input(tmp_path: Path) -> None:
     """Approval replay also supplies the judge's public task context before resuming tools."""
     runner = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
-    runner.deps.runtime.config.agents["general"].mid_turn = MidTurnConfig.model_validate(
-        {"judgment": {"provider": "typesafe"}},
-    )
+    config = runner.deps.runtime.config
+    config.judgments["default"] = TypeSafeJudgmentConfig(provider="typesafe")
+    config.defaults.mid_turn = MidTurnConfig()
     continuation = approval_continuation(
         approval_id="approval-context",
         thread_id="$root",

@@ -204,14 +204,16 @@ def test_accept_invites_loads_with_deprecation_warning(tmp_path: Path, value: ob
     assert not is_inviter_allowed(config, runtime_paths_for(config), ROUTER_AGENT_NAME, "@owner:example.com")
 
 
-def test_live_shape_router_section_loads() -> None:
-    """The `router:` section live configs carry keeps loading, with access, model and judgment unchanged."""
+def test_router_access_and_judgment_load_together() -> None:
+    """Router access remains independent of the selected judgment and threshold."""
     config = Config.model_validate(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
+            "judgments": {"routing": {"provider": "typesafe"}},
             "router": {
                 "model": "default",
-                "judgment": {"provider": "typesafe", "threshold": 0.8},
+                "judgment": "routing",
+                "threshold": 0.8,
                 "access": {"users": ["@owner:example.com"], "current_room_members": False},
                 "accept_invites": True,
             },
@@ -219,7 +221,7 @@ def test_live_shape_router_section_loads() -> None:
     )
 
     assert config.router.model == "default"
-    assert config.router.judgment is not None
+    assert (config.router.judgment, config.router.threshold) == ("routing", 0.8)
     assert config.router.access is not None
     assert (config.router.access.users, config.router.access.current_room_members) == (["@owner:example.com"], False)
 

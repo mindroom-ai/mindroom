@@ -84,12 +84,15 @@ Matrix sync callback
 | `participation.py` | Framework-independent participation state: one immutable decision, concurrent checks, and approval-preserving settlement |
 | `participation_hook.py` | The reply's participation check as a pre-request loop hook: the configured judgment backend on a projection with tool calls and files as placeholders, or a decision request on the reply's exact messages, ending the run when it stays silent |
 | `judgment/` | Backend-independent boolean and choice questions, minimized context, shared execution limits, the bounded HTTP client, and LLM, System One, and OpenAI Decisions adapters |
-| `participation_judgment.py` | Bind the participation rubric to an opt-in LLM, TypeSafe, or OpenAI Decisions judge and map its result to a participation decision |
+| `config/judgment.py` | Provider definitions for the named `judgments` registry; probability thresholds belong to each use site |
+| `config/judgment_resolution.py` | Named judgment lookup and inheritance for agent participation, mid-turn, and cold-cache settings |
+| `config/participation.py` | Inheritable adaptive participation settings, including the judgment alias and threshold |
+| `participation_judgment.py` | Bind the participation rubric to the resolved judge and map its result to a participation decision |
 | `mid_turn.py` | Per-response finish-or-wrap-up decisions over immutable queued-message snapshots |
 | `mid_turn_judgment.py` | Bind the active request and agent settings to the shared LLM, TypeSafe, or OpenAI Decisions judgment backend |
-| `config/mid_turn.py` | Opt-in agent settings for the mid-turn judgment backend and decision instructions |
+| `config/mid_turn.py` | Inheritable mid-turn settings, including the judgment alias, threshold, and instructions |
 | `judgment/cold_cache.py` | Decide from a thread's idle time and an opt-in judge whether the thread moves to the agent's cheap model |
-| `config/cold_cache.py` | Opt-in agent settings for the cold-cache judgment backend |
+| `config/cold_cache.py` | Inheritable cold-cache settings, including the judgment alias and threshold |
 | `config/room_activity.py` | `defaults.room_activity` and its per-agent field overrides for the other-threads note |
 | `providers/tool_policy.py` | A decision request's tool policy: `tool_choice` "none" keeps tool schemas and allows no tool use, native tools included |
 | `config/participation.py` | Opt-in participation settings for existing thread agents: bounded pause and decision instructions |
@@ -301,12 +304,12 @@ Matrix sync callback
 | `config/main.py` | Root Pydantic schema, validation, and serialization without loading providers or building tool registries |
 | `config/runtime.py` | Load authored YAML, expand the agent roster, and validate against providers and tool registries |
 | `config/authored_overrides.py` | Layers authored tool overrides and defines the sentinel that clears an inherited override |
-| `config/resolution.py` | What one agent, team, or scope gets from the config, every inherited value filled in (`resolve_scope`, `resolve_agent`, and one function per fact) |
+| `config/resolution.py` | What one agent, team, or scope gets from the config, with inherited settings applied (`resolve_scope`, `resolve_agent`, and one function per fact) |
 | `config/personal_rooms.py` | Opt-in personal-room settings and validation for commands, aliases, and message templates |
 | `config/personal_agents.py` | `personal_agents` templates, the roster store, and expansion of roster entries into ordinary agents before config validation |
 | `config/slack.py` | The top-level `slack:` section: the email domain and Matrix user ID template that map Slack workspace members to Matrix users; also validates the `slack` tool's `channels` and `room` across agents and lists the agents that answer Slack channels |
 | `routing.py` | Intelligent responder selection when no agent or team is mentioned |
-| `routing_judgment.py` | Opt-in bounded System One or OpenAI Decisions responder selection, with explicit no-fit outcomes and existing LLM routing fallback |
+| `routing_judgment.py` | Bounded responder selection using a named judgment backend, with explicit no-fit outcomes and ordinary LLM routing fallback |
 | `teams/formation.py` | Forming a team from one turn: who was asked, who is eligible, which members can be materialized, and the execution-time mode choice for an ad hoc team |
 | `teams/members.py` | Resolving a team's exact members without silent shrinkage, the leader's and members' model aliases for a turn, and `build_team_spec`: the leader's model, prompt, job controls, call budget, and history settings with each member's roster entry and the build its first delegation makes |
 | `teams/spec.py` | `TeamMode`, `TeamMember` with its `MemberBuild`, and `TeamSpec`: what a team run is built from |
@@ -764,7 +767,7 @@ Matrix sync callback
 | `reactive_triggers/models.py` | Validated Pydantic models for reactive trigger rules, source specs (`room_message`, `thread_tag`, `external_event`, `github_pr`, `script_check`), checkpoints (`ScriptCheckCheckpoint`), triage specs, target specs, normalized `TriggerEvent`, and firing records |
 | `reactive_triggers/store.py` | Primary-only SQLite store (`<control_state>/reactive_triggers.db`) for reactive trigger rules, in-place rule updates, monotonic room cursors, thread tag, GitHub PR, and `script_check_checkpoints` tables, `applied_migrations`, idempotent firing queues, recent firing history, atomic `once`/rate-limit/cooldown/quota claims, and 30-day pruning |
 | `reactive_triggers/matching.py` | Deterministic event matching for room messages (room, thread, alias-aware senders, timeout-bounded regex) and external events (structured field equality with dot-path lookup), plus trigger loop-protection guards |
-| `reactive_triggers/triage.py` | Strictly tool-less, fail-closed cheap triage over untrusted event payloads via the `judgment` subsystem (`llm`, `typesafe`, and `openai_decisions`) |
+| `reactive_triggers/triage.py` | Strictly tool-less, fail-closed triage of untrusted event payloads using a named backend from `judgments` |
 | `reactive_triggers/dispatch.py` | Owner-scoped Matrix wake-agent delivery: re-checks policy, owner authorization, room membership, and `include_bots` target self-loop guards at fire time, formats `<untrusted_event_data>` payloads, and stamps owner and loop-guard metadata |
 | `reactive_triggers/external_sources.py` | Verification, payload normalization (including canonical `allowed_repos` casing), subscriber authorization, and SQLite fan-out for shared `github` (HMAC-SHA256), generic `hmac` (HMAC-SHA256), and `ed25519` event sources served at `POST /api/event-sources/{source_id}` |
 | `reactive_triggers/script_check.py` | Fixed stdlib bootstrap (`SCRIPT_CHECK_BOOTSTRAP_SOURCE`), authoring AST/size validation, finite-JSON state and event normalization, and unified live access checks (`check_script_check_access`) for scheduled `script_check` triggers |

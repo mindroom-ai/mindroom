@@ -1287,8 +1287,9 @@ See [Skills](https://docs.mindroom.chat/skills/#installing-and-managing-skills).
 
 ### Settings
 
-The **Settings** tab edits every top-level configuration section without a dedicated tab, grouped into Responses, History and context, Tools and workers, Router, Personal rooms, Room defaults, Tool approval, Prompts, MCP servers, Plugins, Access and identity, Matrix and runtime, and Diagnostics.
+The **Settings** tab edits every top-level configuration section without a dedicated tab, grouped into Responses, History and context, Tools and workers, Search, Judgments, Router, Personal rooms, Room defaults, Tool approval, Prompts, MCP servers, Plugins, Access and identity, Matrix and runtime, and Diagnostics.
 Any option no tab claims appears under **Other**.
+**Judgments** edits the [named judgment backends](https://docs.mindroom.chat/configuration/threads/#judgment-backends) and the default participation, mid-turn, cold-cache, and cheap-model settings for agents.
 **Tools and workers** also edits per-tool overrides for the default tools every agent inherits; removing a tool from the default tools discards its overrides.
 
 ## Editing and Saving
@@ -1600,6 +1601,7 @@ Keep `models.default` configured, because room topic generation and automatic th
 | `models` | Model providers and IDs | [Models](https://docs.mindroom.chat/configuration/models/) |
 | `teams` | Multi-agent collaboration | [Teams](https://docs.mindroom.chat/configuration/teams/) |
 | `router` | Message routing | [Router](https://docs.mindroom.chat/configuration/router/) |
+| `judgments` | Named decision backends shared by routing, agent features, contact checks, and trigger triage | [Judgment Backends](https://docs.mindroom.chat/configuration/threads/#judgment-backends) |
 | `defaults` | Fallback values for agent settings and global-only behavior | [Agents — Defaults](https://docs.mindroom.chat/configuration/agents/#defaults) |
 | `memory` | Memory backends and embedder | [Memory](https://docs.mindroom.chat/memory/) |
 | `knowledge_bases` | File-backed knowledge bases | [Knowledge Bases](https://docs.mindroom.chat/knowledge/) |
@@ -1910,9 +1912,9 @@ agents:
 | `access` | object | `null` | Who may converse with the agent: `current_room_members`, `members_of_rooms`, and `users`. When omitted, members of the agent's own managed `rooms` have access. See [Responder access](https://docs.mindroom.chat/authorization/#responder-access) |
 | `credential_managers` | list | `[]` | Concrete Matrix user IDs (no wildcards) allowed to manage this agent's credentials and shared OAuth connections; grants no conversation access. See [OAuth](https://docs.mindroom.chat/oauth-framework/) |
 | `mcp_gateway_shared_credentials` | bool | `false` | Let users who may use this agent call its tools through the [MCP gateway](https://docs.mindroom.chat/deployment/mcp-gateway/#agent-eligibility) even though its worker scope is `shared` or unset. Every caller then runs them with the agent's shared credentials and worker, without its instructions. Agents with `private` or `worker_scope: user` or `user_agent` are available without it |
-| `participation` | object | `null` | Opt into adaptive replies in existing multi-human threads; see [Adaptive Participation](https://docs.mindroom.chat/configuration/threads/#adaptive-participation) |
-| `mid_turn` | object | `null` | Judge whether messages queued during a response can wait until it finishes; see [Mid-Turn Coalescing](https://docs.mindroom.chat/configuration/threads/#mid-turn-coalescing) |
-| `cold_cache` | object | `null` | Move an idle thread to `cheap_model` for good when a judge accepts it; see [Cold-Cache Model](https://docs.mindroom.chat/configuration/models/#cold-cache-model) |
+| `participation` | object or null | `defaults.participation` | Override adaptive replies in existing multi-human threads or opt out with `enabled: false`; see [Adaptive Participation](https://docs.mindroom.chat/configuration/threads/#adaptive-participation) |
+| `mid_turn` | object or null | `defaults.mid_turn` | Override judgments of messages queued during a response or opt out with `enabled: false`; see [Mid-Turn Coalescing](https://docs.mindroom.chat/configuration/threads/#mid-turn-coalescing) |
+| `cold_cache` | object or null | `defaults.cold_cache` | Override switching idle threads to `cheap_model` or opt out with `enabled: false`; see [Cold-Cache Model](https://docs.mindroom.chat/configuration/models/#cold-cache-model) |
 | `room_activity` | object | `defaults.room_activity` | Note in thread replies listing the room's other threads with new messages; omitted fields inherit `defaults.room_activity`. See [Activity in Other Threads](https://docs.mindroom.chat/configuration/threads/#activity-in-other-threads) |
 | `listen` | object | `null` | Hear chosen rooms and act silently after a quiet period; see [Listening](#listening) |
 | `contacts` | object | `null` | Let a personal agent talk to other people's personal agents and people after both owners approve; see [Agent Contacts](https://docs.mindroom.chat/agent-contacts/) |
@@ -2160,6 +2162,9 @@ These defaults apply to each agent that leaves the same field unset:
 |-------|---------|
 | `markdown` | `true` |
 | `cheap_model` | `null`; ignored for an agent whose `model` is the same. See [Cold-Cache Model](https://docs.mindroom.chat/configuration/models/#cold-cache-model) |
+| `participation` | `null` (off); see [Adaptive Participation](https://docs.mindroom.chat/configuration/threads/#adaptive-participation) |
+| `mid_turn` | `null` (off); see [Mid-Turn Coalescing](https://docs.mindroom.chat/configuration/threads/#mid-turn-coalescing) |
+| `cold_cache` | `null` (off); see [Cold-Cache Model](https://docs.mindroom.chat/configuration/models/#cold-cache-model) |
 | `knowledge_graph` | `false` |
 | `knowledge_graph_edits` | `true` |
 | `num_history_runs`, `num_history_messages`, `max_tool_calls_from_history` | `null` (no limit) |
@@ -2919,27 +2924,34 @@ A shared key still needs identical prefixes and tools, and provider routing can 
 Claude providers read a cached prompt for a small fraction of the normal input price and charge more than the normal price to write a new cache; the exact rates vary by model and provider.
 Switching models mid-thread therefore usually costs money, because the new model starts without a cache.
 Once the agent model's cache for a thread has expired, the next turn pays for a full write either way, and a cheaper model can continue a simple conversation for a fraction of the cost.
-Set `agents.<name>.cheap_model` to the agent's cheaper alternative and `agents.<name>.cold_cache` to let a judge switch to it:
+Set `defaults.cold_cache` to let a judge switch eligible agents to their `cheap_model`, or set `agents.<name>.cold_cache` to configure it for one agent.
+An omitted or `null` per-agent block inherits `defaults.cold_cache`, and per-agent fields override the corresponding default fields.
+Use `cold_cache: {}` to enable the switch or `cold_cache: {enabled: false}` on an agent to opt out.
 
 ```yaml
+judgments:
+  default:
+    provider: openai_decisions
+defaults:
+  cheap_model: fast  # An existing alias under models
+  cold_cache: {}  # Uses judgments.default
 agents:
-  assistant:
-    model: opus
-    cheap_model: haiku
+  helper:
+    display_name: Helper
     cold_cache:
-      judgment:
-        provider: openai_decisions
-        threshold: 0.8
+      enabled: false
 ```
 
-Set `defaults.cheap_model` to give every agent the same cheap model; an agent's own `cheap_model` wins, and an agent whose `model` is the default cheap model has none.
-`cold_cache: {}` enables the switch with the default judge, which asks `cheap_model` itself whether it can answer.
-`cold_cache` requires a cheap model, and the cheap model needs `context_window` set on both models or neither; when set, it must be at least the agent model's.
+An agent's own `cheap_model` takes precedence over `defaults.cheap_model`.
+Inherited cold-cache switching skips agents without a compatible cheap model; enabling it on an agent explicitly requires one.
+The cheap model must differ from the agent's model, and `context_window` must be set on both models or neither; when set, the cheap model's window must be at least as large.
 
 | `cold_cache` field | Type | Default | Description |
 |-------|------|---------|-------------|
+| `enabled` | bool | `true` | Whether to consider switching cold threads when the block is configured |
 | `idle_seconds` | integer or null | `null` | Override the idle time in seconds (at least `1`) before a thread counts as cold |
-| `judgment` | object or null | `null` | LLM model alias, TypeSafe, or OpenAI Decisions backend; see [Judgment Backends](https://docs.mindroom.chat/configuration/threads/#judgment-backends). Unset asks `cheap_model` itself |
+| `judgment` | string or null | `null` | Alias in [`judgments`](https://docs.mindroom.chat/configuration/threads/#judgment-backends); `null` uses `judgments.default` if configured. With no default or with `"disabled"`, the cheap model itself decides |
+| `threshold` | number | `0.8` | Minimum probability from `0` to `1` to switch; ignored by LLM backends |
 
 The idle time starts at the agent's last reply in the thread, including its final edit.
 If `idle_seconds` is unset, MindRoom waits until the model route's cache is expected to have expired, or one hour on routes without a cache policy.
@@ -2955,7 +2967,7 @@ Warm turns make no judgment call.
 An accepted switch is saved as the agent's thread override, like `!model`, so the thread stays on the cheap model without further judgments, even after the cheap model's own cache expires.
 `!model` shows it, and `!model reset` or another `!model` choice ends it.
 `!model reset` returns the thread to automatic selection, so a later idle turn can switch it again; choose the agent's model with `!model` to keep it.
-Removing `cold_cache` stops new switches, and after a `cheap_model` change new switches use the new model; threads that already switched stay on their saved model until their override is reset.
+Disabling cold-cache switching stops new switches, and changing `cheap_model` changes only future switches; threads that already switched stay on their saved model until their override is reset.
 
 The switch never happens when a scheduled model, a `!model` or `!room_model` override (even one naming the agent's own model), or a `room_models` entry that selects a different model applies, or when the request carries images, audio, video, or files, or regenerates or resumes an earlier answer.
 Earlier attachments reach the judge only as placeholders, so pick a cheap model that supports the same media as the agent model.
@@ -3260,7 +3272,8 @@ router:
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `model` | string | `"default"` | Model alias used for routing decisions |
-| `judgment` | object or null | `null` | Optional System One or OpenAI Decisions responder selection before LLM routing; see [Responder Selection Judgments](#responder-selection-judgments) |
+| `judgment` | string or null | `null` | Alias in [`judgments`](https://docs.mindroom.chat/configuration/threads/#judgment-backends); `null` uses `judgments.default` if configured, and `"disabled"` skips the judge and uses `router.model` |
+| `threshold` | number | `0.65` | Minimum probability from `0` to `1` to accept the judgment; ignored by LLM backends |
 | `access` | object or null | `null` | Whose messages are routed; see [Access Control](https://docs.mindroom.chat/authorization/) |
 
 Point `model` at a cheap, fast alias to keep routing inexpensive.
@@ -3313,34 +3326,23 @@ Mention a specific agent or team to get an answer, or several agents for an ad-h
 
 ## Responder Selection Judgments
 
-Set `router.judgment` to let System One (TypeSafe), the OpenAI Decisions API, or a tool-free LLM choose among eligible responders before ordinary LLM routing.
-The same setting chooses the responder in multi-agent threads and refines ad hoc team mode.
-When it is unset, multi-agent thread selection uses `router.model` with any applicable room or thread model override, and team-mode refinement uses `router.model` directly.
+A [judgment backend](https://docs.mindroom.chat/configuration/threads/#judgment-backends) can choose among eligible responders before ordinary LLM routing.
+The same backend chooses the responder in multi-agent threads and refines ad hoc team mode.
+Without a judge, multi-agent thread selection uses `router.model` with any applicable room or thread model override, and team-mode refinement uses `router.model` directly.
 Both have a five-second deadline.
 Explicit mentions still choose who can answer, and access control and the single-candidate shortcut are unchanged.
 
-Set `TYPESAFE_API_KEY` in the process environment or the `.env` next to `config.yaml`, then enable it:
-
 ```yaml
+judgments:
+  fast:
+    provider: typesafe
 router:
   model: default
-  judgment:
-    provider: typesafe
-    threshold: 0.8
-    timeout_seconds: 1.5
+  judgment: fast
+  threshold: 0.65
 ```
 
-For the OpenAI Decisions API, set `provider: openai_decisions`; it uses the OpenAI API key described in [Judgment Backends](https://docs.mindroom.chat/configuration/threads/#judgment-backends).
-For a tool-free model, set `provider: llm` and `model` to an alias defined in `models`.
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `provider` | string | Required | `typesafe`, `openai_decisions`, or `llm` |
-| `model` | string | Required for `llm` | Configured model alias; not available for the decision APIs |
-| `threshold` | float | `0.8` | From `0` to `1`; both the chosen option's probability and the backend's confidence must reach it; decision APIs only |
-| `timeout_seconds` | float | `1.5` (decision APIs) or `5` (`llm`) | Positive deadline of at most `30` seconds |
-
-Unknown fields are rejected.
+For TypeSafe and OpenAI Decisions responder selection, both the chosen option's probability and the backend's confidence must reach `router.threshold`.
 
 For ordinary room routing, the backend receives each candidate's role, tools, delegation targets, and brief instructions, the current message, and the last three visible messages with senders replaced by aliases.
 Tool calls in those messages appear as `<tool>` tags with the same short input and output previews the chat shows.
@@ -3524,16 +3526,19 @@ List such accounts in the top-level [`bot_accounts`](https://docs.mindroom.chat/
 
 ## Adaptive Participation
 
-Set `agents.<name>.participation` to let an agent that already replied in a multi-human thread decide whether to answer an untagged message or stay silent.
-`participation: {}` enables it with the defaults below; omitting it or setting it to `null` keeps the mention requirement.
+Set `defaults.participation` or `agents.<name>.participation` to let agents that already replied in a multi-human thread decide whether to answer an untagged message or stay silent.
+Use `participation: {}` to enable it or `participation: {enabled: false}` on an agent to opt out and keep the mention requirement.
+Per-agent fields override the corresponding default fields; omitting the per-agent block or setting it to `null` inherits `defaults.participation`.
 The setting applies in every room where the agent may reply, including ad hoc rooms, and has no per-room override.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
+| `enabled` | bool | `true` | Whether to use adaptive participation when the block is configured |
 | `debounce_seconds` | number | `3.0` | Quiet window before deciding, from `0` to `30` seconds; a burst of messages from one sender is judged as one turn |
 | `instructions` | string | `""` | Additional guidance for deciding whether the agent should participate |
 | `decline_reaction` | string or null | `null` | Reaction to a deliberate decline, such as `"👀"`; nonblank and at most 64 characters; `null` keeps declines invisible |
-| `judgment` | object or null | `null` | Separate [judgment backend](#judgment-backends); `null` lets the agent's reply model decide |
+| `judgment` | string or null | `null` | Alias in [`judgments`](#judgment-backends); `null` uses `judgments.default` if configured, and `"disabled"` skips the separate judge |
+| `threshold` | number | `0.5` | Minimum probability from `0` to `1` to participate; ignored by LLM backends |
 
 ```yaml
 agents:
@@ -3561,46 +3566,43 @@ An agent that declines sends no reply; with `decline_reaction` set, it reacts on
 Choose the emoji with care, because 👍 can read as agreement with the message.
 A failed check never reacts and the agent stays quiet.
 
-Without `judgment`, the agent's own reply model decides with tools disabled.
+Without a separate judge, the agent's own reply model decides with tools disabled.
 Gemini explicit context caches, OpenAI Chat search-only requests, OpenRouter automatic web search, and Groq Compound systems cannot decide this way, so agents using them stay quiet unless a separate judgment backend approves.
 After a judgment backend approves, the agent replies normally with its own model, including those provider modes.
 
 ### Judgment Backends
 
-`participation.judgment` and `mid_turn.judgment` select a separate decision model, while the agent's configured model still writes the reply.
+Define reusable decision backends by alias under the top-level `judgments` map.
+A `judgment` field names a configured alias; when it is unset or `null`, it uses `judgments.default` if that entry exists.
+Active sites that inherit `judgments.default` are `router`, `contacts`, enabled `participation` / `mid_turn` / `cold_cache` blocks, and reactive trigger triage with `triage_judgment` omitted; [`reranker`](https://docs.mindroom.chat/knowledge/#judgment-rerankers) stays separate and never inherits `judgments.default`.
+Other aliases are used only when explicitly selected; `"disabled"` is reserved for skipping the separate backend in routing, participation, cold-cache switching, and contact checks.
+Defining `judgments.default` does not enable agent features that require their own configuration block.
+On a per-agent override of `defaults.participation`, `defaults.mid_turn`, or `defaults.cold_cache`, omitting `judgment` inherits the default block's alias, whereas an explicit `judgment: null` clears the inherited alias back to `judgments.default` (similarly, an explicit `instructions: ""` clears inherited guidance).
 
 | Field | Backend | Default | Description |
 |-------|---------|---------|-------------|
 | `provider` | all | Required | `llm` for a configured model alias, `typesafe` for System One, or `openai_decisions` for the OpenAI Decisions API |
 | `model` | `llm` | Required | Existing alias under `models`, which can be cheaper than the reply model |
-| `threshold` | `typesafe`, `openai_decisions` | `0.8` | Minimum probability from `0` to `1`; rejected for `llm` |
 | `credentials_service` | `openai_decisions` | `null` | Credential service holding the OpenAI API key, instead of the OpenAI model credential |
 | `timeout_seconds` | all | `5` for `llm`, otherwise `1.5` | Positive deadline of at most `30` seconds; for participation it starts after `debounce_seconds` |
 
-Unknown fields are rejected.
+Set `threshold` where you use the backend, not in the registry entry.
 
 ```yaml
-agents:
-  assistant:
-    display_name: Assistant
-    participation:
-      instructions: "Reply when you can help; leave human conversation uninterrupted."
-      judgment:
-        provider: llm
-        model: fast
-        timeout_seconds: 5
+judgments:
+  default:
+    provider: llm
+    model: fast  # An existing alias under models
+  classifier:
+    provider: typesafe
+defaults:
+  participation:
+    judgment: classifier
+    threshold: 0.5
 ```
 
-To use System One instead, set `TYPESAFE_API_KEY` in the process environment or config-adjacent `.env` and change the judgment:
-
-```yaml
-      judgment:
-        provider: typesafe
-        threshold: 0.8
-        timeout_seconds: 1.5
-```
-
-To use the OpenAI Decisions API with `gpt-6-luna`, set `provider: openai_decisions` instead.
+To use System One, set `TYPESAFE_API_KEY` in the process environment or config-adjacent `.env`.
+Use `provider: openai_decisions` to judge with `gpt-6-luna` through the OpenAI Decisions API.
 It uses the same OpenAI API key as OpenAI models, from `OPENAI_API_KEY` or the dashboard, and always calls `api.openai.com`, regardless of any model `base_url`.
 When OpenAI models go through a proxy, that credential holds the proxy's key, which `api.openai.com` rejects; set `credentials_service` to a service holding a real OpenAI key instead.
 A named service that has no key skips the backend; it never falls back to the OpenAI model credential.
@@ -3608,7 +3610,6 @@ No environment variable fills a custom service name, so add its `api_key` in the
 
 The LLM backend uses the alias's normal provider credentials and receives no tools, agent system prompt, or agent memory.
 A model alias whose provider adds native tools that cannot be disabled is refused.
-For participation, a TypeSafe or OpenAI Decisions probability at or above `threshold` approves; the default `0.8` has not been calibrated on representative conversations.
 All backends get the same question and context, but their judgments can differ.
 
 At most eight judgments run at once across the process, including [router judgments](https://docs.mindroom.chat/configuration/router/#responder-selection-judgments) but not [reranking](https://docs.mindroom.chat/knowledge/#judgment-rerankers), and one per agent; a judgment that finds the limit full is not queued and is treated as failed.
@@ -3632,33 +3633,38 @@ A "thanks" or "is this still running?" can therefore cut a long task short.
 These messages send the agent no wrap-up notice and get no ⏳ reaction from it: one that mentions only other agents or people who have joined the room (unless it asks for a team the agent answers for), and one outside any thread that a `mentions` room leaves unanswered, because it mentions no agent or team (see [Reply Mode](#reply-mode)).
 A person's edit of a text message still waiting in the coalescing queue decides it again, though a ⏳ already on it stays; an edited media caption, or a message not yet queued, is not decided again.
 A running agent hears of a voice message only once it is transcribed, so a voice message for someone else sends no notice and gets no ⏳.
-Set `agents.<name>.mid_turn` to let a judge decide whether the queued messages can wait until the task finishes.
+Set `defaults.mid_turn` or `agents.<name>.mid_turn` to let a judge decide whether the queued messages can wait until the task finishes.
+An omitted or `null` per-agent block inherits `defaults.mid_turn`, and per-agent fields override the corresponding default fields.
+Set `mid_turn: {enabled: false}` on an agent to opt out.
 The setting applies in every room where the agent may reply and has no per-room override; teams do not inherit it from their members.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `judgment` | object | Required | LLM model alias, TypeSafe, or OpenAI Decisions backend; see [Judgment Backends](#judgment-backends) |
+| `enabled` | bool | `true` | Whether to judge queued messages when the block is configured |
+| `judgment` | string or null | `null` | Alias in [`judgments`](#judgment-backends); `null` requires `judgments.default` when enabled, and `"disabled"` is not accepted |
+| `threshold` | number | `0.8` | Minimum probability from `0` to `1` to let the current task continue; ignored by LLM backends |
 | `instructions` | string | `""` | Extra guidance for the continue-or-wrap-up decision |
 | `defer_reaction` | string or null | `null` | Reaction such as `"👀"` on a queued message that can wait, except another person's message that mentions nobody, which the agent may decline to answer after the task |
 
 ```yaml
+defaults:
+  mid_turn: {}  # Uses judgments.default
 agents:
-  helper:
-    display_name: Helper
+  assistant:
+    display_name: Assistant
     mid_turn:
       instructions: Continue for acknowledgements; wrap up for corrections or changed requirements.
       defer_reaction: "👀"
-      judgment:
-        provider: llm
-        model: fast  # An existing alias under models
-        timeout_seconds: 5
+  helper:
+    display_name: Helper
+    mid_turn:
+      enabled: false
 ```
 
 The judge lets the task continue for acknowledgements, thanks, "continue", "do not interrupt", and unrelated requests, which wait for a later turn.
 It also lets the task continue for a message from another person than the one the agent is answering that is not about the task, such as a remark to someone else in the thread.
 It decides a message cannot wait when it stops, pauses, or corrects the task, changes a relevant requirement, or asks to switch tasks now, even alongside praise, whoever sends it.
 When the judge is unsure, times out, or fails, the agent gets the wrap-up notice, except for the queued messages described below.
-With TypeSafe or OpenAI Decisions, the task continues only when the probability that no interruption is needed is at least `threshold` (default `0.8`).
 
 The judge sees the active request, recent earlier messages in the thread, up to eight queued messages, whether each was sent by the person the agent is answering or by another person, the reply text the agent had published when each message arrived, and your `instructions`.
 Long earlier messages are shortened and the oldest drop out first, so the request fits the judge's 16 KB limit.
@@ -4642,7 +4648,8 @@ The order of results never depends on that scale, so an endpoint in Cohere's for
 
 #### Judgment rerankers
 
-`typesafe` (System One, with `TYPESAFE_API_KEY`) and `openai_decisions` (the OpenAI Decisions API) rerank with the [judgment backends](https://docs.mindroom.chat/configuration/threads/#judgment-backends) and take the same fields: `threshold`, `timeout_seconds` (default `1.5`), and for `openai_decisions` a `credentials_service`.
+`typesafe` (System One, with `TYPESAFE_API_KEY`) and `openai_decisions` (the OpenAI Decisions API) are also available as rerankers.
+Configure them under `reranker`, separate from the [`judgments` registry](https://docs.mindroom.chat/configuration/threads/#judgment-backends): set `threshold`, `timeout_seconds` (default `1.5`), and, for `openai_decisions`, an optional `credentials_service`.
 
 ```yaml
 reranker:
@@ -4654,7 +4661,7 @@ The query and each candidate are sent clipped to their first and last 1,000 char
 A request holds up to 128,000 bytes, about 50 clipped candidates; the candidates after those, any the backend refuses to judge, and any redaction cannot read score 0, so they rank in their merged order behind every candidate judged above 0, and pass only a recall `threshold` of 0.
 A failed request, or a missing API key, fails reranking as described above.
 At most eight rerank requests run at once, under a limit of their own, so reranking and other judgments never wait for each other.
-Their default `threshold` is `0.3`, the value a [recall benchmark](https://docs.mindroom.chat/memory/#searching-file-memory) picked, rather than the `0.8` their other judgment uses keep.
+Their default `threshold` is `0.3`, the value a [recall benchmark](https://docs.mindroom.chat/memory/#searching-file-memory) picked.
 
 ### Contextual Chunk Headers
 
@@ -8776,24 +8783,26 @@ Use the template's `access` (see [Letting Agents Talk to Each Other](https://doc
 ## Setup
 
 ```yaml
+judgments:
+  fast:
+    provider: llm
+    model: fast  # An existing alias under models
 rooms:
   lobby: {}
 personal_agents:
-  mind:
+  helper:
     agent:
-      display_name: "{user_display_name}'s Mind"
-      model: sonnet
+      display_name: "{user_display_name}'s Assistant"
+      model: default
       tools: [google_calendar]
       contacts:
         rules:
           - Never share passwords, keys, or other credentials.
           - From my calendar, share only when I am free or busy, never what the events are.
         tools: [google_calendar]
-        judgment:
-          provider: llm
-          model: fast
+        judgment: fast
 personal_rooms:
-  agent: mind
+  agent: helper
   onboarding_rooms: [lobby]
 ```
 
@@ -8873,19 +8882,21 @@ Rules, tools, the judge, the message policy, and `defaults.max_consecutive_agent
 
 ## Configuration
 
-`contacts` is an object on an agent; set it to `{}` to enable contacts with no default rules, tools, or judge.
+`contacts` is an object on an agent; set it to `{}` to enable contacts with no default rules or tools and the default judge, if configured.
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `rules` | list of strings | `[]` | Rules for every contact of this agent; owners can add rules for a contact but cannot remove these |
 | `tools` | list of tool names | `[]` | Tools a contact turn offers when the owner chose none for that contact; `matrix_message` is always offered |
-| `judgment` | object or null | `null` | A [judgment backend](https://docs.mindroom.chat/configuration/threads/#judgment-backends) that checks each message against the rules; `null` runs no judge |
+| `judgment` | string or null | `null` | Alias in [`judgments`](https://docs.mindroom.chat/configuration/threads/#judgment-backends) that checks each message against the rules; `null` uses `judgments.default` if configured, and `"disabled"` skips the check |
+| `threshold` | number | `0.8` | Minimum probability from `0` to `1` that the message follows the rules; ignored by LLM backends |
 | `remote_agents` | list of Matrix IDs | `[]` | Exact or wildcard Matrix IDs of agents of other MindRoom deployments that this agent may ask and be asked by; `[]` keeps contacts within this deployment (see [Contacts With Other Deployments](#contacts-with-other-deployments)) |
 
 `tools` names the agent's own toolkits, never function names.
 It cannot include `contacts`, `delegate`, `agent_manager`, `self_config`, `config_manager`, `workflow` (and its deprecated alias `dynamic_workflow`), `claude_agent`, `skill_manage`, `dynamic_tools`, or `matrix_user`, which fail validation with `contacts.tools may not include <tool>`.
 Tools that need the room they run in, such as `scheduler`, `todo`, `attachments`, `script`, and the other `matrix_*` and `thread_*` tools, are never offered in contact turns even when listed; `matrix_message` is the only one a contact turn gets.
 Changes to `contacts` apply from the agent's next turn without a restart.
+MindRoom warns at startup or config reload when an agent has `contacts.rules` but no judge; set `judgment: disabled` to opt out intentionally and silence the warning.
 
 Only personal agents built from a `personal_agents` template can be contacts; agents authored under `agents:` and agents created with `agent_manager_write(action="create", ...)` cannot.
 
@@ -8959,7 +8970,7 @@ The checks run in order:
 
 1. A new message is refused once the conversation already ends with [`defaults.max_consecutive_agent_replies`](https://docs.mindroom.chat/configuration/agents/#defaults) agent messages in a row, until a person writes.
 2. Plugin hooks on [`contact:before_send`](https://docs.mindroom.chat/hooks/#policy) run in priority order and can rewrite, return, or block the message.
-3. When `contacts.judgment` is set, the judge decides whether the text follows the agent's rules for the contact.
+3. When a contact judge is configured or inherited, it decides whether the text follows the agent's rules for the contact.
    It sees only the message, the rules, the sending agent and its owner, and the recipient, not the conversation, and it reads "I" and "my" in the rules as meaning the agent's owner.
 
 | Outcome | Result |
@@ -16093,7 +16104,7 @@ In a private room, ask the agent, for example "Tell me when someone messages or 
 - `kind="message"` (mentions, bound channel thread replies, and direct/group direct messages), `kind="mention"` (mentions and bound channel thread replies, including mentions inside direct messages), or `kind="direct_message"` (direct messages and group direct messages).
 - `match={"channel_id": "C0123ABCD"}` or `match={"channel_id": ["C0123ABCD", "C0456EFGH"]}` (optional) limits channel messages and bound thread replies to those channels; direct messages are never limited by it, and `channel_id` is rejected for `kind="direct_message"`.
 - Defaults for `source_id="slack"` are persistent (`once=False`), per-conversation threads (`new_thread=True`, `thread_key_from_event=True`), `reopen_on_fire=True` so resolved Matrix threads reopen automatically when a new Slack reply arrives, and `max_fires_per_hour=60` (capped by `triggers.max_fires_per_hour`).
-- Because Slack watches are reactive triggers, they support optional LLM triage (`triage_instructions` / `triage_model`), dry-run testing (`triggers_read(action="test")`), firing history (`triggers_read(action="history")`, private rooms only), and management in the Room Triggers UI (hidden from non-owners).
+- Because Slack watches are reactive triggers, they support optional [tool-less triage](https://docs.mindroom.chat/external-triggers/#cheap-tool-less-triage) (`triage_instructions` / `triage_judgment`), dry-run testing (`triggers_read(action="test")`), firing history (`triggers_read(action="history")`, private rooms only), and management in the Room Triggers UI (hidden from non-owners).
 
 Each delivery opens or continues a thread in the room with the untrusted Slack event payload (text, author, channel label for channel messages, and permalink).
 Messages in the same direct message conversation join one thread, and replies in a Slack channel thread join that thread, with a sliding 7-day window from the latest message.
@@ -22893,9 +22904,8 @@ By default (`include_bots=False`), bot and agent messages are skipped; pass `inc
 | `pattern` | none | Optional case-insensitive regex (max 256 chars), evaluated with a strict search timeout over the first 4,096 characters. |
 | `include_bots` | `false` | When `true`, allow messages from other configured MindRoom agents (once the owner's source-room membership and authorization pass) and authorized external bots; messages from the target agent or target team members and trigger-generated messages are always skipped. Avoid creating mutual `include_bots=true` rules between two agents that reply to each other (`max_fires_per_hour` and `cooldown_seconds` cap runaway loops if both fire). |
 | `triage_instructions` | none | Optional plain-English criteria for [cheap tool-less triage](#cheap-tool-less-triage) (max 1,000 chars). |
-| `triage_model` | none | Configured model alias from `models`; required when `triage_instructions` is set and `triage_provider="llm"`. |
-| `triage_provider` | `"llm"` | Triage backend: `"llm"`, `"typesafe"`, or `"openai_decisions"`. |
-| `triage_threshold` | none (`0.8` for classifiers) | Confidence threshold (`0.0` to `1.0`) for `"typesafe"` or `"openai_decisions"`; omitted for `"llm"`. |
+| `triage_judgment` | `judgments.default` | Alias in [`judgments`](https://docs.mindroom.chat/configuration/threads/#judgment-backends); requires `triage_instructions`. |
+| `triage_threshold` | `0.8` | Minimum probability from `0` to `1` to fire; ignored by LLM backends. |
 | `target_agent` | current agent | Agent or team to wake; non-admins may target only agents they are authorized to address in `target_room_id`. |
 | `target_room_id` | current room | Room where the wake message is posted. |
 | `target_thread_id` | `"origin"` in watched room, else timeline | Fixed thread root ID, `"origin"` to reply in the triggering message's thread/root, or omitted. When `new_thread=False` and `target_thread_id` is omitted, `watch_room` defaults to `"origin"` if targeting the watched room, or the room timeline if targeting another room. |
@@ -22947,9 +22957,8 @@ The requester must be listed in that source's `subscribers` (or be a trigger/pla
 | `prompt` | required | Instruction delivered to the woken agent when the event matches. |
 | `match` | none | Optional dictionary of exact equality checks (`str`, `int`, or `bool`) against structured `event.data` fields (for example `{"repo": "mindroom-ai/mindroom", "number": 4198}`). Supports dotted keys for nested objects. |
 | `triage_instructions` | none | Optional plain-English criteria for [cheap tool-less triage](#cheap-tool-less-triage). |
-| `triage_model` | none | Configured model alias from `models` when `triage_provider="llm"`. |
-| `triage_provider` | `"llm"` | Triage backend: `"llm"`, `"typesafe"`, or `"openai_decisions"`. |
-| `triage_threshold` | none (`0.8` for classifiers) | Confidence threshold for `"typesafe"` or `"openai_decisions"`. |
+| `triage_judgment` | `judgments.default` | Alias in [`judgments`](https://docs.mindroom.chat/configuration/threads/#judgment-backends); requires `triage_instructions`. |
+| `triage_threshold` | `0.8` | Minimum probability from `0` to `1` to fire; ignored by LLM backends. |
 | `target_agent` | current agent | Agent or team to wake. |
 | `target_room_id` | current room | Room where the wake message is posted. |
 | `target_thread_id` | none | Fixed thread root ID to post into (mutually exclusive with `new_thread`). |
@@ -22998,9 +23007,8 @@ def check():
 | `path` | none | Workspace file path to snapshot once at create time (mutually exclusive with `source`; max 64 KiB, never re-read from disk on ticks). |
 | `poll_interval_seconds` | `300` | Seconds between ticks, clamped to `[triggers.min_script_check_poll_interval_seconds, 86400]`. |
 | `triage_instructions` | none | Optional plain-English criteria for [cheap tool-less triage](#cheap-tool-less-triage) (max 1,000 chars). |
-| `triage_model` | none | Configured model alias from `models` when `triage_provider="llm"`. |
-| `triage_provider` | `"llm"` | Triage backend: `"llm"`, `"typesafe"`, or `"openai_decisions"`. |
-| `triage_threshold` | none (`0.8` for classifiers) | Confidence threshold for `"typesafe"` or `"openai_decisions"`. |
+| `triage_judgment` | `judgments.default` | Alias in [`judgments`](https://docs.mindroom.chat/configuration/threads/#judgment-backends); requires `triage_instructions`. |
+| `triage_threshold` | `0.8` | Minimum probability from `0` to `1` to fire; ignored by LLM backends. |
 | `target_agent` | current agent | Agent or team to wake (does not change which agent's credentials run `check()`). |
 | `target_room_id` | current room | Room where the wake message is posted. |
 | `target_thread_id` | current thread in current room, else timeline | Fixed thread root ID, `"room"` for the current room timeline, or omitted (mutually exclusive with `new_thread`). |
@@ -23018,7 +23026,7 @@ def check():
 
 Users normally describe what they want in plain language in chat and let the agent author the `check()` function and call `triggers_write(action="watch_script", ...)`:
 
-- **Email watching + cheap triage (`gmail`):** *"Whenever I get an unread email from my accountant or about an invoice, summarize it and draft a reply."* The check polls `tool("gmail", "gmail_read", action="search_emails", query=...)`, tracks `seen_ids` in `state` so idle ticks cost zero LLM tokens, and optionally attaches `triage_instructions` + a cheap `triage_model` to filter out noise before waking the main agent. Write tools configured to require approval under `tool_approval` (such as `gmail_send`) stay blocked inside the background tick, while the woken turn can still ask you to approve sending a reply.
+- **Email watching + cheap triage (`gmail`):** *"Whenever I get an unread email from my accountant or about an invoice, summarize it and draft a reply."* The check polls `tool("gmail", "gmail_read", action="search_emails", query=...)`, tracks `seen_ids` in `state` so idle ticks cost zero LLM tokens, and optionally attaches `triage_instructions` + a cheap `triage_judgment` to filter out noise before waking the main agent. Write tools configured to require approval under `tool_approval` (such as `gmail_send`) stay blocked inside the background tick, while the woken turn can still ask you to approve sending a reply.
 - **Web page, price, or availability monitoring (`website`):** *"Check this booking or product page every 5 minutes and wake me only when it changes."* Hash or extract the target text from `tool("website", "website_read_url", url=...)`, compare against `state.get("last_hash")`, return `None` when unchanged, and pair with `once=True` or `cooldown_seconds`.
 - **Smart home threshold alerts (`homeassistant`):** *"Alert me if the garage door stays open for more than 15 minutes."* Read `tool("homeassistant", "homeassistant_read", action="get_state", entity_id="cover.garage_door")`, compare Home Assistant's `last_changed` timestamp against the current UTC time, and track `alerted_for` in `state` so each open event alerts once:
 
@@ -23067,15 +23075,14 @@ Users normally describe what they want in plain language in chat and let the age
 
 ### Cheap tool-less triage
 
-When `triage_instructions` is set on `watch_room`, `subscribe_event`, or `watch_script`, MindRoom evaluates the event through the judgment subsystem before claiming or firing the rule:
-
-- **`llm`**: calls a configured model alias (`triage_model`) with no tools attached. `triage_threshold` is not used.
-- **`typesafe`**: calls the TypeSafe classifier with `triage_threshold` (default `0.8`). `triage_model` must be omitted.
-- **`openai_decisions`**: calls the OpenAI Decisions classifier with `triage_threshold` (default `0.8`). `triage_model` must be omitted.
+When `triage_instructions` is set on `watch_room`, `subscribe_event`, or `watch_script`, MindRoom checks whether the event meets those instructions before firing the rule.
+Set `triage_judgment` to a named [judgment backend](https://docs.mindroom.chat/configuration/threads/#judgment-backends), or omit it on creation to use `judgments.default`.
+A backend must exist to enable triage; `"disabled"` is not accepted.
 
 Event content is placed inside explicit untrusted-data boundaries.
-Triage is **strictly tool-less** and **fail-closed**: only a `True` decision proceeds to claim and dispatch.
+Triage is **strictly tool-less** and **fail-closed**: only a `True` decision can fire the trigger.
 A `False` decision, `None` result, timeout, missing API key, or provider error drops the candidate as `triaged_no` without incrementing `fire_count` or consuming `once=True`.
+If the selected alias is removed, including `default` for a rule that inherits it, triage fails closed with `unknown_judgment`; restore the alias or choose another one.
 
 ### Rate limits, cooldown, and expiry
 
@@ -23314,7 +23321,8 @@ Triggers never create rooms or make agents join rooms.
 `triggers_read(action=...)` and `triggers_write(action=...)` provide lifecycle, observability, and testing actions available to the trigger owner (and administrators where noted below; `update` is owner-only):
 
 - `triggers_read(action="list", include_disabled=True)` lists the requester's direct and reactive triggers (or every trigger for administrators) along with `event_sources` metadata for configured sources the requester may subscribe to (never exposing secrets or keys).
-- `triggers_write(action="update", trigger_id=..., ...)` is **owner-only** and updates a reactive trigger in place (`prompt`, `description`, `pattern`, `senders`, `include_bots`, `match`, `poll_interval_seconds`, `triage_*`, `cooldown_seconds`, `max_fires_per_hour`, `expires_in_hours`, `reopen_on_fire`, `once`, `enabled`) while preserving `rule_uid`, `fire_count`, `last_fired_at`, room cursors, thread checkpoints, and thread-key bindings. For `script_check` triggers, `update` is metadata-only (delete and call `watch_script` to replace code) and bumps the checkpoint revision atomically when `poll_interval_seconds` changes. Administrators can use `set_enabled` or `delete`, not edit another owner's rule. Pass `pattern=""` or `triage_instructions=""` to clear them, `senders=[]` to clear sender filtering, or omit (`None`) to keep existing values.
+- `triggers_write(action="update", trigger_id=..., ...)` is **owner-only** and updates a reactive trigger in place (`prompt`, `description`, `pattern`, `senders`, `include_bots`, `match`, `poll_interval_seconds`, `triage_*`, `cooldown_seconds`, `max_fires_per_hour`, `expires_in_hours`, `reopen_on_fire`, `once`, `enabled`) while preserving `rule_uid`, `fire_count`, `last_fired_at`, room cursors, thread checkpoints, and thread-key bindings. For `script_check` triggers, `update` is metadata-only (delete and call `watch_script` to replace code) and bumps the checkpoint revision atomically when `poll_interval_seconds` changes. Administrators can use `set_enabled` or `delete`, not edit another owner's rule. Pass `pattern=""` to clear the pattern, `senders=[]` to clear sender filtering, or omit (`None`) to keep existing values.
+  Pass `triage_judgment=""` to use `judgments.default` again, or `triage_instructions=""` by itself to turn off triage.
 - On a direct trigger, its owner can use `triggers_write(action="update", trigger_id=..., heartbeat_interval_seconds=...)` to change the interval or pass `0` to turn off monitoring.
 - `triggers_write(action="set_enabled", trigger_id=..., enabled=False)` disables a direct or reactive trigger; pass `enabled=True` to re-enable it.
 - `triggers_write(action="delete", trigger_id=...)` removes a direct or reactive trigger.
@@ -28026,6 +28034,18 @@ Unset or `0` disables the probe (the default), and any other value below `60` fa
 Use this page when upgrading an existing deployment across a release that needs operator action.
 Each section names the change, what to do before or after the upgrade, and what does not carry over.
 Always back up configuration and persistent storage before replacing the running version, and never run two backend versions against the same storage at once.
+
+## Upgrading to the top-level `judgments` registry
+
+Inline `judgment:` backend blocks on `router`, `participation`, `mid_turn`, `cold_cache`, `contacts`, and reactive trigger triage are removed with no compatibility shim.
+Move backend plumbing into the top-level [`judgments`](https://docs.mindroom.chat/configuration/threads/#judgment-backends) map and leave only the alias name and task `threshold` at each use site:
+
+- Move `provider`, `model` (for `llm`), `timeout_seconds`, and `credentials_service` (for `openai_decisions`) under `judgments.<alias>:`. Registry entries do not accept `threshold`.
+- Replace each per-site `judgment:` object with a string alias and move `threshold` to a sibling key at that site (defaults: `router` `0.65`, `participation` `0.5`, `mid_turn` / `cold_cache` / `contacts` / trigger triage `0.8`; ignored by `llm` backends).
+- Naming an entry `judgments.default` makes active sites (`router`, `contacts`, enabled `participation` / `mid_turn` / `cold_cache`, and reactive trigger triage when `triage_judgment` is omitted) inherit it automatically, without enabling opt-in agent features. Name entries something else (such as `fast` or `classifier`) if you do not want `router` or `contacts` to opt in automatically, or set `judgment: disabled` on fallback-capable sites (`router`, `participation`, `cold_cache`, `contacts`).
+- Agent-wide defaults are now available under `defaults.participation`, `defaults.mid_turn`, and `defaults.cold_cache`; individual agents override only the fields they set, clear inherited nullable fields with explicit `null` (or inherited guidance with `instructions: ""`), and opt out with `enabled: false`.
+- `reranker:` stays separate and never inherits `judgments.default`.
+- **Reactive triggers with old inline triage:** stored trigger rules in `reactive_triggers.db` that used the old inline `provider` / `model` triage format become unreadable after upgrading. Save their definitions before upgrading if you want to recreate them; afterward they are skipped with warnings, fail any firing with `unreadable_rule`, appear under `unreadable_trigger_ids` in `triggers_read(action="list")` for their owner only, and can be deleted by their owner with `triggers_write(action="delete")`.
 
 ## Upgrading from retired browser, Atlassian, and Python toolkits
 

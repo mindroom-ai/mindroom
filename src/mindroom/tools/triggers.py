@@ -51,7 +51,7 @@ def _judge_triggers_script_check(arguments: Mapping[str, object]) -> list[dict[s
     name="triggers",
     file_access=ToolFileAccess.NONE,
     display_name="Triggers",
-    description="Watch GitHub PRs, scheduled Python/tool checks, rooms, thread tags, shared event sources (with optional LLM triage), or direct signed webhooks to wake agents automatically",
+    description="Watch GitHub PRs, scheduled Python/tool checks, rooms, thread tags, shared event sources (with optional judgment-based triage), or direct signed webhooks to wake agents automatically",
     category=ToolCategory.PRODUCTIVITY,
     status=ToolStatus.AVAILABLE,
     setup_type=SetupType.NONE,

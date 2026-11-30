@@ -3,6 +3,7 @@
 import pytest
 from pydantic import ValidationError
 
+from mindroom.config.judgment_resolution import participation, participation_judgment
 from mindroom.config.main import Config
 from mindroom.config.participation import ParticipationConfig
 
@@ -63,14 +64,22 @@ def test_agent_participation_rejects_unknown_settings() -> None:
         )
 
 
-def test_typesafe_requires_agent_opt_in() -> None:
-    """Ordinary adaptive agents must not send conversation text to another provider."""
-    assert ParticipationConfig().judgment is None
-    participation = ParticipationConfig.model_validate(
-        {"judgment": {"provider": "typesafe", "threshold": 0.9}},
+def test_default_judgment_applies_only_to_active_participation() -> None:
+    """The registry's default does not activate participation on its own."""
+    config = Config.model_validate(
+        {
+            "judgments": {"default": {"provider": "typesafe"}},
+            "agents": {
+                "ordinary": {"display_name": "Ordinary"},
+                "adaptive": {"display_name": "Adaptive", "participation": {"threshold": 0.9}},
+            },
+        },
     )
-    assert participation.judgment is not None
-    assert participation.judgment.threshold == 0.9
+    assert participation(config, "ordinary") is None
+    preferred = participation(config, "adaptive")
+    assert preferred is not None
+    assert preferred.threshold == 0.9
+    assert participation_judgment(config, preferred) is config.judgments["default"]
 
 
 @pytest.mark.parametrize("reaction", [None, "👍", "👀", "👍🏽"])
@@ -87,70 +96,15 @@ def test_decline_reaction_rejects_invalid_keys(reaction: object) -> None:
         ParticipationConfig.model_validate({"decline_reaction": reaction})
 
 
-@pytest.mark.parametrize(
-    "settings",
-    [
-        {"threshold": -0.1},
-        {"threshold": 1.1},
-        {"threshold": float("nan")},
-        {"timeout_seconds": 0},
-        {"timeout_seconds": 31},
-        {"timeout_seconds": float("inf")},
-        {"threshhold": 0.9},
-    ],
-)
-def test_typesafe_rejects_invalid_settings(settings: dict[str, object]) -> None:
-    """Invalid thresholds, unbounded waits, and typos must fail config loading."""
-    with pytest.raises(ValidationError):
-        ParticipationConfig.model_validate({"judgment": {"provider": "typesafe", **settings}})
+@pytest.mark.parametrize("threshold", [-0.1, 1.1, float("nan"), float("inf")])
+def test_participation_rejects_invalid_thresholds(threshold: float) -> None:
+    """Probability cutoffs must be finite and within the probability range."""
+    with pytest.raises(ValidationError, match="threshold"):
+        ParticipationConfig(threshold=threshold)
 
 
-@pytest.mark.parametrize(
-    "settings",
-    [
-        {"provider": "llm", "model": "cheap"},
-        {"provider": "typesafe", "threshold": 0.9},
-    ],
-)
-def test_judgment_backend_is_explicit_and_model_alias_is_validated(settings: dict[str, object]) -> None:
-    """A dedicated decision backend is separate from the responding agent's model."""
-    config = Config.model_validate(
-        {
-            "agents": {"helper": {"display_name": "Helper", "participation": {"judgment": settings}}},
-            "models": {"cheap": {"provider": "openai", "id": "cheap-model"}},
-        },
-    )
-    assert config.agents["helper"].participation.judgment.provider == settings["provider"]
-
-
-def test_judgment_rejects_unknown_model_alias() -> None:
-    """Misspelled judge models must fail configuration instead of silently falling back."""
-    with pytest.raises(ValidationError, match="Unknown judgment model"):
-        Config.model_validate(
-            {
-                "agents": {
-                    "helper": {
-                        "display_name": "Helper",
-                        "participation": {"judgment": {"provider": "llm", "model": "missing"}},
-                    },
-                },
-            },
-        )
-
-
-@pytest.mark.parametrize(
-    "settings",
-    [
-        {"provider": "unknown"},
-        {"provider": "llm"},
-        {"provider": "llm", "model": ""},
-        {"provider": "llm", "model": "cheap", "threshold": 0.8},
-        {"provider": "llm", "model": "cheap", "timeout_seconds": 0},
-        {"provider": "llm", "model": "cheap", "timeout_seconds": float("nan")},
-        {"provider": "typesafe", "model": "cheap"},
-    ],
-)
-def test_judgment_rejects_mixed_backend_settings(settings: dict[str, object]) -> None:
-    """A provider switch must not silently ignore settings meant for the old backend."""
-    with pytest.raises(ValidationError):
-        ParticipationConfig.model_validate({"judgment": settings})
+@pytest.mark.parametrize("judgment", ["", " \t", {"provider": "typesafe"}])
+def test_participation_requires_an_alias_not_a_backend_object(judgment: object) -> None:
+    """Inline backend objects and blank references are not supported aliases."""
+    with pytest.raises(ValidationError, match="judgment"):
+        ParticipationConfig.model_validate({"judgment": judgment})

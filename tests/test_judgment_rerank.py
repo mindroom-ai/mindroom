@@ -18,14 +18,21 @@ from mindroom.config.main import Config
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.judgment.answers import JudgmentError, JudgmentResult
 from mindroom.judgment.client import JudgmentClient
-from mindroom.judgment.evaluator import BatchEvaluator, _logged_evaluator
+from mindroom.judgment.evaluator import BatchEvaluator, _logged_evaluator, create_judgment_evaluator
 from mindroom.judgment.openai_decisions import OPENAI_DECISIONS
 from mindroom.judgment.rerank import _JudgmentReranker, create_judgment_reranker
-from mindroom.judgment.state import JudgmentQuestion, JudgmentRequest, build_batch_request
+from mindroom.judgment.state import (
+    JudgmentMessage,
+    JudgmentQuestion,
+    JudgmentRequest,
+    build_batch_request,
+    build_judgment_request,
+)
 from mindroom.knowledge.retrieval import Candidate, Selection, retrieve
 from mindroom.model_defaults import OPENAI_DECISIONS_MODEL
 from mindroom.redaction import REDACTION_FAILED
 from tests.conftest import test_runtime_paths
+from tests.judgment_helpers import install_judgment_post
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -266,32 +273,79 @@ async def test_gate_caps_every_score() -> None:
 def test_missing_credential_builds_no_reranker(tmp_path: Path) -> None:
     """Without an API key neither judgment provider builds a reranker, and a configured one fails to build."""
     paths = test_runtime_paths(tmp_path)
-    assert create_judgment_reranker(TypeSafeJudgmentConfig(provider="typesafe"), paths) is None
-    settings = OpenAIDecisionsJudgmentConfig(provider="openai_decisions")
-    assert create_judgment_reranker(settings, paths) is None
-    with pytest.raises(RuntimeError, match="openai_decisions"):
-        rerank_module._create_reranker(settings, paths)
+    for provider in ("typesafe", "openai_decisions"):
+        settings = Config.model_validate({"reranker": {"provider": provider}}).reranker
+        assert isinstance(settings, (TypeSafeJudgmentConfig, OpenAIDecisionsJudgmentConfig))
+        assert create_judgment_reranker(settings, paths) is None
+        with pytest.raises(RuntimeError, match=provider):
+            rerank_module._create_reranker(settings, paths)
 
 
-def test_judgment_provider_is_a_reranker_config(tmp_path: Path) -> None:
-    """``reranker`` accepts a judgment provider, with a 0.3 threshold, and builds a judgment reranker.
-
-    Other judgment users keep their 0.8 threshold.
-    """
-    config = Config(reranker={"provider": "openai_decisions"})
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recall_threshold", [None, 0.55])
+async def test_reranker_threshold_is_independent_of_the_registry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    recall_threshold: float | None,
+) -> None:
+    """The same probability provider can score recall on its own threshold without changing a registered judge."""
+    config = Config.model_validate(
+        {
+            "reranker": {
+                "provider": "openai_decisions",
+                **({"threshold": recall_threshold} if recall_threshold is not None else {}),
+            },
+            "judgments": {"default": {"provider": "openai_decisions"}},
+        },
+    )
     assert isinstance(config.reranker, OpenAIDecisionsJudgmentConfig)
-    assert config.reranker.threshold == 0.3
-    assert OpenAIDecisionsJudgmentConfig(provider="openai_decisions").threshold == 0.8
+    expected = 0.3 if recall_threshold is None else recall_threshold
+    assert config.reranker.threshold == expected
+    assert "threshold" not in config.judgments["default"].model_dump()
 
+    async def post(_self: JudgmentClient, body: bytes) -> bytes:
+        names = [question["name"] for question in json.loads(body)["questions"]]
+        return json.dumps(
+            {
+                "answers": _answers(dict.fromkeys(names, 0.61))(names),
+                "model": OPENAI_DECISIONS_MODEL,
+                "usage": {"input_tokens": 10, "output_tokens": 0},
+            },
+        ).encode()
+
+    install_judgment_post(monkeypatch, post)
     paths = test_runtime_paths(tmp_path)
     get_runtime_shared_credentials_manager(paths).save_credentials("openai", {"api_key": "stored-openai-key"})
-    assert isinstance(rerank_module._create_reranker(config.reranker, paths), _JudgmentReranker)
+    reranker = rerank_module._create_reranker(config.reranker, paths)
+    assert isinstance(reranker, _JudgmentReranker)
+    question = JudgmentQuestion(
+        id="reply",
+        instructions="Should the assistant reply?",
+        when_true="Yes",
+        when_false="No",
+    )
+    evaluate = create_judgment_evaluator(
+        config.judgments["default"],
+        config,
+        paths,
+        owner="agent",
+        question_id=question.id,
+        threshold=0.8,
+    )
+    assert evaluate is not None
+    request = build_judgment_request(question, (JudgmentMessage("user", "Hello"),), instructions="")
+
+    with capture_logs() as logs:
+        assert await reranker.ascore("Where do I park?", ["Lot B."]) == [0.61]
+        assert (await evaluate(request)).decision is False
+
+    assert [entry["threshold"] for entry in logs if entry["event"] == "Judgment evaluated"] == [expected, 0.8]
 
 
 @pytest.mark.asyncio
 async def test_outer_deadline_cancellation_logs_both_judgment_and_retrieval() -> None:
     """An outer retrieval deadline cancels the judgment evaluator and logs both the cancelled evaluation and fallback."""
-    settings = OpenAIDecisionsJudgmentConfig(provider="openai_decisions", threshold=0.3)
+    settings = OpenAIDecisionsJudgmentConfig(provider="openai_decisions")
 
     async def stall(_request: JudgmentRequest) -> JudgmentResult[tuple[float | None, ...]]:
         await asyncio.Event().wait()
@@ -299,7 +353,7 @@ async def test_outer_deadline_cancellation_logs_both_judgment_and_retrieval() ->
         raise AssertionError(msg)
 
     batch = BatchEvaluator(
-        evaluate=_logged_evaluator(stall, settings, question_id="batch"),
+        evaluate=_logged_evaluator(stall, settings, question_id="batch", threshold=0.3, kind="batch"),
         fits=lambda _request: True,
     )
     reranker = _JudgmentReranker(batch)

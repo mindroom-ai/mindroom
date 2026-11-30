@@ -139,6 +139,7 @@ def _boolean_evaluator(
         partial(client.judge, owner="private owner", allow_network=True),
         _SETTINGS,
         question_id=question_id,
+        threshold=0.8,
         summary_question_id=summary_question_id,
     )
 
@@ -221,6 +222,7 @@ async def test_choice_and_cached_reranker(
         partial(client.judge_choice, owner="fake", allow_network=True),
         _SETTINGS,
         question_id="example",
+        threshold=0.8,
         kind="choice",
     )
     choice_request = build_judgment_request(
@@ -233,6 +235,7 @@ async def test_choice_and_cached_reranker(
             partial(client.judge_many, owner="fake", allow_network=True),
             _SETTINGS,
             question_id="batch",
+            threshold=0.8,
             kind="batch",
             summary_question_id="knowledge_rerank",
         ),

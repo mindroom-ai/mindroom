@@ -31,6 +31,7 @@ from mindroom.approval.tool_approval import (
     tool_may_require_approval,
     toolkit_approval_alias,
 )
+from mindroom.config.judgment_resolution import participation
 from mindroom.config.models import EffectiveToolConfig
 from mindroom.config.resolution import memory_backend
 from mindroom.custom_tools.attachments import AttachmentTools
@@ -929,15 +930,16 @@ def apply_tool_approval_capability(
     return replace(adapted, functions=tuple(function for function in functions if function is not None))
 
 
-def _matrix_automation_lines(agent_config: AgentConfig) -> tuple[str, ...]:
-    """Return cache-stable Matrix dispatch facts enabled on ``agent_config``."""
+def _matrix_automation_lines(config: Config, agent_name: str) -> tuple[str, ...]:
+    """Return cache-stable Matrix dispatch facts enabled for the agent."""
     lines: list[str] = []
-    if agent_config.participation is not None:
+    if participation(config, agent_name) is not None:
         lines.append(
             "In multi-human threads where you already replied, "
             "MindRoom judges unmentioned messages before starting a reply.",
         )
-    if agent_config.listen is not None:
+    agent = config.agents.get(agent_name)
+    if agent is not None and agent.listen is not None:
         lines.append(
             "You also run separate silent listening turns in configured rooms "
             "(output is not posted; only listen-allowed tools run).",
@@ -996,7 +998,7 @@ def _render_agent_identity_context(
     )
     if "AGENT_IDENTITY_CONTEXT_TEMPLATE" in config.prompts:
         return identity
-    automation_lines = _matrix_automation_lines(agent_config)
+    automation_lines = _matrix_automation_lines(config, agent_name)
     if not automation_lines:
         return identity
     return f"{identity.rstrip()}\n" + "\n".join(automation_lines)

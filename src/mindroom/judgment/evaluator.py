@@ -48,17 +48,24 @@ def create_judgment_evaluator(
     *,
     owner: str,
     question_id: str,
+    threshold: float,
     summary_question_id: str | None = None,
 ) -> _JudgmentEvaluator[bool] | None:
     """Bind a boolean backend without starting an inference request."""
     if isinstance(settings, LLMJudgmentConfig):
         evaluate = partial(judge_with_llm, settings=settings, config=config, runtime_paths=runtime_paths, owner=owner)
     else:
-        client = _probability_client(settings, runtime_paths, question_id=question_id)
+        client = _probability_client(settings, runtime_paths, question_id=question_id, threshold=threshold)
         if client is None:
             return None
         evaluate = partial(client.judge, owner=owner, allow_network=True)
-    return _logged_evaluator(evaluate, settings, question_id=question_id, summary_question_id=summary_question_id)
+    return _logged_evaluator(
+        evaluate,
+        settings,
+        question_id=question_id,
+        threshold=None if isinstance(settings, LLMJudgmentConfig) else threshold,
+        summary_question_id=summary_question_id,
+    )
 
 
 def create_choice_evaluator(
@@ -68,6 +75,7 @@ def create_choice_evaluator(
     *,
     owner: str,
     question_id: str,
+    threshold: float,
 ) -> _JudgmentEvaluator[ChoiceDecision] | None:
     """Bind a choice backend without starting an inference request."""
     if isinstance(settings, LLMJudgmentConfig):
@@ -79,11 +87,17 @@ def create_choice_evaluator(
             owner=owner,
         )
     else:
-        client = _probability_client(settings, runtime_paths, question_id=question_id)
+        client = _probability_client(settings, runtime_paths, question_id=question_id, threshold=threshold)
         if client is None:
             return None
         evaluate = partial(client.judge_choice, owner=owner, allow_network=True)
-    return _logged_evaluator(evaluate, settings, question_id=question_id, kind="choice")
+    return _logged_evaluator(
+        evaluate,
+        settings,
+        question_id=question_id,
+        threshold=None if isinstance(settings, LLMJudgmentConfig) else threshold,
+        kind="choice",
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,9 +115,10 @@ def create_batch_evaluator(
     owner: str,
     capacity: JudgmentCapacity,
     summary_question_id: str,
+    threshold: float,
 ) -> BatchEvaluator | None:
     """Bind a probability backend's batched predicates under their own capacity."""
-    client = _probability_client(settings, runtime_paths, question_id=_BATCH, capacity=capacity)
+    client = _probability_client(settings, runtime_paths, question_id=_BATCH, threshold=threshold, capacity=capacity)
     if client is None:
         return None
     return BatchEvaluator(
@@ -111,6 +126,7 @@ def create_batch_evaluator(
             partial(client.judge_many, owner=owner, allow_network=True),
             settings,
             question_id=_BATCH,
+            threshold=threshold,
             kind="batch",
             summary_question_id=summary_question_id,
         ),
@@ -123,6 +139,7 @@ def _probability_client(
     runtime_paths: RuntimePaths,
     *,
     question_id: str,
+    threshold: float,
     capacity: JudgmentCapacity = SHARED_CAPACITY,
 ) -> JudgmentClient | None:
     credentials_service = None
@@ -149,7 +166,7 @@ def _probability_client(
     return JudgmentClient(
         api_key=key,
         wire=wire,
-        threshold=settings.threshold,
+        threshold=threshold,
         timeout_seconds=settings.timeout_seconds,
         capacity=capacity,
     )
@@ -188,11 +205,11 @@ def _logged_evaluator[T](
     settings: JudgmentConfig,
     *,
     question_id: str,
+    threshold: float | None,
     kind: Literal["boolean", "choice", "batch"] = "boolean",
     summary_question_id: str | None = None,
 ) -> _JudgmentEvaluator[T]:
     model_alias = settings.model if isinstance(settings, LLMJudgmentConfig) else None
-    threshold = None if isinstance(settings, LLMJudgmentConfig) else settings.threshold
 
     def _emit(
         request: JudgmentRequest,

@@ -2,7 +2,7 @@
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from mindroom.config.judgment import JudgmentConfig
+from mindroom.config.judgment import JudgmentAlias, JudgmentThreshold
 from mindroom.config.schema_hints import dashboard_hint
 from mindroom.config.tool_aliases import ToolNames
 from mindroom.config.validation import validate_unique_entries
@@ -38,9 +38,14 @@ class ContactsConfig(BaseModel):
         description="Default tools offered in contact turns when the owner chose none for that contact",
         json_schema_extra=dashboard_hint(reference="tool"),
     )
-    judgment: JudgmentConfig | None = Field(
+    judgment: JudgmentAlias | None = Field(
         default=None,
-        description="Judgment backend that checks each message against the rules; unset runs no judge",
+        description="Judgment alias for checking messages against the rules; unset inherits judgments.default",
+        json_schema_extra=dashboard_hint(reference="judgment_or_disabled"),
+    )
+    threshold: JudgmentThreshold = Field(
+        default=0.8,
+        description="Minimum probability that a message passes the rules (ignored by LLM judgments)",
     )
     remote_agents: list[str] = Field(
         default_factory=list,

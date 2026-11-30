@@ -289,7 +289,10 @@ class AgentConfig(BaseModel):
     )
     participation: ParticipationConfig | None = Field(
         default=None,
-        description="Opt-in adaptive participation in existing multi-human threads across all rooms",
+        description=(
+            "Adaptive participation in existing multi-human threads across all rooms; "
+            "inherits defaults.participation, or set enabled: false to opt out"
+        ),
     )
     listen: ListenConfig | None = Field(
         default=None,
@@ -301,11 +304,17 @@ class AgentConfig(BaseModel):
     )
     mid_turn: MidTurnConfig | None = Field(
         default=None,
-        description="Opt-in judgments for messages queued during this agent's response across all rooms",
+        description=(
+            "Judgments for messages queued during this agent's response across all rooms; "
+            "inherits defaults.mid_turn, or set enabled: false to opt out"
+        ),
     )
     cold_cache: ColdCacheConfig | None = Field(
         default=None,
-        description="Opt-in switch of an idle thread to cheap_model for the rest of the thread",
+        description=(
+            "Switch an idle thread to cheap_model for the rest of the thread; "
+            "inherits defaults.cold_cache, or set enabled: false to opt out"
+        ),
     )
     room_activity: AgentRoomActivityConfig | None = Field(
         default=None,

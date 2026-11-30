@@ -70,6 +70,7 @@ def _build(
     monkeypatch: pytest.MonkeyPatch,
     *,
     agent_cfg: dict[str, Any] | None = None,
+    defaults: dict[str, Any] | None = None,
     prompts: dict[str, str] | None = None,
     approval_matches: tuple[str, ...] = (),
     process_env: dict[str, str] | None = None,
@@ -86,7 +87,7 @@ def _build(
     rp = _runtime_paths(tmp_path, process_env=process_env)
     payload: dict[str, Any] = {
         "agents": {"assistant": {"display_name": "Assistant", "role": "A helpful assistant.", **(agent_cfg or {})}},
-        "defaults": {"tools": []},
+        "defaults": {"tools": [], **(defaults or {})},
         "models": {"default": {"provider": "anthropic", "id": "claude-sonnet-4-6"}},
         "timezone": "UTC",
     }
@@ -122,6 +123,23 @@ def _write_skill(rp: RuntimePaths, name: str, description: str = "Test skill.") 
     content = f"---\nname: {name}\ndescription: {description}\n---\n\nFollow {name}.\n"
     (skill_dir / "SKILL.md").write_text(content, encoding="utf-8")
     return skill_dir
+
+
+@pytest.mark.parametrize("opt_out", [False, True])
+def test_matrix_participation_fact_follows_resolved_defaults(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    opt_out: bool,
+) -> None:
+    """The Matrix prompt reflects inherited participation unless the agent explicitly disables it."""
+    build, _ = _build(
+        tmp_path,
+        monkeypatch,
+        agent_cfg={"participation": {"enabled": False}} if opt_out else {},
+        defaults={"participation": {}},
+    )
+    assert ("judges unmentioned messages" in (build.prompt.role or "")) is not opt_out
 
 
 @pytest.mark.parametrize(

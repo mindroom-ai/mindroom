@@ -17,8 +17,9 @@ import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.config.judgment import OpenAIDecisionsJudgmentConfig, TypeSafeJudgmentConfig
-from mindroom.config.knowledge import KnowledgeRerankerConfig
+from pydantic import TypeAdapter
+
+from mindroom.config.knowledge import KnowledgeRerankerConfig, ProbabilityRerankerConfig
 from mindroom.judgment import rerank as judgment_rerank
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.knowledge.rerank import _create_reranker
@@ -31,7 +32,6 @@ from .rerank_cache import checked_scores
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from mindroom.config.judgment import ProbabilityJudgmentConfig
     from mindroom.constants import RuntimePaths
     from mindroom.judgment.answers import JudgmentResult
     from mindroom.judgment.state import JudgmentRequest
@@ -79,7 +79,7 @@ class _BilledJudgment:
     Calls must not overlap, as `rerank_turns` makes them one turn at a time.
     """
 
-    def __init__(self, settings: ProbabilityJudgmentConfig, runtime_paths: RuntimePaths, *, gate: bool) -> None:
+    def __init__(self, settings: ProbabilityRerankerConfig, runtime_paths: RuntimePaths, *, gate: bool) -> None:
         reranker = judgment_rerank.create_judgment_reranker(settings, runtime_paths)
         if reranker is None:
             msg = f"The {settings.provider} reranker has no API key"
@@ -112,11 +112,10 @@ def _judgment(
     gate: bool,
 ) -> RerankerSpec:
     """Return a judgment arm's spec: quality calls wait up to `CALL_CAP_S`, latency calls time out as live ones."""
+    settings_adapter = TypeAdapter(ProbabilityRerankerConfig)
 
-    def settings(**overrides: float) -> ProbabilityJudgmentConfig:
-        if provider == "typesafe":
-            return TypeSafeJudgmentConfig(provider="typesafe", **overrides)
-        return OpenAIDecisionsJudgmentConfig(provider="openai_decisions", **overrides)
+    def settings(**overrides: float) -> ProbabilityRerankerConfig:
+        return settings_adapter.validate_python({"provider": provider, **overrides})
 
     return RerankerSpec(
         provider=provider,

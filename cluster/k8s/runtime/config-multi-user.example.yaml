@@ -26,6 +26,9 @@ rooms:
     invite_users:
       - "@alice:example.com"
 
+judgments:
+  fast: {provider: llm, model: fast}
+
 personal_agents:
   mind:
     # Start each user's workspace empty instead of loading ~16 KB of prompt text from the 6 default starter files.
@@ -49,13 +52,13 @@ personal_agents:
         rules:
           - Never share passwords, keys, or other credentials.
           - From my calendar, share only when I am free or busy, never event details.
-        judgment: {provider: llm, model: fast}
+        judgment: fast
       participation:
         debounce_seconds: 0
-        judgment: {provider: llm, model: fast}
+        judgment: fast
         instructions: Join multi-human threads only when directly helpful or asked; stay quiet during human-to-human side conversation.
       mid_turn:
-        judgment: {provider: llm, model: fast}
+        judgment: fast
         defer_reaction: "👀"
         instructions: Finish the active turn unless the new message cancels, corrects, or redirects the current work.
       delegate_to: [mind]

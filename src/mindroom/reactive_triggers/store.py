@@ -259,7 +259,33 @@ class ReactiveTriggerStore:
                 "SELECT * FROM reactive_triggers WHERE trigger_id = ?",
                 (trigger_id,),
             ).fetchone()
-        return _record_from_row(row) if row is not None else None
+        return _try_record_from_row(row) if row is not None else None
+
+    def get_trigger_row_identity(self, trigger_id: str) -> tuple[str, str] | None:
+        """Return the rule UID and owner even if the stored spec cannot be read."""
+        with self._read_connection() as conn:
+            row = conn.execute(
+                "SELECT rule_uid, owner_user_id FROM reactive_triggers WHERE trigger_id = ?",
+                (trigger_id,),
+            ).fetchone()
+        return (str(row["rule_uid"]), str(row["owner_user_id"])) if row is not None else None
+
+    def list_unreadable_trigger_ids(self, *, owner_user_ids: Collection[str]) -> list[str]:
+        """Return unreadable trigger IDs only for the specified owners."""
+        if not owner_user_ids:
+            return []
+        owners = sorted(set(owner_user_ids))
+        placeholders = ", ".join("?" for _ in owners)
+        query = f"SELECT * FROM reactive_triggers WHERE owner_user_id IN ({placeholders}) ORDER BY trigger_id"  # noqa: S608
+        with self._read_connection() as conn:
+            rows = conn.execute(query, owners).fetchall()
+        unreadable: list[str] = []
+        for row in rows:
+            try:
+                _record_from_row(row)
+            except (ValidationError, ValueError, KeyError, TypeError):
+                unreadable.append(str(row["trigger_id"]))
+        return unreadable
 
     def list_triggers(
         self,
@@ -294,7 +320,7 @@ class ReactiveTriggerStore:
 
         with self._read_connection() as conn:
             rows = conn.execute(query, params).fetchall()
-        return [_record_from_row(row) for row in rows]
+        return [record for row in rows if (record := _try_record_from_row(row)) is not None]
 
     def list_active_external_rules(
         self,
@@ -330,8 +356,7 @@ class ReactiveTriggerStore:
         """
         with self._write_transaction() as conn:
             existing = conn.execute(
-                "SELECT rule_uid, owner_user_id, source_type, enabled, disabled_reason, expires_at, "
-                "fire_count, last_fired_at, spec_json FROM reactive_triggers WHERE trigger_id = ?",
+                "SELECT * FROM reactive_triggers WHERE trigger_id = ?",
                 (record.trigger_id,),
             ).fetchone()
             if existing is None:
@@ -339,27 +364,24 @@ class ReactiveTriggerStore:
             live_uid = str(existing["rule_uid"])
             if expected_rule_uid is not None and live_uid != expected_rule_uid:
                 return None
-            effective_enabled = record.enabled if update_enabled else bool(existing["enabled"])
-            effective_disabled_reason = (
-                record.disabled_reason
-                if update_enabled
-                else (str(existing["disabled_reason"]) if existing["disabled_reason"] is not None else None)
-            )
+            live = _try_record_from_row(existing)
+            if live is None:
+                return None
+            effective_enabled = record.enabled if update_enabled else live.enabled
+            effective_disabled_reason = record.disabled_reason if update_enabled else live.disabled_reason
             persisted = record.model_copy(
                 update={
                     "rule_uid": live_uid,
                     "enabled": effective_enabled,
                     "disabled_reason": effective_disabled_reason,
-                    "fire_count": int(existing["fire_count"]),
-                    "last_fired_at": (
-                        float(existing["last_fired_at"]) if existing["last_fired_at"] is not None else None
-                    ),
+                    "fire_count": live.fire_count,
+                    "last_fired_at": live.last_fired_at,
                 },
             )
             ts, ex_exp, owner = persisted.updated_at, existing["expires_at"], str(existing["owner_user_id"])
             if existing["disabled_reason"] == "pr_closed" and persisted.disabled_reason != "pr_closed":
                 _check_owner_quota(conn, owner, max_per_owner, persisted.trigger_id)
-            was_on = bool(existing["enabled"]) and (ex_exp is None or float(ex_exp) > ts)
+            was_on = live.enabled and (ex_exp is None or float(ex_exp) > ts)
             now_on = persisted.enabled and (persisted.expires_at is None or persisted.expires_at > ts)
             if str(existing["source_type"]) == "github_pr" and not was_on and now_on:
                 _check_pr_quota(conn, owner, max_github_pr_per_owner, ts, persisted.trigger_id)
@@ -393,20 +415,20 @@ class ReactiveTriggerStore:
             )
             if cursor.rowcount == 0:
                 return None
-            if str(existing["source_type"]) == "script_check" and isinstance(persisted.source, ScriptCheckSourceSpec):
+            if isinstance(live.source, ScriptCheckSourceSpec) and isinstance(persisted.source, ScriptCheckSourceSpec):
                 _sync_script_check_checkpoint_on_update(
                     conn,
                     trigger_id=persisted.trigger_id,
-                    existing_spec_json=str(existing["spec_json"]),
+                    old_poll_interval_seconds=live.source.poll_interval_seconds,
                     new_poll_interval_seconds=persisted.source.poll_interval_seconds,
-                    reenabling=not bool(existing["enabled"]) and effective_enabled,
+                    reenabling=not live.enabled and effective_enabled,
                     now=ts,
                 )
             row = conn.execute(
                 "SELECT * FROM reactive_triggers WHERE trigger_id = ?",
                 (persisted.trigger_id,),
             ).fetchone()
-        return _record_from_row(row) if row is not None else None
+        return _try_record_from_row(row) if row is not None else None
 
     def set_enabled(
         self,
@@ -421,9 +443,11 @@ class ReactiveTriggerStore:
         """Enable or disable a reactive trigger and return the updated record, or None if missing/replaced."""
         now = time.time()
         with self._write_transaction() as conn:
-            ex_q = "SELECT rule_uid,owner_user_id,source_type,enabled,disabled_reason,expires_at FROM reactive_triggers WHERE trigger_id=?"
+            ex_q = "SELECT * FROM reactive_triggers WHERE trigger_id = ?"
             ex = conn.execute(ex_q, (trigger_id,)).fetchone()
             if ex is None or (expected_rule_uid is not None and str(ex["rule_uid"]) != expected_rule_uid):
+                return None
+            if _try_record_from_row(ex) is None:
                 return None
             owner = str(ex["owner_user_id"])
             reason = None if enabled else ("pr_closed" if ex["disabled_reason"] == "pr_closed" else "manual")
@@ -445,7 +469,7 @@ class ReactiveTriggerStore:
                 "SELECT * FROM reactive_triggers WHERE trigger_id = ?",
                 (trigger_id,),
             ).fetchone()
-        return _record_from_row(row) if row is not None else None
+        return _try_record_from_row(row) if row is not None else None
 
     def delete_trigger(
         self,
@@ -641,24 +665,32 @@ class ReactiveTriggerStore:
         if limit <= 0:
             return []
         ts = time.time() if now is None else now
+        # SQLite's JSON functions reject malformed text before Python can skip the row; guard each extraction.
+        spec = "CASE WHEN json_valid(rt.spec_json) THEN rt.spec_json END"
         sql = (
-            "SELECT rt.*, cp.checkpoint_json AS cp_checkpoint_json, cp.next_poll_at AS cp_next_poll_at, "
+            "SELECT rt.*, cp.checkpoint_json AS cp_checkpoint_json, cp.next_poll_at AS cp_next_poll_at, "  # noqa: S608
             "cp.updated_at AS cp_updated_at FROM reactive_triggers rt "
             "LEFT JOIN github_pr_checkpoints cp ON cp.trigger_id = rt.trigger_id "
             "WHERE rt.source_type='github_pr' AND rt.enabled=1 AND (rt.expires_at IS NULL OR rt.expires_at>?) "
-            "AND (?=1 OR json_extract(rt.spec_json,'$.source.webhook_source_id') IS NOT NULL) "
+            f"AND (?=1 OR json_extract({spec},'$.source.webhook_source_id') IS NOT NULL) "
             "AND ((cp.next_poll_at IS NOT NULL AND cp.next_poll_at<=?) OR (cp.trigger_id IS NULL AND "
-            "json_extract(rt.spec_json,'$.source.webhook_source_id') IS NULL)) AND (cp.pr_state IS NULL OR "
-            "cp.pr_state='open' OR cp.seeded=0 OR json_extract(rt.spec_json,'$.source.auto_disable_on_close')=0) "
-            "ORDER BY COALESCE(cp.next_poll_at,0.0) ASC, rt.trigger_id ASC LIMIT ?"
+            f"json_extract({spec},'$.source.webhook_source_id') IS NULL)) AND (cp.pr_state IS NULL OR "
+            f"cp.pr_state='open' OR cp.seeded=0 OR json_extract({spec},'$.source.auto_disable_on_close')=0) "
+            "ORDER BY COALESCE(cp.next_poll_at,0.0) ASC, rt.trigger_id ASC"
         )
+        due: list[_PrDue] = []
         with self._read_connection() as conn:
-            rows = conn.execute(sql, (ts, int(include_poll_only), ts, limit)).fetchall()
-        return [
-            (rec, None if r["cp_checkpoint_json"] is None else _github_pr_checkpoint_from_row(r, prefix="cp_"))
-            for r in rows
-            if isinstance((rec := _record_from_row(r)).source, GitHubPRSourceSpec)
-        ]
+            for row in conn.execute(sql, (ts, int(include_poll_only), ts)):
+                record = _try_record_from_row(row)
+                if record is None or not isinstance(record.source, GitHubPRSourceSpec):
+                    continue
+                checkpoint = (
+                    None if row["cp_checkpoint_json"] is None else _github_pr_checkpoint_from_row(row, prefix="cp_")
+                )
+                due.append((record, checkpoint))
+                if len(due) == limit:
+                    break
+        return due
 
     def get_script_check_checkpoint(self, trigger_id: str) -> ScriptCheckCheckpoint | None:
         """Return the persisted script_check checkpoint for a trigger, or None."""
@@ -712,31 +744,34 @@ class ReactiveTriggerStore:
         ts = time.time() if now is None else now
         excluded_json = json.dumps(sorted(set(exclude_owners)))
         sql = (
-            "SELECT * FROM ("
             "SELECT rt.*, cp.revision AS cp_revision, cp.source_utf8 AS cp_source_utf8, "
             "cp.identity_json AS cp_identity_json, cp.state_json AS cp_state_json, "
             "cp.next_poll_at AS cp_next_poll_at, cp.consecutive_errors AS cp_consecutive_errors, "
             "cp.last_error_code AS cp_last_error_code, cp.last_run_at AS cp_last_run_at, "
-            "cp.updated_at AS cp_updated_at, "
-            "ROW_NUMBER() OVER ("
-            "PARTITION BY rt.owner_user_id ORDER BY cp.next_poll_at ASC, rt.created_at ASC, rt.trigger_id ASC"
-            ") AS owner_rank "
+            "cp.updated_at AS cp_updated_at "
             "FROM reactive_triggers rt "
             "JOIN script_check_checkpoints cp ON cp.trigger_id = rt.trigger_id "
             "WHERE rt.source_type='script_check' AND rt.enabled=1 AND (rt.expires_at IS NULL OR rt.expires_at>?) "
             "AND cp.next_poll_at IS NOT NULL AND cp.next_poll_at<=? "
-            "AND rt.owner_user_id NOT IN (SELECT value FROM json_each(?))"
-            ") ranked "
-            "WHERE owner_rank = 1 "
-            "ORDER BY cp_next_poll_at ASC, created_at ASC, trigger_id ASC LIMIT ?"
+            "AND rt.owner_user_id NOT IN (SELECT value FROM json_each(?)) "
+            "ORDER BY cp_next_poll_at ASC, rt.created_at ASC, rt.trigger_id ASC"
         )
+        due: list[_ScriptCheckDue] = []
+        owners: set[str] = set()
         with self._read_connection() as conn:
-            rows = conn.execute(sql, (ts, ts, excluded_json, limit)).fetchall()
-        return [
-            (rec, _script_check_checkpoint_from_row(r, prefix="cp_"))
-            for r in rows
-            if isinstance((rec := _record_from_row(r)).source, ScriptCheckSourceSpec)
-        ]
+            for row in conn.execute(sql, (ts, ts, excluded_json)):
+                owner = str(row["owner_user_id"])
+                if owner in owners:
+                    continue
+                record = _try_record_from_row(row)
+                if record is None or not isinstance(record.source, ScriptCheckSourceSpec):
+                    continue
+                # Count an owner only after finding a readable rule, so a bad earlier row cannot block it.
+                due.append((record, _script_check_checkpoint_from_row(row, prefix="cp_")))
+                owners.add(owner)
+                if len(due) == limit:
+                    break
+        return due
 
     def update_script_check_checkpoint_and_enqueue(
         self,
@@ -846,7 +881,7 @@ class ReactiveTriggerStore:
         )
         with self._read_connection() as conn:
             rows = conn.execute(query, unique_owners).fetchall()
-        return [_record_from_row(row) for row in rows]
+        return [record for row in rows if (record := _try_record_from_row(row)) is not None]
 
     def list_firings(
         self,
@@ -1605,6 +1640,14 @@ def _evaluate_claim_guards(
     return None
 
 
+def _try_record_from_row(row: sqlite3.Row) -> ReactiveTriggerRecord | None:
+    try:
+        return _record_from_row(row)
+    except (ValidationError, ValueError, KeyError, TypeError):
+        logger.warning("Skipping unreadable reactive trigger row", trigger_id=row["trigger_id"])
+        return None
+
+
 def _record_from_row(row: sqlite3.Row) -> ReactiveTriggerRecord:
     record = ReactiveTriggerRecord.model_validate_json(str(row["spec_json"]))
     return record.model_copy(
@@ -1697,7 +1740,7 @@ def _sync_script_check_checkpoint_on_update(
     conn: sqlite3.Connection,
     *,
     trigger_id: str,
-    existing_spec_json: str,
+    old_poll_interval_seconds: int,
     new_poll_interval_seconds: int,
     reenabling: bool,
     now: float,
@@ -1705,8 +1748,7 @@ def _sync_script_check_checkpoint_on_update(
     if reenabling:
         _reset_script_check_checkpoint_on_reenable(conn, trigger_id=trigger_id, now=now)
         return
-    old_poll = int(json.loads(existing_spec_json)["source"]["poll_interval_seconds"])
-    if new_poll_interval_seconds == old_poll:
+    if new_poll_interval_seconds == old_poll_interval_seconds:
         return
     cp_row = conn.execute("SELECT * FROM script_check_checkpoints WHERE trigger_id = ?", (trigger_id,)).fetchone()
     if cp_row is None:
@@ -1776,7 +1818,8 @@ def _github_pr_checkpoint_from_row(row: sqlite3.Row, *, prefix: str = "") -> Git
 def _disable_rule_if_pr_closed(conn: sqlite3.Connection, *, firing_id: int, now: float) -> None:
     sql = (
         "UPDATE reactive_triggers SET enabled=0,disabled_reason='pr_closed',updated_at=? WHERE enabled=1 AND "
-        "source_type='github_pr' AND json_extract(spec_json,'$.source.auto_disable_on_close')=1 AND EXISTS ("
+        "source_type='github_pr' AND "
+        "json_extract(CASE WHEN json_valid(spec_json) THEN spec_json END,'$.source.auto_disable_on_close')=1 AND EXISTS ("
         "SELECT 1 FROM trigger_firings f WHERE f.id=? AND f.trigger_id=reactive_triggers.trigger_id AND "
         "f.rule_uid=reactive_triggers.rule_uid AND json_valid(f.event_json) AND json_extract(f.event_json,'$.data.terminal')=1)"
     )

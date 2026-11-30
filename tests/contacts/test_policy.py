@@ -71,17 +71,20 @@ def _config(
     *,
     rules: list[str] | None = None,
     judgment: dict[str, Any] | None = None,
+    threshold: float = 0.8,
     process_env: dict[str, str] | None = None,
     bob_name: str = "Bob's Mind",
 ) -> tuple[Config, RuntimePaths]:
     """Alice's agent is bound by one config rule and Bob's agent by none; only Alice's agent may carry a judge."""
     contacts: dict[str, Any] = {"rules": ["Never share the budget."] if rules is None else rules}
     if judgment is not None:
-        contacts["judgment"] = judgment
+        contacts["judgment"] = "contacts"
+    contacts["threshold"] = threshold
     paths = test_runtime_paths(tmp_path)
     paths = replace(paths, process_env={**paths.process_env, **(process_env or {})})
     config = validate_config_with_runtime(
         {
+            "judgments": {"contacts": judgment} if judgment is not None else {},
             "models": {
                 "default": {"provider": "openai", "id": "m"},
                 "cheap": {"provider": "openai", "id": "cheap-model"},
@@ -551,17 +554,18 @@ async def test_judge_backend_without_credentials_denies(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("probability", "action"), [(0.85, "send"), (0.79, "revise")])
+@pytest.mark.parametrize(("probability", "action"), [(0.65, "send"), (0.59, "revise")])
 async def test_probability_judge_threshold_is_applied_once(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     probability: float,
     action: str,
 ) -> None:
-    """A probability backend's own threshold decides, so a probability above it sends and one below it revises."""
+    """The contact threshold decides whether a probability sends or revises the message."""
     config, paths = _config(
         tmp_path,
-        judgment={"provider": "typesafe", "threshold": 0.8},
+        judgment={"provider": "typesafe"},
+        threshold=0.6,
         process_env={"TYPESAFE_API_KEY": "key"},
     )
 

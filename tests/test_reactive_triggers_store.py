@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import json
+import math
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
@@ -42,6 +44,8 @@ from mindroom.reactive_triggers import (
     ReactiveTriggerStoreError,
     RoomCursor,
     RoomMessageSourceSpec,
+    ScriptCheckCheckpoint,
+    ScriptCheckSourceSpec,
     ThreadCheckpoint,
     ThreadTagSourceSpec,
     TriageSpec,
@@ -49,7 +53,7 @@ from mindroom.reactive_triggers import (
     TriggerTargetSpec,
     generate_trigger_id,
 )
-from mindroom.reactive_triggers.models import TRIGGER_ID_PATTERN
+from mindroom.reactive_triggers.models import TRIGGER_ID_PATTERN, TriggerSourceSpec
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -79,7 +83,7 @@ def _make_record(
     *,
     trigger_id: str | None = None,
     owner_user_id: str = _OWNER,
-    source: RoomMessageSourceSpec | ThreadTagSourceSpec | ExternalEventSourceSpec | None = None,
+    source: TriggerSourceSpec | None = None,
     triage: TriageSpec | None = None,
     target: TriggerTargetSpec | None = None,
     enabled: bool = True,
@@ -292,30 +296,42 @@ def test_source_spec_validations() -> None:
     assert roundtripped.match["merged"] is True
 
 
-def test_triage_spec_validations() -> None:
-    """TriageSpec enforces provider-specific model and threshold rules."""
-    llm_triage = TriageSpec(instructions="Act if urgent", provider="llm", model="haiku")
-    assert llm_triage.model == "haiku"
-    assert llm_triage.threshold is None
+def test_triage_spec_normalizes_fields_and_defaults() -> None:
+    """Triage stores a trimmed alias or a dynamic default, with a consumer-owned threshold."""
+    default = TriageSpec(instructions="  Act if urgent  ")
+    assert default.instructions == "Act if urgent"
+    assert default.judgment is None
+    assert default.threshold == pytest.approx(0.8)
 
-    with pytest.raises(ValidationError):
-        TriageSpec(instructions="Act if urgent", provider="llm", model=None)
+    named = TriageSpec(instructions="Check", judgment="  urgent  ", threshold=0.0)
+    assert named.judgment == "urgent"
+    assert named.threshold == 0.0
+    assert TriageSpec(instructions="Check", threshold=1.0).threshold == 1.0
 
-    with pytest.raises(ValidationError):
-        TriageSpec(instructions="Act if urgent", provider="llm", model="haiku", threshold=0.8)
 
-    typesafe_triage = TriageSpec(instructions="Act if urgent", provider="typesafe")
-    assert typesafe_triage.model is None
-    assert typesafe_triage.threshold == pytest.approx(0.8)
-
-    decisions_triage = TriageSpec(instructions="Act if urgent", provider="openai_decisions", threshold=0.95)
-    assert decisions_triage.threshold == pytest.approx(0.95)
-
-    with pytest.raises(ValidationError):
-        TriageSpec(instructions="Act if urgent", provider="typesafe", model="haiku")
-
-    with pytest.raises(ValidationError):
-        TriageSpec(instructions="Act if urgent", provider="llm", model="haiku", timeout_seconds=31.0)
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("instructions", ""),
+        ("instructions", "  "),
+        ("judgment", ""),
+        ("judgment", "  "),
+        ("judgment", "  disabled  "),
+        ("threshold", -0.1),
+        ("threshold", 1.1),
+        ("threshold", math.nan),
+        ("threshold", math.inf),
+        ("threshold", None),
+        ("provider", "llm"),
+        ("model", "cheap"),
+        ("timeout_seconds", 1.0),
+    ],
+)
+def test_triage_spec_rejects_invalid_fields(field: str, value: object) -> None:
+    """Triage rejects blank fields, disabled, invalid thresholds, and legacy backend options."""
+    with pytest.raises(ValidationError) as exc_info:
+        TriageSpec.model_validate({"instructions": "Check", field: value})
+    assert exc_info.value.errors()[0]["loc"] == (field,)
 
 
 def test_target_and_record_origin_validations() -> None:
@@ -1187,6 +1203,61 @@ def test_schema_v1_migrates_to_v2_preserving_rows_and_rejects_unknown_version(tm
         conn.commit()
     with pytest.raises(ReactiveTriggerStoreError, match="Unsupported reactive triggers schema version: 99"):
         ReactiveTriggerStore(paths)
+
+
+@pytest.mark.parametrize("malformed_pr_json", [False, True], ids=["legacy-triage", "malformed-pr-json"])
+def test_trigger_reads_skip_unreadable_rows(tmp_path: Path, malformed_pr_json: bool) -> None:
+    """Legacy triage does not hide valid room watches or starve either poller."""
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    room_watch = store.create_trigger(_make_record(trigger_id="room_watch"))
+    old_room = store.create_trigger(_make_record(trigger_id="old_rule"))
+    for record in (room_watch, old_room):
+        store.enqueue_firing(record.trigger_id, "$event", _make_event())
+
+    pr_source = GitHubPRSourceSpec(repo="mindroom-ai/mindroom", number=42)
+    script_source = ScriptCheckSourceSpec(
+        agent="watcher",
+        room_id=_ROOM_A,
+        source_digest="a" * 64,
+        poll_interval_seconds=300,
+    )
+    for prefix in ("old", "valid"):
+        store.create_trigger(
+            _make_record(trigger_id=f"{prefix}_pr", source=pr_source),
+            initial_github_pr_checkpoint=GitHubPRCheckpoint(next_poll_at=1000.0, updated_at=1000.0),
+        )
+        store.create_trigger(
+            _make_record(trigger_id=f"{prefix}_script", source=script_source),
+            initial_script_check_checkpoint=ScriptCheckCheckpoint(
+                source_utf8="pass",
+                next_poll_at=1000.0,
+                updated_at=1000.0,
+            ),
+        )
+
+    unreadable_ids = ["old_pr", "old_rule", "old_script"]
+    legacy = {"instructions": "Decide if relevant", "provider": "llm", "model": "haiku", "timeout_seconds": 5.0}
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
+        conn.executemany(
+            "UPDATE reactive_triggers SET spec_json = json_set(spec_json, '$.triage', json(?)) WHERE trigger_id = ?",
+            [(json.dumps(legacy), trigger_id) for trigger_id in unreadable_ids],
+        )
+        if malformed_pr_json:
+            conn.execute("UPDATE reactive_triggers SET spec_json = '{' WHERE trigger_id = 'old_pr'")
+
+    assert store.get_trigger("old_rule") is None
+    assert store.update_trigger(old_room) is None
+    assert store.set_enabled("old_rule", enabled=False) is None
+    assert store.get_trigger_row_identity("old_rule") == (old_room.rule_uid, _OWNER)
+    assert store.get_trigger_row_identity("missing") is None
+    assert store.list_unreadable_trigger_ids(owner_user_ids=[_OWNER]) == unreadable_ids
+    assert store.list_unreadable_trigger_ids(owner_user_ids=[_OTHER_OWNER, _OWNER]) == unreadable_ids
+    assert store.list_unreadable_trigger_ids(owner_user_ids=[_OTHER_OWNER]) == []
+    assert store.list_unreadable_trigger_ids(owner_user_ids=[]) == []
+    assert [record.trigger_id for record in store.list_triggers()] == ["room_watch", "valid_pr", "valid_script"]
+    assert store.list_triggers_with_firings(owner_user_ids=[_OWNER]) == [room_watch]
+    assert [r.trigger_id for r, _ in store.list_due_github_pr_triggers(now=1001.0, limit=1)] == ["valid_pr"]
+    assert [r.trigger_id for r, _ in store.list_due_script_check_triggers(now=1001.0, limit=1)] == ["valid_script"]
 
 
 def test_github_pr_checkpoint_terminal_claim_and_owner_quota(tmp_path: Path) -> None:

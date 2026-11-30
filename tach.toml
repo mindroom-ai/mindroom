@@ -1120,6 +1120,7 @@ depends_on = [
     "mindroom.failure_text",
     "mindroom.tool_system.agent_tools",
     "mindroom.config.models",
+    "mindroom.config.judgment_resolution",
     "mindroom.config.resolution",
     "mindroom.desktop.credentials",
     "mindroom.custom_tools.tool_payloads",
@@ -2921,6 +2922,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.connections_contacts"
 depends_on = [
+    "mindroom.config.judgment_resolution",
     "mindroom.api.auth",
     "mindroom.api.config_lifecycle",
     "mindroom.api.connection_agents",
@@ -5497,6 +5499,7 @@ depends_on = [
     "mindroom.conversation_resolver",
     "mindroom.ai_runtime",
     "mindroom.automations.steps",
+    "mindroom.config.judgment_resolution",
     "mindroom.config.resolution",
     "mindroom.constants",
     "mindroom.contacts.turns",
@@ -5600,6 +5603,7 @@ depends_on = [
     "mindroom.tool_system.context_bound_streams",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.runtime_context",
+    "mindroom.config.judgment_resolution",
     "mindroom.config.resolution",
     "mindroom.turn_model",
     "mindroom.reply_turn.locked_turn",
@@ -5709,6 +5713,7 @@ visibility = [
 [[modules]]
 path = "mindroom.routing"
 depends_on = [
+    "mindroom.config.judgment_resolution",
     "mindroom.helper_usage",
     "mindroom.routing_judgment",
     "mindroom.agent_descriptions",
@@ -5807,6 +5812,7 @@ visibility = [
 [[modules]]
 path = "mindroom.teams.formation"
 depends_on = [
+    "mindroom.config.judgment_resolution",
     "mindroom.judgment.evaluator",
     "mindroom.judgment.state",
     "mindroom.agent_loop.helper",
@@ -5894,6 +5900,9 @@ depends_on = [
 [[modules]]
 path = "mindroom.config.models"
 depends_on = [
+    "mindroom.config.cold_cache",
+    "mindroom.config.mid_turn",
+    "mindroom.config.participation",
     "mindroom.config.judgment",
     "mindroom.config.automations",
     "mindroom.constants",
@@ -5935,6 +5944,7 @@ depends_on = [
     "mindroom.config.knowledge_graph",
     "mindroom.config.egress_broker",
     "mindroom.config.email_invites",
+    "mindroom.config.judgment_resolution",
     "mindroom.config.resolution",
     "mindroom.config.tailnet_ssh",
     "mindroom.credentials.manager",
@@ -9111,6 +9121,17 @@ path = "mindroom.config.authored_overrides"
 depends_on = []
 
 [[modules]]
+path = "mindroom.config.judgment_resolution"
+depends_on = [
+    "mindroom.config.cold_cache",
+    "mindroom.config.judgment",
+    "mindroom.config.mid_turn",
+    "mindroom.config.models",
+    "mindroom.config.participation",
+    "mindroom.config.resolution",
+]
+
+[[modules]]
 path = "mindroom.config.resolution"
 depends_on = [
     "mindroom.tool_system.worker_routing",
@@ -9546,6 +9567,7 @@ visibility = ["mindroom.bot"]
 [[modules]]
 path = "mindroom.turns.ingress"
 depends_on = [
+    "mindroom.config.judgment_resolution",
     "mindroom.constants",
     "mindroom.approval.inbound",
     "mindroom.approval.tool_approval",
@@ -9660,6 +9682,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.turn_policy"
 depends_on = [
+    "mindroom.config.judgment_resolution",
     "mindroom.commands.desktop_commands",
     "mindroom.commands.parsing",
     "mindroom.constants",
@@ -12543,8 +12566,8 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.config.cold_cache"
-depends_on = ["mindroom.config.judgment"]
-visibility = ["mindroom.config.agent"]
+depends_on = ["mindroom.config.schema_hints", "mindroom.config.judgment"]
+visibility = ["mindroom.config.agent", "mindroom.config.models", "mindroom.config.judgment_resolution"]
 
 [[modules]]
 path = "mindroom.config.listening"
@@ -12554,7 +12577,7 @@ visibility = ["mindroom.config.agent"]
 [[modules]]
 path = "mindroom.config.participation"
 depends_on = ["mindroom.config.judgment", "mindroom.config.schema_hints"]
-visibility = ["mindroom.config.agent"]
+visibility = ["mindroom.config.agent", "mindroom.config.models", "mindroom.config.judgment_resolution"]
 
 [[modules]]
 path = "mindroom.delegation.sessions"
@@ -14220,6 +14243,7 @@ depends_on = ["mindroom.judgment.client", "mindroom.model_defaults"]
 [[modules]]
 path = "mindroom.judgment.cold_cache"
 depends_on = [
+    "mindroom.config.judgment_resolution",
     "mindroom.constants",
     "mindroom.judgment.evaluator",
     "mindroom.judgment.state",
@@ -14232,6 +14256,7 @@ visibility = ["mindroom.response_runner"]
 [[modules]]
 path = "mindroom.participation_judgment"
 depends_on = [
+    "mindroom.config.judgment_resolution",
     "mindroom.entity_resolution",
     "mindroom.judgment.evaluator",
     "mindroom.judgment.state",
@@ -14321,6 +14346,7 @@ visibility = [
 [[modules]]
 path = "mindroom.mid_turn_judgment"
 depends_on = [
+    "mindroom.config.judgment_resolution",
     "mindroom.config.judgment",
     "mindroom.judgment.evaluator",
     "mindroom.mid_turn",
@@ -14344,6 +14370,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.routing_judgment"
 depends_on = [
+    "mindroom.config.judgment_resolution",
     "mindroom.config.judgment",
     "mindroom.constants",
     "mindroom.entity_resolution",
@@ -15133,6 +15160,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.contacts.policy"
 depends_on = [
+    "mindroom.config.judgment_resolution",
     "mindroom.contacts.parties",
     "mindroom.hooks",
     "mindroom.judgment.evaluator",
@@ -15301,7 +15329,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.reactive_triggers.models"
-depends_on = []
+depends_on = ["mindroom.config.judgment"]
 
 [[modules]]
 path = "mindroom.reactive_triggers.store"
@@ -15333,7 +15361,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.reactive_triggers.triage"
 depends_on = [
-    "mindroom.config.judgment",
+    "mindroom.config.judgment_resolution",
     "mindroom.judgment.evaluator",
     "mindroom.judgment.state",
     "mindroom.logging_config",
@@ -15446,6 +15474,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.triggers"
 depends_on = [
+    "mindroom.config.judgment_resolution",
     "mindroom.reactive_triggers.monty_check",
     "mindroom.custom_tools.attachment_helpers",
     "mindroom.entity_resolution",
@@ -17793,6 +17822,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.orchestration.config_warnings"
 depends_on = [
+    "mindroom.config.judgment",
+    "mindroom.config.judgment_resolution",
     "mindroom.orchestration.rooms",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.declarations",

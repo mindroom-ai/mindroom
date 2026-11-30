@@ -7,8 +7,10 @@ from typing import TYPE_CHECKING
 
 import pytest
 from pydantic import BaseModel, ValidationError
+from structlog.testing import capture_logs
 
 from mindroom.agent_policy import PRIVATE_KNOWLEDGE_BASE_ID_PREFIX
+from mindroom.config import judgment_resolution
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.auth import AuthorizationConfig
 from mindroom.config.calls import CascadedCallProfile, LiveCallProfile, LiveCustomVoice, RealtimeCallProfile
@@ -22,6 +24,7 @@ from mindroom.config.validation import duplicate_items, validate_history_limit_c
 from mindroom.config.voice import SpeechServiceConfig, VoiceSTTConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.matrix.state import update_matrix_state
+from mindroom.orchestration.config_warnings import warn_about_config_risks
 from tests.conftest import test_runtime_paths
 
 if TYPE_CHECKING:
@@ -727,3 +730,244 @@ def test_cascaded_call_profile_speed_validation_and_bounds() -> None:
                     extra_kwargs={"speed": bad_extra},
                 ),
             )
+
+
+@pytest.mark.parametrize("judgments", [None, {}])
+def test_empty_judgment_registry_is_not_authored(judgments: dict[str, object] | None) -> None:
+    """Empty and YAML null registries both resolve no default and disappear when saving."""
+    config = Config.model_validate({"judgments": judgments})
+    assert config.judgments == {}
+    assert judgment_resolution.router_judgment(config) is None
+    assert "judgments" not in config.authored_model_dump()
+
+
+@pytest.mark.parametrize("alias", ["", " \t", "disabled"])
+def test_judgment_registry_rejects_blank_and_reserved_keys(alias: str) -> None:
+    """The opt-out sentinel and blank aliases cannot name backends."""
+    with pytest.raises(ValidationError, match="Invalid judgments key"):
+        Config.model_validate({"judgments": {alias: {"provider": "typesafe"}}})
+
+
+@pytest.mark.parametrize(
+    ("backend", "error"),
+    [
+        ({"provider": "llm", "model": "missing"}, r"judgments\.unused\.model"),
+        ({"provider": "typesafe", "threshold": 0.6}, "threshold"),
+    ],
+)
+def test_judgment_registry_validates_unused_backend_plumbing(backend: dict[str, object], error: str) -> None:
+    """Even unused backends must be valid; thresholds belong to the callers."""
+    with pytest.raises(ValidationError, match=error):
+        Config.model_validate({"judgments": {"unused": backend}})
+
+
+@pytest.mark.parametrize(
+    ("payload", "site"),
+    [
+        ({"router": {"judgment": "missing"}}, "router"),
+        ({"defaults": {"participation": {"enabled": False, "judgment": "missing"}}}, "defaults.participation"),
+        (
+            {"agents": {"code": {"display_name": "Code", "mid_turn": {"enabled": False, "judgment": "missing"}}}},
+            "agents.code.mid_turn",
+        ),
+        (
+            {"agents": {"code": {"display_name": "Code", "cold_cache": {"enabled": False, "judgment": "missing"}}}},
+            "agents.code.cold_cache",
+        ),
+        (
+            {"personal_agents": {"mind": {"agent": {"display_name": "Mind", "contacts": {"judgment": "missing"}}}}},
+            "personal_agents.mind.agent.contacts",
+        ),
+    ],
+)
+def test_unknown_authored_judgment_is_rejected_even_when_inactive(payload: dict[str, object], site: str) -> None:
+    """A default backend does not hide an unknown alias, including in a disabled feature or unused template."""
+    with pytest.raises(ValidationError, match=re.escape(f"{site}.judgment references unknown judgment 'missing'")):
+        Config.model_validate({**payload, "judgments": {"default": {"provider": "typesafe"}}})
+
+
+@pytest.mark.parametrize(
+    ("defaults", "agent", "site"),
+    [({}, {"mid_turn": {}}, "agents.code.mid_turn"), ({"mid_turn": {}}, {}, "defaults.mid_turn")],
+)
+def test_active_mid_turn_requires_a_backend(
+    defaults: dict[str, object],
+    agent: dict[str, object],
+    site: str,
+) -> None:
+    """A registry with only unrelated backends is not enough to activate mid-turn decisions."""
+    with pytest.raises(ValidationError, match=re.escape(f"{site} needs mid_turn.judgment or judgments.default")):
+        Config.model_validate(
+            {
+                "defaults": defaults,
+                "agents": {"code": {"display_name": "Code", **agent}},
+                "judgments": {"unrelated": {"provider": "typesafe"}},
+            },
+        )
+    with pytest.raises(ValidationError, match="Use enabled: false to disable mid_turn"):
+        Config.model_validate({"defaults": {"mid_turn": {"enabled": False, "judgment": "disabled"}}})
+
+
+def test_feature_defaults_merge_authored_values_and_round_trip() -> None:
+    """Partial overrides preserve defaults, explicit nulls clear them, and the authored form is unchanged."""
+    payload = {
+        "models": {"cheap": {"provider": "openai", "id": "cheap-model"}},
+        "judgments": {"default": {"provider": "typesafe"}, "named": {"provider": "openai_decisions"}},
+        "defaults": {
+            "cheap_model": "cheap",
+            "participation": {"threshold": 0.7, "judgment": "named", "decline_reaction": "👍"},
+            "mid_turn": {"threshold": 0.91, "judgment": "named", "defer_reaction": "👀"},
+            "cold_cache": {"threshold": 0.85, "judgment": "named", "idle_seconds": 30},
+        },
+        "agents": {
+            "ordinary": {"display_name": "Ordinary"},
+            "tuned": {
+                "display_name": "Tuned",
+                "participation": {"instructions": "Only if asked", "decline_reaction": None},
+                "mid_turn": {"judgment": None, "defer_reaction": None},
+                "cold_cache": {"idle_seconds": None, "threshold": 0.9},
+            },
+            "out": {
+                "display_name": "Out",
+                "participation": {"enabled": False},
+                "mid_turn": {"enabled": False},
+                "cold_cache": {"enabled": False},
+            },
+        },
+    }
+    authored = Config.model_validate(payload).authored_model_dump()
+    assert authored == payload
+    config = Config.model_validate(authored)
+    assert judgment_resolution.participation(config, "ordinary") == config.defaults.participation
+    assert judgment_resolution.mid_turn(config, "ordinary") == config.defaults.mid_turn
+    assert judgment_resolution.cold_cache(config, "ordinary") == (config.defaults.cold_cache, "cheap")
+
+    participation = judgment_resolution.participation(config, "tuned")
+    assert participation is not None
+    assert participation.model_dump() == {
+        "enabled": True,
+        "debounce_seconds": 3.0,
+        "instructions": "Only if asked",
+        "decline_reaction": None,
+        "judgment": "named",
+        "threshold": 0.7,
+    }
+    assert judgment_resolution.participation_judgment(config, participation) is config.judgments["named"]
+    mid_turn = judgment_resolution.mid_turn(config, "tuned")
+    assert mid_turn is not None
+    assert (mid_turn.defer_reaction, mid_turn.judgment, mid_turn.threshold) == (None, None, 0.91)
+    assert judgment_resolution.mid_turn_judgment(config, mid_turn) is config.judgments["default"]
+    cold_cache = judgment_resolution.cold_cache(config, "tuned")
+    assert cold_cache is not None
+    cold_settings, cheap = cold_cache
+    assert (cold_settings.idle_seconds, cold_settings.threshold, cheap) == (None, 0.9, "cheap")
+    assert judgment_resolution.cold_cache_judgment(config, cold_settings, cheap) is config.judgments["named"]
+
+    assert judgment_resolution.participation(config, "out") is None
+    assert judgment_resolution.mid_turn(config, "out") is None
+    assert judgment_resolution.cold_cache(config, "out") is None
+
+
+@pytest.mark.parametrize("feature_defaults", [None, {"enabled": False, "threshold": 0.63}])
+def test_agent_sections_opt_in_when_feature_defaults_are_off(feature_defaults: dict[str, object] | None) -> None:
+    """Both an empty block and a field-only override enable a feature without an active default."""
+    config = Config.model_validate(
+        {
+            "models": {"cheap": {"provider": "openai", "id": "cheap-model"}},
+            "judgments": {"default": {"provider": "typesafe"}},
+            "defaults": {
+                "cheap_model": "cheap",
+                **dict.fromkeys(("participation", "mid_turn", "cold_cache"), feature_defaults),
+            },
+            "agents": {
+                "ordinary": {"display_name": "Ordinary"},
+                "opt_in": {
+                    "display_name": "Opt In",
+                    "participation": {},
+                    "mid_turn": {"instructions": "Urgent only"},
+                    "cold_cache": {},
+                },
+            },
+        },
+    )
+    assert judgment_resolution.participation(config, "ordinary") is None
+    assert judgment_resolution.mid_turn(config, "ordinary") is None
+    assert judgment_resolution.cold_cache(config, "ordinary") is None
+    participation = judgment_resolution.participation(config, "opt_in")
+    mid_turn = judgment_resolution.mid_turn(config, "opt_in")
+    cold_cache = judgment_resolution.cold_cache(config, "opt_in")
+    assert participation is not None
+    assert participation.threshold == (0.5 if feature_defaults is None else 0.63)
+    assert mid_turn is not None
+    assert mid_turn.instructions == "Urgent only"
+    assert cold_cache is not None
+    assert cold_cache[0].threshold == (0.8 if feature_defaults is None else 0.63)
+
+
+def test_inherited_cold_cache_skips_agents_without_a_compatible_cheap_model(tmp_path: Path) -> None:
+    """Inheritance skips ineligible agents, while an explicit cold-cache block still fails validation."""
+    payload = {
+        "models": {
+            "default": {"provider": "openai", "id": "large-model", "context_window": 120_000},
+            "cheap": {"provider": "openai", "id": "cheap-model", "context_window": 80_000},
+        },
+        "defaults": {"cheap_model": "cheap", "cold_cache": {}},
+        "agents": {
+            "large": {"display_name": "Large"},
+            "same": {"display_name": "Already cheap", "model": "cheap"},
+            "out": {"display_name": "Out", "cold_cache": {"enabled": False}},
+        },
+    }
+    config = Config.model_validate(payload)
+    assert all(judgment_resolution.cold_cache(config, name) is None for name in config.agents)
+    with capture_logs() as logs:
+        warn_about_config_risks(config, test_runtime_paths(tmp_path))
+    skips = {log["agent"]: log["reason"] for log in logs if "inherited defaults.cold_cache" in log["event"]}
+    assert skips.keys() == {"large", "same"}
+    assert "needs a context window" in skips["large"]
+    assert "must differ" in skips["same"]
+
+    for agent in ({"display_name": "Large", "cold_cache": {}}, {"display_name": "Large", "cheap_model": "cheap"}):
+        with pytest.raises(ValidationError, match="needs a context window"):
+            Config.model_validate({**payload, "agents": {"large": agent}})
+
+
+def test_warns_once_when_defaults_cold_cache_has_no_cheap_model(tmp_path: Path) -> None:
+    """An inactive deployment-wide default earns one warning, not a warning per agent."""
+    config = Config.model_validate(
+        {
+            "defaults": {"cold_cache": {}},
+            "agents": {"one": {"display_name": "One"}, "two": {"display_name": "Two"}},
+        },
+    )
+    with capture_logs() as logs:
+        warn_about_config_risks(config, test_runtime_paths(tmp_path))
+    assert [log["event"] for log in logs if "defaults.cold_cache" in log["event"]] == [
+        "defaults.cold_cache is inactive without a cheap_model",
+    ]
+
+
+def test_contacts_without_a_judgment_warn_without_logging_rules(tmp_path: Path) -> None:
+    """A configured default or an explicit opt-out silences the warning; rule text is never logged."""
+    rules = ["Private rule text"]
+    payload = {
+        "agents": {
+            "unguarded": {"display_name": "Unguarded", "contacts": {"rules": rules}},
+            "opt_out": {"display_name": "Opt Out", "contacts": {"rules": rules, "judgment": "disabled"}},
+            "no_rules": {"display_name": "No Rules", "contacts": {}},
+        },
+    }
+    paths = test_runtime_paths(tmp_path)
+    with capture_logs() as logs:
+        warn_about_config_risks(Config.model_validate(payload), paths)
+    warnings = [log for log in logs if "outgoing contact messages" in log["event"]]
+    assert [warning["agent"] for warning in warnings] == ["unguarded"]
+    assert "judgment: disabled" in warnings[0]["event"]
+    assert rules[0] not in repr(logs)
+
+    with capture_logs() as logs:
+        warn_about_config_risks(
+            Config.model_validate({**payload, "judgments": {"default": {"provider": "typesafe"}}}),
+            paths,
+        )
+    assert not any("outgoing contact messages" in log["event"] for log in logs)

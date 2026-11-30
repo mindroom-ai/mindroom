@@ -18,6 +18,7 @@ from mindroom.authorization import (
     is_sender_allowed_for_agent_reply_in_room,
 )
 from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.config.judgment_resolution import resolve_judgment
 from mindroom.config.triggers import (
     Ed25519EventSourceConfig,
     GitHubEventSourceConfig,
@@ -61,6 +62,7 @@ from mindroom.reactive_triggers.management import (
     can_view_reactive_trigger,
     delete_trigger_sync,
     get_trigger_record,
+    is_trigger_owner,
     read_thread_tag_present,
     refresh_reactive_state_on_reenable,
     set_trigger_enabled_sync,
@@ -149,8 +151,7 @@ _UPDATABLE_FIELDS: tuple[str, ...] = (
     "match",
     "poll_interval_seconds",
     "triage_instructions",
-    "triage_model",
-    "triage_provider",
+    "triage_judgment",
     "triage_threshold",
     "cooldown_seconds",
     "max_fires_per_hour",
@@ -180,8 +181,7 @@ _COMMON_REACTIVE_PARAMS: frozenset[str] = frozenset(
 _TRIAGE_PARAMS: frozenset[str] = frozenset(
     {
         "triage_instructions",
-        "triage_model",
-        "triage_provider",
+        "triage_judgment",
         "triage_threshold",
     },
 )
@@ -307,8 +307,7 @@ class TriggersTools(Toolkit):
             _build_triage_spec(
                 context,
                 triage_instructions=args["triage_instructions"],
-                triage_model=args["triage_model"],
-                triage_provider="llm" if args["triage_provider"] is None else args["triage_provider"],
+                triage_judgment=args["triage_judgment"],
                 triage_threshold=args["triage_threshold"],
             )
             if allow_triage
@@ -882,6 +881,7 @@ class TriggersTools(Toolkit):
 
         Actions (pass only parameters for the chosen action):
         - `list`: list triggers and authorized `event_sources` (optional `include_disabled`, default true).
+          `unreadable_trigger_ids` lists only your own unreadable rules, which can only be deleted.
         - `history`: recent firings (optional `trigger_id`, `limit` 1..100 default 20).
         - `test`: dry-run matching/triage for `trigger_id` with sample `text`, `actor`, `kind`, `sample_data`.
         """
@@ -933,8 +933,7 @@ class TriggersTools(Toolkit):
         kind: str | None = None,
         match: dict[str, str | bool | int | list[str]] | None = None,
         triage_instructions: str | None = None,
-        triage_model: str | None = None,
-        triage_provider: Literal["llm", "typesafe", "openai_decisions"] | None = None,
+        triage_judgment: str | None = None,
         triage_threshold: float | None = None,
         target_agent: str | None = None,
         target_room_id: str | None = None,
@@ -970,7 +969,7 @@ class TriggersTools(Toolkit):
 
         Reactive IDs auto-generate; `room_id`, `target_room_id`, and `target_agent` default to current. `target_thread_id` defaults to current thread in current room (same-room `watch_room`: `'origin'`); `'room'` means main timeline. `new_thread=True` starts a thread (group via `thread_key`); `reopen_on_fire` clears `resolved`.
         Limits: `once`, `max_fires_per_hour` (10), `cooldown_seconds` (0), `expires_in_hours` (<=8760).
-        Tool-less triage: `triage_instructions`, `triage_provider`, `triage_model` (required for `llm`), `triage_threshold` (0..1).
+        Tool-less triage: `triage_instructions`, `triage_judgment` (alias in `judgments`; omit on create or pass `''` to use `judgments.default`), `triage_threshold` (0..1; default 0.8).
         """
         args: _TriggerParams = {key: value for key, value in locals().items() if key not in {"self", "action"}}
         return await self._dispatch(
@@ -1316,7 +1315,7 @@ class TriggersTools(Toolkit):
 
         def _create_direct() -> ExternalTriggerRecord:
             with trigger_id_creation_lock(context.runtime_paths):
-                if reactive_store.get_trigger(resolved_trigger_id) is not None:
+                if reactive_store.get_trigger_row_identity(resolved_trigger_id) is not None:
                     msg = f"external trigger already exists: {resolved_trigger_id}"
                     raise ExternalTriggerStoreError(msg)
                 return external_store.create_record(
@@ -1354,6 +1353,7 @@ class TriggersTools(Toolkit):
             list[ExternalTriggerRecord],
             list[ReactiveTriggerRecord],
             dict[str, ScriptCheckCheckpoint],
+            list[str],
         ]:
             reactive_store = ReactiveTriggerStore(context.runtime_paths)
             ext = [
@@ -1372,9 +1372,12 @@ class TriggersTools(Toolkit):
                     cp = reactive_store.get_script_check_checkpoint(r.trigger_id)
                     if cp is not None:
                         checkpoints[r.trigger_id] = cp
-            return ext, reactive, checkpoints
+            unreadable_ids = reactive_store.list_unreadable_trigger_ids(owner_user_ids=owner_ids)
+            return ext, reactive, checkpoints, unreadable_ids
 
-        external_records, reactive_records, checkpoints = await run_blocking_until_complete(_load_records)
+        external_records, reactive_records, checkpoints, unreadable_ids = await run_blocking_until_complete(
+            _load_records,
+        )
         external_payloads = [self._record_payload(record) for record in external_records]
         event_sources = _event_sources_registry(context)
         room_state_cache: dict[str, RoomStateSnapshot | None] = {}
@@ -1407,6 +1410,7 @@ class TriggersTools(Toolkit):
             external_triggers=external_payloads,
             reactive_triggers=reactive_payloads,
             event_sources=await _visible_event_sources_payload(context),
+            **({"unreadable_trigger_ids": unreadable_ids} if unreadable_ids else {}),
         )
 
     async def _update_trigger(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
@@ -1506,6 +1510,18 @@ class TriggersTools(Toolkit):
 
     async def _delete_trigger(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
         resolved_trigger_id = _require_non_empty_arg(args["trigger_id"], "trigger_id", "delete")
+
+        def _authorize_unreadable_owner(owner_user_id: str) -> None:
+            # Without the spec, we cannot tell whether the trigger is private.
+            if not is_trigger_owner(
+                context.requester_id,
+                owner_user_id,
+                context.config,
+                context.runtime_paths,
+            ):
+                msg = f"external trigger not found: {resolved_trigger_id}"
+                raise ReactiveTriggerStoreError(msg)
+
         await run_blocking_until_complete(
             partial(
                 delete_trigger_sync,
@@ -1514,6 +1530,7 @@ class TriggersTools(Toolkit):
                 resolved_trigger_id,
                 actor_user_id=context.requester_id,
                 authorize_reactive=partial(self._require_reactive_owner_or_admin, context),
+                authorize_unreadable_owner=_authorize_unreadable_owner,
             ),
         )
         return self._payload("ok", action="delete", trigger_id=resolved_trigger_id)
@@ -2159,7 +2176,7 @@ async def _build_updated_reactive_record(
             **existing.model_dump(),
             "description": existing.description if args["description"] is None else args["description"],
             "source": new_source.model_dump(),
-            "triage": new_triage.model_dump() if new_triage is not None else None,
+            "triage": new_triage,
             "target": new_target.model_dump(),
             "enabled": new_enabled,
             "disabled_reason": new_disabled_reason,
@@ -2273,55 +2290,32 @@ def _resolve_updated_triage(
     existing: ReactiveTriggerRecord,
     args: _TriggerParams,
 ) -> TriageSpec | None:
-    if all(
-        args[name] is None for name in ("triage_instructions", "triage_model", "triage_provider", "triage_threshold")
-    ):
+    if all(args[name] is None for name in _TRIAGE_PARAMS):
         return existing.triage
     if existing.source.source_type == "thread_tag":
         msg = "Triage is not supported for thread_tag triggers."
         raise ValueError(msg)
-    if args["triage_instructions"] == "":
-        if args["triage_model"] is not None or args["triage_threshold"] is not None:
-            msg = "Cannot set triage_model or triage_threshold while clearing triage_instructions."
+
+    instructions = args["triage_instructions"]
+    judgment = args["triage_judgment"]
+    threshold = args["triage_threshold"]
+    if instructions == "":
+        if judgment is not None or threshold is not None:
+            msg = "Cannot set triage_judgment or triage_threshold while clearing triage_instructions."
             raise ValueError(msg)
         return None
-    if args["triage_instructions"] is not None:
-        effective_instructions = args["triage_instructions"]
-    elif existing.triage is not None:
-        effective_instructions = existing.triage.instructions
-    else:
-        msg = "triage_instructions is required when configuring triage."
-        raise ValueError(msg)
-
-    effective_provider: Literal["llm", "typesafe", "openai_decisions"] = (
-        args["triage_provider"]
-        if args["triage_provider"] is not None
-        else (existing.triage.provider if existing.triage is not None else "llm")
-    )
-    effective_model = (
-        args["triage_model"]
-        if args["triage_model"] is not None
-        else (
-            existing.triage.model
-            if effective_provider == "llm" and existing.triage is not None and existing.triage.provider == "llm"
-            else None
-        )
-    )
-    effective_threshold = (
-        args["triage_threshold"]
-        if args["triage_threshold"] is not None
-        else (
-            existing.triage.threshold
-            if effective_provider != "llm" and existing.triage is not None and existing.triage.provider != "llm"
-            else None
-        )
-    )
+    if existing.triage is not None:
+        if instructions is None:
+            instructions = existing.triage.instructions
+        if judgment is None:
+            judgment = existing.triage.judgment
+        if threshold is None:
+            threshold = existing.triage.threshold
     return _build_triage_spec(
         context,
-        triage_instructions=effective_instructions,
-        triage_model=effective_model,
-        triage_provider=effective_provider,
-        triage_threshold=effective_threshold,
+        triage_instructions=instructions,
+        triage_judgment=judgment,
+        triage_threshold=threshold,
     )
 
 
@@ -2600,14 +2594,17 @@ def _resolve_unique_reactive_trigger_id(
         if not stripped or TRIGGER_ID_PATTERN.fullmatch(stripped) is None:
             msg = "trigger_id must match ^[A-Za-z0-9_-]{1,64}$"
             raise ValueError(msg)
-        if external_store.get_record(stripped) is not None or reactive_store.get_trigger(stripped) is not None:
+        if (
+            external_store.get_record(stripped) is not None
+            or reactive_store.get_trigger_row_identity(stripped) is not None
+        ):
             msg = f"Trigger already exists: {stripped}"
             raise ReactiveTriggerDuplicateError(msg)
         return stripped
 
     for _ in range(10):
         candidate = generate_trigger_id()
-        if external_store.get_record(candidate) is None and reactive_store.get_trigger(candidate) is None:
+        if external_store.get_record(candidate) is None and reactive_store.get_trigger_row_identity(candidate) is None:
             return candidate
     msg = "Failed to generate a unique trigger_id."
     raise ReactiveTriggerStoreError(msg)
@@ -2617,27 +2614,29 @@ def _build_triage_spec(
     context: ToolRuntimeContext,
     *,
     triage_instructions: str | None,
-    triage_model: str | None,
-    triage_provider: Literal["llm", "typesafe", "openai_decisions"],
+    triage_judgment: str | None,
     triage_threshold: float | None,
 ) -> TriageSpec | None:
+    judgment = None if triage_judgment == "" else triage_judgment
     if triage_instructions is None:
-        if triage_model is not None or triage_threshold is not None:
-            msg = "triage_instructions is required when triage_model or triage_threshold is specified."
+        if judgment is not None or triage_threshold is not None:
+            msg = "triage_instructions is required when triage_judgment or triage_threshold is specified."
             raise ValueError(msg)
         return None
-    spec = TriageSpec(
-        instructions=triage_instructions,
-        provider=triage_provider,
-        model=triage_model,
-        threshold=triage_threshold,
-    )
-    if spec.provider == "llm":
-        assert spec.model is not None
-        if spec.model not in context.config.models:
-            available = ", ".join(sorted(context.config.models)) or "(none)"
-            msg = f"Unknown triage_model {spec.model!r}. Available model aliases: {available}"
-            raise ValueError(msg)
+    values: dict[str, str | float | None] = {
+        "instructions": triage_instructions,
+        "judgment": judgment,
+    }
+    if triage_threshold is not None:
+        values["threshold"] = triage_threshold
+    spec = TriageSpec.model_validate(values)
+    if resolve_judgment(context.config, spec.judgment) is None:
+        available = ", ".join(sorted(context.config.judgments)) or "(none)"
+        if spec.judgment is None:
+            msg = f"No triage_judgment specified and judgments.default is not configured. Available judgment aliases: {available}"
+        else:
+            msg = f"Unknown triage_judgment {spec.judgment!r}. Available judgment aliases: {available}"
+        raise ValueError(msg)
     return spec
 
 

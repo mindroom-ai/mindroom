@@ -15,7 +15,12 @@ import realConfigSchema from "@/test/fixtures/config-schema.json";
 // Shapes below mirror what Pydantic's model_json_schema() emits.
 const ROOT: JsonSchema = {
   type: "object",
-  properties: {},
+  properties: {
+    judgments: {
+      type: "object",
+      additionalProperties: { $ref: "#/$defs/JudgmentConfig" },
+    },
+  },
   $defs: {
     LLMJudgmentConfig: {
       type: "object",
@@ -35,7 +40,7 @@ const ROOT: JsonSchema = {
       type: "object",
       properties: {
         provider: { const: "typesafe", type: "string" },
-        threshold: { type: "number", default: 0.8, minimum: 0, maximum: 1 },
+        timeout_seconds: { type: "number", default: 1.5 },
       },
       required: ["provider"],
     },
@@ -58,10 +63,11 @@ const ROOT: JsonSchema = {
           description: "Quiet window",
         },
         judgment: {
-          anyOf: [{ $ref: "#/$defs/JudgmentConfig" }, { type: "null" }],
+          anyOf: [{ type: "string" }, { type: "null" }],
           default: null,
-          description: "Judgment backend",
+          "x-mindroom": { reference: "judgment_or_disabled" },
         },
+        threshold: { type: "number", default: 0.5, minimum: 0, maximum: 1 },
       },
     },
   },
@@ -71,6 +77,8 @@ const REFERENCES: ReferenceOptions = {
   model: ["sonnet", "haiku"],
   agent: ["helper"],
   personal_room_agent: ["helper"],
+  judgment: ["default"],
+  judgment_or_disabled: ["default", "disabled"],
   room: ["lobby"],
   tool: ["shell"],
 };
@@ -93,16 +101,26 @@ describe("classifySchemaNode", () => {
     expect(objectProperties(node.schema, ROOT).map(([key]) => key)).toEqual([
       "debounce_seconds",
       "judgment",
+      "threshold",
     ]);
   });
 
-  it("classifies a discriminated union behind a nullable alias", () => {
+  it("keeps the reference hint on a nullable judgment alias", () => {
     const node = classifySchemaNode(
       ROOT.$defs!.ParticipationConfig.properties!.judgment,
       ROOT,
     );
-    expect(node.kind).toBe("union");
+    expect(node.kind).toBe("string");
     expect(node.nullable).toBe(true);
+    expect(node.hint.reference).toBe("judgment_or_disabled");
+  });
+
+  it("classifies a discriminated union as the registry's map value", () => {
+    const map = classifySchemaNode(ROOT.properties!.judgments, ROOT);
+    expect(map.kind).toBe("map");
+    const node = classifySchemaNode(map.values!, ROOT);
+    expect(node.kind).toBe("union");
+    expect(node.nullable).toBe(false);
     expect(node.discriminator).toBe("provider");
     expect(node.variants.map((variant) => variant.label)).toEqual([
       "LLM",

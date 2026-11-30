@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from mindroom.config.judgment_resolution import participation_judgment
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.judgment.evaluator import create_judgment_evaluator
 from mindroom.judgment.state import JudgmentMessage, fit_judgment_request
@@ -24,15 +25,16 @@ def create_participation_decider(
     agent_name: str,
 ) -> ParticipationDecider | None:
     """Map the common yes/no/abstain outcome to the participation lifecycle."""
-    settings = participation.judgment
-    if settings is None:
+    backend = participation_judgment(config, participation)
+    if backend is None:
         return None
     evaluate = create_judgment_evaluator(
-        settings,
+        backend,
         config,
         runtime_paths,
         owner=f"{runtime_paths.storage_root}:{agent_name}",
         question_id=PARTICIPATION_QUESTION.id,
+        threshold=participation.threshold,
     )
     if evaluate is None:
         return None
@@ -58,7 +60,7 @@ def create_participation_decider(
             return request.incomplete_reason or result.failure or "abstained"
         return ParticipationDecision(
             action="respond" if result.decision else "stay_silent",
-            reason=f"judgment_backend={settings.provider};decision={result.decision}",
+            reason=f"judgment_backend={backend.provider};decision={result.decision}",
         )
 
     return decide

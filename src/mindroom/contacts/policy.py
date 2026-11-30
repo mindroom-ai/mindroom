@@ -14,6 +14,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
+from mindroom.config.judgment_resolution import contacts_judgment
 from mindroom.contacts.parties import party_name, party_reference
 from mindroom.hooks import EVENT_CONTACT_BEFORE_SEND, ContactBeforeSendContext, emit_policy
 from mindroom.judgment.evaluator import create_judgment_evaluator
@@ -123,12 +124,14 @@ async def check_contact_message(
         if not final_text.strip():
             return ContactVerdict("deny", text, _HOOK_LEFT_IT_EMPTY)
     contacts = config.agents[sender.id].contacts
-    if contacts is not None and contacts.judgment is not None:
+    judge = contacts_judgment(config, sender.id)
+    if contacts is not None and judge is not None:
         refusal = await _judge_refusal(
             context,
             record,
             side,
-            contacts.judgment,
+            judge,
+            threshold=contacts.threshold,
             room_id=room_id,
             thread_id=thread_id,
             rules=rules or NO_CONTACT_RULES,
@@ -214,6 +217,7 @@ async def _judge_refusal(
     side: SideName,
     judge: JudgmentConfig,
     *,
+    threshold: float,
     room_id: str,
     thread_id: str | None,
     rules: str,
@@ -232,6 +236,7 @@ async def _judge_refusal(
         runtime_paths,
         owner=f"{runtime_paths.storage_root}:{sender.id}",
         question_id=question.id,
+        threshold=threshold,
     )
     if evaluate is None:
         return "deny", _UNCHECKED

@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 from mindroom.agent_descriptions import describe_agent
 from mindroom.agent_loop.helper import complete_prompt
+from mindroom.config.judgment_resolution import router_judgment
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.helper_usage import record_system_usage
@@ -54,7 +55,7 @@ async def suggest_responder(
     fit), or None if routing fails.
     """
     try:
-        if config.router.judgment is not None:
+        if router_judgment(config) is not None:
             selection = await judge_responder(message, available_entity_names, config, runtime_paths, thread_context)
             if selection is not None:
                 return selection

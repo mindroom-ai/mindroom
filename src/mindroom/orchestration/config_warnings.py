@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from mindroom.config.judgment import DEFAULT_JUDGMENT
+from mindroom.config.judgment_resolution import cold_cache_cheap_model_issue
 from mindroom.logging_config import get_logger
 from mindroom.orchestration.rooms import warn_about_foreign_homeserver_authorities
 from mindroom.script_runs.manager import script_execution_uses_worker
@@ -27,6 +29,8 @@ def warn_about_config_risks(config: Config, runtime_paths: RuntimePaths) -> None
     """Log every risky-but-allowed choice in one loaded config."""
     warn_about_foreign_homeserver_authorities(config, runtime_paths)
     _warn_about_unconfined_primary_tools_next_to_worker_code_tools(config, runtime_paths)
+    _warn_about_contacts_without_judgment(config)
+    _warn_about_inherited_cold_cache_skips(config)
     if "accept_invites" in config.router.model_fields_set:
         logger.warning("router.accept_invites is deprecated and ignored: the MindRoom owner account accepts no invites")
 
@@ -76,3 +80,32 @@ def _warn_about_unconfined_primary_tools_next_to_worker_code_tools(config: Confi
                 worker_code_tools=worker_code_tools,
                 unconfined_primary_tools=unconfined_primary_tools,
             )
+
+
+def _warn_about_contacts_without_judgment(config: Config) -> None:
+    if DEFAULT_JUDGMENT in config.judgments:
+        return
+    for agent_name, agent in config.agents.items():
+        contacts = agent.contacts
+        if contacts is not None and contacts.rules and contacts.judgment is None:
+            logger.warning(
+                "Agent configures contact rules, but no automatic judgment checks outgoing contact messages; "
+                "set judgment: disabled to silence this warning if intentional",
+                agent=agent_name,
+            )
+
+
+def _warn_about_inherited_cold_cache_skips(config: Config) -> None:
+    defaults = config.defaults
+    if defaults.cold_cache is None or not defaults.cold_cache.enabled:
+        return
+    if defaults.cheap_model is None and all(agent.cheap_model is None for agent in config.agents.values()):
+        logger.warning("defaults.cold_cache is inactive without a cheap_model")
+        return
+    for agent_name, agent in config.agents.items():
+        if agent.cold_cache is not None:
+            continue
+        # Include a defaults.cheap_model that matches the reply model, which resolution.cheap_model filters out.
+        cheap = agent.cheap_model or defaults.cheap_model
+        if cheap is not None and (issue := cold_cache_cheap_model_issue(config, agent_name, cheap)) is not None:
+            logger.warning("Agent cannot use inherited defaults.cold_cache", agent=agent_name, reason=issue)

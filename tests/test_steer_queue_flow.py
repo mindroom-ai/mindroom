@@ -136,7 +136,8 @@ async def _flow(
     agent.thread_mode = "room"
     if judge:
         turn.bot.config.models["judge"] = ModelConfig(provider="openai", id="judge")
-        agent.mid_turn = MidTurnConfig(judgment=LLMJudgmentConfig(provider="llm", model="judge"))
+        turn.bot.config.judgments["judge"] = LLMJudgmentConfig(provider="llm", model="judge")
+        agent.mid_turn = MidTurnConfig(judgment="judge")
     return turn
 
 

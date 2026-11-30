@@ -13,7 +13,11 @@ from typing import TYPE_CHECKING, Literal
 from mindroom.agent_policy import PolicyInputs, ResolvedAgentPolicy, resolve_agent_policy
 from mindroom.config.authored_overrides import apply_authored_overrides
 from mindroom.config.automations import Automation, ExplorationAutomation
-from mindroom.config.models import CompactionConfig, CompactionOverrideConfig, EffectiveToolConfig
+from mindroom.config.models import (
+    CompactionConfig,
+    CompactionOverrideConfig,
+    EffectiveToolConfig,
+)
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.history.types import HistoryPolicy, ResolvedHistorySettings
 from mindroom.tool_system.worker_routing import unsupported_shared_only_integration_names

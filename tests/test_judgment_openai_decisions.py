@@ -328,9 +328,15 @@ async def test_malformed_choices_fail_closed(answer: dict[str, Any]) -> None:
 async def test_evaluators_use_the_shared_openai_credential(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The backend authenticates with the OpenAI key MindRoom models use and is skipped without one."""
     paths = test_runtime_paths(tmp_path)
-    settings = OpenAIDecisionsJudgmentConfig(provider="openai_decisions", threshold=0.7, timeout_seconds=2)
-    assert create_judgment_evaluator(settings, Config(), paths, owner="agent", question_id="simple_task") is None
-    assert create_choice_evaluator(settings, Config(), paths, owner="router", question_id="responder") is None
+    settings = OpenAIDecisionsJudgmentConfig(provider="openai_decisions", timeout_seconds=2)
+    assert (
+        create_judgment_evaluator(settings, Config(), paths, owner="agent", question_id="simple_task", threshold=0.8)
+        is None
+    )
+    assert (
+        create_choice_evaluator(settings, Config(), paths, owner="router", question_id="responder", threshold=0.8)
+        is None
+    )
 
     get_runtime_shared_credentials_manager(paths).save_credentials("openai", {"api_key": "stored-openai-key"})
     calls: list[tuple[str, str]] = []
@@ -341,8 +347,15 @@ async def test_evaluators_use_the_shared_openai_credential(tmp_path: Path, monke
         return json.dumps(next(bodies)).encode()
 
     install_judgment_post(monkeypatch, post)
-    evaluate = create_judgment_evaluator(settings, Config(), paths, owner="agent", question_id="simple_task")
-    choose = create_choice_evaluator(settings, Config(), paths, owner="router", question_id="responder")
+    evaluate = create_judgment_evaluator(
+        settings,
+        Config(),
+        paths,
+        owner="agent",
+        question_id="simple_task",
+        threshold=0.7,
+    )
+    choose = create_choice_evaluator(settings, Config(), paths, owner="router", question_id="responder", threshold=0.7)
     assert evaluate is not None
     assert choose is not None
 
@@ -362,7 +375,10 @@ async def test_named_credentials_service_replaces_the_openai_credential(
     credentials = get_runtime_shared_credentials_manager(paths)
     credentials.save_credentials("openai", {"api_key": "proxy-key"})
     settings = OpenAIDecisionsJudgmentConfig(provider="openai_decisions", credentials_service="openai_direct")
-    assert create_judgment_evaluator(settings, Config(), paths, owner="agent", question_id="simple_task") is None
+    assert (
+        create_judgment_evaluator(settings, Config(), paths, owner="agent", question_id="simple_task", threshold=0.8)
+        is None
+    )
 
     credentials.save_credentials("openai_direct", {"api_key": "direct-key"})
     calls: list[str] = []
@@ -373,7 +389,14 @@ async def test_named_credentials_service_replaces_the_openai_credential(
         return response
 
     install_judgment_post(monkeypatch, post)
-    evaluate = create_judgment_evaluator(settings, Config(), paths, owner="agent", question_id="simple_task")
+    evaluate = create_judgment_evaluator(
+        settings,
+        Config(),
+        paths,
+        owner="agent",
+        question_id="simple_task",
+        threshold=0.8,
+    )
     assert evaluate is not None
     assert (await evaluate(_request())).decision is True
     assert calls == ["direct-key"]
@@ -446,6 +469,7 @@ async def test_batch_evaluator_logs_a_count_not_every_probability(
         owner="root:rerank",
         capacity=JudgmentCapacity(max_concurrent=1, max_per_owner=1),
         summary_question_id="knowledge_rerank",
+        threshold=0.3,
     )
     assert batch is not None
     with capture_logs() as logs:
@@ -454,6 +478,7 @@ async def test_batch_evaluator_logs_a_count_not_every_probability(
     assert result.decision == (0.25, None, 0.75)
     [logged] = [entry for entry in logs if entry["event"] == "Judgment evaluated"]
     assert logged["decision"] == {"probabilities": 3, "refused": 1}
+    assert logged["threshold"] == 0.3
 
 
 async def test_batch_evaluator_uses_its_own_capacity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -468,6 +493,7 @@ async def test_batch_evaluator_uses_its_own_capacity(tmp_path: Path, monkeypatch
         owner="root:rerank",
         capacity=capacity,
         summary_question_id="knowledge_rerank",
+        threshold=0.3,
     )
     assert create_batch() is None
 

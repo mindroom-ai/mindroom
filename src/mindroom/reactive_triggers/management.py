@@ -170,13 +170,25 @@ def delete_trigger_sync(
     *,
     actor_user_id: str,
     authorize_reactive: Callable[[ReactiveTriggerRecord], None],
+    authorize_unreadable_owner: Callable[[str], None] | None = None,
 ) -> None:
-    """Delete a webhook or reactive trigger across both stores."""
-    loaded = _load_trigger_for_mutation(runtime_paths, trigger_id, authorize_reactive)
-    if isinstance(loaded, ExternalTriggerStore):
-        loaded.delete_record(trigger_id, actor_user_id=actor_user_id, config=config)
-        return
+    """Delete a webhook or reactive trigger; callers may opt into owner-only metadata for unreadable rows."""
+    match _get_trigger_with_store(runtime_paths, trigger_id):
+        case (ExternalTriggerStore() as external_store, _):
+            external_store.delete_record(trigger_id, actor_user_id=actor_user_id, config=config)
+            return
+        case (ReactiveTriggerStore() as reactive_store, ReactiveTriggerRecord() as record):
+            authorize_reactive(record)
+            rule_uid = record.rule_uid
+        case None:
+            if authorize_unreadable_owner is None:
+                raise _not_found(trigger_id)
+            reactive_store = ReactiveTriggerStore(runtime_paths)
+            identity = reactive_store.get_trigger_row_identity(trigger_id)
+            if identity is None:
+                raise _not_found(trigger_id)
+            rule_uid, owner_user_id = identity
+            authorize_unreadable_owner(owner_user_id)
 
-    reactive_store, record = loaded
-    if not reactive_store.delete_trigger(trigger_id, expected_rule_uid=record.rule_uid):
+    if not reactive_store.delete_trigger(trigger_id, expected_rule_uid=rule_uid):
         raise _not_found(trigger_id)

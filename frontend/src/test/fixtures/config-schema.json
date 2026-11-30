@@ -98,7 +98,7 @@
             }
           ],
           "default": null,
-          "description": "Opt-in adaptive participation in existing multi-human threads across all rooms"
+          "description": "Adaptive participation in existing multi-human threads across all rooms; inherits defaults.participation, or set enabled: false to opt out"
         },
         "listen": {
           "anyOf": [
@@ -134,7 +134,7 @@
             }
           ],
           "default": null,
-          "description": "Opt-in judgments for messages queued during this agent's response across all rooms"
+          "description": "Judgments for messages queued during this agent's response across all rooms; inherits defaults.mid_turn, or set enabled: false to opt out"
         },
         "cold_cache": {
           "anyOf": [
@@ -146,7 +146,7 @@
             }
           ],
           "default": null,
-          "description": "Opt-in switch of an idle thread to cheap_model for the rest of the thread"
+          "description": "Switch an idle thread to cheap_model for the rest of the thread; inherits defaults.cold_cache, or set enabled: false to opt out"
         },
         "room_activity": {
           "anyOf": [
@@ -1331,6 +1331,12 @@
       "additionalProperties": false,
       "description": "Let a judge move a thread to the agent's cheap model once its prompt cache went cold.",
       "properties": {
+        "enabled": {
+          "default": true,
+          "description": "Whether to consider switching cold threads to the cheap model",
+          "title": "Enabled",
+          "type": "boolean"
+        },
         "idle_seconds": {
           "anyOf": [
             {
@@ -1343,19 +1349,37 @@
           ],
           "default": null,
           "description": "Idle seconds before a thread counts as cold; unset uses the route's cache lifetime, or 3600 without one",
-          "title": "Idle Seconds"
+          "title": "Idle Seconds",
+          "x-mindroom": {
+            "explicit_null": true
+          }
         },
         "judgment": {
           "anyOf": [
             {
-              "$ref": "#/$defs/JudgmentConfig"
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
             },
             {
               "type": "null"
             }
           ],
           "default": null,
-          "description": "LLM model alias, TypeSafe, or OpenAI Decisions backend; unset asks the cheap model itself"
+          "description": "Judgment alias. Omit on an agent to inherit defaults.cold_cache.judgment if defined, or judgments.default otherwise. Explicit null clears the inherited alias and uses judgments.default. Use the agent's cheap model if no backend resolves or the alias is 'disabled'.",
+          "title": "Judgment",
+          "x-mindroom": {
+            "explicit_null": true,
+            "reference": "judgment_or_disabled"
+          }
+        },
+        "threshold": {
+          "default": 0.8,
+          "description": "Minimum probability to switch to the cheap model (ignored by LLM judgments)",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Threshold",
+          "type": "number"
         }
       },
       "title": "ColdCacheConfig",
@@ -1616,14 +1640,28 @@
         "judgment": {
           "anyOf": [
             {
-              "$ref": "#/$defs/JudgmentConfig"
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
             },
             {
               "type": "null"
             }
           ],
           "default": null,
-          "description": "Judgment backend that checks each message against the rules; unset runs no judge"
+          "description": "Judgment alias for checking messages against the rules; unset inherits judgments.default",
+          "title": "Judgment",
+          "x-mindroom": {
+            "reference": "judgment_or_disabled"
+          }
+        },
+        "threshold": {
+          "default": 0.8,
+          "description": "Minimum probability that a message passes the rules (ignored by LLM judgments)",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Threshold",
+          "type": "number"
         },
         "remote_agents": {
           "default": [],
@@ -1745,6 +1783,42 @@
           "description": "Default knowledge graph edits setting",
           "title": "Knowledge Graph Edits",
           "type": "boolean"
+        },
+        "participation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ParticipationConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Default adaptive participation settings for all agents"
+        },
+        "mid_turn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MidTurnConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Default judgments for messages queued during any agent response"
+        },
+        "cold_cache": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ColdCacheConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Default cold-cache switches for agents with a compatible cheap model"
         },
         "cheap_model": {
           "anyOf": [
@@ -4302,9 +4376,38 @@
       "additionalProperties": false,
       "description": "Choose whether an agent's active turn may finish before handling queued messages.",
       "properties": {
+        "enabled": {
+          "default": true,
+          "description": "Whether to judge queued messages during an active response",
+          "title": "Enabled",
+          "type": "boolean"
+        },
         "judgment": {
-          "$ref": "#/$defs/JudgmentConfig",
-          "description": "LLM model alias, TypeSafe, or OpenAI Decisions backend that makes the decision"
+          "anyOf": [
+            {
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Judgment alias. Omit on an agent to inherit defaults.mid_turn.judgment if defined, or judgments.default otherwise. Explicit null clears the inherited alias and uses judgments.default. A configured backend is required when enabled; 'disabled' is not accepted.",
+          "title": "Judgment",
+          "x-mindroom": {
+            "explicit_null": true,
+            "reference": "judgment"
+          }
+        },
+        "threshold": {
+          "default": 0.8,
+          "description": "Minimum probability of deferring a queued message (ignored by LLM judgments)",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Threshold",
+          "type": "number"
         },
         "instructions": {
           "default": "",
@@ -4312,6 +4415,7 @@
           "title": "Instructions",
           "type": "string",
           "x-mindroom": {
+            "explicit_empty": true,
             "multiline": true
           }
         },
@@ -4329,12 +4433,12 @@
           ],
           "default": null,
           "description": "Reaction such as \ud83d\udc40 added when a queued message can wait; the message remains queued",
-          "title": "Defer Reaction"
+          "title": "Defer Reaction",
+          "x-mindroom": {
+            "explicit_null": true
+          }
         }
       },
-      "required": [
-        "judgment"
-      ],
       "title": "MidTurnConfig",
       "type": "object"
     },
@@ -4586,14 +4690,6 @@
       "additionalProperties": false,
       "description": "Use OpenAI Decisions API probabilities.",
       "properties": {
-        "threshold": {
-          "default": 0.8,
-          "description": "Minimum probability required to accept an answer",
-          "maximum": 1.0,
-          "minimum": 0.0,
-          "title": "Threshold",
-          "type": "number"
-        },
         "timeout_seconds": {
           "default": 1.5,
           "description": "Seconds to wait for the judgment before falling back",
@@ -4632,6 +4728,12 @@
       "additionalProperties": false,
       "description": "Pause and judgment settings for an agent's existing threads in any room.",
       "properties": {
+        "enabled": {
+          "default": true,
+          "description": "Whether to decide when to join existing multi-human threads",
+          "title": "Enabled",
+          "type": "boolean"
+        },
         "debounce_seconds": {
           "default": 3.0,
           "description": "Quiet window in seconds for eligible text before deciding whether to participate",
@@ -4646,6 +4748,7 @@
           "title": "Instructions",
           "type": "string",
           "x-mindroom": {
+            "explicit_empty": true,
             "multiline": true
           }
         },
@@ -4663,19 +4766,37 @@
           ],
           "default": null,
           "description": "Reaction such as \ud83d\udc4d added to a deliberately declined message; unset keeps declines invisible",
-          "title": "Decline Reaction"
+          "title": "Decline Reaction",
+          "x-mindroom": {
+            "explicit_null": true
+          }
         },
         "judgment": {
           "anyOf": [
             {
-              "$ref": "#/$defs/JudgmentConfig"
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
             },
             {
               "type": "null"
             }
           ],
           "default": null,
-          "description": "Separate judgment backend for the decision; unset uses the agent's reply model"
+          "description": "Judgment alias. Omit on an agent to inherit defaults.participation.judgment if defined, or judgments.default otherwise. Explicit null clears the inherited alias and uses judgments.default. Use the agent's reply model if no backend resolves or the alias is 'disabled'.",
+          "title": "Judgment",
+          "x-mindroom": {
+            "explicit_null": true,
+            "reference": "judgment_or_disabled"
+          }
+        },
+        "threshold": {
+          "default": 0.5,
+          "description": "Minimum probability to participate (probability backends only; ignored by LLM judgments)",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Threshold",
+          "type": "number"
         }
       },
       "title": "ParticipationConfig",
@@ -5448,14 +5569,28 @@
         "judgment": {
           "anyOf": [
             {
-              "$ref": "#/$defs/JudgmentConfig"
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
             },
             {
               "type": "null"
             }
           ],
           "default": null,
-          "description": "Optional System One, OpenAI Decisions, or tool-free LLM judgment for responder and team-mode selection"
+          "description": "Judgment alias for responder and team-mode selection; unset inherits judgments.default",
+          "title": "Judgment",
+          "x-mindroom": {
+            "reference": "judgment_or_disabled"
+          }
+        },
+        "threshold": {
+          "default": 0.65,
+          "description": "Minimum probability to accept the routing judgment (ignored by LLM judgments)",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Threshold",
+          "type": "number"
         },
         "accept_invites": {
           "anyOf": [
@@ -6238,14 +6373,6 @@
       "additionalProperties": false,
       "description": "Use System One probabilities.",
       "properties": {
-        "threshold": {
-          "default": 0.8,
-          "description": "Minimum probability required to accept an answer",
-          "maximum": 1.0,
-          "minimum": 0.0,
-          "title": "Threshold",
-          "type": "number"
-        },
         "timeout_seconds": {
           "default": 1.5,
           "description": "Seconds to wait for the judgment before falling back",
@@ -6552,14 +6679,6 @@
       "additionalProperties": false,
       "description": "OpenAI Decisions as the reranker: one probability per candidate, and recall keeps those at its threshold.",
       "properties": {
-        "threshold": {
-          "default": 0.3,
-          "description": "Minimum probability, from 0 to 1, of a memory recalled without being asked for; 0.3 is the value the recall benchmark picked",
-          "maximum": 1.0,
-          "minimum": 0.0,
-          "title": "Threshold",
-          "type": "number"
-        },
         "timeout_seconds": {
           "default": 1.5,
           "description": "Seconds to wait for the judgment before falling back",
@@ -6586,6 +6705,14 @@
           "default": null,
           "description": "Credential service holding the OpenAI API key; defaults to the OpenAI provider credential, which may hold a proxy key that api.openai.com rejects",
           "title": "Credentials Service"
+        },
+        "threshold": {
+          "default": 0.3,
+          "description": "Minimum probability, from 0 to 1, of a memory recalled without being asked for; 0.3 is the value the recall benchmark picked",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Threshold",
+          "type": "number"
         }
       },
       "required": [
@@ -6598,14 +6725,6 @@
       "additionalProperties": false,
       "description": "System One as the reranker: one probability per candidate, and recall keeps those at its threshold.",
       "properties": {
-        "threshold": {
-          "default": 0.3,
-          "description": "Minimum probability, from 0 to 1, of a memory recalled without being asked for; 0.3 is the value the recall benchmark picked",
-          "maximum": 1.0,
-          "minimum": 0.0,
-          "title": "Threshold",
-          "type": "number"
-        },
         "timeout_seconds": {
           "default": 1.5,
           "description": "Seconds to wait for the judgment before falling back",
@@ -6619,6 +6738,14 @@
           "description": "Judge with System One; requires TYPESAFE_API_KEY",
           "title": "Provider",
           "type": "string"
+        },
+        "threshold": {
+          "default": 0.3,
+          "description": "Minimum probability, from 0 to 1, of a memory recalled without being asked for; 0.3 is the value the recall benchmark picked",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Threshold",
+          "type": "number"
         }
       },
       "required": [
@@ -6780,6 +6907,9 @@
         "max_consecutive_agent_replies": 50,
         "knowledge_graph": false,
         "knowledge_graph_edits": true,
+        "participation": null,
+        "mid_turn": null,
+        "cold_cache": null,
         "cheap_model": null,
         "compaction": {
           "enabled": true,
@@ -6980,11 +7110,24 @@
       },
       "description": "Invites to a room by email through the email_invite tool"
     },
+    "judgments": {
+      "additionalProperties": {
+        "$ref": "#/$defs/JudgmentConfig"
+      },
+      "default": {},
+      "description": "Named judgment backends (optional 'default' is inherited by active judgment sites)",
+      "title": "Judgments",
+      "type": "object",
+      "x-mindroom": {
+        "key_placeholder": "default"
+      }
+    },
     "router": {
       "$ref": "#/$defs/RouterConfig",
       "default": {
         "model": "default",
         "judgment": null,
+        "threshold": 0.65,
         "accept_invites": null,
         "access": null
       },
