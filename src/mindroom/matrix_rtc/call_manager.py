@@ -91,6 +91,7 @@ from mindroom.response_admission import (
 )
 from mindroom.room_model_policy import (
     active_lock_policy,
+    effective_room_policy,
     intersect_policies,
     policy_allows_speech_service,
     policy_is_subset_of,
@@ -605,7 +606,7 @@ class CallManager:
         return resolve_room_model_policy(self._config, self._runtime_paths, room_id)
 
     def _call_policy(self, room_id: str, logical: _LogicalCallState) -> RoomModelPolicy | None:
-        return intersect_policies(logical.model_policy, self._room_policy(room_id))
+        return effective_room_policy(self._config, self._runtime_paths, room_id, current_policy=logical.model_policy)
 
     async def on_room_model_lock_changed(self, room_id: str) -> None:
         """Revoke disallowed calls once the call room or its origin's new policy is cached."""
@@ -1782,7 +1783,12 @@ class CallManager:
         # The origin reader itself requires the agent to be joined there. A lock may predate our sync.
         if origin.room_id in self._client.rooms and origin.room_id != room_id:
             await refresh_allowed_models(self._client, self._runtime_paths, origin.room_id)
-        call_policy = intersect_policies(active_lock_policy(), self._room_policy(room_id))
+        call_policy = effective_room_policy(
+            self._config,
+            self._runtime_paths,
+            room_id,
+            current_policy=active_lock_policy(),
+        )
         if (call_policy is not None and call_policy.is_fail_closed) or not policy_is_subset_of(
             call_policy,
             self._room_policy(origin.room_id),
@@ -1822,7 +1828,7 @@ class CallManager:
         if (live := self._live_transcripts.get(room_id)) is not None and live[1] is transcript:
             del self._live_transcripts[room_id]
         duration_seconds = transcript.elapsed_seconds()
-        source_policy = intersect_policies(source_policy, self._room_policy(room_id))
+        source_policy = effective_room_policy(self._config, self._runtime_paths, room_id, current_policy=source_policy)
         with (
             room_model_policy_scope(source_policy),
             call_helper_usage(agent.execution_identity, config=self._config, runtime_paths=self._runtime_paths),
@@ -1880,13 +1886,13 @@ class CallManager:
                         agent=self._agent_name,
                     )
                     return
-                source = intersect_policies(source_policy, self._room_policy(room_id))
+                source = effective_room_policy(self._config, self._runtime_paths, room_id, current_policy=source_policy)
                 if source is not None:
                     if source.is_fail_closed:
                         return
                     await refresh_allowed_models(self._client, self._runtime_paths, origin.room_id)
                     destination = self._room_policy(origin.room_id)
-                    source = intersect_policies(source, self._room_policy(room_id))
+                    source = effective_room_policy(self._config, self._runtime_paths, room_id, current_policy=source)
                     if (
                         destination is None
                         or destination.is_fail_closed

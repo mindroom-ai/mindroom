@@ -197,11 +197,13 @@ async def test_unverified_matrix_lock_requires_explicit_change(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["!model list", "!room_model"])
 async def test_unlocked_model_command_still_runs_message_received_hook(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    command: str,
 ) -> None:
-    """Only room lock controls bypass hooks; an ordinary thread model command still runs them."""
+    """In an unlocked room, even the room lock controls can be suppressed by a hook."""
     bot = _fork_bot(tmp_path)
     bot.config.agents["code"].access = ResponderAccessConfig(users=[USER])
     room = _matrix_room(ROOM, bot.matrix_id.full_id, user_ids=(bot.matrix_id.full_id, USER))
@@ -209,7 +211,7 @@ async def test_unlocked_model_command_still_runs_message_received_hook(
     hooks = AsyncMock(return_value=True)
     monkeypatch.setattr(bot._turn_dispatcher.deps.ingress_hook_runner, "emit_message_received_hooks", hooks)
 
-    event = _conversation_event(bot, "$model", "!model list")
+    event = _conversation_event(bot, "$model", command)
     await dispatch_test_turn(bot._turn_dispatcher, room, event, USER)
 
     hooks.assert_awaited_once()

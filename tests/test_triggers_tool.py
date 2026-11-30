@@ -36,12 +36,16 @@ from mindroom.config.triggers import (
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.custom_tools.triggers import TriggersTools
 from mindroom.event_journal import ConversationCursor
+from mindroom.judgment.answers import JudgmentResult
+from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
 from mindroom.reactive_triggers.models import RoomCursor, TriggerEvent
+from mindroom.reactive_triggers.service import ReactiveTriggerService
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.reactive_triggers.triage import TriageOutcome
 from mindroom.requester_identity import runtime_matrix_domain
+from mindroom.room_settings import ALLOWED_MODELS
 from mindroom.thread_tags import ThreadTagRecord, ThreadTagsError, ThreadTagsState
 from mindroom.tool_system.catalog import builtin_tool_registry, get_tool_by_name
 from mindroom.tool_system.plugins import candidate_tool_registry
@@ -150,6 +154,7 @@ def _room_state_client(
     *,
     user_id: str = "@mindroom_watcher:mindroom.chat",
     room_members: dict[str, list[str]] | None = None,
+    room_locks: dict[str, list[str]] | None = None,
 ) -> SimpleNamespace:
     members_map = room_members or {}
     rooms = {
@@ -173,10 +178,17 @@ def _room_state_client(
         ]
         return nio.RoomGetStateResponse(events=events, room_id=room_id)
 
+    def room_get_state_event(room_id: str, event_type: str, state_key: str) -> object:
+        models = room_locks.get(room_id) if room_locks is not None else None
+        if (event_type, state_key) == (ROOM_SETTINGS_EVENT_TYPE, ALLOWED_MODELS.key) and models is not None:
+            return nio.RoomGetStateEventResponse({"value": models}, event_type, state_key, room_id)
+        return nio.RoomGetStateEventError("Absent", "M_NOT_FOUND", room_id=room_id)
+
     return SimpleNamespace(
         user_id=user_id,
         rooms=rooms,
         room_get_state=AsyncMock(side_effect=room_get_state),
+        room_get_state_event=AsyncMock(side_effect=room_get_state_event),
     )
 
 
@@ -760,6 +772,65 @@ async def test_unified_list_disable_delete_and_rotate(tmp_path: Path) -> None:
         assert _payload(await tool.triggers_write(action="delete", trigger_id="reactive-1"))["status"] == "ok"
         assert _payload(await tool.triggers_write(action="delete", trigger_id="direct-1"))["status"] == "ok"
         assert _payload(await tool.triggers_read(action="list"))["triggers"] == []
+
+
+@pytest.mark.asyncio
+async def test_stored_trigger_payloads_redact_locked_authoring_rooms(tmp_path: Path) -> None:
+    """A live lock hides stored text even when the requester can manage the trigger."""
+    _record_rooms(tmp_path)
+    owner, admin = "@owner:example.org", "@admin:example.org"
+    lobby, editor = "!lobby:example.org", "!other-room:example.org"
+    config = _config(admin_users=[admin])
+    room_locks: dict[str, list[str]] = {}
+    client = _room_state_client(room_members={lobby: [owner, admin], editor: [owner, admin]}, room_locks=room_locks)
+    lobby_context = _context(tmp_path, config=config, client=client)
+    tool = TriggersTools()
+    with tool_runtime_context(lobby_context):
+        created = _payload(await tool.triggers_write(action="watch_room", trigger_id="reactive", prompt="Follow up"))
+        assert created["status"] == "ok", created
+
+    with tool_runtime_context(_context(tmp_path, room_id=editor, agent_name="other", config=config, client=client)):
+        edited = _payload(
+            await tool.triggers_write(
+                action="update",
+                trigger_id="reactive",
+                prompt="Private prompt",
+                description="Private description",
+                triage_instructions="Private criteria",
+            ),
+        )
+        assert edited["status"] == "ok", edited
+        direct = _payload(
+            await tool.triggers_write(
+                action="create",
+                trigger_id="direct",
+                public_key=_PUBLIC_KEY,
+                description="Private webhook",
+            ),
+        )
+        assert direct["status"] == "ok", direct
+
+    masked = {
+        kind: {"trigger_id": kind, "trigger_kind": kind, "enabled": True, "redacted": True}
+        for kind in ("direct", "reactive")
+    }
+    with tool_runtime_context(lobby_context):
+        before = await tool.triggers_read(action="list")
+        for text in ("Private prompt", "Private description", "Private criteria", "Private webhook"):
+            assert text in before
+        # Recheck the homeserver despite the freshly observed unlocked state.
+        room_locks[editor] = ["fast"]
+        listed = _payload(await tool.triggers_read(action="list"))
+        assert {row["trigger_id"]: row for row in listed["triggers"]} == masked
+        updated = _payload(await tool.triggers_write(action="update", trigger_id="reactive", cooldown_seconds=60))
+        assert (updated["status"], updated["trigger"]) == ("ok", masked["reactive"])
+
+    with tool_runtime_context(_context(tmp_path, requester_id=admin, config=config, client=client)):
+        listed = _payload(await tool.triggers_read(action="list"))
+        assert {row["trigger_id"]: row for row in listed["triggers"]} == masked
+        for trigger_id, row in masked.items():
+            disabled = _payload(await tool.triggers_write(action="set_enabled", trigger_id=trigger_id, enabled=False))
+            assert (disabled["status"], disabled["trigger"]) == ("ok", {**row, "enabled": False})
 
 
 @pytest.mark.asyncio
@@ -1792,6 +1863,149 @@ async def test_history_pagination_owner_isolation_admin_visibility_and_truncatio
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("requester", ["@owner:example.org", "@admin:example.org"])
+async def test_history_checks_watched_room_model_lock_for_owner_and_admin(tmp_path: Path, requester: str) -> None:
+    """Source membership and trigger ownership do not override a live cross-room model lock."""
+    _record_rooms(tmp_path)
+    lobby, watched = "!lobby:example.org", "!other-room:example.org"
+    config = _config(admin_users=["@admin:example.org"])
+    room_locks: dict[str, list[str]] = {}
+    client = _room_state_client(room_members={lobby: [requester], watched: [requester]}, room_locks=room_locks)
+    context = _context(tmp_path, requester_id=requester, config=config, client=client)
+    tool, store = TriggersTools(), ReactiveTriggerStore(context.runtime_paths)
+    with tool_runtime_context(context):
+        created = _payload(
+            await tool.triggers_write(
+                action="watch_room",
+                trigger_id="cross-room",
+                room_id=watched,
+                prompt="Watch for an update",
+            ),
+        )
+        assert created["status"] == "ok", created
+
+        event = TriggerEvent(
+            source_type="room_message",
+            source_id=watched,
+            kind="room.message",
+            event_id="$private",
+            timestamp=time.time(),
+            room_id=watched,
+            text="confidential update",
+        )
+        assert store.enqueue_firing("cross-room", event.event_id, event)
+        history = _payload(await tool.triggers_read(action="history"))
+        assert history["firings"][0]["event"]["text"] == event.text
+
+        # There is still a fresh unlocked local copy; history must verify the foreign room on the homeserver.
+        room_locks[watched] = ["fast"]
+        history = _payload(await tool.triggers_read(action="history"))
+        if requester == "@admin:example.org":
+            _assert_redacted(history["firings"][0], "$private", "confidential update")
+        else:
+            assert history["firings"] == []
+
+
+@pytest.mark.asyncio
+async def test_external_subscription_triage_and_delivery_use_live_authoring_rooms(tmp_path: Path) -> None:
+    """A later lock covers edited instructions in real dry-run triage, unattended triage and Matrix delivery."""
+    _record_rooms(tmp_path)
+    owner = "@owner:example.org"
+    lobby, editor_room = "!lobby:example.org", "!other-room:example.org"
+    config = _config(
+        event_sources={"deployments": HmacEventSourceConfig(secret_env="EVENT_SECRET", subscribers=[owner])},  # noqa: S106
+    )
+    room_locks: dict[str, list[str]] = {}
+    client = _room_state_client(room_members={lobby: [owner], editor_room: [owner]}, room_locks=room_locks)
+    context = _context(tmp_path, config=config, client=client)
+    tool, store = TriggersTools(), ReactiveTriggerStore(context.runtime_paths)
+    with tool_runtime_context(context):
+        created = _payload(
+            await tool.triggers_write(
+                action="subscribe_event",
+                trigger_id="deploy-watch",
+                source_id="deployments",
+                kind="deploy.completed",
+                prompt="Follow up",
+                once=False,
+            ),
+        )
+        assert created["status"] == "ok", created
+    rule = store.get_trigger("deploy-watch")
+    assert rule is not None
+    assert rule.origin_room_ids == (lobby,)
+
+    instructions, prompt = "Private acceptance criteria", "Private follow-up procedure"
+    with tool_runtime_context(
+        _context(tmp_path, room_id=editor_room, agent_name="other", config=config, client=client),
+    ):
+        updated = _payload(
+            await tool.triggers_write(
+                action="update",
+                trigger_id="deploy-watch",
+                prompt=prompt,
+                triage_instructions=instructions,
+            ),
+        )
+        assert updated["status"] == "ok", updated
+    rule = store.get_trigger("deploy-watch")
+    assert rule is not None
+    assert rule.origin_room_ids == (lobby, editor_room)
+
+    bot = SimpleNamespace(agent_name="watcher", running=True, client=client)
+    service = ReactiveTriggerService(
+        runtime_paths=context.runtime_paths,
+        config_provider=lambda: config,
+        bots=lambda: {"watcher": bot},
+        memberships=context.require_agent_reply_memberships(),
+        store=store,
+    )
+    data = {"environment": "prod"}
+    event = TriggerEvent(
+        source_type="external_event",
+        source_id="deployments",
+        kind="deploy.completed",
+        event_id="deliver-1",
+        timestamp=time.time(),
+        data=data,
+    )
+    evaluator = AsyncMock(return_value=JudgmentResult(False, None, None, "gpt-6-astra", 1, 1, 1, 50))
+    with (
+        tool_runtime_context(context),
+        patch("mindroom.reactive_triggers.triage.create_judgment_evaluator", return_value=evaluator),
+    ):
+        dry_run = _payload(await tool.triggers_read(action="test", trigger_id="deploy-watch", sample_data=data))
+        assert dry_run["triage_decision"] is False
+        evaluator.assert_awaited_once()
+        assert instructions.encode() in evaluator.await_args.args[0].body
+        evaluator.reset_mock()
+
+        # Lock without a sync notification after triage has already observed the editor room unlocked.
+        room_locks[editor_room] = ["fast"]
+        assert store.enqueue_firing("deploy-watch", event.event_id, event)
+        await service.drain_due_firings_once()
+        dry_run = _payload(await tool.triggers_read(action="test", trigger_id="deploy-watch", sample_data=data))
+        assert dry_run["triage_reason"] == "room_model_lock"
+        evaluator.assert_not_awaited()
+
+    firing = store.list_firings(trigger_id="deploy-watch")[0]
+    assert (firing.status, firing.triage_reason) == ("triaged_no", "room_model_lock")
+
+    # Removing triage does not remove the origin of the still-present prompt.
+    with tool_runtime_context(context):
+        cleared = _payload(
+            await tool.triggers_write(action="update", trigger_id="deploy-watch", triage_instructions=""),
+        )
+        assert cleared["status"] == "ok", cleared
+    assert store.enqueue_firing("deploy-watch", "delivery-2", event.model_copy(update={"event_id": "delivery-2"}))
+    with patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new_callable=AsyncMock) as send:
+        await service.drain_due_firings_once()
+    send.assert_not_awaited()
+    firing = store.list_firings(trigger_id="deploy-watch")[0]
+    assert (firing.status, firing.error_message) == ("skipped", "room_model_lock")
+
+
+@pytest.mark.asyncio
 async def test_dry_run_matches_and_runs_triage_without_side_effects(tmp_path: Path) -> None:
     """Action `test` runs deterministic matching and live triage without mutating SQLite or posting to Matrix."""
     _record_rooms(tmp_path)
@@ -1856,7 +2070,7 @@ async def test_dry_run_matches_and_runs_triage_without_side_effects(tmp_path: Pa
         )
         assert hit["note"] == (
             "Dry run matched rule and triage "
-            "(does not evaluate live policy, sender permissions, cooldown, or rate limits)."
+            "(does not evaluate delivery policy, sender permissions, cooldown, or rate limits)."
         )
 
         fail_closed = _payload(await tool.triggers_read(action="test", trigger_id="test-room", text="deploy check"))
@@ -1888,7 +2102,7 @@ async def test_dry_run_matches_and_runs_triage_without_side_effects(tmp_path: Pa
         )
         assert (ext_hit["would_fire"], ext_miss["matched"]) == (True, False)
         assert ext_hit["note"] == (
-            "Dry run matched rule (does not evaluate live policy, sender permissions, cooldown, or rate limits)."
+            "Dry run matched rule (does not evaluate delivery policy, sender permissions, cooldown, or rate limits)."
         )
 
         tag_hit = _payload(

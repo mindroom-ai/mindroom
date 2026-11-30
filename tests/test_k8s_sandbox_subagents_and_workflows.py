@@ -1075,10 +1075,10 @@ def test_sandbox_runner_confines_filesystem_tool_autosave_unprefixed_and_enforce
                 assert response.status_code == 200
                 return json.loads([line for line in response.text.splitlines() if line.strip()][-1])
 
-            # A worker must not silently downgrade away explicit room scope.
-            stale = execute(protocol=14, kwargs={"path": "inside.txt"})
+            stale_version = WORKER_PROTOCOL_VERSION - 1
+            stale = execute(protocol=stale_version, kwargs={"path": "inside.txt"})
             assert stale["ok"] is False
-            assert "protocol 14" in str(stale["error"])
+            assert f"protocol {stale_version}" in str(stale["error"])
 
             # Inside mount_dir succeeds.
             ok = execute(kwargs={"path": "inside.txt"})

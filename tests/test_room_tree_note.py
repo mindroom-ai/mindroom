@@ -13,9 +13,12 @@ from aiohttp import ClientError
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
+from mindroom.config.models import ModelConfig
 from mindroom.constants import MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY
 from mindroom.hooks import EnrichmentItem
+from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.message_target import MessageTarget
+from mindroom.room_model_policy import refresh_room_model_policy, room_model_policy_scope
 from mindroom.room_tree import note as room_tree_note
 from mindroom.room_tree.note import _room_tree_note, with_room_tree
 from mindroom.tool_system.plugins import config_plugins
@@ -42,7 +45,7 @@ DESIGN_LINE = "- 'design' (!design:localhost), main room"
 PLANNING_LINE = "  - 'planning' (!planning:localhost)"
 HERE_LINE = "  - 'release-prep' (!room:localhost), you are here"
 NOTES_LINE = "    - 'notes' (!notes:localhost)"
-HIDDEN_ONE = "1 more sub-room is hidden because the person you are answering has no access to it."
+HIDDEN_ONE = "1 more sub-room is hidden."
 TARGET = EnrichmentItem(key=MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY, text="You are responding in Matrix room !room.")
 
 
@@ -59,9 +62,14 @@ def _room(room_id: str, name: str, *, children: Iterable[str] = (), room_type: s
     return room
 
 
-def _client(*rooms: nio.MatrixRoom, canonical: Iterable[tuple[str, str]] = ()) -> MagicMock:
+def _client(
+    *rooms: nio.MatrixRoom,
+    canonical: Iterable[tuple[str, str]] = (),
+    locked_rooms: Iterable[str] = (),
+) -> MagicMock:
     """Return a client in ``rooms``, where each ``(room, parent)`` of ``canonical`` names the parent canonical."""
     canonical_pairs = set(canonical)
+    locks = set(locked_rooms)
     client = MagicMock(spec=nio.AsyncClient)
     client.user_id = AGENT
     client.rooms = {room.room_id: room for room in rooms}
@@ -74,6 +82,8 @@ def _client(*rooms: nio.MatrixRoom, canonical: Iterable[tuple[str, str]] = ()) -
         if event_type == "m.space.parent" and (room_id, state_key) in canonical_pairs:
             content = {"via": ["localhost"], "canonical": True}
             return nio.RoomGetStateEventResponse(content, event_type, state_key, room_id)
+        if event_type == ROOM_SETTINGS_EVENT_TYPE and state_key == "allowed_models" and room_id in locks:
+            return nio.RoomGetStateEventResponse({"value": ["default"]}, event_type, state_key, room_id)
         return nio.RoomGetStateEventError("not found", "M_NOT_FOUND")
 
     client.room_get_state_event = AsyncMock(side_effect=state_event)
@@ -91,6 +101,7 @@ def _design_tree(
     *extra: nio.MatrixRoom,
     design_children: Iterable[str] = (),
     canonical: Iterable[tuple[str, str]] = (),
+    locked_rooms: Iterable[str] = (),
 ) -> MagicMock:
     """Return a client in `design`, which lists `release-prep` (this room) and `planning`; `notes` is under this room.
 
@@ -102,6 +113,7 @@ def _design_tree(
         _room(PLANNING, "planning"),
         _room(NOTES, "notes"),
         *extra,
+        locked_rooms=locked_rooms,
         canonical={
             (ROOM, DESIGN),
             (PLANNING, DESIGN),
@@ -156,7 +168,7 @@ async def test_a_top_room_names_only_the_sub_rooms_the_requester_can_read() -> N
         "- 'design' (!design:localhost), you are here",
         PLANNING_LINE,
         "  - 'release-prep' (!room:localhost)",
-        "1 more sub-room is hidden because the person you are answering has no access to it.",
+        "1 more sub-room is hidden.",
     )
 
 
@@ -192,7 +204,7 @@ async def test_rooms_the_requester_cannot_read_or_the_agent_is_not_in_are_only_c
         PLANNING_LINE,
         HERE_LINE,
         NOTES_LINE,
-        "2 more sub-rooms are hidden because the person you are answering has no access to them.",
+        "2 more sub-rooms are hidden.",
         "1 more sub-room is not shown.",
     )
 
@@ -205,7 +217,7 @@ async def test_a_room_above_the_requester_cannot_read_is_not_named() -> None:
     note = await _room_tree_note(client, ROOM, can_read=_readable(ROOM, PLANNING))
 
     assert note == _note(
-        "- main room, hidden because the person you are answering has no access to it",
+        "- main room, hidden",
         PLANNING_LINE,
         HERE_LINE,
         HIDDEN_ONE,
@@ -329,7 +341,10 @@ async def test_the_note_keeps_a_room_the_agent_leaves_while_it_reads() -> None:
 
 def _context(tmp_path: Path, client: MagicMock) -> ToolRuntimeContext:
     config = bind_runtime_paths(
-        Config(agents={"general": AgentConfig(display_name="General", access={"users": [ALICE]})}),
+        Config(
+            models={"default": ModelConfig(provider="openai", id="test-model")},
+            agents={"general": AgentConfig(display_name="General", access={"users": [ALICE]})},
+        ),
         test_runtime_paths(tmp_path),
     )
     runtime_paths = test_runtime_paths(tmp_path)
@@ -359,25 +374,35 @@ def _joined_members(members: dict[str, tuple[str, ...]]) -> AsyncMock:
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-async def test_a_turn_told_where_it_responds_gets_the_tree_of_rooms_the_requester_is_in(tmp_path: Path) -> None:
-    """The tree follows the room access the Matrix tools check, so it names no room the requester is not in."""
-    client = _design_tree(_room(PRIVATE, "acquisition plans"), design_children={PRIVATE})
+@pytest.mark.parametrize(
+    ("locked_rooms", "show_planning"),
+    [((), True), ((PLANNING,), False), ((ROOM, PLANNING), True)],
+    ids=["unlocked-tree", "locked-sibling-hidden", "compatible-locks"],
+)
+async def test_a_turns_tree_only_names_rooms_allowed_by_requester_and_model_policy(
+    tmp_path: Path,
+    locked_rooms: tuple[str, ...],
+    *,
+    show_planning: bool,
+) -> None:
+    """Joining a room does not let the note expose its name or ID to disallowed models."""
+    client = _design_tree(_room(PRIVATE, "acquisition plans"), design_children={PRIVATE}, locked_rooms=locked_rooms)
     client.joined_members = _joined_members(
         {DESIGN: (AGENT, ALICE), PLANNING: (AGENT, ALICE), NOTES: (AGENT, ALICE), PRIVATE: (AGENT,)},
     )
 
-    items = await with_room_tree((TARGET,), _context(tmp_path, client))
+    context = _context(tmp_path, client)
+    policy = await refresh_room_model_policy(context.config, context.runtime_paths, ROOM, client)
+    with room_model_policy_scope(policy):
+        items = await with_room_tree((TARGET,), context)
 
     assert items[0] == TARGET
     tree = items[1]
     assert (tree.key, tree.persist, tree.minimal_required, tree.cache_policy) == ("room_tree", False, True, "stable")
-    assert tree.text == _note(
-        DESIGN_LINE,
-        PLANNING_LINE,
-        HERE_LINE,
-        NOTES_LINE,
-        HIDDEN_ONE,
-    )
+    if show_planning:
+        assert tree.text == _note(DESIGN_LINE, PLANNING_LINE, HERE_LINE, NOTES_LINE, HIDDEN_ONE)
+    else:
+        assert tree.text == _note(DESIGN_LINE, HERE_LINE, NOTES_LINE, "2 more sub-rooms are hidden.")
 
 
 @pytest.mark.asyncio

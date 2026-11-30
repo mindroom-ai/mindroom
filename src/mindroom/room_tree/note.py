@@ -2,8 +2,8 @@
 
 A room tree is rooms listed under a room with `m.space.child`, each naming it back as its canonical `m.space.parent`,
 which MindRoom Chat shows as sub-rooms nested under it. The note rides with the Matrix target item as ``persist=False``
-turn context, so the system prompt never changes. It names only rooms the agent is in and the requester may read with
-the Matrix tools: the agent is in private rooms of the tree whose names the requester must not learn.
+turn context, so the system prompt never changes. It names only rooms the agent is in and both the requester and the
+turn's model policy may read.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from mindroom.custom_tools.attachment_helpers import room_access_allowed
 from mindroom.hooks import EnrichmentItem
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_room_admin import names_canonical_parent
+from mindroom.room_model_policy import authorize_room_read
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Coroutine, Mapping, Sequence
@@ -35,7 +36,6 @@ _HEADER = (
     "Sub-rooms around this one, each under the room it is in. "
     "To read one, pass its room ID as room_id to your Matrix tools."
 )
-_NO_ACCESS = "the person you are answering has no access to"
 _HERE = ", you are here"
 
 
@@ -47,14 +47,23 @@ async def with_room_tree(items: Sequence[EnrichmentItem], context: ToolRuntimeCo
     items = tuple(items)
     if not any(item.key == MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY for item in items):
         return items
+
+    async def can_read(room_id: str) -> bool:
+        # The default refuses the agent's contact rooms, which the note never needs to name.
+        if room_id == context.room_id:
+            return await room_access_allowed(context, room_id)
+        allowed = await authorize_room_read(
+            context.current_config,
+            context.runtime_paths,
+            room_id,
+            client=context.client,
+            authorize_requester=partial(room_access_allowed, context, room_id),
+        )
+        return allowed is True
+
     try:
         async with asyncio.timeout(_TIMEOUT_SECONDS):
-            note = await _room_tree_note(
-                context.client,
-                context.room_id,
-                # The default refuses the agent's contact rooms, which the note never needs to name.
-                can_read=partial(room_access_allowed, context),
-            )
+            note = await _room_tree_note(context.client, context.room_id, can_read=can_read)
     except Exception as error:  # The note never costs the reply; a cancelled turn still stops.
         cause = error.exceptions[0] if isinstance(error, ExceptionGroup) else error
         logger.warning("Room tree note unavailable", room_id=context.room_id, error_type=type(cause).__name__)
@@ -81,7 +90,7 @@ async def _room_tree_note(
 
     A listed room the agent is in counts only when it names its lister as canonical parent, as in MindRoom Chat.
     Rooms ``can_read`` refuses are counted, not named, as are rooms past the cap and listed rooms the agent is not in.
-    Returns None when the room is in no tree or the requester can read no other room of it.
+    Returns None when no other room can be shown.
     """
     rooms = client.rooms
     room = _chat_room(rooms, room_id)
@@ -116,9 +125,7 @@ async def _room_tree_note(
     depth = 0
     if parent is not None:
         label = "main room" if await _canonical_parent(client, parent.room_id) is None else "room above"
-        lines.append(
-            f"{_line(parent, 0)}, {label}" if parent_readable else f"- {label}, hidden because {_NO_ACCESS} it",
-        )
+        lines.append(f"{_line(parent, 0)}, {label}" if parent_readable else f"- {label}, hidden")
         depth = 1
     for peer in sorted([*siblings, room], key=_sort_key):
         lines.append(_line(peer, depth) + (_HERE if peer is room else ""))
@@ -126,7 +133,7 @@ async def _room_tree_note(
             lines.extend(_line(child, depth + 1) for child in sorted(children, key=_sort_key))
     refused = places.count("hidden")
     if refused:
-        lines.append(_left_out_line(refused, f"hidden because {_NO_ACCESS} {'it' if refused == 1 else 'them'}"))
+        lines.append(_left_out_line(refused, "hidden"))
     if unchecked:
         lines.append(_left_out_line(unchecked, "not shown"))
     return "\n".join(lines)
@@ -153,7 +160,7 @@ async def _place(
 ) -> Literal["under_room", "under_parent", "hidden"] | None:
     """Return where the note shows ``listed``, or None when it names neither room as its canonical parent.
 
-    ``under_room`` and ``under_parent`` name the room it sits under; ``hidden`` means the requester may not read it.
+    ``under_room`` and ``under_parent`` name the room it sits under; ``hidden`` means it may not be shown.
     """
     listers: list[tuple[nio.MatrixRoom | None, Literal["under_room", "under_parent"]]]
     listers = [(room, "under_room"), (parent, "under_parent")]

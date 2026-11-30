@@ -372,6 +372,8 @@ class ReactiveTriggerStore:
             persisted = record.model_copy(
                 update={
                     "rule_uid": live_uid,
+                    # Concurrent edits can retain content contributed by earlier authors; do not lose their provenance.
+                    "origin_room_ids": tuple(dict.fromkeys((*live.origin_room_ids, *record.origin_room_ids))),
                     "enabled": effective_enabled,
                     "disabled_reason": effective_disabled_reason,
                     "fire_count": live.fire_count,

@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import httpx2
+import nio
 import pytest
 import structlog
 
@@ -31,7 +32,7 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.constants import TURN_INTENT_RUN_METADATA_KEY, resolve_runtime_paths
+from mindroom.constants import FORK_CONTENT_KEY, TURN_INTENT_RUN_METADATA_KEY, resolve_runtime_paths
 from mindroom.custom_tools.dynamic_tools import DynamicToolsToolkit
 from mindroom.custom_tools.skill_manage import SkillManageTools
 from mindroom.llm.media import Audio
@@ -59,6 +60,9 @@ from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvider
 from mindroom.providers.registry import build_model_provider
 from mindroom.providers.tool_policy import disables_tools
+from mindroom.response_turn import build_matrix_run_metadata
+from mindroom.room_model_policy import RoomModelPolicy, room_model_policy_scope
+from mindroom.room_settings import ALLOWED_MODELS, room_history_cutoff_ms, write_room_setting
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage import summary_rows
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -84,13 +88,19 @@ from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.usage.stats import collect_admin_usage
 from tests.agent_loop.helpers import collect, context, spec
-from tests.conftest import bind_runtime_paths, delete_runs, install_model_providers, seed_session
+from tests.conftest import (
+    bind_runtime_paths,
+    delete_runs,
+    install_model_providers,
+    make_matrix_client_mock,
+    seed_session,
+)
 from tests.fakes.request_sizing import PlainRequestSizing
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.fakes.token_counter import fake_token_counter
 from tests.providers.golden_support import SentRequest, httpx2_transport, streamed_reply
 from tests.providers.openai_family_support import provider_runtime
-from tests.room_settings_helpers import seed_unlocked_room
+from tests.room_settings_helpers import RoomStateHomeserver, seed_unlocked_room
 from tests.test_room_model_policy import _observe
 from tests.tool_job_helpers import NewerMessageWaits
 from tests.turn_model_helpers import turn_model
@@ -328,7 +338,7 @@ class _NoticeBot:
 def _runner(paths: RuntimePaths, client: object | None = None) -> SkillReviewRunner:
     assert ALICE.room_id is not None
     seed_unlocked_room(paths, ALICE.room_id)
-    bot = _NoticeBot(client)
+    bot = _NoticeBot(make_matrix_client_mock() if client is None else client)
     return SkillReviewRunner(paths, bot_provider=lambda _agent: bot)
 
 
@@ -1200,7 +1210,7 @@ async def test_reviews_start_at_the_interval_and_post_a_notice(tmp_path: Path, m
     config, paths = _learner(tmp_path, review_interval=4)
     _seed(config, paths, _tool_turn("r1"))
     model = _model(("skill_manage", {"action": "create", "name": "deploy-checks", "content": LEARNED}))
-    client = object()
+    client = make_matrix_client_mock()
     send = AsyncMock(return_value=object())
     install_model_providers(monkeypatch, {"default": model})
     with patch("mindroom.skill_learning.runner.send_message_result", send):
@@ -1266,7 +1276,7 @@ async def test_review_archives_inactive_learned_skills_without_announcing_them(
     send = AsyncMock(return_value=object())
     install_model_providers(monkeypatch, {"default": _model()})
     with patch("mindroom.skill_learning.runner.send_message_result", send):
-        await _review_due(config, paths, object(), identity=ALICE)
+        await _review_due(config, paths, identity=ALICE)
     assert not (root / "old-habit").exists()
     send.assert_not_awaited()
 
@@ -1317,7 +1327,7 @@ async def test_a_private_review_cannot_write_after_the_room_locks(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A learner model's in-flight response cannot save a skill after a lock is observed."""
+    """An in-flight learner cannot send a follow-up request or save a skill after the room locks."""
     config, paths = _learner(tmp_path, private=True)
     _seed(config, paths, _tool_turn("r1"), identity=ALICE)
     model = _model(("skill_manage", {"action": "create", "name": "deploy-checks", "content": LEARNED}))
@@ -1331,7 +1341,7 @@ async def test_a_private_review_cannot_write_after_the_room_locks(
     _observe(paths, {"value": ["default"]}, room_id=ALICE.room_id)
     model.release.set()
     await asyncio.wait_for(task, timeout=10)
-    assert any("disabled by the room model lock" in message for message in model.requests[-1])
+    assert len(model.requests) == 1
     assert not (_skills_root(config, paths, ALICE) / "deploy-checks").exists()
 
 
@@ -1605,6 +1615,135 @@ async def test_compaction_never_lowers_the_count_and_the_replay_sees_its_summary
     evidence = model.requests[0][-1]
     assert evidence.index("release notes in the #deploys channel") < evidence.index("deployed to canary")
     assert "tests passed" not in evidence
+
+
+@pytest.mark.asyncio
+async def test_review_after_unlock_cannot_replay_an_older_conversation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A new turn cannot replay a private session, whether captured verbatim or summarized; a fresh thread can learn."""
+    config, paths = _learner(tmp_path)
+    room_id = ALICE.room_id
+    assert room_id is not None
+    client = RoomStateHomeserver().client()
+    runner = _runner(paths, client)
+    assert await write_room_setting(ALLOWED_MODELS, client, paths, room_id, ("default",))
+    private_turn = _tool_turn("private", result="private deployment notes")
+    with room_model_policy_scope(RoomModelPolicy(room_id, ("default",))):
+        private_turn.metadata = build_matrix_run_metadata("$private", [], room_id=room_id)
+        _seed(config, paths, private_turn, identity=ALICE)
+    storage = create_session_storage("mind", config, paths, execution_identity=ALICE)
+    delete_runs(storage, ["private"], session_id="session")
+    assert summary_rows.append_summary(
+        storage,
+        session_id="session",
+        scope_key="agent:mind",
+        based_on=None,
+        covered=[],
+        summary="private summary",
+    )
+    assert await write_room_setting(ALLOWED_MODELS, client, paths, room_id, None)
+    cutoff_ms = room_history_cutoff_ms(paths, room_id)
+    assert cutoff_ms is not None
+
+    client.room_get_event.side_effect = lambda _room, event_id: _review_thread_root(event_id, cutoff_ms + 1)
+    model, capture = _model(), SkillReviewCapture()
+    await _answer(model, capture, (), run_id="later")
+    assert capture.latest is not None
+    captured = _with_final_request_messages(
+        capture.latest,
+        [Message(role="user", content="private summary"), *capture.latest.request.messages],
+    )
+    model.received.clear()
+    model.requests.clear()
+    install_model_providers(monkeypatch, {"default": model})
+    later = replace(_tool_turn("later", result="unlocked turn"), created_at=cutoff_ms // 1000 + 1)
+    _seed(config, paths, later, identity=ALICE)
+    task = await _count(runner, config, identity=ALICE, run_id="later", captured=captured)
+    assert task is not None
+    await task
+    assert not model.received
+
+    fresh_id = "fresh-session"
+    fresh = replace(ALICE, thread_id="$fresh", resolved_thread_id="$fresh", session_id=fresh_id)
+    fresh_turn = replace(later, run_id="fresh", session_id=fresh_id)
+    seed_session(storage, replace(_stored(fresh_id, fresh_turn), created_at=fresh_turn.created_at))
+    task = await _count(runner, config, fresh_id, identity=fresh, run_id="fresh")
+    assert task is not None
+    await task
+    assert len(model.received) == 1
+    assert "unlocked turn" in model.requests[0][-1]
+    assert "private" not in model.requests[0][-1]
+
+
+def _review_thread_root(event_id: str, timestamp: int, **content: object) -> nio.RoomGetEventResponse:
+    response = nio.RoomGetEventResponse.from_dict(
+        {
+            "type": "m.room.message",
+            "event_id": event_id,
+            "origin_server_ts": timestamp,
+            "sender": ALICE.requester_id,
+            "content": {"msgtype": "m.text", "body": "Start a thread", **content},
+        },
+    )
+    assert isinstance(response, nio.RoomGetEventResponse)
+    return response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("private_parent", [True, False], ids=["old-parent", "new-parent"])
+@pytest.mark.parametrize("cross_room", [False, True], ids=["same-room", "cross-room-ancestor"])
+async def test_fork_after_unlock_only_reviews_public_parent_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    cross_room: bool,
+    private_parent: bool,
+) -> None:
+    """A fresh fork session and root do not make a captured private ancestor safe to replay."""
+    config, paths = _learner(tmp_path)
+    room_id = ALICE.room_id
+    assert room_id is not None
+    parent_room_id = "!ancestor:example.test" if cross_room else room_id
+    client = RoomStateHomeserver().client()
+    runner = _runner(paths, client)
+    assert await write_room_setting(ALLOWED_MODELS, client, paths, parent_room_id, ("default",))
+    assert await write_room_setting(ALLOWED_MODELS, client, paths, parent_room_id, None)
+    cutoff_ms = room_history_cutoff_ms(paths, parent_room_id)
+    assert cutoff_ms is not None
+
+    def fork(parent_room: str, parent: str) -> dict[str, object]:
+        return {FORK_CONTENT_KEY: {"room_id": parent_room, "thread_id": parent, "event_id": parent}}
+
+    assert ALICE.resolved_thread_id is not None
+    parent = "$middle" if cross_room else "$parent"
+    roots = {
+        (room_id, ALICE.resolved_thread_id): _review_thread_root(
+            ALICE.resolved_thread_id,
+            cutoff_ms + 2,
+            **fork(room_id, parent),
+        ),
+        (room_id, "$middle"): _review_thread_root("$middle", cutoff_ms + 1, **fork(parent_room_id, "$parent")),
+        (parent_room_id, "$parent"): _review_thread_root("$parent", cutoff_ms + (-1 if private_parent else 1)),
+    }
+    client.room_get_event.side_effect = lambda room, event: roots[room, event]
+    model, capture = _model(), SkillReviewCapture()
+    await _answer(model, capture, _agent_tools(config, paths, shell_calls=[]))
+    assert capture.latest is not None
+    captured = _with_final_request_messages(
+        capture.latest,
+        [Message(role="user", content="private parent history"), *capture.latest.request.messages],
+    )
+    model.requests.clear()
+    install_model_providers(monkeypatch, {"default": model})
+    run = replace(_tool_turn("r1"), created_at=cutoff_ms // 1000 + 1)
+    storage = create_session_storage("mind", config, paths, execution_identity=ALICE)
+    seed_session(storage, replace(_stored("session", run), created_at=run.created_at))
+    task = await _count(runner, config, identity=ALICE, captured=captured)
+    assert task is not None
+    await task
+    assert bool(model.requests) is (not private_parent)
 
 
 def test_transcript_keeps_the_compaction_summary_when_trimming() -> None:
@@ -2238,6 +2377,28 @@ async def test_chat_skill_manage_creates_user_owned_skills_and_edits_any_workspa
     assert json.loads(missing)["error"] == "references/missing.md does not exist."
 
 
+@pytest.mark.asyncio
+async def test_locked_room_cannot_edit_or_remove_skill_files(tmp_path: Path) -> None:
+    """A chat turn can still load a workspace skill but cannot change its instructions or support files."""
+    config, paths = _learner(tmp_path)
+    root = _skills_root(config, paths)
+    notes = "references/notes.md"
+    library.create_skill(root, "handwritten", HANDWRITTEN, reserved_names=frozenset(), learner=False)
+    library.write_skill_file(root, "handwritten", notes, "Public notes.", expected_digest=None, learner=False)
+    tools = SkillManageTools("mind", config, paths, root)
+
+    with room_model_policy_scope(RoomModelPolicy("!room:example.test", ("default",))):
+        edited = await tools.skill_manage("edit", "handwritten", content=HANDWRITTEN.replace("Body", "Private notes"))
+        removed = await tools.skill_manage("remove_file", "handwritten", file_path=notes)
+        assert all("room model lock" in json.loads(result)["error"] for result in (edited, removed))
+        skills = load_skill_catalog(config, paths, "mind", root).skills
+        assert skills is not None
+        assert "Body" in json.loads(skills.skill("instructions", "handwritten"))["instructions"]
+
+    assert (root / "handwritten" / "SKILL.md").read_text() == HANDWRITTEN
+    assert (root / "handwritten" / notes).read_text() == "Public notes."
+
+
 def test_learning_agents_offer_skill_manage(tmp_path: Path) -> None:
     """The review can only call tools the agent's request offered, so learning agents offer skill_manage."""
     config, _paths = _learner(tmp_path)
@@ -2338,7 +2499,7 @@ async def test_a_review_a_new_response_stops_after_its_writes_still_posts_its_no
     model.release = asyncio.Event()
     model.released_requests = 1
     send = AsyncMock(return_value=object())
-    runner = _runner(paths, object())
+    runner = _runner(paths, make_matrix_client_mock())
     install_model_providers(monkeypatch, {"default": model})
     with patch("mindroom.skill_learning.runner.send_message_result", send):
         task = await _count(runner, config, identity=ALICE)
@@ -2368,7 +2529,7 @@ async def test_a_response_starting_while_the_notice_is_sent_never_stops_it(
         sent.append(content["body"])
         return object()
 
-    runner = _runner(paths, object())
+    runner = _runner(paths, make_matrix_client_mock())
     install_model_providers(monkeypatch, {"default": model})
     with patch("mindroom.skill_learning.runner.send_message_result", send):
         assert await _count(runner, config, identity=ALICE) is not None

@@ -29,6 +29,7 @@ from mindroom.reactive_triggers.dispatch import (
     check_reactive_target_access,
     check_room_source_owner_authorization,
     dispatch_reactive_trigger,
+    refresh_reactive_content_policy,
 )
 from mindroom.reactive_triggers.github_pr import GitHubPRPoller
 from mindroom.reactive_triggers.matching import is_reactive_trigger_event_content, matches_room_message
@@ -51,7 +52,7 @@ from mindroom.requester_identity import (
     is_persisted_managed_entity_id,
     managed_entity_user_ids,
 )
-from mindroom.room_model_policy import refresh_room_model_policy, room_model_policy_scope
+from mindroom.room_model_policy import room_model_policy_scope
 from mindroom.thread_tags import (
     THREAD_TAGS_EVENT_TYPE,
     parse_thread_tag_record,
@@ -835,6 +836,10 @@ class ReactiveTriggerService:
             return self._pick_bot_for_room(source.room_id, preferred_agent=source.agent)
         return None
 
+    def _room_client_for_policy(self, room_id: str) -> nio.AsyncClient | None:
+        bot = self._pick_bot_for_room(room_id)
+        return bot.client if bot is not None else None
+
     async def _get_room_joined_members(
         self,
         client: nio.AsyncClient,
@@ -1292,6 +1297,7 @@ class ReactiveTriggerService:
                 store=store,
                 target_bot=self.bots().get(rule.target.agent),
                 source_bot=self._pick_bot_for_source(rule),
+                origin_room_client=self._room_client_for_policy,
                 config=dispatch_config,
                 runtime_paths=self.runtime_paths,
                 memberships=self.memberships,
@@ -1429,17 +1435,11 @@ class ReactiveTriggerService:
 
         triage_reason: str | None = None
         if rule.triage is not None:
-            source_room_id = rule.source_room_id
-            source_bot = self._pick_bot_for_source(rule)
-            policy = (
-                await refresh_room_model_policy(
-                    config,
-                    self.runtime_paths,
-                    source_room_id,
-                    source_bot.client if source_bot is not None else None,
-                )
-                if source_room_id is not None
-                else None
+            policy = await refresh_reactive_content_policy(
+                config,
+                self.runtime_paths,
+                rule.content_room_ids,
+                self._room_client_for_policy,
             )
             with (
                 room_model_policy_scope(policy),

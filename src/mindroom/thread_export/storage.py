@@ -923,21 +923,31 @@ def remove_room_export(
 def remove_stale_thread_exports(
     output_dir: Path,
     room: ThreadExportRoom,
-    thread_ids: Sequence[str],
+    thread_ids: Sequence[str] | None,
     *,
     trusted_root: Path | None = None,
+    cutoff_ms: int | None = None,
 ) -> bool:
-    """Remove recognizable thread files absent from a complete enumeration."""
+    """Remove recognizable files absent from a complete enumeration or published before the private history cutoff."""
     room_fd = _open_existing_owned_room(output_dir, room, trusted_root=trusted_root)
     if room_fd is None:
         return False
     try:
-        expected_names = {f"{_safe_path_segment(thread_id)}.yaml" for thread_id in thread_ids}
+        expected_names = None if thread_ids is None else {f"{_safe_path_segment(t)}.yaml" for t in thread_ids}
         removed = False
         for filename in os.listdir(room_fd):  # noqa: PTH208 - room_fd pins the directory
-            if not filename.endswith(".yaml") or filename in expected_names:
+            if not filename.endswith(".yaml"):
                 continue
-            if not _is_thread_export_filename(filename) or not _regular_file_at(room_fd, filename):
+            absent = expected_names is not None and filename not in expected_names
+            if not absent and cutoff_ms is None:
+                continue
+            try:
+                status = os.stat(filename, dir_fd=room_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if not absent and cutoff_ms is not None and status.st_mtime_ns > cutoff_ms * 1_000_000:
+                continue
+            if not _is_thread_export_filename(filename) or not stat.S_ISREG(status.st_mode):
                 _log_unrecognized_entry(output_dir, f"{_room_path_segment(room.key)}/{filename}", room_key=room.key)
                 continue
             os.unlink(filename, dir_fd=room_fd)

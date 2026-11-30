@@ -54,6 +54,7 @@ from mindroom.matrix.room_reconciliation import read_room_state
 from mindroom.matrix.state import resolve_room_id
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
 from mindroom.reactive_triggers import github_pr as ghpr
+from mindroom.reactive_triggers.dispatch import refresh_reactive_content_policy
 from mindroom.reactive_triggers.external_sources import (
     check_external_event_source_access,
     validate_subscription_against_source,
@@ -107,9 +108,11 @@ from mindroom.requester_identity import (
     is_human_requester_id,
     managed_entity_user_ids,
 )
+from mindroom.room_model_policy import authorize_room_read, room_model_policy_scope
 from mindroom.thread_tags import ThreadTagsError, normalize_tag_name
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.invocation import DETACHED_SESSION_ID, current_tool_call
+from mindroom.tool_system.room_policy import tool_origin_room_ids
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.tools.native_helpers import validate_action_params
 from mindroom.turn_origin import TurnIntent
@@ -596,19 +599,29 @@ class TriggersTools(Toolkit):
         room_access_cache: dict[str, bool],
     ) -> bool:
         assert isinstance(rule.source, (RoomMessageSourceSpec, ThreadTagSourceSpec))
-        resolved_room_id = resolve_room_id(rule.source.room_id, context.runtime_paths)
+        raw_room_id = rule.source.room_id
+        resolved_room_id = resolve_room_id(raw_room_id, context.runtime_paths)
         cached = room_access_cache.get(resolved_room_id)
         if cached is not None:
             return cached
-        try:
+
+        async def authorize_requester() -> bool:
             await cls._verify_watched_room_access(
                 context,
-                raw_room_id=rule.source.room_id,
+                raw_room_id=raw_room_id,
                 resolved_room_id=resolved_room_id,
                 preferred_agent=rule.target.agent,
                 require_live_membership=True,
             )
-            allowed = True
+            return True
+
+        try:
+            allowed = await _authorize_trigger_room_read(
+                context,
+                resolved_room_id,
+                rule.target.agent,
+                authorize_requester,
+            )
         except ReactiveTriggerStoreError:
             allowed = False
         room_access_cache[resolved_room_id] = allowed
@@ -638,14 +651,18 @@ class TriggersTools(Toolkit):
         cached = room_access_cache.get(cache_key)
         if cached is not None:
             return cached
-        try:
+
+        async def authorize_requester() -> bool:
             await _verify_owner_joined_room(
                 context,
                 room_id=resolved_room_id,
                 preferred_agent=source.agent,
                 require_live=True,
             )
-            allowed = cls._script_check_reply_allowed_for_history(context, context.requester_id, source)
+            return cls._script_check_reply_allowed_for_history(context, context.requester_id, source)
+
+        try:
+            allowed = await _authorize_trigger_room_read(context, resolved_room_id, source.agent, authorize_requester)
         except ReactiveTriggerStoreError:
             allowed = False
         room_access_cache[cache_key] = allowed
@@ -751,9 +768,46 @@ class TriggersTools(Toolkit):
             "trigger_kind": "reactive",
             **record.model_dump(
                 mode="json",
-                exclude={"rule_uid": True, "source": {"binding", "source_origin", "private_room_only"}},
+                exclude={
+                    "rule_uid": True,
+                    "origin_room_ids": True,
+                    "source": {"binding", "source_origin", "private_room_only"},
+                },
             ),
         }
+
+    @classmethod
+    async def _stored_record_payload(
+        cls,
+        context: ToolRuntimeContext,
+        record: ExternalTriggerRecord | ReactiveTriggerRecord,
+        room_access_cache: dict[str, bool] | None = None,
+    ) -> dict[str, object]:
+        # The action already checked requester access; separately authorize the model audience.
+        async def authorize_requester() -> bool:
+            return True
+
+        origins = record.origin_room_ids if isinstance(record, ReactiveTriggerRecord) else (record.created_in_room_id,)
+        cache = {} if room_access_cache is None else room_access_cache
+        for origin in origins:
+            room_id = resolve_room_id(origin, context.runtime_paths)
+            if room_id not in cache:
+                cache[room_id] = await _authorize_trigger_room_read(
+                    context,
+                    room_id,
+                    record.target.agent,
+                    authorize_requester,
+                )
+            if not cache[room_id]:
+                return {
+                    "trigger_id": record.trigger_id,
+                    "trigger_kind": "reactive" if isinstance(record, ReactiveTriggerRecord) else "direct",
+                    "enabled": record.enabled,
+                    "redacted": True,
+                }
+        if isinstance(record, ReactiveTriggerRecord):
+            return cls._reactive_record_payload(record)
+        return cls._record_payload(record)
 
     @staticmethod
     def _notify_reactive_service(context: ToolRuntimeContext) -> None:
@@ -814,6 +868,7 @@ class TriggersTools(Toolkit):
                 record = ReactiveTriggerRecord(
                     trigger_id=resolved_trigger_id,
                     owner_user_id=context.requester_id,
+                    origin_room_ids=tool_origin_room_ids(context.room_id),
                     description="" if args["description"] is None else args["description"],
                     source=source,
                     triage=triage,
@@ -1378,22 +1433,23 @@ class TriggersTools(Toolkit):
         external_records, reactive_records, checkpoints, unreadable_ids = await run_blocking_until_complete(
             _load_records,
         )
-        external_payloads = [self._record_payload(record) for record in external_records]
+        room_access_cache: dict[str, bool] = {}
+        external_payloads = [
+            await self._stored_record_payload(context, record, room_access_cache) for record in external_records
+        ]
         event_sources = _event_sources_registry(context)
         room_state_cache: dict[str, RoomStateSnapshot | None] = {}
         reactive_payloads: list[dict[str, object]] = []
         for record in reactive_records:
             if not can_view_reactive_trigger(record, owner_ids, event_sources=event_sources):
                 continue
-            payload = self._reactive_record_payload(record)
-            if record.owner_user_id in owner_ids and isinstance(record.source, ScriptCheckSourceSpec):
-                health = script_check_health_summary(checkpoints.get(record.trigger_id))
-                if health is not None:
-                    payload["health"] = health
-            if (
-                record.owner_user_id in owner_ids
-                and (registered := _registered_source_for_rule(context, record)) is not None
-            ):
+            payload = await self._stored_record_payload(context, record, room_access_cache)
+            reactive_payloads.append(payload)
+            if payload.get("redacted") or record.owner_user_id not in owner_ids:
+                continue
+            if (health := script_check_health_summary(checkpoints.get(record.trigger_id))) is not None:
+                payload["health"] = health
+            if (registered := _registered_source_for_rule(context, record)) is not None:
                 ctx = await _build_event_source_context(
                     context,
                     owner_user_id=record.owner_user_id,
@@ -1401,7 +1457,6 @@ class TriggersTools(Toolkit):
                     room_state_cache=room_state_cache,
                 )
                 payload["paused_reason"] = await delivery_pause_reason(registered, ctx, record)
-            reactive_payloads.append(payload)
 
         return self._payload(
             "ok",
@@ -1435,7 +1490,8 @@ class TriggersTools(Toolkit):
                     config=context.config,
                 ),
             )
-            return self._payload("ok", action="update", trigger=self._record_payload(updated_direct))
+            payload = await self._stored_record_payload(context, updated_direct)
+            return self._payload("ok", action="update", trigger=payload)
 
         existing = _require_visible_reactive_record(context, resolved_trigger_id, record)
         if interval is not None:
@@ -1475,7 +1531,7 @@ class TriggersTools(Toolkit):
 
         updated = await run_blocking_until_complete(_persist)
         self._notify_reactive_service(context)
-        return self._payload("ok", action="update", trigger=self._reactive_record_payload(updated))
+        return self._payload("ok", action="update", trigger=await self._stored_record_payload(context, updated))
 
     async def _set_enabled(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
         resolved_trigger_id = _require_non_empty_arg(args["trigger_id"], "trigger_id", "set_enabled")
@@ -1502,11 +1558,9 @@ class TriggersTools(Toolkit):
                 authorize_reactive=partial(self._require_reactive_owner_or_admin, context),
             ),
         )
-        if isinstance(updated, ExternalTriggerRecord):
-            return self._payload("ok", action="set_enabled", trigger=self._record_payload(updated))
-        if target_enabled:
+        if isinstance(updated, ReactiveTriggerRecord) and target_enabled:
             self._notify_reactive_service(context)
-        return self._payload("ok", action="set_enabled", trigger=self._reactive_record_payload(updated))
+        return self._payload("ok", action="set_enabled", trigger=await self._stored_record_payload(context, updated))
 
     async def _delete_trigger(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
         resolved_trigger_id = _require_non_empty_arg(args["trigger_id"], "trigger_id", "delete")
@@ -1540,7 +1594,7 @@ class TriggersTools(Toolkit):
         resolved_public_key = _require_non_empty_arg(args["public_key"], "public_key", "rotate_key")
         resolved_key_id = "default" if args["key_id"] is None else args["key_id"]
 
-        def _rotate() -> str:
+        def _rotate() -> ExternalTriggerRecord:
             existing = get_trigger_record(context.runtime_paths, resolved_trigger_id)
             if isinstance(existing, ReactiveTriggerRecord) and can_view_reactive_trigger(
                 existing,
@@ -1549,21 +1603,21 @@ class TriggersTools(Toolkit):
             ):
                 msg = "Key rotation applies only to direct signed external triggers."
                 raise ExternalTriggerStoreError(msg)
-            record = ExternalTriggerStore(context.runtime_paths).rotate_key(
+            return ExternalTriggerStore(context.runtime_paths).rotate_key(
                 resolved_trigger_id,
                 public_key=resolved_public_key,
                 key_id=resolved_key_id,
                 actor_user_id=context.requester_id,
                 config=context.config,
             )
-            return self._payload(
-                "ok",
-                action="rotate_key",
-                trigger=self._record_payload(record),
-                public_key_fingerprint=record.public_key_fingerprint,
-            )
 
-        return await run_blocking_until_complete(_rotate)
+        record = await run_blocking_until_complete(_rotate)
+        return self._payload(
+            "ok",
+            action="rotate_key",
+            trigger=await self._stored_record_payload(context, record),
+            public_key_fingerprint=record.public_key_fingerprint,
+        )
 
     async def _history(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
         raw_limit = args["limit"]
@@ -1769,7 +1823,15 @@ class TriggersTools(Toolkit):
         triage_decision: bool | None = None
         triage_reason: str | None = None
         if matched and rule.triage is not None:
-            outcome = await evaluate_triage(rule, event, config=context.config, runtime_paths=context.runtime_paths)
+            config = context.current_config
+            policy = await refresh_reactive_content_policy(
+                config,
+                context.runtime_paths,
+                tool_origin_room_ids(context.room_id, *rule.content_room_ids),
+                partial(_client_for_room, context, preferred_agent=rule.target.agent, require_joined=True),
+            )
+            with room_model_policy_scope(policy):
+                outcome = await evaluate_triage(rule, event, config=config, runtime_paths=context.runtime_paths)
             triage_decision = outcome.act
             triage_reason = outcome.reason if outcome.act else (outcome.failure or outcome.reason)
 
@@ -1789,7 +1851,7 @@ class TriggersTools(Toolkit):
                 matched_what = "rule and triage" if rule.triage is not None else "rule"
                 note = (
                     f"Dry run matched {matched_what} "
-                    "(does not evaluate live policy, sender permissions, cooldown, or rate limits)."
+                    "(does not evaluate delivery policy, sender permissions, cooldown, or rate limits)."
                 )
             else:
                 note = "Dry run only: no state changed, no rate-limit/once quota consumed, and no Matrix message sent."
@@ -2174,6 +2236,7 @@ async def _build_updated_reactive_record(
     return ReactiveTriggerRecord.model_validate(
         {
             **existing.model_dump(),
+            "origin_room_ids": tool_origin_room_ids(context.room_id),
             "description": existing.description if args["description"] is None else args["description"],
             "source": new_source.model_dump(),
             "triage": new_triage,
@@ -2716,19 +2779,40 @@ def _client_for_room(
     room_id: str,
     *,
     preferred_agent: str | None = None,
+    require_joined: bool = False,
 ) -> nio.AsyncClient | None:
     bot = _find_joined_bot_for_room(context, room_id, preferred_agent=preferred_agent)
     if bot is not None and bot.client is not None:
         return bot.client
-    current_room_id = resolve_room_id(context.room_id, context.runtime_paths)
-    if room_id == current_room_id:
-        return context.client
     rooms = getattr(context.client, "rooms", None)
-    if isinstance(rooms, Mapping) and room_id in rooms:
+    if isinstance(rooms, Mapping):
+        if room_id in rooms:
+            return context.client
+        if require_joined:
+            return None
+    if room_id == resolve_room_id(context.room_id, context.runtime_paths):
         return context.client
-    if hasattr(context.client, "room_get_state") or hasattr(context.client, "joined_members"):
+    if not require_joined and (hasattr(context.client, "room_get_state") or hasattr(context.client, "joined_members")):
         return context.client
     return None
+
+
+async def _authorize_trigger_room_read(
+    context: ToolRuntimeContext,
+    room_id: str,
+    preferred_agent: str,
+    authorize_requester: Callable[[], Awaitable[bool]],
+) -> bool:
+    return bool(
+        await authorize_room_read(
+            context.current_config,
+            context.runtime_paths,
+            room_id,
+            client=_client_for_room(context, room_id, preferred_agent=preferred_agent, require_joined=True),
+            authorize_requester=authorize_requester,
+            force=True,
+        ),
+    )
 
 
 def _observed_room_for(

@@ -14,7 +14,7 @@ from mindroom.room_model_policy import (
     resolve_origin_rooms_policy,
     room_model_policy_scope,
 )
-from mindroom.room_settings import allowed_models_state_recent, refresh_allowed_models
+from mindroom.room_settings import ALLOWED_MODELS, allowed_models_state_recent, refresh_room_setting
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 if TYPE_CHECKING:
@@ -45,20 +45,26 @@ async def live_tool_room_policy(
     context: ToolRuntimeContext | None,
     *,
     force: bool = True,
+    require_verified: bool = False,
 ) -> AsyncIterator[None]:
-    """Recheck the saved origins; a missing room reader is not an unlock."""
+    """Recheck the saved origins, optionally requiring a successful forced read for each room."""
     origins = tool_origin_room_ids(*origin_room_ids)
+    force_refresh = force or require_verified
 
     async def refresh(room: str) -> str | None:
         if (client := _origin_client(context, room)) is None:
             return room
-        await refresh_allowed_models(client, paths, room, force=force)
-        return None
+        read = await refresh_room_setting(ALLOWED_MODELS, client, paths, room, force=force_refresh, put_state=None)
+        return room if require_verified and not read.ok else None
 
     unrefreshed = await asyncio.gather(*(refresh(room) for room in origins))
-    # A detached attempt can use a fresh observation already provided by this primary's sync.
+    # Without verified reads, a detached attempt can use a recent observation from this primary's sync.
     unread = next(
-        (room for room in unrefreshed if room is not None and not allowed_models_state_recent(paths, room)),
+        (
+            room
+            for room in unrefreshed
+            if room is not None and (require_verified or not allowed_models_state_recent(paths, room))
+        ),
         None,
     )
     policy = (
@@ -92,6 +98,7 @@ def tool_context_room_policy(
     origin_room_ids: tuple[str, ...],
     *,
     force: bool = True,
+    require_verified: bool = False,
 ) -> AbstractAsyncContextManager[None]:
     """Scope work owned by a saved runtime, also checking its Matrix conversation when it has one."""
     return live_tool_room_policy(
@@ -100,4 +107,5 @@ def tool_context_room_policy(
         tool_origin_room_ids(context.execution_identity.room_id, *origin_room_ids),
         context if isinstance(context, ToolRuntimeContext) else None,
         force=force,
+        require_verified=require_verified,
     )

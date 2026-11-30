@@ -16,6 +16,7 @@ from urllib.parse import unquote
 
 from mindroom.matrix.state import resolve_room_id
 from mindroom.room_model_policy import RoomLockState, room_lock_state
+from mindroom.room_settings import room_history_cutoff_ms
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -41,9 +42,21 @@ def export_room_is_unlocked(
     refresh: Callable[[str], None] | None = None,
 ) -> bool:
     """Authorize a room directory before reading its worker-writable index or thread files."""
+    return unlocked_export_cutoff_ms(config, runtime_paths, directory, refresh) is not None
+
+
+def unlocked_export_cutoff_ms(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    directory: str,
+    refresh: Callable[[str], None] | None = None,
+) -> int | None:
+    """Return the room's history cutoff (zero if none), or None if it is not verified unlocked."""
     room_id = resolve_room_id(unquote(directory), runtime_paths)
     if not room_id.startswith("!"):
-        return False
+        return None
     if refresh is not None:
         refresh(room_id)
-    return room_lock_state(config, runtime_paths, room_id, require_observed=True) is RoomLockState.UNLOCKED
+    if room_lock_state(config, runtime_paths, room_id, require_observed=True) is not RoomLockState.UNLOCKED:
+        return None
+    return room_history_cutoff_ms(runtime_paths, room_id) or 0

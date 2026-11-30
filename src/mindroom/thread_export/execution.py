@@ -11,11 +11,14 @@ from typing import TYPE_CHECKING
 
 import nio
 
+from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.logging_config import get_logger
 from mindroom.matrix.joined_members import read_joined_members
 from mindroom.matrix.room_history_reads import enumerate_room_thread_root_ids
+from mindroom.matrix.thread_forks import read_thread_fork_ancestry
+from mindroom.matrix.visible_body import strip_matrix_rich_reply_fallback
 from mindroom.room_model_policy import RoomLockState, room_lock_state
-from mindroom.room_settings import refresh_allowed_models
+from mindroom.room_settings import refresh_allowed_models, room_history_cutoff_ms
 from mindroom.thread_export.models import (
     ThreadExportAccumulator,
     ThreadExportRoom,
@@ -49,6 +52,7 @@ if TYPE_CHECKING:
 
 # A thread's summary, and whether it follows from the thread's messages and trusted senders alone.
 type _CurrentSummary = Callable[[str, str, Sequence[ResolvedVisibleMessage]], tuple[str | None, bool]]
+type _ForkTitleAllowed = Callable[[str, str], Awaitable[bool]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,28 +94,82 @@ async def _joined_member_ids(client: nio.AsyncClient, room_id: str) -> frozenset
     raise RuntimeError(msg)
 
 
+async def _fork_title_allowed(
+    client: nio.AsyncClient,
+    runtime_paths: RuntimePaths,
+    room_id: str,
+    thread_id: str,
+) -> bool:
+    """A title copied from a parent has no provenance to prove it excludes pre-cutoff history."""
+    ancestry = await read_thread_fork_ancestry(client, room_id, thread_id)
+    return ancestry is not None and all(
+        (cutoff := room_history_cutoff_ms(runtime_paths, parent_room)) is None or timestamp > cutoff
+        for parent_room, timestamp in ancestry[1:]
+    )
+
+
 async def _fetch_thread_payload(
     reader: ProjectedThreadReader,
     room: ThreadExportRoom,
     thread_id: str,
     *,
     current_summary: _CurrentSummary,
-) -> tuple[dict[str, object], _ReadRows | None]:
+    cutoff_ms: int | None,
+    fork_title_allowed: _ForkTitleAllowed,
+) -> tuple[dict[str, object] | None, _ReadRows | None]:
     """Fetch and build one thread payload, and the rows it was read from unless its summary needs more than the thread."""
     messages = await fetch_projected_thread_history(
         reader,
         room_id=room.room_id,
         thread_id=thread_id,
     )
-    summary, summary_lasts = current_summary(room.room_id, thread_id, messages)
+    visible = messages
+    if cutoff_ms is not None:
+        visible = [
+            message
+            for message in messages
+            if message.timestamp > cutoff_ms
+            and (message.edited_timestamp is None or message.edited_timestamp > cutoff_ms)
+        ]
+        if not any(message.event_id == thread_id for message in visible):
+            # A new automatic title of an old thread can carry text from its private prefix.
+            visible = [message for message in visible if not _is_automatic_summary(message)]
+        if not visible:
+            return None, None
+        # A new reply can carry a copy of an excluded event in its plain-text fallback.
+        retained = {message.event_id for message in visible}
+        for message in visible:
+            if message.reply_to_event_id is not None and message.reply_to_event_id not in retained:
+                message.body = strip_matrix_rich_reply_fallback(message.body)
+    # Automatic fork titles are marked " (forked)"; the export projection no longer holds the fork reference.
+    # In a cutoff room, verify any surviving automatic title before exporting it.
+    check_fork_title = any(
+        _is_automatic_summary(message) and (cutoff_ms is not None or message.body.endswith(" (forked)"))
+        for message in visible
+    )
+    if check_fork_title and not await fork_title_allowed(room.room_id, thread_id):
+        visible = [message for message in visible if not _is_automatic_summary(message)]
+    summary, summary_lasts = current_summary(room.room_id, thread_id, visible)
     payload = thread_payload(
         room=room,
         thread_id=thread_id,
-        messages=messages,
+        messages=visible,
         exported_at=datetime.now(UTC),
         summary=summary,
     )
-    return payload, frozenset((m.event_id, m.latest_event_id, None) for m in messages) if summary_lasts else None
+    # A fingerprint describes the whole projection, even though a private prefix cannot reach the export.
+    # Another room's cutoff can change without changing any of those rows, so recheck inherited titles each pass.
+    rows = (
+        frozenset((m.event_id, m.latest_event_id, None) for m in messages)
+        if summary_lasts and not check_fork_title
+        else None
+    )
+    return payload, rows
+
+
+def _is_automatic_summary(message: ResolvedVisibleMessage) -> bool:
+    summary = message.content.get(THREAD_SUMMARY_CONTENT_KEY)
+    return isinstance(summary, dict) and summary.get("model") != "manual"
 
 
 async def _authorized_room_accumulators(
@@ -164,6 +222,8 @@ async def _write_thread_to_targets(
     room: ThreadExportRoom,
     thread_id: str,
     current_summary: _CurrentSummary,
+    cutoff_ms: int | None,
+    fork_title_allowed: _ForkTitleAllowed,
     accumulators: Sequence[ThreadExportAccumulator],
     changed_accumulator_ids: set[int],
     index_entries: dict[int, list[WrittenIndexEntry]],
@@ -175,10 +235,15 @@ async def _write_thread_to_targets(
             room,
             thread_id,
             current_summary=current_summary,
+            cutoff_ms=cutoff_ms,
+            fork_title_allowed=fork_title_allowed,
         )
     except Exception as exc:
         for accumulator in accumulators:
             accumulator.failed_items.append(failure_for_room(room, str(exc), thread_id=thread_id))
+        return None
+
+    if payload is None:
         return None
 
     entries: dict[Path, WrittenIndexEntry] = {}
@@ -217,6 +282,7 @@ async def _export_unless_unchanged(
     exported: ExportedThreads,
     file_identities: dict[int, dict[str, FileIdentity]],
     trusted_sender_ids: frozenset[str],
+    cutoff_ms: int | None,
 ) -> None:
     """Count a thread unchanged when nothing it was built from changed and every target still holds its file, else write it."""
     key = (room.room_id, thread_id)
@@ -232,7 +298,7 @@ async def _export_unless_unchanged(
     marker, rows = thread_fingerprint
 
     def fingerprint(of_rows: frozenset[tuple[str, str, int | None]]) -> int:
-        return hash((marker, of_rows, room, trusted_sender_ids))
+        return hash((marker, of_rows, room, trusted_sender_ids, cutoff_ms))
 
     previous = exported.get(key)
     if (
@@ -260,6 +326,7 @@ def _finish_room_exports_blocking(
     thread_ids: Sequence[str],
     *,
     truncated: bool,
+    cutoff_ms: int | None,
     accumulators: Sequence[ThreadExportAccumulator],
     changed_accumulator_ids: set[int],
     index_entries: dict[int, list[WrittenIndexEntry]],
@@ -287,12 +354,13 @@ def _finish_room_exports_blocking(
                     room_key=room.key,
                     room_id=room.room_id,
                 )
-            elif not truncated:
+            if cutoff_ms is not None or (not truncated and not skip_empty_reconciliation):
                 removed_stale_threads = remove_stale_thread_exports(
                     output_dir,
                     room,
-                    thread_ids,
+                    None if truncated or skip_empty_reconciliation else thread_ids,
                     trusted_root=accumulator.target.trusted_root,
+                    cutoff_ms=cutoff_ms,
                 )
                 if removed_stale_threads:
                     changed_accumulator_ids.add(id(accumulator))
@@ -384,6 +452,8 @@ async def export_threads_for_targets_for_client(
             authorized=authorized,
             exported=exported,
             trusted_sender_ids=trusted_sender_ids,
+            cutoff_ms=room_history_cutoff_ms(runtime_paths, room.room_id),
+            fork_title_allowed=partial(_fork_title_allowed, client, runtime_paths),
         )
 
     return accumulators
@@ -399,6 +469,8 @@ async def _export_enumerated_room_threads(
     authorized: Sequence[ThreadExportAccumulator],
     exported: ExportedThreads | None,
     trusted_sender_ids: frozenset[str],
+    cutoff_ms: int | None,
+    fork_title_allowed: _ForkTitleAllowed,
 ) -> None:
     """Export one enumerated room's threads to every authorized accumulator."""
     changed_accumulator_ids: set[int] = set()
@@ -422,6 +494,8 @@ async def _export_enumerated_room_threads(
             room=room,
             thread_id=thread_id,
             current_summary=current_summary,
+            cutoff_ms=cutoff_ms,
+            fork_title_allowed=fork_title_allowed,
             accumulators=authorized,
             changed_accumulator_ids=changed_accumulator_ids,
             index_entries=index_entries,
@@ -439,6 +513,7 @@ async def _export_enumerated_room_threads(
             exported=exported,
             file_identities=file_identities,
             trusted_sender_ids=trusted_sender_ids,
+            cutoff_ms=cutoff_ms,
         )
 
     await asyncio.to_thread(
@@ -446,6 +521,7 @@ async def _export_enumerated_room_threads(
         room,
         thread_ids,
         truncated=truncated,
+        cutoff_ms=cutoff_ms,
         accumulators=authorized,
         changed_accumulator_ids=changed_accumulator_ids,
         index_entries=index_entries,

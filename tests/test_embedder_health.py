@@ -16,6 +16,7 @@ from mindroom.config.models import RouterConfig
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.embeddings import embedder_health
 from mindroom.embeddings import errors as embedding_errors
+from mindroom.embeddings import openai_embedder as openai_embedder_module
 from mindroom.embeddings.embedder_health import (
     EmbedderHealthRecorder,
     capture_embedder_health_recorder,
@@ -301,7 +302,12 @@ def test_probe_builds_its_embedder_with_the_callers_health_recorder(
     """A probe builds its embedder with the health recorder its caller passes, and with none when it passes none."""
     recorders: list[EmbedderHealthRecorder | None] = []
 
-    def create(*_args: object, health_recorder: EmbedderHealthRecorder | None) -> _HealthyEmbedder:
+    def create(
+        *_args: object,
+        health_recorder: EmbedderHealthRecorder | None,
+        probe_timeout: float,
+    ) -> _HealthyEmbedder:
+        assert probe_timeout == 10.0
         recorders.append(health_recorder)
         return _HealthyEmbedder()
 
@@ -313,7 +319,7 @@ def test_probe_builds_its_embedder_with_the_callers_health_recorder(
     assert recorders == [retired, None]
 
 
-def test_factory_gives_the_openai_embedder_its_health_recorder(tmp_path: Path) -> None:
+def test_factory_gives_the_openai_embedder_its_health_recorder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The recorder a caller passes reaches the embedder, and none passed means the current generation's."""
     config = _config(
         memory={"embedder": {"provider": "openai", "config": {"model": "text-embedding-3-small", "api_key": SECRET}}},
@@ -321,15 +327,17 @@ def test_factory_gives_the_openai_embedder_its_health_recorder(tmp_path: Path) -
     runtime_paths = _runtime_paths(tmp_path)
     retired = EmbedderHealthRecorder(generation=-1)
 
-    passed = create_configured_embedder(config, runtime_paths, health_recorder=retired)
-    default = create_configured_embedder(config, runtime_paths)
+    build = MagicMock(wraps=OpenAIEmbedder)
+    monkeypatch.setattr(openai_embedder_module, "OpenAIEmbedder", build)
+    create_configured_embedder(config, runtime_paths, health_recorder=retired)
+    create_configured_embedder(config, runtime_paths)
 
-    assert isinstance(passed, OpenAIEmbedder)
-    assert isinstance(default, OpenAIEmbedder)
-    assert passed.health_recorder is retired
-    assert default.health_recorder == capture_embedder_health_recorder()
+    passed, default = [call.kwargs["health_recorder"] for call in build.call_args_list]
+    assert passed is retired
+    assert default == capture_embedder_health_recorder()
 
 
+@pytest.mark.usefixtures("real_embedder_clients")
 def test_probe_bounds_openai_client_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Probes cap the SDK client so a stalled endpoint fails in seconds, not minutes."""
     client = MagicMock()
@@ -337,19 +345,16 @@ def test_probe_bounds_openai_client_timeout(tmp_path: Path, monkeypatch: pytest.
         data=[SimpleNamespace(embedding=[0.1, 0.2])],
         usage=None,
     )
-    embedder = OpenAIEmbedder(
-        model="text-embedding-3-small",
-        api_key="sk-x",
-        client=client,
-        health_recorder=capture_embedder_health_recorder(),
-    )
-    monkeypatch.setattr(
-        "mindroom.embeddings.factory.create_configured_embedder",
-        lambda *_args, **_kwargs: embedder,
+    sdk = MagicMock(return_value=client)
+    monkeypatch.setattr(openai_embedder_module, "OpenAI", sdk)
+    config = _config(
+        memory={"embedder": {"provider": "openai", "config": {"model": "text-embedding-3-small", "api_key": SECRET}}},
     )
 
-    assert probe_embedder(_config(), _runtime_paths(tmp_path)) is None
-    assert (embedder.timeout, embedder.max_retries) == (10.0, 0)
+    assert probe_embedder(config, _runtime_paths(tmp_path)) is None
+    sdk.assert_called_once()
+    options = sdk.call_args.kwargs
+    assert (options["timeout"], options["max_retries"]) == (10.0, 0)
 
 
 @pytest.mark.asyncio

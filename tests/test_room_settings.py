@@ -26,8 +26,10 @@ from mindroom.room_settings import (
     THREAD_MODE,
     RoomSetting,
     SettingRead,
+    allowed_models_state_recent,
     observe_room_settings_event,
     on_thread_mode_change,
+    refresh_allowed_models,
     refresh_room_setting,
     refresh_room_settings,
     resolve_room_setting,
@@ -308,7 +310,7 @@ async def test_an_unreadable_room_keeps_an_older_runtimes_override(tmp_path: Pat
 
     read = await refresh_room_setting(setting, client, runtime_paths, ROOM_ID, put_state=client.room_put_state)
 
-    assert read == SettingRead(ok=False, value=_VALUES[setting.key], read_at_least_once=False)
+    assert read == SettingRead(ok=False, value=_VALUES[setting.key])
     assert set(json.loads(legacy.read_text())) == {ROOM_ID}
     client.room_put_state.assert_not_awaited()
 
@@ -368,7 +370,7 @@ async def test_a_failed_read_nio_decodes_as_an_event_keeps_the_copy_and_the_over
     finally:
         await client.close()
 
-    assert unread == SettingRead(ok=False, value=value, read_at_least_once=False)
+    assert unread == SettingRead(ok=False, value=value)
     assert known == SettingRead(ok=False, value=value)
     assert set(json.loads(legacy.read_text())) == {ROOM_ID}
     put_state.assert_not_awaited()
@@ -452,6 +454,21 @@ async def test_a_turn_refreshes_every_setting_at_once(tmp_path: Path) -> None:
         assert client.room_get_state_event.await_count == 4
     for setting in (REPLY_MODE, MODEL, THREAD_MODE):
         assert resolve_room_setting(setting, runtime_paths, ROOM_ID) == _VALUES[setting.key]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_lock_read_makes_a_recent_unlock_unusable_for_shared_reads(tmp_path: Path) -> None:
+    """The room can keep its recent settings for a turn, but shared readers cannot use a failed unlock check."""
+    runtime_paths = test_runtime_paths(tmp_path)
+    client = RoomStateHomeserver().client()
+    unlocked = await refresh_allowed_models(client, runtime_paths, ROOM_ID)
+    assert allowed_models_state_recent(runtime_paths, ROOM_ID)
+    assert unlocked.values is None
+    assert not unlocked.read_failed_unverified
+
+    client.room_get_state_event.side_effect = TimeoutError
+    assert await refresh_allowed_models(client, runtime_paths, ROOM_ID, force=True) == unlocked
+    assert not allowed_models_state_recent(runtime_paths, ROOM_ID)
 
 
 @pytest.mark.asyncio

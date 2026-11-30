@@ -249,7 +249,6 @@ def test_configured_vertex_ai_embedder_uses_the_runtime_project_and_location(
     built = _serve_clients(monkeypatch, [[0.5] * 768], requests)
     embedder = create_configured_embedder(_vertex_config(runtime_paths, dimensions=768), runtime_paths)
 
-    assert isinstance(embedder, VertexAIEmbedder)
     assert embedder.embed(["text"], purpose="document") == [[0.5] * 768]
     assert len(built) == 1
     assert built[0]["vertexai"] is True

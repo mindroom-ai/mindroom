@@ -62,7 +62,8 @@ from mindroom.response_payload_preparation import (
 from mindroom.response_sources import ResponseSources
 from mindroom.room_model_policy import (
     active_lock_policy,
-    intersect_policies,
+    effective_room_policy,
+    observe_configured_room_model_lock,
     resolve_room_model_policy,
     room_model_policy_scope,
     room_model_selection_denial,
@@ -214,7 +215,7 @@ def _apply_root_thread_model(
     if not names:
         deps.logger.info("Ignoring root thread model choice", thread_id=thread_id, reason="no_addressable_responder")
         return None
-    policy = intersect_policies(active_lock_policy(), resolve_room_model_policy(config, paths, turn.room.room_id))
+    policy = effective_room_policy(config, paths, turn.room.room_id, current_policy=active_lock_policy())
     denial = room_model_selection_denial(policy, choice.model)
     if denial is not None or choice.model not in config.models:
         if denial is None:
@@ -466,7 +467,9 @@ class TurnDispatcher:
             claim = await self.deps.turn_store.merge_claims(turn.claims, turn.handled_turn)
             if claim is None:
                 return False
-            policy = resolve_room_model_policy(self.deps.runtime.config, self.deps.runtime_paths, turn.room.room_id)
+            config, paths, room_id = self.deps.runtime.config, self.deps.runtime_paths, turn.room.room_id
+            observe_configured_room_model_lock(config, paths, room_id)
+            policy = resolve_room_model_policy(config, paths, room_id)
             with room_model_policy_scope(policy):
                 await self._dispatch_claimed_text_turn(turn, claim, detach_notices=detach_notices)
             return True
@@ -1201,15 +1204,17 @@ class TurnDispatcher:
             envelope_start,
             source_kind=envelope.source_kind,
         )
-        # Room lock controls must work even when prompt hooks cannot run or would suppress the event.
-        lock_control = (
+        # Fail-closed rooms must remain repairable even if a hook would suppress the command.
+        lock_recovery = (
             turn.command is not None
             and turn.command.type is CommandType.ROOM_MODEL
+            and (policy := active_lock_policy()) is not None
+            and policy.is_fail_closed
             and room_model_lock_operation(turn.command.args.get("args_text", ""), self.deps.runtime.config.models)
             is not None
         )
         if (
-            not lock_control
+            not lock_recovery
             and opening_model_rejection is None
             and await self._message_received_hook_settles_turn(
                 room=room,

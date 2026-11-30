@@ -205,6 +205,7 @@ def _make_ctx(
     )
     client = make_matrix_client_mock(user_id=f"@mindroom_{agent_name}:example.org")
     client.rooms = {_ROOM: SimpleNamespace(users=dict.fromkeys(joined_users))}
+    client.room_get_state_event.return_value = nio.RoomGetStateEventError("Absent", "M_NOT_FOUND", room_id=_ROOM)
     client.room_get_state = AsyncMock(
         return_value=nio.RoomGetStateResponse(
             events=[{"type": "m.room.member", "state_key": u, "content": {"membership": "join"}} for u in joined_users],

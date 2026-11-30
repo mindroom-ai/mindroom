@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from mindroom.constants import runtime_env_path
 from mindroom.credentials.environment import get_secret_from_env
@@ -98,20 +98,10 @@ def resolve_embedder_settings(config: Config, runtime_paths: RuntimePaths) -> _R
     )
 
 
-class _ConfiguredSDKEmbedder(EmbedderPolicy):
-    """Check configured SDK calls while preserving provider-specific health probe controls."""
-
-    def embed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
-        self.check_policy()
-        return cast("Embedder", super()).embed(texts, purpose=purpose)
-
-    async def aembed(self, texts: Sequence[str], *, purpose: EmbeddingPurpose) -> list[list[float]]:
-        self.check_policy()
-        return await cast("Embedder", super()).aembed(texts, purpose=purpose)
-
-
 @dataclass
 class _ConfiguredEmbedder(EmbedderPolicy):
+    """Check the room policy before sending any text to a configured provider."""
+
     policy_config: Config = field(repr=False)
     delegate: Embedder
 
@@ -134,6 +124,7 @@ def create_configured_embedder(
     *,
     health_recorder: EmbedderHealthRecorder | None = None,
     caller_retries: bool = False,
+    probe_timeout: float | None = None,
 ) -> Embedder:
     """Create the configured embedding provider used for semantic indexes.
 
@@ -142,6 +133,7 @@ def create_configured_embedder(
     retries, since nothing retries their requests in place: the knowledge graph retries only a whole episode minutes
     later. The Vertex AI embedder keeps its retries for every caller: it sends one request per text, and a refresh
     retries a whole file. The Ollama and local embedders do not retry on their own.
+    ``probe_timeout`` limits the OpenAI and Vertex AI health probe clients to one short attempt.
     """
     settings = resolve_embedder_settings(config, runtime_paths)
 
@@ -149,21 +141,18 @@ def create_configured_embedder(
     if settings.provider == "openai":
         from mindroom.embeddings.openai_embedder import OpenAIEmbedder  # noqa: PLC0415
 
-        class _ConfiguredOpenAIEmbedder(_ConfiguredSDKEmbedder, OpenAIEmbedder):
-            pass
-
-        embedder = _ConfiguredOpenAIEmbedder(
+        embedder = OpenAIEmbedder(
             model=settings.model,
             api_key=settings.api_key,
             base_url=settings.host,
             dimensions=settings.dimensions,
             query_prefix=settings.query_prefix,
             document_prefix=settings.document_prefix,
-            max_retries=0 if caller_retries else None,
+            timeout=probe_timeout,
+            max_retries=0 if caller_retries or probe_timeout is not None else None,
             health_recorder=capture_embedder_health_recorder() if health_recorder is None else health_recorder,
         )
-        embedder.policy_config = config
-        return embedder
+        return _ConfiguredEmbedder(config, embedder)
 
     if settings.provider == "ollama":
         from mindroom.embeddings.ollama_embedder import OllamaEmbedder  # noqa: PLC0415
@@ -171,12 +160,8 @@ def create_configured_embedder(
         # The resolver always resolves an Ollama host, as it does an OpenAI endpoint.
         assert settings.host is not None
 
-        class _ConfiguredOllamaEmbedder(_ConfiguredSDKEmbedder, OllamaEmbedder):
-            pass
-
-        embedder = _ConfiguredOllamaEmbedder(model=settings.model, host=settings.host, api_key=settings.api_key)
-        embedder.policy_config = config
-        return embedder
+        embedder = OllamaEmbedder(model=settings.model, host=settings.host, api_key=settings.api_key)
+        return _ConfiguredEmbedder(config, embedder)
 
     if settings.provider == "vertex_ai":
         from mindroom.embeddings.vertex_ai_embedder import VertexAIEmbedder  # noqa: PLC0415
@@ -186,10 +171,7 @@ def create_configured_embedder(
         # their project itself.
         credentials = load_google_application_credentials(str(credentials_path)) if credentials_path else None
 
-        class _ConfiguredVertexAIEmbedder(_ConfiguredSDKEmbedder, VertexAIEmbedder):
-            pass
-
-        embedder = _ConfiguredVertexAIEmbedder(
+        embedder = VertexAIEmbedder(
             model=settings.model,
             health_recorder=capture_embedder_health_recorder() if health_recorder is None else health_recorder,
             # A service account key names its own project; user credentials name none.
@@ -203,8 +185,10 @@ def create_configured_embedder(
             query_prefix=settings.query_prefix,
             document_prefix=settings.document_prefix,
         )
-        embedder.policy_config = config
-        return embedder
+        if probe_timeout is not None:
+            embedder.timeout = probe_timeout
+            embedder.single_attempt = True
+        return _ConfiguredEmbedder(config, embedder)
 
     if settings.provider == "sentence_transformers":
         return _ConfiguredEmbedder(config, create_sentence_transformers_embedder(runtime_paths, settings.model))

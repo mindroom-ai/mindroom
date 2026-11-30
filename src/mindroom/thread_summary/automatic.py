@@ -8,10 +8,10 @@ from functools import partial
 from html import unescape
 from typing import TYPE_CHECKING
 
+from mindroom.conversation_resolver import authorize_model_locked_fork_access
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_reads import refetched_thread_history, with_delivered_response
-from mindroom.matrix.thread_fork_access import authorize_cross_room_fork_access
 from mindroom.matrix.thread_forks import (
     CrossRoomForkDecision,
     CrossRoomForkHop,
@@ -125,7 +125,7 @@ async def _read_authorized_parent_summary(
     trusted_sender_ids: Collection[str],
     requester_id: str | None,
 ) -> SummaryState | None:
-    """Read the immediate fork parent's summary, enforcing cross-room fork authorization."""
+    """Read the immediate fork parent's summary using the same model and audience checks as fork prefixes."""
     root = fork_root_message(history, thread_id, room_id=room_id)
     reference = None if root is None else thread_fork_reference(root.content)
     if root is None or reference is None:
@@ -133,7 +133,7 @@ async def _read_authorized_parent_summary(
     parent_room_id = reference.resolved_room_id(room_id)
     allow_segment = None
     if parent_room_id != room_id:
-        auth = await authorize_cross_room_fork_access(
+        auth = await authorize_model_locked_fork_access(
             client=client,
             config=config,
             runtime_paths=runtime_paths,

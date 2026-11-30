@@ -315,8 +315,11 @@ async def test_probability_evaluator_rechecks_scope_when_invoked(
 
 @pytest.mark.parametrize("configured", [False, True])
 @pytest.mark.asyncio
-async def test_contacts_denies_when_room_lock_prevents_judgment(tmp_path: Path, configured: bool) -> None:
-    """The absence of a usable judge is not permission to send into a locked contact room."""
+async def test_contacts_denies_only_when_room_lock_prevents_a_configured_judge(
+    tmp_path: Path,
+    configured: bool,
+) -> None:
+    """A locked room still permits contacts that do not require a judge."""
     config, paths = _contact_config(tmp_path, judgment={"provider": "openai_decisions"} if configured else None)
     _observe(paths, ["default"], CONTACT_ROOM)
     verdict = await check_contact_message(
@@ -328,8 +331,9 @@ async def test_contacts_denies_when_room_lock_prevents_judgment(tmp_path: Path, 
         text="Hello",
         adds_message=False,
     )
-    assert verdict.action == "deny"
-    assert "room model lock" in verdict.feedback
+    assert verdict.action == ("deny" if configured else "send")
+    if configured:
+        assert "room model lock" in verdict.feedback
 
 
 @pytest.mark.parametrize("fail_closed", [False, True])

@@ -139,8 +139,10 @@ from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, PausedAtt
 from mindroom.room_model_policy import (
     RoomModelPolicyViolation,
     active_lock_policy,
+    enforce_active_model_allowed,
     policy_is_subset_of,
     resolve_room_model_policy,
+    room_model_policy_scope,
 )
 from mindroom.room_settings import ALLOWED_MODELS, refresh_room_setting
 from mindroom.run_telemetry import TurnTelemetry, prior_approval_provider_calls, project_run_telemetry
@@ -849,11 +851,6 @@ class ApprovalContinuationRunner:
         routing_metadata: dict[str, object] | None,
     ) -> AbstractAsyncContextManager[Callable[[PausedAttempt], Awaitable[tuple[RunRequirement, ...]]]]:
         """Bind this request's approval publication and authorization to its CLI wait scope."""
-        authorize = (
-            partial(self._authorize_cli_rerun, request, active_lock_policy())
-            if request.response_envelope.origin.source_kind == "rerun"
-            else partial(self.locked.request_remains_authorized, request)
-        )
         return self._cli_approval_waits.scope(
             source_event_ids=request.sources.pending_event_ids,
             progress=progress,
@@ -869,29 +866,59 @@ class ApprovalContinuationRunner:
                 history_scope=history_scope,
                 show_tool_calls=show_tool_calls,
             ),
-            authorize=authorize,
+            authorize=partial(self._authorize_cli_approval, request, active_lock_policy()),
             settle_terminal=settle_terminal,
         )
 
-    async def _authorize_cli_rerun(self, request: ResponseRequest, bound_policy: RoomModelPolicy | None) -> bool:
-        runtime, paths, room_id = self.deps.runtime, self.deps.runtime_paths, request.room_id
+    async def _refresh_approval_policy(self, room_id: str) -> RoomModelPolicy | None:
+        """Read the lock from the joined reply owner, without trusting even a recent cached value."""
+        runtime, paths = self.deps.runtime, self.deps.runtime_paths
         client = runtime.client
-        verified = (
-            client is not None
-            and room_id in client.rooms
-            and (await refresh_room_setting(ALLOWED_MODELS, client, paths, room_id, force=True, put_state=None)).ok
-        )
-        if verified and policy_is_subset_of(bound_policy, resolve_room_model_policy(runtime.config, paths, room_id)):
-            return await self.locked.request_remains_authorized(request)
-        msg = (
-            "Room model permissions changed while awaiting CLI approval. Request a new rerun."
-            if verified
-            else "Could not verify room model lock state before resuming CLI approval"
-        )
-        error = RoomModelPolicyViolation(msg)
-        # Bash can report a tool error and keep going; terminate the provider stream as well.
-        emit_cli_suspension(error)
+        if (
+            client is None
+            or room_id not in client.rooms
+            or not (await refresh_room_setting(ALLOWED_MODELS, client, paths, room_id, force=True, put_state=None)).ok
+        ):
+            msg = "Could not verify room model lock state before resuming approval"
+            raise RoomModelPolicyViolation(msg)
+        return resolve_room_model_policy(runtime.config, paths, room_id)
+
+    async def _authorize_cli_approval(self, request: ResponseRequest, bound_policy: RoomModelPolicy | None) -> bool:
+        try:
+            policy = await self._refresh_approval_policy(request.room_id)
+        except RoomModelPolicyViolation as unverified:
+            error = unverified
+        else:
+            # The running Bash and provider keep their original policy; neither can be rebound to a narrower one.
+            if policy_is_subset_of(bound_policy, policy):
+                return await self.locked.request_remains_authorized(request)
+            msg = "Room model permissions changed while awaiting CLI approval."
+            if request.response_envelope.origin.source_kind == "rerun":
+                msg += " Request a new rerun."
+            error = RoomModelPolicyViolation(msg)
+        try:
+            # A recovered CLI run can pause in place again. Fence the ready generation, not its older resume claim.
+            ready = await self.deps.approval_store.approval_continuation_for_source(
+                request.response_envelope.source_event_id,
+            )
+            if ready is not None and ready.state == "ready" and ready.turn_id == request.turn_id:
+                await self._request_failure(ready, _error(str(error)))
+        finally:
+            # Bash can report a tool error and keep going; terminate the provider stream as well.
+            emit_cli_suspension(error)
         raise error
+
+    @staticmethod
+    def _require_continuation_models_allowed(continuation: ApprovalContinuation) -> None:
+        """Reject a durable resume before any tools or hooks run if it cannot keep its saved models."""
+        policy = active_lock_policy()
+        if policy is not None and policy.is_fail_closed:
+            msg = policy.fail_closed_reason or "Room model lock permits no models"
+            raise RoomModelPolicyViolation(msg)
+        models = (continuation.runtime_model_name, *(model for _, model in continuation.team_member_model_names))
+        for model in models:
+            if model is not None:
+                enforce_active_model_allowed(model, subsystem="Approval continuation")
 
     async def _execute_claimed_approval(
         self,
@@ -1550,7 +1577,11 @@ class ApprovalContinuationRunner:
     ) -> bool:
         """Run a claimed generation; return whether it suspended again."""
         try:
-            ending = await self._run_claimed_approval_lifecycle(claimed, target=target)
+            # The claim owns the conversation lock. Refresh here for every executable generation, including one
+            # made ready by a preceding generation in the same response lifecycle.
+            with room_model_policy_scope(await self._refresh_approval_policy(claimed.room_id)):
+                self._require_continuation_models_allowed(claimed)
+                ending = await self._run_claimed_approval_lifecycle(claimed, target=target)
         except asyncio.CancelledError as error:
             # A shutdown that hands this run to a successor runtime records it as
             # restart-interrupted and leaves the span as a crash would, for that

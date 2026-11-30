@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom.attachments.storage import parse_attachment_ids_from_event_source
@@ -30,7 +31,12 @@ from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.message_content import resolve_event_source_content
 from mindroom.matrix.thread_diagnostics import is_thread_history_degraded
 from mindroom.matrix.thread_fork_access import authorize_cross_room_fork_access
-from mindroom.matrix.thread_forks import CrossRoomForkDecision, is_thread_fork_root, with_fork_prefix
+from mindroom.matrix.thread_forks import (
+    CrossRoomForkAuthorization,
+    CrossRoomForkDecision,
+    is_thread_fork_root,
+    with_fork_prefix,
+)
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix.thread_membership import (
     RelatedEventUnavailableError,
@@ -43,7 +49,7 @@ from mindroom.matrix.thread_membership import (
     thread_messages_thread_membership_access,
 )
 from mindroom.message_target import MessageTarget
-from mindroom.room_model_policy import may_read_room_under_policy, refresh_room_model_policy
+from mindroom.room_model_policy import PolicyScopeState, authorize_room_read, refresh_room_model_policy
 from mindroom.runtime_protocols import SupportsClientConfig  # noqa: TC001
 from mindroom.thread_utils import check_agent_mentioned, should_skip_mentions
 
@@ -61,7 +67,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.identity import MatrixID
     from mindroom.matrix.media import MatrixMediaEvent
     from mindroom.matrix.relation_lookup import RelationLookup
-    from mindroom.matrix.thread_forks import CrossRoomForkAuthorization, CrossRoomForkHop
+    from mindroom.matrix.thread_forks import CrossRoomForkHop
     from mindroom.turns.facts import IngressFacts
 
 # nio retries a stalled or rate-limited homeserver read without limit.
@@ -79,17 +85,10 @@ async def authorize_model_locked_fork_access(
     target_room: nio.MatrixRoom | None = None,
     output_room_id: str | None = None,
     output_room: nio.MatrixRoom | None = None,
-) -> CrossRoomForkAuthorization | CrossRoomForkDecision:
+) -> CrossRoomForkAuthorization:
     """Check the parent lock before reading its history, then check Matrix audience and encryption."""
-    if not nonblocking and client is not None:
-        parent_room_id = hop.parent_room_id
-        await refresh_room_model_policy(config, runtime_paths, parent_room_id, client)
-        target_policy = await refresh_room_model_policy(config, runtime_paths, hop.target_room_id, client)
-        if not may_read_room_under_policy(config, runtime_paths, parent_room_id, current_policy=target_policy) or (
-            output_room_id is not None and not may_read_room_under_policy(config, runtime_paths, parent_room_id)
-        ):
-            return CrossRoomForkDecision.DENIED
-    return await authorize_cross_room_fork_access(
+    authorize_requester = partial(
+        authorize_cross_room_fork_access,
         client=client,
         config=config,
         runtime_paths=runtime_paths,
@@ -100,6 +99,19 @@ async def authorize_model_locked_fork_access(
         output_room_id=output_room_id,
         output_room=output_room,
     )
+    if nonblocking or client is None:
+        return await authorize_requester()
+    target_policy = await refresh_room_model_policy(config, runtime_paths, hop.target_room_id, client)
+    # A tool reading the fork must meet its own execution lock as well as the fork room's lock.
+    authorization = await authorize_room_read(
+        config,
+        runtime_paths,
+        hop.parent_room_id,
+        client=client,
+        authorize_requester=authorize_requester,
+        current_policies=(target_policy,) if output_room_id is None else (target_policy, PolicyScopeState.UNSCOPED),
+    )
+    return authorization if authorization is not None else CrossRoomForkAuthorization(CrossRoomForkDecision.DENIED)
 
 
 def _with_skip_mentions_metadata(content: dict[str, Any], skip_mentions: bool) -> dict[str, Any]:

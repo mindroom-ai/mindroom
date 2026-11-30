@@ -309,6 +309,12 @@ class ReactiveTriggerRecord(BaseModel):
     trigger_id: str
     rule_uid: str = Field(default_factory=lambda: uuid4().hex)
     owner_user_id: str
+    # LEGACY_COMPAT: Reactive triggers without authoring room provenance.
+    # Legacy format: spec_json has no origin_room_ids field.
+    # Last legacy release: v2026.11.778 at this base; the replacement records origin_room_ids.
+    # Handling: Default to no known authoring rooms; retain any watched room's restrictions.
+    # Coverage: tests/test_reactive_triggers_store.py::test_schema_v1_migrates_to_v2_preserving_rows_and_rejects_unknown_version
+    origin_room_ids: tuple[str, ...] = ()
     description: str = ""
     source: TriggerSourceSpec
     triage: TriageSpec | None = None
@@ -333,6 +339,12 @@ class ReactiveTriggerRecord(BaseModel):
             if isinstance(source, (RoomMessageSourceSpec, ThreadTagSourceSpec, ScriptCheckSourceSpec))
             else None
         )
+
+    @property
+    def content_room_ids(self) -> tuple[str, ...]:
+        """Return the rooms that may contribute instructions or event content to this firing."""
+        source_room = self.source_room_id
+        return self.origin_room_ids if source_room is None else (*self.origin_room_ids, source_room)
 
     @field_validator("trigger_id")
     @classmethod

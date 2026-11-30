@@ -27,7 +27,7 @@ from openai import AsyncOpenAI, OpenAI
 import mindroom.embeddings.sentence_transformers_embedder as local_embedder
 from mindroom.config.main import Config
 from mindroom.embeddings.errors import EmbedderRequestError
-from mindroom.embeddings.factory import create_configured_embedder
+from mindroom.embeddings.factory import _ConfiguredEmbedder, create_configured_embedder
 from mindroom.embeddings.ollama_embedder import OllamaEmbedder
 from mindroom.embeddings.openai_embedder import OpenAIEmbedder
 from mindroom.knowledge.index_metadata import load_publication
@@ -138,7 +138,8 @@ def embedder_case(case: dict[str, Any], root: Path, monkeypatch: pytest.MonkeyPa
         recorder = _Recorder()
         model.calls.clear()
         embedder = create_configured_embedder(config, runtime_paths)
-        _wire(embedder, recorder)
+        assert isinstance(embedder, _ConfiguredEmbedder)
+        _wire(embedder.delegate, recorder)
         texts = call["texts"]
         purpose = cast("EmbeddingPurpose", call["purpose"])
         if call["agno_method"].startswith("async_"):

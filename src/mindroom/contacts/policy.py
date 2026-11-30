@@ -2,7 +2,7 @@
 
 The conversation limit comes first, then the plugin hooks on ``contact:before_send``, then the judge when the agent has one.
 The limit is checked again last, because other messages can reach it while the hooks and the judge run.
-Everything fails closed: a message that cannot be checked is never sent.
+A configured check fails closed: a message that cannot be checked is never sent.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
-from mindroom.config.judgment_resolution import contacts_judgment
+from mindroom.config.judgment_resolution import resolve_judgment
 from mindroom.contacts.parties import party_name, party_reference
 from mindroom.hooks import EVENT_CONTACT_BEFORE_SEND, ContactBeforeSendContext, emit_policy
 from mindroom.judgment.evaluator import create_judgment_evaluator
@@ -24,6 +24,7 @@ from mindroom.matrix.guarded_rooms import guarded_room
 from mindroom.room_model_policy import (
     RoomModelPolicyViolation,
     active_lock_policy,
+    policy_allows_judgment,
     resolve_room_model_policy,
     room_model_policy_scope,
 )
@@ -128,8 +129,9 @@ async def _check_contact_message(  # noqa: PLR0911 - each independent gate names
 ) -> ContactVerdict:
     config = context.current_config
     sender = record.party(side)
-    judge = contacts_judgment(config, sender.id)
-    if judge is None and active_lock_policy() is not None:
+    contacts = config.agents[sender.id].contacts
+    judge = resolve_judgment(config, contacts.judgment) if contacts is not None else None
+    if judge is not None and not policy_allows_judgment(judge, active_lock_policy()):
         return ContactVerdict("deny", text, "The room model lock prevents checking this contact message.")
     # Another deployment's agent writes as an agent too, though nothing here runs it.
     other = record.counterparty(side)
@@ -155,7 +157,6 @@ async def _check_contact_message(  # noqa: PLR0911 - each independent gate names
         final_text = hooked.text
         if not final_text.strip():
             return ContactVerdict("deny", text, _HOOK_LEFT_IT_EMPTY)
-    contacts = config.agents[sender.id].contacts
     if contacts is not None and judge is not None:
         refusal = await _judge_refusal(
             context,

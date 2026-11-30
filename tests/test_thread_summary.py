@@ -312,6 +312,7 @@ class _RoomState:
     title_rules: dict[str, object] | Exception | nio.RoomGetStateEventError | None = None
     # The room's thread_summary_model setting, served the same way.
     title_model: dict[str, object] | Exception | nio.RoomGetStateEventError | None = None
+    model_locks: dict[str, list[str]] = field(default_factory=dict)
     _client: AsyncMock | None = field(default=None, init=False)
 
     def serve(self, client: AsyncMock) -> None:
@@ -366,7 +367,11 @@ class _RoomState:
         state_key: str = "",
     ) -> nio.RoomGetStateEventResponse | nio.RoomGetStateEventError:
         if event_type == ROOM_SETTINGS_EVENT_TYPE:
-            settings = {"thread_summary_instructions": self.title_rules, "thread_summary_model": self.title_model}
+            settings = {
+                "thread_summary_instructions": self.title_rules,
+                "thread_summary_model": self.title_model,
+                "allowed_models": {"value": self.model_locks[room_id]} if room_id in self.model_locks else None,
+            }
             rules = settings[state_key]
             if isinstance(rules, Exception):
                 raise rules
@@ -1313,23 +1318,32 @@ class TestMaybeGenerateThreadSummary:
         assert state_reads.count(ROOM_SETTINGS_EVENT_TYPE) == 2 * len(model.requests)
 
     @pytest.mark.parametrize(
-        ("authorized", "expected_title", "expected_model_calls"),
+        ("audience_allowed", "parent_locked", "child_locked", "copies_parent"),
         [
-            (True, "Source trip plan (forked)", 0),
-            (False, "Prompt title (forked)", 1),
+            (True, False, False, True),
+            (False, False, False, False),
+            (True, True, False, False),
+            (True, True, True, True),
         ],
-        ids=["authorized-copies-parent-title", "denied-falls-back-to-prompt-title"],
+        ids=["unlocked", "audience-denied", "locked-parent-denied", "compatible-locks"],
     )
     async def test_cross_room_fork_provisional_title_enforces_authorization(
         self,
         *,
-        authorized: bool,
-        expected_title: str,
-        expected_model_calls: int,
+        audience_allowed: bool,
+        parent_locked: bool,
+        child_locked: bool,
+        copies_parent: bool,
     ) -> None:
-        """Cross-room provisional title copies parent title only when authorized, else falls back to prompt text."""
+        """A cross-room fork reads its parent's title only if the audience and model lock both allow it."""
         source_room_id = "!source:localhost"
+        config = _mock_config()
+        config.models["default"] = ModelConfig(provider="openai", id="titles")
         model = self._summarizer(_title("Prompt title"))
+        if parent_locked:
+            self.room_state.model_locks[source_room_id] = ["default"]
+        if child_locked:
+            self.room_state.model_locks[_ROOM] = ["default"]
         self.client.user_id = "@mindroom_router:localhost"
         source_room = nio.MatrixRoom(source_room_id, self.client.user_id)
         source_room.members_synced = True
@@ -1339,7 +1353,7 @@ class TestMaybeGenerateThreadSummary:
         target_room.members_synced = True
         target_room.add_member(self.client.user_id, "Router", None)
         target_room.add_member("@user0:localhost", "User 0", None)
-        if not authorized:
+        if not audience_allowed:
             target_room.add_member("@outsider:localhost", "Outsider", None)
         self.client.rooms = {source_room_id: source_room, _ROOM: target_room}
 
@@ -1360,7 +1374,10 @@ class TestMaybeGenerateThreadSummary:
             serve_conversation_reader(self.conversation_reader, messages, room_id=key[0], thread_id=key[1])
             pages[key] = self.conversation_reader.read_strict.return_value
 
+        rooms_read: set[str] = set()
+
         async def read(*, room_id: str, thread_id: str, **_kwargs: object) -> object:
+            rooms_read.add(room_id)
             return pages[(room_id, thread_id)]
 
         self.conversation_reader.read.side_effect = read
@@ -1370,7 +1387,7 @@ class TestMaybeGenerateThreadSummary:
             self.client,
             _ROOM,
             "$fork",
-            _mock_config(),
+            config,
             self.rp,
             prompt_event_ids=("$fork",),
             prompt="carry on in target",
@@ -1381,8 +1398,11 @@ class TestMaybeGenerateThreadSummary:
         )
 
         (sent,) = _sent_summaries(self.client)
-        assert sent["summary"] == expected_title
-        assert len(model.requests) == expected_model_calls
+        assert (source_room_id in rooms_read) is copies_parent
+        assert sent["summary"] == ("Source trip plan (forked)" if copies_parent else "Prompt title (forked)")
+        assert len(model.requests) == int(not copies_parent)
+        if not copies_parent:
+            assert "carry on in target" in _prompt(model.requests[0])
 
     @pytest.mark.parametrize("parent_title", ["Trip plan", None], ids=["parent-title", "untitled-parent"])
     async def test_a_batch_starting_a_fork_gets_only_its_parents_title(self, parent_title: str | None) -> None:

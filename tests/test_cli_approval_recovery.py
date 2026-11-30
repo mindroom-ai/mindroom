@@ -9,7 +9,7 @@ import json
 import time
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -32,13 +32,14 @@ from mindroom.ai_run_metadata import with_prior_usage
 from mindroom.approval import execution as approval_execution
 from mindroom.approval import tool_owners as approval_tools
 from mindroom.approval.receipt_readers import approval_receipt_context
+from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.delegation.cost import SubagentCost
-from mindroom.event_journal import ApprovalCall, ApprovalDecision, approval_arguments_digest
+from mindroom.event_journal import ApprovalCall, ApprovalDecision, ApprovalDecisionMetadata, approval_arguments_digest
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import EnrichmentItem
+from mindroom.hooks import EVENT_TURN_RESOLVE_PLAN, EnrichmentItem, TurnPlan, hook
 from mindroom.knowledge.read_protocol import SearchHit
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
 from mindroom.llm.events import ToolCallOrigin
@@ -46,6 +47,7 @@ from mindroom.llm.media import Audio, Image
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution
 from mindroom.llm.usage import RunMetrics, TokenCounts
+from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.media_inputs import MediaInputs
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import (
@@ -55,6 +57,7 @@ from mindroom.response_turn import (
     TurnResume,
     apply_exact_approval_decisions,
 )
+from mindroom.room_settings import refresh_allowed_models
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_agent_state_storage, create_session_storage
 from mindroom.session_storage.store import persist_to
@@ -69,6 +72,7 @@ from mindroom.tool_system.runtime_context import (
 )
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolGate, ToolOutcome, ToolValue
 from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit
+from tests.approval_card_helpers import wait_for_pending_card
 from tests.approval_continuation_helpers import (
     RECEIPT_CALLS,
     RECEIPT_TEXT,
@@ -76,8 +80,13 @@ from tests.approval_continuation_helpers import (
     carries_approval_receipt,
     receipts,
 )
-from tests.conftest import install_model_providers, stored_session_state, unwrap_extracted_collaborator
-from tests.fakes.scripted_model import ScriptedModel, answer, usage
+from tests.conftest import (
+    SETTLE_TIMEOUT_SECONDS,
+    install_model_providers,
+    stored_session_state,
+    unwrap_extracted_collaborator,
+)
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.history_helpers import store_fold
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
@@ -90,8 +99,12 @@ from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a py
     settled_receipt,
     shell_cli_owner,
 )
-from tests.response_runner_helpers import _bot
+from tests.response_runner_helpers import _bot, _plain_request, _target
+from tests.room_settings_helpers import RoomStateHomeserver
 from tests.test_agent_cli_authority import _runtime_context, _turn_context
+from tests.test_reply_endings_characterization import _ECHO_TOOL, _new_bot, _require_echo_approval, _turn
+from tests.test_reply_endings_characterization import echo_tool as echo_tool  # noqa: PLC0414 - pytest fixture
+from tests.test_turn_lifecycle_events import _publish_hooks
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
@@ -99,8 +112,10 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.config.main import Config
+    from mindroom.hooks import TurnPlanContext
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from tests.test_reply_endings_characterization import _EchoTools
 
 
 def _minimal_build(runtime: ToolRuntimeContext, **options) -> AgentBuild:
@@ -1613,3 +1628,103 @@ async def test_an_approved_call_of_an_implied_toolkit_runs_after_its_bash_stoppe
     assert "Exact saved tool attachments.attachment decision/result:" in follow_up.text
     assert [entry.toolkit_name for entry in response.await_args.args[1].tool_trace] == ["attachments"]
     assert '"status": "ok"' in follow_up.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+@pytest.mark.parametrize("restart", [False, True], ids=["live-cli", "restart-native"])
+async def test_ordinary_approval_cannot_resume_under_a_narrowed_model_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    echo_tool: type[_EchoTools],
+    restart: bool,
+) -> None:
+    """A click after an unseen lock change must neither run the approved call nor resume the provider."""
+    call = tool_call("echo", "approved-tool", text="hi") if restart else tool_call("bash", "outer", command="hi")
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        tools=["shell", _ECHO_TOOL],
+        scripts={"default": [calls(call), answer("Resumed answer.")]},
+    )
+    bot = turn.bot
+    request = _plain_request(_target())
+    room_id, source = request.room_id, request.response_envelope.source_event_id
+    client = bot.client
+    assert client is not None
+    room_state = RoomStateHomeserver()
+    lock_key = (ROOM_SETTINGS_EVENT_TYPE, "allowed_models")
+    room_state.events[lock_key] = {"value": ["default", "writer-model"]}
+    state_read = cast("AsyncMock", client.room_get_state_event)
+    state_read.side_effect = room_state.client().room_get_state_event.side_effect
+    await refresh_allowed_models(client, bot.runtime_paths, room_id)
+
+    if not restart:
+
+        @hook(EVENT_TURN_RESOLVE_PLAN)
+        async def minimal(_ctx: TurnPlanContext) -> TurnPlan:
+            return TurnPlan(agent_mode="minimal")
+
+        async def run_shell_command(args: str, **_kwargs: object) -> str:
+            owner = shell_cli_owner(bot.orchestrator.agent_cli_registry)
+            call_id = uuid4()
+            await owner.operation(
+                window=cli_window(),
+                operation=ToolCallOperation(
+                    operation="tools.call",
+                    toolkit=_ECHO_TOOL,
+                    function="echo",
+                    arguments={"text": args},
+                    call_id=call_id,
+                ),
+            )
+            return str((await settled_receipt(owner, str(call_id)))["outcome"])
+
+        _publish_hooks(bot, [minimal])
+        install_scripted_shell(monkeypatch, run_shell_command)
+
+    _require_echo_approval(turn)
+    cards = bot._journal_store.principal("router@shared").approvals
+    resumer = bot
+    try:
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
+            response = tasks.create_task(turn.runner.generate_response(request))
+            card = await wait_for_pending_card(cards, room_id=room_id, card_event_id="$approval-card")
+            if restart:
+                await response
+                resumer = _new_bot(tmp_path)
+                resumer.config.agents["general"].tools = list(bot.config.agents["general"].tools)
+                resumer.config.tool_approval = bot.config.tool_approval
+                resumer.config.background_tool_jobs.enabled = False
+                resumer.client = client
+                await resumer._take_over_replies()
+
+            state_read.reset_mock()
+            # A live stream cannot adopt a smaller policy even when its current model remains allowed.
+            room_state.events[lock_key] = {"value": ["writer-model" if restart else "default"]}
+            decision = await cards.resolve_approval_call(
+                card.call,
+                requested_status="approved",
+                reason=None,
+                metadata=ApprovalDecisionMetadata(resolved_by=request.user_id),
+            )
+            assert decision.continuation_ready
+            if not restart:
+                bot.retry_approval_sources(room_id, (source,))
+                await response
+            # Drive the source worker for the restarted resume or any deferred failure settlement of the live wait.
+            runner = unwrap_extracted_collaborator(resumer._response_runner)
+            await runner.handoff_approval_source(source)
+            await runner.inbox.wait_for_source_owned_inbox_responses()
+    finally:
+        await shutdown_approval_runtime()
+
+    state_read.assert_any_await(room_id, *lock_key)
+    assert echo_tool.calls == []
+    assert len(turn.models["default"].requests) == 1
+    assert all("Resumed answer." not in body for body in turn.homeserver.bodies)
+    assert (await turn.reply()).terminal
+    principal = resumer.journal_principal()
+    assert await principal.approvals.approval_continuation_for_source(source) is None
+    assert not await principal.is_pending(source)

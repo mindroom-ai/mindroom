@@ -15,6 +15,8 @@ from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.config.models import ModelConfig
 from mindroom.constants import FORK_CONTENT_KEY, ORIGINAL_SENDER_KEY, RuntimePaths
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
+from mindroom.conversation_resolver import authorize_model_locked_fork_access
+from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_diagnostics import is_thread_history_degraded
 from mindroom.matrix.thread_fork_access import authorize_cross_room_fork_access
@@ -134,6 +136,8 @@ def _client(rooms: dict[str, nio.MatrixRoom], *, user_id: str = _AGENT) -> Async
                 state_key,
                 room_id,
             )
+        if event_type == ROOM_SETTINGS_EVENT_TYPE and state_key == "allowed_models" and room_id in rooms:
+            return nio.RoomGetStateEventError("not found", "M_NOT_FOUND")
         return nio.RoomGetStateEventError("forbidden")
 
     client.room_get_state = AsyncMock(side_effect=_room_state)
@@ -1276,7 +1280,7 @@ async def test_stale_cached_parent_membership_denies_cross_room_prefix_and_provi
         room_id=_TARGET,
         thread_id="$fork-ok",
         read_thread=read_thread,  # type: ignore[arg-type]
-        authorize_cross_room=lambda hop: authorize_cross_room_fork_access(
+        authorize_cross_room=lambda hop: authorize_model_locked_fork_access(
             client=client,
             config=config,
             runtime_paths=paths,
@@ -1326,7 +1330,7 @@ async def test_stale_cached_parent_membership_denies_cross_room_prefix_and_provi
         room_id=_TARGET,
         thread_id="$fork-stale",
         read_thread=read_thread,  # type: ignore[arg-type]
-        authorize_cross_room=lambda hop: authorize_cross_room_fork_access(
+        authorize_cross_room=lambda hop: authorize_model_locked_fork_access(
             client=client,
             config=config,
             runtime_paths=paths,

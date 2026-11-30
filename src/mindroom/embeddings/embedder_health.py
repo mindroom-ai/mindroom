@@ -19,7 +19,6 @@ from mindroom.logging_config import get_logger
 if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.embeddings.base import Embedder
 
 logger = get_logger(__name__)
 
@@ -64,29 +63,6 @@ def _memory_backend_uses_embedder(backend: str, search_mode: str) -> bool:
 _PROBE_TIMEOUT_SECONDS = 10.0
 
 
-def _bound_probe_client_timeout(embedder: Embedder, provider: str) -> None:
-    """Cap the probe's SDK client so a stalled endpoint fails fast.
-
-    The installed OpenAI SDK defaults allow a 600-second read timeout plus
-    retries, and the Vertex AI embedder a 60-second one plus retries, which
-    would hang `mindroom doctor` and pin probe threads for minutes; runtime
-    searches and memory keep those defaults, and only a knowledge
-    refresh, which retries itself, turns the OpenAI embedder's retries off.
-    google-genai loads only for a Vertex AI embedder.
-    """
-    from mindroom.embeddings.openai_embedder import OpenAIEmbedder  # noqa: PLC0415
-
-    if isinstance(embedder, OpenAIEmbedder):
-        embedder.timeout = _PROBE_TIMEOUT_SECONDS
-        embedder.max_retries = 0
-    elif provider == "vertex_ai":
-        from mindroom.embeddings.vertex_ai_embedder import VertexAIEmbedder  # noqa: PLC0415
-
-        if isinstance(embedder, VertexAIEmbedder):
-            embedder.timeout = _PROBE_TIMEOUT_SECONDS
-            embedder.single_attempt = True
-
-
 def probe_embedder(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -97,8 +73,12 @@ def probe_embedder(
     from mindroom.embeddings.factory import create_configured_embedder  # noqa: PLC0415
 
     try:
-        embedder = create_configured_embedder(config, runtime_paths, health_recorder=health_recorder)
-        _bound_probe_client_timeout(embedder, config.memory.embedder.provider)
+        embedder = create_configured_embedder(
+            config,
+            runtime_paths,
+            health_recorder=health_recorder,
+            probe_timeout=_PROBE_TIMEOUT_SECONDS,
+        )
         vector = embedder.embed([_PROBE_TEXT], purpose="query")[0]
     except Exception as exc:
         return describe_embedder_error(exc)

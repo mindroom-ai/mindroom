@@ -36,7 +36,7 @@ from mindroom.path_confinement import (
     read_regular_file_within_root,
     write_file_within_root,
 )
-from mindroom.thread_export.policy import export_room_is_unlocked
+from mindroom.thread_export.policy import unlocked_export_cutoff_ms
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -207,12 +207,14 @@ def _export_files(ctx: AutomationContext) -> Iterator[dict[str, os.stat_result]]
         with os.scandir(exports_fd) as entries:
             rooms = sorted(entry.name for entry in entries if entry.is_dir(follow_symlinks=False))
         for room in rooms:
-            if not export_room_is_unlocked(ctx.config, ctx.runtime_paths, room, ctx.refresh_export_room):
+            cutoff_ms = unlocked_export_cutoff_ms(ctx.config, ctx.runtime_paths, room, ctx.refresh_export_room)
+            if cutoff_ms is None:
                 continue
             found: dict[str, os.stat_result] = {}
             with suppress(FileNotFoundError), open_directory_within_root(exports_fd, room) as room_fd:
                 _walk(room_fd, f"{_EXPORTS_DIR}/{room}", found, [])
-            yield found
+            # An unlock can arrive before the exporter has reconciled old files and the room index.
+            yield {path: status for path, status in found.items() if status.st_mtime_ns > cutoff_ms * 1_000_000}
 
 
 def _read_memory_tree(root: Path, base: str) -> _Tree:

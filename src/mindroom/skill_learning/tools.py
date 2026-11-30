@@ -17,6 +17,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Literal, assert_never
 
 from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.room_model_policy import RoomModelPolicy, current_room_model_policy
 from mindroom.skill_learning.library import (
     SkillEditError,
     SkillFile,
@@ -253,8 +254,10 @@ class SkillTools:
             return await self._apply(change)
 
     async def _apply(self, change: SkillChange) -> str:
-        if self.may_learn is not None and not self.may_learn():
-            return _refusal("Skill learning is disabled by the room model lock.")
+        if isinstance(current_room_model_policy(), RoomModelPolicy) or (
+            self.may_learn is not None and not self.may_learn()
+        ):
+            return _refusal("Skill writes are disabled by the room model lock.")
         entry = self.catalog.get(change.name)
         if change.action != "create" and (refusal := self._edit_refusal(change.name, entry)) is not None:
             return refusal

@@ -86,7 +86,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.response_lifecycle import _Conversation
-    from mindroom.turn_policy import TurnPolicy
 
 refresh_room_reply_mode = partial(refresh_room_setting, REPLY_MODE)
 resolve_room_reply_mode_override = partial(resolve_room_setting, REPLY_MODE)
@@ -983,8 +982,12 @@ _WHO_ANSWERS = [
 ]
 
 
-async def _answers(config: Config, turn: _Turn) -> dict[str, str]:
+async def _answers(config: Config, turn: _Turn, *, homeserver: _Homeserver | None = None) -> dict[str, str]:
     """Plan ``turn`` on every bot in its room and return how each bot that does not ignore it answers."""
+    if homeserver is None:
+        homeserver = _Homeserver()
+        if (mode := resolve_room_reply_mode_override(runtime_paths_for(config), ROOM_ID)) is not None:
+            homeserver.events[ROOM_SETTINGS_EVENT_TYPE, "reply_mode"] = {"value": mode}
     room = _room_with_members(SENDER, *(_entity_id(config, agent).full_id for agent in turn.agents))
     mentioned = [] if turn.mention is None else [_entity_id(config, turn.mention)]
     history = None
@@ -1016,7 +1019,9 @@ async def _answers(config: Config, turn: _Turn) -> dict[str, str]:
                     source_kind=turn.source_kind,
                 )
                 dispatch = replace(dispatch, envelope=replace(dispatch.envelope, origin=origin))
-            plan = await _policy_for(config, bot).plan_turn(
+            policy = _policy_for(config, bot)
+            policy.deps.runtime.client = homeserver.client()
+            plan = await policy.plan_turn(
                 room,
                 dispatch,
                 has_active_response_for_target=lambda _target, bot=bot: bot == turn.answering,
@@ -1066,20 +1071,13 @@ async def test_a_turn_reads_the_rooms_setting_it_has_not_seen_yet(
     if setting is not None:
         homeserver.events[ROOM_SETTINGS_EVENT_TYPE, "reply_mode"] = {"value": setting}
 
-    policy_for = _policy_for
-
-    def policy_reading_the_homeserver(config: Config, agent_name: str) -> TurnPolicy:
-        policy = policy_for(config, agent_name)
-        policy.deps.runtime.client = homeserver.client()
-        return policy
-
-    with patch(f"{__name__}._policy_for", new=policy_reading_the_homeserver):
-        assert await _answers(config, _Turn()) == expected
+    assert await _answers(config, _Turn(), homeserver=homeserver) == expected
 
 
 @pytest.mark.asyncio
-async def test_a_room_that_does_not_answer_costs_a_message_one_wait(tmp_path: Path) -> None:
-    """The read made before a message is dispatched decides its turn, which does not wait for the room again."""
+@pytest.mark.parametrize("lock_read_stalls", [False, True], ids=["verified-unlocked", "unverified"])
+async def test_a_room_that_does_not_answer_costs_a_message_one_wait(tmp_path: Path, *, lock_read_stalls: bool) -> None:
+    """The pre-dispatch settings reads time out once; an unchecked lock, unlike other settings, blocks the turn."""
     config = bind_runtime_paths(
         Config(agents={"general": AgentConfig(display_name="General", rooms=[ROOM_ID])}),
         test_runtime_paths(tmp_path),
@@ -1092,10 +1090,19 @@ async def test_a_room_that_does_not_answer_costs_a_message_one_wait(tmp_path: Pa
     for member in (SENDER, bot.client.user_id):
         room.add_member(member, member, None)
 
-    async def stalls(*_args: object, **_kwargs: object) -> None:
-        await asyncio.Event().wait()
+    reads_before_timeout: list[int] = []
 
-    bot.client.room_get_state_event = AsyncMock(side_effect=stalls)
+    async def read(room_id: str, _type: str, key: str) -> nio.RoomGetStateEventError:
+        if lock_read_stalls or key != "allowed_models":
+            try:
+                await asyncio.Event().wait()
+            finally:
+                reads_before_timeout.append(bot.client.room_get_state_event.await_count)
+        absent = nio.RoomGetStateEventError("Absent", "M_NOT_FOUND", room_id=room_id)
+        absent.http_status = 404
+        return absent
+
+    bot.client.room_get_state_event.side_effect = read
 
     with patch("mindroom.room_settings._REQUEST_TIMEOUT_SECONDS", 0.05):
         message = _text_message(paths, "$event", "hello")
@@ -1105,9 +1112,17 @@ async def test_a_room_that_does_not_answer_costs_a_message_one_wait(tmp_path: Pa
             await bot._journal_dispatcher.drain_once()
             await drain_coalescing(bot)
 
-    assert generate.await_count == 1
     reads = [call.args[2] for call in bot.client.room_get_state_event.await_args_list]
     assert sorted(reads) == ["allowed_models", "model", "reply_mode", "thread_mode"]
+    assert reads_before_timeout[0] == len(reads)  # One concurrent batch, not back-to-back timeouts.
+    if lock_read_stalls:
+        generate.assert_not_awaited()
+        assert any(
+            "Room model lock: Could not verify room model lock state" in call.kwargs["content"].get("body", "")
+            for call in bot.client.room_send.await_args_list
+        )
+    else:
+        generate.assert_awaited_once()
 
 
 @pytest.mark.asyncio

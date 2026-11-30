@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import sqlite3
@@ -39,11 +40,13 @@ from mindroom.requester_identity import (
     is_persisted_managed_entity_id,
     managed_entity_user_ids,
 )
-from mindroom.room_model_policy import may_send_to_room_under_policy, refresh_room_model_policy
-from mindroom.room_settings import refresh_allowed_models
+from mindroom.room_model_policy import RoomModelPolicy, policy_is_subset_of, resolve_origin_rooms_policy
+from mindroom.room_settings import ALLOWED_MODELS, allowed_models_state_recent, refresh_room_setting
 from mindroom.thread_tags import reopen_thread_if_resolved
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
     import nio
 
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
@@ -66,6 +69,28 @@ class DispatchResult:
     status: Literal["delivered", "retry", "skipped"]
     matrix_event_id: str | None = None
     reason: str | None = None
+
+
+async def refresh_reactive_content_policy(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    room_ids: Sequence[str],
+    client_for_room: Callable[[str], nio.AsyncClient | None],
+) -> RoomModelPolicy | None:
+    """Intersect live policies for the rooms whose content the operation may expose."""
+    rooms = tuple(dict.fromkeys(room_ids))
+
+    async def verified(room_id: str) -> bool:
+        client = client_for_room(room_id)
+        if client is None:
+            return allowed_models_state_recent(runtime_paths, room_id)
+        state = await refresh_room_setting(ALLOWED_MODELS, client, runtime_paths, room_id, force=True, put_state=None)
+        return state.ok
+
+    for room_id, ok in zip(rooms, await asyncio.gather(*(verified(room) for room in rooms)), strict=True):
+        if not ok:
+            return RoomModelPolicy(room_id, (), "Could not verify reactive trigger room model lock state")
+    return resolve_origin_rooms_policy(config, runtime_paths, rooms)
 
 
 def build_reactive_trigger_transaction_id(firing: FiringRecord) -> str:
@@ -430,6 +455,7 @@ async def dispatch_reactive_trigger(
     store: ReactiveTriggerStore,
     target_bot: AgentBot | None,
     source_bot: AgentBot | None = None,
+    origin_room_client: Callable[[str], nio.AsyncClient | None] | None = None,
     config: Config,
     runtime_paths: RuntimePaths,
     memberships: AgentReplyMembershipIndex,
@@ -441,6 +467,7 @@ async def dispatch_reactive_trigger(
         firing=firing,
         target_bot=target_bot,
         source_bot=source_bot,
+        origin_room_client=origin_room_client,
         config=config,
         runtime_paths=runtime_paths,
         memberships=memberships,
@@ -569,6 +596,7 @@ async def _check_dispatch_preconditions(
     firing: FiringRecord,
     target_bot: AgentBot | None,
     source_bot: AgentBot | None,
+    origin_room_client: Callable[[str], nio.AsyncClient | None] | None,
     config: Config,
     runtime_paths: RuntimePaths,
     memberships: AgentReplyMembershipIndex,
@@ -602,21 +630,27 @@ async def _check_dispatch_preconditions(
     if rejection is not None:
         return rejection
 
-    source_room_id = rule.source_room_id
     target_room_id = rule.target.room_id
-    if source_room_id is not None and source_room_id != target_room_id:
-        policy = await refresh_room_model_policy(config, runtime_paths, source_room_id, effective_source_bot.client)
-        if policy is not None:
-            assert target_bot.client is not None
-            await refresh_allowed_models(target_bot.client, runtime_paths, target_room_id)
-            if not may_send_to_room_under_policy(config, runtime_paths, target_room_id, current_policy=policy):
-                logger.warning(
-                    "reactive_trigger_room_model_lock_blocked_dispatch",
-                    trigger_id=rule.trigger_id,
-                    source_room_id=source_room_id,
-                    target_room_id=target_room_id,
-                )
-                return DispatchResult(status="skipped", reason="room_model_lock")
+    foreign_rooms = tuple(room for room in rule.content_room_ids if room != target_room_id)
+
+    def client_for_room(room_id: str) -> nio.AsyncClient | None:
+        if room_id == target_room_id:
+            return target_bot.client
+        if origin_room_client is not None:
+            return origin_room_client(room_id)
+        return effective_source_bot.client if room_id == rule.source_room_id else None
+
+    policy = await refresh_reactive_content_policy(config, runtime_paths, foreign_rooms, client_for_room)
+    if policy is not None:
+        target_policy = await refresh_reactive_content_policy(config, runtime_paths, (target_room_id,), client_for_room)
+        if not policy_is_subset_of(target_policy, policy):
+            logger.warning(
+                "reactive_trigger_room_model_lock_blocked_dispatch",
+                trigger_id=rule.trigger_id,
+                source_room_id=policy.room_id,
+                target_room_id=target_room_id,
+            )
+            return DispatchResult(status="skipped", reason="room_model_lock")
     return None
 
 

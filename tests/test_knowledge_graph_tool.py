@@ -24,6 +24,7 @@ from mindroom.knowledge_graph.store import (
     _MergedEntities,
     set_knowledge_graph_store,
 )
+from mindroom.room_model_policy import RoomModelPolicy, room_model_policy_scope
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.toolkits import adapt_toolkit
@@ -381,6 +382,22 @@ async def test_graph_edits_change_only_the_callers_graph(tmp_path: Path, store: 
         ("update_entity_summary", graph, "alice-id", "Alice leads Atlas."),
         ("update_entity_summary", graph, "nope", "x"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_locked_room_cannot_rewrite_graph_entities(tmp_path: Path, store: _Store) -> None:
+    """Lookup and deletion do not publish room content; summaries and merges must not reach the store."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
+    tools = KnowledgeGraphTools("mind", _config(edits=True), paths, None)
+
+    with room_model_policy_scope(RoomModelPolicy("!room:example.test", ("luna",))):
+        updated = await tools.knowledge_graph("update_summary", entity_id="alice-id", summary="Private")
+        merged = await tools.knowledge_graph("merge", duplicate_id="stray-alice-id", into_id="alice-id")
+        assert all("room model lock" in result for result in (updated, merged))
+        assert store.edits == []
+        assert "Alice leads Atlas." in await tools.knowledge_graph("entity", "Alice")
+        assert "Alice leads Project Atlas" in await tools.knowledge_graph("search", "Atlas")
+        assert "Deleted the fact" in await tools.knowledge_graph("delete_fact", fact_id=FACT_ID)
 
 
 @pytest.mark.asyncio

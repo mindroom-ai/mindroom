@@ -7,7 +7,7 @@ import json
 from typing import Literal, get_type_hints
 
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ValidationError, create_model
 
 from mindroom.tool_system import worker_routing
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, serialize_tool_execution_identity
@@ -28,21 +28,20 @@ _SCHEMA_DIGESTS = {
     12: "25d680524f1632af22f889aa725da1d9efa512dc2cda7e6080b8563d54961e45",
     13: "170aae16eebaeda975f897e98c9dcf8e6ac12613d9d2e63be24194c0e79807e6",
     14: "5ea67313bd11253bfeded87408407a95aa11c7bf2a6207033640641c7de3197b",
-    15: "98c3c1e2861b77258b633ae4c73fc2b95e3d7f938b3254944f5d0f2729938d44",
 }
 # The opt-in fields of each wire model, with the worker protocol that was current when each one was added.
 _OPT_IN_FIELDS = {
-    "ExecuteRequest": {"structured_result": 8},
+    "ExecuteRequest": {"structured_result": 8, "room_model_scope": 14},
     "ExecuteResponse": {"metadata": 8},
 }
-# What a plain call sends and gets back at protocol 15 with no opt-in field.
+# What a plain call sends and gets back at protocol 14 with no opt-in field.
 _PLAIN_REQUEST = (
-    '{"protocol":15,"worker_key":null,"worker_scope":null,"routing_agent_name":null,"execution_identity":null,'
+    '{"protocol":14,"worker_key":null,"worker_scope":null,"routing_agent_name":null,"execution_identity":null,'
     '"private_agent_names":null,"config_snapshot":null,"base_dir":null,"tool_name":"shell",'
     '"function_name":"run_shell_command","args":[],"kwargs":{"args":"echo hi"},"lease_id":null,'
     '"tool_config_overrides":{},"tool_init_overrides":{},"execution_env":{},'
     '"environment":{"set_names":[],"unset_names":[],"path_prepend":[]},"extra_env_passthrough":null,'
-    '"request_id":null,"run_as_job":false,"stream_io":false,"sandbox":false,"shell_scope_id":null,"room_model_scope":null}'
+    '"request_id":null,"run_as_job":false,"stream_io":false,"sandbox":false,"shell_scope_id":null}'
 )
 _PLAIN_ANSWERS = (
     '{"ok":true,"result":"hi","error":null,"failure_kind":null,"is_error":false,"counts_as_tool_failure":true,"shell_backgrounded":false}',
@@ -188,13 +187,36 @@ def test_a_call_that_opts_in_carries_its_field_which_an_older_peer_refuses() -> 
         )
 
 
-@pytest.mark.parametrize("scope", ["unlocked", ("!room:test", ("local",), None), ("!room:test", (), "Unverified")])
-def test_worker_call_round_trips_room_model_scope(scope: protocol.WorkerRoomModelScope) -> None:
-    """An unlocked call is distinct from an unchecked call, and locked calls keep their exact restrictions."""
-    request = protocol.ExecuteRequest(
-        protocol=protocol.WORKER_PROTOCOL_VERSION,
-        tool_name="shell",
-        function_name="run_shell_command",
-        room_model_scope=scope,
+def test_room_model_scope_is_opt_in_on_protocol_14() -> None:
+    """Only a call under a lock differs on the wire; a v14 peer without scope support refuses it."""
+    legacy_execute_request = create_model(
+        "LegacyV14ExecuteRequest",
+        __config__=protocol.ExecuteRequest.model_config,
+        **{
+            name: (field.annotation, field)
+            for name, field in protocol.ExecuteRequest.model_fields.items()
+            if name != "room_model_scope"
+        },
     )
-    assert protocol.ExecuteRequest.model_validate_json(request.model_dump_json()).room_model_scope == scope
+    ordinary = protocol.ExecuteRequest.model_validate_json(_PLAIN_REQUEST)
+    unlocked = ordinary.model_copy(update={"room_model_scope": "unlocked"})
+    for request in (ordinary, unlocked):
+        payload = request.model_dump(mode="json")
+        assert "room_model_scope" not in payload
+        assert legacy_execute_request.model_validate(payload).model_dump_json() == _PLAIN_REQUEST
+
+    for scope in (("!room:test", ("local",), None), ("!room:test", (), "Unverified")):
+        locked = ordinary.model_copy(update={"room_model_scope": scope})
+        payload = locked.model_dump(mode="json")
+        assert protocol.ExecuteRequest.model_validate(payload).room_model_scope == scope
+        with pytest.raises(ValidationError, match="Extra inputs are not permitted") as refused:
+            legacy_execute_request.model_validate(payload)
+        assert [error["loc"] for error in refused.value.errors()] == [("room_model_scope",)]
+
+    # A caller explicitly constructing JSON can still supply the unlock marker for a strict-scope runner.
+    assert (
+        protocol.ExecuteRequest.model_validate(
+            {**ordinary.model_dump(mode="json"), "room_model_scope": "unlocked"},
+        ).room_model_scope
+        == "unlocked"
+    )

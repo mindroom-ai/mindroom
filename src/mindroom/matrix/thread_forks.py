@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, TypeIs
@@ -13,6 +15,7 @@ from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_hi
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
 
+    import nio
     from structlog.stdlib import BoundLogger
 
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -88,6 +91,42 @@ def thread_fork_reference(content: Mapping[str, Any]) -> _ThreadForkReference | 
             return None
         room_id = raw_room_id
     return _ThreadForkReference(room_id=room_id, thread_id=thread_id, event_id=event_id)
+
+
+async def read_thread_fork_ancestry(
+    client: nio.AsyncClient,
+    room_id: str,
+    thread_id: str,
+) -> tuple[tuple[str, int], ...] | None:
+    """Return the timestamps and rooms of the child and each parent root, or None if unreadable."""
+    import aiohttp  # noqa: PLC0415 - parsing fork metadata alone does not need a Matrix client
+    import nio  # noqa: PLC0415
+
+    visited: set[tuple[str, str]] = set()
+    roots: list[tuple[str, int]] = []
+    with suppress(TimeoutError, aiohttp.ClientError):
+        async with asyncio.timeout(5):
+            for _ in range(_MAX_FORK_DEPTH + 1):
+                key = (room_id, thread_id)
+                if key in visited:
+                    return None
+                response = await client.room_get_event(room_id, thread_id)
+                if not isinstance(response, nio.RoomGetEventResponse) or not isinstance(
+                    response.event,
+                    nio.RoomMessage,
+                ):
+                    return None
+                root = response.event
+                content = root.source.get("content")
+                if root.event_id != thread_id or not isinstance(content, dict):
+                    return None
+                roots.append((room_id, root.server_timestamp))
+                reference = thread_fork_reference(content)
+                if reference is None:
+                    return tuple(roots)
+                visited.add(key)
+                room_id, thread_id = reference.resolved_room_id(room_id), reference.thread_id
+    return None
 
 
 def _message_room_id(message: ResolvedVisibleMessage, default_room_id: str) -> str:

@@ -61,13 +61,10 @@ from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.requester_identity import is_access_checked_requester_id
 from mindroom.room_model_policy import (
-    RoomModelPolicy,
     RoomModelPolicyViolation,
     active_lock_policy,
-    current_room_model_policy,
-    intersect_policies,
+    effective_room_policy,
     redirect_model_for_policy,
-    resolve_origin_rooms_policy,
 )
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
@@ -923,18 +920,10 @@ def _explicit_model_refusal(model: str | None, config: Config, paths: RuntimePat
         available_models = ", ".join(sorted(config.models))
         detail = reason or f"Unknown model '{model}'. Available models: {available_models}"
         return f"Cannot delegate: {detail}."
-    policy = _delegation_policy(config, paths, tool_origin_room_ids(room_id))
+    policy = effective_room_policy(config, paths, *tool_origin_room_ids(room_id))
     if policy is not None and not policy.allows_model(model):
         return f"Cannot delegate: model {model!r} is not permitted by the room model lock."
     return None
-
-
-def _delegation_policy(config: Config, paths: RuntimePaths, origins: tuple[str, ...]) -> RoomModelPolicy | None:
-    active = current_room_model_policy()
-    return intersect_policies(
-        active if isinstance(active, RoomModelPolicy) else None,
-        resolve_origin_rooms_policy(config, paths, origins),
-    )
 
 
 def _enforce_child_model(child: DelegationChild, config: Config, paths: RuntimePaths, room_id: str | None) -> None:
@@ -1009,7 +998,7 @@ def prepare_child_turn(
     origins = tool_origin_room_ids(owner.room_id, identity.room_id, *(previous.origin_room_ids if previous else ()))
     # A prior choice is inherited on a follow-up, not a request to bypass a newer lock.
     if previous is not None:
-        policy = _delegation_policy(config, runtime_paths, origins)
+        policy = effective_room_policy(config, runtime_paths, *origins)
         if policy is not None and model is not None and not policy.allows_model(model) and not policy.is_fail_closed:
             model = redirect_model_for_policy(config, runtime_paths, identity.room_id, policy)
     # Each turn checks the budget against the requested model, so a follow-up recovers once spend is under the cap.

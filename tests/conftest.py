@@ -1646,6 +1646,7 @@ def make_matrix_client_mock(*, user_id: str = "@mindroom_test:example.com") -> A
     client.add_event_callback = MagicMock()
     client.add_response_callback = MagicMock()
     client.get_presence = AsyncMock(return_value=presence_response)
+    client.room_get_state_event.return_value = nio.RoomGetStateEventError("No state", status_code="M_NOT_FOUND")
     client.room_get_event = AsyncMock(
         side_effect=lambda _room_id, event_id: _make_room_get_event_response(event_id, sender=user_id),
     )

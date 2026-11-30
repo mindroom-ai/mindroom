@@ -20,10 +20,12 @@ from mindroom.config.cold_cache import ColdCacheConfig
 from mindroom.config.participation import ParticipationConfig
 from mindroom.contacts.policy import check_contact_message
 from mindroom.custom_tools.delegate import DelegateTools
+from mindroom.custom_tools.knowledge_graph import KnowledgeGraphTools
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.matrix_voice_message import MatrixVoiceMessageTools
 from mindroom.custom_tools.memory import MemoryTools
 from mindroom.custom_tools.openai_media import OpenAITools
+from mindroom.custom_tools.skill_manage import SkillManageTools
 from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.embeddings.factory import create_configured_embedder
 from mindroom.event_journal import EventClass, EventKind
@@ -104,7 +106,7 @@ from tests.test_room_model_lock_enforcement import ROOM, _observe
 from tests.test_room_model_lock_isolation import _lock_reader
 from tests.test_scheduled_task_runtime import TASK_ID, _save_task, _SharedRoom, _workflow
 from tests.test_skill_learning import ALICE as LEARNER
-from tests.test_skill_learning import _count, _learner, _runner, _tool_turn
+from tests.test_skill_learning import HANDWRITTEN, _count, _learner, _runner, _tool_turn
 from tests.test_skill_learning import _seed as _seed_learning
 from tests.test_thread_models import _conversation_event
 from tests.test_thread_summary import _make_thread_history, _sent_summaries, _summary_pass
@@ -432,6 +434,28 @@ async def test_memory_knowledge_voice_and_ai_tool(locked: Canary, tmp_path: Path
         assert "room model lock" in str(step.call.result)
     assert _workspace_files(tmp_path) == before
     client.room_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_skill_and_graph_tools_cannot_publish_locked_room_content(locked: Canary) -> None:
+    """Neither tool can carry private room text into a library shared with another room."""
+    paths, config = locked.paths, locked.config()
+    config.agents["general"].knowledge_graph = True
+    config.agents["general"].knowledge_graph_edits = True
+    root = agent_workspace_root_path(paths.storage_root, "general") / "skills"
+    root.parent.mkdir(parents=True, exist_ok=True)
+    before = _workspace_files(paths.storage_root)
+
+    with room_model_policy_scope(resolve_room_model_policy(config, paths, ROOM)):
+        skills = SkillManageTools("general", config, paths, root)
+        content = HANDWRITTEN.replace("Body", "Private picnic")
+        created = await skills.skill_manage("create", "handwritten", content=content)
+        assert "room model lock" in json.loads(created)["error"]
+        graph = KnowledgeGraphTools("general", config, paths, None)
+        assert "room model lock" in await graph.knowledge_graph("update_summary", entity_id="picnic", summary="Private")
+        assert "room model lock" in await graph.knowledge_graph("merge", duplicate_id="private", into_id="public")
+
+    assert _workspace_files(paths.storage_root) == before
 
 
 @pytest.mark.asyncio

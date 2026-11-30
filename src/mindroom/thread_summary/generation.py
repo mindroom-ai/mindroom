@@ -17,11 +17,8 @@ from mindroom.llm.provider import RequestOverrides
 from mindroom.logging_config import get_logger
 from mindroom.providers import registry as provider_registry
 from mindroom.room_model_policy import (
-    RoomModelPolicy,
-    current_room_model_policy,
-    intersect_policies,
+    effective_room_policy,
     redirect_model_for_policy,
-    resolve_room_model_policy,
 )
 from mindroom.room_settings import ROOM_TEXT_SETTING_MAX_LENGTH, read_room_text_setting
 from mindroom.thread_summary.notices import normalize_thread_summary_text
@@ -196,11 +193,7 @@ def resolve_thread_summary_model_name(
         or config.defaults.thread_summary_model
         or "default"
     )
-    current = current_room_model_policy()
-    policy = intersect_policies(
-        current if isinstance(current, RoomModelPolicy) else None,
-        resolve_room_model_policy(config, runtime_paths, room_id) if room_id is not None else None,
-    )
+    policy = effective_room_policy(config, runtime_paths, room_id)
     if policy is None or policy.allows_model(name):
         return name
     return None if policy.is_fail_closed else redirect_model_for_policy(config, runtime_paths, room_id, policy)

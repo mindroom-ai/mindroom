@@ -26,6 +26,7 @@ from mindroom.agent_loop.tools import PreparedTools
 from mindroom.custom_tools.dynamic_tools import DynamicToolsToolkit
 from mindroom.custom_tools.skill_manage import SkillManageTools
 from mindroom.helper_usage import HelperUsageOwner, record_run_usage
+from mindroom.history.session_runs import ROOM_MODEL_LOCKED_RUN_METADATA_KEY
 from mindroom.llm.messages import Message
 from mindroom.llm.prompt_cache import assess_idle_prompt_cache, carried_answered_audio, prompt_activity_window
 from mindroom.llm.provider import DeferredTools
@@ -35,6 +36,7 @@ from mindroom.llm.usage import RunMetrics
 from mindroom.logging_config import get_logger
 from mindroom.model_usage import context_input_tokens_from_counts
 from mindroom.providers import registry as provider_registry
+from mindroom.room_settings import room_history_cutoff_ms
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.skill_learning.tools import SkillCatalog, SkillTools, load_skill_catalog
 from mindroom.skill_learning.transcript import conversation_messages, render_transcript
@@ -56,6 +58,7 @@ if TYPE_CHECKING:
     from mindroom.history.conversation_text import Utterance
     from mindroom.llm.provider import ModelProvider, ModelRequest, TokenCounter, ToolSpec
     from mindroom.llm.usage import MessageMetrics
+    from mindroom.session_storage.types import ConversationSession
     from mindroom.skill_learning.capture import CapturedRequest
     from mindroom.skill_learning.tools import ReviewProgress
     from mindroom.tool_system.invocation import ToolCall, ToolNext
@@ -409,17 +412,15 @@ async def _replay(
     catalog: SkillCatalog,
     tools: SkillTools,
     captured: CapturedRequest | None,
+    session: ConversationSession | None,
 ) -> _ReviewRequest | None:
     """Return a review that replays the stored conversation as a digest, like Hermes' routed review.
 
     Returns None when the conversation has no stored session left to review.
     """
     model_name = _replay_model_name(config, runtime_paths, agent_name, identity, captured)
-    session = await asyncio.to_thread(
-        lambda: create_session_storage(agent_name, config, runtime_paths, execution_identity=identity).load_session(
-            session_id,
-        ),
-    )
+    if session is None:
+        session = await asyncio.to_thread(_load_session, config, runtime_paths, agent_name, session_id, identity)
     if session is None:
         return None
     model = provider_registry.build_model_provider(config, runtime_paths, model_name, execution_identity=identity)
@@ -471,7 +472,12 @@ def _context_tokens(config: Config, model: ModelProvider, model_name: str, metri
     )
 
 
-def _review_hooks(config: Config, review: _ReviewRequest, metrics: RunMetrics) -> LoopHooks:
+def _review_hooks(
+    config: Config,
+    review: _ReviewRequest,
+    metrics: RunMetrics,
+    may_learn: Callable[[], bool],
+) -> LoopHooks:
     """Return the hooks of one review's loop: its input budget, the tool definitions it offers, and its output limit.
 
     Like an agent's reply, a review answers the tool calls of a response the output limit cut off instead of running
@@ -480,6 +486,8 @@ def _review_hooks(config: Config, review: _ReviewRequest, metrics: RunMetrics) -
     budget_tokens = _review_input_budget_tokens(config, review.model_name)
 
     async def within_budget(_state: LoopState) -> RequestDecision:
+        if not may_learn():
+            return EndRun()
         # Like Hermes, the review ends before its next request once the input it sent reached the budget.
         if (spent := _context_tokens(config, review.model, review.model_name, metrics)) < budget_tokens:
             return SendRequest()
@@ -502,6 +510,25 @@ def _review_hooks(config: Config, review: _ReviewRequest, metrics: RunMetrics) -
     )
 
 
+def _load_session(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    agent_name: str,
+    session_id: str,
+    identity: ToolExecutionIdentity | None,
+    *,
+    cutoff_ms: int | None = None,
+) -> ConversationSession | None:
+    """Load only a session whose stored turns and compaction history are safe to replay."""
+    storage = create_session_storage(agent_name, config, runtime_paths, execution_identity=identity)
+    session = storage.load_session(session_id)
+    if session is None or (cutoff_ms is not None and session.created_at <= cutoff_ms // 1000):
+        return None
+    if any((run.metadata or {}).get(ROOM_MODEL_LOCKED_RUN_METADATA_KEY) is True for run in session.runs):
+        return None
+    return session
+
+
 async def review_conversation(
     *,
     config: Config,
@@ -513,17 +540,49 @@ async def review_conversation(
     captured: CapturedRequest | None,
     progress: ReviewProgress,
     may_learn: Callable[[], bool] | None = None,
+    thread_started_at_ms: int | None = None,
 ) -> None:
     """Run one review, recording each skill it creates or updates in ``progress`` as the write lands."""
+    room_id = identity.room_id if identity is not None else None
+    cutoff_ms = None if room_id is None else room_history_cutoff_ms(runtime_paths, room_id)
+
+    def still_allowed() -> bool:
+        return (may_learn is None or may_learn()) and (
+            room_id is None or room_history_cutoff_ms(runtime_paths, room_id) == cutoff_ms
+        )
+
+    # A newly stored session in an old thread can still replay private Matrix events, and a newer
+    # capture or summary in an old session can carry them even if the original runs were compacted away.
+    if cutoff_ms is not None and (thread_started_at_ms is None or thread_started_at_ms <= cutoff_ms):
+        return
+    session = None
+    if room_id is not None:
+        session = await asyncio.to_thread(
+            _load_session,
+            config,
+            runtime_paths,
+            agent_name,
+            session_id,
+            identity,
+            cutoff_ms=cutoff_ms,
+        )
+        if session is None:
+            return
+        if (
+            cutoff_ms is not None
+            and captured is not None
+            and not any(run.run_id == captured.run_id for run in session.runs)
+        ):
+            captured = None
     catalog = await asyncio.to_thread(load_skill_catalog, config, runtime_paths, agent_name, skills_root)
-    if may_learn is not None and not may_learn():
+    if not still_allowed():
         return
     tools = SkillTools(
         skills_root,
         dict(catalog.entries),
         catalog.reserved_names,
         progress=progress,
-        may_learn=may_learn,
+        may_learn=still_allowed,
     )
     review = _fork(config, agent_name, captured, tools, catalog) or await _replay(
         config=config,
@@ -535,6 +594,7 @@ async def review_conversation(
         catalog=catalog,
         tools=tools,
         captured=captured,
+        session=session,
     )
     if review is None:
         return
@@ -559,7 +619,7 @@ async def review_conversation(
             review.tools,
             record=record,
             run=RunContext(run_id=invocation_id, session=UnstoredSession(session_id)),
-            hooks=_review_hooks(config, review, metrics),
+            hooks=_review_hooks(config, review, metrics, still_allowed),
             max_tool_calls_per_turn=_REVIEW_MAX_TOOL_CALLS,
             request_template=review.settings,
         )

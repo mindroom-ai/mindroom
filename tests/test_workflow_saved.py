@@ -11,6 +11,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
+import nio
 import pytest
 import pytest_asyncio
 
@@ -25,6 +26,8 @@ from mindroom.commands.parsing import (
 )
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
+from mindroom.message_target import MessageTarget
+from mindroom.room_model_policy import RoomModelPolicy, room_model_policy_scope
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -36,7 +39,9 @@ from mindroom.workflow_runs.saved import (
     save_source,
     validate_workflow_name,
 )
+from tests.conftest import make_matrix_client_mock
 from tests.identity_helpers import entity_ids
+from tests.room_settings_helpers import seed_unlocked_room
 from tests.workflow_helpers import (
     CallFailed,
     FakeWorkflowGateway,
@@ -429,23 +434,80 @@ async def test_start_by_name_snapshots_the_file(tool_stack: WorkflowStack) -> No
 
 @pytest.mark.asyncio
 async def test_save_workflow_refuses_another_owners_run(tool_stack: WorkflowStack) -> None:
-    """Another requester cannot save a run they do not own, while the owner can save it once."""
+    """Only the owner, with an unlocked policy, can promote a run to the shared library."""
     source = "def main(args):\n    return 'ok'\n"
     handle = json.loads(await tool_stack.call("workflow_write", action="start", source=source))
     run_id = handle["run_id"]
     await tool_stack.until(lambda: tool_stack.store.get_run(run_id).state is WorkflowRunState.RUNNING)
 
-    other = replace(tool_stack.context, requester_id="@bob:example.test")
+    context = replace(tool_stack.context, client=make_matrix_client_mock())
+    other = replace(context, requester_id="@bob:example.test")
     with pytest.raises(CallFailed, match=rf"No workflow run {run_id} in your runs\."):
         await tool_stack.call("workflow_write", action="save", context=other, run_id=run_id, name="stolen")
 
+    with (
+        room_model_policy_scope(RoomModelPolicy(context.room_id, ("default",))),
+        pytest.raises(CallFailed, match="Room model lock denies saving"),
+    ):
+        await tool_stack.call("workflow_write", action="save", context=context, run_id=run_id, name="private")
+
     saved = json.loads(
-        await tool_stack.call("workflow_write", action="save", run_id=run_id, name="my-flow", description="My flow."),
+        await tool_stack.call(
+            "workflow_write",
+            action="save",
+            context=context,
+            run_id=run_id,
+            name="my-flow",
+            description="My flow.",
+        ),
     )
     assert saved == {"name": "my-flow", "path": "workflows/my-flow.py"}
-    workspace = tool_stack.context.agent_workspace_root(create=False)
+    workspace = context.agent_workspace_root(create=False)
     listed = list_saved(workspace)
     assert [(item.name, item.description) for item in listed] == [("my-flow", "My flow.")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True], ids=["durable-origin", "legacy-run-room"])
+async def test_workflow_save_refreshes_a_runs_origin(tool_stack: WorkflowStack, legacy: bool) -> None:
+    """An owner cannot publish a run from a newly locked origin, even with a recent unlocked observation."""
+    context = tool_stack.context
+    origin = context.room_id if legacy else "!origin:example.test"
+    run = tool_stack.reserve("def main(args):\n    return 'private'\n", origin_room_ids=() if legacy else (origin,))
+    seed_unlocked_room(context.runtime_paths, origin)
+    if legacy:
+        context = replace(context, target=MessageTarget.resolve("!public:example.test", None, None))
+    client = make_matrix_client_mock()
+    client.room_get_state_event.side_effect = lambda room, event, key: nio.RoomGetStateEventResponse(
+        {"value": ["default"]} if room == origin else {},
+        event,
+        key,
+        room,
+    )
+    context = replace(context, client=client)
+
+    with pytest.raises(CallFailed, match="Room model lock denies saving"):
+        await tool_stack.call("workflow_write", action="save", context=context, run_id=run.run_id, name="private")
+    assert not (context.agent_workspace_root() / "workflows").exists()
+
+
+@pytest.mark.asyncio
+async def test_workflow_save_requires_a_verified_origin(tool_stack: WorkflowStack) -> None:
+    """A failed origin read must not let a warm unlocked cache authorize sharing a run."""
+    origin = "!origin:example.test"
+    run = tool_stack.reserve("def main(args):\n    return 'private'\n", origin_room_ids=(origin,))
+    client = make_matrix_client_mock()
+    client.room_get_state_event.side_effect = lambda room, event, key: (
+        nio.RoomGetStateEventError("Unavailable", "M_UNKNOWN", room_id=room)
+        if room == origin
+        else nio.RoomGetStateEventResponse({}, event, key, room)
+    )
+    context = replace(tool_stack.context, client=client)
+    seed_unlocked_room(context.runtime_paths, origin)
+
+    with pytest.raises(CallFailed, match="Room model lock denies saving"):
+        await tool_stack.call("workflow_write", action="save", context=context, run_id=run.run_id, name="private")
+    assert not (context.agent_workspace_root() / "workflows").exists()
 
 
 @pytest.mark.asyncio

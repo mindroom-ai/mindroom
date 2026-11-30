@@ -13,10 +13,8 @@ from mindroom.room_model_policy import (
     RoomModelPolicy,
     RoomModelPolicyViolation,
     active_lock_policy,
-    current_room_model_policy,
-    intersect_policies,
+    effective_room_policy,
     redirect_model_for_policy,
-    resolve_room_model_policy,
 )
 from mindroom.room_settings import resolve_room_model_override
 from mindroom.thread_models import resolve_thread_model_override
@@ -126,17 +124,12 @@ def _requested_choice(
     return (room_model, "room_config") if room_model else (authored, "agent")
 
 
-def _room_policy(config: Config, runtime_paths: RuntimePaths, room_id: str) -> RoomModelPolicy | None:
-    # Also used for read-only model displays before an outbound scope exists.
-    current = current_room_model_policy()
-    return intersect_policies(
-        current if isinstance(current, RoomModelPolicy) else None,
-        resolve_room_model_policy(config, runtime_paths, room_id),
-    )
-
-
 def _turn_policy(config: Config, runtime_paths: RuntimePaths, scope: ModelScope) -> RoomModelPolicy | None:
-    policy = _room_policy(config, runtime_paths, scope.room_id) if scope.room_id is not None else active_lock_policy()
+    policy = (
+        effective_room_policy(config, runtime_paths, scope.room_id)
+        if scope.room_id is not None
+        else active_lock_policy()
+    )
     if policy is not None and policy.is_fail_closed:
         raise RoomModelPolicyViolation(policy.fail_closed_reason or "Room model lock permits no models")
     return policy
@@ -181,7 +174,7 @@ def resolve_inherited_model(
     """
     model_name, source = _requested_choice(config, runtime_paths, ModelScope(entity=entity, room_id=room_id))
     assert source not in ("explicit", "thread", "planned")
-    policy = _room_policy(config, runtime_paths, room_id)
+    policy = effective_room_policy(config, runtime_paths, room_id)
     if policy is not None and not policy.is_fail_closed and not policy.allows_model(model_name):
         model_name = redirect_model_for_policy(config, runtime_paths, room_id, policy)
     return model_name, source

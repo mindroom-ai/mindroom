@@ -24,9 +24,10 @@ from mindroom.config.main import Config
 from mindroom.config.models import RouterConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.matrix.state import update_matrix_state
+from mindroom.room_settings import ALLOWED_MODELS, refresh_allowed_models, room_history_cutoff_ms, write_room_setting
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
-from tests.room_settings_helpers import seed_unlocked_room
+from tests.room_settings_helpers import RoomStateHomeserver, seed_unlocked_room
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -230,6 +231,30 @@ def test_a_new_agent_with_only_old_files_asks_for_nothing(tmp_path: Path) -> Non
 
     workspace.write(EXPORT, "messages: [hello]\n")
     assert workspace.check() is not None
+
+
+@pytest.mark.asyncio
+async def test_dreaming_waits_for_filtered_exports_after_unlock(tmp_path: Path) -> None:
+    """An unlocked room becomes eligible only for files published after its private-history cutoff."""
+    workspace = _workspace(tmp_path)
+    room_id = "!room:example.test"
+    client = RoomStateHomeserver().client()
+    workspace.write(EXPORT, "messages: [old export]\n")
+    assert await write_room_setting(ALLOWED_MODELS, client, workspace.paths, room_id, ("default",))
+    assert await write_room_setting(ALLOWED_MODELS, client, workspace.paths, room_id, None)
+    await refresh_allowed_models(client, workspace.paths, room_id, force=True)
+    cutoff_ms = room_history_cutoff_ms(workspace.paths, room_id)
+    assert cutoff_ms is not None
+    path = workspace.root / EXPORT
+    older = (cutoff_ms - 1) * 1_000_000
+    os.utime(path, ns=(older, older))
+    assert workspace.check() is None
+
+    workspace.write(EXPORT, "messages: [after unlock]\n")
+    newer = (cutoff_ms + 1) * 1_000_000
+    os.utime(path, ns=(newer, newer))
+    _started(workspace)
+    assert f"`{EXPORT}`" in workspace.agenda()
 
 
 def test_a_freshly_exported_old_conversation_counts_by_its_last_message(tmp_path: Path) -> None:

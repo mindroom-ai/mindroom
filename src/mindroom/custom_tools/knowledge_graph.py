@@ -16,6 +16,7 @@ from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, Knowledge
 from mindroom.knowledge_graph.scope import graph_scope
 from mindroom.knowledge_graph.store import knowledge_graph_store
 from mindroom.logging_config import get_logger
+from mindroom.room_model_policy import RoomModelPolicy, current_room_model_policy
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tools.native_helpers import reject_unexpected_args, restrict_actions
 
@@ -161,7 +162,7 @@ class KnowledgeGraphTools(Toolkit):
 
         return await self._in_graph("knowledge_graph:entity", look_up)
 
-    async def knowledge_graph(  # noqa: PLR0911
+    async def knowledge_graph(  # noqa: C901, PLR0911 - validate and dispatch six graph operations
         self,
         action: _GraphAction,
         query: str | None = None,
@@ -183,6 +184,8 @@ class KnowledgeGraphTools(Toolkit):
         """
         if action in KNOWLEDGE_GRAPH_EDIT_ACTIONS and not self._edits:
             return "Error: knowledge_graph_edits is not enabled for this agent."
+        if action in {"update_summary", "merge"} and isinstance(current_room_model_policy(), RoomModelPolicy):
+            return "Error: Knowledge graph summary updates and merges are disabled by the room model lock."
         if action not in _ACTION_FIELDS:
             allowed = KNOWLEDGE_GRAPH_READ_ACTIONS if not self._edits else tuple(_ACTION_FIELDS)
             return f"Error: Unsupported action {action!r}. Expected one of: {', '.join(allowed)}."

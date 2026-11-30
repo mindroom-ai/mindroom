@@ -201,7 +201,8 @@ async def test_skill_learning_checks_active_scope_and_rechecks_room_on_backgroun
     """Neither inherited locked work nor a newly locked room can start a review."""
     config, paths = _learner(tmp_path, private=True)
     _seed_skill_learning(config, paths, _tool_turn("r1"), identity=ALICE)
-    runner = _runner(paths)
+    homeserver = RoomStateHomeserver()
+    runner = _runner(paths, homeserver.client())
     review = AsyncMock()
     monkeypatch.setattr("mindroom.skill_learning.runner.review_conversation", review)
     with room_model_policy_scope(RoomModelPolicy("!origin:example.test", ("default",))):
@@ -209,7 +210,8 @@ async def test_skill_learning_checks_active_scope_and_rechecks_room_on_backgroun
     assert ALICE.room_id is not None
     task = await _count(runner, config, identity=ALICE)
     assert task is not None
-    _observe(paths, {"value": ["default"]}, room_id=ALICE.room_id)
+    homeserver.events[LOCK_STATE_EVENT] = {"value": ["default"]}
+    _observe(paths, homeserver.events[LOCK_STATE_EVENT], room_id=ALICE.room_id)
     await task
     review.assert_not_awaited()
 

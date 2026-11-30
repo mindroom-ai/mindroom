@@ -1173,7 +1173,7 @@ def test_schema_v1_migrates_to_v2_preserving_rows_and_rejects_unknown_version(tm
                 existing_rec.rule_uid,
                 existing_rec.owner_user_id,
                 "!room:example.org",
-                existing_rec.model_dump_json(),
+                existing_rec.model_dump_json(exclude={"origin_room_ids"}),
             ),
         )
         conn.execute(
@@ -1195,6 +1195,7 @@ def test_schema_v1_migrates_to_v2_preserving_rows_and_rejects_unknown_version(tm
     loaded = store.get_trigger("legacy_msg")
     assert loaded is not None
     assert loaded.rule_uid == existing_rec.rule_uid
+    assert loaded.origin_room_ids == ()
     firings = store.list_firings(trigger_id="legacy_msg")
     assert [f.dedupe_key for f in firings] == ["$legacy1"]
 

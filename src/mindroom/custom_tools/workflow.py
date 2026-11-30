@@ -16,6 +16,7 @@ from mindroom.custom_tools.attachment_helpers import room_model_access_allowed
 from mindroom.delegation.lifecycle import running_child_id, running_child_run
 from mindroom.matrix.event_types import WORKFLOW_ANSWER_EVENT_TYPE
 from mindroom.matrix.state import resolve_room_aliases
+from mindroom.room_model_policy import RoomModelPolicy, current_room_model_policy
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload
 from mindroom.tool_jobs.runtime import (
@@ -29,6 +30,7 @@ from mindroom.tool_jobs.runtime import (
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled, toolkit_is_background_excluded
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.invocation import current_tool_call
+from mindroom.tool_system.room_policy import tool_context_room_policy
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, get_tool_runtime_context, tool_runtime_context
 from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
 from mindroom.tools.native_helpers import validate_action_params
@@ -449,6 +451,12 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
     async def _save(self, run_id: str, name: str, description: str | None) -> str:
         engine, context = _runtime()
         run = await _owned(engine, context, run_id)
+        # Older runs have their Matrix conversation in room_id but no separate origin record.
+        origins = run.origin_room_ids + ((run.room_id,) if run.room_id.startswith("!") else ())
+        async with tool_context_room_policy(context, origins, require_verified=True):
+            if isinstance(current_room_model_policy(), RoomModelPolicy):
+                msg = "Room model lock denies saving this workflow to the workspace library."
+                raise WorkflowRunStoreError(msg)
         try:
             workspace = await asyncio.to_thread(context.agent_workspace_root, create=True)
             await asyncio.to_thread(save_source, workspace, name, run.source, description)

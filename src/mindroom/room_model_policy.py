@@ -13,14 +13,17 @@ from mindroom.config.models import split_model_reference
 from mindroom.entity_resolution import canonical_room_reference, resolve_room_scoped_value
 from mindroom.logging_config import get_logger
 from mindroom.room_settings import (
+    ALLOWED_MODELS,
     allowed_models_state_recent,
     cached_allowed_models_state,
+    observe_room_history_lock,
     refresh_allowed_models,
+    refresh_room_setting,
     resolve_room_model_override,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Awaitable, Callable, Iterator, Sequence
     from pathlib import Path
 
     import nio
@@ -84,6 +87,26 @@ def configured_room_model_ceiling(config: Config, runtime_paths: RuntimePaths, r
     )
 
 
+def observe_configured_room_model_lock(config: Config, runtime_paths: RuntimePaths, room_id: str) -> bool:
+    """Record YAML lock transitions alongside Matrix transitions and return whether a ceiling exists."""
+    locked = configured_room_model_ceiling(config, runtime_paths, room_id) is not None
+    observe_room_history_lock(runtime_paths, room_id, source="configured", locked=locked)
+    return locked
+
+
+def observe_configured_room_model_locks(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    previous: Config | None = None,
+) -> None:
+    """Register known YAML locks when config becomes live, including rooms with no dispatched turns."""
+    refs = config.room_allowed_models.keys() | (previous.room_allowed_models.keys() if previous is not None else ())
+    for room_id in {canonical_room_reference(ref, runtime_paths) for ref in refs}:
+        if room_id.startswith("!"):
+            observe_configured_room_model_lock(config, runtime_paths, room_id)
+
+
 def room_lock_state(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -93,7 +116,8 @@ def room_lock_state(
 ) -> RoomLockState:
     """Classify a room for shared storage, deferring rather than discarding history on read errors."""
     state = cached_allowed_models_state(runtime_paths, room_id)
-    if state.malformed or configured_room_model_ceiling(config, runtime_paths, room_id) is not None:
+    configured = observe_configured_room_model_lock(config, runtime_paths, room_id)
+    if configured or state.malformed:
         return RoomLockState.LOCKED
     if state.read_failed_unverified:
         return RoomLockState.UNVERIFIED
@@ -164,6 +188,21 @@ def resolve_origin_rooms_policy(
     return policy
 
 
+def effective_room_policy(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *room_ids: str | None,
+    current_policy: RoomModelPolicy | PolicyScopeState | None = PolicyScopeState.UNSCOPED,
+) -> RoomModelPolicy | None:
+    """Intersect the active or explicitly supplied policy with the current locks of the given rooms."""
+    current = current_room_model_policy() if current_policy is PolicyScopeState.UNSCOPED else current_policy
+    rooms = tuple(room_id for room_id in room_ids if room_id is not None)
+    return intersect_policies(
+        current if isinstance(current, RoomModelPolicy) else None,
+        resolve_origin_rooms_policy(config, runtime_paths, rooms),
+    )
+
+
 def policy_is_subset_of(narrower: RoomModelPolicy | None, broader: RoomModelPolicy | None) -> bool:
     """Whether the narrower policy permits only models allowed by the broader, excluding unusable locks."""
     if (narrower is not None and narrower.is_fail_closed) or (broader is not None and broader.is_fail_closed):
@@ -199,6 +238,42 @@ def may_read_room_under_policy(
     source = current if isinstance(current, RoomModelPolicy) else None
     target = resolve_room_model_policy(config, runtime_paths, target_room_id)
     return _same_room(source, target, target_room_id) or policy_is_subset_of(source, target)
+
+
+async def authorize_room_read[T](
+    config: Config,
+    runtime_paths: RuntimePaths,
+    target_room_id: str,
+    *,
+    client: nio.AsyncClient | None,
+    authorize_requester: Callable[[], Awaitable[T]],
+    current_policies: tuple[RoomModelPolicy | PolicyScopeState | None, ...] = (),
+    force: bool = False,
+) -> T | None:
+    """Refresh the room lock before applying the caller's requester and audience checks.
+
+    Every policy that can receive the result must permit the read. By default this is only the active scope.
+    Return None on model-policy denial, or preserve the requester's decision and any proof it carries.
+    """
+    if client is not None:
+        read = await refresh_room_setting(
+            ALLOWED_MODELS,
+            client,
+            runtime_paths,
+            target_room_id,
+            force=force,
+            put_state=None,
+        )
+        if not read.ok:
+            return None
+    elif not allowed_models_state_recent(runtime_paths, target_room_id):
+        return None
+    policies = current_policies or (PolicyScopeState.UNSCOPED,)
+    if not all(
+        may_read_room_under_policy(config, runtime_paths, target_room_id, current_policy=policy) for policy in policies
+    ):
+        return None
+    return await authorize_requester()
 
 
 def may_send_to_room_under_policy(

@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from mindroom.config.judgment import DISABLED_JUDGMENT
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.contacts.parties import remote_party
 from mindroom.contacts.policy import (
@@ -294,6 +295,48 @@ async def test_no_hooks_no_judge_sends(tmp_path: Path) -> None:
     assert verdict == ContactVerdict("send", "Dinner at eight?")
     assert verdict.feedback == ""
     assert verdict.rewritten is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disabled", [False, True], ids=["unconfigured", "disabled"])
+async def test_locked_room_does_not_require_an_unconfigured_or_disabled_judge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    disabled: bool,
+) -> None:
+    """A room lock does not turn judgment on, and an explicit disable still overrides the default judge."""
+    config, paths = _config(tmp_path, judgment=LLM_JUDGE if disabled else None)
+    if disabled:
+        config.judgments["default"] = config.judgments.pop("contacts")
+        contacts = config.agents["mind_alice"].contacts
+        assert contacts is not None
+        contacts.judgment = DISABLED_JUDGMENT
+    config.room_allowed_models[ROOM] = ["cheap"]
+    model = _judge_model(monkeypatch, '{"decision": false}')
+
+    assert await _check(_tool_context(config, paths)) == ContactVerdict("send", "Dinner at eight?")
+    assert not model.requests
+
+
+@pytest.mark.asyncio
+async def test_judge_outside_the_room_model_lock_blocks_the_message(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An authored judge may not be bypassed just because it cannot receive the room's text."""
+    config, paths = _config(tmp_path, judgment=LLM_JUDGE)
+    config.room_allowed_models[ROOM] = ["default"]
+    model = _judge_model(monkeypatch, '{"decision": true}')
+
+    verdict = await _check(_tool_context(config, paths))
+
+    assert verdict == ContactVerdict(
+        "deny",
+        "Dinner at eight?",
+        "The room model lock prevents checking this contact message.",
+    )
+    assert not model.requests
 
 
 @pytest.mark.asyncio

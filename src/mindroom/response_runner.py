@@ -890,16 +890,13 @@ class ResponseRunner:
             # Reached only when no approval owns the source any more: whoever ended it settled its sources.
             return Owned()
 
-        rerun = continuation.origin.source_kind == "rerun"
-        policy = await self._refresh_rerun_policy(continuation.room_id) if rerun else None
-        with room_model_policy_scope(policy) if rerun else nullcontext():
-            request = self.approvals.approval_response_request(continuation, target=continuation_target(continuation))
-            await self._run_locked_response_lifecycle(
-                request,
-                response_kind=continuation_response_kind(continuation),
-                locked_operation=ownership_disappeared,
-                signal_queued_message=False,
-            )
+        request = self.approvals.approval_response_request(continuation, target=continuation_target(continuation))
+        await self._run_locked_response_lifecycle(
+            request,
+            response_kind=continuation_response_kind(continuation),
+            locked_operation=ownership_disappeared,
+            signal_queued_message=False,
+        )
 
     # What runs each kind of runtime source, looked up on the runner so a kind's handler stays its own method.
     _RUNTIME_SOURCE_HANDLERS: ClassVar[

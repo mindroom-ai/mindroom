@@ -215,6 +215,55 @@ async def test_allowed_models_caches_distinct_states(
         assert resolved.allowed_models == expected
 
 
+def test_effective_policy_retains_active_order_and_intersects_other_rooms(paths: RuntimePaths) -> None:
+    """One lookup narrows active scope and preserves fail-closed target state."""
+    config = _config(paths, room_allowed_models={OTHER: ["local", "trusted"]})
+    active = policy.RoomModelPolicy(ROOM, ("trusted", "default", "local"))
+    with policy.room_model_policy_scope(active):
+        assert policy.effective_room_policy(config, paths, None, OTHER) == policy.RoomModelPolicy(
+            ROOM,
+            ("trusted", "local"),
+        )
+        _observe(paths, {"value": []}, room_id=OTHER)
+        effective = policy.effective_room_policy(config, paths, OTHER)
+        assert effective is not None
+        assert effective.is_fail_closed
+
+
+def test_configured_lock_removal_closes_the_history_window(
+    paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Publishing a lock and removing it without any export still leaves a durable cutoff."""
+    locked = _config(paths, room_allowed_models={ROOM: ["local"]})
+    clock = Mock(wraps=room_settings.time)
+    clock.time_ns.side_effect = (1_000_000, 2_000_000)
+    monkeypatch.setattr(room_settings, "time", clock)
+
+    policy.observe_configured_room_model_locks(locked, paths)
+    assert room_settings.room_history_cutoff_ms(paths, ROOM) == 1
+    policy.observe_configured_room_model_locks(_config(paths), paths, previous=locked)
+    assert room_settings.room_history_cutoff_ms(paths, ROOM) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_cold_state_read_closes_a_pre_restart_history_window(
+    paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 404 on the successor cannot discard the historical boundary kept by the prior runtime."""
+    clock = Mock(wraps=room_settings.time)
+    clock.time_ns.side_effect = (1_000_000, 2_000_000)
+    monkeypatch.setattr(room_settings, "time", clock)
+    monkeypatch.setattr(room_settings, "_known", {})
+    _observe(paths, {"value": ["local"]})
+    assert room_settings.room_history_cutoff_ms(paths, ROOM) == 1
+    room_settings._known.clear()
+
+    await room_settings.refresh_allowed_models(RoomStateHomeserver().client(), paths, ROOM)
+    assert room_settings.room_history_cutoff_ms(paths, ROOM) == 2
+
+
 def _unavailable() -> nio.RoomGetStateEventError:
     error = nio.RoomGetStateEventError("Unavailable", "M_UNKNOWN", room_id=ROOM)
     error.http_status = 503
@@ -271,7 +320,7 @@ async def test_expired_state_with_failed_refresh_is_unverified(
     homeserver.events[STATE] = {} if values is None else {"value": values}
     client = homeserver.client()
     clock = Mock(return_value=0.0)
-    monkeypatch.setattr(room_settings, "time", Mock(monotonic=clock))
+    monkeypatch.setattr(room_settings, "time", Mock(monotonic=clock, time_ns=room_settings.time.time_ns))
     await room_settings.refresh_room_settings(client, paths, ROOM, put_state=None)
     assert room_settings.cached_allowed_models_state(paths, ROOM).values == (tuple(values) if values else None)
 

@@ -78,7 +78,7 @@ from mindroom.plugin_lifecycle import PluginLifespans
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.response_activity import ActiveResponseIdentity
 from mindroom.response_admission import ResponseAdmissionGate
-from mindroom.room_model_policy import RoomLockState, room_lock_state
+from mindroom.room_model_policy import RoomLockState, observe_configured_room_model_locks, room_lock_state
 from mindroom.room_settings import refresh_allowed_models
 from mindroom.runtime_shutdown import (
     CONFIG_RELOAD_SHUTDOWN,
@@ -352,6 +352,7 @@ class _MultiAgentOrchestrator:
 
     def __post_init__(self) -> None:
         """Build the runtime's collaborators around its paths and published config."""
+        observe_configured_room_model_locks(self.config, self.runtime_paths)
         self.hook_registry_state.room_hook_owner = partial(runs_room_hooks, self)
         self._hook_lifetime = self.hook_registry_state.lifetime()
         self.fleet = EntityFleet(
@@ -1015,6 +1016,7 @@ class _MultiAgentOrchestrator:
     def _publish_config(self, plan: ConfigUpdatePlan, staged: _StagedPlugins | None) -> None:
         """Make the new config, its plugins, and its hook registry live in one step, with what running bots derive."""
         new_config = plan.new_config
+        observe_configured_room_model_locks(new_config, self.runtime_paths, previous=self.config)
         self.config = new_config
         if plan.reply_membership_policy_changed:
             self.agent_reply_membership_sync.invalidate(new_config, reason="config_reload")
