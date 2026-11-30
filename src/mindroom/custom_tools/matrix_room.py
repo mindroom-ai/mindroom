@@ -30,9 +30,8 @@ from mindroom.matrix.client_visible_messages import (
 from mindroom.matrix.joined_members import read_joined_members
 from mindroom.matrix.room_history_reads import (
     RoomThreadsPageError,
-    get_room_threads_page,
+    get_room_threads_page_with_state,
     recent_thread_reply_sources,
-    room_thread_mode_from_state_events,
 )
 from mindroom.requester_identity import equivalent_requester_ids
 from mindroom.thread_summary.state import current_thread_summary
@@ -43,43 +42,10 @@ from mindroom.tool_system.plugin_room_access import shared_room_ids
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping
 
+    from mindroom.matrix.room_history_reads import ThreadRootEvent
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 logger = get_logger(__name__)
-
-
-async def _fetch_room_state(client: nio.AsyncClient, room_id: str) -> nio.RoomGetStateResponse:
-    """Read room state once for the listing and its workflow labels."""
-    try:
-        state = await client.room_get_state(room_id)
-    except (ClientError, TimeoutError) as exc:
-        raise RoomThreadsPageError(response=f"{type(exc).__name__}: {exc}") from exc
-    if not isinstance(state, nio.RoomGetStateResponse):
-        raise RoomThreadsPageError(
-            response=f"Failed to fetch room state: {state}",
-            errcode=getattr(state, "status_code", None),
-            retry_after_ms=getattr(state, "retry_after_ms", None),
-        )
-    return state
-
-
-async def _fetch_thread_listing(
-    client: nio.AsyncClient,
-    room_id: str,
-    *,
-    limit: int,
-    page_token: str | None = None,
-    workflow: str | None,
-) -> tuple[list[nio.Event], str | None, nio.RoomGetStateResponse | None]:
-    """Reuse workflow state for mode gating; unlabelled listings only read the mode when needed."""
-    state = await _fetch_room_state(client, room_id) if workflow is not None else None
-    options = (
-        {}
-        if state is None
-        else {"include_standalone_roots": room_thread_mode_from_state_events(state.events) != "room"}
-    )
-    roots, next_token = await get_room_threads_page(client, room_id, limit=limit, page_token=page_token, **options)
-    return roots, next_token, state
 
 
 class MatrixRoomTools(Toolkit):
@@ -122,7 +88,7 @@ class MatrixRoomTools(Toolkit):
         thread_metadata = relations.get("m.thread") if isinstance(relations, dict) else None
         return thread_metadata if isinstance(thread_metadata, dict) else {}
 
-    def _thread_row(self, room_id: str, event: nio.Event) -> dict[str, object] | None:
+    def _thread_row(self, room_id: str, event: ThreadRootEvent) -> dict[str, object] | None:
         """Return a well-formed root's row from its bundled metadata; its `body_preview` is read later."""
         event_id = event.event_id
         sender = event.sender
@@ -327,7 +293,7 @@ class MatrixRoomTools(Toolkit):
         self,
         context: ToolRuntimeContext,
         room_id: str,
-        thread_roots: list[nio.Event],
+        thread_roots: list[ThreadRootEvent],
         identities: tuple[int, frozenset[str], set[str]] | None,
         *,
         state: nio.RoomGetStateResponse | None,
@@ -374,7 +340,7 @@ class MatrixRoomTools(Toolkit):
         self,
         client: nio.AsyncClient,
         room_id: str,
-        thread_roots: list[nio.Event],
+        thread_roots: list[ThreadRootEvent],
         *,
         facts: Mapping[str, dict[str, Any]],
         approvals: Mapping[str | None, int],
@@ -457,12 +423,12 @@ class MatrixRoomTools(Toolkit):
     def _thread_rows(
         self,
         room_id: str,
-        thread_roots: list[nio.Event],
+        thread_roots: list[ThreadRootEvent],
         labels: dict[str, dict[str, object]] | None,
         workflow: str | None,
-    ) -> list[tuple[dict[str, object], nio.Event]]:
+    ) -> list[tuple[dict[str, object], ThreadRootEvent]]:
         """Return each well-formed root of the asked group as its labelled row, beside the event to preview."""
-        rows: list[tuple[dict[str, object], nio.Event]] = []
+        rows: list[tuple[dict[str, object], ThreadRootEvent]] = []
         for event in thread_roots:
             label = {} if labels is None else labels.get(event.event_id, {})
             if workflow in (None, "all", label.get("workflow")) and (row := self._thread_row(room_id, event)):
@@ -472,7 +438,7 @@ class MatrixRoomTools(Toolkit):
     async def _threads_payload(
         self,
         context: ToolRuntimeContext,
-        rows: list[tuple[dict[str, object], nio.Event]],
+        rows: list[tuple[dict[str, object], ThreadRootEvent]],
         *,
         room_id: str,
         include_summaries: bool,
@@ -526,7 +492,7 @@ class MatrixRoomTools(Toolkit):
         workflow: str | None,
     ) -> str:
         try:
-            thread_roots, next_token, state = await _fetch_thread_listing(
+            thread_roots, next_token, state = await get_room_threads_page_with_state(
                 context.client,
                 room_id,
                 limit=limit,
@@ -576,11 +542,13 @@ class MatrixRoomTools(Toolkit):
         room_ids = await shared_room_ids(context, contact_room_ok=True)
         reads = asyncio.Semaphore(self._SUMMARY_READ_CONCURRENCY)
 
-        async def read_room(room_id: str) -> tuple[list[tuple[dict[str, object], nio.Event]], bool, Exception | None]:
+        async def read_room(
+            room_id: str,
+        ) -> tuple[list[tuple[dict[str, object], ThreadRootEvent]], bool, Exception | None]:
             """Return a shared room's rows, whether it has older threads, and why reading it failed."""
             async with reads:
                 try:
-                    roots, next_token, state = await _fetch_thread_listing(
+                    roots, next_token, state = await get_room_threads_page_with_state(
                         context.client,
                         room_id,
                         limit=limit,

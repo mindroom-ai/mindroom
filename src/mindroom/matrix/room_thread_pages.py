@@ -19,11 +19,13 @@ from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.matrix_identifiers import is_concrete_matrix_user_id
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Sequence
 
     from nio.events import BadEventType
 
-_ROOM_HISTORY_MESSAGE_TYPES = ("m.room.message", "m.room.encrypted")
+ROOM_HISTORY_MESSAGE_TYPES = ("m.room.message", "m.room.encrypted")
+
+type ThreadRootEvent = nio.Event | nio.BadEvent
 
 
 class RoomThreadsPageError(ValueError):
@@ -77,16 +79,20 @@ def _activity_ts(source: dict[str, Any], root_ts: object) -> int:
     return latest_ts if latest_ts is not None else _matrix_int(root_ts) or 0
 
 
-def event_activity_ts(event: nio.Event) -> int:
+def event_activity_ts(event: ThreadRootEvent) -> int:
     """Return bundled reply activity, falling back to the original event time."""
     return _activity_ts(event.source, event.server_timestamp)
 
 
-def oldest_message_ts(chunk: Iterable[nio.Event | BadEventType]) -> int | None:
-    """Read the oldest wire timestamp, including events that cannot be projected as roots."""
-    return min(
-        (ts for event in chunk if (ts := _matrix_int(_object(event.source).get("origin_server_ts"))) is not None),
-        default=None,
+def message_tail_ts(chunk: Sequence[nio.Event | BadEventType]) -> int | None:
+    """Return the last valid origin timestamp in timeline order, even for a non-root event."""
+    return next(
+        (
+            ts
+            for event in reversed(chunk)
+            if (ts := _matrix_int(_object(event.source).get("origin_server_ts"))) is not None
+        ),
+        None,
     )
 
 
@@ -152,7 +158,7 @@ async def raw_room_messages_page(
         start=start,
         limit=100,
         direction=nio.MessageDirection.back,
-        message_filter={"types": list(_ROOM_HISTORY_MESSAGE_TYPES)},
+        message_filter={"types": list(ROOM_HISTORY_MESSAGE_TYPES)},
     )
     return await _send_thread_page(client, _RawRoomMessagesResponse, method, path, room_id)
 

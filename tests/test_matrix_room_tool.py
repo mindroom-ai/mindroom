@@ -430,7 +430,7 @@ async def test_members_read_refused_for_a_membership_change_is_read_again() -> N
 
 # --- threads ---
 
-_MOCK_TARGET = "mindroom.custom_tools.matrix_room.get_room_threads_page"
+_MOCK_TARGET = "mindroom.matrix.room_thread_reads.get_room_threads_page"
 
 
 def _thread_event(
@@ -1245,7 +1245,7 @@ async def test_threads_includes_latest_activity_ts() -> None:
 
     with (
         patch(
-            "mindroom.custom_tools.matrix_room.get_room_threads_page",
+            "mindroom.matrix.room_thread_reads.get_room_threads_page",
             new=AsyncMock(return_value=([thread_root], None)),
         ),
         patch(
@@ -1314,7 +1314,7 @@ async def test_threads_resolves_large_bundled_replacement_through_canonical_visi
 
     with (
         patch(
-            "mindroom.custom_tools.matrix_room.get_room_threads_page",
+            "mindroom.matrix.room_thread_reads.get_room_threads_page",
             new=AsyncMock(return_value=([thread_root], None)),
         ),
         tool_runtime_context(ctx),
@@ -1349,7 +1349,7 @@ async def test_threads_skips_malformed_roots() -> None:
 
     with (
         patch(
-            "mindroom.custom_tools.matrix_room.get_room_threads_page",
+            "mindroom.matrix.room_thread_reads.get_room_threads_page",
             new=AsyncMock(return_value=([MalformedThreadRoot(), thread_root], None)),
         ),
         patch(
@@ -1584,7 +1584,7 @@ async def test_threads_returns_structured_transport_error() -> None:
 
     with (
         patch(
-            "mindroom.custom_tools.matrix_room.get_room_threads_page",
+            "mindroom.matrix.room_thread_reads.get_room_threads_page",
             new=AsyncMock(
                 side_effect=RoomThreadsPageError(
                     response="TimeoutError: request timed out",
@@ -1903,7 +1903,8 @@ async def test_workflow_thread_listing_reuses_state_and_masks_cross_room_standal
         room_id=room_id,
         events=[{"type": ROOM_THREAD_MODE_EVENT_TYPE, "state_key": "", "content": {"mode": mode}}],
     )
-    native = {**_thread_event("$native", reply_count=1).source, "room_id": ctx.room_id}
+    native = {**_thread_event("$native", reply_count=1).source, "room_id": ctx.room_id, "content": {}}
+    native["unsigned"]["m.relations"]["m.thread"]["latest_event"] = {"origin_server_ts": 1200}
     here = _thread_event("$alert", body="An unresolved alert", ts=2000).source
     there = {
         **_thread_event("$encrypted", ts=3000).source,
@@ -1932,7 +1933,7 @@ async def test_workflow_thread_listing_reuses_state_and_masks_cross_room_standal
     with tool_runtime_context(ctx), patch(_APPROVAL_STORE, return_value=None):
         payload = json.loads(await MatrixRoomTools().matrix_room(action="threads", room_id=target, workflow=workflow))
 
-    expected = [("$native", "Thread root")]
+    expected = [("$native", "")]
     if mode == "thread":
         expected.insert(0, ("$alert", "An unresolved alert"))
     if target == "all":
@@ -1940,6 +1941,8 @@ async def test_workflow_thread_listing_reuses_state_and_masks_cross_room_standal
     assert payload["status"] == "ok"
     assert [(row["thread_id"], row["body_preview"]) for row in payload["threads"]] == expected
     assert all(row["why"] == "your_turn" for row in payload["threads"])
+    stripped = payload["threads"][-1]
+    assert (stripped["timestamp"], stripped["latest_activity_ts"], stripped["reply_count"]) == (1000, 1200, 1)
     wanted_rooms = [ctx.room_id, "!shared:localhost"] if target == "all" else [ctx.room_id]
     assert sorted(call.args[0] for call in client.room_get_state.await_args_list) == sorted(wanted_rooms)
     client.room_get_state_event.assert_not_awaited()

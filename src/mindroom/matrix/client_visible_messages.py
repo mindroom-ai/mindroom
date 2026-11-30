@@ -321,7 +321,7 @@ async def bundled_replacement_body(
     return None
 
 
-def _room_message_fallback_body(event: nio.Event) -> str:
+def _room_message_fallback_body(event: nio.Event | nio.BadEvent) -> str:
     """Return one best-effort Matrix body for a room message event."""
     if is_visible_room_message(event):
         return event.body
@@ -414,7 +414,7 @@ def decrypt_event_with_edit(
 
 
 async def thread_root_body_preview(
-    event: nio.Event,
+    event: nio.Event | nio.BadEvent,
     *,
     client: nio.AsyncClient,
     config: Config,

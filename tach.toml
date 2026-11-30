@@ -10762,10 +10762,12 @@ from = ["mindroom.matrix.client_visible_messages"]
 
 [[interfaces]]
 expose = [
+    "ROOM_HISTORY_MESSAGE_TYPES",
     "RoomThreadsPageError",
+    "ThreadRootEvent",
     "event_activity_ts",
     "is_standalone_thread_root",
-    "oldest_message_ts",
+    "message_tail_ts",
     "raw_room_messages_page",
     "read_room_thread_mode",
     "room_thread_mode_from_state_events",
@@ -10778,6 +10780,7 @@ from = ["mindroom.matrix.room_thread_pages"]
 expose = [
     "enumerate_room_thread_root_ids",
     "get_room_threads_page",
+    "get_room_threads_page_with_state",
     "recent_thread_reply_sources",
 ]
 from = ["mindroom.matrix.room_thread_reads"]
@@ -10785,12 +10788,14 @@ from = ["mindroom.matrix.room_thread_reads"]
 [[interfaces]]
 expose = [
     "RoomThreadsPageError",
+    "ThreadRootEvent",
     "UnresolvedOpaqueRoomHistoryError",
     "enumerate_room_thread_root_ids",
     "find_outbox_delivery_event_id_via_room_messages",
     "find_response_event_ids_via_room_messages",
     "find_route_event_id_via_room_messages",
     "get_room_threads_page",
+    "get_room_threads_page_with_state",
     "missing_outbox_delivery_copy_indices_via_room_messages",
     "recent_thread_reply_sources",
     "room_thread_mode_from_state_events",

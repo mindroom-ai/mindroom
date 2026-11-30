@@ -10,10 +10,16 @@ import nio
 
 from mindroom.constants import ROUTE_EVENT_TYPE, SILENT_SCHEDULE_EVENT_TYPE
 from mindroom.matrix.event_info import EventInfo
-from mindroom.matrix.room_thread_pages import RoomThreadsPageError, room_thread_mode_from_state_events
+from mindroom.matrix.room_thread_pages import (
+    ROOM_HISTORY_MESSAGE_TYPES,
+    RoomThreadsPageError,
+    ThreadRootEvent,
+    room_thread_mode_from_state_events,
+)
 from mindroom.matrix.room_thread_reads import (
     enumerate_room_thread_root_ids,
     get_room_threads_page,
+    get_room_threads_page_with_state,
     recent_thread_reply_sources,
 )
 from mindroom.tool_system.events import tool_markers_in_text
@@ -21,7 +27,6 @@ from mindroom.tool_system.events import tool_markers_in_text
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping, Sequence
 
-_ROOM_HISTORY_MESSAGE_TYPES = ("m.room.message", "m.room.encrypted")
 _MAX_EXACT_DELIVERY_SCAN_PAGES = 10
 
 
@@ -76,7 +81,7 @@ async def find_response_event_ids_via_room_messages(
     source_event_ids: Collection[str],
     response_source_filter: Callable[[Mapping[str, Any]], bool] | None = None,
     response_content: Mapping[str, Any] | None = None,
-    event_types: Collection[str] = _ROOM_HISTORY_MESSAGE_TYPES,
+    event_types: Collection[str] = ROOM_HISTORY_MESSAGE_TYPES,
 ) -> frozenset[str]:
     """Find responses by source relation or exact frozen content."""
     sources = set(source_event_ids)
@@ -156,7 +161,7 @@ async def find_route_event_id_via_room_messages(
             client,
             room_id,
             from_token,
-            (*_ROOM_HISTORY_MESSAGE_TYPES, ROUTE_EVENT_TYPE, SILENT_SCHEDULE_EVENT_TYPE),
+            (*ROOM_HISTORY_MESSAGE_TYPES, ROUTE_EVENT_TYPE, SILENT_SCHEDULE_EVENT_TYPE),
             "route recovery",
         )
         for event in response.chunk:
@@ -340,12 +345,14 @@ async def missing_outbox_delivery_copy_indices_via_room_messages(
 
 __all__ = [
     "RoomThreadsPageError",
+    "ThreadRootEvent",
     "UnresolvedOpaqueRoomHistoryError",
     "enumerate_room_thread_root_ids",
     "find_outbox_delivery_event_id_via_room_messages",
     "find_response_event_ids_via_room_messages",
     "find_route_event_id_via_room_messages",
     "get_room_threads_page",
+    "get_room_threads_page_with_state",
     "missing_outbox_delivery_copy_indices_via_room_messages",
     "recent_thread_reply_sources",
     "room_thread_mode_from_state_events",
