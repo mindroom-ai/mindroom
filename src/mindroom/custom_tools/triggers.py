@@ -1453,8 +1453,10 @@ class TriggersTools(Toolkit):
         self._require_reactive_owner_or_admin(context, existing, allow_admin=False)
 
         now = time.time()
-        reenabling = args["enabled"] is True and not existing.enabled
         validated = await _build_updated_reactive_record(context, existing=existing, args=args, now=now)
+        reenabling = (
+            not effective_trigger_state(existing, now=now)[0] and effective_trigger_state(validated, now=now)[0]
+        )
         if reenabling and isinstance(existing.source, ScriptCheckSourceSpec):
             _require_script_check_reenable(context, existing.source)
         refreshed_tag_present = await _read_reenable_tag_state(context, existing, enabling=reenabling)
@@ -2576,7 +2578,7 @@ async def _read_reenable_tag_state(
     *,
     enabling: bool,
 ) -> bool | None:
-    if not enabling or record.enabled or not isinstance(record.source, ThreadTagSourceSpec):
+    if not enabling or not isinstance(record.source, ThreadTagSourceSpec):
         return None
     return await _read_thread_tag_present(context, record.source, preferred_agent=record.target.agent)
 
