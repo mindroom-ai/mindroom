@@ -790,6 +790,7 @@ visibility = [
     "mindroom.conversation_resolver",
     "mindroom.matrix.conversation_reads",
     "mindroom.matrix.client_visible_messages",
+    "mindroom.matrix.room_thread_pages",
     "mindroom.thread_export.projected_history",
     "mindroom.model_selection_scope",
 ]
@@ -7292,7 +7293,7 @@ visibility = [
     "mindroom.inbound_turn_normalizer",
     "mindroom.listening.service",
     "mindroom.matrix.conversation_reads",
-    "mindroom.matrix.room_history_reads",
+    "mindroom.matrix.room_thread_pages",
     "mindroom.reply_turn.enrichment",
     "mindroom.room_activity.note",
     "mindroom.routing",
@@ -7339,12 +7340,10 @@ depends_on = []
 path = "mindroom.matrix.room_history_reads"
 depends_on = [
     "mindroom.constants",
-    "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.event_info",
-    "mindroom.matrix.state_failures",
-    "mindroom.matrix_identifiers",
+    "mindroom.matrix.room_thread_pages",
+    "mindroom.matrix.room_thread_reads",
     "mindroom.tool_system.events",
-    "mindroom.logging_config",
 ]
 visibility = [
     "mindroom.approval.transport",
@@ -7357,6 +7356,29 @@ visibility = [
     "mindroom.visible_response_reconciliation",
     "mindroom.router.relay",
 ]
+
+[[modules]]
+path = "mindroom.matrix.room_thread_pages"
+depends_on = [
+    "mindroom.constants",
+    "mindroom.matrix.client_visible_messages",
+    "mindroom.matrix.conversation_hydration",
+    "mindroom.matrix.event_info",
+    "mindroom.matrix.state_failures",
+    "mindroom.matrix_identifiers",
+]
+visibility = [
+    "mindroom.matrix.room_history_reads",
+    "mindroom.matrix.room_thread_reads",
+]
+
+[[modules]]
+path = "mindroom.matrix.room_thread_reads"
+depends_on = [
+    "mindroom.logging_config",
+    "mindroom.matrix.room_thread_pages",
+]
+visibility = ["mindroom.matrix.room_history_reads"]
 
 [[modules]]
 path = "mindroom.thread_export"
@@ -10725,6 +10747,7 @@ from = ["mindroom.matrix.voice_message"]
 expose = [
     "ResolvedVisibleMessage",
     "bundled_replacement_candidates",
+    "decrypt_bundled_replacement",
     "decrypt_event_with_edit",
     "extract_visible_edit_body",
     "is_visible_room_message",
@@ -10736,6 +10759,28 @@ expose = [
     "trusted_visible_sender_ids",
 ]
 from = ["mindroom.matrix.client_visible_messages"]
+
+[[interfaces]]
+expose = [
+    "RoomThreadsPageError",
+    "event_activity_ts",
+    "is_standalone_thread_root",
+    "oldest_message_ts",
+    "raw_room_messages_page",
+    "read_room_thread_mode",
+    "room_thread_mode_from_state_events",
+    "room_threads_page",
+    "thread_root_ids_page",
+]
+from = ["mindroom.matrix.room_thread_pages"]
+
+[[interfaces]]
+expose = [
+    "enumerate_room_thread_root_ids",
+    "get_room_threads_page",
+    "recent_thread_reply_sources",
+]
+from = ["mindroom.matrix.room_thread_reads"]
 
 [[interfaces]]
 expose = [

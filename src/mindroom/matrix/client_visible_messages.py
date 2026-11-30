@@ -353,7 +353,7 @@ def _decrypt_wire_event_source(
     return decrypted.source if decrypted is not None and isinstance(decrypted.source, dict) else None
 
 
-def _decrypt_bundled_replacement(
+def decrypt_bundled_replacement(
     client: nio.AsyncClient,
     raw_source: Mapping[str, Any],
     *,
@@ -363,7 +363,13 @@ def _decrypt_bundled_replacement(
 ) -> tuple[dict[str, Any] | None, bool]:
     """Return ``(edit_source, unreadable)`` for the newest same-sender bundled ``m.replace`` edit."""
     for candidate in bundled_replacement_candidates(raw_source):
-        if candidate.get("sender") != sender:
+        unsigned = candidate.get("unsigned")
+        if (
+            candidate.get("sender") != sender
+            or (room_id is not None and candidate.get("room_id", room_id) != room_id)
+            or "redacted_because" in candidate
+            or (isinstance(unsigned, dict) and "redacted_because" in unsigned)
+        ):
             continue
         resolved = _decrypt_wire_event_source(client, candidate, room_id)
         if resolved is None:
@@ -395,7 +401,7 @@ def decrypt_event_with_edit(
     if not isinstance(sender, str):
         return decrypted, None
     event_id = decrypted.get("event_id") or raw.get("event_id")
-    edit, unreadable = _decrypt_bundled_replacement(
+    edit, unreadable = decrypt_bundled_replacement(
         client,
         raw,
         sender=sender,
@@ -694,6 +700,7 @@ __all__ = [
     "apply_latest_edits_to_messages",
     "bundled_replacement_body",
     "bundled_replacement_candidates",
+    "decrypt_bundled_replacement",
     "decrypt_event_with_edit",
     "extract_visible_edit_body",
     "is_visible_room_message",

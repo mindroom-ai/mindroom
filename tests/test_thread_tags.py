@@ -19,11 +19,11 @@ from structlog.testing import capture_logs
 from mindroom.constants import ROOM_THREAD_MODE_EVENT_TYPE
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.room_history_reads import (
-    _MAX_THREAD_ENUMERATION_PAGES,
     RoomThreadsPageError,
     enumerate_room_thread_root_ids,
     get_room_threads_page,
 )
+from mindroom.matrix.room_thread_reads import _MAX_THREAD_ENUMERATION_PAGES
 from mindroom.thread_tags import (
     COERCED_TAG_MAX_LENGTH,
     THREAD_TAGS_EVENT_TYPE,
@@ -48,7 +48,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable
 
 
-_ROOT_IDS_PAGE = "mindroom.matrix.room_history_reads._thread_root_ids_page"
+_ROOT_IDS_PAGE = "mindroom.matrix.room_thread_reads.thread_root_ids_page"
 
 
 def _tag_record_content(

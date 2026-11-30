@@ -15,7 +15,7 @@ from aiohttp import ClientConnectionError
 from aioresponses import aioresponses
 
 from mindroom.constants import CALL_CONTENT_KEY, CONVERSATION_CONTENT_KEY, ROOM_THREAD_MODE_EVENT_TYPE, ROUTE_EVENT_TYPE
-from mindroom.matrix import room_history_reads as reads
+from mindroom.matrix import room_thread_reads as reads
 from mindroom.matrix.room_history_reads import (
     RoomThreadsPageError,
     enumerate_room_thread_root_ids,
@@ -121,7 +121,7 @@ async def test_standalone_classification_uses_relations_redactions_and_trusted_n
         edit = _message(
             "edit",
             **{
-                "m.new_content": {CONVERSATION_CONTENT_KEY: True},
+                "m.new_content": {"msgtype": "m.notice", CONVERSATION_CONTENT_KEY: True},
                 "m.relates_to": {"rel_type": "m.replace", "event_id": root["event_id"]},
             },
         )
@@ -159,6 +159,25 @@ async def test_standalone_classification_uses_relations_redactions_and_trusted_n
 
 
 @pytest.mark.asyncio
+async def test_standalone_classification_uses_the_bundled_edits_msgtype() -> None:
+    """A streaming notice edited into text counts as a root; text edited into a status notice does not."""
+    roots = []
+    for name, original, edited in (("completed", "m.notice", "m.text"), ("status", "m.text", "m.notice")):
+        root = _message(name, msgtype=original)
+        edit = _message(
+            f"{name}-edit",
+            **{
+                "m.new_content": {"msgtype": edited, "body": name},
+                "m.relates_to": {"rel_type": "m.replace", "event_id": root["event_id"]},
+            },
+        )
+        root["unsigned"] = {"m.relations": {"m.replace": edit}}
+        roots.append(root)
+    client = _matrix({None: {"chunk": []}}, {None: _page(*roots)})
+    assert await enumerate_room_thread_root_ids(client, _ROOM, include_standalone_roots=True) == (["$completed"], False)
+
+
+@pytest.mark.asyncio
 async def test_encrypted_standalone_reads_use_nio_transport_without_nio_replacing_wire_events() -> None:
     """Classify local plaintext and encrypted edits, while returning only the original wire envelope."""
     edit = _encrypted("edit", 6)
@@ -169,7 +188,7 @@ async def test_encrypted_standalone_reads_use_nio_transport_without_nio_replacin
         item.pop("room_id")
     clear = {
         "$notice": _message("notice", 5, msgtype="m.notice"),
-        "$edit": _message("edit", 6, **{"m.new_content": {CONVERSATION_CONTENT_KEY: True}}),
+        "$edit": _message("edit", 6, **{"m.new_content": {"msgtype": "m.notice", CONVERSATION_CONTENT_KEY: True}}),
         "$route": {**_message("route", 4), "type": ROUTE_EVENT_TYPE},
     }
 
@@ -226,6 +245,21 @@ async def test_enumeration_merges_new_alerts_even_when_native_threads_fill_the_c
 
 
 @pytest.mark.asyncio
+async def test_enumeration_reports_unread_history_at_exact_native_cap() -> None:
+    """The oldest native root covers the cut, but history beyond it still makes the listing incomplete."""
+    reply = _message("reply", 4, **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$native"}})
+    client = _matrix(
+        {None: {"chunk": [_native("native", 5)]}},
+        {None: _page(reply, end="older"), "older": _page(_message("older-alert", 2), start="older")},
+    )
+    assert await enumerate_room_thread_root_ids(client, _ROOM, max_thread_roots=1, include_standalone_roots=True) == (
+        ["$native"],
+        True,
+    )
+    assert client._send.await_count == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("repeat", [True, False])
 async def test_enumeration_reports_truncated_on_repeated_tokens_or_page_bound(
     repeat: bool,
@@ -252,6 +286,21 @@ async def test_enumeration_preserves_history_read_errors() -> None:
     with pytest.raises(RoomThreadsPageError) as exc:
         await enumerate_room_thread_root_ids(client, _ROOM, include_standalone_roots=True)
     assert (exc.value.errcode, exc.value.retry_after_ms) == ("M_LIMIT_EXCEEDED", 321)
+
+
+@pytest.mark.asyncio
+async def test_first_page_keeps_scanning_when_next_alert_can_outrank_a_native_root() -> None:
+    """Filling the page does not prove the next message page is older than the current merge floor."""
+    client = _matrix(
+        {None: {"chunk": [_native("native", 5)]}},
+        {None: _page(_message("newest", 101), end="older"), "older": _page(_message("next", 100), start="older")},
+    )
+    roots, token = await get_room_threads_page(client, _ROOM, limit=2)
+    assert [root.event_id for root in roots] == ["$newest", "$next"]
+    assert token is not None
+    roots, token = await get_room_threads_page(client, _ROOM, limit=2, page_token=token)
+    assert [root.event_id for root in roots] == ["$native"]
+    assert token is None
 
 
 @pytest.mark.asyncio
@@ -372,15 +421,9 @@ async def test_legacy_token_only_reads_threads_and_bad_composite_never_hits_matr
     client = _matrix({"legacy": {"chunk": [_native("old", 3)], "next_batch": "next"}}, {})
     roots, token = await get_room_threads_page(client, _ROOM, limit=1, page_token="legacy")  # noqa: S106
     assert ([root.event_id for root in roots], token) == (["$old"], "next")
-    for invalid in (
-        "*",
-        base64.urlsafe_b64encode(b"{}").decode().rstrip("="),
-        base64.urlsafe_b64encode(
-            b'{"t":null,"td":false,"ta":"$a","ts":true,"tl":1,"m":null,"md":true,"ma":null,"ms":null}',
-        )
-        .decode()
-        .rstrip("="),
-    ):
+    position = {"token": None, "done": False, "anchor": None, "anchor_ts": None, "limit": None}
+    malformed = {"threads": {**position, "anchor": "$a", "anchor_ts": True, "limit": 1}, "messages": position}
+    for invalid in ("*", *(base64.urlsafe_b64encode(json.dumps(value).encode()).decode() for value in ({}, malformed))):
         with pytest.raises(RoomThreadsPageError, match="Invalid threads page_token") as exc:
             await get_room_threads_page(client, _ROOM, limit=1, page_token=f"mr_threads_v1:{invalid}")
         assert exc.value.errcode == "M_INVALID_PARAM"
