@@ -7,6 +7,7 @@ from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
+from mindroom.config.ai_policy import AITags  # noqa: TC001 - Pydantic needs the runtime type
 from mindroom.config.schema_hints import dashboard_hint
 from mindroom.config.validation import CredentialServiceName  # noqa: TC001
 from mindroom.config.voice import SpeechServiceConfig  # noqa: TC001 - Pydantic needs the runtime model
@@ -46,6 +47,7 @@ class LiveCustomVoice(BaseModel):
 class RealtimeCallProfile(_CallProfileBase):
     """One OpenAI realtime speech-to-speech call profile."""
 
+    tags: AITags = Field(default_factory=list)
     backend: Literal["realtime"] = Field(description="OpenAI realtime speech-to-speech session")
     model: str = Field(description="OpenAI realtime speech-to-speech model")
     credentials_service: CredentialServiceName = Field(
@@ -64,6 +66,7 @@ class RealtimeCallProfile(_CallProfileBase):
 class LiveCallProfile(_CallProfileBase):
     """One OpenAI Live voice session delegating tasks to a normal agent."""
 
+    tags: AITags = Field(default_factory=list)
     backend: Literal["live"] = Field(description="OpenAI Live voice session that delegates tasks to the agent")
     model: str = Field(description="OpenAI Live speech-to-speech model")
     credentials_service: CredentialServiceName = Field(

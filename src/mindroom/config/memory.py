@@ -6,6 +6,7 @@ from typing import Annotated, Any, Literal, Self
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from mindroom.config.ai_policy import AITags  # noqa: TC001 - Pydantic needs the runtime type
 from mindroom.config.legacy_fields import (
     RETIRED_AUTO_FLUSH_FIELDS,
     RETIRED_MEMORY_FIELDS,
@@ -106,6 +107,7 @@ class _MemoryEmbedderConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    tags: AITags = Field(default_factory=list)
     provider: str = Field(
         default="openai",
         description="Embedder provider (openai, ollama, huggingface, sentence_transformers, vertex_ai, etc)",
@@ -142,6 +144,7 @@ class _MemoryLLMConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    tags: AITags = Field(default_factory=list)
     provider: str = Field(default="ollama", description="LLM provider (ollama, openai, openrouter, anthropic)")
     config: dict[str, Any] = Field(
         default_factory=dict,

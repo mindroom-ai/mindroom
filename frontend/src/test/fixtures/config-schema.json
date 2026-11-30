@@ -1,5 +1,77 @@
 {
   "$defs": {
+    "AIPolicyConfig": {
+      "additionalProperties": false,
+      "description": "Instance-wide allowlists and operator attestations for AI destinations.",
+      "properties": {
+        "default": {
+          "anyOf": [
+            {
+              "const": "any",
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          ],
+          "description": "Default allowed AI destination tags ('any' = unrestricted, [] = deny all)",
+          "title": "Default"
+        },
+        "purposes": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "const": "any",
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            ]
+          },
+          "default": {},
+          "description": "Per-purpose allowlists, each replacing the default",
+          "propertyNames": {
+            "enum": [
+              "chat",
+              "routing",
+              "judgment",
+              "summary",
+              "memory",
+              "embedding",
+              "rerank",
+              "speech",
+              "ai_tool"
+            ]
+          },
+          "title": "Purposes",
+          "type": "object"
+        },
+        "tool_tags": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "default": {},
+          "description": "Trust tags for AI-service toolkits by name",
+          "title": "Tool Tags",
+          "type": "object"
+        }
+      },
+      "required": [
+        "default"
+      ],
+      "title": "AIPolicyConfig",
+      "type": "object"
+    },
     "AgentConfig": {
       "additionalProperties": false,
       "description": "Configuration for a single agent.",
@@ -3553,6 +3625,14 @@
       "additionalProperties": false,
       "description": "Reranker that reorders search results by how well each one answers the query.",
       "properties": {
+        "tags": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
         "provider": {
           "description": "'cohere' calls a Cohere-compatible rerank API (Cohere, Jina, vLLM, Infinity); 'sentence_transformers' runs a cross-encoder locally; 'vertex_ai' calls Google's Vertex AI ranking API with Application Default Credentials",
           "enum": [
@@ -3743,6 +3823,14 @@
       "additionalProperties": false,
       "description": "One OpenAI Live voice session delegating tasks to a normal agent.",
       "properties": {
+        "tags": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
         "backend": {
           "const": "live",
           "description": "OpenAI Live voice session that delegates tasks to the agent",
@@ -4408,6 +4496,7 @@
         "embedder": {
           "$ref": "#/$defs/_MemoryEmbedderConfig",
           "default": {
+            "tags": [],
             "provider": "openai",
             "config": {
               "api_key": null,
@@ -4628,6 +4717,14 @@
       "additionalProperties": false,
       "description": "Configuration for an AI model.",
       "properties": {
+        "tags": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
         "provider": {
           "description": "Model provider (openai, anthropic, vertexai_claude, ollama, etc)",
           "title": "Provider",
@@ -4852,6 +4949,14 @@
       "additionalProperties": false,
       "description": "Use OpenAI Decisions API probabilities.",
       "properties": {
+        "tags": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
         "timeout_seconds": {
           "default": 1.5,
           "description": "Seconds to wait for the judgment before falling back",
@@ -5361,6 +5466,14 @@
       "additionalProperties": false,
       "description": "One OpenAI realtime speech-to-speech call profile.",
       "properties": {
+        "tags": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
         "backend": {
           "const": "realtime",
           "description": "OpenAI realtime speech-to-speech session",
@@ -5913,6 +6026,14 @@
       "additionalProperties": false,
       "description": "Configuration for one OpenAI-compatible speech service.",
       "properties": {
+        "tags": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
         "provider": {
           "default": "openai",
           "description": "Speech provider adapter (OpenAI or an OpenAI-compatible endpoint)",
@@ -6535,6 +6656,14 @@
       "additionalProperties": false,
       "description": "Use System One probabilities.",
       "properties": {
+        "tags": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
         "timeout_seconds": {
           "default": 1.5,
           "description": "Seconds to wait for the judgment before falling back",
@@ -6588,6 +6717,7 @@
         "stt": {
           "$ref": "#/$defs/VoiceSTTConfig",
           "default": {
+            "tags": [],
             "provider": "openai",
             "model": "gpt-transcribe",
             "api_key": null,
@@ -6612,6 +6742,14 @@
       "additionalProperties": false,
       "description": "Voice-message STT configuration with its historical model default.",
       "properties": {
+        "tags": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
         "provider": {
           "default": "openai",
           "description": "Speech provider adapter (OpenAI or an OpenAI-compatible endpoint)",
@@ -6790,6 +6928,14 @@
       "additionalProperties": false,
       "description": "Memory embedder configuration.",
       "properties": {
+        "tags": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
         "provider": {
           "default": "openai",
           "description": "Embedder provider (openai, ollama, huggingface, sentence_transformers, vertex_ai, etc)",
@@ -6817,6 +6963,14 @@
       "additionalProperties": false,
       "description": "Memory LLM configuration.",
       "properties": {
+        "tags": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
         "provider": {
           "default": "ollama",
           "description": "LLM provider (ollama, openai, openrouter, anthropic)",
@@ -6841,6 +6995,14 @@
       "additionalProperties": false,
       "description": "OpenAI Decisions as the reranker: one probability per candidate, and recall keeps those at its threshold.",
       "properties": {
+        "tags": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
         "timeout_seconds": {
           "default": 1.5,
           "description": "Seconds to wait for the judgment before falling back",
@@ -6887,6 +7049,14 @@
       "additionalProperties": false,
       "description": "System One as the reranker: one probability per candidate, and recall keeps those at its threshold.",
       "properties": {
+        "tags": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
         "timeout_seconds": {
           "default": 1.5,
           "description": "Seconds to wait for the judgment before falling back",
@@ -7139,7 +7309,8 @@
             "model": "text-embedding-3-small",
             "query_prefix": null
           },
-          "provider": "openai"
+          "provider": "openai",
+          "tags": []
         },
         "llm": null,
         "search": {
@@ -7203,6 +7374,18 @@
       "description": "Knowledge base configurations keyed by base ID",
       "title": "Knowledge Bases",
       "type": "object"
+    },
+    "ai_policy": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AIPolicyConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Allowed destinations for outbound AI requests"
     },
     "reranker": {
       "anyOf": [
@@ -7350,7 +7533,8 @@
           "extra_kwargs": {},
           "host": null,
           "model": "gpt-transcribe",
-          "provider": "openai"
+          "provider": "openai",
+          "tags": []
         },
         "intelligence": {
           "model": "default"

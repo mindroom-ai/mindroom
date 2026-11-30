@@ -2,7 +2,7 @@
 
 Worker code runs in the process that holds this data, so it is built by allowlist:
 a runner resolves the requesting agent, its execution scope and workspace, its
-file access, knowledge paths, and plugin tools from these fields and nothing else.
+file access, knowledge paths, plugin tools, and AI destination policy from these fields and nothing else.
 Models, MCP servers, plugin settings, tool overrides, memory provider settings,
 Git sources, prompts, rooms, teams, access policy, and every other section stay
 in the primary runtime.
@@ -86,7 +86,7 @@ def _plugin(entry: object) -> object | None:
 
 def worker_config_data(config_data: Mapping[str, object]) -> dict[str, object]:
     """Return the allowlisted part of authored config data that runners and workers resolve."""
-    projected: dict[str, object] = {}
+    projected = _fields(config_data, ("ai_policy",))
     defaults = _mapping(config_data.get("defaults"))
     if defaults is not None:
         projected["defaults"] = _with_tool_names(_fields(defaults, _DEFAULTS_FIELDS), defaults)

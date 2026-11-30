@@ -23,6 +23,8 @@ from mindroom.agent_loop.output_limit import output_limit_policy
 from mindroom.agent_loop.run import own_model_messages
 from mindroom.agent_loop.spec import RunContext, UnstoredSession
 from mindroom.agent_loop.tools import PreparedTools
+from mindroom.ai_policy import is_model_allowed
+from mindroom.config.models import fallback_order
 from mindroom.custom_tools.dynamic_tools import DynamicToolsToolkit
 from mindroom.custom_tools.skill_manage import SkillManageTools
 from mindroom.helper_usage import HelperUsageOwner, record_run_usage
@@ -276,6 +278,19 @@ def _review_prompt(
     )
 
 
+def _fork_policy_allows(config: Config, model_name: str) -> bool:
+    policy = config.ai_policy
+    if policy is None:
+        return True
+    if not is_model_allowed(policy, config.models, model_name, purpose="memory") or model_name not in config.models:
+        return False
+    # The captured chat pipeline may fail over. Review must be allowed on every route it could use.
+    return all(
+        is_model_allowed(policy, config.models, route, purpose="memory")
+        for route in fallback_order(config.models, model_name.partition("@")[0])
+    )
+
+
 def _fork(
     config: Config,
     agent_name: str,
@@ -284,7 +299,11 @@ def _fork(
     catalog: SkillCatalog,
 ) -> _ReviewRequest | None:
     """Return the fork of the response's final request, or None when the review cannot reuse it."""
-    if captured is None or config.agents[agent_name].skill_learning.model not in {None, captured.model_name}:
+    if (
+        captured is None
+        or config.agents[agent_name].skill_learning.model not in {None, captured.model_name}
+        or not _fork_policy_allows(config, captured.model_name)
+    ):
         return None
     request = captured.request
     final = request.messages[-1] if request.messages else None
@@ -422,7 +441,13 @@ async def _replay(
     )
     if session is None:
         return None
-    model = provider_registry.build_model_provider(config, runtime_paths, model_name, execution_identity=identity)
+    model = provider_registry.build_model_provider(
+        config,
+        runtime_paths,
+        model_name,
+        execution_identity=identity,
+        purpose="memory",
+    )
     messages = await asyncio.to_thread(conversation_messages, session)
     transcript = await asyncio.to_thread(
         _review_transcript,

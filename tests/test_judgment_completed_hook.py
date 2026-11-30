@@ -141,6 +141,7 @@ def _boolean_evaluator(
         question_id=question_id,
         threshold=0.8,
         summary_question_id=summary_question_id,
+        ai_policy=lambda: None,
     )
 
 
@@ -224,6 +225,7 @@ async def test_choice_and_cached_reranker(
         question_id="example",
         threshold=0.8,
         kind="choice",
+        ai_policy=lambda: None,
     )
     choice_request = build_judgment_request(
         ChoiceQuestion(id="example", instructions="private rubric", options=(("a", "private a"), ("b", "private b"))),
@@ -237,6 +239,7 @@ async def test_choice_and_cached_reranker(
             question_id="batch",
             threshold=0.8,
             kind="batch",
+            ai_policy=lambda: None,
             summary_question_id="knowledge_rerank",
         ),
         fits=client.batch_fits,

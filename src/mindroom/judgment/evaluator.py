@@ -9,11 +9,12 @@ from functools import partial
 from time import perf_counter
 from typing import TYPE_CHECKING, Literal
 
+from mindroom.ai_policy import AIPolicyError, check_tags_allowed, log_ai_policy_blocked
 from mindroom.config.judgment import LLMJudgmentConfig, OpenAIDecisionsJudgmentConfig
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.sync import get_api_key_for_provider, get_api_key_for_service
 from mindroom.judgment._provider_calls import capture_provider_calls
-from mindroom.judgment.answers import ChoiceDecision, JudgmentError
+from mindroom.judgment.answers import ChoiceDecision, JudgmentError, JudgmentResult
 from mindroom.judgment.client import JudgmentClient
 from mindroom.judgment.execution import SHARED_CAPACITY
 from mindroom.judgment.llm import judge_choice_with_llm, judge_with_llm
@@ -25,10 +26,11 @@ from mindroom.logging_config import get_logger
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+    from mindroom.config.ai_policy import AIPolicyConfig, AIPurpose
     from mindroom.config.judgment import JudgmentConfig, ProbabilityJudgmentConfig
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.judgment.answers import JudgmentFailure, JudgmentResult
+    from mindroom.judgment.answers import JudgmentFailure
     from mindroom.judgment.execution import JudgmentCapacity
     from mindroom.judgment.observation import JudgmentObserver
     from mindroom.judgment.state import JudgmentRequest
@@ -55,7 +57,13 @@ def create_judgment_evaluator(
     if isinstance(settings, LLMJudgmentConfig):
         evaluate = partial(judge_with_llm, settings=settings, config=config, runtime_paths=runtime_paths, owner=owner)
     else:
-        client = _probability_client(settings, runtime_paths, question_id=question_id, threshold=threshold)
+        client = _probability_client(
+            settings,
+            runtime_paths,
+            question_id=question_id,
+            threshold=threshold,
+            ai_policy=config.ai_policy,
+        )
         if client is None:
             return None
         evaluate = partial(client.judge, owner=owner, allow_network=True)
@@ -65,6 +73,7 @@ def create_judgment_evaluator(
         question_id=question_id,
         threshold=None if isinstance(settings, LLMJudgmentConfig) else threshold,
         summary_question_id=summary_question_id,
+        ai_policy=lambda: config.ai_policy,
     )
 
 
@@ -87,7 +96,13 @@ def create_choice_evaluator(
             owner=owner,
         )
     else:
-        client = _probability_client(settings, runtime_paths, question_id=question_id, threshold=threshold)
+        client = _probability_client(
+            settings,
+            runtime_paths,
+            question_id=question_id,
+            threshold=threshold,
+            ai_policy=config.ai_policy,
+        )
         if client is None:
             return None
         evaluate = partial(client.judge_choice, owner=owner, allow_network=True)
@@ -97,6 +112,7 @@ def create_choice_evaluator(
         question_id=question_id,
         threshold=None if isinstance(settings, LLMJudgmentConfig) else threshold,
         kind="choice",
+        ai_policy=lambda: config.ai_policy,
     )
 
 
@@ -116,9 +132,18 @@ def create_batch_evaluator(
     capacity: JudgmentCapacity,
     summary_question_id: str,
     threshold: float,
+    ai_policy: AIPolicyConfig | None = None,
 ) -> BatchEvaluator | None:
     """Bind a probability backend's batched predicates under their own capacity."""
-    client = _probability_client(settings, runtime_paths, question_id=_BATCH, threshold=threshold, capacity=capacity)
+    client = _probability_client(
+        settings,
+        runtime_paths,
+        question_id=_BATCH,
+        threshold=threshold,
+        capacity=capacity,
+        ai_policy=ai_policy,
+        purpose="rerank",
+    )
     if client is None:
         return None
     return BatchEvaluator(
@@ -128,10 +153,29 @@ def create_batch_evaluator(
             question_id=_BATCH,
             threshold=threshold,
             kind="batch",
+            ai_policy=lambda: ai_policy,
             summary_question_id=summary_question_id,
         ),
         fits=client.batch_fits,
     )
+
+
+def _probability_policy_block(
+    settings: ProbabilityJudgmentConfig,
+    ai_policy: AIPolicyConfig | None,
+    purpose: AIPurpose,
+) -> AIPolicyError | None:
+    destination = "reranker" if purpose == "rerank" else f"judgments.{settings.provider}"
+    error = check_tags_allowed(ai_policy, purpose=purpose, destination=destination, tags=settings.tags)
+    if error is not None:
+        log_ai_policy_blocked(
+            site=destination,
+            purpose=purpose,
+            destination=destination,
+            error=error,
+            consequence="kept_search_order" if purpose == "rerank" else "abstained",
+        )
+    return error
 
 
 def _probability_client(
@@ -140,8 +184,12 @@ def _probability_client(
     *,
     question_id: str,
     threshold: float,
+    ai_policy: AIPolicyConfig | None,
     capacity: JudgmentCapacity = SHARED_CAPACITY,
+    purpose: AIPurpose = "judgment",
 ) -> JudgmentClient | None:
+    if _probability_policy_block(settings, ai_policy, purpose) is not None:
+        return None
     credentials_service = None
     if isinstance(settings, OpenAIDecisionsJudgmentConfig):
         credentials_service = settings.credentials_service
@@ -206,9 +254,11 @@ def _logged_evaluator[T](
     *,
     question_id: str,
     threshold: float | None,
+    ai_policy: Callable[[], AIPolicyConfig | None],
     kind: Literal["boolean", "choice", "batch"] = "boolean",
     summary_question_id: str | None = None,
 ) -> _JudgmentEvaluator[T]:
+    purpose: AIPurpose = "rerank" if kind == "batch" else "judgment"
     model_alias = settings.model if isinstance(settings, LLMJudgmentConfig) else None
 
     def _emit(
@@ -271,15 +321,32 @@ def _logged_evaluator[T](
         failure: JudgmentFailure | Literal["cancelled"] | None = None
         with capture_provider_calls() if observer is not None else nullcontext(()) as calls:
             try:
+                if (
+                    not isinstance(settings, LLMJudgmentConfig)
+                    and (error := _probability_policy_block(settings, ai_policy(), purpose)) is not None
+                ):
+                    raise error  # noqa: TRY301 - a batch propagates the denial to retrieval
                 result = await evaluate(request)
+            except AIPolicyError:
+                failure = "policy_blocked"
+                if kind == "batch":
+                    raise
+                result = JudgmentResult(
+                    decision=None,
+                    probability=None,
+                    failure=failure,
+                    model_id=None,
+                    latency_ms=round((perf_counter() - started) * 1000),
+                    input_tokens=None,
+                    output_tokens=None,
+                    state_bytes=request.state_bytes,
+                )
             except asyncio.CancelledError:
                 failure = "cancelled"
                 raise
             except Exception as error:
                 failure = error.failure if isinstance(error, JudgmentError) else "provider_error"
                 raise
-            else:
-                return result
             finally:
                 _emit(
                     request,
@@ -289,5 +356,7 @@ def _logged_evaluator[T](
                     observer=observer,
                     calls=tuple(calls),
                 )
+
+        return result
 
     return logged

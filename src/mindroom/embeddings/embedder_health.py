@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING
 
+from mindroom.ai_policy import AIPolicyError, allowed_tags
 from mindroom.background_tasks import create_background_task
 from mindroom.config.resolution import memory_backend, memory_search
 from mindroom.embeddings.errors import EMBEDDER_EMPTY_VECTOR_DETAIL, describe_embedder_error
@@ -76,6 +77,7 @@ def _bound_probe_client_timeout(embedder: Embedder, provider: str) -> None:
     """
     from mindroom.embeddings.openai_embedder import OpenAIEmbedder  # noqa: PLC0415
 
+    embedder = getattr(embedder, "inner", embedder)
     if isinstance(embedder, OpenAIEmbedder):
         embedder.timeout = _PROBE_TIMEOUT_SECONDS
         embedder.max_retries = 0
@@ -100,6 +102,8 @@ def probe_embedder(
         embedder = create_configured_embedder(config, runtime_paths, health_recorder=health_recorder)
         _bound_probe_client_timeout(embedder, config.memory.embedder.provider)
         vector = embedder.embed([_PROBE_TEXT], purpose="query")[0]
+    except AIPolicyError as exc:
+        return str(exc)
     except Exception as exc:
         return describe_embedder_error(exc)
     if not vector:
@@ -137,9 +141,11 @@ def handle_embedder_config_reload(current_config: Config, new_config: Config, ru
     what the recorded health describes even when the embedder block itself is
     identical, so both signals reset the generation.
     """
-    if current_config.memory.embedder == new_config.memory.embedder and embedder_in_use(
-        current_config,
-    ) == embedder_in_use(new_config):
+    if (
+        current_config.memory.embedder == new_config.memory.embedder
+        and embedder_in_use(current_config) == embedder_in_use(new_config)
+        and allowed_tags(current_config.ai_policy, "embedding") == allowed_tags(new_config.ai_policy, "embedding")
+    ):
         return
     reset_embedder_health_generation()
     if not embedder_in_use(new_config):

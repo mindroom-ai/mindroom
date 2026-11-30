@@ -32,6 +32,7 @@ from mindroom.runtime_protocols import SupportsConfigOrchestrator  # noqa: TC001
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from mindroom.config.ai_policy import AIPolicyConfig
     from mindroom.config.knowledge import RerankerConfig
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -361,15 +362,16 @@ class _DeferredReranker:
 
     config: RerankerConfig
     runtime_paths: RuntimePaths
+    ai_policy: AIPolicyConfig | None
 
     async def ascore(self, query: str, documents: Sequence[str]) -> list[float]:
-        reranker = await build_reranker(self.config, self.runtime_paths)
+        reranker = await build_reranker(self.config, self.runtime_paths, ai_policy=self.ai_policy)
         return await reranker.ascore(query, documents)
 
 
 def configured_reranker(config: Config, runtime_paths: RuntimePaths) -> Reranker | None:
     """Return the configured reranker, built when it scores, or None when none is configured."""
-    return None if config.reranker is None else _DeferredReranker(config.reranker, runtime_paths)
+    return None if config.reranker is None else _DeferredReranker(config.reranker, runtime_paths, config.ai_policy)
 
 
 def _merge_agent_knowledge_resolutions(

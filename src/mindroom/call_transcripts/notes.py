@@ -66,7 +66,7 @@ class ModelNotesWriter:
         model_name = config.calls.transcripts.notes_model
         if model_name is None:
             return None
-        provider = provider_registry.build_model_provider(config, self.runtime_paths, model_name)
+        provider = provider_registry.build_model_provider(config, self.runtime_paths, model_name, purpose="summary")
         result = await complete_prompt(provider, _prompt(transcript), instructions=[_INSTRUCTIONS], schema=_CallNotes)
         await record_system_usage(result.usage, runtime_paths=self.runtime_paths, kind="call_transcript")
         if not isinstance(result.content, _CallNotes) or not (notes := _markdown(result.content)):

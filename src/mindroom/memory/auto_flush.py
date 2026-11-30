@@ -332,7 +332,7 @@ async def _extract_memory_summary(
 
     model_name = extractor.model or entity_model_name(config, agent_name)
     response = await complete_prompt(
-        provider_registry.build_model_provider(config, runtime_paths, model_name),
+        provider_registry.build_model_provider(config, runtime_paths, model_name, purpose="memory"),
         prompt,
         instructions=["Extract durable memory statements for long-term memory storage."],
         run_id=uuid4().hex,

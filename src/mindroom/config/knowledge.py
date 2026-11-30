@@ -6,6 +6,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
+from mindroom.config.ai_policy import AITags  # noqa: TC001 - Pydantic needs the runtime type
 from mindroom.config.judgment import OpenAIDecisionsJudgmentConfig, TypeSafeJudgmentConfig
 from mindroom.config.schema_hints import dashboard_hint
 from mindroom.config.validation import CredentialServiceName  # noqa: TC001
@@ -24,6 +25,7 @@ class KnowledgeRerankerConfig(BaseModel):
     # The dashboard names this variant by its title, since its provider is one of several.
     model_config = ConfigDict(extra="forbid", title="Cohere, Sentence Transformers or Vertex AI")
 
+    tags: AITags = Field(default_factory=list)
     provider: Literal["cohere", "sentence_transformers", "vertex_ai"] = Field(
         description=(
             "'cohere' calls a Cohere-compatible rerank API (Cohere, Jina, vLLM, Infinity); "

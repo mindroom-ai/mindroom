@@ -59,6 +59,7 @@ depends_on = ["mindroom.runtime_env_policy"]
 [[modules]]
 path = "mindroom.embeddings.factory"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.embeddings.health_state",
     "mindroom.embeddings.ollama_embedder",
     "mindroom.embeddings.openai_embedder",
@@ -95,6 +96,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.embeddings.embedder_health"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.embeddings.errors",
     "mindroom.embeddings.factory",
     "mindroom.embeddings.health_state",
@@ -5795,6 +5797,7 @@ visibility = [
 [[modules]]
 path = "mindroom.routing"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.config.judgment_resolution",
     "mindroom.helper_usage",
     "mindroom.routing_judgment",
@@ -5972,6 +5975,7 @@ depends_on = ["mindroom.config.models"]
 [[modules]]
 path = "mindroom.config.memory"
 depends_on = [
+    "mindroom.config.ai_policy",
     "mindroom.config.legacy_fields",
     "mindroom.config.models",
     "mindroom.config.schema_hints",
@@ -5982,6 +5986,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.config.models"
 depends_on = [
+    "mindroom.config.ai_policy",
     "mindroom.config.cold_cache",
     "mindroom.config.mid_turn",
     "mindroom.config.participation",
@@ -6009,6 +6014,7 @@ depends_on = ["mindroom.yaml_io"]
 [[modules]]
 path = "mindroom.config.main"
 depends_on = [
+    "mindroom.config.ai_policy",
     "mindroom.config.judgment",
     "mindroom.agent_policy",
     "mindroom.config.memory",
@@ -6275,6 +6281,7 @@ visibility = [
 [[modules]]
 path = "mindroom.memory.config"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.credentials.environment",
     "mindroom.credentials.sync",
     "mindroom.embeddings.errors",
@@ -6403,6 +6410,7 @@ visibility = [
 [[modules]]
 path = "mindroom.topic_generator"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.helper_usage",
     "mindroom.matrix.room_reconciliation",
     "mindroom.entity_resolution",
@@ -9339,6 +9347,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.voice.handler"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.helper_usage",
     "mindroom.constants",
     "mindroom.entity_resolution",
@@ -10210,6 +10219,7 @@ visibility = ["mindroom.knowledge.file_indexer"]
 [[modules]]
 path = "mindroom.knowledge.rerank"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.config.knowledge",
     "mindroom.constants",
     "mindroom.credentials.environment",
@@ -10224,6 +10234,7 @@ visibility = ["mindroom.knowledge.utils"]
 [[modules]]
 path = "mindroom.knowledge.retrieval"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.judgment.answers",
     "mindroom.token_counting.counts",
     "mindroom.token_counting.families",
@@ -12009,6 +12020,14 @@ path = "mindroom.config.schema_hints"
 depends_on = ["mindroom.redaction"]
 
 [[modules]]
+path = "mindroom.config.ai_policy"
+depends_on = ["mindroom.config.tool_aliases"]
+
+[[modules]]
+path = "mindroom.ai_policy"
+depends_on = ["mindroom.config.ai_policy", "mindroom.logging_config"]
+
+[[modules]]
 path = "mindroom.config.tool_aliases"
 depends_on = []
 
@@ -12465,6 +12484,9 @@ visibility = ["mindroom.providers.claude_code", "mindroom.providers.gemini", "mi
 [[modules]]
 path = "mindroom.providers.registry"
 depends_on = [
+    "mindroom.ai_policy",
+    "mindroom.providers.identity",
+    "mindroom.token_counting.families",
     "mindroom.config.models",
     "mindroom.llm",
     "mindroom.providers.anthropic.messages",
@@ -14405,11 +14427,11 @@ visibility = ["mindroom.response_runner"]
 
 [[modules]]
 path = "mindroom.config.judgment"
-depends_on = ["mindroom.config.schema_hints", "mindroom.config.validation"]
+depends_on = ["mindroom.config.ai_policy", "mindroom.config.schema_hints", "mindroom.config.validation"]
 
 [[modules]]
 path = "mindroom.judgment.execution"
-depends_on = ["mindroom.judgment.answers", "mindroom.judgment.state"]
+depends_on = ["mindroom.ai_policy", "mindroom.judgment.answers", "mindroom.judgment.state"]
 
 [[modules]]
 path = "mindroom.judgment.llm"
@@ -14418,6 +14440,7 @@ depends_on = ["mindroom.providers.registry", "mindroom.json_utils", "mindroom.ju
 [[modules]]
 path = "mindroom.judgment.evaluator"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.config.judgment",
     "mindroom.credentials.environment",
     "mindroom.credentials.sync",
@@ -14827,6 +14850,8 @@ visibility = [
 [[modules]]
 path = "mindroom.skill_learning.reviewer"
 depends_on = [
+    "mindroom.ai_policy",
+    "mindroom.config.models",
     "mindroom.agent_loop",
     "mindroom.session_storage.agent_storage",
     "mindroom.helper_usage",
@@ -18071,11 +18096,12 @@ depends_on = ["mindroom.config.schema_hints"]
 
 [[modules]]
 path = "mindroom.config.calls"
-depends_on = ["mindroom.config.schema_hints", "mindroom.config.validation", "mindroom.config.voice"]
+depends_on = ["mindroom.config.ai_policy", "mindroom.config.schema_hints", "mindroom.config.validation", "mindroom.config.voice"]
 
 [[modules]]
 path = "mindroom.config.knowledge"
 depends_on = [
+    "mindroom.config.ai_policy",
     "mindroom.config.judgment",
     "mindroom.config.schema_hints",
     "mindroom.config.validation",
@@ -18127,7 +18153,7 @@ depends_on = ["mindroom.credentials.manager"]
 
 [[modules]]
 path = "mindroom.config.voice"
-depends_on = ["mindroom.config.schema_hints", "mindroom.config.validation", "mindroom.model_defaults"]
+depends_on = ["mindroom.config.ai_policy", "mindroom.config.schema_hints", "mindroom.config.validation", "mindroom.model_defaults"]
 
 [[modules]]
 path = "mindroom.access_policy"
@@ -18336,6 +18362,7 @@ depends_on = ["mindroom.constants"]
 [[modules]]
 path = "mindroom.error_handling"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.failure_text",
     "mindroom.llm",
     "mindroom.logging_config",

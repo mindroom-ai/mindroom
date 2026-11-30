@@ -1277,7 +1277,7 @@ async def test_extraction_runs_on_the_extractor_model_when_one_is_set(
     _seed(config, session, [_run("r1", session, T0 + 10)])
     requested: list[str] = []
 
-    def model_provider(_config: object, _runtime_paths: object, model_name: str) -> ScriptedModel:
+    def model_provider(_config: object, _runtime_paths: object, model_name: str, **_kwargs: object) -> ScriptedModel:
         requested.append(model_name)
         return ScriptedModel([answer("NO_REPLY")])
 

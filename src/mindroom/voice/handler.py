@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, cast
 import httpx
 
 from mindroom.agent_loop.helper import complete_prompt
+from mindroom.ai_policy import AIPolicyError
 from mindroom.attachments.storage import register_audio_attachment
 from mindroom.authorization import responder_candidate_entities_from_cached_room
 from mindroom.config.voice import normalize_speech_base_url
@@ -770,7 +771,12 @@ async def _process_transcription(
             transcription=transcription,
         )
 
-        provider = provider_registry.build_model_provider(config, runtime_paths, config.voice.intelligence.model)
+        provider = provider_registry.build_model_provider(
+            config,
+            runtime_paths,
+            config.voice.intelligence.model,
+            purpose="speech",
+        )
 
         # The transcription is already usable, so a slow or hung normalizer model fails open to it instead of
         # blocking voice readiness (and the ingress lane serialized behind it).
@@ -798,6 +804,8 @@ async def _process_transcription(
                     runtime_paths=runtime_paths,
                 )
 
+    except AIPolicyError:
+        pass  # Keep the raw transcript; the model gate already logged the block.
     except Exception:
         logger.exception("Error processing transcription")
 

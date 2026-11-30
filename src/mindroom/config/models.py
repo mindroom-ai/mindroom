@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_serializer, model_validator
 
 from mindroom.config.access import InviteAcceptancePolicy, ResponderAccessConfig  # noqa: TC001
+from mindroom.config.ai_policy import AITags  # noqa: TC001 - Pydantic needs the runtime type
 from mindroom.config.automations import AutomationList  # noqa: TC001
 from mindroom.config.cold_cache import ColdCacheConfig  # noqa: TC001
 from mindroom.config.judgment import JudgmentAlias, JudgmentThreshold  # noqa: TC001
@@ -1074,6 +1075,7 @@ class ModelConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    tags: AITags = Field(default_factory=list)
     provider: str = Field(
         description="Model provider (openai, anthropic, vertexai_claude, ollama, etc)",
     )

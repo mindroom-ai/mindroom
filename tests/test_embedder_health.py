@@ -11,6 +11,7 @@ import pytest
 from openai import APIConnectionError, APIStatusError, AuthenticationError, PermissionDeniedError
 
 from mindroom.background_tasks import wait_for_background_tasks
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import RouterConfig
 from mindroom.constants import resolve_primary_runtime_paths
@@ -29,7 +30,7 @@ from mindroom.embeddings.errors import (
     describe_embedder_error,
     is_embedder_auth_failure_detail,
 )
-from mindroom.embeddings.factory import create_configured_embedder
+from mindroom.embeddings.factory import _PolicyGatedEmbedder, create_configured_embedder
 from mindroom.embeddings.health_state import reset_embedder_health_generation
 from mindroom.embeddings.openai_embedder import OpenAIEmbedder
 from tests.conftest import SETTLE_TIMEOUT_SECONDS
@@ -324,10 +325,12 @@ def test_factory_gives_the_openai_embedder_its_health_recorder(tmp_path: Path) -
     passed = create_configured_embedder(config, runtime_paths, health_recorder=retired)
     default = create_configured_embedder(config, runtime_paths)
 
-    assert isinstance(passed, OpenAIEmbedder)
-    assert isinstance(default, OpenAIEmbedder)
-    assert passed.health_recorder is retired
-    assert default.health_recorder == capture_embedder_health_recorder()
+    assert isinstance(passed, _PolicyGatedEmbedder)
+    assert isinstance(passed.inner, OpenAIEmbedder)
+    assert isinstance(default, _PolicyGatedEmbedder)
+    assert isinstance(default.inner, OpenAIEmbedder)
+    assert passed.inner.health_recorder is retired
+    assert default.inner.health_recorder == capture_embedder_health_recorder()
 
 
 def test_probe_bounds_openai_client_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -441,12 +444,14 @@ async def test_reload_without_embedder_change_keeps_recorded_failure(
     assert get_embedder_failure() == EMBEDDER_AUTH_FAILED_DETAIL
 
 
+@pytest.mark.parametrize("change", ["consumer", "policy"])
 @pytest.mark.asyncio
-async def test_reload_enabling_embedder_use_probes_without_embedder_change(
+async def test_reload_reprobes_when_use_or_policy_changes(
+    change: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Turning on the first semantic consumer probes even with an identical embedder block."""
+    """An unchanged embedder block still re-probes when use or the embedding allowlist changes."""
     probes: list[str] = []
 
     async def fake_check(_config: Config, _runtime_paths: RuntimePaths, *, reason: str) -> None:
@@ -454,11 +459,13 @@ async def test_reload_enabling_embedder_use_probes_without_embedder_change(
 
     monkeypatch.setattr(embedder_health, "check_embedder_health", fake_check)
 
-    handle_embedder_config_reload(
-        _config(memory="none"),
-        _config(memory={"backend": "mem0"}),
-        _runtime_paths(tmp_path),
-    )
+    new = _config(memory={"backend": "mem0"})
+    if change == "consumer":
+        current = _config(memory="none")
+    else:
+        current = new.model_copy(deep=True)
+        new.ai_policy = AIPolicyConfig(default="any", purposes={"embedding": []})
+    handle_embedder_config_reload(current, new, _runtime_paths(tmp_path))
     await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS)
 
     assert probes == ["config_reload"]

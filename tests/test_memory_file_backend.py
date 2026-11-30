@@ -1260,7 +1260,11 @@ async def test_a_stuck_reranker_build_holds_up_no_recall(config: Config, monkeyp
     release = threading.Event()
     builds: list[str] = []
 
-    def stuck_build(reranker_config: KnowledgeRerankerConfig, _runtime_paths: object) -> _StubReranker:
+    def stuck_build(
+        reranker_config: KnowledgeRerankerConfig,
+        _runtime_paths: object,
+        **_kwargs: object,
+    ) -> _StubReranker:
         builds.append(reranker_config.model)
         release.wait(timeout=10)
         return _StubReranker([0.9, 0.4])

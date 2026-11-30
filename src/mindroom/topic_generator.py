@@ -8,6 +8,7 @@ import nio
 from pydantic import BaseModel, Field
 
 from mindroom.agent_loop.helper import complete_prompt
+from mindroom.ai_policy import AIPolicyError
 from mindroom.entity_resolution import configured_routable_entity_names_for_room
 from mindroom.helper_usage import record_system_usage
 from mindroom.logging_config import get_logger
@@ -92,14 +93,16 @@ Examples:
 
 Generate the topic:"""
 
-    provider = provider_registry.build_model_provider(config, runtime_paths, "default")
     try:
+        provider = provider_registry.build_model_provider(config, runtime_paths, "default", purpose="summary")
         response = await complete_prompt(
             provider,
             prompt,
             instructions=["Generate contextual room topics"],
             schema=_RoomTopic,
         )
+    except AIPolicyError:
+        return None
     except Exception:
         logger.exception("room_topic_generation_failed", room_key=room_key)
         return None

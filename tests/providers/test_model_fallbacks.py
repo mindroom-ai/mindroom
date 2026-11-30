@@ -760,13 +760,16 @@ def test_only_a_model_with_fallbacks_gets_the_fallback_stage(runtime_paths: Runt
     plain = build_model_provider(config, runtime_paths, "codex")
 
     assert isinstance(chained, WrappedProvider)
-    assert cast("partial[object]", chained.stage).func is connectivity_retry_stream
     assert isinstance(chained.inner, WrappedProvider)
-    assert cast("partial[object]", chained.inner.stage).func is fallback_stream
+    assert cast("partial[object]", chained.inner.stage).func is connectivity_retry_stream
+    assert isinstance(chained.inner.inner, WrappedProvider)
+    assert cast("partial[object]", chained.inner.inner.stage).func is fallback_stream
     assert isinstance(plain, WrappedProvider)
-    assert cast("partial[object]", plain.stage).func is connectivity_retry_stream
+    assert isinstance(plain.inner, WrappedProvider)
+    assert cast("partial[object]", plain.inner.stage).func is connectivity_retry_stream
     assert not (
-        isinstance(plain.inner, WrappedProvider) and getattr(plain.inner.stage, "func", None) is fallback_stream
+        isinstance(plain.inner.inner, WrappedProvider)
+        and getattr(plain.inner.inner.stage, "func", None) is fallback_stream
     )
     [codex] = fallback_chain(config, runtime_paths, "merlin")
     assert codex.build() is codex.build()
@@ -1202,7 +1205,10 @@ async def test_cooldown_ownership_committed_reset_and_max_deadline(
             "partial[object]",
             cast(
                 "WrappedProvider",
-                cast("WrappedProvider", build_model_provider(cfg, runtime_paths, "default")).inner,
+                cast(
+                    "WrappedProvider",
+                    cast("WrappedProvider", build_model_provider(cfg, runtime_paths, "default")).inner,
+                ).inner,
             ).stage,
         ).keywords["cooldown_key"]
         for cfg in configs

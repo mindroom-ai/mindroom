@@ -10,6 +10,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
+from mindroom.ai_policy import AIPolicyError, require_tags_allowed
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.sync import get_api_key_for_provider, get_ollama_host, get_openai_base_url
 from mindroom.embeddings.errors import EmbedderRequestError, embedder_request_error, openai_embedder_error
@@ -131,6 +132,8 @@ class _Mem0Embedder:
     def _send(self, call: Callable[..., _T], *args: object) -> _T:
         try:
             return call(*args)
+        except AIPolicyError:
+            raise
         except EmbedderRequestError as error:
             _recorded(error)
             raise
@@ -325,6 +328,19 @@ async def create_memory_instance(
         Configured AsyncMemory instance
 
     """
+    memory_llm = config.memory.llm
+    require_tags_allowed(
+        config.ai_policy,
+        purpose="embedding",
+        destination="memory.embedder",
+        tags=config.memory.embedder.tags,
+    )
+    require_tags_allowed(
+        config.ai_policy,
+        purpose="memory",
+        destination="memory.llm",
+        tags=() if memory_llm is None else memory_llm.tags,
+    )
     config_dict = _get_memory_config(store_root, config, runtime_paths)
     store_path = config_dict["vector_store"]["config"]["path"]
     store_lock = _STORE_LOCKS.setdefault(store_path, threading.Lock())
@@ -350,7 +366,6 @@ async def create_memory_instance(
                 raise embedder_request_error(exc, failure) from exc
 
     memory = await asyncio.to_thread(build_memory)
-    memory_llm = config.memory.llm
     llm_config = memory.llm.config
     if (
         memory_llm is not None

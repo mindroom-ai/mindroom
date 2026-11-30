@@ -418,7 +418,7 @@ async def test_a_reranker_that_cannot_be_built_keeps_the_interleaved_order(
 ) -> None:
     """The configured reranker is built when it scores, so a failed build only falls back to the search order."""
 
-    def failing_build(_config: KnowledgeRerankerConfig, _runtime_paths: object) -> Reranker:
+    def failing_build(_config: KnowledgeRerankerConfig, _runtime_paths: object, **_kwargs: object) -> Reranker:
         msg = "sentence-transformers extra missing"
         raise ImportError(msg)
 
@@ -446,7 +446,7 @@ async def test_two_concurrent_searches_are_both_reranked_with_one_build(
     release = threading.Event()
     builds: list[str] = []
 
-    def slow_build(config: KnowledgeRerankerConfig, _runtime_paths: object) -> Reranker:
+    def slow_build(config: KnowledgeRerankerConfig, _runtime_paths: object, **_kwargs: object) -> Reranker:
         builds.append(config.model)
         started.set()
         release.wait(timeout=10)
@@ -485,7 +485,7 @@ async def test_searches_behind_a_slow_scorer_are_all_reranked(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """While scoring holds the reranker thread, a queued build stays running; searches that find it wait and rerank."""
-    monkeypatch.setattr(rerank_module, "_create_reranker", lambda _config, _paths: _ThreadScorer())
+    monkeypatch.setattr(rerank_module, "_create_reranker", lambda _config, _paths, **_kwargs: _ThreadScorer())
     knowledge = _deferred_knowledge(tmp_path, "slow-scorer")
     searches = []
     for _search in range(4):
@@ -504,7 +504,7 @@ async def test_a_caller_that_gives_up_leaves_the_build_to_the_others(
     """Cancelling the search that started a still-queued build does not cancel it for a search waiting on it."""
     builds: list[str] = []
 
-    def build(config: KnowledgeRerankerConfig, _runtime_paths: object) -> Reranker:
+    def build(config: KnowledgeRerankerConfig, _runtime_paths: object, **_kwargs: object) -> Reranker:
         builds.append(config.model)
         return _LengthReranker()
 
