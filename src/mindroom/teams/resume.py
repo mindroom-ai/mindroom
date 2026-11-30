@@ -20,7 +20,7 @@ from mindroom.approval.resume import approval_decisions, with_resumed_turn_log_c
 from mindroom.approval.tool_owners import require_original_toolkit, required_approval_tool_names
 from mindroom.config.resolution import entity_timezone
 from mindroom.constants import is_silent_schedule_no_report_response, without_no_report_lines
-from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost, stored_receipts
+from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.execution import drive_delegation_stream, resume_from_approval
 from mindroom.delegation.state import member_call_id, member_delegation_card, pending_call_slot
 from mindroom.helper_usage import helper_usage_context
@@ -484,7 +484,7 @@ async def continue_paused_team_run(
         )
         plan = configured_replay_plan(history_settings=built.history_settings, estimated_tokens=0)
         # The resumed turn goes on from what its subagents had cost before the pause, and its reply reports it.
-        subagent_cost = SubagentCost(stored_receipts(persisted.metadata))
+        subagent_cost = SubagentCost.from_metadata(persisted.metadata)
         leader = LeaderRun(
             built=built,
             storage=storage,

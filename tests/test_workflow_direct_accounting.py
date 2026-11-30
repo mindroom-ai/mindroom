@@ -30,8 +30,10 @@ from mindroom.hooks import (
     hook,
 )
 from mindroom.llm.errors import ProviderError
+from mindroom.llm.provider import UsageReported
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.llm.usage import ProviderCall, RunMetrics, TokenCounts
+from mindroom.run_telemetry import workflow_reply_summary
 from mindroom.script_runs import manager
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
@@ -213,7 +215,8 @@ async def test_parallel_and_nested_attempt_evidence_is_not_billed_to_reply(
     priced = {call.node_name: call.cost_usd for call in telemetry.provider_calls}
     assert priced == {"draft": 0.000018, "@1": None, "@0": 0.00001}
     payload = _payload(turn)
-    assert telemetry.cost_unknown is payload["cost_unknown"] is True
+    assert not telemetry.cost_unknown
+    assert "cost_unknown" not in payload
     assert "usd" not in payload["cost"]
     assert "model" not in payload
     storage = turn.runner.deps.state_writer.create_storage(stack.context.execution_identity)
@@ -240,7 +243,10 @@ async def test_unpriced_received_grandchild_attempt_is_reported_without_granting
         answer("Finished."),
         agent="general",
     )
-    stack.child_script([raising(ProviderError("Rejected", provider="OpenAI"))], agent="writer")
+    stack.child_script(
+        [UsageReported(usage(8, 1)), raising(ProviderError("Rejected", provider="OpenAI"))],
+        agent="writer",
+    )
     stack.script_agents(monkeypatch, provider=pipeline_provider)
 
     async def read(
@@ -284,6 +290,46 @@ async def test_unpriced_received_grandchild_attempt_is_reported_without_granting
         "@0",
     }
     assert {call.provider_attempt_id for call in report.provider_calls} == expected
+
+
+@pytest.mark.parametrize("input_tokens", [0, 10], ids=["reported-zero", "priced-at-settlement"])
+async def test_workflow_settles_attempt_cost_once(
+    direct: tuple[_Turn, WorkflowStack],
+    monkeypatch: pytest.MonkeyPatch,
+    input_tokens: int,
+) -> None:
+    """Known zero and priced attempts agree between the ledger and the later reply, even after a price change."""
+    turn, stack = direct
+    _, ended = _planner(turn)
+    turn.bot.config.models["default"].pricing = ModelPricing(input=1, output=1)
+    stack.child_script(answer("Done.", usage(input_tokens, 0)), agent="general")
+    stack.script_agents(monkeypatch, provider=pipeline_provider)
+    task = await _start(turn, stack)
+    assert await stack.result("@0", "agent", {"prompt": "Work."}, {"name": "draft"}) == "Done."
+    [entry] = stack.store.tree_usage_entries(stack.run_id)
+    [attempt] = entry["provider_calls"]
+    cost = input_tokens / 1_000_000
+    assert attempt.get("cost_usd") == (cost if input_tokens else None)
+    assert entry["cost_usd"] == cost
+    assert not stack.store.usage_summary(stack.run_id).totals["cost_unknown"]
+    # A later legacy copy of the same attempt lacks node attribution and prices.
+    copy = {key: value for key, value in attempt.items() if key not in {"node_name", "cost_usd"}}
+    stack.store.add_usage(stack.run_id, "@1", 1, 1, 1, {"cost_usd": 0.0, "provider_calls": [copy]})
+    await stack.finish_attempt("Done.")
+    await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
+    recorded = ended[-1].run
+    assert recorded is not None
+    assert not recorded.cost_unknown
+    assert recorded.subagents_cost_usd == Decimal(str(cost))
+    assert "cost_unknown" not in _payload(turn)
+
+    changed = turn.bot.config.model_copy(deep=True)
+    changed.models["default"].pricing = ModelPricing(input=10, output=10)
+    owner = stack.store.get_run(stack.run_id).owner
+    replayed, _ = workflow_reply_summary(stack.store, owner, "reply", "session", changed)
+    [call] = replayed.provider_calls
+    assert (call.node_name, call.cost_usd) == ("draft", attempt.get("cost_usd"))
+    assert not replayed.cost_unknown
 
 
 @pytest.mark.parametrize("entry_flag", [True, False], ids=["ledger-flag", "unpriced-attempt"])

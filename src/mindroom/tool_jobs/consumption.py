@@ -391,7 +391,7 @@ class _StagedPayload:
     claim: JobClaim
     payload: ToolResultPayload
     returned_inline: bool
-    subagent_cost: tuple[str, float | None] | None
+    subagent_cost: tuple[str, float | None, bool] | None
 
 
 @dataclass
@@ -422,7 +422,7 @@ class StagedConsumptions:
             if self.job_call is not None and owner is not None:
                 _require_call_identity(self.job_call)
             subagent_cost = (
-                (child.delegation_id, child.cost_usd)
+                (child.delegation_id, child.cost_usd, child.cost_unknown)
                 if job.kind == "delegation" and not job.consumed and (child := delegation_child(job))
                 else None
             )

@@ -48,6 +48,7 @@ from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.history.run_checkpoint import is_recovered_run, recover_interrupted_turn
 from mindroom.history.storage import new_scope_session
 from mindroom.history.types import HistoryScope
+from mindroom.hooks import EVENT_TURN_ENDED, TurnLifecycleContext, hook
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import RunMetrics, TokenCounts
@@ -80,9 +81,11 @@ from tests.conftest import (
 )
 from tests.delegation_helpers import CostProbeTools, replay_run_metadata
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.providers.golden_support import pipeline_provider
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _envelope, _noop_typing, _target
 from tests.scripted_agent_helpers import registered_toolkit
+from tests.test_turn_lifecycle_events import _publish_hooks
 from tests.tool_job_helpers import (
     JobApprovalCards,
     continue_stopped_jobs,
@@ -252,10 +255,11 @@ async def _run_turn(
     *turns: Any,  # noqa: ANN401
     cut_short: bool = False,
     streamed: bool = True,
+    track_calls: bool = False,
 ) -> ScriptedModel:
     """Run ``response`` on a model scripted with ``turns``, to its answer or, ``cut_short``, a shutdown at ``stall()``."""
     model = _scripted_model(bot, list(turns))
-    install_model_providers(monkeypatch, {"default": model})
+    install_model_providers(monkeypatch, {"default": pipeline_provider(model) if track_calls else model})
     with patch_response_runner_module(
         should_use_streaming=AsyncMock(return_value=streamed),
         typing_indicator=_noop_typing,
@@ -533,8 +537,10 @@ async def _completed_research_job(
     runtime: ToolJobRuntime,
     owner: ToolExecutionIdentity,
     delegation_id: str = "deleg-1",
+    *,
+    child_usd: float | None = 0.6,
 ) -> str:
-    """Start a subagent job of ``owner`` that completes at once with a child that cost $0.60; return its id."""
+    """Start a subagent job of ``owner`` that completes at once with a settled cost; return its id."""
     child = DelegationChild(
         delegation_id=delegation_id,
         parent_tool_call_id="call-deleg-1",
@@ -550,7 +556,7 @@ async def _completed_research_job(
         subagent_id="a" * 32,
         agent_mode="standard",
         persona=None,
-        cost_usd=0.6,
+        cost_usd=child_usd,
     )
 
     async def finish() -> BackgroundOutcome:
@@ -587,6 +593,7 @@ async def _run_job_turn(
     turn: str,
     *turns: Any,  # noqa: ANN401
     cut_short: bool = False,
+    track_calls: bool = False,
 ) -> dict[str, Any]:
     """Run the user's turn or the job follow-up on a model scripted with ``turns``; return what its reply reports."""
     runner = unwrap_extracted_collaborator(bot._response_runner)
@@ -596,7 +603,7 @@ async def _run_job_turn(
         event = await bot.journal_principal().load_event(_FOLLOW_UP_ID)
         assert event is not None
         response = runner._run_job_follow_up(event)
-    await _run_turn(monkeypatch, bot, response, *turns, cut_short=cut_short)
+    await _run_turn(monkeypatch, bot, response, *turns, cut_short=cut_short, track_calls=track_calls)
     return {} if cut_short else _final_ai_run_metadata(bot)[1]
 
 
@@ -606,8 +613,10 @@ async def _collect_a_job_then_restart(
     crashed: str,
     *,
     acknowledged: bool = False,
+    child_usd: float | None = 0.6,
+    track_calls: bool = False,
 ) -> tuple[AgentBot, ToolJobRuntime, ConversationKey, str]:
-    """Let the ``crashed`` turn collect a completed $0.60 subagent job and stall, then restart; the job runtime stays.
+    """Let the ``crashed`` turn collect a subagent job and stall, then restart; the job runtime stays.
 
     Unless ``acknowledged``, the crash comes between the checkpoint that saved the job's result and its acknowledgement.
     """
@@ -618,7 +627,7 @@ async def _collect_a_job_then_restart(
     runtime: ToolJobRuntime = await tool_job_runtime(bot.runtime_paths.storage_root)
     _serve_jobs(bot, runtime)
     try:
-        job_id = await _completed_research_job(runtime, owner)
+        job_id = await _completed_research_job(runtime, owner, child_usd=child_usd)
         await _admit_user_message(bot, source_event_id="$asks")
         await bot.journal_principal().admit(
             follow_up_event(key, _FOLLOW_UP_ID, sender_id="@mindroom_general:localhost", now_ms=2),
@@ -631,7 +640,15 @@ async def _collect_a_job_then_restart(
                 "acknowledge_waits",
                 AsyncMock(side_effect=OSError("crashed before acknowledgement")),
             )
-        await _run_job_turn(monkeypatch, bot, crashed, _collect("collect-1"), _stall("s1"), cut_short=True)
+        await _run_job_turn(
+            monkeypatch,
+            bot,
+            crashed,
+            _collect("collect-1"),
+            _stall("s1"),
+            cut_short=True,
+            track_calls=track_calls,
+        )
         assert [ended.job_id for ended in await runtime.ended_jobs(key)] == ([] if acknowledged else [job_id])
         monkeypatch.setattr(runtime, "acknowledge_waits", acknowledge)
         await _simulate_restart(bot, "gen-2")
@@ -639,6 +656,40 @@ async def _collect_a_job_then_restart(
         await runtime.shutdown()
         raise
     return bot, runtime, key, job_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("acknowledged", [False, True])
+async def test_replay_reads_attempts_and_keeps_only_owned_unknown_receipts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    acknowledged: bool,
+) -> None:
+    """An unpriced child survives restart only when the replayed turn acknowledged that job."""
+    bot, runtime, _, _ = await _collect_a_job_then_restart(
+        tmp_path,
+        monkeypatch,
+        "user turn",
+        acknowledged=acknowledged,
+        child_usd=None,
+        track_calls=True,
+    )
+    seen = []
+
+    @hook(EVENT_TURN_ENDED)
+    async def ended(ctx: TurnLifecycleContext) -> None:
+        seen.append(ctx.run)
+
+    _publish_hooks(bot, [ended])
+    try:
+        await _run_job_turn(monkeypatch, bot, "user turn", answer("Done.", metrics=_REQ_USAGE), track_calls=True)
+        [run] = seen
+        assert run is not None
+        assert run.cost_unknown is acknowledged
+        assert [call.cost_usd for call in run.provider_calls] == [1.2, 1.2, 1.2]
+        assert [call.run_id == run.run_id for call in run.provider_calls] == [False, False, True]
+    finally:
+        await runtime.shutdown()
 
 
 @pytest.mark.asyncio

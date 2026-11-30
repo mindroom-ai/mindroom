@@ -113,7 +113,9 @@ def price_provider_calls(
     unknown = False
     for call in calls:
         tokens = call.tokens
-        if call.cost_usd is None and tokens is not None and (counts := _priced_counts(tokens)) != TokenCounts():
+        if call.cost_usd is None and tokens is None:
+            unknown |= call.outcome == "completed" or call.time_to_first_token_ms is not None
+        elif call.cost_usd is None and tokens is not None and (counts := _priced_counts(tokens)) != TokenCounts():
             model_id = call.model_id
             priced = prices.get((current_provider_name(call.provider), model_id)) if model_id is not None else None
             amount = cost_usd(counts, priced) if priced is not None else None
@@ -161,7 +163,7 @@ def run_cost_summary(
     if entries:
         # A carried or member run without per-model details can leave counters outside the breakdown.
         covered = sum((totals for _, totals in entries[1:]), entries[0][1])
-        unknown = root != covered and any(count > 0 for count in (root - covered).to_dict().values())
+        unknown = any(count > 0 for count in (root - covered).to_dict().values())
     elif model_provider is not None and model_id is not None:
         entries = [((model_provider, model_id), root)]
     else:

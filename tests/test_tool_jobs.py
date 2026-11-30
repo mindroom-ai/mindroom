@@ -19,7 +19,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig
 from mindroom.custom_tools.job import JobTools
-from mindroom.delegation.background import ACKNOWLEDGED_BY, _job_acknowledgers, carried_job_receipts
+from mindroom.delegation.background import ACKNOWLEDGED_BY, _job_acknowledgers, carried_job_cost
 from mindroom.delegation.cost import receipts_metadata
 from mindroom.event_journal import tool_jobs as event_journal_tool_jobs
 from mindroom.event_journal.schema import SQLITE_DIALECT, schema_statements
@@ -2909,7 +2909,7 @@ async def test_cold_jobs_list_team_visibility_and_carried_receipts_parity(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """list_jobs merges hot + cold with tie-break parity; carried_job_receipts and delegation_jobs handle cold promotion."""
+    """list_jobs merges hot + cold with tie-break parity; carried_job_cost and delegation_jobs handle cold promotion."""
     owner = job_owner()
     team_member = replace(owner, agent_name="member", transport_agent_name="team", room_id="!team:test")
     team_caller = replace(owner, agent_name="team", transport_agent_name=None, room_id="!team:test")
@@ -2962,10 +2962,10 @@ async def test_cold_jobs_list_team_visibility_and_carried_receipts_parity(
         assert [j.job_id for j in await restored.list_jobs(owner=team_caller, depth=0)] == [cold_team_id]
 
         fail_load = AsyncMock(side_effect=AssertionError)
-        assert await carried_job_receipts({"empty": {}}, fail_load) == {}
+        assert (await carried_job_cost({"empty": {}}, fail_load)).receipts == {}
         fail_load.assert_not_called()
         ran = {"run-1": receipts_metadata({"cold-deleg-1": 0.42})}
-        assert await carried_job_receipts(ran, restored.delegation_jobs) == {"cold-deleg-1": 0.42}
+        assert (await carried_job_cost(ran, restored.delegation_jobs)).receipts == {"cold-deleg-1": 0.42}
 
         store_cls = type(restored._store)
         original_load = store_cls.load_by_delegation_ids

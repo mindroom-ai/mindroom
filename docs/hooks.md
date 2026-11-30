@@ -308,6 +308,7 @@ Custom events default to 1000 ms.
   Omit `model_name` to let normal planning run; `.accepted` means the request was scheduled, and `.status` explains a refusal.
   Reruns do not edit the original reply, and another reaction to the new reply cannot rerun it again.
 - Plugins using `turn:resolve_plan`, `ReactionReceivedContext.agent_name` or `target_entity_name`, `request_rerun()`, or `TurnLifecycleContext.routing_metadata` declare `"mindroom_plugin_api": "1.44"` in their manifest.
+- Plugins using `ProviderCall.cost_usd`, `ProviderCall.node_name`, or `RunTelemetry.cost_unknown` need at least `"mindroom_plugin_api": "1.46"`.
 - Plugins using the other observability fields above or `judgment:completed` need at least `"mindroom_plugin_api": "1.43"`.
 - **`agent:started` with `required=True`**: use a short, separate required hook for initialization the bot must not run without, and keep optional work such as backfill or welcome messages in ordinary hooks.
   A failure or timeout stops the remaining startup hooks and fails that bot's startup like any other startup error.

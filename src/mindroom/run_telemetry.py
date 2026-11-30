@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from math import isfinite
@@ -22,6 +22,8 @@ from mindroom.llm.usage import TokenCounts, team_run_usage
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
     from mindroom.config.main import Config
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import ProviderCall
@@ -58,23 +60,34 @@ async def prior_approval_provider_calls(record: AnyRunRecord, store: Conversatio
     """Recover a paused turn's spent attempts, not other turns' sends in the session."""
     if record.parent_run_id is not None or (session_id := record.session_id) is None:
         return ()
+    return await prior_provider_calls(
+        lambda: store,
+        session_id,
+        tuple(prior_usage_by_run(record.metadata)),
+        include_members=isinstance(record, TeamRunRecord),
+    )
+
+
+async def prior_provider_calls(
+    store: Callable[[], ConversationStore],
+    session_id: str,
+    run_ids: Sequence[str],
+    *,
+    include_members: bool,
+) -> tuple[ProviderCall, ...]:
+    """Read only the named attempts of a resumed or replayed turn in its own session."""
+    if not (spent := tuple(run_id for run_id in run_ids if run_id != LEGACY_COST_ID)):
+        return ()
     try:
-        run_ids = tuple(run_id for run_id in prior_usage_by_run(record.metadata) if run_id != LEGACY_COST_ID)
-        if not run_ids:
-            return ()
         # Importing hook context types must not load the session storage backend.
         from mindroom.session_storage.lanes import run_session_storage_operation  # noqa: PLC0415
 
         return await run_session_storage_operation(
-            lambda: store,
-            lambda opened: opened.run_provider_calls(
-                session_id,
-                run_ids,
-                include_members=isinstance(record, TeamRunRecord),
-            ),
+            store,
+            lambda opened: opened.run_provider_calls(session_id, spent, include_members=include_members),
         )
     except Exception:
-        logger.exception("approval_prior_provider_calls_unavailable", run_id=record.run_id)
+        logger.exception("prior_provider_calls_unavailable", session_id=session_id)
         return ()
 
 
@@ -142,12 +155,12 @@ def workflow_reply_summary(
         return RunTelemetry(run_id=run_id), payload
     entries = store.tree_usage_entries(run.run_id)
     tokens = sum((TokenCounts(**entry.get("tokens", {})) for entry in entries), TokenCounts())
-    groups = (provider_calls_from_dicts(entry.get("provider_calls")) or () for entry in entries)
-    calls = {call.provider_attempt_id: call for group in groups for call in group}
+    provider_calls, calls_unknown = _workflow_provider_calls(entries, config)
     costs = [entry["cost_usd"] for entry in entries if entry.get("cost_usd") is not None]
     spend = sum(costs) if costs else None
-    provider_calls, calls_unknown = price_provider_calls(calls.values(), model_prices(config))
-    cost_unknown = len(costs) != len(entries) or any(entry.get("cost_unknown") for entry in entries) or calls_unknown
+    cost_unknown = (
+        len(costs) != len(entries) or calls_unknown or any(entry.get("cost_unknown") is True for entry in entries)
+    )
     end = datetime.fromisoformat(run.finished_at) if run.finished_at else datetime.now(UTC)
     duration = max(0.0, (end - datetime.fromisoformat(run.created_at)).total_seconds())
     tool_count = sum(entry.get("tools", 0) for entry in entries)
@@ -166,8 +179,32 @@ def workflow_reply_summary(
         cost_unknown=cost_unknown,
         tool_count=tool_count,
         tool_error_count=sum(entry.get("tool_errors", 0) for entry in entries),
-        provider_calls=tuple(sorted(provider_calls, key=lambda call: (call.started_at, call.provider_attempt_id))),
+        provider_calls=provider_calls,
     ), payload
+
+
+def _workflow_provider_calls(
+    entries: Sequence[dict[str, Any]],
+    config: Config,
+) -> tuple[tuple[ProviderCall, ...], bool]:
+    settled: dict[str, ProviderCall] = {}
+    legacy: dict[str, ProviderCall] = {}
+    names: dict[str, str] = {}
+    for entry in entries:
+        # Entries that recorded completeness used the price table in force at settlement, even for unpriced calls.
+        calls = settled if "cost_unknown" in entry else legacy
+        for call in provider_calls_from_dicts(entry.get("provider_calls")) or ():
+            attempt = call.provider_attempt_id
+            if attempt not in calls or call.node_name is not None:
+                calls[attempt] = call
+            if call.node_name is not None:
+                names[attempt] = call.node_name
+    fallback, unknown = price_provider_calls(
+        (call for key, call in legacy.items() if key not in settled),
+        model_prices(config),
+    )
+    calls_by_time = sorted((*settled.values(), *fallback), key=lambda call: (call.started_at, call.provider_attempt_id))
+    return tuple(replace(call, node_name=names.get(call.provider_attempt_id)) for call in calls_by_time), unknown
 
 
 def _milliseconds(seconds: float | None) -> float | None:
@@ -187,12 +224,14 @@ class TurnTelemetry:
     budget_fallback_from: str | None
     run: RunTelemetry | None = field(default=None, init=False)
     routing_metadata: dict[str, Any] | None = None
+    earlier_calls: tuple[ProviderCall, ...] = ()
 
     async def observe_approval_resume(self, record: AnyRunRecord, store: ConversationStore) -> None:
         """Seed a resumed turn with the earlier attempts and the run that paused."""
-        self.observe(record, earlier_calls=await prior_approval_provider_calls(record, store))
+        self.earlier_calls = await prior_approval_provider_calls(record, store)
+        self.observe(record)
 
-    def observe(self, record: AnyRunRecord, *, earlier_calls: tuple[ProviderCall, ...] = ()) -> None:
+    def observe(self, record: AnyRunRecord) -> None:
         """Observe a root snapshot, which already owns the team's member records."""
         if record.parent_run_id is not None:
             return
@@ -202,7 +241,7 @@ class TurnTelemetry:
                 self.config,
                 model_name=self.model_name,
                 budget_fallback_from=self.budget_fallback_from,
-                earlier_calls=self.run.provider_calls if self.run is not None else earlier_calls,
+                earlier_calls=self.run.provider_calls if self.run is not None else self.earlier_calls,
                 subagents_usd=received_subagent_cost_usd(),
                 subagents_cost_unknown=received_subagent_cost_unknown(),
             )

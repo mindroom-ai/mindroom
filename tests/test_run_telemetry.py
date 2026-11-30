@@ -9,7 +9,7 @@ from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import RECEIVED_DELEGATIONS_KEY
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, receiving_subagent_cost
 from mindroom.llm.runs import RunRecord
-from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics, TokenCounts
+from mindroom.llm.usage import MessageMetrics, ProviderCall, ProviderCallOutcome, RunMetrics, TokenCounts
 from mindroom.run_telemetry import TurnTelemetry, project_run_telemetry
 
 
@@ -32,16 +32,33 @@ def test_a_run_with_partly_priced_metrics_keeps_its_known_cost(detailed: bool) -
     assert run.cost_unknown
 
 
-@pytest.mark.parametrize("tokens", [TokenCounts(cache_write_tokens=3), TokenCounts(reasoning_tokens=3), None])
-def test_only_billable_unpriced_attempt_usage_marks_cost_unknown(tokens: TokenCounts | None) -> None:
-    """Failed attempts are separate from run metrics; only billable counters can make spend incomplete."""
+@pytest.mark.parametrize(
+    ("outcome", "first_token_ms", "tokens", "unknown"),
+    [
+        ("failed", None, TokenCounts(cache_write_tokens=3), True),
+        ("completed", None, TokenCounts(reasoning_tokens=3), False),
+        ("completed", 0.0, TokenCounts(), False),
+        ("failed", None, None, False),
+        ("interrupted", None, None, False),
+        ("interrupted", 0.0, None, True),
+        ("completed", None, None, True),
+    ],
+)
+def test_attempts_with_billable_usage_or_a_missing_report_mark_cost_unknown(
+    outcome: ProviderCallOutcome,
+    first_token_ms: float | None,
+    tokens: TokenCounts | None,
+    unknown: bool,
+) -> None:
+    """A report of zero differs from losing usage on a potentially billed dispatch."""
     call = ProviderCall(
         provider_attempt_id="earlier",
         provider="OpenAI",
         model_id="unknown",
         started_at=0,
         duration_ms=1,
-        outcome="failed",
+        outcome=outcome,
+        time_to_first_token_ms=first_token_ms,
         tokens=tokens,
     )
     run = project_run_telemetry(
@@ -53,7 +70,7 @@ def test_only_billable_unpriced_attempt_usage_marks_cost_unknown(tokens: TokenCo
     )
 
     assert run.provider_calls == (call,)
-    assert run.cost_unknown is (tokens == TokenCounts(cache_write_tokens=3))
+    assert run.cost_unknown is unknown
 
 
 def test_unpriced_subagent_cost_is_visible_live_and_after_recovery() -> None:

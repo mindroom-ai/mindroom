@@ -18,6 +18,7 @@ from mindroom.ai_run_metadata import (
     ai_run_extra_content_from_metadata,
     build_streaming_ai_run_metadata_content,
     model_payload,
+    prior_usage_by_run,
     streaming_ai_run_content,
     with_prior_usage,
 )
@@ -42,8 +43,7 @@ from mindroom.constants import (
 from mindroom.contacts.turns import contact_kickoff_item, contact_room, contact_turn_instructions, contact_turn_tools
 from mindroom.conversation_resolver import DegradedThreadHistoryError, read_fresh_thread_history
 from mindroom.conversation_state_writer import ReplySession
-from mindroom.delegation.background import carried_job_receipts
-from mindroom.delegation.cost import receipts_metadata
+from mindroom.delegation.background import carried_job_cost
 from mindroom.dispatch_source import is_automation_source_kind
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import log_reply_error, model_error_labels
@@ -133,7 +133,7 @@ from mindroom.response_turn import (
 )
 from mindroom.room_activity.note import with_room_activity_note
 from mindroom.room_tree.note import with_room_tree
-from mindroom.run_telemetry import TurnTelemetry
+from mindroom.run_telemetry import TurnTelemetry, prior_provider_calls
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.scheduling.scheduled_run_records import record_silent_schedule_started_if_needed
 from mindroom.skill_learning.capture import SkillReviewCapture
@@ -1396,7 +1396,7 @@ class ResponseRunner:
                     else lambda ids: saved_jobs(journal(), delegation_ids=ids)
                 )
                 # The turn's runs name the recovered runs they continue, which its answer links and whose cost it reports.
-                received = receipts_metadata(await carried_job_receipts(turn.ran, load_jobs))
+                received = (await carried_job_cost(turn.ran, load_jobs)).to_metadata()
                 carried = with_prior_usage({CONTINUED_RUNS_METADATA_KEY: turn.attempts, **received}, turn.usage) or {}
                 request = replace(request, matrix_run_metadata={**(request.matrix_run_metadata or {}), **carried})
         return self._with_recorded_interrupted_attempt(request, handle, recorded)
@@ -2177,6 +2177,16 @@ class ResponseRunner:
             turn.runtime.budget_fallback_from,
             routing_metadata=turn.runtime.routing_metadata,
         )
+        metadata = request.matrix_run_metadata or {}
+        if continued := metadata.get(CONTINUED_RUNS_METADATA_KEY):
+            # Earlier empty answers can have only a usage row, while attempts with no usage have only a run ID.
+            spent = tuple(dict.fromkeys((*continued, *prior_usage_by_run(metadata))))
+            telemetry.earlier_calls = await prior_provider_calls(
+                partial(self.deps.state_writer.create_storage, turn.execution_identity, scope=turn.history_scope),
+                request.response_envelope.target.session_id,
+                spent,
+                include_members=turn.response_kind == "team",
+            )
         recorder = TurnRecorder(telemetry=telemetry)
         progress = TurnProgress()
         lifecycle = self.locked.build_lifecycle(request, response_kind=turn.response_kind, telemetry=telemetry)

@@ -240,6 +240,7 @@ async def interrupt_child(
         child.model_name = retained.model_name
         # What the saved turn cost so far stands too; a settlement below adds only what it settles.
         child.cost_usd, child.subagents_cost_usd = retained.cost_usd, retained.subagents_cost_usd
+        child.own_cost_unknown = retained.own_cost_unknown
         child.subagents_cost_unknown = retained.subagents_cost_unknown
         if retained.status in TERMINAL_CHILD_STATUSES:
             # A settlement saved before a crash stands; only finish projecting it.
@@ -282,7 +283,8 @@ async def interrupt_child(
             )
     if response is not None:
         # What the cut-short turn spent stands as its cost, which the turn that receives its job's result adds.
-        price_child(child, response, child_own_usage(response, config)[1])
+        _, own_usd, own_unknown = child_own_usage(response, config)
+        price_child(child, response, own_usd, own_unknown)
     await finish_child_turn(child, config=config, runtime_paths=runtime_paths, status=status, reason=reason)
 
 

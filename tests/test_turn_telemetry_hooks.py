@@ -31,6 +31,7 @@ from mindroom.hooks import (
 )
 from mindroom.llm.errors import AuthenticationFailed
 from mindroom.llm.provider import ModelIdentity
+from mindroom.providers.identity import model_identity
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -200,6 +201,7 @@ async def test_team_terminal_run_includes_its_members_provider_calls(
     assert sum(call.parent_run_id == run.run_id for call in run.provider_calls) == 2
 
 
+@pytest.mark.usefixtures("echo_tool")
 async def test_cancelled_hook_observes_the_interrupted_provider_attempt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -210,8 +212,17 @@ async def test_cancelled_hook_observes_the_interrupted_provider_attempt(
         tmp_path,
         monkeypatch,
         streaming=True,
-        scripts={"default": [_streams_then_blocks("Partial.", running)]},
+        tools=[_ECHO_TOOL],
+        scripts={
+            "default": [
+                calls(tool_call("echo", "first", text="Hi"), metrics=usage(10, 2)),
+                _streams_then_blocks("Partial.", running),
+            ],
+        },
     )
+    model = turn.bot.config.models["default"]
+    model.pricing = ModelPricing(input=1, output=2)
+    turn.models["default"].identity = model_identity(model)
     install_model_providers(monkeypatch, {"default": pipeline_provider(turn.models["default"])})
     seen = _observe(turn.bot)
     pending = asyncio.create_task(turn.runner.generate_response(_plain_request(_target())))
@@ -225,9 +236,12 @@ async def test_cancelled_hook_observes_the_interrupted_provider_attempt(
     assert no_run is None
     assert run is not None
     assert run is terminal
-    [call] = run.provider_calls
-    assert call.outcome == "interrupted"
-    assert run.cost_usd is None
+    first, interrupted = run.provider_calls
+    assert first.cost_usd == 0.000014
+    assert (interrupted.outcome, interrupted.tokens) == ("interrupted", None)
+    assert interrupted.time_to_first_token_ms is not None
+    assert run.cost_usd == Decimal("0.000014")
+    assert run.cost_unknown
 
 
 async def test_failed_provider_attempt_survives_replay_rewrite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

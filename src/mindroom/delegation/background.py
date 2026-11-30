@@ -6,7 +6,8 @@ from dataclasses import asdict, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
-from mindroom.delegation.cost import carried_receipts, merged_stored_receipts
+from mindroom.constants import LEGACY_COST_ID
+from mindroom.delegation.cost import SubagentCost, carried_subagent_cost
 from mindroom.delegation.sessions import SubagentSessionError, subagent_recovery_lock
 from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, DelegationChild, interrupted_by_restart
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload
@@ -54,14 +55,15 @@ def _job_acknowledgers(jobs: Iterable[BackgroundJob]) -> dict[str, str | None]:
     }
 
 
-async def carried_job_receipts(
+async def carried_job_cost(
     ran: Mapping[str, Mapping[str, Any] | None],
     load_jobs: Callable[[Sequence[str]], Awaitable[Iterable[BackgroundJob]]],
-) -> dict[str, float]:
-    """Return what *ran*'s cut-short runs received, loading only the delegation jobs their receipts name."""
-    if not (received := merged_stored_receipts(ran)):
-        return {}
-    return carried_receipts(ran, _job_acknowledgers(await load_jobs(tuple(received))), received=received)
+) -> SubagentCost:
+    """Return what cut-short runs received, loading only the named delegation jobs."""
+    received = SubagentCost.from_metadata(*ran.values())
+    received.receipts.pop(LEGACY_COST_ID, None)
+    ids = received.receipts.keys() | received.received
+    return carried_subagent_cost(ran, _job_acknowledgers(await load_jobs(tuple(ids))) if ids else {}, received)
 
 
 def delegation_outcome(status: DelegationTerminalStatus, text: str) -> BackgroundOutcome:

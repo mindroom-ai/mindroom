@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, cast
 
 from mindroom.ai import run_delegated_child_response
 from mindroom.ai_run_metadata import merge_usage, prior_usage_by_run, turn_usage
-from mindroom.budgets.pricing import model_prices, run_cost_summary
+from mindroom.budgets.pricing import model_prices, price_provider_calls, run_cost_summary
 from mindroom.constants import LEGACY_COST_ID
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.cost import SubagentCost, received_delegation_ids, stored_direct_runs, stored_receipts
@@ -541,7 +541,11 @@ async def await_child(  # noqa: C901
         # The one place where a handle without the mark proves something, since here the runtime can be read: a
         # job it never admitted did nothing. One it has since deleted may have done anything.
         if may_have_written(None if node.handle.dispatched else False):
-            return ("indeterminate", "The agent's job record is no longer retained."), [], None
+            return (
+                ("indeterminate", "The agent's job record is no longer retained."),
+                _unreadable_turn_usage(node),
+                None,
+            )
         return ("interrupted", _INTERRUPTED), [], None
     # What the turn has left of its working time, as the node's handle says: an earlier wait may have used some.
     handle, loop, timed_out, claim = node.handle, asyncio.get_running_loop(), False, None
@@ -559,7 +563,7 @@ async def await_child(  # noqa: C901
         except JobAccessError as exc:
             # A read that is denied says nothing of what the turn did, so its call is not one to run again: the
             # runtime holds the job, which may have started before its handle got the mark that it was handed over.
-            return ("indeterminate", str(exc)), [], None
+            return ("indeterminate", str(exc)), _unreadable_turn_usage(node), None
         job, claim = waited.job, waited.claim
         if left is not None and not waiting:
             left -= loop.time() - since
@@ -592,6 +596,11 @@ async def await_child(  # noqa: C901
     return outcome, usage, claim
 
 
+def _unreadable_turn_usage(node: WorkflowNode) -> _TurnUsage:
+    """Keep an idempotent ledger entry for dispatched work whose outcome cannot be read."""
+    return [(int(node.links.get("turn", 1)), node.attempt, {"cost_usd": None, "cost_unknown": True})]
+
+
 def _job_turns(job: BackgroundJob) -> list[DelegationChild]:
     child = delegation_child(job)
     return [*(replace(child, run_id=run_id) for run_id in job.adapter.get(SPENT_RUNS_KEY, ())), child]
@@ -619,21 +628,30 @@ async def _job_outcome(
     usage: _TurnUsage = []
     prices = model_prices(runtime.config)
     node_name = node.name or node.key
-    for is_final, rec in (*((False, r) for r in cut_short), (True, record)):
-        if rec is None:
-            continue
+    for turn, rec in zip(turns, (*cut_short, record), strict=True):
+        is_final = turn is child
         # A continued job charges a cut-short turn to the preceding attempt.
         attempt = (reading.attempt if is_final else reading.attempt - 1) if continued else node.attempt
+        key: int | str = turn_num if is_final else f"{_EARLIER_TURN}{turn.run_id}"
+        if rec is None:
+            usage.append((key, attempt, {"cost_usd": None, "cost_unknown": True}))
+            continue
         prior = prior_usage_by_run(rec.metadata)
         used = turn_usage(tuple(prior.values()), rec.metrics)
         own, cost_unknown = run_cost_summary(used, model_provider=rec.model_provider, model_id=rec.model, prices=prices)
         tools = {run_id: tool_evidence.get(run_id, []) for run_id in (rec.run_id, *prior)}
         worked = own is not None or any(tools.values()) or _did_model_work(rec, used)
         if worked or (is_final and job.status == "completed"):
-            key: int | str = turn_num if is_final else f"{_EARLIER_TURN}{rec.run_id}"
-            entry = await _spent(rec, used, own, runtime, reading.run_id, node_name=node_name, evidence=tools)
-            if cost_unknown or received_delegation_ids(rec.metadata):
-                entry["cost_unknown"] = True
+            entry = await _spent(
+                rec,
+                used,
+                own,
+                runtime,
+                reading.run_id,
+                node_name=node_name,
+                evidence=tools,
+                cost_unknown=cost_unknown or (is_final and child.subagents_cost_unknown),
+            )
             usage.append((key, attempt, entry))
         theirs = child.subagents_cost_usd if is_final else SubagentCost(stored_receipts(rec.metadata)).usd
         if theirs is not None:
@@ -643,7 +661,7 @@ async def _job_outcome(
         if is_final and child.subagents_cost_unknown:
             # A subagent turn it received whose cost nobody knows makes the sum a lower bound, as an unpriced turn
             # does. A delegation that was refused ran no turn, and changes nothing.
-            usage.append((f"sub:{child.delegation_id}:unpriced", attempt, {"cost_usd": None}))
+            usage.append((f"sub:{child.delegation_id}:unpriced", attempt, {"cost_usd": None, "cost_unknown": True}))
     stopped = reload_stopped_child_result(child, record) if record is not None else None
     if job.status == "completed" and not stopped:
         # A turn that completed without a record to read its answer from did what nobody can say.
@@ -710,6 +728,7 @@ async def _spent(
     *,
     node_name: str,
     evidence: ChildToolEvidence,
+    cost_unknown: bool = False,
 ) -> dict[str, object]:
     """Keep content-free evidence separately from the charges already attributed to the child turns."""
     own_tokens = tokens = used.tokens if used is not None else TokenCounts()
@@ -732,24 +751,32 @@ async def _spent(
     for metrics in merge_usage(*prior_views, own_views).values():
         tokens += metrics.tokens
     tools = [tool for tools in tool_evidence.values() for tool in tools]
+    calls, calls_unknown = price_provider_calls(
+        (
+            replace(
+                call,
+                workflow_run_id=call.workflow_run_id or workflow,
+                node_name=node_name if record is run else call.node_name,
+            )
+            for record in (run, *children)
+            for call in record.provider_calls
+        ),
+        model_prices(runtime.config),
+    )
+    cost_unknown |= calls_unknown or bool(received_delegation_ids(run.metadata))
+    if cost is None and not cost_unknown and run.provider_calls:
+        cost = 0.0
     return {
         "input_tokens": own_tokens.input_tokens,
         "output_tokens": own_tokens.output_tokens,
         "tool_calls": len(own_tools),
         "mutating_tool_calls": sum(not tool.read_only for tool in own_tools),
         "cost_usd": cost,
+        "cost_unknown": cost_unknown or cost is None,
         "tokens": tokens.to_dict(),
         "tools": len(tools),
         "tool_errors": sum(tool.is_error is True for tool in tools),
-        "provider_calls": [
-            replace(
-                call,
-                workflow_run_id=call.workflow_run_id or workflow,
-                node_name=(call.node_name or node_name) if record is run else call.node_name,
-            ).to_dict()
-            for record in (run, *children)
-            for call in record.provider_calls
-        ],
+        "provider_calls": [call.to_dict() for call in calls],
     }
 
 
@@ -932,7 +959,7 @@ async def _settle_turn(
     except Exception as exc:
         logger.exception("workflow_agent_outcome_unreadable", run_id=node.run_id, key=node.key)
         # What the turn did is unknown, so its call is not one to run again without being asked to.
-        (kind, text), usage, claim = ("indeterminate", str(exc)), [], None
+        (kind, text), usage, claim = ("indeterminate", str(exc)), _unreadable_turn_usage(node), None
     # A further turn keeps whether an earlier one made a potentially mutating call.
     turn = int(node.links.get("turn", 1))
     made = bool(node.links.get("made")) or any(used.get("mutating_tool_calls") for _, _, used in usage)

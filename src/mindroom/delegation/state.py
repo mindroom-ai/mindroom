@@ -194,6 +194,12 @@ class DelegationChild:
     # What the settled turn cost: its own priced usage plus that of the subagent turns it received, None while unsettled
     # or when none of it used a priced model. The turn that receives the child's result adds it to its reply's.
     cost_usd: float | None = None
+    # LEGACY_COMPAT: Child snapshots written before own spend carried a completeness flag.
+    # Legacy format: DelegationChild snapshots without own_cost_unknown, through the release preceding Plugin API 1.46.
+    # Last legacy release: v2026.11.786; the next release writes the field.
+    # Handling: Keep their original priced amount and any known incompleteness from subagents_cost_unknown.
+    # Coverage: tests/test_subagent_reply_cost.py::test_a_child_snapshot_keeps_its_cost_and_one_saved_without_it_reads_as_unknown.
+    own_cost_unknown: bool = False
     # What the subagent turns whose results the turn received cost so far, across its pauses, None for none of known cost.
     subagents_cost_usd: float | None = None
     # LEGACY_COMPAT: Delegation child snapshots stored before a child kept that a subagent's cost was unknown.
@@ -239,6 +245,11 @@ class DelegationChild:
     workflow_run_id: str | None = None
     workflow_node_key: str | None = None
     workflow_generation: int | None = None
+
+    @property
+    def cost_unknown(self) -> bool:
+        """Whether this turn or one of its received children has incomplete spend."""
+        return self.own_cost_unknown or self.subagents_cost_unknown
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DelegationChild:

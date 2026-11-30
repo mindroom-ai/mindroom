@@ -16,7 +16,7 @@ from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.ai_run_metadata import model_payload, prior_usage_by_run, prompt_input_tokens, turn_usage
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.budgets.pricing import model_prices, run_cost_usd
+from mindroom.budgets.pricing import model_prices, price_provider_calls, run_cost_summary
 from mindroom.config.models import unsupported_level_message
 from mindroom.constants import MAX_DELEGATION_DEPTH, runtime_matrix_homeserver
 from mindroom.delegation.activity import ActivityFeed
@@ -31,7 +31,7 @@ from mindroom.delegation.audit import (
     record_child_steering,
     start_child_record,
 )
-from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost, stored_receipts
+from mindroom.delegation.cost import SubagentCost, received_delegation_ids, receiving_subagent_cost, stored_receipts
 from mindroom.delegation.parent_updates import ParentChannelState, scoped_parent_attachment
 from mindroom.delegation.personas import caller_toolkit_names
 from mindroom.delegation.records import DelegationRecordLimitError
@@ -74,7 +74,7 @@ from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 from mindroom.workers.placements import dedicated_worker_placement
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Callable, Iterator, Sequence
     from typing import TypeGuard
 
     import nio
@@ -326,9 +326,9 @@ async def settle_child_response(
     if response.run_id != child.run_id or response.session_id != child.session_id:
         msg = "Delegation child response does not match its retained run"
         raise ValueError(msg)
-    tokens, own_usd = child_own_usage(response, config)
+    tokens, own_usd, own_unknown = child_own_usage(response, config)
     _publish(child.delegation_id, lambda feed: feed.usage(tokens, own_usd))
-    price_child(child, response, own_usd)
+    price_child(child, response, own_usd, own_unknown)
     content = response.handover_content
     if stopped := reload_stopped_child_result(child, response):
         child.status, child.result = "failed", stopped
@@ -398,7 +398,7 @@ async def finish_child_turn(
     return await finish_child_record(child, config=config, runtime_paths=runtime_paths)
 
 
-def price_child(child: DelegationChild, response: RunRecord, own_usd: float | None) -> None:
+def price_child(child: DelegationChild, response: RunRecord, own_usd: float | None, own_unknown: bool) -> None:
     """Set what the child's turn cost so far: ``own_usd`` (``child_own_usage``) plus what its subagents cost.
 
     That is the larger of what the handle kept and what run ``response``'s row stores: a crash leaves either behind.
@@ -407,22 +407,29 @@ def price_child(child: DelegationChild, response: RunRecord, own_usd: float | No
     child.subagents_cost_usd = max((usd for usd in costs if usd is not None), default=None)
     known = [usd for usd in (own_usd, child.subagents_cost_usd) if usd is not None]
     child.cost_usd = sum(known) if known else None
+    child.own_cost_unknown = own_unknown
+    child.subagents_cost_unknown |= bool(received_delegation_ids(response.metadata))
 
 
-def child_own_usage(record: RunRecord, config: Config) -> tuple[tuple[int, int] | None, float | None]:
+def child_own_usage(record: RunRecord, config: Config) -> tuple[tuple[int, int] | None, float | None, bool]:
     """Return the input and output tokens the turn of ``record``'s run has used, its earlier runs included, and their cost.
 
     The input tokens are whole prompts, cached tokens included, so runs on providers that count their cache
     differently compare; the tokens are None for a record without usage. The cost is at ``config``'s prices, None
-    when none of the usage is of a priced model, and leaves out what the turn's subagents cost.
+    when there is no known spend, and leaves out what the turn's subagents cost. The flag marks partial or unknown spend.
     """
     usage = turn_usage(tuple(prior_usage_by_run(record.metadata).values()), record.metrics)
     provider, model_id = record.model_provider, record.model
-    cost = run_cost_usd(usage, model_provider=provider, model_id=model_id, prices=model_prices(config))
+    prices = model_prices(config)
+    cost, unknown = run_cost_summary(usage, model_provider=provider, model_id=model_id, prices=prices)
+    _, calls_unknown = price_provider_calls(record.provider_calls, prices)
+    unknown |= calls_unknown
+    if cost is None and record.provider_calls and not unknown:
+        cost = 0.0
     if usage is None:
-        return None, cost
+        return None, cost, unknown
     input_tokens = prompt_input_tokens(usage, provider=provider, model_id=model_id, config=config)
-    return (input_tokens, usage.tokens.output_tokens), cost
+    return (input_tokens, usage.tokens.output_tokens), cost, unknown
 
 
 def child_usage_hook(config: Config) -> BeforeRequestHook:
@@ -480,7 +487,8 @@ def _publish_usage(observation: ChildRunObservation, config: Config) -> None:
     """Publish what the child's turn has used as its live record counts it, unless the child has moved to a new run."""
     record = observation.running
     if observation.owns(record):
-        _publish(observation.child.delegation_id, lambda feed: feed.usage(*child_own_usage(record, config)))
+        tokens, usd, _ = child_own_usage(record, config)
+        _publish(observation.child.delegation_id, lambda feed: feed.usage(tokens, usd))
 
 
 def _publish(delegation_id: str, update: Callable[[ActivityFeed], object]) -> None:
@@ -573,14 +581,14 @@ async def child_run_context(
     *,
     config: Config,
     runtime_paths: RuntimePaths,
-    receipts: Mapping[str, float] | None = None,
+    carried_cost: SubagentCost | None = None,
     resume: bool = False,
     steering: SteeringChannel | None = None,
 ) -> AsyncIterator[ChildRunObservation]:
     """Observe and audit one child attempt, then settle it even when its last buffered output fails to record.
 
     The attempt is published to its sub-agent sink as it starts and with how it ended, after its settlement, or at once
-    as interrupted when a shutdown stopped it. ``receipts`` is what a job's continuation after a restart starts from
+    as interrupted when a shutdown stopped it. ``carried_cost`` is what a job's continuation after a restart starts from
     having received; an attempt that resumes a stored run adds what that run's row holds (``_execute_child``).
     """
     audit = await open_child_audit(child, config=config, runtime_paths=runtime_paths)
@@ -589,7 +597,7 @@ async def child_run_context(
     # always hides its calls, so the nested child takes its parent's previews instead.
     context = get_tool_runtime_context()
     previews = parent.previews if parent is not None else context is not None and context.tool_calls_shown
-    received = SubagentCost(dict(receipts or {}), unknown=child.subagents_cost_unknown)
+    received = carried_cost or SubagentCost(unknown=child.subagents_cost_unknown)
     retained = await load_paused_child_tools(child, runtime_paths) if resume else PausedChildTools()
     observation = ChildRunObservation(
         child,
