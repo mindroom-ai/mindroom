@@ -272,7 +272,8 @@ Custom events default to 1000 ms.
   `ctx.available_workflows` lists saved workflow names from this requester's agent workspace when the turn can use them; it does not grant permission to start a run.
   The workflow receives the JSON arguments and its result becomes the reply without a lead model call, while the workflow card shows its progress separately.
   A workflow reply requires the `workflow_write` start capability and background jobs; a start that needs human approval is refused, not approved on the requester's behalf.
-  A plugin can set `max_cost_usd` to cap workflow spend; a failed workflow reports a failure rather than falling back to a model.
+  `max_cost_usd` stops the workflow from starting new calls once recorded spend reaches the limit. Calls already running can finish, and unpriced calls do not count toward the limit.
+  A failed workflow reports a failure rather than falling back to a model.
   Workflows are not offered for edits, reruns, attachments, silent or contact turns, or turns pinned to a model or mode.
   Plugins using `WorkflowPlan` or `ctx.available_workflows` declare `"mindroom_plugin_api": "1.45"` in their manifest.
 - **Turns**: `turn:started`, `turn:paused`, `turn:resumed`, and `turn:ended` carry the turn's `ctx.turn_id`, so a plugin can keep per-turn state, such as a status message or a timer, from start to end.

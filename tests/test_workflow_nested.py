@@ -28,6 +28,7 @@ from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.limits import WorkflowLimits, run_usage
 from mindroom.workflow_runs.models import LIVE_RUN_STATES, WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.recovery import recover_runs
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.workflow_helpers import NodeFailed, WorkflowStack, tool_args, workflow_stack
 
@@ -252,20 +253,33 @@ async def test_orphan_reply_reservation_never_starts_in_recovery(stack: Workflow
 
 
 @pytest.mark.asyncio
-async def test_recovery_does_not_launch_a_nested_run_of_an_unattended_reply(stack: WorkflowStack) -> None:
-    """The newest-first recovery pass cannot give the nested script a head start before stopping its reply's run."""
-    root = stack.reserve(_SOURCE, owner="turn:reply:delivery")
+@pytest.mark.parametrize("open_reply", [True, False], ids=["reclaimable", "orphaned"])
+async def test_recovery_does_not_launch_a_nested_run_of_an_unattended_reply(
+    stack: WorkflowStack,
+    open_reply: bool,
+) -> None:
+    """Only a reclaimable reply keeps both runs resumable; maintenance itself never launches them."""
+    root = stack.reserve(_SOURCE, owner="turn:reply:$delivery:example.org")
     await stack.engine.launch(root.run_id, stack.context)
     stack.child_script(calls(_START), answer("never"))
     await stack.submit("@0", "agent", _PROMPT)
     child = await _nested(stack, root.run_id)
+
+    async def reply_open(entity: str, reply_id: str, delivery_id: str) -> bool:
+        assert (entity, reply_id, delivery_id) == (root.agent_name, "reply", "$delivery:example.org")
+        return open_reply
+
     await stack.restart()
-    assert await stack.recover() == []
+    assert await recover_runs(stack.engine, lambda _: "absent", lambda _: asyncio.Lock(), reply_open=reply_open) == []
     assert stack.scripts.launched == []
-    assert stack.store.get_run(root.run_id).state is WorkflowRunState.INTERRUPTED
     nested = stack.store.get_run(child.run_id)
-    assert nested.state not in LIVE_RUN_STATES
-    assert nested.attempt == 1
+    parent = stack.store.get_run(root.run_id)
+    assert nested.attempt == parent.attempt == 1
+    if open_reply:
+        assert nested.state is parent.state is WorkflowRunState.STARTING
+    else:
+        assert parent.state is WorkflowRunState.INTERRUPTED
+        assert nested.state not in LIVE_RUN_STATES
 
 
 @pytest.mark.asyncio

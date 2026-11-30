@@ -19,7 +19,7 @@ from mindroom.workflow_runs.models import LIVE_RUN_STATES, WorkflowRunState
 from mindroom.workflow_runs.store import WorkflowRunNotFoundError
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.models import WorkflowRun
@@ -55,10 +55,18 @@ def _owning_run(engine: WorkflowEngine, run: WorkflowRun) -> WorkflowRun | None:
     return run
 
 
+def _reply_owner_parts(owner: str) -> tuple[str, str] | None:
+    prefix, _, ids = owner.partition(":")
+    reply_id, _, delivery_id = ids.partition(":")
+    return (reply_id, delivery_id) if prefix == "turn" and reply_id and delivery_id else None
+
+
 async def recover_runs(  # noqa: C901
     engine: WorkflowEngine,
     job_standing: Callable[[str], str],
     admission: Callable[[str], asyncio.Lock],
+    *,
+    reply_open: Callable[[str, str, str], Awaitable[bool]] | None = None,
 ) -> list[str]:
     """Settle the runs whose attempts ended and return the runs that got their next attempt here.
 
@@ -86,11 +94,17 @@ async def recover_runs(  # noqa: C901
             reply_owner = owner_run.owner if (owner_run.owner or "").startswith("turn:") else None
             nested = owner_run.run_id != run.run_id
             if reply_owner is not None and not engine.attended(reply_owner):
-                if nested and owner_run.state in LIVE_RUN_STATES:
+                reclaimable = (
+                    reply_open is not None
+                    and (parts := _reply_owner_parts(reply_owner)) is not None
+                    and await reply_open(owner_run.agent_name, *parts)
+                )
+                if not reclaimable and nested and owner_run.state in LIVE_RUN_STATES:
                     # Ending the root stops its nested runs too. Do not start any while waiting for its turn in this pass.
                     continue
-                settled = await engine.settle(run)
-                if settled.state in LIVE_RUN_STATES and not engine.attended(reply_owner):
+                # For an open delivery, only its reply replay starts the next attempt.
+                settled = await engine.settle(run, replay=reclaimable)
+                if not reclaimable and settled.state in LIVE_RUN_STATES and not engine.attended(reply_owner):
                     ending.append(
                         engine.cancel_as_task(
                             run.run_id,

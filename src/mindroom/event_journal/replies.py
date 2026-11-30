@@ -558,6 +558,11 @@ def drop_replays(
     return tuple(ended)
 
 
+def has_open_delivery(transaction: Transaction, entity_name: str, reply_id: str, delivery_id: str) -> bool:
+    """Return whether a delivery still belongs to an open, unstopped reply of an entity."""
+    return reply_messages.has_open_delivery(transaction, entity_name, reply_id, delivery_id)
+
+
 def end_entity_replies(transaction: Transaction, ends: Callable[[str], bool], *, now_ns: int) -> int:
     """End the open replies and settle the runtime sources of entities with no bot any more; nothing goes to Matrix."""
     journal.settle_runtime_sources_of(transaction, ends)

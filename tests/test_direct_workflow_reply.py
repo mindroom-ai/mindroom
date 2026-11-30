@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import replace
 from decimal import Decimal
 from typing import TYPE_CHECKING
@@ -32,13 +33,15 @@ from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.prompt_message_tags import render_msg_tag
-from mindroom.reply_lifecycle import ReplyState
+from mindroom.reply_lifecycle import ReplyState, SpanKind
 from mindroom.script_runs import manager
+from mindroom.script_runs.reasons import RUNTIME_SHUTDOWN
 from mindroom.script_runs.store import ScriptRunStore
 from mindroom.tool_jobs.instances import tool_job_instance
 from mindroom.workflow_runs import start as workflow_start
 from mindroom.workflow_runs.answers import answer_question
 from mindroom.workflow_runs.models import WorkflowRunState
+from mindroom.workflow_runs.recovery import recover_runs
 from mindroom.workflow_runs.saved import save_source
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 from mindroom.workflow_runs.view import RunViews
@@ -470,8 +473,10 @@ async def test_approval_matches_the_exact_saved_workflow_call(
         assert "requires tool approval" in turn.homeserver.bodies[-1]
 
 
+@pytest.mark.parametrize("stopped", [False, True], ids=["reply-still-open", "stop-recorded"])
 async def test_shutdown_during_workflow_leaves_history_empty_until_replay(
     direct: tuple[_Turn, WorkflowStack],  # noqa: F811 - pytest fixture
+    stopped: bool,
 ) -> None:
     """A shutdown saves no interruption into scoped history and leaves the reply to its successor."""
     turn, stack = direct
@@ -487,13 +492,43 @@ async def test_shutdown_during_workflow_leaves_history_empty_until_replay(
         turn.bot.orchestrator.running = True
     assert turn.agent_runs() == []
     assert await turn.pending()
+    reply = await turn.reply()
+    principal = turn.bot.journal_principal()
+    if stopped:
+        stop = await principal.replies.stop(reply.reply_id, receipt_order=7, now_ns=time.time_ns())
+        assert stop is not None
+        assert stop.transition.reply.unapplied_stop
+
+    await stack.restart()
+    _wire(turn, stack)
+    assert run.script_run_id is not None
+    assert stack.script_store.get_run(run.script_run_id).cancellation_reason == RUNTIME_SHUTDOWN
+    assert (
+        await recover_runs(
+            stack.engine,
+            lambda _: "absent",
+            lambda _: asyncio.Lock(),
+            reply_open=turn.bot.orchestrator._workflow_runtime.reply_open,
+        )
+        == []
+    )
+    assert stack.scripts.launched == []
+    assert stack.store.get_run(run.run_id).state is (
+        WorkflowRunState.INTERRUPTED if stopped else WorkflowRunState.STARTING
+    )
+    if stopped:
+        return
+
     turn.bot._reply_runtime.generation += "-replacement"
     await turn.bot._reply_runtime.start()
     replay = asyncio.create_task(turn.runner.generate_response(_plain_request(_target())))
-    await stack.until(lambda: stack.engine.attended(run.owner))
+    await stack.until(lambda: stack.store.get_run(run.run_id).attempt == 2 and bool(stack.scripts.launched))
     await stack.finish_attempt("Saved answer")
     await asyncio.wait_for(replay, SETTLE_TIMEOUT_SECONDS)
     assert len(plans) == len(stack.scripts.launched) == 1
+    spans = await principal.replies.spans(reply.reply_id)
+    assert spans[-1].kind is SpanKind.REPLAY
+    assert turn.homeserver.bodies.count("Saved answer") == 1
     (answer_record,) = turn.agent_runs()
     assert not is_interrupted_replay_run(answer_record)
     assert answer_record.content == "Saved answer"

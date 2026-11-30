@@ -390,6 +390,24 @@ _OPEN_REPLIES_SQL = (
 )
 
 
+def has_open_delivery(transaction: Transaction, entity_name: str, reply_id: str, delivery_id: str) -> bool:
+    """Return whether this delivery is still the reply's to run, even if its current span was lost."""
+    row = transaction.fetchone(
+        f"""
+        SELECT {_REPLY_COLUMNS} FROM reply_messages
+        WHERE entity_name = ? AND reply_id = ? AND state IN ('active', 'paused')
+          AND EXISTS (
+              SELECT 1 FROM reply_spans
+              WHERE reply_spans.principal_id = reply_messages.principal_id
+                AND reply_spans.span_id = COALESCE(reply_messages.current_span_id, reply_messages.last_span_id)
+                AND reply_spans.delivery_id = ?
+          )
+        """,  # noqa: S608 - a fixed column list
+        (entity_name, reply_id, delivery_id),
+    )
+    return row is not None and not (reply := _reply(row)).terminal and not reply.unapplied_stop
+
+
 def open_replies(transaction: Transaction) -> tuple[tuple[str, Reply], ...]:
     """Return every principal's replies not yet terminal, with their principal."""
     rows = transaction.fetchall(_OPEN_REPLIES_SQL)

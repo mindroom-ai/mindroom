@@ -517,7 +517,7 @@ class _MultiAgentOrchestrator:
                 broker=self._script_runtime.broker,
             ),
         )
-        self._workflow_runtime = build_workflow_runtime(self._script_runtime)
+        self._workflow_runtime = build_workflow_runtime(self._script_runtime, reply_open=self._reply_delivery_open)
         self._rooms = RoomSetup(
             runtime_paths=self.runtime_paths,
             config_provider=lambda: self.config,
@@ -1565,6 +1565,9 @@ class _MultiAgentOrchestrator:
             reactive_triggers=self.reactive_triggers,
             owner_client=lambda: self.running_entity_client(ROUTER_AGENT_NAME),
         )
+
+    async def _reply_delivery_open(self, entity_name: str, reply_id: str, delivery_id: str) -> bool:
+        return await self.event_journal_store().reply_delivery_open(entity_name, reply_id, delivery_id)
 
     def event_journal_store(self) -> EventJournalStore:
         """Return the one journal store every bot in this process borrows.

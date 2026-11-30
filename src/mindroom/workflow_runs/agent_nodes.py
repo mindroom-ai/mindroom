@@ -705,6 +705,7 @@ async def _received_runs(
                     records.append(record)
                     records.extend(await _received_runs(record, runtime, seen, tool_evidence))
         except Exception:
+            # Missing descendant telemetry must not prevent the node from settling.
             logger.exception("workflow_child_evidence_unavailable", parent_run_id=run.run_id)
     return records
 
