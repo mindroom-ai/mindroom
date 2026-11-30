@@ -13,6 +13,7 @@ from mindroom.history.request_size import RequestSizer
 from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
 from mindroom.llm.prompt_cache import (
     ELASTIC_PROMPT_CACHE,
+    EXTENDED_PROMPT_CACHE,
     FIXED_5M_PROMPT_CACHE,
     PromptCachePolicy,
     PromptCacheStatus,
@@ -171,7 +172,6 @@ def test_an_override_disables_even_an_exact_anchor() -> None:
         ("ollama", {"keep_alive": "1h30m"}, PromptCachePolicy.fixed(5400)),
         ("ollama", {"keep_alive": 60}, PromptCachePolicy.fixed(60)),
         ("ollama", {"keep_alive": 30, "request_params": {"keep_alive": "0s"}}, None),
-        ("gemini", {}, ELASTIC_PROMPT_CACHE),
         ("gemini", {"cache_system_prompt": False}, None),
         ("codex", {"extra_body": {"prompt_cache_retention": "24h"}}, PromptCachePolicy.fixed(86400)),
         ("synthetic", {}, None),
@@ -182,3 +182,23 @@ def test_configured_cache_policy(provider: str, extra: dict[str, object], expect
     assert (
         configured_prompt_cache_policy(ModelConfig(provider=provider, id="test-model", extra_kwargs=extra)) == expected
     )
+
+
+_GEMINI_POLICY = PromptCachePolicy(warm_ttl_seconds=96.0, cold_ttl_seconds=1200.0)
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        (ModelConfig(provider="gemini", id="gemini-4-neon"), _GEMINI_POLICY),
+        (ModelConfig(provider="google", id="gemini-4-neon"), _GEMINI_POLICY),
+        (ModelConfig(provider="openrouter", id="google/gemini-4-neon"), _GEMINI_POLICY),
+        (ModelConfig(provider="openrouter", id="~google/gemini-4-neon"), _GEMINI_POLICY),
+        (ModelConfig(provider="openrouter", id="google/gemini-4-neon", api="responses"), _GEMINI_POLICY),
+        (ModelConfig(provider="openrouter", id="openai/gpt-6.2-sol"), ELASTIC_PROMPT_CACHE),
+        (ModelConfig(provider="openrouter", id="anthropic/claude-sonnet-5.5"), EXTENDED_PROMPT_CACHE),
+    ],
+)
+def test_configured_model_family_cache_policy(config: ModelConfig, expected: PromptCachePolicy) -> None:
+    """Gemini gets its own implicit lifetime even through OpenRouter Responses."""
+    assert configured_prompt_cache_policy(config) == expected

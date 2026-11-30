@@ -13,11 +13,14 @@ from mindroom.llm.prompt_cache import (
     FIXED_24H_PROMPT_CACHE,
     PromptCachePolicy,
 )
-from mindroom.providers.names import provider_route
+from mindroom.providers.names import is_openrouter_gemini_model, provider_route
 from mindroom.providers.openai.openrouter_cache import openrouter_prompt_cache_control
 
 if TYPE_CHECKING:
     from mindroom.config.models import ModelConfig
+
+# Leave margin below the observed 120s hit-rate cliff and above the 900s tail.
+GEMINI_IMPLICIT_PROMPT_CACHE = PromptCachePolicy(warm_ttl_seconds=96.0, cold_ttl_seconds=1200.0)
 
 _CLAUDE_ROUTES = frozenset({"anthropic", "bedrock_claude", "vertexai_claude"})
 _DURATION_PART = re.compile(r"(\d+(?:\.\d*)?|\.\d+)(ns|[uµμ]s|ms|s|m|h)")
@@ -46,18 +49,20 @@ def _ollama_prompt_cache(keep_alive: object) -> PromptCachePolicy | None:
     return PromptCachePolicy.fixed(seconds) if seconds > 0 and isfinite(seconds) else ELASTIC_PROMPT_CACHE
 
 
-def configured_prompt_cache_policy(model_config: ModelConfig) -> PromptCachePolicy | None:
+def configured_prompt_cache_policy(model_config: ModelConfig) -> PromptCachePolicy | None:  # noqa: PLR0911
     """Return the same conservative policy used by the runtime provider for this config."""
     route = provider_route(model_config.provider)
-    if route == "openrouter" and model_config.api == "responses":
-        # Responses uses provider-managed caching, not OpenRouter's Chat Completions cache controls.
-        route = "openai"
     extra = model_config.extra_kwargs or {}
     if route == "ollama":
         params = extra.get("request_params") or {}
         return _ollama_prompt_cache(params.get("keep_alive", extra.get("keep_alive")))
     if route in {"claude_code", "github_copilot", "synthetic"} or not extra.get("cache_system_prompt", True):
         return None
+    if route == "google" or (route == "openrouter" and is_openrouter_gemini_model(model_config.id)):
+        return GEMINI_IMPLICIT_PROMPT_CACHE
+    if route == "openrouter" and model_config.api == "responses":
+        # Responses uses provider-managed caching, not OpenRouter's Chat Completions cache controls.
+        route = "openai"
     extended = extra.get("extended_cache_time", True)
     if route in _CLAUDE_ROUTES:
         return EXTENDED_PROMPT_CACHE if extended else FIXED_5M_PROMPT_CACHE
