@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom import agents
+from mindroom.agent_cli.context import PYTHON_CLI_NOTE
 from mindroom.agent_cli.minimal_agent import minimal_context_documents, minimal_turn, prepare_minimal_catalog
 from mindroom.agent_cli.response_owner import tool_catalog
 from mindroom.agent_loop.spec import RunContext
@@ -75,8 +76,7 @@ def test_only_the_bootstrap_and_required_context_reach_the_provider(tmp_path: Pa
         "Other tools and full agent context: `mindroom-agent --help`; "
         "call a tool with `mindroom-agent tools call TOOLKIT.FUNCTION '<json>'`."
     ) in system.splitlines()
-    assert "For 3+ calls or to filter large output, use `mindroom-agent python`" in system
-    assert "`tool()`, `foreach()`, `parallel()`, `search_tools()`, and `describe_tool()` are pre-imported" in system
+    assert PYTHON_CLI_NOTE in system.splitlines()
     assert "Assigned task: rotate the logs." in system
     # The build's turn context, such as the current date, stays inline.
     assert build.prompt.turn_context

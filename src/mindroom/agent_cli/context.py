@@ -16,6 +16,10 @@ PYTHON_CLI_NOTE = (
 )
 
 
+def _prompt_lines(parts: Sequence[str]) -> str:
+    return "\n".join(line for part in parts if (line := part.strip()))
+
+
 def minimal_system_message(
     *,
     agent_name: str,
@@ -40,14 +44,12 @@ def minimal_system_message(
     if identity is None and subagent_context:
         identity = ""
     if sandbox_note is not None:
-        return "\n".join(
-            part.strip()
-            for part in [
+        return _prompt_lines(
+            [
                 identity if identity is not None else "You are a sandboxed subagent running in minimal mode.",
                 subagent_context,
                 sandbox_note,
-            ]
-            if part.strip()
+            ],
         )
     names = sorted(set(toolkit_names))
     roster = "Toolkits callable through mindroom-agent: " + ", ".join(names)
@@ -78,9 +80,8 @@ def minimal_system_message(
             "own on the same workspace (add `--sandbox` or `--mount-dir DIR [--mount-read-only]` to isolate it); "
             "`mindroom-agent tools describe shell.run_shell_command` explains them.",
         )
-    return "\n".join(
-        part.strip()
-        for part in [
+    return _prompt_lines(
+        [
             identity if identity is not None else f"You are {display_name} ({agent_name}) in minimal mode.",
             subagent_context,
             "Bash starts in your workspace.",
@@ -93,6 +94,5 @@ def minimal_system_message(
             roster,
             runtime_context,
             *instructions,
-        ]
-        if part.strip()
+        ],
     )

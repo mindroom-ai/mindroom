@@ -110,10 +110,7 @@ async def test_standard_shell_command_calls_another_tool_through_mindroom_agent(
 
     first = provider.requests[0]
     assert {"run_shell_command", "calculate"} <= set(offered_tools(first))
-    prompt = str(first.messages)
-    assert STANDARD_CLI_NOTE in prompt
-    assert "For 3+ calls or to filter large output, use `mindroom-agent python`" in prompt
-    assert "`tool()`, `foreach()`, `parallel()`, `search_tools()`, and `describe_tool()` are pre-imported" in prompt
+    assert STANDARD_CLI_NOTE in str(first.messages)
     output = _tool_output(provider)
     assert '"status":"completed"' in output.replace(" ", ""), output
     assert "5" in output, output

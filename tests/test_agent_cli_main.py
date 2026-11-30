@@ -1156,6 +1156,17 @@ else:
     assert capsys.readouterr() == ("text\n", "")
 
 
+def test_python_uncapped_stdout_preserves_short_writes(monkeypatch) -> None:
+    class ShortWriter(StringIO):
+        def write(self, text: str) -> int:
+            return super().write(text[:1] if text == "x\n" else text)
+
+    stream = ShortWriter()
+    monkeypatch.setattr(sys, "stdout", stream)
+    assert main(["python", "-c", 'import sys; assert sys.stdout.write("x\\n") == 1; 42']) == 0
+    assert stream.getvalue() == "x\n42\n"
+
+
 @pytest.mark.parametrize("absent", [False, True])
 def test_python_unavailable_stderr_does_not_leak_notices_or_mask_exit(absent, capsys, monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("MINDROOM_AGENT_WORKSPACE", str(tmp_path))

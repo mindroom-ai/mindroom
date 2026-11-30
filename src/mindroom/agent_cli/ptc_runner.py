@@ -14,17 +14,18 @@ from contextlib import contextmanager, suppress
 from io import TextIOWrapper
 from itertools import islice
 from pathlib import Path
-from tempfile import mkstemp
+from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Self, cast
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
-    from typing import BinaryIO, TextIO
+    from typing import TextIO
 
 _COMMAND_FILENAME = "<string>"
 _STDIN_FILENAME = "<stdin>"
 _MAX_SPILL_BYTES = 8 * 1024 * 1024
 _CHUNK_SIZE = 8192
+_PRETTY_BYTES = 1024
 _HELP = """usage: mindroom-agent python [--max-output BYTES] [-c CODE | - | FILE] [ARG ...]
 
 Pre-imported helpers: tool, shell, foreach, parallel, list_tools, search_tools, describe_tool, shape.
@@ -71,7 +72,7 @@ class _Stdout:
         self._remaining = limit or None
         self._lock = threading.RLock()
         self._prefix = bytearray()
-        self._spill: tuple[Path, BinaryIO] | None = None
+        self._spill = None
         self._partial = ""
         if limit:
             self._directory = Path(os.environ.get("MINDROOM_AGENT_WORKSPACE") or ".").absolute() / ".mindroom" / "ptc"
@@ -82,13 +83,14 @@ class _Stdout:
             raise TypeError(msg)
         with self._lock:
             if self._remaining is None:
-                self.stream.write(text)
+                count = self.stream.write(text)
             else:
                 for start in range(0, len(text), _CHUNK_SIZE):
                     self._write_bytes(text[start : start + _CHUNK_SIZE].encode(errors="backslashreplace"))
-            if text:
-                self.needs_newline = not text.endswith("\n")
-        return len(text)
+                count = len(text)
+            if count > 0:
+                self.needs_newline = not text.endswith("\n", 0, count)
+        return count
 
     def _write_bytes(self, data: bytes) -> None:
         assert self._remaining is not None
@@ -104,16 +106,21 @@ class _Stdout:
             self.stream.flush()  # The capped prefix may have lost its line-buffering newline.
             with suppress(OSError):
                 self._directory.mkdir(parents=True, exist_ok=True)
-                fd, name = mkstemp(dir=self._directory, prefix="stdout-", suffix=".txt")
-                self._spill = Path(name), os.fdopen(fd, "wb", buffering=0)
+                self._spill = NamedTemporaryFile(  # noqa: SIM115 - finish() closes the spill after the last write.
+                    mode="wb",
+                    buffering=0,
+                    delete=False,
+                    dir=self._directory,
+                    prefix="stdout-",
+                    suffix=".txt",
+                )
             self._save(self._prefix)
             self._prefix.clear()
         self._save(data)
 
     def _save(self, data: bytes | bytearray) -> None:
-        if self._spill is None or self._partial:
+        if (file := self._spill) is None or self._partial:
             return
-        file = self._spill[1]
         try:
             room = _MAX_SPILL_BYTES - file.tell()
             clipped = len(data) > room
@@ -128,9 +135,6 @@ class _Stdout:
     def writelines(self, lines: Iterable[str]) -> None:
         for line in lines:
             self.write(line)
-
-    def flush(self) -> None:
-        self.stream.flush()
 
     def close(self) -> None:
         self.finish()
@@ -147,7 +151,7 @@ class _Stdout:
         return getattr(self.stream, name)
 
     def pretty_limit(self) -> int:
-        return 1024 if self._remaining is None else max(0, min(1024, self._remaining - 1))
+        return _PRETTY_BYTES if self._remaining is None else max(0, min(_PRETTY_BYTES, self._remaining - 1))
 
     def finish(self) -> None:
         with self._lock:
@@ -157,13 +161,12 @@ class _Stdout:
                 return
             notice = "output could not be saved"
             if self._spill is not None:
-                path, file = self._spill
                 try:
-                    file.close()
+                    self._spill.close()
                 except OSError:
                     self._partial = "write failed"
                 saved = f"partial output ({self._partial})" if self._partial else "full output"
-                notice = f"{saved}: {str(path)!a}"
+                notice = f"{saved}: {self._spill.name!a}"
         _write_stderr(f"mindroom-agent python: stdout truncated at {self._limit} bytes; {notice}\n")
 
 
@@ -183,10 +186,9 @@ def _capture_stdout(limit: int) -> Iterator[_Stdout | None]:
     finally:
         if output is not None and sys.stdout is output:
             sys.stdout = previous
-        for stream in (previous, sys.stdout, sys.stderr):
-            if stream is not None:
-                with suppress(AttributeError, OSError, ValueError):
-                    stream.flush()
+        for stream in (stream for stream in (previous, sys.stdout, sys.stderr) if stream is not None):
+            with suppress(AttributeError, OSError, ValueError):
+                cast("TextIO", stream).flush()
         if line_buffering is not None and isinstance(previous, TextIOWrapper):
             with suppress(OSError, ValueError):
                 previous.reconfigure(line_buffering=line_buffering)
@@ -232,7 +234,7 @@ def _execute_inline(source: str, filename: str, namespace: dict[str, object], ou
     exec(prefix, namespace)  # noqa: S102
     value = eval(expression, namespace)  # noqa: S307
     if value is not None and sys.stdout is not None:
-        pretty_limit = 1024
+        pretty_limit = _PRETTY_BYTES
         if output is not None and sys.stdout is output:
             if output.needs_newline:
                 print()
@@ -305,56 +307,42 @@ def _input_error(message: str) -> int:
     return 2
 
 
-def _run_stdin(argv: list[str], limit: int) -> int:
-    try:
-        source = sys.stdin.read()
-    except (OSError, ValueError) as exc:
-        return _input_error(f"cannot read stdin: {exc}")
-    return _run(source, _STDIN_FILENAME, argv or ["-"], limit)
-
-
-def _run_file(argv: list[str], limit: int) -> int:
-    file = Path(argv[0])
-    try:
-        contents = file.read_bytes()
-    except (OSError, ValueError) as exc:
-        return _input_error(f"cannot read file {argv[0]!r}: {exc}")
-    return _run(contents, str(file), argv, limit, file=file)
-
-
 def run_python(argv: list[str]) -> int:
     """Read runner options before the Python source; preserve every argument after it."""
     limit = 0
     if argv and (argv[0] == "--max-output" or argv[0].startswith("--max-output=")):
         flag, *argv = argv
-        if "=" in flag:
-            value = flag.partition("=")[2]
-        elif argv:
-            value, *argv = argv
-        else:
-            return _input_error("--max-output requires BYTES")
+        _, equals, value = flag.partition("=")
+        if not equals:
+            value = argv[0] if argv else None
+            argv = argv[1:]
         try:
-            limit = int(value)
+            limit = int(value) if value is not None else -1
         except ValueError:
             limit = -1
         if limit < 0:
-            return _input_error("--max-output must be a non-negative integer")
-    return _run_argv(argv, limit)
+            message = "--max-output requires BYTES" if value is None else "--max-output must be a non-negative integer"
+            return _input_error(message)
 
-
-def _run_argv(argv: list[str], limit: int) -> int:
-    if not argv or argv[0] == "-":
-        return _run_stdin(argv, limit)
-
-    mode, *args = argv
+    argv = argv or ["-"]
+    mode = argv[0]
     if mode in {"-h", "--help"}:
         print(_HELP, end="")
         return 0
+    file = None
     if mode == "-c":
-        if not args:
+        if len(argv) < 2:
             return _input_error("-c requires a CODE argument")
-        code, *rest = args
-        return _run(code, _COMMAND_FILENAME, ["-c", *rest], limit)
-    if mode.startswith("-"):
+        _, source, *rest = argv
+        argv, filename = [mode, *rest], _COMMAND_FILENAME
+    elif mode != "-" and mode.startswith("-"):
         return _input_error(f"unknown option {mode!r}; see --help")
-    return _run_file(argv, limit)
+    else:
+        file = None if mode == "-" else Path(mode)
+        filename = str(file) if file is not None else _STDIN_FILENAME
+        try:
+            source = sys.stdin.read() if file is None else file.read_bytes()
+        except (OSError, ValueError) as exc:
+            target = "stdin" if file is None else f"file {mode!r}"
+            return _input_error(f"cannot read {target}: {exc}")
+    return _run(source, filename, argv, limit, file=file)

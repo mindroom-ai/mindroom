@@ -7,6 +7,7 @@ import json
 import shlex
 import threading
 import time
+from collections import Counter
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -62,6 +63,15 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_access import ToolKey
     from mindroom.tool_system.tool_function import AdaptedToolkit
+
+
+@pytest.fixture(name="cli_client")
+def _cli_client(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    monkeypatch.delenv(RUN_ID_ENV, raising=False)
+    monkeypatch.setenv(AGENT_CLI_TOKEN_ENV, "test-grant")
+    client = Mock(spec=AgentCliClient)
+    monkeypatch.setattr("mindroom.agent_cli.workflow_bridge.AgentCliClient", Mock(return_value=client))
+    return client
 
 
 def _turn(runtime: ToolRuntimeContext, mode: AgentMode) -> ResponseTurnContext:
@@ -289,16 +299,13 @@ async def _receipt(client: httpx.AsyncClient, route: str, *, window: str) -> dic
                 return receipt
 
 
-def test_sdk_describes_a_toolkit_without_sending_a_function(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_sdk_describes_a_toolkit_without_sending_a_function(cli_client: Mock) -> None:
     """The SDK sends a toolkit-only selector when callers omit the function."""
-    monkeypatch.setenv(AGENT_CLI_TOKEN_ENV, "test-grant")
-    client = Mock(spec=AgentCliClient)
     descriptor = {"toolkit": "calculator", "function": "calculate"}
-    client.operation.return_value = descriptor
-    monkeypatch.setattr("mindroom.agent_cli.workflow_bridge.AgentCliClient", Mock(return_value=client))
+    cli_client.operation.return_value = descriptor
 
     assert workflow.describe_tool("calculator") == descriptor
-    client.operation.assert_called_once_with({"operation": "tools.describe", "toolkit": "calculator"})
+    cli_client.operation.assert_called_once_with({"operation": "tools.describe", "toolkit": "calculator"})
 
 
 @pytest.mark.asyncio
@@ -464,82 +471,70 @@ async def test_raw_byte_budget_is_per_call_and_shared_across_live_windows(
             assert receipt["outcome"] == "é"
 
 
-def test_sdk_distinguishes_a_completed_call_without_a_result_from_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_sdk_distinguishes_a_completed_call_without_a_result_from_failure(cli_client: Mock) -> None:
     """An unavailable result does not make it safe to repeat a call that already ran."""
-    client = Mock(spec=AgentCliClient)
-    client.operation.return_value = {"status": "queued"}
-    client.receipt.return_value = {
+    cli_client.operation.return_value = {"status": "queued"}
+    cli_client.receipt.return_value = {
         "status": "completed",
         "error_kind": "result_unavailable",
         "outcome": "Tool result must be strict JSON",
         "result_ref": False,
     }
-    monkeypatch.setattr("mindroom.agent_cli.workflow_bridge.AgentCliClient", Mock(return_value=client))
     backend = CliBackend(workflow.ToolError)
     with pytest.raises(workflow.ToolError, match=r"(?i)do not retry") as caught:
         backend.tool("test", "mutate", {})
     assert caught.value.kind == "indeterminate"
-    client.operation.assert_called_once()
-    call_id = client.operation.call_args.args[0]["call_id"]
+    cli_client.operation.assert_called_once()
+    call_id = cli_client.operation.call_args.args[0]["call_id"]
     assert (caught.value.call_id, caught.value.status) == (call_id, "completed")
     assert call_id in str(caught.value)
     assert "strict JSON" in str(caught.value)
-    client.receipt.assert_called_once_with(call_id, wait=25)
-    client.call_result.assert_not_called()
+    cli_client.receipt.assert_called_once_with(call_id, wait=25)
+    cli_client.call_result.assert_not_called()
 
-    client.receipt.return_value = {"status": "failed", "error_kind": None, "outcome": "Tool raised an error"}
+    cli_client.receipt.return_value = {"status": "failed", "error_kind": None, "outcome": "Tool raised an error"}
     with pytest.raises(workflow.ToolError, match="Tool raised an error") as failed:
         backend.tool("test", "mutate", {})
     assert failed.value.kind == "failed"
     assert failed.value.status == "failed"
 
 
-def test_refused_poll_is_indeterminate_and_names_the_submitted_call(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_refused_poll_is_indeterminate_and_names_the_submitted_call(cli_client: Mock) -> None:
     """A grant refusal when reading a receipt cannot prove the admitted call never ran."""
-    client = Mock(spec=AgentCliClient)
-    client.operation.return_value = {"status": "queued"}
-    client.receipt.side_effect = AgentCliRefusedError("grant expired")
-    monkeypatch.setattr("mindroom.agent_cli.workflow_bridge.AgentCliClient", Mock(return_value=client))
+    cli_client.operation.return_value = {"status": "queued"}
+    cli_client.receipt.side_effect = AgentCliRefusedError("grant expired")
     with pytest.raises(workflow.ToolError, match="grant expired") as caught:
         CliBackend(workflow.ToolError).tool("test", "mutate", {})
-    client.operation.assert_called_once()
-    call_id = client.operation.call_args.args[0]["call_id"]
-    client.receipt.assert_called_once_with(call_id, wait=25)
+    cli_client.operation.assert_called_once()
+    call_id = cli_client.operation.call_args.args[0]["call_id"]
+    cli_client.receipt.assert_called_once_with(call_id, wait=25)
     assert caught.value.kind == "indeterminate"
     assert (caught.value.call_id, caught.value.status) == (call_id, "indeterminate")
     assert call_id in str(caught.value)
 
 
-def test_completed_receipt_is_recorded_even_if_result_fetch_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_completed_receipt_is_recorded_even_if_result_fetch_fails(cli_client: Mock) -> None:
     """Even if the fetch fails, the completed call is neither cancelled nor marked unknown."""
-    client = Mock(spec=AgentCliClient)
-    client.operation.return_value = {"status": "completed", "result_ref": True}
-    monkeypatch.setattr("mindroom.agent_cli.workflow_bridge.AgentCliClient", Mock(return_value=client))
+    cli_client.operation.return_value = {"status": "completed", "result_ref": True}
 
     with record_calls() as recorder:
-        client.call_result.side_effect = AgentCliRefusedError("lost result")
+        cli_client.call_result.side_effect = AgentCliRefusedError("lost result")
         with pytest.raises(workflow.ToolError, match="lost result") as caught:
             CliBackend(workflow.ToolError).tool("test", "mutate", {})
         summary = recorder.failure_summary()
     assert (caught.value.kind, caught.value.status) == ("indeterminate", "completed")
-    client.cancel.assert_not_called()
+    cli_client.cancel.assert_not_called()
     assert summary == "mindroom-agent python: tool calls: completed=1 failed=0 cancelled=0 indeterminate=0\n"
 
 
-def test_inline_cache_control_is_ignored_but_mapping_can_pass_cached(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_inline_cache_control_is_ignored_but_mapping_can_pass_cached(cli_client: Mock) -> None:
     """Inline calls keep ignoring cache control; the positional mapping supplies the tool argument."""
-    monkeypatch.delenv(RUN_ID_ENV, raising=False)
-    monkeypatch.setenv(AGENT_CLI_TOKEN_ENV, "test-grant")
-    client = Mock(spec=AgentCliClient)
-    client.operation.return_value = {"status": "completed", "outcome": {"exit_code": 0, "output": "ok"}}
-    monkeypatch.setattr("mindroom.agent_cli.workflow_bridge.AgentCliClient", Mock(return_value=client))
+    cli_client.operation.return_value = {"status": "completed", "outcome": {"exit_code": 0, "output": "ok"}}
 
     workflow.tool("test.run", None, {"cached": "payload"}, cached=False)
     workflow.tool("test.run", cached=False)
     assert workflow.shell("true", cached=False).ok
-    first, second, shell = (call.args[0] for call in client.operation.call_args_list)
+    first, second, shell = (call.args[0] for call in cli_client.operation.call_args_list)
     assert (first["toolkit"], first["function"], first["arguments"]) == (
         "test",
         "run",
@@ -556,43 +551,37 @@ def test_inline_cache_control_is_ignored_but_mapping_can_pass_cached(
 def test_python_failure_summary_names_noncompleted_calls_and_resets_next_run(
     ending: str,
     exit_code: int,
-    monkeypatch: pytest.MonkeyPatch,
+    cli_client: Mock,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """The script can recover locally, but a failed exit still reports the server facts for the whole run."""
-    monkeypatch.delenv(RUN_ID_ENV, raising=False)
-    monkeypatch.setenv(AGENT_CLI_TOKEN_ENV, "test-grant")
-    client = Mock(spec=AgentCliClient)
+    expected = {
+        "unreadable": ("completed", {"error_kind": "result_unavailable"}, "Do not retry"),
+        "failed": ("failed", {}, ""),
+        "refused": ("failed", AgentCliRefusedError("not submitted"), ""),
+        "cancelled": ("cancelled", {}, "effects may have occurred"),
+        "never_ran": ("cancelled", {"cancel_outcome": "never_ran"}, "never ran"),
+        "unknown": ("indeterminate", {"status": "queued"}, ""),
+    }
     ids: dict[str, str] = {}
 
     def submit(payload: dict[str, object]) -> dict[str, object]:
         function = str(payload["function"])
         ids[function] = str(payload["call_id"])
-        if function == "refused":
-            msg = "not submitted"
-            raise AgentCliRefusedError(msg)
-        if function == "unreadable":
-            return {"status": "completed", "error_kind": "result_unavailable"}
-        if function == "unknown":
-            return {"status": "queued"}
-        if function == "never_ran":
-            return {"status": "cancelled", "cancel_outcome": "never_ran"}
-        return {"status": function}
+        status, reply, _ = expected[function]
+        if isinstance(reply, AgentCliRefusedError):
+            raise reply
+        return {"status": status, **reply}
 
-    client.operation.side_effect = submit
-    client.receipt.side_effect = AgentCliRefusedError("grant expired")
-    monkeypatch.setattr("mindroom.agent_cli.workflow_bridge.AgentCliClient", Mock(return_value=client))
-    code = """\
-for fn, status in {"unreadable": "completed", "failed": "failed", "refused": "failed",
-                   "cancelled": "cancelled", "never_ran": "cancelled", "unknown": "indeterminate"}.items():
+    cli_client.operation.side_effect = submit
+    cli_client.receipt.side_effect = AgentCliRefusedError("grant expired")
+    outcomes = {name: (status, note) for name, (status, _, note) in expected.items()}
+    code = f"""\
+for fn, (status, note) in {outcomes!r}.items():
     try:
         tool("test", fn)
     except ToolError as error:
-        assert error.status == status and error.call_id
-        if fn == "cancelled":
-            assert "effects may have occurred" in str(error)
-        if fn == "never_ran":
-            assert "never ran" in str(error)
+        assert error.status == status and error.call_id and note in str(error)
     else:
         raise AssertionError(fn)
 """
@@ -600,40 +589,32 @@ for fn, status in {"unreadable": "completed", "failed": "failed", "refused": "fa
     summary = capsys.readouterr().err
     if exit_code == 1:
         assert "RuntimeError: script failed" in summary
-    assert "completed=1 failed=2 cancelled=2 indeterminate=1" in summary
-    for status, name in [
-        ("failed", "failed"),
-        ("failed", "refused"),
-        ("cancelled", "cancelled"),
-        ("cancelled", "never_ran"),
-        ("indeterminate", "unknown"),
-    ]:
-        assert f"{status}: {ids[name]} test.{name}" in summary
-    assert ids["unreadable"] not in summary
-    client.cancel.assert_not_called()
+    counts = Counter(status for status, _ in outcomes.values())
+    totals = " ".join(f"{status}={counts[status]}" for status in ("completed", "failed", "cancelled", "indeterminate"))
+    assert summary.split("mindroom-agent python: tool calls: ", 1)[-1].splitlines() == [
+        totals,
+        *(f"  {status}: {ids[name]} test.{name}" for name, (status, _) in outcomes.items() if status != "completed"),
+    ]
+    cli_client.cancel.assert_not_called()
     assert main(["python", "-c", "raise SystemExit(7)"]) == 7
     assert capsys.readouterr().err == ""
 
 
 def test_python_reports_keyboard_interrupt_without_cancelling_admitted_call(
-    monkeypatch: pytest.MonkeyPatch,
+    cli_client: Mock,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Interrupted receipt polling leaves the admitted call's effects unknown."""
-    monkeypatch.delenv(RUN_ID_ENV, raising=False)
-    monkeypatch.setenv(AGENT_CLI_TOKEN_ENV, "test-grant")
-    client = Mock(spec=AgentCliClient)
-    client.operation.return_value = {"status": "waiting"}
-    client.receipt.side_effect = KeyboardInterrupt
-    monkeypatch.setattr("mindroom.agent_cli.workflow_bridge.AgentCliClient", Mock(return_value=client))
+    cli_client.operation.return_value = {"status": "waiting"}
+    cli_client.receipt.side_effect = KeyboardInterrupt
 
     with pytest.raises(KeyboardInterrupt):
         main(["python", "-c", 'tool("test.mutate")'])
-    call_id = client.operation.call_args.args[0]["call_id"]
+    call_id = cli_client.operation.call_args.args[0]["call_id"]
     summary = capsys.readouterr().err
     assert "completed=0 failed=0 cancelled=0 indeterminate=1" in summary
     assert f"indeterminate: {call_id} test.mutate" in summary
-    client.cancel.assert_not_called()
+    cli_client.cancel.assert_not_called()
 
 
 @pytest.mark.parametrize("durable", [False, True], ids=["inline", "durable"])

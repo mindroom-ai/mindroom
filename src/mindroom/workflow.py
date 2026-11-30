@@ -795,30 +795,27 @@ def tool(
     Use the optional third positional mapping for a tool argument named `cached` in any mode.
     Other keys cannot be repeated in both the mapping and tool keywords.
     """
-    durable, background = _durable_mode(), _has_script_entry("script")
+    mode = "durable" if _durable_mode() else "background" if _has_script_entry("script") else "inline"
     if tool_arguments is not None:
         if repeated := arguments.keys() & tool_arguments.keys():
             msg = f"tool() got duplicate tool arguments: {', '.join(sorted(repeated))}"
             raise TypeError(msg)
         arguments = {**tool_arguments, **arguments}
-    if (durable or background) and function is None:
+    if mode == "inline":
+        return _inline_backend().tool(toolkit, function, arguments)
+    if function is None:
         msg = "tool() requires separate toolkit and function arguments outside inline Python"
         raise TypeError(msg)
-    if durable:
+    if mode == "durable":
         return _call("tool", {"toolkit": toolkit, "function": function, "arguments": arguments}, cached=cached)
-    if background:
-        try:
-            client = MindRoomTools(structured_shell=True)
-        except RuntimeError as exc:
-            raise ToolError(str(exc), kind="unavailable") from exc
-        try:
-            return client.call(toolkit, cast("str", function), **arguments)
-        except MindRoomToolCallError as exc:
-            raise ToolError(str(exc), kind=_script_tool_error_kind(exc)) from exc
-    backend = _inline_backend()
-    if function is None:
-        toolkit, function = backend.resolve_tool(toolkit)
-    return backend.tool(toolkit, function, arguments)
+    try:
+        client = MindRoomTools(structured_shell=True)
+    except RuntimeError as exc:
+        raise ToolError(str(exc), kind="unavailable") from exc
+    try:
+        return client.call(toolkit, function, **arguments)
+    except MindRoomToolCallError as exc:
+        raise ToolError(str(exc), kind=_script_tool_error_kind(exc)) from exc
 
 
 def _script_tool_error_kind(exc: MindRoomToolCallError) -> str:
