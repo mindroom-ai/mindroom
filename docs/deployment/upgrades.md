@@ -8,6 +8,18 @@ Use this page when upgrading an existing deployment across a release that needs 
 Each section names the change, what to do before or after the upgrade, and what does not carry over.
 Always back up configuration and persistent storage before replacing the running version, and never run two backend versions against the same storage at once.
 
+## Upgrading to the top-level `judgments` registry
+
+Inline `judgment:` backend blocks on `router`, `participation`, `mid_turn`, `cold_cache`, `contacts`, and reactive trigger triage are removed with no compatibility shim.
+Move backend plumbing into the top-level [`judgments`](../configuration/threads.md#judgment-backends) map and leave only the alias name and task `threshold` at each use site:
+
+- Move `provider`, `model` (for `llm`), `timeout_seconds`, and `credentials_service` (for `openai_decisions`) under `judgments.<alias>:`. Registry entries do not accept `threshold`.
+- Replace each per-site `judgment:` object with a string alias and move `threshold` to a sibling key at that site (defaults: `router` `0.65`, `participation` `0.5`, `mid_turn` / `cold_cache` / `contacts` / trigger triage `0.8`; ignored by `llm` backends).
+- Naming an entry `judgments.default` makes active sites (`router`, `contacts`, enabled `participation` / `mid_turn` / `cold_cache`, and reactive trigger triage when `triage_judgment` is omitted) inherit it automatically, without enabling opt-in agent features. Name entries something else (such as `fast` or `classifier`) if you do not want `router` or `contacts` to opt in automatically, or set `judgment: disabled` on fallback-capable sites (`router`, `participation`, `cold_cache`, `contacts`).
+- Agent-wide defaults are now available under `defaults.participation`, `defaults.mid_turn`, and `defaults.cold_cache`; individual agents override only the fields they set, clear inherited nullable fields with explicit `null` (or inherited guidance with `instructions: ""`), and opt out with `enabled: false`.
+- `reranker:` stays separate and never inherits `judgments.default`.
+- **Reactive triggers with old inline triage:** stored trigger rules in `reactive_triggers.db` that used the old inline `provider` / `model` triage format become unreadable after upgrading. Save their definitions before upgrading if you want to recreate them; afterward they are skipped with warnings, fail any firing with `unreadable_rule`, appear under `unreadable_trigger_ids` in `triggers_read(action="list")` for their owner only, and can be deleted by their owner with `triggers_write(action="delete")`.
+
 ## Upgrading from retired browser, Atlassian, and Python toolkits
 
 Remove the old names from `tools` and `worker_tools` before upgrading. MindRoom does not grant replacement capabilities automatically.

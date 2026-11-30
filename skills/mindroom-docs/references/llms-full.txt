@@ -3573,8 +3573,10 @@ After a judgment backend approves, the agent replies normally with its own model
 
 Define reusable decision backends by alias under the top-level `judgments` map.
 A `judgment` field names a configured alias; when it is unset or `null`, it uses `judgments.default` if that entry exists.
+Active sites that inherit `judgments.default` are `router`, `contacts`, enabled `participation` / `mid_turn` / `cold_cache` blocks, and reactive trigger triage with `triage_judgment` omitted; [`reranker`](https://docs.mindroom.chat/knowledge/#judgment-rerankers) stays separate and never inherits `judgments.default`.
 Other aliases are used only when explicitly selected; `"disabled"` is reserved for skipping the separate backend in routing, participation, cold-cache switching, and contact checks.
 Defining `judgments.default` does not enable agent features that require their own configuration block.
+On a per-agent override of `defaults.participation`, `defaults.mid_turn`, or `defaults.cold_cache`, omitting `judgment` inherits the default block's alias, whereas an explicit `judgment: null` clears the inherited alias back to `judgments.default` (similarly, an explicit `instructions: ""` clears inherited guidance).
 
 | Field | Backend | Default | Description |
 |-------|---------|---------|-------------|
@@ -28026,6 +28028,18 @@ Unset or `0` disables the probe (the default), and any other value below `60` fa
 Use this page when upgrading an existing deployment across a release that needs operator action.
 Each section names the change, what to do before or after the upgrade, and what does not carry over.
 Always back up configuration and persistent storage before replacing the running version, and never run two backend versions against the same storage at once.
+
+## Upgrading to the top-level `judgments` registry
+
+Inline `judgment:` backend blocks on `router`, `participation`, `mid_turn`, `cold_cache`, `contacts`, and reactive trigger triage are removed with no compatibility shim.
+Move backend plumbing into the top-level [`judgments`](https://docs.mindroom.chat/configuration/threads/#judgment-backends) map and leave only the alias name and task `threshold` at each use site:
+
+- Move `provider`, `model` (for `llm`), `timeout_seconds`, and `credentials_service` (for `openai_decisions`) under `judgments.<alias>:`. Registry entries do not accept `threshold`.
+- Replace each per-site `judgment:` object with a string alias and move `threshold` to a sibling key at that site (defaults: `router` `0.65`, `participation` `0.5`, `mid_turn` / `cold_cache` / `contacts` / trigger triage `0.8`; ignored by `llm` backends).
+- Naming an entry `judgments.default` makes active sites (`router`, `contacts`, enabled `participation` / `mid_turn` / `cold_cache`, and reactive trigger triage when `triage_judgment` is omitted) inherit it automatically, without enabling opt-in agent features. Name entries something else (such as `fast` or `classifier`) if you do not want `router` or `contacts` to opt in automatically, or set `judgment: disabled` on fallback-capable sites (`router`, `participation`, `cold_cache`, `contacts`).
+- Agent-wide defaults are now available under `defaults.participation`, `defaults.mid_turn`, and `defaults.cold_cache`; individual agents override only the fields they set, clear inherited nullable fields with explicit `null` (or inherited guidance with `instructions: ""`), and opt out with `enabled: false`.
+- `reranker:` stays separate and never inherits `judgments.default`.
+- **Reactive triggers with old inline triage:** stored trigger rules in `reactive_triggers.db` that used the old inline `provider` / `model` triage format become unreadable after upgrading. Save their definitions before upgrading if you want to recreate them; afterward they are skipped with warnings, fail any firing with `unreadable_rule`, appear under `unreadable_trigger_ids` in `triggers_read(action="list")` for their owner only, and can be deleted by their owner with `triggers_write(action="delete")`.
 
 ## Upgrading from retired browser, Atlassian, and Python toolkits
 

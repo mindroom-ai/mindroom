@@ -206,8 +206,10 @@ After a judgment backend approves, the agent replies normally with its own model
 
 Define reusable decision backends by alias under the top-level `judgments` map.
 A `judgment` field names a configured alias; when it is unset or `null`, it uses `judgments.default` if that entry exists.
+Active sites that inherit `judgments.default` are `router`, `contacts`, enabled `participation` / `mid_turn` / `cold_cache` blocks, and reactive trigger triage with `triage_judgment` omitted; [`reranker`](../knowledge.md#judgment-rerankers) stays separate and never inherits `judgments.default`.
 Other aliases are used only when explicitly selected; `"disabled"` is reserved for skipping the separate backend in routing, participation, cold-cache switching, and contact checks.
 Defining `judgments.default` does not enable agent features that require their own configuration block.
+On a per-agent override of `defaults.participation`, `defaults.mid_turn`, or `defaults.cold_cache`, omitting `judgment` inherits the default block's alias, whereas an explicit `judgment: null` clears the inherited alias back to `judgments.default` (similarly, an explicit `instructions: ""` clears inherited guidance).
 
 | Field | Backend | Default | Description |
 |-------|---------|---------|-------------|
