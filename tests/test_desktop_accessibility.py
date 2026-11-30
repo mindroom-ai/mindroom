@@ -1857,6 +1857,7 @@ def test_mac_attached_sheets_discovered_prioritized_actionable_and_tracked(
 
     # Dismissing the attached sheet invalidates capture/fallback with AccessibilityWindowChangedError.
     services.attributes["window-1"]["sheets"] = UserList([])
+    services.attributes["window-1"]["children"] = UserList(bg_buttons)
     with pytest.raises(AccessibilityWindowChangedError, match="window sheet changed"):
         backend.prepare_capture(state.app_id, state.state_id)
 
@@ -3375,3 +3376,123 @@ def test_mac_cold_launch_waits_for_initial_window_and_bounds_windowless_apps(
     backend.launch_app("com.example.Editor")
     assert sleeps[:4] == [0.05, 0.1, 0.15, 0.2]
     assert round(sum(sleeps), 4) == 3.0
+
+
+def test_mac_attached_sheets_discovers_axsheet_from_children_and_deduplicates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real macOS windows exposing AXSheet only via AXChildren (with AXSheets=None) are discovered and deduplicated."""
+    backend, services, _ = _fake_mac_backend()
+    window_ids = {"window-1": 101, "save-sheet": 36477}
+    monkeypatch.setattr(
+        "mindroom.desktop.accessibility.macos_skylight.ax_window_id",
+        lambda ref: window_ids.get(ref),
+    )
+    services.attributes["window-1"]["children"] = UserList(["button", "save-sheet"])
+    services.attributes["save-sheet"] = {
+        "role": "AXSheet",
+        "title": "Save",
+        "position": SimpleNamespace(x=20, y=40),
+        "size": SimpleNamespace(width=500, height=300),
+        "children": UserList(["save-ok"]),
+    }
+    services.attributes["save-ok"] = {"role": "AXButton", "title": "Save", "enabled": True}
+
+    # 1. AXSheets attribute absent (returns None) -> AXSheet still discovered from AXWindow.AXChildren.
+    state = backend.get_app_state("com.example.Editor")
+    assert state.has_attached_sheet is True
+    assert len([el for el in state.elements if el.role == "AXSheet"]) == 1
+    capture = backend.prepare_capture(state.app_id, state.state_id)
+    assert capture.attached_sheets == (AttachedSheetCapture(window_id=36477, rect=DesktopRect(20, 40, 500, 300)),)
+
+    # 2. AXSheet present in BOTH AXSheets and AXChildren -> deduplicated cleanly.
+    services.attributes["window-1"]["sheets"] = UserList(["save-sheet"])
+    both_state = backend.get_app_state("com.example.Editor")
+    both_capture = backend.prepare_capture(both_state.app_id, both_state.state_id)
+    assert both_capture.attached_sheets == (AttachedSheetCapture(window_id=36477, rect=DesktopRect(20, 40, 500, 300)),)
+
+
+def test_mac_cmd_a_selects_all_via_ax_selected_text_range_when_background_or_xpc_panel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cmd+A falls back to AXSelectedTextRange(0, AXNumberOfCharacters) when menu items are disabled or on XPC panels."""
+    backend, services, _ = _fake_mac_backend()
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    services.attributes[("app", 42)] = {"AXMenuBar": "menubar"}
+    services.attributes.update(
+        {
+            "menubar": {"role": "AXMenuBar", "children": UserList(["edit-bar"])},
+            "edit-bar": {"role": "AXMenuBarItem", "title": "Edit", "children": UserList(["edit-menu"])},
+            "edit-menu": {"role": "AXMenu", "children": UserList(["select-all-disabled"])},
+            "select-all-disabled": {
+                "role": "AXMenuItem",
+                "title": "Select All",
+                "AXMenuItemCmdChar": "A",
+                "enabled": False,
+            },
+            "text-area": {
+                "role": "AXTextArea",
+                "title": "Body",
+                "AXNumberOfCharacters": 27,
+                "settable": True,
+            },
+        },
+    )
+    services.focused_element = "text-area"
+
+    settable_range = [True]
+    orig_is_settable = services.AXUIElementIsAttributeSettable
+    monkeypatch.setattr(
+        services,
+        "AXUIElementIsAttributeSettable",
+        lambda ref, attr, unused: (
+            (0, settable_range[0]) if attr == "AXSelectedTextRange" else orig_is_settable(ref, attr, unused)
+        ),
+    )
+    services.AXValueCreate = lambda kind, rng: ("ax-range", kind, rng)  # type: ignore[attr-defined]
+    services.kAXValueCFRangeType = 4  # type: ignore[attr-defined]
+    services.CFRange = lambda loc, length: (loc, length)  # type: ignore[attr-defined]
+
+    events: list[tuple[str, object]] = []
+    orig_set = services.AXUIElementSetAttributeValue
+
+    def record_set(ref: object, attr: str, value: object) -> int:
+        events.append(("set", (ref, attr, value)))
+        return orig_set(ref, attr, value)
+
+    monkeypatch.setattr(services, "AXUIElementSetAttributeValue", record_set)
+
+    state = backend.get_app_state("com.example.Editor")
+    events.clear()
+    target = KeyboardTarget(
+        guard=lambda: events.append(("guard", None)),
+        process_id=42,
+        window_id=1,
+        window=state.window,
+    )
+
+    # 1. Background AppKit app (AXMenuItem disabled) selects all via AXSelectedTextRange after running target() guard.
+    assert backend.perform_menu_shortcut("com.example.Editor", state.state_id, ("command", "a"), target=target) is True
+    assert events == [("guard", None), ("set", ("text-area", "AXSelectedTextRange", ("ax-range", 4, (0, 27))))]
+
+    # 2. XPC Open/Save panel (allow_xpc_panel=True) also selects all via AXSelectedTextRange without pressing host menus.
+    events.clear()
+    backend._states[state.state_id].allow_xpc_panel = True
+    assert backend.perform_menu_shortcut("com.example.Editor", state.state_id, ("command", "a"), target=target) is True
+    assert events == [("guard", None), ("set", ("text-area", "AXSelectedTextRange", ("ax-range", 4, (0, 27))))]
+    assert services.performed_actions == []
+
+    # 3. Guard failure stops before AXUIElementSetAttributeValue; unsettable AXSelectedTextRange returns False.
+    events.clear()
+
+    def fail_guard() -> None:
+        msg = "focus drifted"
+        raise AccessibilityActionOutcomeUnknownError(msg)
+
+    failing_target = KeyboardTarget(guard=fail_guard, process_id=42, window_id=1, window=state.window)
+    with pytest.raises(AccessibilityActionOutcomeUnknownError, match="focus drifted"):
+        backend.perform_menu_shortcut("com.example.Editor", state.state_id, ("command", "a"), target=failing_target)
+    assert events == []
+
+    settable_range[0] = False
+    assert backend.perform_menu_shortcut("com.example.Editor", state.state_id, ("command", "a"), target=target) is False

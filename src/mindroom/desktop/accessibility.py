@@ -1263,11 +1263,27 @@ class MacAccessibilityBackend:
             if target is not None and target.process_id is not None
             else (None if stored.application is None else int(stored.application.processIdentifier()))
         )
-        if stored.allow_xpc_panel or pid is None:
+        if pid is None:
             return False
+        if stored.allow_xpc_panel:
+            if shortcut != ("A", 0):
+                return False
+            app_reference = self._services.AXUIElementCreateApplication(pid)
+            return self._select_all_focused_text_via_ax(app_reference, target=target)
         app_reference = self._ensure_window_main_for_focus(stored)
         if app_reference is None:
             app_reference = self._services.AXUIElementCreateApplication(pid)
+        if self._press_menu_bar_shortcut(app_reference, shortcut, target=target):
+            return True
+        return shortcut == ("A", 0) and self._select_all_focused_text_via_ax(app_reference, target=target)
+
+    def _press_menu_bar_shortcut(
+        self,
+        app_reference: object,
+        shortcut: tuple[str, int],
+        *,
+        target: KeyboardTarget | None,
+    ) -> bool:
         menu_bar = self._copy_attribute(app_reference, getattr(self._services, "kAXMenuBarAttribute", "AXMenuBar"))
         item = self._find_menu_shortcut_item(menu_bar, *shortcut) if menu_bar is not None else None
         if item is None:
@@ -1285,6 +1301,47 @@ class MacAccessibilityBackend:
             return False
         msg = f"macOS accessibility menu shortcut returned error {error}; the outcome is unknown."
         raise AccessibilityActionOutcomeUnknownError(msg)
+
+    def _create_cf_range_ax_value(self, location: int, length: int) -> object | None:
+        ax_value_create = getattr(self._services, "AXValueCreate", None)
+        if not callable(ax_value_create):
+            return None
+        cf_range_type = getattr(self._services, "kAXValueCFRangeType", 4)
+        cf_range_ctor = getattr(self._services, "CFRange", None)
+        if not callable(cf_range_ctor):
+            try:
+                import Quartz  # noqa: PLC0415
+
+                cf_range_ctor = getattr(Quartz, "CFRange", None)
+            except ImportError:
+                cf_range_ctor = None
+        if not callable(cf_range_ctor):
+            return None
+        return ax_value_create(cf_range_type, cf_range_ctor(location, length))
+
+    def _select_all_focused_text_via_ax(
+        self,
+        app_reference: object,
+        *,
+        target: KeyboardTarget | None,
+    ) -> bool:
+        focused = self._copy_attribute(app_reference, self._services.kAXFocusedUIElementAttribute)
+        if focused is None:
+            return False
+        selected_range_attr = getattr(self._services, "kAXSelectedTextRangeAttribute", "AXSelectedTextRange")
+        if not self._attribute_settable(focused, selected_range_attr):
+            return False
+        num_chars_attr = getattr(self._services, "kAXNumberOfCharactersAttribute", "AXNumberOfCharacters")
+        num_chars = self._copy_attribute(focused, num_chars_attr)
+        if isinstance(num_chars, bool) or not isinstance(num_chars, int) or num_chars < 0:
+            return False
+        ax_range = self._create_cf_range_ax_value(0, num_chars)
+        if ax_range is None:
+            return False
+        if target is not None:
+            target()
+        error = self._services.AXUIElementSetAttributeValue(focused, selected_range_attr, ax_range)
+        return error == self._services.kAXErrorSuccess
 
     def _menu_item_matches_shortcut(self, node: object, expected_char: str, expected_mask: int) -> bool:
         cmd_char_attr = getattr(self._services, "kAXMenuItemCmdCharAttribute", "AXMenuItemCmdChar")
@@ -2000,10 +2057,21 @@ class MacAccessibilityBackend:
 
     def _attached_sheets(self, reference: object) -> tuple[object, ...]:
         sheets_attr = getattr(self._services, "kAXSheetsAttribute", "AXSheets")
-        sheets = self._copy_attribute(reference, sheets_attr)
-        if not isinstance(sheets, Sequence) or isinstance(sheets, str):
-            return ()
-        return tuple(sheets)
+        raw_sheets = self._copy_attribute(reference, sheets_attr)
+        discovered: list[object] = []
+        seen: set[object] = set()
+        if isinstance(raw_sheets, Sequence) and not isinstance(raw_sheets, str):
+            for sheet in raw_sheets:
+                if sheet not in seen:
+                    seen.add(sheet)
+                    discovered.append(sheet)
+        raw_children = self._copy_attribute(reference, self._services.kAXChildrenAttribute)
+        if isinstance(raw_children, Sequence) and not isinstance(raw_children, str):
+            for child in raw_children:
+                if child not in seen and self._copy_attribute(child, self._services.kAXRoleAttribute) == "AXSheet":
+                    seen.add(child)
+                    discovered.append(child)
+        return tuple(discovered)
 
     def _attached_sheet_info(self, window_element: object) -> tuple[_AttachedSheet, ...]:
         return tuple(
