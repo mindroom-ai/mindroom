@@ -5266,7 +5266,6 @@ depends_on = [
     "mindroom.providers.registry",
     "mindroom.requester_identity",
     "mindroom.runtime_resolution",
-    "mindroom.session_ids",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.worker_routing",
     "mindroom.turn_model",
@@ -14880,6 +14879,7 @@ depends_on = [
     "mindroom.history.storage",
     "mindroom.history.types",
     "mindroom.llm",
+    "mindroom.session_ids",
     "mindroom.session_storage.store",
     "mindroom.session_storage.summary_rows",
 ]

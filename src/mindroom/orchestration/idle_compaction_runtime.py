@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
 from math import ceil
-from typing import TYPE_CHECKING, NamedTuple, TypedDict
+from typing import TYPE_CHECKING, NamedTuple
 from uuid import uuid4
 
 from mindroom.background_tasks import SupervisedLoop, run_blocking_until_complete
@@ -17,6 +16,7 @@ from mindroom.config.models import IdleCompactionConfig
 from mindroom.constants import tracking_dir
 from mindroom.contacts.turns import contact_session_check
 from mindroom.durable_write import write_json_file_durable
+from mindroom.history import session_runs
 from mindroom.history.compaction import ConversationChangedError, SummaryBudgetExceededError
 from mindroom.history.idle_compaction import (
     assess_conversation_quietness,
@@ -34,7 +34,6 @@ from mindroom.history.session_context import (
     load_scope_session,
     scope_session_database_path,
 )
-from mindroom.history.session_runs import Cursor, back_off, caught_up, retire_idle_cursors, scan_idle_sessions
 from mindroom.history.storage import remove_history_of_redacted_events
 from mindroom.history.types import HistoryScope
 from mindroom.llm.errors import ContextWindowExceeded, ModelSafeguardRefusal
@@ -43,14 +42,15 @@ from mindroom.message_target import MessageTarget
 from mindroom.providers import registry as provider_registry
 from mindroom.requester_identity import agent_instances
 from mindroom.runtime_resolution import resolve_agent_storage
-from mindroom.session_ids import create_session_id
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable
     from pathlib import Path
+
+    from nio import AsyncClient
 
     from mindroom.bot import AgentBot
     from mindroom.budgets.monitor import BudgetMonitor
@@ -58,7 +58,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.history.compaction import CompactionCommitGuard
     from mindroom.history.types import CompactionOutcome
-    from mindroom.llm.runs import AnyRunRecord
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 logger = get_logger(__name__)
@@ -74,23 +73,12 @@ class _CompactionScope:
     scope: HistoryScope
     execution_identity: ToolExecutionIdentity | None
     state_key: str
-    progress: _EntityProgress
+    progress: session_runs.IdleEntityProgress
     requester_id: str | None = None
 
     @property
     def entity_name(self) -> str:
         return self.scope.scope_id
-
-
-class _EntityProgress(TypedDict):
-    restarted_at: int | None
-    scopes: dict[str, dict[str, Cursor]]
-    watermarks: dict[str, int]
-
-
-class _IdleCompactionState(TypedDict):
-    started_at: int
-    entities: dict[str, _EntityProgress | None]
 
 
 class _AttemptResult(NamedTuple):
@@ -106,21 +94,13 @@ def _sweep_settings(config: Config) -> IdleCompactionConfig:
     return (defaults.idle if defaults is not None else None) or _DEFAULT_SWEEP
 
 
-def _matrix_location(session_id: str, runs: Sequence[AnyRunRecord]) -> tuple[str, str | None, str | None] | None:
-    for run in reversed(runs):
-        metadata = run.metadata or {}
-        room_id, requester_id = metadata.get("room_id"), metadata.get("requester_id")
-        if not isinstance(room_id, str) or not room_id:
-            continue
-        thread_id = session_id.removeprefix(f"{room_id}:") if session_id.startswith(f"{room_id}:") else None
-        if create_session_id(room_id, thread_id) == session_id:
-            return room_id, thread_id, requester_id if isinstance(requester_id, str) else None
-        break
-    return None
+def _idle_enabled(config: Config, name: str) -> bool:
+    history = config.resolve_scope(name).history_settings
+    return history.idle_compaction_enabled and history.replays_whole_history
 
 
-def _ready(bot: AgentBot) -> bool:
-    return bot.running and bot.first_sync_complete and bot.accepting_work and bot.client is not None
+def _ready_client(bot: AgentBot) -> AsyncClient | None:
+    return bot.client if bot.running and bot.first_sync_complete and bot.accepting_work else None
 
 
 @dataclass
@@ -132,7 +112,7 @@ class _IdleCompactionWorker:
     wake_event: asyncio.Event
     clock: Callable[[], float] = time.time
     _passes: int = field(default=0, init=False)
-    _state: _IdleCompactionState = field(default_factory=lambda: {"started_at": 0, "entities": {}}, init=False)
+    _state: session_runs.IdleCompactionState = field(default_factory=lambda: {"started_at": 0, "entities": {}}, init=False)
     _state_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
 
     async def run(self) -> None:
@@ -153,13 +133,15 @@ class _IdleCompactionWorker:
             raise _IdleCompactionDisabledError
         entities = config.agents if scope.scope.kind == "agent" else config.teams
         name = scope.entity_name
-        if name in entities and (history := config.resolve_scope(name).history_settings).idle_compaction_enabled:
-            if history.replays_whole_history:
-                return config
-            logger.debug("Idle compaction deferred for bounded history", entity=name, scope=scope.state_key)
+        if name in entities and _idle_enabled(config, name):
+            return config
         raise _IdleCompactionDisabledError
 
-    def _enumerate_scopes(self, config: Config, enabled: dict[str, _EntityProgress]) -> list[_CompactionScope]:
+    def _enumerate_scopes(
+        self,
+        config: Config,
+        enabled: dict[str, session_runs.IdleEntityProgress],
+    ) -> list[_CompactionScope]:
         storage_root = self.runtime_paths.storage_root.expanduser().resolve()
         scopes: list[_CompactionScope] = []
         for name, requester in agent_instances(config, self.runtime_paths, (n for n in enabled if n in config.agents)):
@@ -200,7 +182,7 @@ class _IdleCompactionWorker:
                 if budget <= 0:
                     break
                 bot = self.bot_provider(scope.entity_name)
-                if bot is None or not _ready(bot):
+                if bot is None or _ready_client(bot) is None:
                     continue
                 try:
                     scope_config = self._require_enabled_config(scope)
@@ -208,7 +190,7 @@ class _IdleCompactionWorker:
                     async with self._state_lock:
                         scope.progress["watermarks"][scope.state_key] = watermark
                         cursors = scope.progress["scopes"].get(scope.state_key, {})
-                        retire_idle_cursors(cursors, watermark)
+                        session_runs.retire_idle_cursors(cursors, watermark)
                     floor = max(0, budget - settings.max_sessions_per_scope_per_cycle)
                     for session_id, updated_at in due:
                         live = self._require_enabled_config(scope)
@@ -245,7 +227,7 @@ class _IdleCompactionWorker:
             if scope.scope.kind == "agent"
             else None
         )
-        return scan_idle_sessions(
+        return session_runs.scan_idle_sessions(
             storage,
             cursors,
             watermark=watermark,
@@ -290,11 +272,11 @@ class _IdleCompactionWorker:
             log.warning("Idle compaction failed", exc_info=True)
             failed = True
 
-        entry = cursor.copy() if cursor else Cursor(updated_at=0, failures=0, failing_since=0, retry_at=0)
+        entry = cursor.copy() if cursor else session_runs.Cursor(updated_at=0, failures=0, failing_since=0, retry_at=0)
         entry.pop("quiet_basis", None)
         if failed:
             settings, failed_at = _sweep_settings(config), self.clock()
-            back_off(
+            session_runs.back_off(
                 entry,
                 failed_at,
                 first_seconds=settings.retry_cooldown_seconds,
@@ -304,7 +286,7 @@ class _IdleCompactionWorker:
         if deadline is not None:
             entry.update(retry_at=deadline, quiet_basis=updated_at)
         elif not failed:
-            caught_up(entry, updated_at)
+            session_runs.caught_up(entry, updated_at)
         async with self._state_lock:
             # Do not revive retired progress or save deadlines calculated under a replaced config.
             if self._state["entities"].get(scope.entity_name) is scope.progress and (
@@ -322,7 +304,7 @@ class _IdleCompactionWorker:
         now: float,
     ) -> _AttemptResult:
         bot = self.bot_provider(scope.entity_name)
-        if bot is None or not _ready(bot):
+        if bot is None or _ready_client(bot) is None:
             return _AttemptResult(deferred=True)
         context = await run_blocking_until_complete(
             load_scope_session,
@@ -335,11 +317,12 @@ class _IdleCompactionWorker:
         session = context.session
         if session is None:
             return _AttemptResult()
+        may_defer = updated_at >= ceil(now - _sweep_settings(config).stale_ttl_seconds)
         if idle_session_blocked(session):
-            return _AttemptResult(deferred=True)
+            return _AttemptResult(deferred=may_defer)
         runs = scope_visible_runs(session)
-        location = _matrix_location(session_id, runs)
-        if location is None:
+        location = session_runs.matrix_location(session_id, runs)
+        if location is None or ((client := _ready_client(bot)) is not None and location[0] not in client.rooms):
             return _AttemptResult()
         room_id, thread_id, latest_requester = location
         sync_blocked, journal_blocked = bot.idle_blocker(room_id, thread_id)
@@ -374,7 +357,7 @@ class _IdleCompactionWorker:
         ):
             runs = scope_visible_runs(session)
             if idle_session_blocked(session):
-                return _AttemptResult(deferred=True)
+                return _AttemptResult(deferred=may_defer)
             if not runs:
                 return _AttemptResult()
         inputs = resolve_history_preparation_inputs(
@@ -451,37 +434,27 @@ class _IdleCompactionWorker:
 
     async def sync_progress(self, config: Config, *, reload: bool = False) -> bool:
         """Publish enablement and retire the old progress before waking a sweep."""
-        names, now = (*config.agents, *config.teams), self.clock()
-        enabled = {name for name in names if config.resolve_scope(name).history_settings.idle_compaction_enabled}
+        now = self.clock()
+        enabled = {name: _idle_enabled(config, name) for name in (*config.agents, *config.teams)}
         async with self._state_lock:
             if not self._state["entities"]:
                 self._state = await run_blocking_until_complete(self._load_state, now)
             previous = self._state["entities"]
-            entities = {name: previous.get(name) if name in enabled else None for name in (*names, *previous)}
-            for name in enabled:
-                since = ceil(now) if name in previous else None
-                entities[name] = entities[name] or _EntityProgress(restarted_at=since, scopes={}, watermarks={})
-            for progress in entities.values() if reload else ():
-                for sessions in progress["scopes"].values() if progress else ():
-                    for cursor in sessions.values():
-                        if "quiet_basis" in cursor or not cursor["failures"]:
-                            cursor["retry_at"] = 0
+            entities = session_runs.reconcile_idle_entities(previous, enabled, restart_at=ceil(now), reset_quiet=reload)
             if entities and (reload or entities != previous):
                 await self._persist({**self._state, "entities": entities})
-        return bool(enabled)
+        return any(enabled.values())
 
-    def _load_state(self, now: float) -> _IdleCompactionState:
+    def _load_state(self, now: float) -> session_runs.IdleCompactionState:
         try:
-            state = json.loads(self._state_path().read_text(encoding="utf-8"))
-            if isinstance(state, dict) and "scopes" not in state:
-                return state
+            return session_runs.parse_idle_compaction_state(self._state_path().read_bytes())
         except FileNotFoundError:
             pass
         except ValueError:
             logger.warning("Idle compaction progress was unreadable; starting over")
         return {"started_at": int(now), "entities": {}}
 
-    async def _persist(self, state: _IdleCompactionState) -> None:
+    async def _persist(self, state: session_runs.IdleCompactionState) -> None:
         await run_blocking_until_complete(write_json_file_durable, self._state_path(), state)
         self._state = state
 

@@ -111,7 +111,7 @@ localhostProfile  # Kubernetes wire TypedDict key (src/mindroom/workers/backends
 connection_url  # TypedDict field consumed by gateway clients (src/mindroom/mcp_gateway/types.py)
 inputSchema  # TypedDict field consumed by gateway clients (src/mindroom/mcp_gateway/types.py)
 quiet_basis  # TypedDict key read by the idle sweeper to invalidate deadlines (src/mindroom/history/session_runs.py)
-restarted_at  # TypedDict key read when initializing a scope watermark (src/mindroom/orchestration/idle_compaction_runtime.py)
+restarted_at  # TypedDict key read when initializing a scope watermark (src/mindroom/history/session_runs.py)
 key_names  # unused variable (src/mindroom/api/credentials.py)
 location_name  # unused variable (src/mindroom/api/homeassistant_integration.py)
 entities_count  # unused variable (src/mindroom/api/homeassistant_integration.py)
