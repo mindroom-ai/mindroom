@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal import EventJournalStore
+    from mindroom.reactive_triggers.store import ReactiveTriggerStore
 
 
 @dataclass
@@ -36,9 +37,9 @@ class ReadyRuntime(_MultiAgentOrchestrator):
     steward: str | None = ROUTER_AGENT_NAME
     journal_store: EventJournalStore | None = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, reactive_trigger_store: ReactiveTriggerStore | None) -> None:
         """Mark the runtime started and ready, as it is once startup published its config."""
-        super().__post_init__()
+        super().__post_init__(reactive_trigger_store)
         self.running = True
         self._runtime_ready_event.set()
 
