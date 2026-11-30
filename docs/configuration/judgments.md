@@ -15,7 +15,7 @@ For single decisions, thresholds apply to probability backends (`typesafe` and `
 
 | Use site | Settings | Default threshold | Backend selection and fallback |
 | --- | --- | --- | --- |
-| [Routing & responder selection](router.md#responder-selection-judgments) | `router.judgment`, `router.threshold` | `0.65` | Inherits `judgments.default`; `"disabled"` is allowed. Without a judge, uses `router.model`. |
+| [Routing & responder selection](router.md#responder-selection-judgments) | `router.judgment`, `router.threshold` | `0.65` | Inherits `judgments.default`; `"disabled"` is allowed. Without a judge, responder selection uses `router.model` with any room or thread model override, and ad hoc team mode uses `router.model` directly. |
 | [Adaptive participation](threads.md#adaptive-participation) | `defaults.participation` or `agents.<id>.participation` | `0.5` | Opt-in block; inherits `judgments.default` when enabled. `"disabled"` is allowed. Without a judge, the agent's reply model decides. |
 | [Mid-turn coalescing](threads.md#mid-turn-coalescing) | `defaults.mid_turn` or `agents.<id>.mid_turn` | `0.8` | Opt-in block; requires a backend and inherits `judgments.default` when enabled. `"disabled"` is rejected; opt out with `enabled: false`. |
 | [Cold-cache model switching](models.md#cold-cache-model) | `defaults.cold_cache` or `agents.<id>.cold_cache` | `0.8` | Opt-in block and compatible `cheap_model`; inherits `judgments.default` when enabled. `"disabled"` is allowed. Without a judge, `cheap_model` itself decides. |
@@ -145,7 +145,7 @@ The agent editor previews inherited defaults before you override them.
 
 ## Concurrency, Redaction, Logging & Hooks
 
-- **Concurrency:** At most eight judgments run at once per MindRoom process, with at most one per owner (each agent, trigger, responder-selection router, or ad hoc team-mode decision).
+- **Concurrency:** At most eight judgments run at once per MindRoom process, with at most one per owner (each agent, each trigger, one shared responder-selection router slot, and one shared ad hoc team-mode slot).
   A judgment that hits a limit fails immediately rather than queueing.
   Reranking uses a separate pool of eight slots.
 - **Inputs:** Single-question judgment inputs are capped at 16,000 bytes before provider encoding; rerank batches are capped at 128,000 bytes (including the encoded batch request).
