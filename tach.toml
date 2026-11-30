@@ -5267,7 +5267,6 @@ depends_on = [
     "mindroom.requester_identity",
     "mindroom.runtime_resolution",
     "mindroom.session_ids",
-    "mindroom.tool_jobs.runtime",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.worker_routing",
     "mindroom.turn_model",
@@ -13452,7 +13451,6 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
-    "mindroom.orchestration.idle_compaction_runtime",
     "mindroom.delegation.execution",
     "mindroom.tool_jobs.follow_ups",
     "mindroom.custom_tools.subagent_parent",

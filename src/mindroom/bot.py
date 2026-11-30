@@ -1070,9 +1070,47 @@ class AgentBot:
         """Return whether a turn, approval or locked operation owns the conversation."""
         return self._response_runner.lifecycle_coordinator.is_conversation_busy(room_id, thread_id)
 
-    def has_pending_coalesced_messages(self, room_id: str, thread_id: str | None) -> bool:
-        """Return whether resolving or queued ingress could reach the conversation."""
-        return self._coalescing_gate.has_pending_for_conversation(room_id, thread_id)
+    def idle_blocker(
+        self,
+        room_id: str,
+        thread_id: str | None,
+    ) -> tuple[Callable[[], bool], Callable[[], Awaitable[bool]]]:
+        """Return lazy checks for idle compaction blockers outside the response lifecycle."""
+
+        def sync_blocked() -> bool:
+            if (
+                not self.running
+                or not self.first_sync_complete
+                or not self.accepting_work
+                or (client := self.client) is None
+                or room_id not in client.rooms
+                or self._coalescing_gate.has_pending_for_conversation(room_id, thread_id)
+                or ((calls := self.call_manager) is not None and calls.live_call(room_id) is not None)
+            ):
+                return True
+            if (runtime := get_background_runtime(self.runtime_paths)) is None:
+                return False
+
+            def matches(recipient: str, room: str | None, thread: str | None) -> bool:
+                return recipient == self.agent_name and room == room_id and (thread_id is None or thread == thread_id)
+
+            return any(
+                matches(job.owner.recipient, job.owner.room_id, job.owner.resolved_thread_id)
+                for job in runtime.live_jobs()
+            ) or any(matches(*key[:3]) for key in runtime.follow_up_candidate_revisions())
+
+        async def async_journal_blocked() -> bool:
+            store = self.journal_principal()
+            return (
+                await store.room_history_recovery(room_id) is not None
+                or await store.has_pending_for_conversation(room_id=room_id, thread_id=thread_id)
+                or any(
+                    reply.room_id == room_id and (thread_id is None or reply.thread_id == thread_id)
+                    for reply in await store.replies.with_pending_work()
+                )
+            )
+
+        return sync_blocked, async_journal_blocked
 
     @contextmanager
     def watch_conversation_activity(
