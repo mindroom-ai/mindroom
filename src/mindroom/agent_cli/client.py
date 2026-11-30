@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from http.client import HTTPResponse
 
 _HTTP_TIMEOUT_SECONDS = 30
-_MAX_LONG_POLL_SECONDS = 25
+MAX_LONG_POLL_SECONDS = 25
 _CANCEL_TIMEOUT_SECONDS = 8
 
 
@@ -113,7 +113,7 @@ class AgentCliClient:
         route = f"/api/agent-cli/calls/{UUID(call_id)}"
         params: list[str] = []
         if wait is not None and wait > 0:
-            params.append(f"wait={min(wait, _MAX_LONG_POLL_SECONDS):g}")
+            params.append(f"wait={min(wait, MAX_LONG_POLL_SECONDS):g}")
         if after_progress is not None and after_progress >= 0:
             params.append(f"after_progress={after_progress}")
         if params:
