@@ -16,7 +16,7 @@ from mindroom.config.models import fallback_references
 from mindroom.config.resolution import memory_backend, memory_search, team_memory_backend
 from mindroom.embeddings.embedder_health import semantic_embedder_configured
 from mindroom.matrix_identifiers import authored_rooms_match
-from mindroom.providers.key_checks import authored_model_endpoint
+from mindroom.providers.key_checks import authored_gemini_client_endpoint, authored_model_endpoint
 from mindroom.reactive_triggers.store import active_triage_judgments
 from mindroom.tool_system.declarations import SetupType, ToolCategory, ToolFileAccess, is_ai_service_tool
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from mindroom.config.ai_policy import AIPurpose
     from mindroom.config.judgment import JudgmentConfig
     from mindroom.config.main import Config
-    from mindroom.config.models import CompactionConfig
+    from mindroom.config.models import CompactionConfig, ModelConfig
     from mindroom.config.participation import ParticipationConfig
     from mindroom.config.voice import SpeechServiceConfig
     from mindroom.tool_system.declarations import ToolMetadata
@@ -71,7 +71,20 @@ def _host(value: object) -> str:
     return f"{endpoint.scheme}://{authority}" + (f":{port}" if port is not None else "")
 
 
-def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any]]:
+def _gemini_endpoint_warnings(
+    model: ModelConfig,
+    site: str,
+    destination: str,
+    generation_host: str,
+) -> Iterator[_Warning]:
+    has_split, client_url = authored_gemini_client_endpoint(model)
+    if has_split and (client_host := _host(client_url)) != generation_host:
+        yield _Warning(
+            f"{site}: {destination} sends generation requests to {generation_host}; Gemini file uploads use {client_host}.",
+        )
+
+
+def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any] | _Warning]:
     target = use.target
     if target is None or (isinstance(target, str) and target not in config.models):
         return
@@ -88,9 +101,12 @@ def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any]]:
     for i, (site, ref) in enumerate(refs):
         if isinstance(ref, str):
             model = config.models[ref]
-            dest, provider, tags, host = f"models.{ref}", model.provider, model.tags, authored_model_endpoint(model)
+            dest, provider, tags = f"models.{ref}", model.provider, model.tags
+            host = _host(authored_model_endpoint(model))
+            yield from _gemini_endpoint_warnings(model, site, dest, host)
         else:
-            dest, provider, tags, host = ref
+            dest, provider, tags, endpoint = ref
+            host = _host(endpoint)
         error = check_tags_allowed(config.ai_policy, purpose=use.purpose, destination=dest, tags=tags)
         if primary_blocked:
             verdict = "UNREACHED"
@@ -106,7 +122,7 @@ def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any]]:
             "purpose": use.purpose,
             "destination": dest,
             "provider": provider,
-            "host": _host(host),
+            "host": host,
             "tags": tags,
             "verdict": verdict,
             "hint": error.hint if error else None,
@@ -447,6 +463,9 @@ def audit_ai_policy(
             egress[site] = kind
             continue
         for row in _rows(config, use):
+            if isinstance(row, _Warning):
+                findings.append(("warning", row.message))
+                continue
             verdict, dest, hint = row["verdict"], row["destination"], row["hint"] or ""
             if verdict == "BLOCK":
                 findings.append(("warning", f"{row['site']}: {dest} is blocked for {use.purpose}. {hint}".rstrip()))

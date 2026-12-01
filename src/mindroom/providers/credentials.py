@@ -168,12 +168,12 @@ def model_api_key(model_config: ModelConfig, runtime_paths: RuntimePaths) -> str
 
 
 def env_auth_header_override(route: str, runtime_paths: RuntimePaths, client_params: object = None) -> str | None:
-    """Name the process variable that replaces the SDK's key, if any."""
+    """Name the process variable that replaces the key on the wire, if any."""
     explicit_provider = isinstance(client_params, Mapping) and client_params.get("provider") is not None
     if route == "anthropic":
         variable, names = "ANTHROPIC_CUSTOM_HEADERS", {"x-api-key"}
     elif route in _OPENAI_SDK_ROUTES and not explicit_provider:
-        variable, names = "OPENAI_CUSTOM_HEADERS", _AUTH_HEADERS
+        variable, names = "OPENAI_CUSTOM_HEADERS", {"authorization"}
     else:
         return None
     for line in runtime_paths.process_env.get(variable, "").split("\n"):
@@ -211,14 +211,13 @@ def model_uses_own_credential(model_name: str, model_config: ModelConfig, runtim
     """Return whether a model authenticates without the provider's shared key.
 
     This includes a key in config (``own_api_key``), a provider's alternative credential such as Anthropic's
-    ``auth_token``, an SDK's process-level auth header override, or a dashboard key for the model
-    (``model:<name>``). Reading the dashboard key raises ``OSError`` or ``ValueError`` if the store cannot be opened.
-    For probe binding, ``model_uses_shared_provider_key`` also excludes per-model auth header overrides.
+    ``auth_token``, Anthropic's process-level X-Api-Key override, or a dashboard key for the model (``model:<name>``).
+    Reading the dashboard key raises ``OSError`` or ``ValueError`` if the store cannot be opened. Keyed OpenAI routes
+    still need a key to build their clients even when a process-level Authorization header replaces it on the wire.
     """
     route = provider_route(model_config.provider)
-    client_params = (model_config.extra_kwargs or {}).get("client_params")
     return bool(
-        env_auth_header_override(route, runtime_paths, client_params)
+        (route == "anthropic" and env_auth_header_override(route, runtime_paths))
         or own_api_key(model_config)
         or uses_alternative_auth(model_config, runtime_paths)
         or dashboard_api_key(model_name, runtime_paths),
@@ -227,8 +226,11 @@ def model_uses_own_credential(model_name: str, model_config: ModelConfig, runtim
 
 def model_uses_shared_provider_key(model_name: str, model_config: ModelConfig, runtime_paths: RuntimePaths) -> bool:
     """Return whether the model reads the shared provider key without overriding it."""
+    route = provider_route(model_config.provider)
+    client_params = (model_config.extra_kwargs or {}).get("client_params")
     return not (
         _model_has_auth_header_override(model_config)
+        or env_auth_header_override(route, runtime_paths, client_params)
         or model_uses_own_credential(model_name, model_config, runtime_paths)
     )
 

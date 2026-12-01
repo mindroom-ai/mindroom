@@ -653,6 +653,23 @@ async def test_openai_on_openrouter_probes_with_effective_header_auth(
     assert sent == ([expected] if expected else [])
 
 
+def test_openai_on_openrouter_does_not_probe_auxiliary_x_api_key(tmp_path: Path) -> None:
+    """OpenAI still sends the model key as bearer auth beside an auxiliary X-Api-Key."""
+    paths = resolve_primary_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "storage",
+        process_env={"OPENAI_CUSTOM_HEADERS": "X-Api-Key: auxiliary-key"},
+    )
+    model = ModelConfig(
+        provider="openai",
+        id="test",
+        api_key="sk-or-model",
+        extra_kwargs={"base_url": "https://openrouter.ai/api/v1"},
+    )
+    [account] = discover_accounts(Config(models={"default": model}), paths)
+    assert (account.probe_kind, account.target) == ("openrouter", "sk-or-model")
+
+
 @pytest.mark.parametrize("client_params", [{"profile": "company"}, {"base_url": None}])
 def test_anthropic_client_params_can_disqualify_an_openrouter_probe(
     tmp_path: Path,

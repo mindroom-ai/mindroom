@@ -128,8 +128,13 @@ def _auth_header_token(
     if env_headers is _Sentinel.UNREADABLE:
         return _Sentinel.UNREADABLE
     layers: tuple[object, ...] = (req_headers, default_headers, env_headers)
+    header_parsers = (
+        (("authorization", _bearer_token), ("x-api-key", _clean_secret))
+        if route == "anthropic"
+        else (("authorization", _bearer_token),)
+    )
     found: set[str] = set()
-    for name, parser in (("authorization", _bearer_token), ("x-api-key", _clean_secret)):
+    for name, parser in header_parsers:
         raw = _find_header(layers, name)
         if raw is _Sentinel.MISSING:
             continue

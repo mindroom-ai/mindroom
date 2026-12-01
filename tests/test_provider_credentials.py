@@ -103,7 +103,7 @@ def test_header_override_routes_match_openai_sdk_model_builders() -> None:
     ("headers", "sdk_provider", "shared"),
     [
         ("AUTHORIZATION: Bearer override", None, False),
-        ("X-Api-Key: override", None, False),
+        ("X-Api-Key: auxiliary", None, True),
         ("OpenAI-Project: project", None, True),
         ("Authorization: Bearer ignored", {}, True),
     ],
@@ -118,6 +118,14 @@ def test_shared_openai_key_respects_process_header_overrides(
     paths = replace(test_runtime_paths(tmp_path), process_env={"OPENAI_CUSTOM_HEADERS": headers})
     model = ModelConfig(provider="openai", id="test", extra_kwargs={"client_params": {"provider": sdk_provider}})
     assert model_uses_shared_provider_key("default", model, paths) is shared
+
+
+def test_openai_authorization_override_does_not_satisfy_missing_key_check(tmp_path: Path) -> None:
+    """The builder still needs a key even though a probe cannot verify the one sent on the wire."""
+    paths = replace(test_runtime_paths(tmp_path), process_env={"OPENAI_CUSTOM_HEADERS": "Authorization: Bearer gw"})
+    model = ModelConfig(provider="openai", id="test")
+    assert missing_model_api_key_provider(Config(models={"default": model}), paths, "default") == "openai"
+    assert not model_uses_shared_provider_key("default", model, paths)
 
 
 def _keyed_models(tmp_path: Path) -> tuple[Config, RuntimePaths]:

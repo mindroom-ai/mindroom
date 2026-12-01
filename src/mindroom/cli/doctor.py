@@ -823,7 +823,7 @@ def _check_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tuple[int,
         print_literal("[yellow]![/yellow] ", f"{subject}: API key not checked (Vertex AI uses ADC)")
         return 0, 0, 1
     route = provider_route(llm.provider)
-    if variable := env_auth_header_override(route, runtime_paths):
+    if route in {"anthropic", "openai", "openrouter"} and (variable := env_auth_header_override(route, runtime_paths)):
         print_literal("[yellow]![/yellow] ", f"{subject}: API key not checked (auth set by {variable})")
         return 0, 0, 1
     env_key = env_key_for_provider(llm.provider)

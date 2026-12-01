@@ -28,6 +28,7 @@ from mindroom.config.voice import SpeechServiceConfig
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.credentials.manager import CredentialsManager
 from mindroom.embeddings.embedder_health import embedder_in_use
+from mindroom.knowledge import utils as knowledge_utils
 from mindroom.knowledge.file_memory_knowledge import resolve_agent_file_memory_knowledge
 from mindroom.knowledge.utils import _agent_knowledge_base_ids, resolve_agent_knowledge_access
 from mindroom.llm.provider import ModelRequest
@@ -61,6 +62,7 @@ from mindroom.turn_model import (
 )
 from mindroom.voice.handler import require_voice_message_stt_allowed, resolve_stt_connection
 from tests.conftest import test_runtime_paths
+from tests.fakes.knowledge import published_index_lookup
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -68,6 +70,7 @@ if TYPE_CHECKING:
 
     from mindroom.ai_policy_audit import AIPolicyAuditReport
     from mindroom.constants import RuntimePaths
+    from mindroom.knowledge.registry import PublishedIndexResolution
 
 
 @pytest.fixture
@@ -1135,7 +1138,11 @@ def test_parity_skill_learning_review_fallback(tmp_path: Path, review_model: str
     "consumer",
     ["file-semantic", "semantic-kb", "private-semantic-kb", "mem0-only", "files-only", "keyword-only"],
 )
-def test_parity_semantic_reranker_and_embedder_consumers(tmp_path: Path, consumer: str) -> None:
+def test_parity_semantic_reranker_and_embedder_consumers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    consumer: str,
+) -> None:
     """Only semantic knowledge needs reranking; the embedder also serves Mem0."""
     source = _parity_source() | {"reranker": {"provider": "cohere", "model": "rerank-test", "tags": ["trusted"]}}
     agent = source["agents"]["mind"]
@@ -1151,17 +1158,29 @@ def test_parity_semantic_reranker_and_embedder_consumers(tmp_path: Path, consume
         source["knowledge_bases"] = {"docs": {"mode": "semantic" if consumer == "semantic-kb" else "files"}}
         agent["knowledge_bases"] = ["docs"]
     config, paths = Config.model_validate(source), test_runtime_paths(tmp_path)
+
+    def ready_lookup(base_id: str, **_kwargs: object) -> PublishedIndexResolution:
+        return published_index_lookup(base_id, object())  # The reader is retained but never searched.
+
+    monkeypatch.setattr(knowledge_utils, "_lookup_knowledge_for_base", ready_lookup)
     overlay = resolve_agent_file_memory_knowledge("mind", config, paths, _IDENTITY)
     bases = _agent_knowledge_base_ids("mind", config, overlay.base_id if overlay else None, None)
-    knowledge = resolve_agent_knowledge_access("mind", config, paths, execution_identity=_IDENTITY)
+    knowledge = resolve_agent_knowledge_access("mind", config, paths, execution_identity=_IDENTITY).knowledge
+    sources = {source.description.base_id for source in knowledge.sources} if knowledge is not None else set()
     policy = config.get_agent_policies()["mind"]
     assert policy.private_agent_knowledge_enabled is (consumer == "private-semantic-kb")
     if consumer == "private-semantic-kb":
-        assert policy.private_knowledge_base_id in knowledge.unavailable
-    assert set(knowledge.unavailable) == set(bases)  # Fresh indices are enumerated but never refreshed.
-    runtime_reranks = bool(knowledge.knowledge is not None or knowledge.unavailable)
+        assert policy.private_knowledge_base_id in sources
+    assert sources == set(bases)
+    runtime_reranks = knowledge is not None and knowledge.reranker is not None
+    expected_reranks = consumer in {"file-semantic", "semantic-kb", "private-semantic-kb"}
+    assert runtime_reranks is expected_reranks
+    if expected_reranks:
+        disabled = config.model_copy(update={"reranker": None})
+        unranked = resolve_agent_knowledge_access("mind", disabled, paths, execution_identity=_IDENTITY).knowledge
+        assert unranked is not None
+        assert unranked.reranker is None
     embeds = embedder_in_use(config)
-    assert runtime_reranks is (consumer in {"file-semantic", "semantic-kb", "private-semantic-kb"})
     assert embeds is (runtime_reranks or consumer == "mem0-only")
     rows = _primary_by_site(audit_ai_policy(config))
     assert {site: rows[site]["purpose"] for site in {"reranker", "memory.embedder"} & rows.keys()} == (
@@ -1356,3 +1375,46 @@ def test_audit_model_host_matches_builder(
     host = _primary_by_site(audit_ai_policy(config))["agents.mind"]["host"]
     assert host == audited
     assert normalized_origin(endpoint) == ("https://api.anthropic.com" if host == "<provider default>" else host)
+
+
+@pytest.mark.parametrize(
+    ("request_host", "client_host", "files_destination"),
+    [
+        ("generation.example", None, "<provider default>"),
+        ("generation.example", "files.example", "https://files.example"),
+        ("generation.example", "generation.example", None),
+        (None, "files.example", None),
+    ],
+)
+def test_audit_warns_about_gemini_files_on_a_different_host(
+    request_host: str | None,
+    client_host: str | None,
+    files_destination: str | None,
+) -> None:
+    """Report split egress, stripping credentials, paths, queries, and fragments from both endpoints."""
+    opts = {}
+    if request_host:
+        request_url = f"https://gen-user:gen-secret@{request_host}/gen-path?gen-query#gen-fragment"
+        opts["generation_config"] = {"httpOptions": {"baseUrl": request_url}}
+    if client_host:
+        client_url = f"https://files-user:files-secret@{client_host}/files-path?files-query#files-fragment"
+        opts["client_params"] = {"http_options": {"base_url": client_url}}
+    model = ModelConfig(provider="gemini", id="test", extra_kwargs=opts)
+    config = Config(models={"default": model}, agents={"mind": AgentConfig(display_name="Mind")}, memory="none")
+    report = audit_ai_policy(config)
+    findings = [
+        message for level, message in report["findings"] if level == "warning" and "Gemini file uploads" in message
+    ]
+    if files_destination is None:
+        assert not findings
+    else:
+        assert (
+            "agents.mind: models.default sends generation requests to https://generation.example; "
+            f"Gemini file uploads use {files_destination}."
+        ) in findings
+    output = json.dumps(report)
+    assert not any(
+        f"{prefix}-{part}" in output
+        for prefix in ("gen", "files")
+        for part in ("user", "secret", "path", "query", "fragment")
+    )

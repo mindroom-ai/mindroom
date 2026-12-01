@@ -1185,12 +1185,12 @@ def test_google_probe_checks_request_endpoint_and_fails_closed_on_opaque_options
     assert model_uses_probe_endpoint(model) is matches
 
 
-@pytest.mark.parametrize("check", ["policy-off", "policy-on", "memory"])
+@pytest.mark.parametrize("policy_enabled", [False, True])
 def test_doctor_skips_openai_key_with_process_authorization_override(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    check: str,
+    policy_enabled: bool,
 ) -> None:
     """Do not probe a shared OpenAI key replaced by process-level SDK authorization."""
     paths = _runtime_with_env(
@@ -1200,17 +1200,34 @@ def test_doctor_skips_openai_key_with_process_authorization_override(
     )
     sent = _record_key_checks(monkeypatch)
     config = Config(
-        ai_policy=AIPolicyConfig(default=["trusted"]) if check == "policy-on" else None,
+        ai_policy=AIPolicyConfig(default=["trusted"]) if policy_enabled else None,
         models={"default": ModelConfig(provider="openai", id="test", tags=["trusted"])},
-        memory={"backend": "mem0", "llm": {"provider": "openai", "config": {"model": "test"}}},
     )
-    if check == "memory":
-        assert _check_memory_llm(config, paths) == (0, 0, 1)
-    else:
-        assert _check_providers(config, paths) == (0, 0, int(check == "policy-off"))
+    assert _check_providers(config, paths) == (0, 0, int(not policy_enabled))
     assert not sent
     output = " ".join(capsys.readouterr().out.split())
-    assert ("no permitted destination" if check == "policy-on" else "OPENAI_CUSTOM_HEADERS") in output
+    assert ("no permitted destination" if policy_enabled else "OPENAI_CUSTOM_HEADERS") in output
+
+
+@pytest.mark.parametrize(("provider", "probe"), [("groq", True), ("openai", False)])
+def test_doctor_respects_which_mem0_clients_read_openai_custom_headers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    provider: str,
+    probe: bool,
+) -> None:
+    """Mem0's native Groq client does not read OpenAI's process-level authorization override."""
+    paths = _runtime_with_env(
+        tmp_path,
+        {f"{provider.upper()}_API_KEY": "shared"},
+        {"OPENAI_CUSTOM_HEADERS": "Authorization: Bearer gw"},
+    )
+    sent = _record_key_checks(monkeypatch)
+    config = Config(memory={"backend": "mem0", "llm": {"provider": provider, "config": {"model": "test"}}})
+    assert _check_memory_llm(config, paths) == (int(probe), 0, int(not probe))
+    assert sent == ([PROVIDER_KEY_CHECKS[provider].request("shared")] if probe else [])
+    assert ("OPENAI_CUSTOM_HEADERS" in capsys.readouterr().out) is not probe
 
 
 def test_doctor_warns_once_per_model_when_no_model_reading_the_shared_key_is_checked(

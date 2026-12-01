@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 __all__ = [
     "PROVIDER_KEY_CHECKS",
     "ProviderKeyCheck",
+    "authored_gemini_client_endpoint",
     "authored_model_endpoint",
     "model_uses_probe_endpoint",
     "model_uses_probe_origin",
@@ -104,6 +105,17 @@ def _gemini_request_options(settings: Mapping[str, object]) -> object:
         if isinstance(layer := settings.get(name), Mapping) and ("http_options" in layer or "httpOptions" in layer):
             return layer.get("http_options", layer.get("httpOptions"))
     return None
+
+
+def authored_gemini_client_endpoint(model: ModelConfig) -> tuple[bool, object]:
+    """If Gemini generation uses a different URL, return the client URL for file uploads (None for default)."""
+    if provider_route(model.provider) != "google":
+        return False, None
+    settings = model.extra_kwargs or {}
+    request = _http_base_url(_gemini_request_options(settings))
+    client = settings.get("client_params")
+    url = _http_base_url(client.get("http_options")) if isinstance(client, Mapping) else None
+    return (True, url) if request is not None and request != url else (False, None)
 
 
 def authored_model_endpoint(model: ModelConfig) -> object:
