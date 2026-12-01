@@ -20,7 +20,9 @@ from pydantic import BaseModel
 from structlog.testing import capture_logs
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
-from mindroom.config.models import ModelConfig
+from mindroom.budgets.pricing import model_prices, price_run_usage
+from mindroom.config.main import Config
+from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import resolve_runtime_paths
 from mindroom.error_handling import describe_reply_error
 from mindroom.llm.errors import (
@@ -36,6 +38,7 @@ from mindroom.llm.media import Audio, File, Image
 from mindroom.llm.messages import PRUNED_MEDIA_FOLLOW_UP_TEXT, Message, MessageMeta, ModelProvenance
 from mindroom.llm.provider import (
     ModelRequest,
+    ProviderCallSink,
     ReasoningDelta,
     RequestOverrides,
     StreamProgress,
@@ -86,6 +89,7 @@ from tests.providers.golden_support import (
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.llm.usage import ProviderCall
     from mindroom.providers.anthropic.settings import ClaudeRouteKind
 
 # Sonnet 5.5, the model these tests default to, asks the Anthropic and Vertex routes to drop stale replayed thinking.
@@ -448,6 +452,45 @@ async def test_a_mid_stream_api_error_before_output_reissues_the_request(
         turn = await complete(provider, ModelRequest(messages=_user()))
 
     assert (turn.content, len(wire.requests)) == ("hello world", 2)
+
+
+@pytest.mark.asyncio
+async def test_overload_after_output_keeps_provisional_spend_incomplete(tmp_path: Path) -> None:
+    """Message-start usage does not cover text emitted before an explicit overload error."""
+    start = claude_message([], usage={"input_tokens": 40, "output_tokens": 1}) | {"stop_reason": None}
+    reply = sse_response(
+        [
+            {"type": "message_start", "message": start},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hello"}},
+            {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}},
+        ],
+        named=True,
+    )
+    wire = Wire(reply)
+    provider = pipeline_provider(route_provider("anthropic", tmp_path, wire))
+    attempts: list[ProviderCall] = []
+    request = ModelRequest(messages=_user(), provider_call_sink=ProviderCallSink(record=attempts.append))
+    with isolated_provider_environment(), pytest.raises(ProviderUnavailable) as raised:
+        await complete(provider, request)
+
+    assert raised.value.explicit_rejection
+    assert len(wire.requests) == 1
+    [attempt] = attempts
+    assert attempt.outcome == "failed"
+    assert attempt.tokens is not None
+    assert (attempt.tokens.input_tokens, attempt.tokens.output_tokens) == (40, 1)
+    assert attempt.cost_unknown
+    model = ModelConfig(provider="anthropic", id=provider.identity.id, pricing=ModelPricing(input=1, output=2))
+    cost, unknown, (priced,) = price_run_usage(
+        None,
+        attempts,
+        model_provider=provider.identity.provider,
+        model_id=model.id,
+        prices=model_prices(Config(models={"default": model})),
+    )
+    assert cost == priced.cost_usd == pytest.approx(0.000042)
+    assert unknown is priced.cost_unknown is True
 
 
 @pytest.mark.asyncio

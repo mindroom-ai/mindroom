@@ -168,6 +168,7 @@ async def test_terminal_hook_keeps_gemini_provisional_usage_without_final_metric
     assert run.tool_count == int(with_tool)
     assert run.tool_error_count == 0
     assert [call.cost_usd for call in run.provider_calls] == ([0.10, 0.02] if with_tool else [0.02])
+    assert [call.cost_unknown for call in run.provider_calls] == ([False, True] if with_tool else [True])
     assert run.cost_usd == pytest.approx(Decimal("0.12" if with_tool else "0.02"))
     assert run.cost_unknown
 

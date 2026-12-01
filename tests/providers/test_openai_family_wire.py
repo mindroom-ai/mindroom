@@ -521,6 +521,40 @@ async def test_openrouter_generic_error_finish_reason_retries_uncommitted_and_fa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "delta",
+    [
+        {"content": "<thi"},
+        {
+            "tool_calls": [
+                {"index": 0, "id": "c1", "type": "function", "function": {"name": "search", "arguments": "{"}},
+            ],
+        },
+    ],
+    ids=["buffered-thinking", "buffered-tool-arguments"],
+)
+async def test_chat_failure_after_buffered_output_stays_retryable_and_unmetered(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    delta: dict[str, Any],
+) -> None:
+    """Unmetered model work is not the commitment that blocks retries."""
+    monkeypatch.setattr(retry_stage, "_retry_delay_seconds", lambda _attempt: 0.0)
+    model = {"provider": "openrouter", "id": "google/gemini-4-neon", "api_key": "k"}
+    reply = _streamed_chat(_chunk(delta), _chunk({}, finish_reason="error"), _DONE)
+    built = _Built(tmp_path, model, reply)
+    attempts: list[ProviderCall] = []
+    request = ModelRequest(messages=[_user()], provider_call_sink=ProviderCallSink(record=attempts.append))
+    with pytest.raises(ProviderUnavailable):
+        await _turn(built, request)
+
+    assert len(built.requests) == len(attempts) == 5
+    assert {(call.outcome, call.tokens, call.time_to_first_token_ms, call.cost_unknown) for call in attempts} == {
+        ("failed", None, None, True),
+    }
+
+
+@pytest.mark.asyncio
 async def test_openrouter_top_level_sse_error_takes_precedence_over_recitation_finish_reason(tmp_path: Path) -> None:
     """A terminal SSE chunk with both top-level error (502) and choice RECITATION fails via SDK ProviderUnavailable."""
     reply = _streamed_chat(
@@ -2019,7 +2053,7 @@ def _argument_delta(delta: str) -> dict[str, Any]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("events", "drop_connection", "requests", "committed_work"),
+    ("events", "drop_connection", "requests", "unmetered_work"),
     [
         ([_text_events("")[0], _SERVER_ERROR], False, 5, False),
         (
@@ -2033,7 +2067,13 @@ def _argument_delta(delta: str) -> dict[str, Any]:
             1,
             True,
         ),
-        ([_text_events("")[0], _item_event("added", _FUNCTION_CALL), _argument_delta('{"city"')], True, 5, False),
+        ([_text_events("")[0], _item_event("added", _FUNCTION_CALL), _argument_delta('{"city"')], True, 5, True),
+        (
+            [_text_events("")[0], _item_event("added", _FUNCTION_CALL), _argument_delta('{"city"'), _SERVER_ERROR],
+            False,
+            5,
+            True,
+        ),
         (
             [
                 _text_events("")[0],
@@ -2043,13 +2083,14 @@ def _argument_delta(delta: str) -> dict[str, Any]:
             ],
             False,
             5,
-            False,
+            True,
         ),
     ],
     ids=[
         "before-output",
         "hosted-tool-then-error-event",
         "function-call-then-dropped-connection",
+        "function-call-arguments-then-error-event",
         "finished-reasoning-then-error-event",
     ],
 )
@@ -2059,7 +2100,7 @@ async def test_responses_failure_is_final_once_a_hosted_tool_started(
     events: list[dict[str, Any]],
     drop_connection: bool,
     requests: int,
-    committed_work: bool,
+    unmetered_work: bool,
 ) -> None:
     """A retry after a hosted tool started could run the tool again, so the failure stands.
 
@@ -2077,7 +2118,7 @@ async def test_responses_failure_is_final_once_a_hosted_tool_started(
     assert len(built.requests) == len(attempts) == requests
     outcome = "interrupted" if drop_connection else "failed"
     assert {(call.outcome, call.tokens, call.time_to_first_token_ms, call.cost_unknown) for call in attempts} == {
-        (outcome, None, None, committed_work),
+        (outcome, None, None, unmetered_work),
     }
     model = ModelConfig(**_OPENAI_RESPONSES, pricing=ModelPricing(input=1, output=2))
     cost, unknown, priced = price_run_usage(
@@ -2087,7 +2128,7 @@ async def test_responses_failure_is_final_once_a_hosted_tool_started(
         model_id=model.id,
         prices=model_prices(Config(models={"default": model})),
     )
-    assert unknown is (committed_work or drop_connection)
+    assert unknown is unmetered_work
     assert cost == (None if unknown else 0.0)
     assert all(call.cost_unknown is unknown for call in priced)
 

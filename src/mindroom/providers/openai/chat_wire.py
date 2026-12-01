@@ -23,6 +23,7 @@ from mindroom.llm.provider import (
     STRUCTURED_OUTPUT_TOOL,
     ReasoningDelta,
     StopReason,
+    StreamProgress,
     StructuredOutput,
     TextDelta,
     UsageReported,
@@ -709,6 +710,8 @@ class ChatStream:
                 events.extend(self._add_content(chunk, delta.content))
                 for position, call in enumerate(delta.tool_calls or ()):
                     self._add_call_delta(call, position)
+                if delta.tool_calls:
+                    events.append(StreamProgress(produced_work=True))
                 events.extend(self._add_reasoning(_extra(delta)))
         return events
 
@@ -722,7 +725,8 @@ class ChatStream:
         if content:
             # OpenRouter's reasoning chunks carry an empty content, which is no output.
             self._output_at = time.monotonic()
-        return self._add_text(self._think.add(content))
+        events = self._add_text(self._think.add(content))
+        return events or ([StreamProgress(produced_work=True)] if content else [])
 
     def _add_content_part(self, part: object) -> list[StreamEvent]:
         """Fold one typed content part: a ``text`` part is reply text, a ``thinking`` part is reasoning."""

@@ -307,24 +307,26 @@ class _RequestAttempt:
     stop_reason: StopReason | None = None
     raw_stop_reason: str | None = None
     saw_response: bool = False
-    committed_work: bool = False
+    unmetered_work: bool = False
     outcome: ProviderCallOutcome = "interrupted"
-    cost_unknown: bool = False
 
     def observe(self, event: StreamEvent) -> None:
         """Snapshot mutable usage before yielding its event; its token counts are already immutable."""
         self.saw_response = True
-        output = isinstance(event, TextDelta | ReasoningDelta | ToolCallReady)
-        self.committed_work |= output or (isinstance(event, StreamProgress) and event.commits)
         if isinstance(event, UsageReported):
             self.reported.observe(replace(event, usage=replace(event.usage)))
+            self.unmetered_work = False
         elif isinstance(event, TurnCompleted):
             self.outcome = "completed"
             self.served_provider = _served_provider(event.message.provider_data)
             self.stop_reason = event.stop_reason
             self.raw_stop_reason = event.raw_stop_reason
-        elif output and self.provider_attempt_id is not None and self.time_to_first_token_ms is None:
-            self.time_to_first_token_ms = (monotonic() - self.started_monotonic) * 1000
+        else:
+            output = isinstance(event, TextDelta | ReasoningDelta | ToolCallReady)
+            if output or (isinstance(event, StreamProgress) and (event.commits or event.produced_work)):
+                self.unmetered_work = True
+            if output and self.provider_attempt_id is not None and self.time_to_first_token_ms is None:
+                self.time_to_first_token_ms = (monotonic() - self.started_monotonic) * 1000
 
     def fail(self, error: Exception) -> None:
         """Separate a transport interruption from an explicit failure that may still have incurred spend."""
@@ -334,9 +336,8 @@ class _RequestAttempt:
         if self.saw_response and disconnected:
             return
         self.outcome = "failed"
-        self.cost_unknown = self.committed_work or (
-            isinstance(error, ProviderError) and error.code == MALFORMED_TOOL_CALL
-        )
+        if isinstance(error, ProviderError) and error.code == MALFORMED_TOOL_CALL and self.reported.received is None:
+            self.unmetered_work = True
 
     def record(
         self,
@@ -363,7 +364,8 @@ class _RequestAttempt:
                     time_to_first_token_ms=self.time_to_first_token_ms,
                     outcome=self.outcome,
                     tokens=usage.tokens if usage is not None else None,
-                    cost_unknown=self.cost_unknown and usage is None,
+                    cost_unknown=self.unmetered_work
+                    or (self.outcome == "completed" and self.reported.pending is not None),
                 ),
             )
         except Exception:

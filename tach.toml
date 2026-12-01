@@ -14529,6 +14529,7 @@ depends_on = ["mindroom.providers.registry", "mindroom.json_utils", "mindroom.ju
 [[modules]]
 path = "mindroom.judgment.evaluator"
 depends_on = [
+    "mindroom.budgets.pricing",
     "mindroom.config.judgment",
     "mindroom.credentials.environment",
     "mindroom.credentials.sync",
