@@ -1,5 +1,6 @@
 """Cost completeness in terminal run projections."""
 
+from dataclasses import replace
 from decimal import Decimal
 from unittest.mock import Mock
 
@@ -71,7 +72,7 @@ def test_attempts_with_billable_usage_or_a_missing_report_mark_cost_unknown(
         earlier_calls=(call,),
     )
 
-    assert run.provider_calls == (call,)
+    assert run.provider_calls == (replace(call, cost_unknown=unknown),)
     assert run.cost_usd is None
     assert run.cost_unknown is unknown
 

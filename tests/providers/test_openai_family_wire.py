@@ -27,7 +27,7 @@ from openai.types.responses import ResponseOutputItemAddedEvent, ResponseReasoni
 from pydantic import BaseModel
 from structlog.testing import capture_logs
 
-from mindroom.budgets.pricing import model_prices, price_provider_calls
+from mindroom.budgets.pricing import model_prices, price_provider_calls, price_run_usage
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import resolve_runtime_paths
@@ -2019,9 +2019,9 @@ def _argument_delta(delta: str) -> dict[str, Any]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("events", "drop_connection", "requests"),
+    ("events", "drop_connection", "requests", "committed_work"),
     [
-        ([_text_events("")[0], _SERVER_ERROR], False, 5),
+        ([_text_events("")[0], _SERVER_ERROR], False, 5, False),
         (
             [
                 _text_events("")[0],
@@ -2031,8 +2031,9 @@ def _argument_delta(delta: str) -> dict[str, Any]:
             ],
             False,
             1,
+            True,
         ),
-        ([_text_events("")[0], _item_event("added", _FUNCTION_CALL), _argument_delta('{"city"')], True, 5),
+        ([_text_events("")[0], _item_event("added", _FUNCTION_CALL), _argument_delta('{"city"')], True, 5, False),
         (
             [
                 _text_events("")[0],
@@ -2042,6 +2043,7 @@ def _argument_delta(delta: str) -> dict[str, Any]:
             ],
             False,
             5,
+            False,
         ),
     ],
     ids=[
@@ -2057,6 +2059,7 @@ async def test_responses_failure_is_final_once_a_hosted_tool_started(
     events: list[dict[str, Any]],
     drop_connection: bool,
     requests: int,
+    committed_work: bool,
 ) -> None:
     """A retry after a hosted tool started could run the tool again, so the failure stands.
 
@@ -2072,11 +2075,21 @@ async def test_responses_failure_is_final_once_a_hosted_tool_started(
         await _turn(built, request)
 
     assert len(built.requests) == len(attempts) == requests
-    if drop_connection:
-        # Buffered argument deltas showed provider progress but no complete tool call or usage.
-        assert {(call.outcome, call.time_to_first_token_ms, call.tokens) for call in attempts} == {
-            ("interrupted", None, None),
-        }
+    outcome = "interrupted" if drop_connection else "failed"
+    assert {(call.outcome, call.tokens, call.time_to_first_token_ms, call.cost_unknown) for call in attempts} == {
+        (outcome, None, None, committed_work),
+    }
+    model = ModelConfig(**_OPENAI_RESPONSES, pricing=ModelPricing(input=1, output=2))
+    cost, unknown, priced = price_run_usage(
+        None,
+        attempts,
+        model_provider=built.provider.identity.provider,
+        model_id=model.id,
+        prices=model_prices(Config(models={"default": model})),
+    )
+    assert unknown is (committed_work or drop_connection)
+    assert cost == (None if unknown else 0.0)
+    assert all(call.cost_unknown is unknown for call in priced)
 
 
 _IDLE_LIMIT_SECONDS = 0.5

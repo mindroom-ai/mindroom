@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from decimal import Decimal
 from functools import partial
 from typing import TYPE_CHECKING
@@ -383,4 +384,9 @@ async def test_pause_and_resume_do_not_expose_telemetry_until_the_original_turn_
     assert len(run.provider_calls) == len(attempt_ids) == (5 if team else 2)
     assert all(run.run_id in {call.run_id, call.parent_run_id} for call in run.provider_calls)
     stored = turn.team_runs() if team else turn.agent_runs()
-    assert {call for record in stored for call in record.provider_calls} == set(run.provider_calls)
+    expected = {
+        replace(call, cost_unknown=call.tokens in (first.tokens, second.tokens))
+        for record in stored
+        for call in record.provider_calls
+    }
+    assert set(run.provider_calls) == expected

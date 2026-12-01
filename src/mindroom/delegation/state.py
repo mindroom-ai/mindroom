@@ -196,7 +196,7 @@ class DelegationChild:
     cost_usd: float | None = None
     # LEGACY_COMPAT: Child snapshots written before own spend carried a completeness flag.
     # Legacy format: DelegationChild snapshots without own_cost_unknown, through the release preceding Plugin API 1.46.
-    # Last legacy release: v2026.11.786; the next release writes the field.
+    # Last legacy release: v2026.12.2; the next release writes the field.
     # Handling: Keep their original priced amount and any known incompleteness from subagents_cost_unknown.
     # Coverage: tests/test_subagent_reply_cost.py::test_a_child_snapshot_keeps_its_cost_and_one_saved_without_it_reads_as_unknown.
     own_cost_unknown: bool = False

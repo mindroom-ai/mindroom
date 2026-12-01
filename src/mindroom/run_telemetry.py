@@ -192,7 +192,7 @@ def _workflow_provider_calls(
     for entry in entries:
         # LEGACY_COMPAT: workflow ledger entries without settlement completeness.
         # Legacy format: an entry has no `cost_unknown` key, even if it has provider attempts.
-        # Last legacy release: v2026.12.0; this PR's unreleased writer records settlement completeness.
+        # Last legacy release: v2026.12.2; this PR's unreleased writer records settlement completeness.
         # Handling: reprice legacy attempts only; settled duplicates keep their original prices.
         # Coverage: tests/test_workflow_direct_accounting.py::test_workflow_settles_attempt_cost_once.
         calls = settled if "cost_unknown" in entry else legacy

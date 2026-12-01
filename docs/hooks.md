@@ -294,7 +294,8 @@ Custom events default to 1000 ms.
 - **Terminal run telemetry**: `turn:ended`, `message:after_response`, and `message:cancelled` expose `ctx.run`, a frozen `RunTelemetry` when run facts are available. Nonterminal turn hooks leave it `None`.
   `fallback_from` is the model whose provider chain failed over; `budget_fallback_from` is the model requested before budget substitution. Unknown costs are `None`, not zero.
   `run.provider_calls` lists dispatched provider attempts, including retries, failures, and interruptions. Each `ProviderCall` has an ID, a provider, timing, and that attempt's own reported `TokenCounts` when available.
-  With Plugin API `1.46`, an attempt's `cost_usd` is its priced spend when known and its `node_name` identifies the workflow agent node, using the node key when unnamed and leaving ordinary delegated child attempts unlabeled.
+  With Plugin API `1.46`, an attempt's `cost_usd` is its priced spend when known, and its `cost_unknown` marks incomplete spend, including when work was observed but no usage was reported.
+  Its `node_name` identifies the workflow agent node, using the node key when unnamed and leaving ordinary delegated child attempts unlabeled.
   `run.cost_unknown` marks incomplete spend, including when the known costs are only a lower bound.
   These observations do not change the Matrix run metadata format or the existing logical usage counters.
 - **`judgment:completed`**: `ctx.summary` describes one [judgment evaluation](configuration/judgments.md), including the static question ID, typed decision or failure, latency, and provider attempts. It never includes the prompt, rubric, candidate passages, document or trigger IDs, or raw exceptions.
@@ -308,7 +309,7 @@ Custom events default to 1000 ms.
   Omit `model_name` to let normal planning run; `.accepted` means the request was scheduled, and `.status` explains a refusal.
   Reruns do not edit the original reply, and another reaction to the new reply cannot rerun it again.
 - Plugins using `turn:resolve_plan`, `ReactionReceivedContext.agent_name` or `target_entity_name`, `request_rerun()`, or `TurnLifecycleContext.routing_metadata` declare `"mindroom_plugin_api": "1.44"` in their manifest.
-- Plugins using `ProviderCall.cost_usd`, `ProviderCall.node_name`, or `RunTelemetry.cost_unknown` need at least `"mindroom_plugin_api": "1.46"`.
+- Plugins using `ProviderCall.cost_usd`, `ProviderCall.cost_unknown`, `ProviderCall.node_name`, or `RunTelemetry.cost_unknown` need at least `"mindroom_plugin_api": "1.46"`.
 - Plugins using the other observability fields above or `judgment:completed` need at least `"mindroom_plugin_api": "1.43"`.
 - **`agent:started` with `required=True`**: use a short, separate required hook for initialization the bot must not run without, and keep optional work such as backfill or welcome messages in ordinary hooks.
   A failure or timeout stops the remaining startup hooks and fails that bot's startup like any other startup error.

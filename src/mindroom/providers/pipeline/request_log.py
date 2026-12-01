@@ -16,8 +16,16 @@ from uuid import uuid4
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import llm_request_log_dir
-from mindroom.llm.errors import ProviderUnavailable
-from mindroom.llm.provider import ReasoningDelta, ReportedUsage, TextDelta, ToolCallReady, TurnCompleted, UsageReported
+from mindroom.llm.errors import MALFORMED_TOOL_CALL, ProviderError, ProviderUnavailable
+from mindroom.llm.provider import (
+    ReasoningDelta,
+    ReportedUsage,
+    StreamProgress,
+    TextDelta,
+    ToolCallReady,
+    TurnCompleted,
+    UsageReported,
+)
 from mindroom.llm.request_context import REQUEST_ATTRIBUTION_FIELDS, current_llm_request_log_context, json_safe
 from mindroom.llm.usage import ProviderCall
 from mindroom.logging_config import get_logger
@@ -299,11 +307,15 @@ class _RequestAttempt:
     stop_reason: StopReason | None = None
     raw_stop_reason: str | None = None
     saw_response: bool = False
+    committed_work: bool = False
     outcome: ProviderCallOutcome = "interrupted"
+    cost_unknown: bool = False
 
     def observe(self, event: StreamEvent) -> None:
         """Snapshot mutable usage before yielding its event; its token counts are already immutable."""
         self.saw_response = True
+        output = isinstance(event, TextDelta | ReasoningDelta | ToolCallReady)
+        self.committed_work |= output or (isinstance(event, StreamProgress) and event.commits)
         if isinstance(event, UsageReported):
             self.reported.observe(replace(event, usage=replace(event.usage)))
         elif isinstance(event, TurnCompleted):
@@ -311,12 +323,20 @@ class _RequestAttempt:
             self.served_provider = _served_provider(event.message.provider_data)
             self.stop_reason = event.stop_reason
             self.raw_stop_reason = event.raw_stop_reason
-        elif (
-            self.provider_attempt_id is not None
-            and self.time_to_first_token_ms is None
-            and isinstance(event, TextDelta | ReasoningDelta | ToolCallReady)
-        ):
+        elif output and self.provider_attempt_id is not None and self.time_to_first_token_ms is None:
             self.time_to_first_token_ms = (monotonic() - self.started_monotonic) * 1000
+
+    def fail(self, error: Exception) -> None:
+        """Separate a transport interruption from an explicit failure that may still have incurred spend."""
+        disconnected = isinstance(error, ConnectionError | TimeoutError) or (
+            isinstance(error, ProviderUnavailable) and error.status_code is None and not error.explicit_rejection
+        )
+        if self.saw_response and disconnected:
+            return
+        self.outcome = "failed"
+        self.cost_unknown = self.committed_work or (
+            isinstance(error, ProviderError) and error.code == MALFORMED_TOOL_CALL
+        )
 
     def record(
         self,
@@ -343,6 +363,7 @@ class _RequestAttempt:
                     time_to_first_token_ms=self.time_to_first_token_ms,
                     outcome=self.outcome,
                     tokens=usage.tokens if usage is not None else None,
+                    cost_unknown=self.cost_unknown and usage is None,
                 ),
             )
         except Exception:
@@ -471,12 +492,7 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
                 attempt.observe(event)
                 yield event
     except Exception as error:
-        disconnected = isinstance(error, ConnectionError | TimeoutError) or (
-            isinstance(error, ProviderUnavailable) and error.status_code is None and not error.explicit_rejection
-        )
-        # Stream progress plus a disconnect leaves usage incomplete; a provider rejection is a definitive outcome.
-        if not (attempt.saw_response and disconnected):
-            attempt.outcome = "failed"
+        attempt.fail(error)
         raise
     finally:
         await attempt.finish(inner=inner, log=log, sink=request.provider_call_sink, context=context)

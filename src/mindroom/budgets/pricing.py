@@ -114,16 +114,19 @@ def price_provider_calls(
     for attempt in calls:
         call = attempt
         tokens = call.tokens
-        unknown |= call.outcome == "interrupted"
+        call_unknown = call.cost_unknown or call.outcome == "interrupted"
         if tokens is None:
-            unknown |= call.outcome == "completed" or call.time_to_first_token_ms is not None
+            call_unknown |= call.outcome == "completed" or call.time_to_first_token_ms is not None
         elif call.cost_usd is None and (counts := _priced_counts(tokens)) != TokenCounts():
             model_id = call.model_id
             priced = prices.get((current_provider_name(call.provider), model_id)) if model_id is not None else None
             if priced is not None and isfinite(amount := cost_usd(counts, priced)):
                 call = replace(call, cost_usd=amount)
             else:
-                unknown = True
+                call_unknown = True
+        if call_unknown != call.cost_unknown:
+            call = replace(call, cost_unknown=call_unknown)
+        unknown |= call_unknown
         priced_calls.append(call)
     return tuple(priced_calls), unknown
 

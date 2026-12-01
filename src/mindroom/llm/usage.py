@@ -313,7 +313,8 @@ class ProviderCall:
 
     ``started_at`` is the dispatch time in Unix epoch seconds; durations are in milliseconds. An interrupted
     attempt can report tokens even without completing; ``tokens=None`` means no usage was reported.
-    ``cost_usd`` prices this attempt alone; ``node_name`` identifies its workflow node when applicable.
+    ``cost_usd`` prices this attempt alone; ``cost_unknown`` marks incomplete spend. ``node_name`` identifies
+    its workflow node when applicable.
     """
 
     provider_attempt_id: str
@@ -329,11 +330,16 @@ class ProviderCall:
     tokens: TokenCounts | None = None
     time_to_first_token_ms: float | None = None
     cost_usd: float | None = None
+    cost_unknown: bool = False
     node_name: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        """Return the JSON shape, keeping zero timings and counters and omitting absent fields."""
-        return {key: value for key, value in asdict(self).items() if value is not None}
+        """Return the compact JSON shape, keeping zero timings and counters."""
+        return {
+            key: value
+            for key, value in asdict(self).items()
+            if value is not None and (key != "cost_unknown" or value is not False)
+        }
 
     @classmethod
     def from_dict(cls, data: object) -> Self | None:
@@ -343,6 +349,7 @@ class ProviderCall:
         values = _known_fields(cls, data)
         if (
             values.get("outcome") not in ("completed", "failed", "interrupted")
+            or not isinstance(values.get("cost_unknown", False), bool)
             or any(
                 not isinstance(values.get(name), str) or not values[name]
                 for name in ("provider_attempt_id", "provider")
