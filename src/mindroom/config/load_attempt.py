@@ -15,6 +15,7 @@ from mindroom.config.runtime import validate_loaded_config_source
 from mindroom.config.yaml_includes import (
     load_yaml_config_source_with_digests,
     partial_source_files,
+    partial_source_fingerprint,
     partial_source_uses_includes,
     source_files_fingerprint,
 )
@@ -36,8 +37,8 @@ class ConfigLoad:
     ``source_fingerprint`` is the API publication identity: the root-byte digest
     once read, the full source-tree fingerprint once parsed, or the persisted
     fingerprint after migration. ``failure_receipt_fingerprint`` attributes a
-    user load error only to a fully parsed source tree, never to partial reads
-    or unexpected exceptions.
+    user load error only after the loader returns a parsed mapping, never on
+    rejected roots, incomplete parses, or unexpected exceptions.
     ``uses_includes`` is None when the load failed before it could tell.
     ``error`` is the exception that failed the load, kept so the reload owner
     reports a failure exactly as a raising loader would. ``superseded`` marks a
@@ -116,11 +117,12 @@ def load_config_attempt(runtime_paths: RuntimePaths) -> ConfigLoad:
             errors=config_error_detail(exc),
         )
         if source_files is None:
-            # A parse-time failure never reached the full set; the files read
-            # so far keep the watcher covering a broken new include file.
+            # The files read so far keep the watcher covering a broken new include file.
             source_files = partial_source_files(exc)
         if uses_includes is None:
             uses_includes = partial_source_uses_includes(exc)
+        if parsed_fingerprint is None and (complete_fp := partial_source_fingerprint(exc)) is not None:
+            source_fingerprint = complete_fp
         error = exc
         failure_receipt_fingerprint = parsed_fingerprint
     except Exception as exc:

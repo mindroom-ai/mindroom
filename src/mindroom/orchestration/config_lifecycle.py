@@ -249,7 +249,7 @@ class ConfigReloadLifecycle:
             return None
         self.record_load_sources(published.source_files, loaded=published.config is not None)
         if published.error is not None:
-            self.status = ConfigReloadStatus(status="pending", fingerprint=published.failure_receipt_fingerprint)
+            self.status = ConfigReloadStatus(status="failed", fingerprint=published.failure_receipt_fingerprint)
         new_config = published.loaded_config()
         self.status = ConfigReloadStatus(status="pending", fingerprint=new_config.source_fingerprint)
         async with self._response_admission_apply_lock:

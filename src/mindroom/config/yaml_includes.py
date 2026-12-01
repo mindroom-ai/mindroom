@@ -398,10 +398,11 @@ _IncludeLoader.add_constructor("!include_dir_merge_named", _construct_include_di
 
 @dataclass(frozen=True)
 class _PartialSourceEvidence:
-    """The file set and include topology observed before a failed load."""
+    """The source facts observed before a failed load."""
 
     files: frozenset[Path]
     uses_includes: bool | None
+    source_fingerprint: str | None = None
 
 
 def _partial_source_evidence(exc: BaseException) -> _PartialSourceEvidence | None:
@@ -415,15 +416,22 @@ def attach_partial_source_files(
     files: frozenset[Path],
     *,
     uses_includes: bool | None = None,
+    source_fingerprint: str | None = None,
 ) -> None:
     """Record on ``exc`` the config files a failed load had read before raising.
 
     Reload watchers use this set to keep covering include files that a broken
     edit referenced, so fixing them still triggers a retry reload.
+    The fingerprint, when known, identifies the complete source tree for publication.
     """
-    if uses_includes is None:
-        uses_includes = partial_source_uses_includes(exc)
-    exc._config_partial_source_evidence = _PartialSourceEvidence(files, uses_includes)  # ty: ignore[missing-attribute]
+    previous = _partial_source_evidence(exc)
+    if previous is not None:
+        if uses_includes is None:
+            uses_includes = previous.uses_includes
+        if source_fingerprint is None:
+            source_fingerprint = previous.source_fingerprint
+    evidence = _PartialSourceEvidence(files, uses_includes, source_fingerprint)
+    exc._config_partial_source_evidence = evidence  # ty: ignore[missing-attribute]
 
 
 def partial_source_files(exc: BaseException) -> frozenset[Path] | None:
@@ -436,6 +444,12 @@ def partial_source_uses_includes(exc: BaseException) -> bool | None:
     """Return include usage observed before a failed parse, if recorded."""
     evidence = _partial_source_evidence(exc)
     return evidence.uses_includes if evidence is not None else None
+
+
+def partial_source_fingerprint(exc: BaseException) -> str | None:
+    """Return the complete tree's publication fingerprint, if known despite the failure."""
+    evidence = _partial_source_evidence(exc)
+    return evidence.source_fingerprint if evidence is not None else None
 
 
 def load_yaml_config_source_with_digests(
@@ -471,7 +485,12 @@ def load_yaml_config_source_with_digests(
     if not isinstance(data, dict):
         msg = f"Configuration root in '{top.name}' must be a YAML mapping, got {type(data).__name__}"
         exc = ConfigIncludeError(msg)
-        attach_partial_source_files(exc, frozenset(files_read), uses_includes=uses_includes)
+        attach_partial_source_files(
+            exc,
+            frozenset(files_read),
+            uses_includes=uses_includes,
+            source_fingerprint=source_files_fingerprint(top, files_read),
+        )
         raise exc
     return data, files_read, uses_includes
 

@@ -868,6 +868,39 @@ class TestRawSourceWithIncludes:
         assert config_lifecycle.load_config_into_app(runtime_paths, split_app).loaded
         assert api_snapshot(split_app).generation == generation
 
+    def test_raw_recovery_rejects_stale_generation_after_an_included_list_changes(self, tmp_path: Path) -> None:
+        """Editing a fully read but invalid root updates dashboard identity without attributing a reload failure."""
+        path = tmp_path / "config.yaml"
+        root = "!include child.yaml\n"
+        path.write_text(root, encoding="utf-8")
+        child = tmp_path / "child.yaml"
+        child.write_text("- one\n", encoding="utf-8")
+        paths = constants.resolve_primary_runtime_paths(
+            config_path=path,
+            storage_path=tmp_path / "storage",
+            process_env={},
+        )
+        api_app = make_api_app(paths)
+        first = config_lifecycle.load_config_into_app(paths, api_app)
+        before = api_snapshot(api_app)
+        assert before.generation == 1
+
+        child.write_text("- two\n", encoding="utf-8")
+        second = config_lifecycle.load_config_into_app(paths, api_app)
+        after = api_snapshot(api_app)
+
+        with pytest.raises(HTTPException) as exc_info:
+            save_raw_config(request_for(api_app), "{}\n", expected_generation=before.generation)
+
+        assert exc_info.value.status_code == 409
+        assert after.generation == 2
+        assert after.source_fingerprint != before.source_fingerprint
+        assert first.failure_receipt_fingerprint is None
+        assert second.failure_receipt_fingerprint is None
+        assert path.read_text(encoding="utf-8") == root
+        assert child.read_text(encoding="utf-8") == "- two\n"
+        assert api_snapshot(api_app) is after
+
     def test_raw_replace_rejects_a_self_include(self, split_app: FastAPI) -> None:
         """Raw source including the live config file itself is a cycle at validation time."""
         top_before = api_snapshot(split_app).runtime_paths.config_path.read_text(encoding="utf-8")
