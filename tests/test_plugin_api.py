@@ -453,7 +453,7 @@ _SIGNATURES = {
     "is_human_user": "(user_id, config, runtime_paths)",
     "is_platform_administrator": "(user_id, config, runtime_paths)",
     "load_worker_target": "(data)",
-    "oauth_connect_url": "(provider, runtime_paths, *, worker_target)",
+    "oauth_connect_url": "(provider, runtime_paths, *, worker_target, include_optional_scopes)",
     "oauth_runtime_bootstrapper": "(config)",
     "open_directory_within_root": "(root, relative_path, *, create, mode)",
     "read_regular_file_within_root": "(root, relative_path, *, max_bytes, truncate)",
@@ -810,7 +810,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 50), "265d6681892858b55a69662cc54cbfdcb5dae37c96f2cb1ec83ae2a19b73b0e4")
+_PINNED_VERSION = ((1, 50), "b14292d1e1cd2fa0aa4c73191bd57fccbb10c5df2cd385e383d58843b89380f8")
 
 
 def _is_enum(obj: object) -> bool:

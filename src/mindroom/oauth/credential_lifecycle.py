@@ -568,6 +568,7 @@ async def exchange_and_store_oauth_credentials(
     *,
     token_url: str,
     expected_connection_generation: str,
+    include_optional_scopes: bool = False,
 ) -> dict[str, Any]:
     """Exchange one code at its authorization-bound token endpoint and publish the snapshot atomically."""
     return await _run_oauth_transaction(
@@ -577,6 +578,7 @@ async def exchange_and_store_oauth_credentials(
             code_verifier,
             token_url=token_url,
             expected_connection_generation=expected_connection_generation,
+            include_optional_scopes=include_optional_scopes,
         ),
     )
 
@@ -588,6 +590,7 @@ async def _exchange_and_store_oauth_credentials_transaction(
     *,
     token_url: str,
     expected_connection_generation: str,
+    include_optional_scopes: bool,
 ) -> dict[str, Any]:
     async with oauth_credential_transaction(context) as transaction:
         if (await transaction.generations()).connection_generation != expected_connection_generation:
@@ -599,6 +602,7 @@ async def _exchange_and_store_oauth_credentials_transaction(
             code_verifier,
             token_url=token_url,
             transaction=transaction,
+            include_optional_scopes=include_optional_scopes,
         )
 
 
@@ -609,6 +613,7 @@ async def _exchange_and_store_oauth_credentials_locked(
     *,
     token_url: str,
     transaction: OAuthCredentialTransaction,
+    include_optional_scopes: bool,
 ) -> dict[str, Any]:
     result = await _exchange_oauth_code(
         context.provider,
@@ -616,6 +621,7 @@ async def _exchange_and_store_oauth_credentials_locked(
         code,
         code_verifier,
         token_url=token_url,
+        include_optional_scopes=include_optional_scopes,
     )
     safe_result = await _safe_token_result(context.provider, result, context.runtime_paths)
     published = await _publish_connection_locked(transaction, context.provider, safe_result.token_data)
@@ -632,11 +638,18 @@ async def _exchange_oauth_code(
     code_verifier: str | None,
     *,
     token_url: str,
+    include_optional_scopes: bool = False,
 ) -> OAuthTokenResult:
     """Exchange one code at its authorization-bound token endpoint under the adapter re-entry guard."""
     adapter_scope = _oauth_provider_adapter_active.set(True)
     try:
-        return await provider.exchange_code(code, runtime_paths, token_url=token_url, code_verifier=code_verifier)
+        return await provider.exchange_code(
+            code,
+            runtime_paths,
+            token_url=token_url,
+            code_verifier=code_verifier,
+            include_optional_scopes=include_optional_scopes,
+        )
     finally:
         _oauth_provider_adapter_active.reset(adapter_scope)
 
@@ -1068,7 +1081,7 @@ def oauth_credentials_have_scopes(
 
 def oauth_credentials_have_required_scopes(provider: OAuthProvider, credentials: dict[str, object]) -> bool:
     """Return whether stored credentials include every provider-required scope."""
-    required_scopes = set(provider.scopes) - set(provider.optional_scopes)
+    required_scopes = set(provider.required_scopes)
     if _refresh_token_value(credentials) is not None:
         required_scopes.discard("offline_access")
     return oauth_credentials_have_scopes(credentials, required_scopes)

@@ -115,6 +115,7 @@ _GOOGLE_PROVIDERS = {
         service_scopes=("https://www.googleapis.com/auth/gmail.modify", GOOGLE_GMAIL_SETTINGS_SCOPE),
         status_capabilities=("Gmail read, send, draft, and mailbox management", "Gmail filters"),
         optional_service_scopes=((GOOGLE_GMAIL_SETTINGS_SCOPE, "Gmail filters"),),
+        provisioned_client_unverified=True,
     ),
     "google_sheets": _GoogleProviderSpec(
         display_name="Google Sheets",

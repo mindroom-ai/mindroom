@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal
 from unittest.mock import MagicMock, Mock, patch
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 from google.oauth2.credentials import Credentials as GoogleOAuthCredentials
@@ -1762,7 +1763,9 @@ def test_filter_changes_on_a_grant_without_the_settings_scope_ask_for_a_reconnec
         assert result["reason"] == "missing_write_scope"
         assert "Gmail filters" in result["error"]
         assert "grant write access" not in result["error"]
-        assert "/api/oauth/google_gmail/authorize" in result["connect_url"]
+        link = urlparse(result["connect_url"])
+        assert link.path == "/api/oauth/google_gmail/authorize"
+        assert parse_qs(link.query) == {"include_optional_scopes": ["true"]}
     _filters_resource(service).create.assert_not_called()
     _filters_resource(service).delete.assert_not_called()
 
@@ -1778,15 +1781,17 @@ def test_filter_change_refused_for_its_scope_explains_the_reconnect(
     runtime_paths: RuntimePaths,
     content: bytes,
 ) -> None:
-    """Google refusing a filter change for its scope tells the user to reconnect Gmail."""
+    """Google refusing a stale grant returns the same upgrade link as a locally detected missing scope."""
     gmail_tools, service = _filter_tools(runtime_paths)
     response = SimpleNamespace(status=403, reason="Forbidden")
     _filters_resource(service).delete.return_value.execute.side_effect = HttpError(response, content)
 
     result = json.loads(gmail_tools.gmail_filters(action="delete", filter_id="filter-1"))
 
-    assert "gmail.settings.basic" in result["error"]
-    assert "Reconnect Gmail" in result["error"]
+    assert result["oauth_connection_required"] is True
+    assert result["reason"] == "missing_write_scope"
+    assert "Gmail filters" in result["error"]
+    assert parse_qs(urlparse(result["connect_url"]).query) == {"include_optional_scopes": ["true"]}
 
 
 def test_filter_scope_error_with_supplied_credentials_does_not_suggest_reconnect(runtime_paths: RuntimePaths) -> None:
@@ -1806,6 +1811,7 @@ def test_filter_scope_error_with_supplied_credentials_does_not_suggest_reconnect
 
     assert "This Gmail credential lacks the gmail.settings.basic permission" in result["error"]
     assert "Reconnect" not in result["error"]
+    assert set(result) == {"error"}
 
 
 def test_unrelated_403_on_a_filter_change_does_not_suggest_reconnecting(runtime_paths: RuntimePaths) -> None:
@@ -1818,9 +1824,7 @@ def test_unrelated_403_on_a_filter_change_does_not_suggest_reconnecting(runtime_
 
     result = json.loads(gmail_tools.gmail_filters(action="create", query="x", archive=True))
 
-    assert "Reconnect" not in result["error"]
-    assert "gmail.settings.basic" not in result["error"]
-    assert "403" in result["error"]
+    assert result == {"error": "Gmail request failed (HTTP 403)"}
 
 
 def test_listing_filters_with_insufficient_scope_does_not_blame_the_filter_permission(

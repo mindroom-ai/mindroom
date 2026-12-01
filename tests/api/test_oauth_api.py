@@ -15,13 +15,13 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlparse
 
 import httpx2
 import pytest
+from authlib.integrations import httpx_client as authlib_httpx_client
 from fastapi import FastAPI, HTTPException
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
@@ -32,6 +32,7 @@ from mindroom import constants
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.api import auth, main
 from mindroom.api import oauth as oauth_api
+from mindroom.api.credentials_oauth_flows import _PendingOAuthState
 from mindroom.api.credentials_target import RequestCredentialsTarget
 from mindroom.api.oauth import router as oauth_router
 from mindroom.config.main import Config
@@ -4342,6 +4343,77 @@ def test_dashboard_private_oauth_rejects_unbound_standalone_requester(tmp_path: 
 
 
 @pytest.mark.parametrize(
+    ("entrypoint", "upgrade", "explicit_grant"),
+    [("connect", False, False), ("connect", True, False), ("authorize", True, True), ("signed", True, False)],
+)
+def test_gmail_authorization_and_callback_keep_optional_scopes_opt_in(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entrypoint: str,
+    upgrade: bool,
+    explicit_grant: bool,
+) -> None:
+    """Both entry points bind the requested scopes to the callback; an explicit grant always wins."""
+    paths = _runtime_paths(tmp_path, {constants.OWNER_MATRIX_USER_ID_ENV: "@alice:example.org"})
+    payload = _config_payload()
+    payload["agents"]["general"]["tools"] = ["gmail"]
+    app = _make_test_app(paths, payload)
+    provider = google_oauth_provider("google_gmail")
+    required_scopes = [scope for scope in provider.scopes if scope != GOOGLE_GMAIL_SETTINGS_SCOPE]
+    requested_scopes = list(provider.scopes) if upgrade else required_scopes
+    get_runtime_credentials_manager(paths).save_credentials(
+        "google_gmail_oauth_client",
+        {"client_id": "client-id", "client_secret": "client-secret"},
+    )
+    token_body = {"access_token": "access-token", "id_token": "verified-id-token"}
+    if explicit_grant:
+        token_body["scope"] = " ".join(required_scopes)
+    real_client = authlib_httpx_client.AsyncOAuth2Client
+    transport = httpx2.MockTransport(lambda _request: httpx2.Response(200, json=token_body))
+    monkeypatch.setattr(
+        authlib_httpx_client,
+        "AsyncOAuth2Client",
+        lambda **kwargs: real_client(transport=transport, **kwargs),
+    )
+    monkeypatch.setattr("google.oauth2.id_token.verify_oauth2_token", lambda *_args: {})
+
+    with TestClient(app) as client:
+        login_with_api_key(client)
+        if entrypoint == "connect":
+            query = {"agent_name": "general", **({"include_optional_scopes": "true"} if upgrade else {})}
+            response = client.post("/api/oauth/google_gmail/connect", params=query)
+            assert response.status_code == 200, response.text
+            auth_url = response.json()["auth_url"]
+        else:
+            target = _oauth_credential_context(provider, paths).worker_target if entrypoint == "signed" else None
+            url = urlparse(
+                oauth_service.oauth_connect_url(provider, paths, worker_target=target, include_optional_scopes=True),
+            )
+            query = parse_qs(url.query)
+            assert query["include_optional_scopes"] == ["true"]
+            if entrypoint == "signed":
+                assert query["connect_token"]
+                tampered = client.get(url.path, params={**query, "include_optional_scopes": "false"})
+                assert tampered.status_code == 400
+            else:
+                query["agent_name"] = ["general"]
+            response = client.get(url.path, params=query, follow_redirects=False)
+            assert response.status_code == 307, response.text
+            auth_url = response.headers["location"]
+        assert parse_qs(urlparse(auth_url).query)["scope"] == [" ".join(requested_scopes)]
+        response = client.get(
+            "/api/oauth/google_gmail/callback",
+            params={"code": "test-code", "state": _state_from_auth_url(auth_url)},
+            follow_redirects=False,
+        )
+
+    assert response.status_code == (200 if entrypoint == "signed" else 307), response.text
+    stored = _stored_oauth_credentials(provider, paths)
+    assert stored is not None
+    assert stored["scopes"] == (required_scopes if explicit_grant else requested_scopes)
+
+
+@pytest.mark.parametrize(
     ("missing_scope", "expected_status"),
     [("https://www.googleapis.com/auth/gmail.modify", 400), (GOOGLE_GMAIL_SETTINGS_SCOPE, 307)],
     ids=["required-mailbox-scope", "optional-filter-scope"],
@@ -4576,7 +4648,7 @@ async def test_callback_saves_exchanged_credentials_before_propagating_cancellat
         agent_name=None,
         execution_identity=None,
     )
-    pending = SimpleNamespace(
+    pending = _PendingOAuthState(
         browser_user_required=True,
         agent_name=None,
         execution_scope_override_provided=False,
@@ -4584,8 +4656,6 @@ async def test_callback_saves_exchanged_credentials_before_propagating_cancellat
         payload=await oauth_api._credential_context_binding_payload(oauth_api._credential_context(provider, target)),
         code_verifier=None,
         token_url=provider.token_url,
-        credential_service=None,
-        group_members=(),
     )
 
     async def allow_request(_request: StarletteRequest, _authorization: str | None) -> None:
@@ -4658,7 +4728,7 @@ async def test_callback_finishes_target_verification_after_state_consumption_bef
         agent_name=None,
         execution_identity=None,
     )
-    pending = SimpleNamespace(
+    pending = _PendingOAuthState(
         browser_user_required=True,
         agent_name=None,
         execution_scope_override_provided=False,
@@ -4666,8 +4736,6 @@ async def test_callback_finishes_target_verification_after_state_consumption_bef
         payload={"connection_generation": "generation-1"},
         code_verifier=None,
         token_url=provider.token_url,
-        credential_service=None,
-        group_members=(),
     )
     verification_started = asyncio.Event()
     release_verification = asyncio.Event()
@@ -7252,7 +7320,8 @@ def test_oauth_routes_never_take_another_credential_service() -> None:
     routes = {route.path: route for route in main.app.routes if isinstance(route, APIRoute)}
     for action in ("connect", "disconnect", "status"):
         route = routes[f"/api/oauth/{{provider_id}}/{action}"]
-        assert {param.name for param in route.dependant.query_params} == {"agent_name"}
+        allowed = {"agent_name", "include_optional_scopes"} if action == "connect" else {"agent_name"}
+        assert {param.name for param in route.dependant.query_params} == allowed
 
 
 @pytest.mark.parametrize(

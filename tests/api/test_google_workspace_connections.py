@@ -17,6 +17,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.api import main
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.oauth import reset as oauth_reset
+from mindroom.oauth.google import GOOGLE_GMAIL_SETTINGS_SCOPE
 from mindroom.oauth.registry import oauth_provider_registry
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.api.conftest import (
@@ -187,6 +188,22 @@ def test_connections_catalog_shows_both_google_workspace_service_sets(workspace_
         tool = tools[service["tools"][0]]
         assert tool["provider"] == provider
         assert tool["display_name"] == service["display_name"]
+
+
+@pytest.mark.parametrize("group", ["google", "google_secondary"])
+def test_connect_all_requests_only_required_scopes(workspace_portal: dict[str, Any], group: str) -> None:
+    """Built-in Gmail stays separate; a custom Workspace includes only the Gmail mailbox scope."""
+    response = workspace_portal["client"].post(
+        f"/api/connections/agents/personal/consent-groups/{group}/connect",
+        headers=workspace_portal["headers"]["alice"],
+        json={},
+    )
+    assert response.status_code == 200, response.text
+    query = parse_qs(urlparse(response.json()["auth_url"]).query)
+    scopes = query["scope"][0].split()
+    assert "https://www.googleapis.com/auth/calendar.events" in scopes
+    assert ("https://www.googleapis.com/auth/gmail.modify" in scopes) == (group != "google")
+    assert GOOGLE_GMAIL_SETTINGS_SCOPE not in scopes
 
 
 @pytest.mark.parametrize(

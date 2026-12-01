@@ -191,31 +191,33 @@ def test_each_google_provider_declares_its_service_on_the_shared_google_contract
 
 
 def test_builtin_google_workspace_providers_join_the_google_consent_group() -> None:
-    """Google Cloud keeps its own sign-in, as the provisioned client is not verified for its scope."""
+    """Providers whose scopes are unverified on the provisioned client keep their own sign-ins."""
     groups = {p.id: p.consent_group for p in google_oauth_providers()}
     assert groups.pop("google_cloud") is None
+    assert groups.pop("google_gmail") is None
     assert set(groups.values()) == {OAuthConsentGroup("google", "Google")}
 
 
-def test_consent_group_provider_asks_for_every_member_scope_once() -> None:
-    """One sign-in asks for every member's scopes, without repeating a shared scope."""
-    gmail, calendar = google_oauth_provider("google_gmail"), google_oauth_provider("google_calendar")
+def test_consent_group_provider_asks_for_each_required_scope_once() -> None:
+    """The lead drops its optional scope and does not repeat scopes shared by the members."""
+    calendar = google_oauth_provider("google_calendar")
+    gmail = replace(google_oauth_provider("google_gmail"), consent_group=calendar.consent_group)
     lead = oauth_consent_group_provider((gmail, calendar))
     assert lead.id == "google_gmail"
-    assert lead.scopes == (*gmail.scopes, *[s for s in calendar.scopes if s not in gmail.scopes])
-    assert len(lead.scopes) == len(set(lead.scopes))
+    assert lead.scopes == (*gmail.required_scopes, *[s for s in calendar.scopes if s not in gmail.scopes])
+    assert not lead.optional_scopes
 
 
 def test_consent_group_provider_refuses_mixed_groups() -> None:
     """A lead provider is built only from a non-empty list of members in one consent group."""
-    gmail = google_oauth_provider("google_gmail")
-    other = replace(gmail, id="other", consent_group=OAuthConsentGroup("other", "Other"))
+    calendar = google_oauth_provider("google_calendar")
+    other = replace(calendar, id="other", consent_group=OAuthConsentGroup("other", "Other"))
     with pytest.raises(OAuthProviderError):
-        oauth_consent_group_provider((gmail, other))
+        oauth_consent_group_provider((calendar, other))
     with pytest.raises(OAuthProviderError):
         oauth_consent_group_provider(())
     with pytest.raises(OAuthProviderError):
-        oauth_consent_group_provider((gmail, replace(gmail, id="ungrouped", consent_group=None)))
+        oauth_consent_group_provider((calendar, google_oauth_provider("google_gmail")))
 
 
 @pytest.mark.parametrize(
@@ -969,7 +971,7 @@ def test_build_oauth_reconnect_instruction_omits_expiry_for_dashboard_link() -> 
 
 
 def test_gmail_grants_without_the_filter_scope_stay_usable() -> None:
-    """Gmail requests the filter scope but does not require it, so grants from before filters stay connected."""
+    """A Gmail grant stays connected without the optional filter scope."""
     provider = google_oauth_provider("google_gmail")
 
     assert provider.optional_scopes == {"https://www.googleapis.com/auth/gmail.settings.basic": "Gmail filters"}

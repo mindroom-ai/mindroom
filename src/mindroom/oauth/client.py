@@ -621,11 +621,16 @@ class ScopedOAuthClientMixin:
             for scope, capability in self._oauth_provider.optional_scopes.items()
             if not oauth_credentials_have_scopes(token_data, (scope,))
         )
+        return self._scope_upgrade_result(missing_capabilities)
+
+    def _scope_upgrade_result(self, missing_capabilities: tuple[str, ...]) -> str:
+        """Build the reconnect prompt for a known missing write capability."""
         return self._structured_auth_failure(
             oauth_connection_required(
                 self._oauth_credential_context(),
                 reason=OAUTH_MISSING_WRITE_SCOPE_REASON,
                 missing_capabilities=missing_capabilities,
+                include_optional_scopes=bool(missing_capabilities),
             ),
         )
 

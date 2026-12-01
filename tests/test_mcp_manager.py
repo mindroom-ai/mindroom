@@ -500,6 +500,7 @@ class _FakeMcpOAuthProvider:
     display_name = "Demo MCP"
     credential_service = "mcp_demo_oauth"
     scopes: tuple[str, ...] = ()
+    required_scopes = scopes
     optional_scopes: Mapping[str, str] = MappingProxyType({})
     claim_validator = None
     requester_scoped_credentials = True

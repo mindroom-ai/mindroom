@@ -110,6 +110,7 @@ class _FakeOAuthProvider:
     credential_service = "demo_oauth"
     requester_scoped_credentials = False
     scopes: tuple[str, ...] = ()
+    required_scopes = scopes
     optional_scopes: Mapping[str, str] = MappingProxyType({})
     claim_validator = None
     token_url = "https://oauth.example.test/token"  # noqa: S105
@@ -145,8 +146,10 @@ class _FakeOAuthProvider:
         *,
         token_url: str,
         code_verifier: str | None = None,
+        include_optional_scopes: bool = False,
     ) -> OAuthTokenResult:
         assert code_verifier is None
+        assert not include_optional_scopes
         assert token_url == self.token_url
         return OAuthTokenResult(
             token_data={

@@ -312,6 +312,7 @@ async def _issue_authorization_url(
     agent_name: str | None,
     connect_target: OAuthConnectTarget | None = None,
     credential_service: str | None = None,
+    include_optional_scopes: bool = False,
 ) -> OAuthConnectResponse:
     conversation_context = None
     if connect_target is not None:
@@ -338,6 +339,7 @@ async def _issue_authorization_url(
             payload=payload,
             browser_user_required=connect_target is None or connect_target.binding.worker_scope != "shared",
             credential_service=credential_service,
+            include_optional_scopes=include_optional_scopes,
         )
 
 
@@ -398,6 +400,7 @@ async def _authorization_response(
     browser_user_required: bool = True,
     credential_service: str | None = None,
     group_members: Sequence[Mapping[str, str]] = (),
+    include_optional_scopes: bool = False,
 ) -> OAuthConnectResponse:
     """Issue the pending state of one authorization request and return the provider URL that carries it."""
     endpoints = await provider.runtime_endpoints(runtime_paths)
@@ -414,12 +417,14 @@ async def _authorization_response(
         opener_origin=_validated_opener_origin(request.headers.get("origin"), provider, runtime_paths),
         credential_service=credential_service,
         group_members=group_members,
+        include_optional_scopes=include_optional_scopes,
     )
     auth_url = await provider.authorization_uri_async(
         runtime_paths,
         endpoints,
         state=state,
         code_verifier=code_verifier,
+        include_optional_scopes=include_optional_scopes,
     )
     completion_origin = _oauth_success_origin(provider, runtime_paths)
     return OAuthConnectResponse(provider=provider.id, auth_url=auth_url, completion_origin=completion_origin)
@@ -884,9 +889,15 @@ async def connect(
     request: Request,
     _user: Annotated[AuthUser, Depends(verify_user)],
     agent_name: str | None = None,
+    include_optional_scopes: bool = False,
 ) -> OAuthConnectResponse:
     """Start a provider OAuth flow and return the external authorization URL."""
-    return await start_connect(request, provider_id, agent_name=agent_name)
+    return await start_connect(
+        request,
+        provider_id,
+        agent_name=agent_name,
+        include_optional_scopes=include_optional_scopes,
+    )
 
 
 async def start_connect(
@@ -895,6 +906,7 @@ async def start_connect(
     *,
     agent_name: str | None,
     credential_service: str | None = None,
+    include_optional_scopes: bool = False,
 ) -> OAuthConnectResponse:
     """Start the flow of the provider's connection for an authorized request, bound to its login.
 
@@ -907,6 +919,7 @@ async def start_connect(
         runtime_paths,
         agent_name=agent_name,
         credential_service=credential_service,
+        include_optional_scopes=include_optional_scopes,
     )
 
 
@@ -918,7 +931,7 @@ async def start_group_connect(
 ) -> OAuthConnectResponse:
     """Start one sign-in for consent group members of an authorized request, bound to its login.
 
-    The first member leads the request for every member's scopes, and its callback stores the account for each member.
+    The first member leads the request for every member's required scopes, and its callback stores the account for each member.
     """
     lead = oauth_consent_group_provider(members)
     runtime_paths = config_lifecycle.bind_current_request_snapshot(request).runtime_paths
@@ -941,6 +954,7 @@ async def authorize(
     request: Request,
     agent_name: str | None = None,
     connect_token: str | None = None,
+    include_optional_scopes: bool = False,
 ) -> Response:
     """Start a provider OAuth flow from a browser-openable MindRoom URL.
 
@@ -948,7 +962,13 @@ async def authorize(
     with the same status as the JSON error would have had.
     """
     try:
-        return await _authorize(provider_id, request, agent_name=agent_name, connect_token=connect_token)
+        return await _authorize(
+            provider_id,
+            request,
+            agent_name=agent_name,
+            connect_token=connect_token,
+            include_optional_scopes=include_optional_scopes,
+        )
     except HTTPException as exc:
         return _oauth_flow_error_response(exc, notice=_opener_notice(request, provider_id))
 
@@ -959,6 +979,7 @@ async def _authorize(
     *,
     agent_name: str | None,
     connect_token: str | None,
+    include_optional_scopes: bool = False,
 ) -> Response:
     provider, runtime_paths = _load_provider(request, provider_id)
     connect_target = None
@@ -967,6 +988,8 @@ async def _authorize(
             connect_target = lookup_oauth_connect_token(provider, runtime_paths, connect_token)
         except OAuthProviderError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if include_optional_scopes != connect_target.include_optional_scopes:
+            raise HTTPException(status_code=400, detail="OAuth link scope selection does not match this request")
     if connect_target is None or connect_target.binding.worker_scope != "shared":
         login_redirect = await _require_oauth_browser_user(request, link=connect_target is not None)
         if login_redirect is not None:
@@ -977,6 +1000,7 @@ async def _authorize(
         runtime_paths,
         agent_name=agent_name,
         connect_target=connect_target,
+        include_optional_scopes=include_optional_scopes,
     )
     if connect_token and connect_target is not None:
         try:
@@ -1260,6 +1284,7 @@ async def _store_callback_credentials(
             pending.code_verifier,
             token_url=token_url,
             expected_connection_generation=_pending_connection_generation(pending.payload),
+            include_optional_scopes=pending.include_optional_scopes,
         )
 
     await run_coroutine_until_complete(verify_and_store())

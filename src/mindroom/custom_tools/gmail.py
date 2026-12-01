@@ -364,21 +364,6 @@ def _filter_view(gmail_filter: dict[str, Any], label_names: dict[str, str]) -> d
     return {"id": gmail_filter.get("id"), "criteria": gmail_filter.get("criteria", {}), "action": action}
 
 
-def _filter_change_error(operation: str, exc: HttpError, *, managed_oauth: bool) -> str:
-    """Explain a refused filter change, naming the filter permission only when Google says the token lacks it."""
-    details = exc.error_details if isinstance(exc.error_details, list) else []
-    lacks_scope = exc.resp.status == 403 and any(
-        isinstance(detail, dict) and detail.get("reason") in _SCOPE_ERROR_REASONS for detail in details
-    )
-    guidance = None
-    if lacks_scope:
-        credential = "connection" if managed_oauth else "credential"
-        guidance = f"This Gmail {credential} lacks the gmail.settings.basic permission that filter changes need"
-        if managed_oauth:
-            guidance += ". Reconnect Gmail to grant it, then retry"
-    return google_http_error_result("Gmail", operation, exc, guidance=guidance)
-
-
 def _validate_gmail_scopes(
     registered_names: Collection[str],
     *,
@@ -1089,6 +1074,18 @@ class GmailTools(GoogleApiToolkit):
             return google_http_error_result("Gmail", "list_filters", exc)
         return json.dumps({"filters": [_filter_view(gmail_filter, label_names) for gmail_filter in filters]})
 
+    def _filter_change_error(self, operation: str, exc: HttpError) -> str:
+        """Offer an upgrade only when Google rejects the filter write for insufficient scope."""
+        details = exc.error_details if isinstance(exc.error_details, list) else []
+        guidance = None
+        if exc.resp.status == 403 and any(
+            isinstance(detail, dict) and detail.get("reason") in _SCOPE_ERROR_REASONS for detail in details
+        ):
+            if self._provided_credentials is None and not self._should_fallback_to_original_auth():
+                return self._scope_upgrade_result((self._oauth_provider.optional_scopes[GOOGLE_GMAIL_SETTINGS_SCOPE],))
+            guidance = "This Gmail credential lacks the gmail.settings.basic permission that filter changes need"
+        return google_http_error_result("Gmail", operation, exc, guidance=guidance)
+
     def _create_filter(self, criteria: dict[str, object], label_name: str, add: list[str], remove: list[str]) -> str:
         if label_name and not self._can_read_filter_labels():
             return json.dumps({"error": "A Gmail label-read scope is required to use a named label in a filter."})
@@ -1132,11 +1129,7 @@ class GmailTools(GoogleApiToolkit):
                 .execute()
             )
         except HttpError as exc:
-            return _filter_change_error(
-                "create_filter",
-                exc,
-                managed_oauth=self._provided_credentials is None and not self._should_fallback_to_original_auth(),
-            )
+            return self._filter_change_error("create_filter", exc)
         return json.dumps(_filter_view(created, label_names))
 
     def _delete_filter(self, filter_id: str) -> str:
@@ -1144,11 +1137,7 @@ class GmailTools(GoogleApiToolkit):
         try:
             service.users().settings().filters().delete(userId="me", id=filter_id).execute()
         except HttpError as exc:
-            return _filter_change_error(
-                "delete_filter",
-                exc,
-                managed_oauth=self._provided_credentials is None and not self._should_fallback_to_original_auth(),
-            )
+            return self._filter_change_error("delete_filter", exc)
         return json.dumps({"deleted": filter_id})
 
     def _remove_label(self, query: str, label_name: str, count: int) -> str:

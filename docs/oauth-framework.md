@@ -167,7 +167,10 @@ These rules apply to built-in providers and to providers that plugins register (
   Saving a confidential client may omit `client_secret` only when `client_id` is unchanged, so changing its `client_id` requires the matching new secret.
 - Client config services cannot be copied through the generic copy route.
 - Automatic discovery with `oauth_runtime_bootstrapper()` can register a client dynamically, or use a client ID metadata document for a public client as described in [OAuth Client Registration](mcp.md#oauth-client-registration), only when the provider declares a provider-specific `client_config_services` entry to store it in.
-- `optional_scopes` (mapping of scope to capability name, default `{}`) lists requested scopes a stored grant may lack and stay connected; `/status` lists the capabilities such a grant lacks under `reconnect_to_enable`.
+- `optional_scopes` (mapping of scope to capability name, default `{}`) lists scopes that are skipped by default and not required to stay connected.
+  A single-provider `POST /api/oauth/{provider_id}/connect` or `GET /api/oauth/{provider_id}/authorize` with `include_optional_scopes=true` requests those scopes too; **Connect all** requests only required scopes.
+  For example, Gmail uses `gmail.modify` for mail and listing filters, and the `gmail_filters` reconnect link requests `gmail.settings.basic` to enable filter changes.
+  `/status` lists missing optional capabilities under `reconnect_to_enable`.
 - `requester_scoped_credentials=True` always stores the provider's tokens in the requester's `user` scope.
 - `pkce_code_challenge_method="S256"` enables PKCE; a custom `token_exchanger` receives `(provider, code, client_config, runtime_paths, code_verifier)` so it can send the verifier.
 - `allowed_email_domains`, `allowed_hosted_domains`, and a custom `claim_validator` restrict which accounts may connect.
@@ -175,7 +178,7 @@ These rules apply to built-in providers and to providers that plugins register (
 - `account_claims_reader` (callable, default `None`) takes the token data of a finished code exchange and returns verified account claims, such as `{"login": "octo"}`, for a provider whose token response names no account.
   It runs once per connection, never on refresh, and the callback waits for it, so it should answer within a few seconds; if it raises or returns `{}`, the account still connects, without a label.
   The Connections pages label the account with the claim `email`, else `login`.
-- `consent_group` (`OAuthConsentGroup(key, display_name)`, default `None`) lets services that share one OAuth app connect together from the Connections portal with one sign-in, and should be set only when the provider's refresh tokens stay valid after use and none of its scopes can make the provider refuse or block a combined sign-in.
+- `consent_group` (`OAuthConsentGroup(key, display_name)`, default `None`) lets services that share one OAuth app connect together from the Connections portal with one sign-in, and should be set only when the provider's refresh tokens stay valid after use and none of its required scopes can make the provider refuse or block a combined sign-in.
   Providers with the same `key`, which uses only letters, numbers, colon, underscore, and hyphen, form one group, and `display_name` names it on the portal's **Connect all** button.
 
 ### Troubleshooting OAuth Connections

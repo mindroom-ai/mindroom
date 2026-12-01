@@ -51,7 +51,9 @@ Its functions are grouped by risk boundary:
 - `gmail_manage(action, ...)`: `mark_read`, `mark_unread`, `star`, `unstar`, `apply_label`, `remove_label`, and `delete_custom_label`.
 - `gmail_filters(action, ...)`: `create` and `delete` filters, which act on all future incoming mail, so each call asks for confirmation even when the approval rules would allow it, unless the requester has an active [`!auto_approve`](../tool-approval.md#auto-approve-everything) window.
   A filter matches sender, recipient, subject, a Gmail search query, or attachments, and can add a label (creating it if needed), skip the inbox, mark as read, star, or set importance; it cannot forward.
-  Filter changes need the `gmail.settings.basic` scope: an existing Gmail connection without it must reconnect once, and a [service account](../deployment/google-services-oauth.md#service-account) does not offer `gmail_filters`.
+  Initial Gmail sign-in and **Connect all** where Gmail is grouped request `gmail.modify` for Gmail, which covers mail and `list_filters`.
+  Filter changes need the optional `gmail.settings.basic` scope; open the upgrade link from `gmail_filters` to grant it, then retry.
+  A [service account](../deployment/google-services-oauth.md#service-account) does not offer `gmail_filters`.
 
 Archiving, trashing, and sending existing drafts are not available.
 
