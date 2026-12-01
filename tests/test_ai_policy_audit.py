@@ -12,14 +12,23 @@ import yaml
 from structlog.testing import capture_logs
 from typer.testing import CliRunner
 
+from mindroom.ai_policy import AIPolicyError
 from mindroom.ai_policy_audit import audit_ai_policy
+from mindroom.call_transcripts.notes import _notes_model
 from mindroom.cli import config as config_cli
 from mindroom.cli.main import app
+from mindroom.config import judgment_resolution as judgments
 from mindroom.config.ai_policy import AI_PURPOSES, AIPolicyConfig
 from mindroom.config.calls import RealtimeCallProfile
+from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.main import Config
+from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.credentials.manager import CredentialsManager
 from mindroom.embeddings.embedder_health import embedder_in_use
+from mindroom.knowledge.file_memory_knowledge import resolve_agent_file_memory_knowledge
+from mindroom.knowledge.utils import _agent_knowledge_base_ids, resolve_agent_knowledge_access
+from mindroom.llm.provider import ModelRequest
+from mindroom.matrix_rtc.call_backends import resolve_voice_backend
 from mindroom.orchestration.config_warnings import warn_about_config_risks
 from mindroom.providers import registry
 from mindroom.reactive_triggers.models import (
@@ -29,7 +38,20 @@ from mindroom.reactive_triggers.models import (
     TriggerTargetSpec,
 )
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
+from mindroom.skill_learning.capture import CapturedRequest
+from mindroom.skill_learning.reviewer import _replay_model_name
 from mindroom.tool_system import plugins
+from mindroom.tool_system.declarations import _BUILTIN_AI_SERVICE_TOOLS, is_ai_service_tool
+from mindroom.tool_system.registry import builtin_tool_registry
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.turn_model import (
+    ModelScope,
+    TurnBudget,
+    resolve_inherited_model,
+    resolve_team_turn_models,
+    resolve_turn_model,
+)
+from mindroom.voice.handler import require_voice_message_stt_allowed, resolve_stt_connection
 from tests.conftest import test_runtime_paths
 
 if TYPE_CHECKING:
@@ -37,6 +59,7 @@ if TYPE_CHECKING:
     from typing import Any
 
     from mindroom.ai_policy_audit import AIPolicyAuditReport
+    from mindroom.constants import RuntimePaths
 
 
 @pytest.fixture
@@ -422,30 +445,6 @@ def test_strict_counts_only_active_reranker_consumers(
     report = _strict_report(_write_config(tmp_path, source), exit_code=int(active))
     rows = [row["verdict"] for row in report["entries"] if row["site"] == "reranker"]
     assert rows == (["BLOCK"] if active else [])
-
-
-@pytest.mark.parametrize("has_judge", [False, True])
-def test_audit_classifies_the_reply_model_as_a_participation_judgment_destination(
-    tmp_path: Path,
-    has_judge: bool,
-) -> None:
-    """A standalone reply-model check is primary; an external judge's optional fallback is not."""
-    source = _audit_source()
-    source["ai_policy"]["purposes"] = {"judgment": ["judge"]}
-    source["agents"]["mind"]["participation"] = {}
-    source["judgments"] = {"default": {"provider": "typesafe", "tags": ["judge"]}} if has_judge else {}
-
-    report = _strict_report(_write_config(tmp_path, source), exit_code=int(not has_judge))
-
-    [reply, *other] = [
-        row
-        for row in report["entries"]
-        if row["site"].startswith("agents.mind.participation") and row["destination"] == "models.default"
-    ]
-    assert not other
-    assert reply["purpose"] == "judgment"
-    assert reply["verdict"] == ("EXCLUDED" if has_judge else "BLOCK")
-    assert reply["fallback_of"] == ("agents.mind.participation" if has_judge else None)
 
 
 @pytest.mark.parametrize("has_judge", [False, True])
@@ -929,6 +928,18 @@ def test_audit_counts_possible_plugin_and_avatar_tags(has_plugin: bool) -> None:
     ]
 
 
+def _triage_record(judgment: str, room: str = "!test:example.org") -> ReactiveTriggerRecord:
+    return ReactiveTriggerRecord(
+        trigger_id="watch",
+        owner_user_id="@test:example.org",
+        created_at=1,
+        updated_at=1,
+        source=RoomMessageSourceSpec(room_id=room),
+        target=TriggerTargetSpec(agent="mind", room_id=room, prompt="Check the watch"),
+        triage=TriageSpec(instructions="Check the condition", judgment=judgment),
+    )
+
+
 def test_strict_only_counts_judgments_used_by_persisted_active_triage(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -952,18 +963,7 @@ def test_strict_only_counts_judgments_used_by_persisted_active_triage(
     assert not any("matching no configured destination" in text for _, text in before_report["findings"])
     assert not paths.control_state_root.exists()
 
-    store = ReactiveTriggerStore(paths)
-    room = "!test:example.org"
-    rule = ReactiveTriggerRecord(
-        trigger_id="watch",
-        owner_user_id="@test:example.org",
-        created_at=1,
-        updated_at=1,
-        source=RoomMessageSourceSpec(room_id=room),
-        target=TriggerTargetSpec(agent="mind", room_id=room, prompt="Check the watch"),
-        triage=TriageSpec(instructions="Check the condition", judgment="cheap"),
-    )
-    store.create_trigger(rule)
+    ReactiveTriggerStore(paths).create_trigger(_triage_record("cheap"))
     blocked = [e for e in _strict_report(path, exit_code=1)["entries"] if e["verdict"] == "BLOCK"]
     assert [(e["site"], e["purpose"], e["provider"]) for e in blocked] == [
         ("reactive_triggers.watch.triage", "judgment", "typesafe"),
@@ -987,18 +987,7 @@ def test_offline_audit_warns_about_dotenv_path_and_accepts_explicit_state_path(
     (tmp_path / ".env").write_text("MINDROOM_CONTROL_STATE_PATH=custom-state\n", encoding="utf-8")
     state_path = tmp_path / "custom-state"
     paths = replace(test_runtime_paths(tmp_path), control_state_root=state_path)
-    room = "!test:example.org"
-    ReactiveTriggerStore(paths).create_trigger(
-        ReactiveTriggerRecord(
-            trigger_id="watch",
-            owner_user_id="@test:example.org",
-            created_at=1,
-            updated_at=1,
-            source=RoomMessageSourceSpec(room_id=room),
-            target=TriggerTargetSpec(agent="mind", room_id=room, prompt="Check the watch"),
-            triage=TriageSpec(instructions="Check the condition", judgment="cheap"),
-        ),
-    )
+    ReactiveTriggerStore(paths).create_trigger(_triage_record("cheap"))
     source = _audit_source() | {"judgments": {"cheap": {"provider": "typesafe", "tags": ["local"]}}}
     path = _write_config(tmp_path, source)
     runner = CliRunner()
@@ -1022,3 +1011,253 @@ def test_offline_audit_warns_about_dotenv_path_and_accepts_explicit_state_path(
     site = "reactive_triggers.watch.triage"
     assert site not in _primary_by_site(implicit_report)
     assert _primary_by_site(explicit_report)[site]["verdict"] == "ALLOW"
+
+
+_WORK = "!work:example.org"
+_ALICE = "@alice:example.org"
+_BUDGET = TurnBudget(monitor=None, requester_id=_ALICE, log_fallback=False)
+_IDENTITY = ToolExecutionIdentity("matrix", "mind", _ALICE, _WORK, None, None, None)
+
+
+def _parity_source() -> dict[str, Any]:
+    return {
+        "ai_policy": {"default": ["trusted"]},
+        "models": {
+            name: {"provider": "ollama", "id": name, "tags": ["trusted"], "pricing": {"input": 1.0, "output": 1.0}}
+            for name in ("default", "room", "budget", "cheap", "team")
+        },
+        "agents": {"mind": {"display_name": "Mind", "rooms": [_WORK], "cheap_model": "cheap", "cold_cache": {}}},
+        "room_models": {_WORK: "room"},
+        "budgets": {"monthly_limit_usd": 0.0, "fallback_model": "budget"},
+        "memory": "none",
+    }
+
+
+def _reply_models(config: Config, paths: RuntimePaths) -> tuple[str, str, str, str]:
+    cold = judgments.cold_cache(config, "mind")
+    assert cold is not None
+    room = ModelScope(entity="mind", room_id=_WORK)
+    return (
+        resolve_turn_model(config, paths, ModelScope(entity="mind"), None).model_name,
+        resolve_turn_model(config, paths, room, None).model_name,
+        resolve_turn_model(config, paths, room, _BUDGET).model_name,
+        resolve_turn_model(config, paths, replace(room, planned=cold[1]), None).model_name,
+    )
+
+
+def test_parity_model_selection_resolvers(tmp_path: Path) -> None:
+    """Every selectable authored chat model has an offline destination at its owning site."""
+    source = _parity_source()
+    source["agents"]["buddy"] = {"display_name": "Buddy"}
+    source["teams"] = {"help": {"display_name": "Help", "role": "Help", "agents": ["mind", "buddy"], "model": "team"}}
+    config, paths = Config.model_validate(source), test_runtime_paths(tmp_path)
+    default, room, budget, cheap = _reply_models(config, paths)
+    assert (default, room, budget, cheap) == ("default", "room", "budget", "cheap")
+    assert resolve_inherited_model(config, paths, "mind", _WORK) == (room, "room_config")
+    team, members = ModelScope(entity="help"), ("mind", "buddy")
+    normal = resolve_team_turn_models(config, paths, team, members, None)
+    capped = resolve_team_turn_models(config, paths, team, members, _BUDGET)
+    assert (normal.team_model_name, normal.member_model_names) == ("team", dict.fromkeys(members, default))
+    assert (capped.team_model_name, capped.member_model_names) == (budget, dict.fromkeys(members, budget))
+    rows = _primary_by_site(audit_ai_policy(config))
+    for site, name in {
+        **{f"agents.{name}": model for name, model in normal.member_model_names.items()},
+        "agents.mind.cheap_model": cheap,
+        f"room_models.{_WORK}": room,
+        "budgets.fallback_model": budget,
+        "teams.help": normal.team_model_name,
+    }.items():
+        assert (rows[site]["purpose"], rows[site]["destination"]) == ("chat", f"models.{name}")
+
+
+@pytest.mark.parametrize("has_judge", [False, True])
+def test_parity_participation_fallback(tmp_path: Path, has_judge: bool) -> None:
+    """The separate judgment is primary; all planned reply-model alternatives retain fallback attribution."""
+    source = _parity_source()
+    source["agents"]["mind"]["participation"] = {}
+    source["ai_policy"]["purposes"] = {"judgment": ["judge"]}
+    if has_judge:
+        source["judgments"] = {"default": {"provider": "typesafe", "tags": ["judge"]}}
+    config = Config.model_validate(source)
+    settings = judgments.participation(config, "mind")
+    assert settings is not None
+    judge = judgments.participation_judgment(config, settings)
+    assert (judge is not None) is has_judge
+    site = "agents.mind.participation"
+    fallback_of = site if has_judge else None
+    reply = f"{site}.reply_model" if has_judge else site
+    expected = {
+        (f"{reply}{suffix}", "judgment", f"models.{name}", fallback_of, "EXCLUDED" if has_judge else "BLOCK")
+        for suffix, name in zip(
+            ("", f".room_models.{_WORK}", ".budgets.fallback_model", ".cheap_model"),
+            _reply_models(config, test_runtime_paths(tmp_path)),
+            strict=True,
+        )
+    }
+    if judge is not None:
+        expected.add((site, "judgment", judge.provider, None, "ALLOW"))
+    rows = audit_ai_policy(config)["entries"]
+    assert {
+        (r["site"], r["purpose"], r["destination"], r["fallback_of"], r["verdict"])
+        for r in rows
+        if r["site"].startswith(site)
+    } == expected
+
+
+@pytest.mark.parametrize("review_model", [None, "team"])
+def test_parity_skill_learning_review_fallback(tmp_path: Path, review_model: str | None) -> None:
+    """Replay inherits a live or captured turn's route only if review has no pinned model."""
+    source = _parity_source()
+    source["agents"]["mind"]["skill_learning"] = {"enabled": True, "model": review_model}
+    config, paths = Config.model_validate(source), test_runtime_paths(tmp_path)
+    default, room, budget, cheap = _reply_models(config, paths)
+    resolved = [_replay_model_name(config, paths, "mind", context, None) for context in (None, _IDENTITY)]
+    for name in (cheap, budget):
+        model = registry.build_model_provider(config, paths, name)
+        captured = CapturedRequest(model, name, config, "run", ModelRequest(messages=()), frozenset())
+        resolved.append(_replay_model_name(config, paths, "mind", _IDENTITY, captured))
+    assert resolved == ([review_model] * 4 if review_model else [default, room, cheap, budget])
+    rows = audit_ai_policy(config)["entries"]
+    assert {(r["purpose"], r["destination"]) for r in rows if r["site"].startswith("agents.mind.skill_learning")} == {
+        ("memory", f"models.{name}") for name in resolved
+    }
+
+
+@pytest.mark.parametrize(
+    "consumer",
+    ["file-semantic", "semantic-kb", "private-semantic-kb", "mem0-only", "files-only", "keyword-only"],
+)
+def test_parity_semantic_reranker_and_embedder_consumers(tmp_path: Path, consumer: str) -> None:
+    """Only semantic knowledge needs reranking; the embedder also serves Mem0."""
+    source = _parity_source() | {"reranker": {"provider": "cohere", "model": "rerank-test", "tags": ["trusted"]}}
+    agent = source["agents"]["mind"]
+    if consumer in {"file-semantic", "keyword-only", "mem0-only"}:
+        backend = "mem0" if consumer == "mem0-only" else "file"
+        source["memory"] = {
+            "backend": backend,
+            "search": {"mode": "semantic" if consumer == "file-semantic" else "keyword"},
+        }
+    elif consumer == "private-semantic-kb":
+        agent["private"] = {"per": "user", "knowledge": {"path": "notes"}}
+    else:
+        source["knowledge_bases"] = {"docs": {"mode": "semantic" if consumer == "semantic-kb" else "files"}}
+        agent["knowledge_bases"] = ["docs"]
+    config, paths = Config.model_validate(source), test_runtime_paths(tmp_path)
+    overlay = resolve_agent_file_memory_knowledge("mind", config, paths, _IDENTITY)
+    bases = _agent_knowledge_base_ids("mind", config, overlay.base_id if overlay else None, None)
+    knowledge = resolve_agent_knowledge_access("mind", config, paths, execution_identity=_IDENTITY)
+    private = config.get_agent_policies()["mind"].private_agent_knowledge_enabled
+    assert private is (consumer == "private-semantic-kb")
+    assert set(knowledge.unavailable) == set(bases)  # Fresh indices are enumerated but never refreshed.
+    reranks = bool(bases or private)
+    embeds = embedder_in_use(config)
+    assert reranks is (consumer in {"file-semantic", "semantic-kb", "private-semantic-kb"})
+    assert embeds is (reranks or consumer == "mem0-only")
+    rows = _primary_by_site(audit_ai_policy(config))
+    assert {site: rows[site]["purpose"] for site in {"reranker", "memory.embedder"} & rows.keys()} == (
+        ({"reranker": "rerank"} if reranks else {}) | ({"memory.embedder": "embedding"} if embeds else {})
+    )
+
+
+@pytest.mark.parametrize("has_router_judge", [False, True])
+def test_parity_judgments(tmp_path: Path, has_router_judge: bool) -> None:
+    """Explicit judges, shared-room router replies, and persisted triage resolve to the audited destinations."""
+    other = "!other:example.org"
+    source = _parity_source() | {
+        "router": {"model": "team", "judgment": "external" if has_router_judge else None},
+        "judgments": {"external": {"provider": "typesafe"}, "llm": {"provider": "llm", "model": "budget"}},
+    }
+    source["agents"]["mind"].update(
+        rooms=[_WORK, other],
+        participation={"judgment": "external"},
+        mid_turn={"judgment": "llm"},
+        contacts={"judgment": "external"},
+    )
+    source["agents"]["buddy"] = {"display_name": "Buddy", "rooms": [_WORK, other]}
+    config, paths = Config.model_validate(source), test_runtime_paths(tmp_path)
+    store = ReactiveTriggerStore(paths)
+    store.create_trigger(_triage_record("llm", _WORK))
+    rule = store.get_trigger("watch")
+    assert rule is not None
+    assert rule.triage is not None
+    participation = judgments.participation(config, "mind")
+    mid_turn = judgments.mid_turn(config, "mind")
+    cold = judgments.cold_cache(config, "mind")
+    assert participation is not None
+    assert mid_turn is not None
+    assert cold is not None
+    router = judgments.router_judgment(config)
+    assert (router is not None) is has_router_judge
+    resolved = {
+        "agents.mind.participation": judgments.participation_judgment(config, participation),
+        "agents.mind.mid_turn": judgments.mid_turn_judgment(config, mid_turn),
+        "agents.mind.cold_cache": judgments.cold_cache_judgment(config, *cold),
+        "agents.mind.contacts": judgments.contacts_judgment(config, "mind"),
+        "reactive_triggers.watch.triage": judgments.resolve_judgment(config, rule.triage.judgment),
+    }
+    if router is None:
+        for room, site in ((_WORK, f"room_models.{_WORK}.judgment"), (other, "router.judgment")):
+            turn = resolve_turn_model(config, paths, ModelScope(entity=ROUTER_AGENT_NAME, room_id=room), None)
+            resolved[site] = LLMJudgmentConfig(provider="llm", model=turn.model_name)
+    else:
+        resolved["router.judgment"] = router
+    rows = _primary_by_site(audit_ai_policy(config, control_state_root=paths.control_state_root))
+    for site, judge in resolved.items():
+        assert judge is not None
+        destination = f"models.{judge.model}" if isinstance(judge, LLMJudgmentConfig) else judge.provider
+        assert (rows[site]["purpose"], rows[site]["destination"]) == ("judgment", destination)
+    assert (f"room_models.{_WORK}.judgment" in rows) is not has_router_judge
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_parity_voice_and_calls(tmp_path: Path, mixed_trust: Config, allowed: bool) -> None:
+    """Speech and notes gates agree with audit verdicts, without making provider requests."""
+    tags = ["local", "zdr"] if allowed else []
+    policy = AIPolicyConfig(default="any", purposes={"speech": tags, "summary": tags})
+    config = mixed_trust.model_copy(update={"ai_policy": policy})
+    paths = test_runtime_paths(tmp_path)
+    paths = replace(paths, process_env=paths.process_env | {"OPENAI_API_KEY": "live-key"})
+    if allowed:
+        require_voice_message_stt_allowed(config)
+        assert resolve_stt_connection(config, paths) is not None
+    else:
+        with pytest.raises(AIPolicyError):
+            require_voice_message_stt_allowed(config)
+        with pytest.raises(AIPolicyError):
+            resolve_stt_connection(config, paths)
+    rows = _primary_by_site(audit_ai_policy(config))
+    verdict = "ALLOW" if allowed else "BLOCK"
+    for agent in ("mind", "voice"):
+        profile = config.calls.resolve_agent_config(agent)
+        resolved = resolve_voice_backend(profile, paths, ai_policy=policy, agent_name=agent, room_id=_WORK)
+        assert (resolved is not None) is allowed
+        site = f"calls.profiles.{config.calls.agents[agent]}"
+        speech = (
+            {f"{site}.stt": profile.stt.model, f"{site}.tts": profile.tts.model}
+            if profile.backend == "cascaded"
+            else {site: profile.model}
+        )
+        for key, model in speech.items():
+            row = rows[key]
+            assert (row["purpose"], row["destination"], row["verdict"]) == ("speech", model, verdict)
+    notes_model = config.calls.transcripts.notes_model
+    assert _notes_model(config) == (notes_model if allowed else None)
+    for site, purpose, dest in (
+        ("voice.stt", "speech", config.voice.stt.model),
+        ("calls.transcripts.notes_model", "summary", f"models.{notes_model}"),
+    ):
+        assert (rows[site]["purpose"], rows[site]["destination"], rows[site]["verdict"]) == (purpose, dest, verdict)
+
+
+def test_parity_builtin_ai_service_tools() -> None:
+    """All registered AI services are governed, unlike general-purpose code and network tools."""
+    entries = builtin_tool_registry().entries
+    assert not (_BUILTIN_AI_SERVICE_TOOLS - entries.keys())
+    services = {name for name, metadata in entries.items() if is_ai_service_tool(name, metadata)}
+    source = _parity_source()
+    source["agents"]["mind"]["tools"] = sorted(services | {"shell"})
+    report = audit_ai_policy(Config.model_validate(source))
+    expected = {f"agents.mind.tools.{name}": f"tools.{name}" for name in services}
+    assert {row["site"]: row["destination"] for row in report["entries"] if row["purpose"] == "ai_tool"} == expected
+    assert expected.keys().isdisjoint(report["ungoverned_egress"])
+    assert "agents.mind.tools.shell" in report["ungoverned_egress"]
