@@ -33,7 +33,6 @@ from mindroom.llm.media import named_mime_type
 from mindroom.logging_config import get_logger
 from mindroom.oauth.credential_lifecycle import oauth_credentials_have_scopes
 from mindroom.oauth.google import GOOGLE_DRIVE_READ_OAUTH_SCOPES, GOOGLE_DRIVE_WRITE_SCOPE, google_oauth_provider
-from mindroom.oauth.service import OAUTH_MISSING_WRITE_SCOPE_REASON, oauth_connection_required
 from mindroom.path_confinement import (
     open_directory_within_root,
     resolve_path_within_root,
@@ -394,21 +393,6 @@ class GoogleDriveTools(GoogleApiToolkit):
     def _stored_credentials_have_required_scopes(self, token_data: dict[str, Any]) -> bool:
         """Let old read-only grants continue authenticating read operations."""
         return oauth_credentials_have_scopes(token_data, GOOGLE_DRIVE_READ_OAUTH_SCOPES)
-
-    def _write_scope_upgrade_result(self) -> str | None:
-        if self._provided_credentials is not None or self._should_fallback_to_original_auth():
-            return None
-        token_data = self._load_token_data()
-        if not token_data or oauth_credentials_have_scopes(token_data, self._oauth_provider.scopes):
-            return None
-        if not oauth_credentials_have_scopes(token_data, GOOGLE_DRIVE_READ_OAUTH_SCOPES):
-            return None
-
-        error = oauth_connection_required(
-            self._oauth_credential_context(),
-            reason=OAUTH_MISSING_WRITE_SCOPE_REASON,
-        )
-        return self._structured_auth_failure(error)
 
     def _wrap_write_scope_entrypoints(self) -> None:
         """Require full Drive scope only for registered write functions."""

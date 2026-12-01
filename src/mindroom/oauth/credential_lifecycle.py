@@ -33,6 +33,7 @@ from mindroom.oauth.providers import (
     OAuthTokenEndpointChangedError,
     OAuthTokenResponseBodyError,
     OAuthTokenResult,
+    OAuthUserFacingError,
     is_terminal_oauth_refresh_error_code,
 )
 from mindroom.requester_identity import resolve_human_requester_alias
@@ -567,6 +568,7 @@ async def exchange_and_store_oauth_credentials(
     *,
     token_url: str,
     expected_connection_generation: str,
+    include_optional_scopes: bool = False,
 ) -> dict[str, Any]:
     """Exchange one code at its authorization-bound token endpoint and publish the snapshot atomically."""
     return await _run_oauth_transaction(
@@ -576,6 +578,7 @@ async def exchange_and_store_oauth_credentials(
             code_verifier,
             token_url=token_url,
             expected_connection_generation=expected_connection_generation,
+            include_optional_scopes=include_optional_scopes,
         ),
     )
 
@@ -587,6 +590,7 @@ async def _exchange_and_store_oauth_credentials_transaction(
     *,
     token_url: str,
     expected_connection_generation: str,
+    include_optional_scopes: bool,
 ) -> dict[str, Any]:
     async with oauth_credential_transaction(context) as transaction:
         if (await transaction.generations()).connection_generation != expected_connection_generation:
@@ -598,6 +602,7 @@ async def _exchange_and_store_oauth_credentials_transaction(
             code_verifier,
             token_url=token_url,
             transaction=transaction,
+            include_optional_scopes=include_optional_scopes,
         )
 
 
@@ -608,6 +613,7 @@ async def _exchange_and_store_oauth_credentials_locked(
     *,
     token_url: str,
     transaction: OAuthCredentialTransaction,
+    include_optional_scopes: bool,
 ) -> dict[str, Any]:
     result = await _exchange_oauth_code(
         context.provider,
@@ -615,9 +621,19 @@ async def _exchange_and_store_oauth_credentials_locked(
         code,
         code_verifier,
         token_url=token_url,
+        include_optional_scopes=include_optional_scopes,
     )
     safe_result = await _safe_token_result(context.provider, result, context.runtime_paths)
-    return await _publish_connection_locked(transaction, safe_result.token_data)
+    published = await _publish_connection_locked(
+        transaction,
+        context.provider,
+        safe_result.token_data,
+        require_same_identity=include_optional_scopes,
+    )
+    if published is None:
+        msg = f"The {context.provider.display_name} account did not grant the required permissions. Reconnect and grant them to continue."
+        raise OAuthUserFacingError(msg)
+    return published
 
 
 async def _exchange_oauth_code(
@@ -627,11 +643,18 @@ async def _exchange_oauth_code(
     code_verifier: str | None,
     *,
     token_url: str,
+    include_optional_scopes: bool = False,
 ) -> OAuthTokenResult:
     """Exchange one code at its authorization-bound token endpoint under the adapter re-entry guard."""
     adapter_scope = _oauth_provider_adapter_active.set(True)
     try:
-        return await provider.exchange_code(code, runtime_paths, token_url=token_url, code_verifier=code_verifier)
+        return await provider.exchange_code(
+            code,
+            runtime_paths,
+            token_url=token_url,
+            code_verifier=code_verifier,
+            include_optional_scopes=include_optional_scopes,
+        )
     finally:
         _oauth_provider_adapter_active.reset(adapter_scope)
 
@@ -652,13 +675,35 @@ async def _safe_token_result(
 
 async def _publish_connection_locked(
     transaction: OAuthCredentialTransaction,
+    provider: OAuthProvider,
     safe_token_data: dict[str, Any],
-) -> dict[str, Any]:
-    """Publish a new connection, keeping the stored refresh token the grant omits, and commit."""
-    token_data = _token_data_preserving_refresh_token(
-        (await transaction.snapshot()).credentials,
-        safe_token_data,
-    )
+    *,
+    require_same_identity: bool = False,
+) -> dict[str, Any] | None:
+    """Keep an eligible refresh token, then publish and commit only a grant with the required scopes."""
+    try:
+        existing_credentials = (await transaction.snapshot()).credentials
+    except OAuthCredentialUnreadableError:
+        # An unreadable prior grant must not turn a missing-scope refusal into a group callback failure.
+        if not oauth_credentials_have_required_scopes(provider, safe_token_data):
+            return None
+        raise
+    if (
+        require_same_identity
+        and existing_credentials is not None
+        and (
+            oauth_verified_claim(existing_credentials, "sub") is not None
+            or oauth_verified_claim(existing_credentials, "email") is not None
+        )
+        and not _same_external_identity(existing_credentials, safe_token_data)
+    ):
+        label = oauth_account_label(existing_credentials)
+        account = f"{provider.display_name} account" + (f" ({label})" if label else "")
+        msg = f"Sign in with the connected {account} to add permissions, or disconnect first to switch accounts."
+        raise OAuthUserFacingError(msg)
+    token_data = _token_data_preserving_refresh_token(existing_credentials, safe_token_data)
+    if not oauth_credentials_have_required_scopes(provider, token_data):
+        return None
     published = await transaction.publish(
         token_data,
         advance_connection_generation=True,
@@ -733,9 +778,8 @@ async def _store_oauth_group_member(
             safe_result = await _safe_token_result(provider, result, context.runtime_paths)
         except OAuthClaimValidationError:
             return "account_not_allowed"
-        if not oauth_credentials_have_required_scopes(provider, safe_result.token_data):
+        if await _publish_connection_locked(transaction, provider, safe_result.token_data) is None:
             return "scopes_not_granted"
-        await _publish_connection_locked(transaction, safe_result.token_data)
     return None
 
 
@@ -1057,7 +1101,7 @@ def oauth_credentials_have_scopes(
 
 def oauth_credentials_have_required_scopes(provider: OAuthProvider, credentials: dict[str, object]) -> bool:
     """Return whether stored credentials include every provider-required scope."""
-    required_scopes = set(provider.scopes)
+    required_scopes = set(provider.required_scopes)
     if _refresh_token_value(credentials) is not None:
         required_scopes.discard("offline_access")
     return oauth_credentials_have_scopes(credentials, required_scopes)

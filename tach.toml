@@ -2246,6 +2246,7 @@ from = ["mindroom.oauth.google"]
 expose = [
     "GOOGLE_DRIVE_READ_OAUTH_SCOPES",
     "GOOGLE_DRIVE_WRITE_SCOPE",
+    "GOOGLE_GMAIL_SETTINGS_SCOPE",
     "google_cloud_oauth_provider",
     "google_oauth_provider",
     "google_oauth_providers",
@@ -2377,7 +2378,6 @@ visibility = [
     "mindroom.api.tools",
     "mindroom.custom_tools.atlassian",
     "mindroom.custom_tools.github",
-    "mindroom.custom_tools.google_drive",
     "mindroom.custom_tools.microsoft_graph",
     "mindroom.custom_tools.slack",
     "mindroom.custom_tools.spotify",
@@ -17753,6 +17753,7 @@ depends_on = [
     "mindroom.config.main",
     "mindroom.custom_tools.google_service",
     "mindroom.file_access",
+    "mindroom.tool_system.tool_function",
     "mindroom.tools.native_helpers",
     "mindroom.credentials.manager",
     "mindroom.oauth.google",
@@ -17808,7 +17809,6 @@ depends_on = [
     "mindroom.tools.native_helpers",
     "mindroom.credentials.manager",
     "mindroom.oauth.google",
-    "mindroom.oauth.service",
     "mindroom.config.legacy_fields",
     "mindroom.logging_config",
 ]

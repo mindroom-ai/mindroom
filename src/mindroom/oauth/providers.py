@@ -672,6 +672,8 @@ class OAuthProvider:
     legacy_credentials: OAuthLegacyCredentials | None = None
     # Set only when this provider's refresh tokens stay valid after use, so one sign-in can connect every member.
     consent_group: OAuthConsentGroup | None = None
+    # Opt-in scopes, each naming the capability a reconnect would add.
+    optional_scopes: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         """Validate provider identifiers and redirect path shape."""
@@ -717,8 +719,11 @@ class OAuthProvider:
 
     def _validate_provider_options(self) -> None:
         """Validate provider OAuth options."""
-        if not self.scopes and not self.allow_empty_scopes:
-            msg = f"OAuth provider '{self.id}' must declare at least one scope"
+        if not set(self.optional_scopes).issubset(self.scopes):
+            msg = f"OAuth provider '{self.id}' optional scopes must be among its scopes"
+            raise ValueError(msg)
+        if not self.required_scopes and not self.allow_empty_scopes:
+            msg = f"OAuth provider '{self.id}' must declare at least one required scope"
             raise ValueError(msg)
         if self.token_endpoint_auth_method not in _SUPPORTED_TOKEN_ENDPOINT_AUTH_METHODS:
             msg = f"OAuth provider '{self.id}' has unsupported token endpoint auth method"
@@ -733,6 +738,11 @@ class OAuthProvider:
         if not redirect_path.startswith("/"):
             msg = f"OAuth provider '{self.id}' default_redirect_path must start with '/'"
             raise ValueError(msg)
+
+    @property
+    def required_scopes(self) -> tuple[str, ...]:
+        """Return the scopes requested by default and needed to use a stored grant."""
+        return tuple(scope for scope in self.scopes if scope not in self.optional_scopes)
 
     @property
     def all_client_config_services(self) -> tuple[str, ...]:
@@ -919,6 +929,7 @@ class OAuthProvider:
         *,
         state: str,
         code_verifier: str | None = None,
+        include_optional_scopes: bool = False,
     ) -> str:
         """Build the provider authorization URL from endpoints the caller resolved and bound to the state."""
         client_config = await self.require_client_config_async(runtime_paths)
@@ -927,7 +938,7 @@ class OAuthProvider:
         client = OAuth2Session(
             client_id=client_config.client_id,
             client_secret=client_config.client_secret,
-            scope=self.scopes,
+            scope=self.scopes if include_optional_scopes else self.required_scopes,
             redirect_uri=client_config.redirect_uri,
             token_endpoint_auth_method=self._runtime_token_endpoint_auth_method(endpoints),
         )
@@ -955,6 +966,7 @@ class OAuthProvider:
         *,
         token_url: str,
         code_verifier: str | None = None,
+        include_optional_scopes: bool = False,
     ) -> OAuthTokenResult:
         """Exchange an authorization code at the token endpoint bound when the authorization URL was built."""
         endpoints = await self.runtime_endpoints(runtime_paths)
@@ -965,6 +977,7 @@ class OAuthProvider:
         if self.pkce_code_challenge_method is not None and not code_verifier:
             msg = "OAuth provider requires a PKCE code verifier"
             raise OAuthProviderError(msg)
+        requested_scopes = self.scopes if include_optional_scopes else self.required_scopes
         if self.token_exchanger is not None:
             result = await asyncio.to_thread(
                 self.token_exchanger,
@@ -974,17 +987,13 @@ class OAuthProvider:
                 runtime_paths,
                 code_verifier,
             )
-            if isinstance(result, OAuthTokenResult):
-                return _token_result_with_core_metadata(
-                    self,
-                    result,
-                    client_id=client_config.client_id,
-                    token_url=token_url,
-                )
+            if not isinstance(result, OAuthTokenResult):
+                result = await cast("Awaitable[OAuthTokenResult]", result)
             return _token_result_with_core_metadata(
                 self,
-                await cast("Awaitable[OAuthTokenResult]", result),
+                result,
                 client_id=client_config.client_id,
+                fallback_scopes=requested_scopes,
                 token_url=token_url,
             )
 
@@ -994,7 +1003,7 @@ class OAuthProvider:
         async with AsyncOAuth2Client(
             client_id=client_config.client_id,
             client_secret=client_config.client_secret,
-            scope=self.scopes,
+            scope=requested_scopes,
             redirect_uri=client_config.redirect_uri,
             token_endpoint_auth_method=self._runtime_token_endpoint_auth_method(endpoints),
             timeout=_DEFAULT_AUTHORIZE_TIMEOUT_SECONDS,
@@ -1034,6 +1043,7 @@ class OAuthProvider:
             self,
             result,
             client_id=client_config.client_id,
+            fallback_scopes=requested_scopes,
             token_url=token_url,
         )
 
@@ -1243,7 +1253,7 @@ class OAuthProvider:
 
 
 def oauth_consent_group_provider(members: Sequence[OAuthProvider]) -> OAuthProvider:
-    """Return the first member as the lead provider, asking for every member's scopes once, in member order."""
+    """Return the first member as the lead provider, asking for each required scope once, in member order."""
     if not members:
         msg = "An OAuth consent group needs at least one provider"
         raise OAuthProviderError(msg)
@@ -1251,4 +1261,5 @@ def oauth_consent_group_provider(members: Sequence[OAuthProvider]) -> OAuthProvi
     if len(group_keys) != 1 or None in group_keys:
         msg = "OAuth consent group members must all belong to the same consent group"
         raise OAuthProviderError(msg)
-    return replace(members[0], scopes=tuple(dict.fromkeys(scope for member in members for scope in member.scopes)))
+    scopes = tuple(dict.fromkeys(scope for member in members for scope in member.required_scopes))
+    return replace(members[0], scopes=scopes, optional_scopes={})
