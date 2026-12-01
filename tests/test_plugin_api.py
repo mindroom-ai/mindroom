@@ -13,7 +13,8 @@ import hashlib
 import inspect
 import json
 import pkgutil
-from typing import TYPE_CHECKING
+from datetime import datetime
+from typing import TYPE_CHECKING, get_type_hints
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
@@ -248,7 +249,8 @@ _SIGNATURES = {
         "(*, approval_id, card_event_id, tool_name, outcome, reason, decided_by, created_timed_grant)"
     ),
     "ApprovalRequestInfo": (
-        "(*, approval_id, card_event_id, tool_name, requester_id, arguments_preview, auto_approve_minutes, expires_at)"
+        "(*, approval_id, card_event_id, tool_name, requester_id, arguments_preview, arguments_truncated, approvable, "
+        "auto_approve_minutes, expires_at, scheduled_for)"
     ),
     "ApprovalRequestedContext": f"({_HOOK}, *, {_HOOK_HELPERS}, approval, agent_name, room_id, thread_id)",
     "Ask": "(text, new_thread, then, summary)",
@@ -806,7 +808,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 46), "292275abc47dbb6deeccd53965882cb5f5fc3a5c2c01bd22b457cae2eec33b07")
+_PINNED_VERSION = ((1, 46), "e9ced0a6fdaa7912ab6ebdd12677fdf3f23785735265fcb2e6f0ab260c92a368")
 
 
 def _is_enum(obj: object) -> bool:
@@ -975,6 +977,16 @@ def test_the_pins_record_the_plugin_api_version_they_describe() -> None:
         "The plugin API changed: bump PLUGIN_API_VERSION in mindroom/tool_system/plugin_imports.py, the minor for an "
         f"addition and the major for a breaking change, and set _PINNED_VERSION to (the new version, {digest!r})."
     )
+
+
+def test_approval_info_types_resolve_runtime_annotations() -> None:
+    """Plugin schema generators can resolve the public approval payload annotations."""
+    request_hints = get_type_hints(plugin_api.ApprovalRequestInfo)
+    decision_hints = get_type_hints(plugin_api.ApprovalDecisionInfo)
+
+    assert request_hints["expires_at"] is datetime
+    assert request_hints["scheduled_for"] == datetime | None
+    assert decision_hints["outcome"] is plugin_api.ApprovalOutcome
 
 
 async def _room_access_context(

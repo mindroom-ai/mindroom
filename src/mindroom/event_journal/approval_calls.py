@@ -454,6 +454,7 @@ def resolve_call(
         return approval_cards.RecordedApprovalDecision(
             resolution=resolution,
             recorded=True,
+            recorded_status=decision,
             delivery_id=delivery_id,
             card_event_id=card_event_id,
         )
@@ -476,6 +477,7 @@ def resolve_call(
     return approval_cards.RecordedApprovalDecision(
         resolution=resolution,
         recorded=True,
+        recorded_status=decision,
         delivery_id=delivery_id,
         card_event_id=card_event_id,
         continuation_ready=ready is not None,

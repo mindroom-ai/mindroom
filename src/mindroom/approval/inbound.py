@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.approval.tool_approval import (
+    ApprovalActionResult,
     MatrixApprovalAction,
     handle_matrix_approval_action,
 )
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
 __all__ = [
     "ApprovalResponsePayload",
     "handle_tool_approval_action",
+    "handle_tool_approval_action_result",
     "handle_tool_approval_response_event",
     "maybe_handle_tool_approval_reply",
     "parse_approval_response_event",
@@ -116,9 +118,48 @@ async def handle_tool_approval_action(
     grant_id: str | None = None,
     scheduled_scope: str | None = None,
 ) -> bool:
+    """Return whether the inbound approval action was consumed."""
+    result = await handle_tool_approval_action_result(
+        room=room,
+        sender_id=sender_id,
+        config=config,
+        runtime_paths=runtime_paths,
+        orchestrator=orchestrator,
+        logger=logger,
+        approval_event_id=approval_event_id,
+        status=status,
+        reason=reason,
+        before_consume=before_consume,
+        membership_index=membership_index,
+        auto_approve_seconds=auto_approve_seconds,
+        action=action,
+        grant_id=grant_id,
+        scheduled_scope=scheduled_scope,
+    )
+    return result.consumed
+
+
+async def handle_tool_approval_action_result(
+    *,
+    room: nio.MatrixRoom,
+    sender_id: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    orchestrator: OrchestratorRuntime | None,
+    logger: structlog.stdlib.BoundLogger,
+    approval_event_id: str | None,
+    status: Literal["approved", "denied"] | None,
+    reason: str | None,
+    before_consume: Callable[[], Awaitable[None]] | None = None,
+    membership_index: AgentReplyMembershipIndex,
+    auto_approve_seconds: int | None = None,
+    action: Literal["revoke_auto_approval"] | None = None,
+    grant_id: str | None = None,
+    scheduled_scope: str | None = None,
+) -> ApprovalActionResult:
     """Resolve one approval action only when the sender still has access."""
     if approval_event_id is None:
-        return False
+        return ApprovalActionResult(consumed=False)
     requester_id = resolve_human_requester_alias(sender_id, config, runtime_paths)
 
     def authorize_responder(entity_name: str) -> bool:
@@ -164,7 +205,7 @@ async def handle_tool_approval_action(
             thread_id=result.thread_id,
             reason=result.error_reason,
         )
-    return result.consumed
+    return result
 
 
 async def handle_tool_approval_response_event(

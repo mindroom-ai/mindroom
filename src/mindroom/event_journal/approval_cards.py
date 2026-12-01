@@ -79,6 +79,8 @@ class RecordedApprovalDecision:
     continuation_entity_name: str | None = None
     continuation_room_id: str | None = None
     source_event_ids: tuple[str, ...] = ()
+    # The decision this attempt committed, after applying the journal's deadline and failure fences.
+    recorded_status: DecisionStatus | None = None
 
 
 @dataclass(frozen=True, slots=True)

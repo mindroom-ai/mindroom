@@ -7,8 +7,9 @@ import json
 from contextvars import Context
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
+from mindroom.approval.events import card_approvable
 from mindroom.event_journal import TIMEOUT_REASON
 from mindroom.hooks import (
     EVENT_APPROVAL_DECIDED,
@@ -26,7 +27,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from mindroom.event_journal.approval_signals import ApprovalSignals, DecidedCard, ShownCard
-    from mindroom.hooks import HookContext, HookRegistry
     from mindroom.runtime_protocols import OrchestratorRuntime
 
 logger = get_logger(__name__)
@@ -45,15 +45,17 @@ class ApprovalHookEvents:
     runtime: OrchestratorRuntime
     _signals: ApprovalSignals | None = field(default=None, init=False, repr=False)
     _stops: tuple[Callable[[], None], ...] = field(default=(), init=False, repr=False)
-    _pending: asyncio.Queue[tuple[HookRegistry, str, HookContext]] = field(
+    _pending: asyncio.Queue[tuple[str, str, ApprovalRequestInfo | ApprovalDecisionInfo, dict[str, str | None]]] = field(
         default_factory=lambda: asyncio.Queue(maxsize=_MAX_PENDING_EMISSIONS),
         init=False,
         repr=False,
     )
     _worker: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
+    _closed: bool = field(default=False, init=False, repr=False)
 
     def follow(self, signals: ApprovalSignals) -> None:
         """Follow one card store's signals, instead of any store followed before."""
+        self._closed = False
         if signals is self._signals:
             return
         self._stop_following()
@@ -62,11 +64,14 @@ class ApprovalHookEvents:
 
     async def close(self) -> None:
         """Stop following signals and drop emissions not yet run."""
+        self._closed = True
         self._stop_following()
         worker, self._worker = self._worker, None
         if worker is not None:
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
+        while not self._pending.empty():
+            self._pending.get_nowait()
 
     def _stop_following(self) -> None:
         for stop in self._stops:
@@ -75,39 +80,26 @@ class ApprovalHookEvents:
         self._signals = None
 
     def _shown(self, card: ShownCard) -> None:
-        self._enqueue(
-            EVENT_APPROVAL_REQUESTED,
-            card.delivery_id,
-            lambda base: ApprovalRequestedContext(**base, approval=_request_info(card), **_scope(card)),
-        )
+        self._enqueue(EVENT_APPROVAL_REQUESTED, card, lambda: _request_info(card))
 
     def _decided(self, card: DecidedCard) -> None:
         # A card decided before Matrix showed it was never reported as requested.
         card_event_id = card.card_event_id
         if card_event_id is None:
             return
-        self._enqueue(
-            EVENT_APPROVAL_DECIDED,
-            card.delivery_id,
-            lambda base: ApprovalDecidedContext(
-                **base,
-                decision=_decision_info(card, card_event_id),
-                **_scope(card),
-            ),
-        )
+        self._enqueue(EVENT_APPROVAL_DECIDED, card, lambda: _decision_info(card, card_event_id))
 
-    def _enqueue(self, event_name: str, approval_id: str, build: Callable[[dict[str, Any]], HookContext]) -> None:
-        bindings = self.runtime.service_hook_bindings()
-        if not bindings.registry.has_hooks(event_name):
+    def _enqueue(
+        self,
+        event_name: str,
+        card: ShownCard | DecidedCard,
+        build: Callable[[], ApprovalRequestInfo | ApprovalDecisionInfo],
+    ) -> None:
+        if self._closed or not self.runtime.service_hook_bindings().registry.has_hooks(event_name):
             return
-        base = bindings.context_kwargs(
-            event_name,
-            config=self.runtime.config,
-            runtime_paths=self.runtime.runtime_paths,
-            correlation_id=f"{event_name}:{approval_id}",
-        )
+        approval_id = card.delivery_id
         try:
-            self._pending.put_nowait((bindings.registry, event_name, build(base)))
+            self._pending.put_nowait((event_name, approval_id, build(), _scope(card)))
         except asyncio.QueueFull:
             logger.warning("approval_hook_emission_dropped", event_name=event_name, approval_id=approval_id)
             return
@@ -124,9 +116,33 @@ class ApprovalHookEvents:
             self._worker = asyncio.create_task(self._run(), name="approval_hook_events", context=Context())
 
     async def _run(self) -> None:
-        while True:
-            registry, event_name, context = await self._pending.get()
-            await emit(registry, event_name, context)
+        while not self._closed:
+            event_name, approval_id, payload, scope = await self._pending.get()
+            if self._closed:
+                break
+            try:
+                bindings = self.runtime.service_hook_bindings()
+                if not bindings.registry.has_hooks(event_name):
+                    continue
+                base = bindings.context_kwargs(
+                    event_name,
+                    config=self.runtime.config,
+                    runtime_paths=self.runtime.runtime_paths,
+                    correlation_id=f"{event_name}:{approval_id}",
+                )
+                context = (
+                    ApprovalRequestedContext(**base, approval=payload, **scope)
+                    if isinstance(payload, ApprovalRequestInfo)
+                    else ApprovalDecidedContext(**base, decision=payload, **scope)
+                )
+                await emit(bindings.registry, event_name, context, should_continue=lambda: not self._closed)
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                if self._closed or (task is not None and task.cancelling()):
+                    raise
+                logger.warning("approval_hook_emission_cancelled", event_name=event_name, approval_id=approval_id)
+            except Exception:
+                logger.exception("approval_hook_dispatch_failed", event_name=event_name, approval_id=approval_id)
 
 
 def _optional_str(value: object) -> str | None:
@@ -145,14 +161,21 @@ def _scope(card: ShownCard | DecidedCard) -> dict[str, str | None]:
 def _request_info(card: ShownCard) -> ApprovalRequestInfo:
     payload = card.payload
     options = payload.get("auto_approve_options", ())
+    approvable = card_approvable(dict(payload))
+    raw_scheduled_for = _optional_str(payload.get("scheduled_for"))
     return ApprovalRequestInfo(
         approval_id=card.delivery_id,
         card_event_id=card.card_event_id,
         tool_name=str(payload["tool_name"]),
         requester_id=str(payload["approver_user_id"]),
         arguments_preview=json.dumps(payload.get("arguments", {}), ensure_ascii=False, separators=(",", ":")),
-        auto_approve_minutes=tuple(seconds // 60 for seconds in options if isinstance(seconds, int)),
+        arguments_truncated=bool(payload.get("arguments_truncated", False)),
+        approvable=approvable,
+        auto_approve_minutes=tuple(seconds // 60 for seconds in options if isinstance(seconds, int))
+        if approvable
+        else (),
         expires_at=datetime.fromisoformat(str(payload["expires_at"])),
+        scheduled_for=None if raw_scheduled_for is None else datetime.fromisoformat(raw_scheduled_for),
     )
 
 

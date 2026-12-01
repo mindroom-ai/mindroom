@@ -241,6 +241,7 @@ class ApprovalActionResult:
     error_reason: str | None = None
     thread_id: str | None = None
     card_event_id: str | None = None
+    recorded_status: DecisionStatus | None = None
 
 
 @dataclass
@@ -821,7 +822,7 @@ class ApprovalManager:
                 current_binding=current_binding,
             )
         with self._claimed_resolution(card_event_id):
-            await self._record_and_flush_resolution(
+            recorded, _ = await self._record_and_flush_resolution(
                 card,
                 status=resolved_status,
                 reason=resolved_reason,
@@ -835,6 +836,7 @@ class ApprovalManager:
             error_reason=_DEFAULT_TRUNCATED_APPROVAL_REASON if resolution_was_truncated else None,
             thread_id=card.thread_id,
             card_event_id=card_event_id,
+            recorded_status=None if recorded is None else recorded.recorded_status,
         )
 
     async def _approve_with_grant(
@@ -865,10 +867,12 @@ class ApprovalManager:
             if decision.delivery_id is not None:
                 await self._flush_card_delivery(decision.delivery_id, decision.card_event_id, room_id=card.room_id)
         self._ensure_deadline_sweep()
+        first = decisions[0] if decisions else None
         return ApprovalActionResult(
             consumed=True,
             thread_id=card.thread_id,
             card_event_id=card_event_id,
+            recorded_status=None if first is None else first.recorded_status,
         )
 
     async def handle_grant_revocation(
@@ -956,9 +960,9 @@ class ApprovalManager:
         reason: str | None,
         resolved_by: str | None,
         scheduled_scope: str | None = None,
-    ) -> bool:
+    ) -> tuple[RecordedApprovalDecision | None, bool]:
         if self.cards is None:
-            return False
+            return None, False
         recorded = await self.cards.approvals.resolve_approval_call(
             card.call,
             requested_status=status,
@@ -970,10 +974,11 @@ class ApprovalManager:
             ),
         )
         if recorded.resolution is None:
-            return False
+            return recorded, False
         if recorded.recorded and recorded.continuation_ready:
             await self._wake_continuation(recorded)
-        return await self._flush_card_delivery(card.delivery_id, recorded.card_event_id, room_id=card.room_id)
+        flushed = await self._flush_card_delivery(card.delivery_id, recorded.card_event_id, room_id=card.room_id)
+        return recorded, flushed
 
     async def _flush_decided(self, recorded: RecordedApprovalDecision) -> None:
         """Deliver the terminal edit of the card that shows one decided call; the deadline sweep retries what fails."""
@@ -1118,12 +1123,13 @@ class ApprovalManager:
             return False
         if card.decided:
             return await self._flush_card_delivery(card.delivery_id, card.card_event_id, room_id=card.room_id)
-        return await self._record_and_flush_resolution(
+        _, flushed = await self._record_and_flush_resolution(
             card,
             status="expired",
             reason=reason,
             resolved_by=None,
         )
+        return flushed
 
     async def _wake_continuation(self, recorded: RecordedApprovalDecision) -> None:
         if recorded.continuation_entity_name is None or recorded.continuation_room_id is None:

@@ -253,7 +253,7 @@ async def keep_prices_private(ctx):
 | `turn:resolve_plan` | Proposal | `TurnPlanContext` | Before one agent turn runs | First valid `TurnPlan` | 250 |
 | `turn:ended` | Observer | `TurnLifecycleContext` | Once per turn, after its reply's other hooks, with how it ended | None | 3000 |
 | `approval:requested` | Observer | `ApprovalRequestedContext` | Once per tool-approval card, when it first shows in Matrix; dispatched in the background | None | 3000 |
-| `approval:decided` | Observer | `ApprovalDecidedContext` | Once per card `approval:requested` reported, when it is approved, denied, expires, or is cancelled; dispatched in the background | None | 3000 |
+| `approval:decided` | Observer | `ApprovalDecidedContext` | Once per shown tool-approval card when it is approved, denied, expires, or is cancelled; dispatched in the background | None | 3000 |
 
 Custom events default to 1000 ms.
 
@@ -291,13 +291,17 @@ Custom events default to 1000 ms.
   A turn paused for approval keeps its `turn_id` across a restart and ends when its approval does, also when its agent leaves the room (`cancelled`) or is removed from the config (`failed`).
 - **Approvals**: `approval:requested` fires for every [approval card](https://docs.mindroom.chat/tool-approval/), whether the call pauses its reply or asks from its [background job](https://docs.mindroom.chat/tools/agent-orchestration/#approvals), and for a [scheduled call](https://docs.mindroom.chat/scheduling/#pre-approved-tool-calls)'s card.
   `ctx.approval.approval_id` is what [`decide_tool_approval`](https://docs.mindroom.chat/plugins/#deciding-approvals-from-a-plugin) takes, and `approval:decided` reports the same ID.
-  `arguments_preview` is the redacted arguments the card shows, as JSON text, and `auto_approve_minutes` lists the [auto-approval](https://docs.mindroom.chat/tool-approval/#auto-approval-for-a-few-minutes) durations the card offers, `()` when it offers none.
+  `arguments_preview` is the redacted arguments the card shows, as JSON text. `arguments_truncated` means the preview omits part of the arguments, and `approvable` is false if the full arguments could not be shown and the card can only be denied.
+  `auto_approve_minutes` lists the [auto-approval](https://docs.mindroom.chat/tool-approval/#auto-approval-for-a-few-minutes) durations the card offers, or `()` when it offers none or cannot be approved.
+  `scheduled_for` is the planned run time of a scheduled call as a `datetime`, or `None` for an immediate call.
   `ctx.decision.outcome` is an `ApprovalOutcome` from `mindroom.plugin_api`: `APPROVED`, `DENIED` (the requester denied it), `EXPIRED` (its `timeout_days` passed), or `CANCELLED` (MindRoom ended it, such as when the reply was stopped, the job cancelled, or the agent left the room), equal to the strings `"approved"`, `"denied"`, `"expired"`, and `"cancelled"`.
-  `decided_by` is the requester for an approval or denial and `None` otherwise, and `created_timed_grant` is true when that approval started auto-approval for a few minutes; calls such a grant approves later show no card and fire neither event.
+  `decided_by` is the requester for an approval or denial and `None` otherwise, and `created_timed_grant` is true when that approval started auto-approval for a few minutes; calls such a grant approves later post a receipt card instead of a request card and fire neither event.
   MindRoom emits both events once for the card, not once per agent, in the order the cards were shown and decided; `agents` matches the agent that asked and `rooms` the card's room.
-  The hooks never delay the call, and an event is not repeated: a card shown or decided while MindRoom was stopping or restarting may miss its hook, and a card decided before it showed fires neither.
+  `approval:decided` fires when a card already shown in Matrix is decided, even if `approval:requested` fired before a restart or plugin reload. A card decided before it was shown fires neither event.
+  The hooks never delay the call. They share a 256-event in-memory queue; if hooks fall behind during a burst, excess events are dropped with an `approval_hook_emission_dropped` warning.
+  Events are not replayed, so a card shown or decided while MindRoom was stopping or restarting may miss its hook.
   `ctx.correlation_id` is `approval:requested:<approval_id>` or `approval:decided:<approval_id>`.
-  Plugins using these events declare `"mindroom_plugin_api": "1.46"` in their manifest.
+  API 1.46 reserves the `approval` hook namespace. Plugins using these events declare `"mindroom_plugin_api": "1.46"` in their manifest.
 - **Terminal run telemetry**: `turn:ended`, `message:after_response`, and `message:cancelled` expose `ctx.run`, a frozen `RunTelemetry` when run facts are available. Nonterminal turn hooks leave it `None`.
   `fallback_from` is the model whose provider chain failed over; `budget_fallback_from` is the model requested before budget substitution. Unknown costs are `None`, not zero.
   `run.provider_calls` lists dispatched provider attempts, including retries, failures, and interruptions. Each `ProviderCall` has an ID, a provider, timing, and that attempt's own reported `TokenCounts` when available.
@@ -530,7 +534,7 @@ await emit_custom_event("my-plugin", "todo:item_completed", {"item_id": "123"})
 ```
 
 - Event names must match `^[a-z0-9_.-]+(:[a-z0-9_.-]+)+$`, so they need at least one colon.
-- The namespaces `message`, `system`, `agent`, `bot`, `compaction`, `schedule`, `reaction`, `room`, `config`, `session`, `tool`, `contact`, and `turn` are reserved.
+- The namespaces `message`, `system`, `agent`, `bot`, `compaction`, `schedule`, `reaction`, `room`, `config`, `session`, `tool`, `contact`, `judgment`, `turn`, and `approval` are reserved.
 - Custom events run as observers.
 - Only code running during a tool call in the primary MindRoom process can emit them, which includes `tool:before_call` and `tool:after_call` hooks and custom-event hooks triggered by that call.
 - Hooks running outside a tool call and tools running in workers cannot emit them.
@@ -603,7 +607,7 @@ All contexts include these fields:
 | `ScheduleFiredContext` | `task_id`, `workflow`, `room_id`, `thread_id`, `created_by`, `message_text`, `suppress` |
 | `ReactionReceivedContext` | `room_id`, `event_id`, `sender_id`, `reaction_key`, `target_event_id`, `thread_id`, `target_run_id`, `agent_name` (the emitter), `target_entity_name` (the reply owner, if known), `await request_rerun(model_name=...)` (returns a `TurnRerunResult`) |
 | `JudgmentCompletedContext` | `summary`, `agent_name`, `room_id`, `thread_id` |
-| `ApprovalRequestedContext` | `approval`, a frozen `ApprovalRequestInfo` with `approval_id`, `card_event_id`, `tool_name` (the function), `requester_id` (the person who alone may decide), `arguments_preview`, `auto_approve_minutes`, `expires_at` (a `datetime`); `agent_name`, `room_id`, `thread_id` |
+| `ApprovalRequestedContext` | `approval`, a frozen `ApprovalRequestInfo` with `approval_id`, `card_event_id`, `tool_name` (the function), `requester_id` (the person who alone may decide), `arguments_preview`, `arguments_truncated`, `approvable`, `auto_approve_minutes`, `expires_at` (a `datetime`), `scheduled_for` (a `datetime` or `None`); `agent_name`, `room_id`, `thread_id` |
 | `ApprovalDecidedContext` | `decision`, a frozen `ApprovalDecisionInfo` with `approval_id`, `card_event_id`, `tool_name`, `outcome`, `reason`, `decided_by`, `created_timed_grant`; `agent_name`, `room_id`, `thread_id` |
 | `RoomMemberJoinedContext`, `RoomMemberLeftContext` | `agent_name`, `room_id`, `event_id`, `user_id`, `sender_id`, `display_name`, `avatar_url`, `membership`, `prev_membership` |
 | `ConfigReloadedContext` | `changed_entities`, `added_entities`, `removed_entities`, `plugin_changes` |

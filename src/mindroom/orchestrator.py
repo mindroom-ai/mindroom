@@ -333,6 +333,7 @@ class _MultiAgentOrchestrator:
         repr=False,
     )
     _hook_lifetime: HookRegistryLifetime = field(init=False, repr=False)
+    _stopping: bool = field(default=False, init=False, repr=False)
     _runtime_shutdown_event: asyncio.Event | None = field(default=None, init=False, repr=False)
     _runtime_ready_event: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
     _computer_runtime: ComputerRuntimeCoordinator = field(init=False, repr=False)
@@ -774,9 +775,10 @@ class _MultiAgentOrchestrator:
             recovery=self._approval_recovery,
             config_getter=lambda: self.config,
         )
-        if manager.cards is not None:
-            self._approval_hook_events.follow(manager.cards.approvals.signals)
-        bind_tool_approval_decisions(self)
+        if not self._stopping:
+            if manager.cards is not None:
+                self._approval_hook_events.follow(manager.cards.approvals.signals)
+            bind_tool_approval_decisions(self)
 
     def _running_bots_for_entities(self, entity_names: Iterable[str]) -> list[AgentBot]:
         """Return running bots for the given entity names."""
@@ -1188,6 +1190,7 @@ class _MultiAgentOrchestrator:
 
     async def _start_runtime(self) -> None:
         """Run the startup sequence before handing off to the sync loops."""
+        self._stopping = False
         runtime_shutdown_event = self._reset_runtime_shutdown_event()
         self._runtime_ready_event.clear()
         self._approval_recovery.reset_startup_cleanup_gate()
@@ -1604,13 +1607,16 @@ class _MultiAgentOrchestrator:
     async def stop(self) -> None:  # noqa: C901, PLR0915 - one ordered shutdown sequence
         """Stop all agent bots."""
         self.running = False
+        self._stopping = True
         self._runtime_ready_event.clear()
         # First, so integration events that arrive from now on are refused instead of reaching stopping bots.
         integration_runtimes = self._unbind_integrations()
+        bind_tool_approval_decisions(None)
         self.fleet.begin_process_shutdown()
         self.agent_cli_registry.close()
         # The runtime's own hooks end now; each bot's end with its stop, after its agent:stopped hooks ran.
         self._hook_lifetime.end()
+        await run_shutdown_step("approval_hook_events", self._approval_hook_events.close())
         if self._runtime_shutdown_event is not None:
             self._runtime_shutdown_event.set()
         self._external_trigger_runtime.unbind()
@@ -1630,8 +1636,6 @@ class _MultiAgentOrchestrator:
             logger.exception("Background tool job runtime shutdown failed")
         else:
             await run_shutdown_step("workflow_store", self._workflow_runtime.close_store())
-        bind_tool_approval_decisions(None)
-        await run_shutdown_step("approval_hook_events", self._approval_hook_events.close())
         await run_shutdown_step("approval_runtime", shutdown_approval_runtime())
         await run_shutdown_step("config_reload", self.config_reload.cancel())
         owner = self._mcp_catalog_change_task_owner

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import time
 from dataclasses import dataclass, field
+from datetime import datetime  # noqa: TC003 - public approval payload annotations are resolved at runtime
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -48,7 +49,6 @@ _UNSET = _UnsetType()
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
-    from datetime import datetime
     from pathlib import Path
     from typing import Protocol
 
@@ -708,14 +708,20 @@ class ApprovalRequestInfo:
     requester_id: str
     # The redacted arguments the card shows, as compact JSON text.
     arguments_preview: str
+    # Whether the preview omitted part of the call's arguments.
+    arguments_truncated: bool
+    # False when the full arguments could not be shown and the card can only be denied.
+    approvable: bool
     # The auto-approval durations the card offers; empty when it offers none.
     auto_approve_minutes: tuple[int, ...]
     expires_at: datetime
+    # When a scheduled call will run, if this approval is for one; None for an immediate call.
+    scheduled_for: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ApprovalDecisionInfo:
-    """How one tool-approval card that ``approval:requested`` reported was decided."""
+    """How one tool-approval card shown in Matrix was decided."""
 
     approval_id: str
     card_event_id: str

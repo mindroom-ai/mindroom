@@ -210,18 +210,8 @@ class _PausedReplyListener(_Listener):
 
 
 @dataclass(eq=False, slots=True)
-class _EndedApprovalListener(_Listener):
-    ended: Callable[[EndedApproval], None] = field(kw_only=True)
-
-
-@dataclass(eq=False, slots=True)
-class _DecidedCardListener(_Listener):
-    decided: Callable[[DecidedCard], None] = field(kw_only=True)
-
-
-@dataclass(eq=False, slots=True)
-class _ShownCardListener(_Listener):
-    shown: Callable[[ShownCard], None] = field(kw_only=True)
+class _CallbackListener[T](_Listener):
+    callback: Callable[[T], None] = field(kw_only=True)
 
 
 @dataclass(eq=False, slots=True)
@@ -235,9 +225,9 @@ class ApprovalSignals:
 
     _paused: dict[str, dict[str, PausedReply]] = field(default_factory=dict, init=False, repr=False)
     _paused_listeners: dict[str, list[_PausedReplyListener]] = field(default_factory=dict, init=False, repr=False)
-    _ended_listeners: list[_EndedApprovalListener] = field(default_factory=list, init=False, repr=False)
-    _decided_listeners: list[_DecidedCardListener] = field(default_factory=list, init=False, repr=False)
-    _shown_listeners: list[_ShownCardListener] = field(default_factory=list, init=False, repr=False)
+    _ended_listeners: list[_CallbackListener[EndedApproval]] = field(default_factory=list, init=False, repr=False)
+    _decided_listeners: list[_CallbackListener[DecidedCard]] = field(default_factory=list, init=False, repr=False)
+    _shown_listeners: list[_CallbackListener[ShownCard]] = field(default_factory=list, init=False, repr=False)
     # One wake-up per detached call someone waits on.
     _wakeups: dict[CallKey, _Wakeup] = field(default_factory=dict, init=False, repr=False)
     # Publication runs on the writer's loop; subscribers may sit on others.
@@ -265,7 +255,7 @@ class ApprovalSignals:
             ended = (
                 []
                 if approval is None
-                else [(listener, partial(listener.ended, approval)) for listener in self._ended_listeners]
+                else [(listener, partial(listener.callback, approval)) for listener in self._ended_listeners]
             )
             return [*self._remove(signal.principal_id, signal.approval_id), *ended]
         if isinstance(signal, _Loaded):
@@ -283,7 +273,7 @@ class ApprovalSignals:
     def _announce(self, signal: object) -> list[tuple[_Listener, Callable[[], None]]]:
         """Tell the listeners of shown and decided cards, and a decided call's waiter, what concerns them."""
         if isinstance(signal, _Shown):
-            return [(listener, partial(listener.shown, signal.card)) for listener in self._shown_listeners]
+            return [(listener, partial(listener.callback, signal.card)) for listener in self._shown_listeners]
         assert isinstance(signal, _Decided), f"unknown approval signal {signal!r}"
         wakeup = self._wakeups.get(signal.call)
         if wakeup is not None:
@@ -291,7 +281,7 @@ class ApprovalSignals:
         card = signal.card
         if card is None:
             return []
-        return [(listener, partial(listener.decided, card)) for listener in self._decided_listeners]
+        return [(listener, partial(listener.callback, card)) for listener in self._decided_listeners]
 
     def _add(self, reply: PausedReply) -> list[tuple[_Listener, Callable[[], None]]]:
         replies = self._paused.setdefault(reply.principal_id, {})
@@ -345,43 +335,26 @@ class ApprovalSignals:
 
     def follow_ended_approvals(self, ended: Callable[[EndedApproval], None]) -> Callable[[], None]:
         """Report each paused reply's approval as it ends, of every principal; return how to stop listening."""
-        listener = _EndedApprovalListener(asyncio.get_running_loop(), ended=ended)
-        with self._lock:
-            self._ended_listeners.append(listener)
-
-        def stop() -> None:
-            with self._lock:
-                listener.active = False
-                if listener in self._ended_listeners:
-                    self._ended_listeners.remove(listener)
-
-        return stop
+        return self._follow(self._ended_listeners, ended)
 
     def follow_decided_cards(self, decided: Callable[[DecidedCard], None]) -> Callable[[], None]:
         """Report each request card whose call is decided, as the decision commits; return how to stop listening."""
-        listener = _DecidedCardListener(asyncio.get_running_loop(), decided=decided)
-        with self._lock:
-            self._decided_listeners.append(listener)
-
-        def stop() -> None:
-            with self._lock:
-                listener.active = False
-                if listener in self._decided_listeners:
-                    self._decided_listeners.remove(listener)
-
-        return stop
+        return self._follow(self._decided_listeners, decided)
 
     def follow_shown_cards(self, shown: Callable[[ShownCard], None]) -> Callable[[], None]:
         """Report each undecided call's request card as it is first shown; return how to stop listening."""
-        listener = _ShownCardListener(asyncio.get_running_loop(), shown=shown)
+        return self._follow(self._shown_listeners, shown)
+
+    def _follow[T](self, listeners: list[_CallbackListener[T]], callback: Callable[[T], None]) -> Callable[[], None]:
+        listener = _CallbackListener(asyncio.get_running_loop(), callback=callback)
         with self._lock:
-            self._shown_listeners.append(listener)
+            listeners.append(listener)
 
         def stop() -> None:
             with self._lock:
                 listener.active = False
-                if listener in self._shown_listeners:
-                    self._shown_listeners.remove(listener)
+                if listener in listeners:
+                    listeners.remove(listener)
 
         return stop
 

@@ -339,6 +339,7 @@ async def emit(
     *,
     continue_on_cancelled: bool = False,
     service: bool = False,
+    should_continue: Callable[[], bool] | None = None,
 ) -> None:
     """Run observer hooks serially for one event; ``service`` marks the runtime's own once-per-process ``bot:ready``."""
     depth = _EMIT_DEPTH.get()
@@ -354,6 +355,8 @@ async def emit(
     token = _EMIT_DEPTH.set(depth + 1)
     try:
         for hook in await _eligible_hooks(registry, event_name, context, service=service):
+            if should_continue is not None and not should_continue():
+                break
             hook_context = _bind_hook_context(registry, hook, context)
             try:
                 await _invoke_hook(hook, hook_context)

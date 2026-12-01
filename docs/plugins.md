@@ -2200,8 +2200,9 @@ from mindroom.plugin_api import ApprovalRequestedContext, decide_tool_approval, 
 
 @hook("approval:requested")
 async def offer_buttons(ctx: ApprovalRequestedContext) -> None:
-    # Show ctx.approval.tool_name and ctx.approval.arguments_preview to ctx.approval.requester_id,
-    # with one button per minute value in ctx.approval.auto_approve_minutes.
+    # Show the requester the tool and arguments preview; link to the Matrix card if truncated.
+    # If ctx.approval.scheduled_for is not None, show when the scheduled call will run.
+    # Offer approve buttons only if ctx.approval.approvable, with timed options from ctx.approval.auto_approve_minutes.
     ...
 
 
@@ -2215,12 +2216,19 @@ async def on_button(approval_id: str, user_id: str, choice: str) -> None:
         await decide_tool_approval(approval_id, acting_user_id=user_id, approve=True, auto_approve_minutes=int(choice))
 ```
 
-`await decide_tool_approval(approval_id, *, acting_user_id, approve, auto_approve_minutes=None, reason=None)` decides exactly as the requester's ✅ or reply on the card would: it records the decision, edits the card, and resumes the paused reply or the background job.
-`auto_approve_minutes` (5, 10, or 30) approves with [auto-approval for that long](tool-approval.md#auto-approval-for-a-few-minutes), and `reason` is recorded with a denial.
-It returns a `ToolApprovalDecisionResult` whose `status` is `"decided"`, `"already_decided"` when the approval was decided or expired before, which changes nothing, or `"not_found"` for an unknown ID.
-It raises `ToolApprovalDecisionRefusedError` and changes nothing unless `acting_user_id` is the approval's requester and may still use its agent in that room, or when `auto_approve_minutes` is given for a card that does not offer auto-approval.
-It raises `RuntimeError` before MindRoom has started, while the agent that posted the card is not running in its room, and when called during a tool call, so an agent's tools cannot decide approvals.
+Before offering an approve button, check `ctx.approval.approvable` and `ctx.approval.arguments_truncated`.
+If the preview is truncated but the card is approvable, direct the requester to the Matrix card to review the full arguments.
+If the card is not approvable, offer only a deny button: approving raises `ToolApprovalDecisionRefusedError` without deciding the card, while denying still works.
+
+`await decide_tool_approval(approval_id, *, acting_user_id, approve, auto_approve_minutes=None, reason=None)` records the requester's decision, edits the card, and resumes the paused reply or the background job.
+`approve` must be a `bool`. `auto_approve_minutes`, if given, must be an `int` of 5, 10, or 30 and is only valid with `approve=True`; it starts [auto-approval for that long](tool-approval.md#auto-approval-for-a-few-minutes).
+`reason` must be a `str` or `None` and is only recorded with a denial.
+It returns a `ToolApprovalDecisionResult` whose `status` is `"decided"` when the requested decision was recorded, `"already_decided"` when the approval was already decided or expired, or `"not_found"` for an unknown or no longer available request card.
+`acting_user_id` must identify the approval's requester, who must currently be a joined member of the card's room and allowed to use its agent there. Otherwise the decision raises `ToolApprovalDecisionRefusedError`.
+A timed approval also raises `ToolApprovalDecisionRefusedError` if the card does not offer it or can no longer start a grant, for example after a configuration change.
+It raises `RuntimeError` if MindRoom is not running, if the agent that posted the card is not in its room, if the homeserver's current membership could not be verified, or if called during a tool call.
 MindRoom trusts the `acting_user_id` it is given, so the plugin must verify who answered, such as by mapping a Slack user to the Matrix ID they linked, before deciding for them.
+**Security for Matrix-based plugins:** Verify the sender is a real human and ignore messages marked `io.mindroom.agent_authored`, even when their Matrix sender looks like the requester. Otherwise an agent could trigger approvals on a user's behalf.
 A plugin that uses it declares `"mindroom_plugin_api": "1.46"` in its manifest.
 
 ## People, agents, and administrators
