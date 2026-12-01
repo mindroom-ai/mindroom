@@ -813,7 +813,7 @@ async def test_calls_and_discovery_recheck_authority(authority: DetachedRequeste
         result = await _script_result(
             f"""{_REFUSAL}
 assert len(list_tools()) == 2
-expected = "This tool is not available to Code Mode in this run. Use list_tools() or search_tools() to see available tools."
+expected = "This tool is not available to Code Mode in this run. Use list_tools() or search_tools(query) to see available tools."
 for qualified in ('unknown.typo', 'shell.run_shell_command'):
     assert refusal(lambda: tool(qualified), 'an unavailable tool ran') == expected
 assert tool('data.reload_config')

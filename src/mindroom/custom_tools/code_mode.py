@@ -268,13 +268,12 @@ class _ScriptCalls:
             return False
         return True
 
-    async def _available_functions(self, toolkit: str) -> list[str]:
-        names = [
-            binding.key.function
+    async def _available_bindings(self, toolkit: str) -> list[PreparedAgentToolBinding]:
+        return [
+            binding
             for binding in self.catalog.bindings()
             if binding.key.toolkit == toolkit and await self._available(binding)
         ]
-        return sorted(names)
 
     async def _invoke(self, index: int, toolkit: object, function: object, arguments: object) -> object:
         self.calls[index] = "invalid", "failed"
@@ -326,12 +325,12 @@ class _ScriptCalls:
         except (PermissionError, UnknownToolError):
             self.calls[index] = "unavailable", "failed"
             # Unknown and refused calls must expose the same live-authorized surface.
-            if available := await self._available_functions(key.toolkit):
+            if available := sorted(binding.key.function for binding in await self._available_bindings(key.toolkit)):
                 failure = f"This tool is not available to Code Mode in this run; available functions in {key.toolkit!r}: {', '.join(available)}."
             else:
                 failure = (
                     "This tool is not available to Code Mode in this run. "
-                    "Use list_tools() or search_tools() to see available tools."
+                    "Use list_tools() or search_tools(query) to see available tools."
                 )
         except Exception as exc:
             # Host exceptions may contain credentials or guest payloads.
@@ -422,11 +421,7 @@ class _ScriptCalls:
             binding = await self.catalog.bind(ToolKey(toolkit, _name(function)))
             await self._authorize(binding)
             return _guest_definition(binding)
-        return [
-            _guest_definition(binding)
-            for binding in self.catalog.bindings()
-            if binding.key.toolkit == toolkit and await self._available(binding)
-        ]
+        return [_guest_definition(binding) for binding in await self._available_bindings(toolkit)]
 
     def summary(self) -> str:
         counts = Counter(self.calls)
