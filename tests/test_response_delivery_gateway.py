@@ -29,6 +29,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, _LargeMessageStrategy
 from mindroom.constants import (
     ACTING_REQUESTER_KEY,
+    DURABLE_DELIVERY_ID_KEY,
     ROUTE_EVENT_TYPE,
     SILENT_SCHEDULE_EVENT_TYPE,
     SILENT_SCHEDULE_NO_REPLY_TOKEN,
@@ -55,6 +56,7 @@ from mindroom.event_journal.matrix_delivery import (
     PermanentDeliveryError,
     RecoveryOutcome,
 )
+from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
 from mindroom.event_journal.sqlite_backend import SqliteBackend
 from mindroom.final_delivery import (
     Cancelled,
@@ -78,7 +80,7 @@ from mindroom.matrix.large_messages import (
 from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
 from mindroom.message_target import MessageTarget
 from mindroom.reply_presentation import NoteKind, Presentation, Segment, note_segment
-from mindroom.reply_scope import current_span, initial_write
+from mindroom.reply_scope import current_span, initial_write, terminal_write
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.response_sources import ResponseSources
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
@@ -2010,53 +2012,111 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         client.room_send.assert_awaited_once()
         assert client.room_send.await_args.kwargs["content"] == row.payload
 
-    @pytest.mark.parametrize("upload_succeeds", [True, False])
-    async def test_shutdown_during_upload_never_claims_the_intent(
+    @pytest.mark.parametrize("reply_row", [False, True], ids=["turn", "reply-row"])
+    async def test_shutdown_cancels_a_blocked_upload_without_claiming_the_intent(
         self,
         tmp_path: Path,
         alice: PrincipalStore,
-        upload_succeeds: bool,
+        reply_row: bool,
     ) -> None:
-        """The outbox owns the intent before upload; shutdown leaves it or the frozen wire payload for restart."""
+        """Either live path can stop during upload without losing its durable intent."""
         gateway = _gateway(tmp_path, alice)
         client = gateway.deps.runtime.client
         uploading = asyncio.Event()
-        release = asyncio.Event()
-        receipt = nio.UploadResponse("mxc://localhost/shutdown")
-
-        async def upload(**_kwargs: object) -> tuple[nio.UploadResponse, None]:
-            uploading.set()
-            await release.wait()
-            if not upload_succeeds:
-                msg = "synthetic upload failure"
-                raise nio.LocalProtocolError(msg)
-            return receipt, None
-
-        client.upload.side_effect = upload
+        never_released = asyncio.Event()
+        upload_cancelled = asyncio.Event()
+        stage = DeliveryStage.INITIAL if reply_row else DeliveryStage.FINAL
         body = "x" * 70_000
         request = SendTextRequest(MessageTarget.resolve(_ROOM_ID, None, "$cause"), body, delivery_turn_id="$cause")
-        task = asyncio.create_task(gateway._send_content(request, _ROOM_ID, {"msgtype": "m.text", "body": body}))
+        content = {"msgtype": "m.text", "body": body}
+
+        async def upload(**_kwargs: object) -> None:
+            uploading.set()
+            try:
+                await never_released.wait()
+            finally:
+                upload_cancelled.set()
+
+        async def deliver() -> None:
+            if reply_row:
+                async with reply_span(alice, source_event_id="$cause", room_id=_ROOM_ID) as handle:
+                    write = initial_write(handle, Presentation(), placeholder_only=True)
+                    await gateway._send_content(replace(request, reply_write=write), _ROOM_ID, content)
+            else:
+                await gateway._send_content(request, _ROOM_ID, content)
+
+        client.upload.side_effect = upload
+        task = asyncio.create_task(deliver())
         try:
             await asyncio.wait_for(uploading.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
-            pending = await _turn_row(alice, DeliveryStage.FINAL)
+            pending = await _turn_row(alice, stage)
             assert pending.payload is None
             assert pending.response_intent is not None
             assert not pending.attempted
-            request_task_cancel(task, process_shutdown=True)
         finally:
-            release.set()
+            request_task_cancel(task, process_shutdown=True)
+        done, _ = await asyncio.wait({task}, timeout=_SHUTDOWN_DRAIN_WINDOW_SECONDS)
+        assert task in done
         with pytest.raises(asyncio.CancelledError):
             await task
-
-        row = await _turn_row(alice, DeliveryStage.FINAL)
-        assert not row.attempted
-        assert row.response_intent == (None if upload_succeeds else pending.response_intent)
+        assert upload_cancelled.is_set()
+        assert await _turn_row(alice, stage) == pending
         client.room_send.assert_not_awaited()
+
         client.upload.side_effect = None
-        client.upload.return_value = (receipt, None)
+        client.upload.return_value = (nio.UploadResponse("mxc://localhost/shutdown"), None)
         client.room_send.return_value = nio.RoomSendResponse("$after-restart", _ROOM_ID)
         assert await DeliveryGateway(gateway.deps).recover_deliveries() == RecoveryOutcome(recovered=1, failed=0)
-        assert client.upload.await_count == (1 if upload_succeeds else 2)
+        assert client.upload.await_count == 2
+
+    async def test_acknowledged_turn_retry_needs_no_encryption_state(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+    ) -> None:
+        """An acknowledged non-reply delivery returns its event even without an encryption-state lookup."""
+        gateway = _gateway(tmp_path, alice)
+        client = gateway.deps.runtime.client
+        client.room_send.return_value = nio.RoomSendResponse("$original", _ROOM_ID)
+        request = SendTextRequest(MessageTarget.resolve(_ROOM_ID, None, "$cause"), "first", delivery_turn_id="$cause")
+        first = await gateway._send_content(request, _ROOM_ID, {"msgtype": "m.text", "body": "first"})
+        assert isinstance(first, DeliveredMatrixEvent)
+        client.rooms = {}
+        client.room_get_state_event.return_value = nio.RoomGetStateEventError("denied", "M_FORBIDDEN")
+
+        retry = await gateway._send_content(request, _ROOM_ID, {"msgtype": "m.text", "body": "regenerated"})
+
+        assert retry == first
+        client.room_get_state_event.assert_not_awaited()
+        client.room_send.assert_awaited_once()
+
+    @pytest.mark.parametrize("stage", [DeliveryStage.INITIAL, DeliveryStage.FINAL])
+    async def test_acknowledged_reply_retry_needs_no_encryption_state(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+        stage: DeliveryStage,
+    ) -> None:
+        """Reusable INITIAL and FINAL slots resolve through the reply decision without readmitting content."""
+        gateway = _gateway(tmp_path, alice)
+        client = gateway.deps.runtime.client
+        client.room_send.return_value = nio.RoomSendResponse("$original", _ROOM_ID)
+        target = MessageTarget.resolve(_ROOM_ID, None, "$cause")
+        async with reply_span(alice, source_event_id="$cause", room_id=_ROOM_ID) as handle:
+            write = (
+                initial_write(handle, Presentation(), placeholder_only=True)
+                if stage is DeliveryStage.INITIAL
+                else terminal_write(handle, Presentation(), state=rl.ReplyState.COMPLETED)
+            )
+            request = SendTextRequest(target, "first", reply_write=write)
+            assert await gateway.send_text(request) == "$original"
+            client.rooms = {}
+            client.room_get_state_event.return_value = nio.RoomGetStateEventError("denied", "M_FORBIDDEN")
+
+            assert await gateway.send_text(replace(request, response_text="regenerated")) == "$original"
+
+        client.room_get_state_event.assert_not_awaited()
+        client.room_send.assert_awaited_once()
 
     async def test_superseded_initial_intent_is_pruned_without_upload(
         self,
@@ -4716,23 +4776,61 @@ async def test_superseding_the_replay_of_an_ended_reply_leaves_its_sources_to_th
 
 @pytest.mark.asyncio
 async def test_a_late_bound_reply_edit_is_found_by_what_it_sent(tmp_path: Path, alice: PrincipalStore) -> None:
-    """Legacy attempted reply rows can reconcile with the edit envelope they actually sent."""
-    await alice.enqueue_matrix_delivery(
-        delivery_id="turn-1",
-        stage=DeliveryStage.FINAL,
-        room_id=_ROOM_ID,
-        thread_id=None,
-        payload={"msgtype": "m.text", "body": "answer"},
+    """After a device change, recover a legacy plain-text edit by matching its historical HTML fallback."""
+    async with reply_span(alice, source_event_id="$cause", room_id=_ROOM_ID) as handle:
+        initial = initial_write(handle, Presentation(), placeholder_only=True)
+        created = await alice.enqueue_reply_row(
+            ReplyRowRequest(handle.reply_id, handle.span_id, decide=initial.decide, stage=DeliveryStage.INITIAL),
+            PreparedReplyRow(payload={"msgtype": "m.text", "body": "placeholder"}),
+        )
+        assert created is not None
+        handle.note(created.applied)
+        final = terminal_write(handle, Presentation(), state=rl.ReplyState.COMPLETED)
+        edited = await alice.enqueue_reply_row(
+            ReplyRowRequest(handle.reply_id, handle.span_id, decide=final.decide, stage=DeliveryStage.FINAL),
+            PreparedReplyRow(payload={"msgtype": "m.text", "body": "answer"}, new_text="historical fallback"),
+        )
+        assert edited is not None
+        assert (await _turn_row(alice, DeliveryStage.FINAL)).edit_target_pending
+    assert await alice.claim_matrix_delivery(delivery_id="$cause", stage=DeliveryStage.INITIAL)
+    await alice.acknowledge_matrix_delivery(
+        delivery_id="$cause",
+        stage=DeliveryStage.INITIAL,
+        event_id="$reply",
+        delivered_projections=(),
     )
-    row = await alice.load_matrix_delivery(delivery_id="turn-1", stage=DeliveryStage.FINAL)
-    assert row is not None
-    claimed = replace(row, attempted=True, reply_id="reply-1", edits_event_id="$reply")
-    find = AsyncMock(return_value="$earlier-copy")
-    with patch("mindroom.delivery_gateway.find_outbox_delivery_event_id_via_room_messages", find):
-        assert await _gateway(tmp_path, alice)._delivered_under_a_previous_device(claimed) == "$earlier-copy"
-    sent = find.await_args.kwargs["delivery_content"]
-    assert sent["m.new_content"]["body"] == "answer"
-    assert sent["m.relates_to"] == {"rel_type": "m.replace", "event_id": "$reply"}
+    claimed = await alice.claim_matrix_delivery(
+        delivery_id="$cause",
+        stage=DeliveryStage.FINAL,
+        sending_device_id="OLD-DEVICE",
+    )
+    assert claimed is not None
+    assert claimed.edits_event_id == "$reply"
+    assert claimed.payload is not None
+    prior = nio.Event.parse_event(
+        {
+            "event_id": "$earlier-copy",
+            "room_id": _ROOM_ID,
+            "sender": _AGENT_USER_ID,
+            "origin_server_ts": 1_000,
+            "type": "m.room.message",
+            "content": {
+                "msgtype": "m.text",
+                "body": "* historical fallback",
+                "format": "org.matrix.custom.html",
+                "formatted_body": "historical fallback",
+                "m.new_content": dict(claimed.payload),
+                "m.relates_to": {"rel_type": "m.replace", "event_id": "$reply"},
+                DURABLE_DELIVERY_ID_KEY: claimed.payload[DURABLE_DELIVERY_ID_KEY],
+            },
+        },
+    )
+    gateway = _gateway(tmp_path, alice, sending_device_id="NEW-DEVICE")
+    client = gateway.deps.runtime.client
+    client.room_messages.return_value = nio.RoomMessagesResponse(_ROOM_ID, [prior], start="start", end=None)
+    assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=1, failed=0)
+    assert (await _turn_row(alice, DeliveryStage.FINAL)).acknowledged_event_id == "$earlier-copy"
+    client.room_send.assert_not_awaited()
 
 
 @pytest.mark.asyncio

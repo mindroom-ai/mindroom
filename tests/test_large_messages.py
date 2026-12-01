@@ -4,7 +4,7 @@ import asyncio
 import copy
 import json
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import aiohttp
@@ -691,29 +691,50 @@ async def test_sidecar_upload_refused_by_a_stopped_owner_logs_at_warning(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("configured_timeout", "expected_timeout"), [(0.001, 0.001), (0, 0), (True, 0)])
-async def test_nonwaiting_sidecar_preparation_bounds_an_upload_that_does_not_return(
+async def test_nonwaiting_sidecar_allows_a_healthy_upload_to_outlast_the_request_timeout(
     monkeypatch: pytest.MonkeyPatch,
-    configured_timeout: object,
-    expected_timeout: float,
 ) -> None:
-    """Recovery must not inherit nio's unbounded upload request timeout."""
-    client = _UploadClient(nio.UploadResponse("mxc://server/unused"))
-    attempted = False
+    """The client's socket stall limits are not a total-transfer deadline for sidecars."""
+    response = nio.UploadResponse("mxc://server/slow-sidecar")
+    client = _UploadClient(response)
 
-    async def hang(**_kwargs: object) -> tuple[object, None]:
-        nonlocal attempted
-        attempted = True
-        await asyncio.Future()
-        pytest.fail("The upload should have been cancelled")
+    async def transfer(**_kwargs: object) -> tuple[nio.UploadResponse, None]:
+        await asyncio.sleep(0.015)
+        return response, None
 
-    monkeypatch.setattr(nio.AsyncClientConfig, "request_timeout", 0)
-    monkeypatch.setattr(client, "config", MagicMock(request_timeout=configured_timeout), raising=False)
-    monkeypatch.setattr(client, "upload", hang)
-    with (
-        patch("mindroom.matrix.large_messages.asyncio.timeout", wraps=asyncio.timeout) as timeout,
-        pytest.raises(MatrixSidecarUploadError) as raised,
-    ):
+    monkeypatch.setattr(client, "config", MagicMock(request_timeout=0.001), raising=False)
+    monkeypatch.setattr(client, "upload", transfer)
+    result = await prepare_large_message(
+        client,
+        "!room:server",
+        _large_text_content("Sample "),
+        room_encrypted=False,
+        prepare_for_encrypted_delivery=True,
+        wait_for_upload_outage=False,
+    )
+    assert result["file"]["url"] == "mxc://server/slow-sidecar"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        TimeoutError("socket read stalled"),
+        nio.UploadError("rate-limited", http_status=429),
+        nio.UploadError("unavailable", http_status=503),
+    ],
+    ids=["socket-timeout", "http-429", "http-503"],
+)
+async def test_nonwaiting_sidecar_reports_transient_upload_failure_without_waiting(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Exception | nio.UploadError,
+) -> None:
+    """A socket stall or transient refusal leaves preparation retryable without an outage loop."""
+    client = _UploadClient(failure)
+    upload = AsyncMock(wraps=client.upload)
+    monkeypatch.setattr(client, "upload", upload)
+    sleep = AsyncMock(side_effect=AssertionError("nonwaiting upload entered the outage sleep loop"))
+    with patch("mindroom.matrix.media.asyncio.sleep", sleep), pytest.raises(MatrixSidecarUploadError) as raised:
         await prepare_large_message(
             client,
             "!room:server",
@@ -722,10 +743,9 @@ async def test_nonwaiting_sidecar_preparation_bounds_an_upload_that_does_not_ret
             prepare_for_encrypted_delivery=True,
             wait_for_upload_outage=False,
         )
-
-    assert attempted
-    timeout.assert_called_once_with(expected_timeout)
-    assert isinstance(raised.value.__cause__, TimeoutError)
+    assert raised.value.__cause__ is (failure if isinstance(failure, Exception) else None)
+    upload.assert_awaited_once()
+    sleep.assert_not_awaited()
 
 
 @pytest.mark.asyncio

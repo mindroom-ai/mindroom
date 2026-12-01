@@ -415,21 +415,20 @@ def _shown_before(reply: rl.Reply, handle: SpanHandle | None) -> Presentation:
 
 
 def _reply_row_wire_content(claimed: MatrixDelivery) -> dict[str, Any]:
-    """Return the event one claimed row sends, wrapping a reply edit whose target was bound late.
+    """Reproduce the envelope of a claimed, pre-upgrade wrapperless reply edit.
 
-    Older rows may store the replacement content alone and bind the target at
-    claim time. Rebuild exactly what those rows sent; new rows already store the envelope.
+    An attempted legacy row must match the physical event it sent, including
+    its outer HTML fallback for plain text. New intents freeze the full edit
+    envelope before claim and never take this compatibility path.
     """
     assert claimed.payload is not None, "a claimed delivery has a wire payload"
     payload = dict(claimed.payload)
     if claimed.reply_id is None or claimed.edits_event_id is None or "m.new_content" in payload:
         return payload
-    new_text = None if claimed.reply_row is None else claimed.reply_row.new_text
-    envelope = build_edit_event_content(
-        event_id=claimed.edits_event_id,
-        new_content=payload,
-        new_text=new_text if new_text is not None else str(payload.get("body", "")),
-    )
+    stored_text = None if claimed.reply_row is None else claimed.reply_row.new_text
+    new_text = stored_text if stored_text is not None else str(payload.get("body", ""))
+    envelope = build_edit_event_content(event_id=claimed.edits_event_id, new_content=payload, new_text=new_text)
+    envelope.update(format="org.matrix.custom.html", formatted_body=payload.get("formatted_body", new_text))
     envelope[DURABLE_DELIVERY_ID_KEY] = payload.get(DURABLE_DELIVERY_ID_KEY)
     return envelope
 
@@ -969,6 +968,25 @@ class DeliveryGateway:
             await self.settle_reply_debt(reply.reply_id)
         return outcome
 
+    async def _frozen_delivery(self, delivery_id: str, stage: DeliveryStage) -> MatrixDelivery | None:
+        """Find a retry that no longer needs admission or preparation as a new response."""
+        row = await self.deps.outbox.load_matrix_delivery(delivery_id=delivery_id, stage=stage)
+        return row if row is not None and (row.attempted or row.acknowledged_event_id is not None) else None
+
+    async def _frozen_reply_payload(self, write: ReplyWrite) -> Mapping[str, object] | None:
+        """Recognize the same reused rows as the transactional reply decision."""
+        if write.stage not in {DeliveryStage.INITIAL, DeliveryStage.FINAL}:
+            return None  # EDITs are sequenced writes, not the reusable INITIAL/FINAL slots.
+        row = await self._frozen_delivery(write.span.delivery_id, write.stage)
+        if row is None or row.reply_id is None:
+            return None
+        if write.create is not None:
+            # An interactive acknowledgement can reuse the reply created by its first write.
+            return row.payload
+        if row.reply_id != write.reply_id or (write.stage is DeliveryStage.FINAL and row.span_id != write.span.span_id):
+            return None
+        return row.payload
+
     async def _send_content(  # noqa: PLR0911
         self,
         request: SendTextRequest,
@@ -1002,9 +1020,13 @@ class DeliveryGateway:
                 requested_delivery = delivered
             return delivered.event_id
 
-        intent = await self._capture_response_intent(request.target, content)
-        if isinstance(intent, MatrixDeliveryFailure):
-            return intent
+        existing = await self._frozen_delivery(request.delivery_turn_id, DeliveryStage.FINAL)
+        payload = None if existing is None else existing.payload
+        intent = None
+        if payload is None:
+            intent = await self._capture_response_intent(request.target, content)
+            if isinstance(intent, MatrixDeliveryFailure):
+                return intent
         preparation_failures: list[MatrixDeliveryFailure] = []
         try:
             event_id = await self._response_delivery(
@@ -1016,6 +1038,7 @@ class DeliveryGateway:
                 stage=DeliveryStage.FINAL,
                 room_id=room_id,
                 thread_id=request.target.resolved_thread_id,
+                payload=payload,
                 response_intent=intent,
                 result=request.delivery_result,
                 turn_key=request.delivery_turn_key,
@@ -1031,6 +1054,29 @@ class DeliveryGateway:
         # reached the room; reporting it as a failed send would make a
         # delivered answer look lost and invite a duplicate.
         return await self._acknowledged_delivery(request.delivery_turn_id, DeliveryStage.FINAL, event_id, content)
+
+    async def _capture_reply_row(
+        self,
+        write: ReplyWrite,
+        target: MessageTarget,
+        content: dict[str, Any],
+        new_text: str | None,
+        result: dict[str, object] | None,
+    ) -> PreparedReplyRow | MatrixDeliveryFailure:
+        """Only a new reply write requires admission and a response intent."""
+        payload = await self._frozen_reply_payload(write)
+        if payload is not None:
+            return PreparedReplyRow(payload=payload, result=result)
+        intent = await self._capture_response_intent(
+            target,
+            content,
+            new_text=None if write.stage is DeliveryStage.INITIAL else new_text or str(content.get("body", "")),
+        )
+        return (
+            intent
+            if isinstance(intent, MatrixDeliveryFailure)
+            else PreparedReplyRow(response_intent=intent, result=result)
+        )
 
     async def _deliver_reply_write(
         self,
@@ -1048,13 +1094,9 @@ class DeliveryGateway:
         prepared. A rule that writes no row raises ``ReplyWriteRefusedError``.
         The returned event is the one the reply shows on.
         """
-        intent = await self._capture_response_intent(
-            target,
-            content,
-            new_text=None if write.stage is DeliveryStage.INITIAL else new_text or str(content.get("body", "")),
-        )
-        if isinstance(intent, MatrixDeliveryFailure):
-            return intent
+        prepared = await self._capture_reply_row(write, target, content, new_text, result)
+        if isinstance(prepared, MatrixDeliveryFailure):
+            return prepared
         preparation_failures: list[MatrixDeliveryFailure] = []
         recorded: list[ReplyRowEnqueue] = []
         refused_failure: MatrixDeliveryFailure | None = None
@@ -1080,7 +1122,7 @@ class DeliveryGateway:
                     stage=write.stage,
                     author_generation=None if write.handle is None else write.handle.runtime.generation,
                 ),
-                PreparedReplyRow(response_intent=intent, result=result),
+                prepared,
                 enqueue=write.enqueue,
                 on_enqueued=enqueued,
             )
