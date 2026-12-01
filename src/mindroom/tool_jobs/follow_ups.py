@@ -11,7 +11,7 @@ from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE
 from mindroom.event_journal import EventClass, EventKind, InboundEvent
 from mindroom.hooks.context import MessageEnvelope
 from mindroom.message_target import MessageTarget
-from mindroom.tool_jobs.conversation import ConversationKey
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.runtime import parent_channel
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
 

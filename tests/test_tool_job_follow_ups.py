@@ -48,7 +48,7 @@ from mindroom.response_turn import (
 from mindroom.session_storage.store import ConversationStore
 from mindroom.thread_utils import history_mentioned_user_ids
 from mindroom.tool_jobs.client_cancel import JobCancelRequest, cancel_jobs_command, cancel_room_jobs
-from mindroom.tool_jobs.conversation import ConversationKey
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import (
     _FOLLOW_UP_LIMIT,
     _follow_up_event_id,

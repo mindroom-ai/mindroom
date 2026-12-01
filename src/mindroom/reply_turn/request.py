@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from mindroom.response_payload_preparation import ResponsePayloadPreparation
     from mindroom.skill_learning.capture import SkillReviewCapture
     from mindroom.timing import DispatchPipelineTiming
-    from mindroom.tool_jobs.conversation import ConversationKey
+    from mindroom.tool_jobs.conversation_key import ConversationKey
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.turn_store import SourcePreparation
 

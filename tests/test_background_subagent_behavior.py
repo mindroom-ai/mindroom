@@ -43,7 +43,8 @@ from mindroom.response_turn import pending_approval_requirements
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.tool_jobs.client_cancel import cancel_stopped_reply_jobs
 from mindroom.tool_jobs.control import current_job_id
-from mindroom.tool_jobs.conversation import ConversationKey, current_source_turn
+from mindroom.tool_jobs.conversation import current_source_turn
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.notices import JobNotices, append_turn_start_job_note, job_notice_context
 from mindroom.tool_jobs.runtime import _REPLY_STOPPED_REASON, describe_job, register_background_runtime

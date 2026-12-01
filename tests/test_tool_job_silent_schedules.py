@@ -17,7 +17,8 @@ from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.response_turn import TurnSinks, collect_streamed_response_content
-from mindroom.tool_jobs.conversation import ConversationKey, current_conversation
+from mindroom.tool_jobs.conversation import current_conversation
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import BackgroundOutcome, register_background_runtime

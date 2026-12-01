@@ -1,4 +1,4 @@
-"""The conversation a reply's background jobs belong to: the key a reply finds them by, and how long it waits for them."""
+"""How a reply finds its jobs, waits for approvals, and carries its turn into a continuation."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.reply_lifecycle import SOURCES_PENDING_OUTCOMES, ReplyState
 from mindroom.reply_scope import current_span
 from mindroom.tool_jobs.control import job_owns_execution
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.legacy_source_turn import legacy_source_turn
 from mindroom.tool_jobs.runtime import SOURCE_TURN_KEY, get_background_runtime
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
@@ -17,21 +18,6 @@ if TYPE_CHECKING:
     from mindroom.event_journal.replies import ReplyStore
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
-
-
-@dataclass(frozen=True)
-class ConversationKey:
-    """The background work of one requester in one conversation, owned by the entity that answers there.
-
-    That entity is an agent, or a team, which owns the work its members started.
-    """
-
-    recipient: str
-    room_id: str
-    thread_id: str | None
-    requester_id: str
-    # Work a silent schedule started is reported silently, so visible replies never hear of it, and the reverse.
-    silent: bool
 
 
 @dataclass(frozen=True)

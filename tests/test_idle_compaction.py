@@ -63,6 +63,8 @@ from mindroom.response_lifecycle import ResponseLifecycleCoordinator
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.types import ConversationSession
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, THREAD_TAGS_EVENT_TYPE
+from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
+from mindroom.tool_jobs.runtime import BackgroundOutcome, register_background_runtime
 from mindroom.tool_system.runtime_context import require_tool_runtime_context
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
@@ -85,6 +87,7 @@ from tests.history_helpers import (
 )
 from tests.providers.anthropic_family_support import claude_message, native_settings, route_provider
 from tests.providers.golden_support import Wire
+from tests.tool_job_helpers import start_job, tool_job_runtime, wait_for_status
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -516,6 +519,33 @@ def test_quiet_time_uses_turn_end_and_storage_touch_without_moving_cache_expiry(
     window = partial(idle_compaction_window, visible_runs=[run, late], policy=policy, now=_T0 + 1000)
     assert window(_T0 + 1000, idle_seconds_override=120) == (_T0 + 1120, _T0 + 3490)
     assert window(_T0 + 1000, idle_seconds_override=2480) is None
+
+
+@pytest.mark.asyncio
+async def test_ended_unconsumed_job_blocks_idle_compaction(idle_compaction_env: _Environment) -> None:
+    """A conversation with no live work still blocks while an ended job awaits reporting."""
+    case = idle_compaction_env
+    runtime = await tool_job_runtime(case.paths.storage_root)
+    instance = pin_background_tool_jobs(case.config, case.paths)
+    register_background_runtime(case.paths, runtime)
+    blocked, _ = case.bot.idle_blocker(_ROOM, _THREAD)
+    owner = case.bot.build_execution_identity(target=_TARGET, user_id=_REQUESTER)
+
+    async def operation() -> BackgroundOutcome:
+        return BackgroundOutcome("completed", "saved answer")
+
+    try:
+        assert not blocked()
+        await start_job(runtime, "ended", tool_name="example", depth=0, adapter={}, owner=owner, operation=operation)
+        await wait_for_status(runtime, "ended", "completed")
+        assert not runtime.live_jobs()
+        assert blocked()
+        waited = await runtime.wait("ended", owner=owner, depth=0)
+        await runtime.acknowledge_wait("ended", waited.claim)
+        assert not blocked()
+    finally:
+        release_background_tool_jobs(case.paths, instance)
+        await runtime.shutdown()
 
 
 @pytest.mark.asyncio

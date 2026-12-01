@@ -19,7 +19,7 @@ from mindroom.scheduling.scheduled_run_records import (
     record_silent_schedule_result_if_needed,
     record_silent_schedule_started_if_needed,
 )
-from mindroom.tool_jobs.conversation import ConversationKey
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_envelope
 from tests.conftest import plant_workspace_entry, request_envelope, test_runtime_paths
 

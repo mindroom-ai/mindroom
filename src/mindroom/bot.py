@@ -158,7 +158,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.media import MatrixMediaEvent
     from mindroom.room_settings import RoomSetting
     from mindroom.runtime_protocols import OrchestratorRuntime
-    from mindroom.tool_jobs.conversation import ConversationKey
+    from mindroom.tool_jobs.conversation_key import ConversationKey
 
     from .delivery_gateway import ResponseIdentity
     from .dispatch_callback_outcome import TurnDispatchOutcome
@@ -1107,7 +1107,9 @@ class AgentBot:
             return any(
                 matches(job.owner.recipient, job.owner.room_id, job.owner.resolved_thread_id)
                 for job in runtime.live_jobs()
-            ) or any(matches(*key[:3]) for key in runtime.follow_up_candidate_revisions())
+            ) or any(
+                matches(key.recipient, key.room_id, key.thread_id) for key in runtime.follow_up_candidate_revisions()
+            )
 
         async def async_journal_blocked() -> bool:
             store = self.journal_principal()

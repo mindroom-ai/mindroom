@@ -7,8 +7,7 @@ import hashlib
 import json
 import re
 from collections import Counter
-from contextlib import asynccontextmanager, contextmanager, suppress
-from contextvars import ContextVar
+from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -58,7 +57,8 @@ from mindroom.tool_jobs.control import (
     job_control_context,
     pending_human_messages_context,
 )
-from mindroom.tool_jobs.instances import tool_job_instance
+from mindroom.tool_jobs.conversation_key import ConversationKey
+from mindroom.tool_jobs.instances import get_background_runtime, tool_job_instance
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.progress import cap_progress, tool_progress_reporter
@@ -71,7 +71,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.parent_updates import ParentChannelState, ParentUpdate
     from mindroom.event_journal import EventJournalStore, SavedToolJob, ToolJobStore
-    from mindroom.tool_jobs.conversation import ConversationKey
     from mindroom.tool_jobs.execution_authority import JobTool
 
 type _HumanWaitKind = Literal["secret", "desktop", "user"]
@@ -108,7 +107,6 @@ type _Cleanup = Callable[[BackgroundJob], Awaitable[BackgroundOutcome | None]]
 type _Continues = Callable[[BackgroundJob], bool]
 # A job's current access: proven allowed, proven denied, or still resolving, such as while room membership loads.
 type JobGrant = Literal["allowed", "denied", "pending"]
-type FollowUpKey = tuple[str, str, str | None, str, bool]
 
 
 class JobAccessError(ValueError):
@@ -503,7 +501,7 @@ def _ended_room_key(job: BackgroundJob | None) -> tuple[str, str] | None:
     return (job.owner.recipient, job.owner.room_id)
 
 
-def _follow_up_candidate_key(job: BackgroundJob | None) -> FollowUpKey | None:
+def _follow_up_candidate_key(job: BackgroundJob | None) -> ConversationKey | None:
     if (
         job is None
         or job.status not in TERMINAL_STATUSES
@@ -530,12 +528,16 @@ def _active_parent_entries(
     )
 
 
-def _follow_up_key(job: BackgroundJob) -> FollowUpKey | None:
+def _follow_up_key(job: BackgroundJob) -> ConversationKey | None:
     owner = job.owner
     if owner.room_id is None or owner.requester_id is None:
         return None
     silent = job.source_kind == SILENT_SCHEDULE_SOURCE_KIND
-    return (owner.recipient, owner.room_id, owner.resolved_thread_id, owner.requester_id, silent)
+    return ConversationKey(owner.recipient, owner.room_id, owner.resolved_thread_id, owner.requester_id, silent)
+
+
+def _owner_bucket(key: ConversationKey) -> tuple[str, str, str | None, str]:
+    return (key.recipient, key.room_id, key.thread_id, key.requester_id)
 
 
 def _report_failed_drain(job_id: str, drain: asyncio.Task[BackgroundJob]) -> None:
@@ -572,29 +574,6 @@ def undelivered_workflow_jobs(runtime_paths: RuntimePaths) -> frozenset[str] | N
     """Return job IDs whose terminal outcome is unsaved, or None while no runtime exists."""
     runtime = get_background_runtime(runtime_paths)
     return None if runtime is None else runtime._undelivered_jobs()
-
-
-_SCOPED_RUNTIME: ContextVar[tuple[RuntimePaths, ToolJobRuntime | None] | None] = ContextVar(
-    "scoped_tool_job_runtime",
-    default=None,
-)
-
-
-@contextmanager
-def background_runtime_scope(runtime_paths: RuntimePaths, runtime: ToolJobRuntime | None) -> Iterator[None]:
-    """Use only this invocation's jobs, masking the managed instance even when no jobs are present."""
-    token = _SCOPED_RUNTIME.set((runtime_paths, runtime))
-    try:
-        yield
-    finally:
-        _SCOPED_RUNTIME.reset(token)
-
-
-def get_background_runtime(runtime_paths: RuntimePaths) -> ToolJobRuntime | None:
-    """Find the scoped or managed runtime for one storage root, if present."""
-    if (scoped := _SCOPED_RUNTIME.get()) is not None:
-        return scoped[1] if scoped[0] == runtime_paths else None
-    return instance.runtime if (instance := tool_job_instance(runtime_paths)) is not None else None
 
 
 def register_background_runtime(runtime_paths: RuntimePaths, runtime: ToolJobRuntime) -> None:
@@ -705,8 +684,8 @@ class ToolJobRuntime:
         self._by_conversation: dict[tuple[str, str | None, str | None, str | None], dict[str, _Entry]] = {}
         self._live: dict[str, _Entry] = {}
         self._claimed: set[str] = set()
-        self._follow_up_candidates: dict[FollowUpKey, dict[str, _Entry]] = {}
-        self._follow_up_revisions: dict[FollowUpKey, int] = {}
+        self._follow_up_candidates: dict[ConversationKey, dict[str, _Entry]] = {}
+        self._follow_up_revisions: dict[ConversationKey, int] = {}
         self._candidate_revision = 0
         self._ended_room_counts: dict[tuple[str, str], int] = {}
         # Refreshed after deletions; expire_ended is the sole delete path for cold rows.
@@ -773,11 +752,11 @@ class ToolJobRuntime:
                     results[saved.job_id] = entry.job
         return tuple(results.values())
 
-    def follow_up_candidate_revisions(self) -> dict[FollowUpKey, int]:
+    def follow_up_candidate_revisions(self) -> dict[ConversationKey, int]:
         """Return the current revision for every conversation with unconsumed depth-0 terminal candidates."""
         return dict(self._follow_up_revisions)
 
-    def follow_up_candidate_jobs(self, key: FollowUpKey) -> tuple[BackgroundJob, ...]:
+    def follow_up_candidate_jobs(self, key: ConversationKey) -> tuple[BackgroundJob, ...]:
         """Return one conversation's unconsumed depth-0 terminal candidates."""
         return tuple(entry.job for entry in self._follow_up_candidates.get(key, {}).values())
 
@@ -802,7 +781,7 @@ class ToolJobRuntime:
             if entry.job.status == "awaiting_approval" and (reason := _entry_waiting_on(entry)) is not None
         }
 
-    def _bump_candidate_revision(self, key: FollowUpKey) -> None:
+    def _bump_candidate_revision(self, key: ConversationKey) -> None:
         self._candidate_revision += 1
         self._follow_up_revisions[key] = self._candidate_revision
 
@@ -1138,7 +1117,7 @@ class ToolJobRuntime:
 
         A job being cancelled is left out, and so is one whose requester's access is unresolved or gone.
         """
-        entries = self._by_conversation.get((key.recipient, key.room_id, key.thread_id, key.requester_id), {})
+        entries = self._by_conversation.get(_owner_bucket(key), {})
         return tuple(
             entry.job
             for entry in entries.values()
@@ -1374,7 +1353,7 @@ class ToolJobRuntime:
         include: Callable[[ParentChannelState], bool],
     ) -> tuple[BackgroundJob, ...]:
         async with self._lock:
-            entries = self._by_conversation.get((key.recipient, key.room_id, key.thread_id, key.requester_id), {})
+            entries = self._by_conversation.get(_owner_bucket(key), {})
             return tuple(
                 [
                     await self._snapshot(entry)
@@ -1396,7 +1375,7 @@ class ToolJobRuntime:
         """Return jobs still eligible to wake their idle caller."""
         return await self._active_parent_jobs(key, can_wake_for_blocker)
 
-    def blocker_follow_up_candidate_keys(self) -> set[FollowUpKey]:
+    def blocker_follow_up_candidate_keys(self) -> set[ConversationKey]:
         """Return conversations that may have an idle blocker to admit."""
         return {
             key
@@ -1951,12 +1930,7 @@ class ToolJobRuntime:
                 return ()
             ended = [
                 await self._snapshot(entry)
-                for entry in list(
-                    self._follow_up_candidates.get(
-                        (key.recipient, key.room_id, key.thread_id, key.requester_id, key.silent),
-                        {},
-                    ).values(),
-                )
+                for entry in list(self._follow_up_candidates.get(key, {}).values())
                 if entry.job.status in TERMINAL_STATUSES
                 and not entry.job.consumed
                 and entry.claim is None
@@ -1977,10 +1951,7 @@ class ToolJobRuntime:
                 return _ConversationWorkingState()
             has_active = False
             ended: list[BackgroundJob] = []
-            for entry in self._by_conversation.get(
-                (key.recipient, key.room_id, key.thread_id, key.requester_id),
-                {},
-            ).values():
+            for entry in self._by_conversation.get(_owner_bucket(key), {}).values():
                 if (entry.job.source_kind == SILENT_SCHEDULE_SOURCE_KIND) != key.silent:
                     continue
                 status = entry.job.status

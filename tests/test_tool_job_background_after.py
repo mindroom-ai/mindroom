@@ -7,6 +7,7 @@ import json
 from contextlib import nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -18,6 +19,9 @@ from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.custom_tools.dynamic_tools import DynamicToolsToolkit
 from mindroom.custom_tools.filesystem import FilesystemTools
 from mindroom.custom_tools.job import JobTools
+from mindroom.custom_tools.subagent_parent import SubagentParentTools
+from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
+from mindroom.delegation.state import STEER_SUBAGENT
 from mindroom.llm.provider import ToolSpec
 from mindroom.llm.runs import RunStatus
 from mindroom.participation import ParticipationGate
@@ -28,14 +32,14 @@ from mindroom.tool_jobs.execution import approval_can_run_as_job, offered_defini
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.results import encode_tool_result
-from mindroom.tool_jobs.runtime import register_background_runtime
+from mindroom.tool_jobs.runtime import ManagedJobToolkit, register_background_runtime
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_scope
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.construction import ToolConstruction
 from mindroom.tool_system.dynamic_toolkits import DeferredToolkit, ToolDeferral
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_access import tool_definition
-from mindroom.tool_system.tool_function import ToolGate
+from mindroom.tool_system.tool_function import BoundToolRun, ToolGate
 from mindroom.tools.shell import shell_tools
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
@@ -557,49 +561,75 @@ def _stopping_tool() -> JobTool:
     return replace(tool, function=replace(tool.function, stop_after_call=True))
 
 
+class _ManagedTools(Toolkit, ManagedJobToolkit):
+    """A toolkit that prepares its own job after any required approval."""
+
+
 @pytest.mark.parametrize(
-    ("case", "depth", "owned", "expected"),
+    ("case", "mode", "approval"),
     [
-        ("ordinary", 0, False, "managed"),
-        ("ordinary", 1, False, "inline"),
-        ("ordinary", 0, True, "inline"),
-        ("stops_step", 0, False, "inline"),
-        ("job", 0, False, "native"),
-        ("job", 1, True, "native"),
-        ("run_connection", 0, False, "native"),
-        ("excluded", 0, False, "native"),
+        ("ordinary", "managed", True),
+        ("nested", "inline", True),
+        ("already_owned", "inline", True),
+        ("inline_only", "inline", True),
+        ("cli", "inline", True),
+        ("stops_step", "inline", False),
+        ("explicit_approval", "inline", False),
+        ("job", "native", False),
+        ("job_in_child", "native", False),
+        ("subagent_parent", "native", False),
+        ("workflow_peers", "native", False),
+        ("native_run", "native", False),
+        ("compact_context", "native", False),
+        ("file_free", "native", False),
+        ("run_connection", "native", False),
+        ("excluded", "native", True),
+        ("managed_toolkit", "managed", False),
+        ("steer", "native", True),
     ],
 )
-def test_wait_mode_classifies_every_call_from_current_policy(
-    tmp_path: Path,
-    case: str,
-    depth: int,
-    owned: bool,
-    expected: str,
-) -> None:
-    """One classifier decides definition projection and execution for each kind of assembled function.
-
-    A function MindRoom adds beside its assembled toolkits is never classified; ``test_tool_job_sdk_functions.py`` covers it.
-    """
+def test_wait_mode_and_approval_eligibility(tmp_path: Path, case: str, mode: str, approval: bool) -> None:
+    """Compare execution placement and approval placement, including where they intentionally differ."""
     paths = _runtime_paths(tmp_path)
     config = Config(
         background_tool_jobs=BackgroundToolJobsConfig(exclude_toolkits=["shell"]),
         agents={"leader": AgentConfig(display_name="Leader")},
     )
     context = _delegate_runtime_context(config, paths)
-    tools = {
-        "ordinary": lambda: job_tool(_ordinary),
-        "stops_step": _stopping_tool,
-        "job": lambda: toolkit_job_tools(
-            JobTools(paths),
-            authored_name="job",
-        )["job"],
-        "run_connection": lambda: toolkit_job_tools(_ConnectedTools(), authored_name="connected")["query"],
-        "excluded": _excluded_tool,
+    ordinary = job_tool(_ordinary)
+    # Change only the relevant predicate; other flags on these real tools need not match their class's policy.
+    toolkits = {
+        "job": lambda: JobTools(paths),
+        "job_in_child": lambda: JobTools(paths),
+        "subagent_parent": lambda: Mock(spec=SubagentParentTools),
+        "workflow_peers": lambda: WorkflowPeerTools(run_id="run", node_key="node"),
+        "run_connection": _ConnectedTools,
+        "managed_toolkit": lambda: _ManagedTools(name="managed"),
     }
-    tool = tools[case]()
-    with tool_runtime_context(context), job_control_context(JobControl()) if owned else nullcontext():
-        assert wait_mode(tool, depth=depth, context=context) == expected
+    flags = {
+        "native_run": {"bind_run": lambda _host: BoundToolRun(middleware=AsyncMock())},
+        "compact_context": {"registered_toolkit": "compact_context"},
+        "file_free": {"allow_output_files": False},
+        "explicit_approval": {"require_explicit_approval": True},
+        "steer": {"name": STEER_SUBAGENT, "registered_toolkit": "delegate"},
+    }
+    if case in toolkits:
+        tool = replace(ordinary, toolkit=toolkits[case]())
+    elif case == "excluded":
+        tool = _excluded_tool()
+    elif case == "stops_step":
+        tool = _stopping_tool()
+    else:
+        tool = replace(ordinary, function=replace(ordinary.function, **flags.get(case, {})))
+    owned = case in {"already_owned", "job_in_child"}
+    with (
+        tool_runtime_context(context),
+        job_control_context(JobControl()) if owned else nullcontext(),
+        cli_dispatch_scope(active=case == "cli"),
+    ):
+        depth = int(case in {"nested", "job_in_child"})
+        assert approval_can_run_as_job(tool.function, tool.toolkit) is approval
+        assert wait_mode(tool, depth=depth, context=context, inline_only=case == "inline_only") == mode
 
 
 def test_a_call_a_cli_command_makes_runs_inline(tmp_path: Path) -> None:

@@ -134,20 +134,25 @@ def _declares_background_after(parameters: Mapping[str, Any]) -> bool:
     return BACKGROUND_AFTER in parameters.get("properties", {})
 
 
+def _always_in_reply(function: ToolFunction, toolkit: Toolkit) -> bool:
+    """Recognize the static constraints shared by approval and execution."""
+    return (
+        isinstance(toolkit, JobTools | SubagentParentTools | WorkflowPeerTools)
+        or function.requires_native_run
+        or function.registered_toolkit == "compact_context"
+        or not function.allow_output_files  # Collecting a job can save its result to the workspace.
+        or requires_connect(toolkit)  # A connection opened for one run must finish its calls inside that run.
+    )
+
+
 def approval_can_run_as_job(function: ToolFunction, toolkit: Toolkit) -> bool:
     """Whether a function of ``toolkit`` without a gate of its own can ask a rule's approval as its call's job."""
     return not (
+        _always_in_reply(function, toolkit)
         # A toolkit that prepares its calls' jobs is asked only once the call has its approval, as any call is.
-        isinstance(toolkit, JobTools | SubagentParentTools | WorkflowPeerTools | ManagedJobToolkit)
+        or isinstance(toolkit, ManagedJobToolkit)
         or function.controls_run
         or function.require_explicit_approval
-        or function.requires_native_run
-        # Collected jobs can save their results, so file-free functions need inline approvals too.
-        or not function.allow_output_files
-        # Mid-turn compaction acts on the enclosing model loop, never from a detached job.
-        or function.registered_toolkit == "compact_context"
-        # A connection opened for one run must finish its calls inside that run.
-        or requires_connect(toolkit)
     )
 
 
@@ -174,14 +179,9 @@ def wait_mode(
     ``inline_only`` forces calls that could otherwise become managed jobs to stay inline.
     """
     if (
-        isinstance(tool.toolkit, JobTools | SubagentParentTools | WorkflowPeerTools)
-        or tool.function.requires_native_run
-        or tool.function.registered_toolkit == "compact_context"
+        _always_in_reply(tool.function, tool.toolkit)
         or (tool.function.registered_toolkit == "delegate" and tool.function.name == STEER_SUBAGENT)
-        or not tool.function.allow_output_files  # Collecting a job can save its result to the workspace.
         or _is_background_job_excluded(tool, context)
-        # A connection opened for one run must finish its calls inside that run.
-        or requires_connect(tool.toolkit)
     ):
         return "native"
     # A call a CLI command makes returns to that command, whose own result is what the reply saves.
