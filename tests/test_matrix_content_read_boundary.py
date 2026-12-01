@@ -22,6 +22,8 @@ _RAW_READERS = {
     "matrix/client_delivery.py": "the write boundary: its request sends content and answers with an event ID",
     "matrix/history_visibility.py": "walks membership events",
     "matrix/relation_lookup.py": "reads an event's relations",
+    "matrix/room_thread_pages.py": "classifies thread roots by metadata and passes through wire events",
+    "matrix/room_thread_reads.py": "hands roots to thread_root_body_preview and replies to workflow metadata readers",
     "model_selection_scope.py": "reads a thread root's relations and whether it was redacted",
 }
 
