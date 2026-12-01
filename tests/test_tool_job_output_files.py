@@ -672,6 +672,36 @@ async def test_collect_output_redirect_coalesces_chained_deltas_and_preserves_sy
     assert (await lookup(case.runtime, second_id, owner=case.owner, depth=0)).consumed
 
 
+@pytest.mark.parametrize("oversized", [False, True], ids=["consumes-inline", "releases-past-cap"])
+async def test_failed_non_shell_job_wait_skips_explicit_output_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    oversized: bool,
+) -> None:
+    """An inline failure consumes the job; a failure too large to auto-save releases it for retry."""
+    async with _output_agent(tmp_path, monkeypatch, max_bytes=16 if oversized else None) as case:
+        error = _LARGE_RESULT if oversized else "Background tool failed."
+        job_id = await case.save_payload_job("b" * 64, ToolResultPayload(None, error=error), status="failed")
+        turn, _, _ = await case.owned_turn(
+            calls(tool_call("job", "wait-failed", action="wait", job_id=job_id, mindroom_output_path="out.txt")),
+            answer("done"),
+        )
+        [result] = turn.tools or []
+        assert result.is_error
+        assert turn.failing_tools
+        assert not (case.workspace / "out.txt").exists()
+        assert (await lookup(case.runtime, job_id, owner=case.owner, depth=0)).consumed is not oversized
+        if oversized:
+            receipt = literal_eval(str(result.result))["mindroom_tool_output"]
+            assert receipt["status"] == "error"
+            assert "16 byte auto-save limit" in receipt["error"]
+            reclaimed = await case.runtime.wait(job_id, owner=case.owner, depth=0, timeout=0)
+            assert reclaimed.claim is not None
+            await case.runtime.release_wait(job_id, reclaimed.claim)
+        else:
+            assert str(result.result) == error
+
+
 @pytest.mark.parametrize(("max_bytes", "committed"), [(None, True), (16, False)], ids=["commits", "releases"])
 async def test_failed_managed_shell_job_wait_redirect(
     tmp_path: Path,

@@ -12075,6 +12075,7 @@ It is the working directory (`base_dir`) of `filesystem` and `shell`, and genera
 Supported tools also take an optional `mindroom_output_path` argument.
 Set it to a workspace-relative file path to save the tool's full output to that file and return a short receipt to the model instead.
 The path must name a file inside the workspace; absolute paths, `..`, paths that start with `~` or contain `$` or `%`, symlinks, and paths inside a `.git` directory are refused.
+Failures reported as tool errors stay inline unless oversized, in which case they auto-save without writing to `mindroom_output_path`; a shell command that exits nonzero still saves its output to the requested path.
 Without `mindroom_output_path`, outputs larger than `defaults.tool_output_auto_save_threshold_bytes` (integer, at least 1, default `51200`, which is 50 KiB) are saved under `mindroom_tool_outputs/` in the workspace, and the model receives the path, size, format, a preview, and a note to read the file in parts, because reading it whole would only save it again.
 Later auto-saves sweep generated files in `mindroom_tool_outputs/` older than 24 hours and normally retain at most 128; use `mindroom_output_path` for files you need to keep.
 `MINDROOM_TOOL_OUTPUT_REDIRECT_MAX_BYTES` sets the largest output either kind of save writes (default 64 MiB).
@@ -17497,10 +17498,10 @@ Job access requires the original requester, conversation, and current local tool
 A team member sees only its own jobs.
 Changing a tool's authored settings, other than for MCP tools, cancels its still-running jobs and blocks access to their saved results until the settings match again.
 Include/exclude filters remain checked per function.
-Output redirection and automatic output saving apply to the completed child result, while released waits return the job handle directly.
+Output redirection applies to completed child results, while released waits return the job handle directly.
+Subagent failures stay inline unless oversized, in which case they auto-save without writing to `mindroom_output_path`.
 `job(action="list")` rediscovers handles after compaction, later turns, and a restart.
-An agent's `job` tool also accepts `mindroom_output_path`: `wait` saves the returned result.
-Large supported results use the same configured automatic file-saving policy as other tools.
+An agent's `job` tool also accepts `mindroom_output_path` for `wait`, following the [same output rules as other tools](https://docs.mindroom.chat/tools/execution-and-coding/#workspace-and-tool-output-files).
 Redirecting a stored result does not rerun the original tool or change its saved output.
 Removing a toolkit, changing its execution scope, the agent's `file_access`, or its provenance, or excluding a function revokes access.
 

@@ -32,6 +32,7 @@ from tests.delegation_helpers import (
     approval_executor,
     authored_prompts,
     default_delegation_executor,
+    direct_failure_text,
     native_delegation_config,
     offered_tools,
     respond,
@@ -130,7 +131,7 @@ class _Harness:
             delegation_executor=default_delegation_executor(),
         )
 
-    async def run(self, call: Awaitable[str], config: Config | None = None) -> str:
+    async def run[Result](self, call: Awaitable[Result], config: Config | None = None) -> Result:
         context = _delegate_runtime_context(config or self.config, self.paths, execution_identity=self.identity)
         with tool_runtime_context(context):
             return await call
@@ -149,6 +150,7 @@ async def test_inline_persona_starts_self_child(tmp_path: Path, monkeypatch: pyt
         harness.toolkit.run_subagent(task="Review the plan", system_prompt="Inline {x} prompt", tools=["filesystem"]),
     )
 
+    assert isinstance(result, str)
     assert "Reply 0." in result
     assert authored_prompts(harness.model) == ["Inline {x} prompt"]
     system = "\n".join(str(m.content) for m in harness.model.requests[0].messages if m.role == "system")
@@ -227,7 +229,7 @@ async def test_invalid_authoring_is_refused_before_a_child_runs(
 
     result = await harness.run(harness.toolkit.run_subagent(task="Do it", **arguments))
 
-    assert result.startswith(refusal)
+    assert direct_failure_text(result).startswith(refusal)
     assert authored_prompts(harness.model) == []
 
 
@@ -302,7 +304,7 @@ async def test_follow_up_after_caller_lost_a_tool_is_refused(
         config=_config(tools=reduced),
     )
 
-    assert refusal in result
+    assert refusal in direct_failure_text(result)
     assert authored_prompts(harness.model) == ["P"]
 
 
@@ -330,7 +332,7 @@ async def test_a_new_subagent_takes_filesystem_by_an_old_name_and_a_saved_profil
     tools = ["coding", "file.read_file"]
     await harness.run(harness.toolkit.run_subagent(task="Read", system_prompt="P", tools=tools))
 
-    assert "unknown tool 'coding'" in refused
+    assert "unknown tool 'coding'" in direct_failure_text(refused)
     assert harness.session_child()["persona"]["tools"] == ["filesystem", "filesystem.read_file"]
 
 
@@ -351,7 +353,9 @@ async def test_a_direct_follow_up_is_refused_for_its_lost_tool_before_its_revoke
         config=reloaded,
     )
 
-    assert result == "Subagent tool 'filesystem' is no longer available to you; start a new subagent."
+    assert (
+        direct_failure_text(result) == "Subagent tool 'filesystem' is no longer available to you; start a new subagent."
+    )
     assert authored_prompts(harness.model) == ["P"]
 
 
@@ -367,7 +371,7 @@ async def test_persona_naming_a_function_its_caller_lacks_never_runs(
         harness.toolkit.run_subagent(task="Save it", system_prompt="P", tools=["filesystem.write_file"]),
     )
 
-    assert "'filesystem.write_file' is not available to you" in result
+    assert "'filesystem.write_file' is not available to you" in direct_failure_text(result)
     assert authored_prompts(harness.model) == []
 
 
@@ -719,7 +723,7 @@ async def test_fresh_direct_persona_checks_the_current_config(tmp_path: Path, mo
         config=_config(tools=()),
     )
 
-    assert result.startswith("Cannot delegate: unknown tool 'filesystem'. Your tools: ")
+    assert direct_failure_text(result).startswith("Cannot delegate: unknown tool 'filesystem'. Your tools: ")
     assert authored_prompts(harness.model) == []
 
 
@@ -736,6 +740,7 @@ async def test_plain_delegation_never_lists_caller_tools(tmp_path: Path, monkeyp
 
     result = await harness.run(harness.toolkit.run_subagent(task="Summarize.", agent_name="child"))
 
+    assert isinstance(result, str)
     assert "Reply 0." in result
 
 
@@ -757,7 +762,7 @@ async def test_authored_skills_are_checked_against_the_callers_skills(
     refused = await harness.run(harness.toolkit.run_subagent(task="Read.", system_prompt="P", skills=["absent"]))
     await harness.run(harness.toolkit.run_subagent(task="Read.", system_prompt="P", skills=["research"]))
 
-    assert refused == "Cannot delegate: unknown skill 'absent'. Your skills: research."
+    assert direct_failure_text(refused) == "Cannot delegate: unknown skill 'absent'. Your skills: research."
     assert harness.session_child()["persona"]["skills"] == ["research"]
 
 
@@ -857,7 +862,13 @@ async def test_authored_knowledge_narrows_the_childs_knowledge_bases(
         harness.toolkit.run_subagent(task="Read.", system_prompt="P", tools=["filesystem"], knowledge=["faq"]),
     )
 
-    assert refused == "Cannot delegate: unknown knowledge base 'wiki'. Your knowledge bases: docs, faq."
-    assert refused_files == "Cannot delegate: unknown knowledge base 'notes'. Your knowledge bases: docs, faq."
+    assert (
+        direct_failure_text(refused)
+        == "Cannot delegate: unknown knowledge base 'wiki'. Your knowledge bases: docs, faq."
+    )
+    assert (
+        direct_failure_text(refused_files)
+        == "Cannot delegate: unknown knowledge base 'notes'. Your knowledge bases: docs, faq."
+    )
     assert requested == [("faq",)]
     assert harness.session_child()["persona"]["knowledge"] == ["faq"]

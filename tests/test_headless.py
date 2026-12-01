@@ -24,6 +24,7 @@ import structlog
 from mindroom import headless, logging_config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.headless import HeadlessConfigError, HeadlessRun, run_turn, validate_config
+from mindroom.llm.errors import ProviderError
 from mindroom.llm.media import File
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
@@ -33,7 +34,7 @@ from mindroom.providers import model_http_client
 from mindroom.providers.errors import missing_api_key_error
 from mindroom.shell.output_capture import ShellOutputDestination
 from tests.conftest import install_model_providers, requires_linux
-from tests.fakes.scripted_model import Await, ScriptedModel, answer, tool_call
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
 from tests.providers.anthropic_family_support import claude_message
@@ -701,6 +702,48 @@ async def test_subagent_redirect_receipt_names_the_saved_file(
     assert receipt["path"] == str(saved.resolve())
     assert saved.read_text().startswith("the child's answer")
     assert _files(workdir) == []
+
+
+@pytest.mark.asyncio
+async def test_failed_subagent_keeps_requested_output_file(
+    tmp_path: Path,
+    workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The parent sees a failed direct child's error and ID, not a receipt for its requested report."""
+
+    async def fail_child() -> None:
+        message = "Could not generate the report."
+        raise ProviderError(message, provider="Synthetic")
+
+    call = tool_call(
+        "run_subagent",
+        "report",
+        agent_name="coder",
+        task="Write report",
+        mindroom_output_path="report.txt",
+    )
+    model = ScriptedModel([calls(call), [Await(fail_child)], answer("done")])
+    install_model_providers(monkeypatch, {"default": model})
+    storage = tmp_path / "storage"
+    report = storage / "agents" / "coder" / "workspace" / "mindroom_tool_outputs" / "report.txt"
+    report.parent.mkdir(parents=True)
+    report.write_text("existing report")
+
+    result = await run_turn(
+        _config(delegate_to=["coder"]),
+        agent="coder",
+        prompt="go",
+        storage=storage,
+        workdir=workdir,
+    )
+
+    assert result.completed
+    assert report.read_text() == "existing report"
+    [reply] = [message for message in model.requests[-1].messages if message.role == "tool"]
+    assert reply.tool_call_error is True
+    assert "Could not generate the report." in str(reply.content)
+    assert "Subagent ID: " in str(reply.content)
 
 
 _PROFILE = "---\ndescription: A helper\n---\nYou are HELPER-PROFILE.\n"

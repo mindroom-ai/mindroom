@@ -43,6 +43,7 @@ from mindroom.tool_system.runtime_context import (
     current_execution_identity,
     get_tool_runtime_context,
 )
+from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.tool_schema import closed_parameters
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 
@@ -279,7 +280,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         mount_read_only: bool | None = None,
         *,
         title: str | None = None,
-    ) -> str:
+    ) -> str | ToolOutcome:
         """Run a fresh subagent and wait for its response and audit reference.
 
         The runtime-generated tool description lists caller-specific allowed
@@ -338,7 +339,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             raise RuntimeError(msg)
         return identity
 
-    async def continue_subagent(self, subagent_id: str, message: str) -> str:
+    async def continue_subagent(self, subagent_id: str, message: str) -> str | ToolOutcome:
         """Send a follow-up to an existing subagent and wait for its answer.
 
         Reuses history, tools, workspace, and memory; `subagent_id` belongs to this caller and conversation and persists across restarts (wait for prior turn/approvals first; current permissions apply). Returns answer, same subagent ID, and new audit ref.
@@ -577,11 +578,11 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         )
         return child, config, parent.context.run_id if parent is not None else None
 
-    async def _run_direct(self, function_name: str, arguments: Mapping[str, object]) -> str:
+    async def _run_direct(self, function_name: str, arguments: Mapping[str, object]) -> str | ToolOutcome:
         """Run one call's child inside this call, settled by the shared lifecycle owner."""
         prepared = await self._prepare(function_name, arguments)
         if isinstance(prepared, str):
-            return prepared
+            return ToolOutcome(content=prepared, is_error=True)
         executor = self._delegation_executor
         if executor is None or executor.run_direct_child is None:
             msg = "Direct delegation requires a direct child response runner"
@@ -598,9 +599,10 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
                 run_child=executor.run_direct_child,
             )
         except SubagentSessionError as error:
-            return str(error)
+            return ToolOutcome(content=str(error), is_error=True)
         # The turn that made this call receives what the settled child cost.
         direct = child if self._delegation_depth else None
         receive_subagent_cost(child.delegation_id, child.cost_usd, unknown=child.cost_unknown, direct=direct)
         # The stable child record reference follows the child's answer.
-        return f"{result.text}\n\n{result.receipt}" if result.receipt else result.text
+        text = f"{result.text}\n\n{result.receipt}" if result.receipt else result.text
+        return text if result.completed else ToolOutcome(content=text, is_error=True)

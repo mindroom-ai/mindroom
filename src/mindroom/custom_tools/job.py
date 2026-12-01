@@ -69,7 +69,7 @@ async def _finish_staged_result(staging: StagedConsumptions, result: object) -> 
         return result
     finalized = finalize_tool_output_file(output_request, result)
     saved = finalized.saved_output if isinstance(finalized, ToolOutcome) else saved_output_envelope(finalized)
-    output_errored = (output_request.path is not None or finalized is not result) and saved is None
+    output_errored = finalized is not result and saved is None
     await (staging.release() if output_errored else staging.commit())
     return ToolOutputFileHandled(finalized)
 

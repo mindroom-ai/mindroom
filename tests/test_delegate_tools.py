@@ -40,7 +40,12 @@ from tests.conftest import (
     make_relation_lookup,
     runtime_paths_for,
 )
-from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths, default_delegation_executor
+from tests.delegation_helpers import (
+    _delegate_runtime_context,
+    _runtime_paths,
+    default_delegation_executor,
+    direct_failure_text,
+)
 from tests.fakes.knowledge import RecordingRefreshScheduler, published_index_lookup
 from tests.matrix_state_helpers import save_matrix_state
 from tests.turn_model_helpers import turn_model
@@ -65,9 +70,11 @@ def _bind_runtime_paths(config: Config, storage_path: Path) -> Config:
     return bind_runtime_paths(config, _runtime_paths(storage_path))
 
 
-def _assert_direct_result_with_receipt(result: str, expected_content: str) -> None:
-    assert result.startswith(f"{expected_content}\n\nDelegation ")
-    assert " record: " in result
+def _assert_unretained_result_with_receipt(result: object, expected_content: str) -> None:
+    # These mock child responses return text without a terminal run record.
+    text = direct_failure_text(result)
+    assert text.startswith(f"{expected_content}\n\nDelegation ")
+    assert " record: " in text
 
 
 class TestDelegateTools:
@@ -219,14 +226,14 @@ class TestDelegateTools:
     async def test_delegate_to_unknown_agent(self, tools: DelegateTools) -> None:
         """Test that delegating to an unknown agent returns an error."""
         result = await tools.run_subagent(agent_name="unknown_agent", task="do something")
-        assert result == "Cannot delegate to 'unknown_agent'. Allowed subagents: code, research."
+        assert direct_failure_text(result) == "Cannot delegate to 'unknown_agent'. Allowed subagents: code, research."
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("task", ["", "   "])
     async def test_delegate_blank_task(self, tools: DelegateTools, task: str) -> None:
         """Delegating an empty or whitespace-only task returns an error."""
         result = await tools.run_subagent(agent_name="code", task=task)
-        assert "Cannot delegate an empty task" in result
+        assert "Cannot delegate an empty task" in direct_failure_text(result)
 
     @pytest.mark.asyncio
     async def test_restricted_delegation_fails_closed_without_runtime_context(
@@ -251,7 +258,7 @@ class TestDelegateTools:
         with patch("mindroom.ai.ai_response", new_callable=AsyncMock) as mock_ai_response:
             result = await tools.run_subagent(agent_name="code", task="Write a hello world program")
 
-        assert "requester authorization is unavailable" in result
+        assert "requester authorization is unavailable" in direct_failure_text(result)
         mock_ai_response.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -300,12 +307,12 @@ class TestDelegateTools:
         ):
             result = await tools.run_subagent(agent_name="code", task="Write a hello world program")
 
-        assert "not allowed to reply" in result
+        assert "not allowed to reply" in direct_failure_text(result)
         mock_ai_response.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_successful_delegation(self, tools: DelegateTools) -> None:
-        """Test that a successful delegation returns the agent's response content."""
+    async def test_delegation_invokes_child_and_returns_its_text(self, tools: DelegateTools) -> None:
+        """Delegation invokes the configured child and returns what its response runner produced."""
         with patch(
             "mindroom.ai.ai_response",
             new_callable=AsyncMock,
@@ -328,7 +335,7 @@ class TestDelegateTools:
             assert identity.requester_id == call_ctx.requester_id
             assert call_ctx.delegation_depth == 1
             assert call_ctx.session_id.startswith("delegate:leader:code:")
-            _assert_direct_result_with_receipt(result, "Here is the generated code: print('hello')")
+            _assert_unretained_result_with_receipt(result, "Here is the generated code: print('hello')")
 
     @pytest.mark.asyncio
     async def test_delegation_accepts_requester_authorized_by_grant_room(self, tmp_path: Path) -> None:
@@ -403,7 +410,7 @@ class TestDelegateTools:
         ):
             result = await tools.run_subagent(agent_name="worker", task="do work")
 
-        _assert_direct_result_with_receipt(result, "done")
+        _assert_unretained_result_with_receipt(result, "done")
         mock_ai_response.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -415,18 +422,19 @@ class TestDelegateTools:
             return_value=TurnResult(""),
         ):
             result = await tools.run_subagent(agent_name="code", task="Do something")
-            assert "returned no content" in result
+            assert "returned no content" in direct_failure_text(result)
 
     @pytest.mark.asyncio
     async def test_delegation_error_handling(self, tools: DelegateTools) -> None:
-        """Test that exceptions during delegation are caught and returned as error strings."""
+        """Exceptions during delegation are returned as tool failures with their error text."""
         with patch(
             "mindroom.ai.ai_response",
             side_effect=RuntimeError("Delegated run failed"),
         ):
             result = await tools.run_subagent(agent_name="code", task="Do something")
-            assert "Delegation to 'code' failed" in result
-            assert "Delegated run failed" in result
+            text = direct_failure_text(result)
+            assert "Delegation to 'code' failed" in text
+            assert "Delegated run failed" in text
 
     @pytest.mark.asyncio
     async def test_delegation_depth_increments(self, tmp_path: Path, config: Config) -> None:
@@ -548,7 +556,7 @@ class TestDelegateKnowledge:
             assert ai_ctx.knowledge is mock_knowledge
             assert ai_ctx.include_interactive_questions is False
             assert ai_ctx.delegation_depth == 1
-            _assert_direct_result_with_receipt(result, "Found relevant docs")
+            _assert_unretained_result_with_receipt(result, "Found relevant docs")
 
     @pytest.mark.asyncio
     async def test_delegation_schedules_initial_load_for_unready_shared_base(self, tmp_path: Path) -> None:
@@ -611,7 +619,7 @@ class TestDelegateKnowledge:
         ):
             result = await run_subagent.entrypoint(agent_name="researcher", task="Find info about X")
 
-        _assert_direct_result_with_receipt(result, "Found relevant docs")
+        _assert_unretained_result_with_receipt(result, "Found relevant docs")
         assert refresh_scheduler.scheduled_base_ids == ["docs"]
 
     @pytest.mark.asyncio
@@ -800,7 +808,7 @@ class TestDelegateKnowledge:
         ):
             result = await tools.run_subagent(agent_name="worker", task="do work")
 
-        _assert_direct_result_with_receipt(result, "done")
+        _assert_unretained_result_with_receipt(result, "done")
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -904,7 +912,7 @@ class TestDelegateKnowledge:
         ):
             result = await tools.run_subagent(agent_name="worker", task="do work", model=model)
 
-        _assert_direct_result_with_receipt(result, "done")
+        _assert_unretained_result_with_receipt(result, "done")
 
 
 class TestDelegateToolRegistration:

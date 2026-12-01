@@ -658,8 +658,15 @@ def _prepare_delegation_output(
     return json.dumps(request) if isinstance(request, dict) else request
 
 
-def _finalize_delegation_output(result: str, request: ToolOutputFileRequest | None) -> str:
+def _delegation_output_request(request: ToolOutputFileRequest | None, *, failed: bool) -> ToolOutputFileRequest | None:
+    if failed and request is not None and request.path is not None:
+        return replace(request, path=None)
+    return request
+
+
+def _finalize_delegation_output(result: str, request: ToolOutputFileRequest | None, *, failed: bool) -> str:
     """Apply the shared file policy once and keep the child's result text-serializable."""
+    request = _delegation_output_request(request, failed=failed)
     formatted = finalize_tool_output_file(request, result) if request is not None else result
     return formatted if isinstance(formatted, str) else json.dumps(formatted)
 
@@ -668,8 +675,11 @@ def _finalize_managed_delegation_output(
     text: str,
     request: ToolOutputFileRequest | None,
     job: BackgroundJob | None,
+    *,
+    failed: bool,
 ) -> str:
     """Save the handoff with any file, but grant it only when a caller reads the job."""
+    request = _delegation_output_request(request, failed=failed)
     if request is None:
         return text
     state = parent_channel(job) if job is not None else ParentChannelState()
@@ -878,7 +888,7 @@ def delegation_call_job(
     """Return the job a prepared subagent call runs as, known as its child, or why the call cannot run.
 
     The job runs the child with the call's plugin hooks around it. The child's status decides the job's: the output
-    policy shapes only the text, so a saved or redirected failure still fails the job and the call. ``prompt`` is
+    policy shapes only the text, so a saved failure still fails the job and the call. ``prompt`` is
     what the child's first response is sent in place of its task, which stays its label; no other child receives it,
     nor ``carried_cost``, what its turn starts from having received (``child_run_context``). ``paused`` is the paused run
     of ``child``'s turn and the owners its job saved (`APPROVAL_TOOLKITS_KEY`): the job then resumes that turn
@@ -940,7 +950,12 @@ def delegation_call_job(
             )
             raise
         if child.workflow_run_id is None:
-            result = _finalize_managed_delegation_output(text, output_request, runtime.retained_job(job_id))
+            result = _finalize_managed_delegation_output(
+                text,
+                output_request,
+                runtime.retained_job(job_id),
+                failed=status != "completed",
+            )
         elif (
             status == "completed"
             and output_request is not None
@@ -1301,9 +1316,14 @@ async def advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         receipt = await finish_child_turn(child, config=config, runtime_paths=runtime_paths)
     # The turn the parent call's answer reaches receives what the child cost.
     receive_subagent_cost(child.delegation_id, child.cost_usd, unknown=child.cost_unknown)
+    failed = child.status != "completed"
     result = resolve_result(
-        _finalize_delegation_output(parent_channel_result(channel, _child_result_text(child, receipt)), output_request),
-        failed=child.status != "completed",
+        _finalize_delegation_output(
+            parent_channel_result(channel, _child_result_text(child, receipt)),
+            output_request,
+            failed=failed,
+        ),
+        failed=failed,
     )
     await after_delegation(
         hook_state,

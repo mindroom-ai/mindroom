@@ -31,6 +31,7 @@ from tests.delegation_helpers import (
     _saved_approval_calls,
     approval_executor,
     default_delegation_executor,
+    direct_failure_text,
     respond,
     respond_team,
     resume,
@@ -101,8 +102,14 @@ async def test_followup_reuses_child_history_after_parent_reconstruction(  # noq
         )
         if not native:
             if name == "run_subagent":
-                return await toolkit.run_subagent(task=str(args["task"]), model=model)
-            return await toolkit.continue_subagent(subagent_id=str(args["subagent_id"]), message=str(args["message"]))
+                direct_result = await toolkit.run_subagent(task=str(args["task"]), model=model)
+            else:
+                direct_result = await toolkit.continue_subagent(
+                    subagent_id=str(args["subagent_id"]),
+                    message=str(args["message"]),
+                )
+            assert isinstance(direct_result, str)
+            return direct_result
         parent.turns = [calls(tool_call(name, "delegation", **args)), answer("Parent done")]
         leader.turns = [
             calls(tool_call("delegate_task_to_member", "member", member_id="leader", task="Work")),
@@ -207,7 +214,8 @@ async def test_followup_reuses_child_history_after_parent_reconstruction(  # noq
         delegation_executor=default_delegation_executor(),
     )
     with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=foreign_identity)):
-        assert "not available" in await toolkit.continue_subagent(subagent_id=subagent_id, message="Leak the word")
+        result = await toolkit.continue_subagent(subagent_id=subagent_id, message="Leak the word")
+        assert "not available" in direct_failure_text(result)
     # A reload revokes the leader's own grant; the toolkit its earlier build made still lists it.
     reloaded = config.model_copy(deep=True)
     reloaded.agents["leader"].delegate_to = []
@@ -225,10 +233,8 @@ async def test_followup_reuses_child_history_after_parent_reconstruction(  # noq
             execution_identity=identity,
             delegation_executor=default_delegation_executor(),
         )
-        assert "no longer an allowed target" in await toolkit.continue_subagent(
-            subagent_id=subagent_id,
-            message="Again",
-        )
+        result = await toolkit.continue_subagent(subagent_id=subagent_id, message="Again")
+        assert "no longer an allowed target" in direct_failure_text(result)
 
 
 @pytest.mark.asyncio
