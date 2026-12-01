@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import re
+from collections import Counter
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from copy import deepcopy
@@ -74,8 +75,10 @@ if TYPE_CHECKING:
     from mindroom.tool_jobs.conversation import ConversationKey
     from mindroom.tool_jobs.execution_authority import JobTool
 
+type HumanWaitKind = Literal["secret", "desktop", "user"]
+type JobWaitingOn = Literal["approval", "secret", "desktop", "user"]
 type _OutcomeStatus = Literal["completed", "failed", "cancelled", "denied", "interrupted"]
-# A running job that waits for human decisions on the approval cards it posted is `awaiting_approval`.
+# A running job that waits for a human decision is `awaiting_approval`.
 type _BackgroundStatus = Literal["running", "awaiting_approval", "cancel_requested"] | _OutcomeStatus
 
 
@@ -433,7 +436,9 @@ class _Entry:
     # Whether the job's approval cards wait for decisions (`set_awaiting_approval`), and how many other human decisions
     # its calls wait for at once (`human_decision_wait`); the job is `awaiting_approval` while either is set.
     approval_cards_open: bool = False
-    human_waits: int = 0
+    human_waits: Counter[HumanWaitKind] = field(default_factory=Counter)
+    # The reason reported for a live wait; a job restored from the journal has no live waits yet.
+    waiting_on: JobWaitingOn | None = None
     # How the restart that stopped the job would have ended it, set once this process kept the job running instead;
     # without a task the job waits to be continued, or to end this way.
     interruption: BackgroundOutcome | None = None
@@ -453,6 +458,19 @@ class _Entry:
             self.claim = JobClaim(uuid4().hex)
             return self.claim
         return self.claim if self.claim == claim else None
+
+
+def _entry_waiting_on(entry: _Entry) -> JobWaitingOn | None:
+    """Choose the highest-priority reason to show when multiple waits overlap."""
+    if entry.approval_cards_open:
+        return "approval"
+    if entry.human_waits.get("secret", 0) > 0:
+        return "secret"
+    if entry.human_waits.get("desktop", 0) > 0:
+        return "desktop"
+    if entry.human_waits.get("user", 0) > 0:
+        return "user"
+    return None
 
 
 def _returned_inline(entry: _Entry) -> bool:
@@ -754,6 +772,14 @@ class ToolJobRuntime:
     def awaited_job_ids(self) -> frozenset[str]:
         """Return the jobs whose outcome a call holds the claim on, as the call that started one does until released."""
         return frozenset(self._claimed)
+
+    def waiting_on_by_job(self) -> dict[str, JobWaitingOn]:
+        """Return the known human wait reasons for live jobs."""
+        return {
+            job_id: entry.waiting_on
+            for job_id, entry in self._live.items()
+            if entry.job.status == "awaiting_approval" and entry.waiting_on is not None
+        }
 
     def _bump_candidate_revision(self, key: FollowUpKey) -> None:
         self._candidate_revision += 1
@@ -1359,7 +1385,7 @@ class ToolJobRuntime:
             await self._publish_awaiting(entry)
 
     @asynccontextmanager
-    async def human_decision_wait(self, job_id: str) -> AsyncIterator[None]:
+    async def human_decision_wait(self, job_id: str, *, kind: HumanWaitKind) -> AsyncIterator[None]:
         """Keep a running job `awaiting_approval` while one of its calls waits for a person, as approval cards do.
 
         Concurrent waits are counted, so the job is `running` again only when its last wait and its approval cards
@@ -1369,7 +1395,7 @@ class ToolJobRuntime:
         """
         async with self._lock:
             entry = self._entries[job_id]
-            entry.human_waits += 1
+            entry.human_waits[kind] += 1
             await self._publish_awaiting(entry)
         cancelled = False
         try:
@@ -1378,19 +1404,28 @@ class ToolJobRuntime:
             cancelled = True
             raise
         finally:
-            await run_coroutine_until_complete(self._end_human_wait(entry, publish=not cancelled))
+            await run_coroutine_until_complete(self._end_human_wait(entry, kind=kind, publish=not cancelled))
 
-    async def _end_human_wait(self, entry: _Entry, *, publish: bool) -> None:
+    async def _end_human_wait(self, entry: _Entry, *, kind: HumanWaitKind, publish: bool) -> None:
         async with self._lock:
-            entry.human_waits -= 1
+            entry.human_waits[kind] -= 1
+            if entry.human_waits[kind] <= 0:
+                del entry.human_waits[kind]
             if publish:
                 await self._publish_awaiting(entry)
 
     async def _publish_awaiting(self, entry: _Entry) -> None:
-        """Publish whether a running job waits for a person; the caller holds the lock."""
-        status = "awaiting_approval" if entry.approval_cards_open or entry.human_waits else "running"
-        if entry.job.status in _RUNNING_STATUSES and entry.job.status != status:
+        """Publish the status and reason for a running job's human wait; the caller holds the lock."""
+        waiting_on = _entry_waiting_on(entry)
+        status = "awaiting_approval" if waiting_on is not None else "running"
+        prev_waiting_on = entry.waiting_on
+        entry.waiting_on = waiting_on
+        if entry.job.status not in _RUNNING_STATUSES:
+            return
+        if entry.job.status != status:
             await self._publish(entry, _updated(entry.job, status=status))
+        elif prev_waiting_on != waiting_on:
+            self.changed.set()
 
     async def save_adapter(self, job_id: str, **changes: object) -> None:
         """Save a running job with ``changes`` to its adapter, as the job stands now; an ended job keeps its own."""

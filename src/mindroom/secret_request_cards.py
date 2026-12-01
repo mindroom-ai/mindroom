@@ -310,7 +310,7 @@ async def _job_awaits_requester(runtime_paths: RuntimePaths) -> AsyncIterator[No
     if runtime is None:
         yield
         return
-    async with runtime.human_decision_wait(job_id):
+    async with runtime.human_decision_wait(job_id, kind="secret"):
         job_checkpoint(approval=True)
         yield
 

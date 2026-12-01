@@ -129,7 +129,7 @@ async def _await_with_approval_status[T](coro: Awaitable[T], *, context: ToolRun
         job_id = None if task in done else current_job_id()
         runtime = get_background_runtime(context.runtime_paths) if job_id is not None else None
         if job_id is not None and runtime is not None:
-            async with runtime.human_decision_wait(job_id):
+            async with runtime.human_decision_wait(job_id, kind="desktop"):
                 return await task
         return await task
     except BaseException:

@@ -46,6 +46,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
+    from mindroom.tool_jobs.runtime import HumanWaitKind
+
 
 def _target() -> ResolvedWorkerTarget:
     return ResolvedWorkerTarget(
@@ -800,7 +802,8 @@ async def test_human_decision_wait_enters_during_slow_approval_inside_managed_jo
 
     class FakeJobRuntime:
         @asynccontextmanager
-        async def human_decision_wait(self, job_id: str) -> AsyncIterator[None]:
+        async def human_decision_wait(self, job_id: str, *, kind: HumanWaitKind) -> AsyncIterator[None]:
+            assert kind == "desktop"
             events.append(f"enter:{job_id}")
             wait_entered.set()
             try:

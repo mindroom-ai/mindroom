@@ -307,7 +307,7 @@ async def test_steer_reports_a_jobs_human_decision_wait(tmp_path: Path, monkeypa
     try:
         job_id, subagent_id = await _start(conversation)
         await asyncio.wait_for(started.wait(), JOB_TEST_TIMEOUT)
-        async with conversation.runtime.human_decision_wait(job_id):
+        async with conversation.runtime.human_decision_wait(job_id, kind="desktop"):
             receipt = json.loads(await _steer(conversation, subagent_id, "Wait for the decision"))
             assert receipt["child_status"] == "awaiting_approval"
             assert "resumes after approval" in receipt["note"]
