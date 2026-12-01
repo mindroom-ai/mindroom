@@ -2,9 +2,9 @@
 
 Before every provider request the request is sized (``history.request_size``). When it would exceed the replay window
 minus ``reserve_tokens``, the turn keeps the system messages, current prompt, standing turn context, queued notices,
-and unseen ephemeral turn context and parent steering. The rest folds into one summary, and the turn continues from
-``[system, current prompt, summary, ...]``. A request without persisted replay keeps that summary as an ordinary
-message of its own run.
+and unseen ephemeral turn context and parent steering. A background-job follow-up's wake prompt also folds once
+seen, so the summary starts the rewritten conversation instead of following the prompt. A request without
+persisted replay keeps the summary as an ordinary message of its own run.
 """
 
 from __future__ import annotations
@@ -17,7 +17,12 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from mindroom.agent_loop.model_loop import SendRequest
-from mindroom.constants import AI_RUN_METADATA_KEY, PRIOR_USAGE_BY_RUN_METADATA_KEY, PRIOR_USAGE_RUN_METADATA_KEY
+from mindroom.constants import (
+    AI_RUN_METADATA_KEY,
+    PRIOR_USAGE_BY_RUN_METADATA_KEY,
+    PRIOR_USAGE_RUN_METADATA_KEY,
+    TURN_INTENT_RUN_METADATA_KEY,
+)
 from mindroom.helper_usage import get_helper_usage_owner
 from mindroom.history.compaction import (
     compact_running_turn,
@@ -54,7 +59,7 @@ from mindroom.history.tool_pruning import (
     tier1_pruning_avoids_compaction,
 )
 from mindroom.history.types import owner_scope
-from mindroom.hooks import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
+from mindroom.hooks import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE, TurnIntent
 from mindroom.llm.messages import is_ephemeral_turn_context, is_parent_steering_message, is_queued_notice_message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
@@ -104,7 +109,7 @@ class _MidTurnCompaction:
     ``scope`` is the history scope the run compacts as, under which its summaries are made and their usage recorded.
     ``storage`` is where the run stores, and ``replay_plan`` is the plan its requests replay the scope's stored history
     under: a fold appends a summary row to the scope when they replay some, and a run that replays none keeps its
-    summary as a message of its own. ``prompt_id`` names the turn's prompt, which every fold keeps in place. Each
+    summary as a message of its own. ``prompt_id`` names the prompt a fold keeps unless it is a seen job wake. Each
     request supplies whether the provider compacts natively, which a text fallback turns off for later requests, and
     which tools tool search defers.
     """
@@ -149,6 +154,7 @@ class _Layout:
     # This turn's folded messages, oldest first, with each tool batch whole.
     folded: tuple[Message, ...]
     prompt: Message | None
+    folded_wake_prompt: bool  # A job follow-up whose wake prompt folds now or has already folded.
     previous_run_local_summary: str | None
 
 
@@ -296,7 +302,8 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
         )
     ):
         return
-    layout = _layout(messages, compaction.prompt_id, scoped=scope_fold is not None)
+    fold_seen_prompt = (state.record.metadata or {}).get(TURN_INTENT_RUN_METADATA_KEY) == TurnIntent.JOB_FOLLOW_UP
+    layout = _layout(messages, compaction.prompt_id, scoped=scope_fold is not None, fold_seen_prompt=fold_seen_prompt)
     if not layout.folded and all(is_compaction_summary(message) for message in layout.history):
         # Nothing but an earlier summary would fold, so compacting again cannot shrink the request.
         return
@@ -431,7 +438,7 @@ def _disable_native_compaction(state: LoopState, *, requested: bool, client_trig
     state.request_template = replace(state.request_template, native_compaction=None)
 
 
-def _mid_turn_fork(policy: _Policy, live_request: ModelRequest) -> SummaryFork | None:
+def _mid_turn_fork(policy: _Policy, live_request: ModelRequest, layout: _Layout) -> SummaryFork | None:
     plan = policy.inputs.execution_plan
     if plan.compaction_context_window is None:
         return None
@@ -441,6 +448,7 @@ def _mid_turn_fork(policy: _Policy, live_request: ModelRequest) -> SummaryFork |
         context_window=plan.compaction_context_window,
         reserve_tokens=plan.reserve_tokens,
         mid_turn=True,
+        prompt_kept=not layout.folded_wake_prompt,
     )
 
 
@@ -489,7 +497,7 @@ async def _summarize(
                 ),
                 layout.previous_run_local_summary,
                 snapshots,
-                fork=_mid_turn_fork(policy, live_request),
+                fork=_mid_turn_fork(policy, live_request, layout),
                 max_summary_tokens=None if budget_limit is None else max(0, budget_limit - kept_tokens),
                 model=compaction.model,
             )
@@ -602,7 +610,7 @@ async def _compact_scope(
         scope=scope,
         pruned_tool_outputs=basis.pruned_tool_outputs,
     )
-    fork = _mid_turn_fork(policy, live_request) if basis_matches else None
+    fork = _mid_turn_fork(policy, live_request, layout) if basis_matches else None
     if not basis_matches:
         logger.info(
             "Mid-turn compaction fork skipped; falling back to XML summary",
@@ -723,7 +731,7 @@ def _require_fit(policy: _Policy, tokens: int, summary_message: Message) -> None
     )
 
 
-def _layout(messages: list[Message], prompt_id: str | None, *, scoped: bool) -> _Layout:
+def _layout(messages: list[Message], prompt_id: str | None, *, scoped: bool, fold_seen_prompt: bool = False) -> _Layout:
     """Split a request into kept messages, replayed history, and this turn's messages to fold.
 
     A run-local summary this run already wrote seeds the next run-local summary; a scoped compaction folds it into
@@ -745,7 +753,7 @@ def _layout(messages: list[Message], prompt_id: str | None, *, scoped: bool) -> 
     for index, exchange in enumerate(exchanges):
         head = exchange[0]
         if (
-            head is prompt
+            (head is prompt and (not fold_seen_prompt or index > last_answer))
             or (
                 not head.from_history
                 and (
@@ -768,6 +776,7 @@ def _layout(messages: list[Message], prompt_id: str | None, *, scoped: bool) -> 
         history=tuple(history),
         folded=tuple(folded),
         prompt=prompt,
+        folded_wake_prompt=fold_seen_prompt and not any(message is prompt for message in kept),
         previous_run_local_summary=previous,
     )
 
@@ -813,7 +822,7 @@ def _current_prompt(messages: Sequence[Message], prompt_id: str | None) -> Messa
 
 
 def _snapshots(record: AnyRunRecord, layout: _Layout, inputs: HistoryPreparationInputs) -> list[RunRecord]:
-    """Return one completed run per folded message, oldest first, the first led by the prompt and the run's metadata.
+    """Return one completed run per folded message, oldest first, the first led by any kept prompt and run metadata.
 
     Separate runs let the summary chunker size the turn with the summary model's own estimator and summarize it in
     as many chunks as it needs, without truncating any message that fits a summary input by itself. The request keeps
@@ -824,7 +833,11 @@ def _snapshots(record: AnyRunRecord, layout: _Layout, inputs: HistoryPreparation
     budget_tokens = inputs.execution_plan.summary_input_budget_tokens or 0
     folded = layout.folded
     for index, message in enumerate(folded):
-        lead = (_prompt_context(layout.prompt, budget_tokens),) if index == 0 and layout.prompt is not None else ()
+        lead = (
+            (_prompt_context(layout.prompt, budget_tokens),)
+            if index == 0 and layout.prompt is not None and any(message is layout.prompt for message in layout.kept)
+            else ()
+        )
         # The run's metadata is the same for every message, so only the first snapshot shows it to the summarizer.
         metadata = deepcopy(record.metadata) if index == 0 else None
         snapshots.append(_snapshot_run(record, [*lead, message], metadata))

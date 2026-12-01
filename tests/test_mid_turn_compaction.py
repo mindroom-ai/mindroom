@@ -80,6 +80,7 @@ from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
 from mindroom.model_usage import message_context_tokens
 from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.prompts import BACKGROUND_JOBS_FOLLOW_UP_PROMPT
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage, create_state_storage
 from mindroom.session_storage.schema import quote_identifier
@@ -623,7 +624,7 @@ def _job_context(text: str) -> Message:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prior_turn", [False, True], ids=["first-turn", "later-turn"])
-async def test_first_request_compaction_keeps_unseen_job_notice_and_standing_context(
+async def test_first_request_compaction_keeps_unseen_job_follow_up_prompt_and_context(
     tmp_path: Path,
     summary_calls: SummaryCalls,
     prior_turn: bool,
@@ -634,10 +635,10 @@ async def test_first_request_compaction_keeps_unseen_job_notice_and_standing_con
     unseen = Message(role="user", content="u" * 16_000)
     transient = Message(role="user", content="transient turn context", is_turn_context=True)
     job = _job_context("A job is ready to collect.")
-    prompt = Message(role="user", content="Do the task")
+    prompt = Message(role="user", content=BACKGROUND_JOBS_FOLLOW_UP_PROMPT)
 
     agent = _Agent(model, config, paths, store=storage, replays_history=prior_turn)
-    await _run(agent, [unseen, prompt, transient, job])
+    await _run(agent, [unseen, prompt, transient, job], metadata={TURN_INTENT_RUN_METADATA_KEY: "job_follow_up"})
 
     [request] = model.requests
     assert unseen.content not in request.contents
@@ -2437,6 +2438,68 @@ async def test_compact_context_tool_compacts_immediately_mid_turn_once(
     assert [ctx.event_name for ctx in observed] == [EVENT_COMPACTION_BEFORE, EVENT_COMPACTION_AFTER]
     assert observed[0].kind == observed[1].kind == "mid_turn"
     assert observed[0].mode == observed[1].mode == "manual"
+
+
+@pytest.mark.asyncio
+async def test_seen_job_wake_folds_without_replay(tmp_path: Path, summary_calls: SummaryCalls) -> None:
+    config, paths = _config(tmp_path, context_window=48_000)
+    storage = seeded_storage(config, paths)
+    context, _ = _observed_compaction_hooks(config, paths)
+    system = Message(role="system", content="Help with the current task.")
+    prompt = Message(role="user", content=BACKGROUND_JOBS_FOLLOW_UP_PROMPT)
+    retained = Message(role="user", content="Standing context", is_turn_context=True)
+    job = _job_context("The build job ended.")
+
+    def collect_result() -> str:
+        """Read the finished job's result."""
+        return "The build passed."
+
+    model = ScriptedModel(
+        [
+            calls(tool_call("collect_result", "collect")),
+            calls(tool_call("compact_context", "compact-1")),
+            calls(tool_call("compact_context", "compact-2")),
+            answer("Build passed."),
+            answer("You're welcome."),
+        ],
+    )
+    agent = _scoped_agent(
+        model,
+        config,
+        paths,
+        storage,
+        tools=[collect_result],
+        extra_toolkits=(_compact_context_toolkit(config, paths),),
+        system_messages=(system,),
+    )
+    with tool_runtime_context(context), capture_logs() as logs:
+        record = await _run(agent, [prompt, retained, job], metadata={TURN_INTENT_RUN_METADATA_KEY: "job_follow_up"})
+
+    initial, _, first_compacted, last_compacted = model.requests
+    assert initial.messages[-3].content == prompt.content
+    assert initial.messages[-2:] == (retained, job)
+    for request in (first_compacted, last_compacted):
+        assert all(message.id not in {prompt.id, job.id} for message in request.messages)
+        leading, summary, standing = request.messages
+        assert leading == system
+        assert is_scope_summary(summary)
+        assert standing == retained
+    assert not any(log.get("fork_skip_reason") == "fold_basis_mismatch" for log in logs)
+    first_input, second_input = summary_calls.inputs
+    assert first_input.count(BACKGROUND_JOBS_FOLLOW_UP_PROMPT) == 1
+    assert "The build passed." in first_input
+    assert "The build job ended." in first_input
+    assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in second_input
+    first_fold, second_fold = folds_of(storage, TEST_AGENT_SCOPE.key)
+    assert first_fold.run_id == second_fold.run_id == record.run_id
+    assert first_fold.messages[:2] == [prompt.to_dict(), job.to_dict()]  # No summary_follows marker on the prompt.
+
+    await _run(agent, "Thanks")
+
+    assert request_prefixes(model, model.requests[-1])[: len(last_compacted.messages) + 1] == request_prefixes(
+        model,
+        last_compacted,
+    )
 
 
 @pytest.mark.asyncio

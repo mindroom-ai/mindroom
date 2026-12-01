@@ -108,7 +108,7 @@ class Message:
     marks a copy replayed from a stored run (never stored again), and ``is_turn_context=True`` marks turn context
     MindRoom sent to the model rather than conversation, such as memory results and the approval receipt: a run stores
     it where it was sent, unless it stopped after a call, so a resume and later turns send it again unchanged, except
-    under a message limit, while text summaries and the readers of what was said leave it out.
+    under a message limit. Readers of what was said omit it; text summaries omit it except for ephemeral job notices.
     """
 
     role: Literal["system", "user", "assistant", "tool"]

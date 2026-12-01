@@ -523,9 +523,12 @@ def test_provider_capabilities_prompt_cache_policy(
     assert built.capabilities.prompt_cache == expected
 
 
-def test_prepare_fork_request_happy_path_preserves_prefix_and_pins_hold(tmp_path: Path) -> None:
+@pytest.mark.parametrize("folded_wake", [False, True], ids=["pre-reply", "mid-turn-job-follow-up"])
+def test_prepare_fork_request_happy_path_preserves_prefix_and_pins_hold(tmp_path: Path, folded_wake: bool) -> None:
     hold_path = tmp_path / "hold.json"
     model, fork = _warm_fork(prompt_hold=hold_path, retry_budget=object())
+    if folded_wake:
+        fork = replace(fork, mid_turn=True, prompt_kept=False)
     fork_req, reason = prepare_fork_request(
         fork,
         summary_prompt="CUSTOM PROMPT",
@@ -543,6 +546,10 @@ def test_prepare_fork_request_happy_path_preserves_prefix_and_pins_hold(tmp_path
     assert "CUSTOM PROMPT" in prompt_text
     assert "<mindroom_transient_context>" in prompt_text
     assert "Do NOT copy or project standing system-prompt rules" in prompt_text
+    if folded_wake:
+        assert "the synthetic wake prompt folds into this summary too" in prompt_text
+        assert "without restarting or re-collecting already-collected jobs" in prompt_text
+        assert "the current user request remains verbatim" not in prompt_text
 
 
 def test_prepare_fork_request_gates() -> None:
