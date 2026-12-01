@@ -90,6 +90,10 @@ _GMAIL_MODIFY_SCOPES = frozenset(
         "https://www.googleapis.com/auth/gmail.modify",
     },
 )
+_GMAIL_FILTER_READ_SCOPES = _GMAIL_READ_SCOPES | {GOOGLE_GMAIL_SETTINGS_SCOPE}
+_GMAIL_LABEL_SCOPE = "https://www.googleapis.com/auth/gmail.labels"
+_GMAIL_LABEL_READ_SCOPES = _GMAIL_READ_SCOPES | {_GMAIL_LABEL_SCOPE, "https://www.googleapis.com/auth/gmail.metadata"}
+_GMAIL_LABEL_WRITE_SCOPES = _GMAIL_MODIFY_SCOPES | {_GMAIL_LABEL_SCOPE}
 
 _ReadAction = Literal[
     "latest",
@@ -139,7 +143,7 @@ _READ_ACTION_FIELDS: dict[str, str] = {
     "list_filters": "",
 }
 _GMAIL_DRAFT_READ_ACTIONS = frozenset({"get_draft", "list_drafts"})
-_GMAIL_MAILBOX_READ_ACTIONS = frozenset(_READ_ACTION_FIELDS) - _GMAIL_DRAFT_READ_ACTIONS
+_GMAIL_MAILBOX_READ_ACTIONS = frozenset(_READ_ACTION_FIELDS) - _GMAIL_DRAFT_READ_ACTIONS - {"list_filters"}
 _DRAFT_ACTION_FIELDS: dict[str, str] = {
     "create": "to subject body cc bcc attachments thread_id message_id",
     "update": "draft_id to subject body cc bcc attachments thread_id message_id",
@@ -401,6 +405,9 @@ def _validate_gmail_scopes(
         if enabled_reads & _GMAIL_MAILBOX_READ_ACTIONS and not (_GMAIL_READ_SCOPES & scope_set):
             msg = "A Gmail read or modify scope is required for email reading operations"
             raise ValueError(msg)
+        if "list_filters" in enabled_reads and not (_GMAIL_FILTER_READ_SCOPES & scope_set):
+            msg = "A Gmail read, modify, or settings scope is required for filter listing"
+            raise ValueError(msg)
     if "gmail_manage" in registered and manage_actions and not (_GMAIL_MODIFY_SCOPES & scope_set):
         msg = "The scope https://www.googleapis.com/auth/gmail.modify is required for email modification operations"
         raise ValueError(msg)
@@ -471,6 +478,7 @@ class GmailTools(GoogleApiToolkit):
     ) -> None:
         self._workspace_root = tool_output_workspace_root
         self._file_access = file_access
+        self._explicit_scopes = scopes is not None
         self.scopes = list(self.default_scopes) if scopes is None else list(scopes)
         self.max_results = max(min(max_results, 500), 1)
         self.max_body_length = max_body_length
@@ -479,7 +487,7 @@ class GmailTools(GoogleApiToolkit):
         self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
         self._custom_instructions = instructions
         if list_filters is None:
-            list_filters = bool(_GMAIL_READ_SCOPES.intersection(self.scopes))
+            list_filters = bool(_GMAIL_FILTER_READ_SCOPES.intersection(self.scopes))
 
         read_toggles: tuple[tuple[bool | None, str], ...] = (
             (get_latest_emails, "latest"),
@@ -1067,16 +1075,23 @@ class GmailTools(GoogleApiToolkit):
         """Return the account's system and user labels."""
         return service.users().labels().list(userId="me").execute().get("labels", [])
 
+    def _can_read_filter_labels(self) -> bool:
+        return not self._explicit_scopes or bool(_GMAIL_LABEL_READ_SCOPES.intersection(self.scopes))
+
     def _list_filters(self) -> str:
         service = self._google_api_service()
         try:
             filters = service.users().settings().filters().list(userId="me").execute().get("filter", [])
-            label_names = {label["id"]: label["name"] for label in self._labels(service)} if filters else {}
+            label_names = {}
+            if filters and self._can_read_filter_labels():
+                label_names = {label["id"]: label["name"] for label in self._labels(service)}
         except HttpError as exc:
             return google_http_error_result("Gmail", "list_filters", exc)
         return json.dumps({"filters": [_filter_view(gmail_filter, label_names) for gmail_filter in filters]})
 
     def _create_filter(self, criteria: dict[str, object], label_name: str, add: list[str], remove: list[str]) -> str:
+        if label_name and not self._can_read_filter_labels():
+            return json.dumps({"error": "A Gmail label-read scope is required to use a named label in a filter."})
         service = self._google_api_service()
         label_names: dict[str, str] = {}
         if label_name:
@@ -1100,6 +1115,8 @@ class GmailTools(GoogleApiToolkit):
                     ):
                         msg = f"Cannot use system label '{label_name}' in a filter; only user-created labels are supported."
                         return json.dumps({"error": msg})
+                    if self._explicit_scopes and not _GMAIL_LABEL_WRITE_SCOPES.intersection(self.scopes):
+                        return json.dumps({"error": "A Gmail label-write scope is required to create a missing label."})
                     label_id = self._create_label(service, label_name)
                     label_names[label_id] = label_name
             except HttpError as exc:

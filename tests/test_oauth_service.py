@@ -1125,20 +1125,31 @@ async def test_group_exchange_stores_each_member_under_its_own_provider(tmp_path
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("unreadable", [False, True], ids=["new-member", "unreadable-prior-grant"])
 async def test_group_exchange_skips_a_member_whose_scopes_were_not_granted(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    unreadable: bool,
 ) -> None:
-    """A member whose scope the user unticked stays unconnected, and the others still connect."""
+    """A skipped member doesn't block the group or replace an existing connection."""
     logger = _CapturingLogger()
     monkeypatch.setattr(credential_lifecycle, "logger", logger)
     group = _consent_group(tmp_path, granted_scopes=(GROUP_SCOPE_A,))
+    context_b = group.member_b.context
+    if unreadable:
+        _save(context_b, {"token": ACCESS_0})
+        group.member_b = replace(group.member_b, expected_connection_generation=_connection_generation(context_b))
+        corrupt_oauth_credential_payload(_oauth_credential_database_path(context_b), b"not-a-readable-credential")
 
     result = await _connect_group(group)
 
     assert result == OAuthGroupConnectResult(connected=("a",), skipped=(("b", "scopes_not_granted"),))
     assert _load(group.member_a.context) is not None
-    assert _load(group.member_b.context) is None
+    if unreadable:
+        with pytest.raises(credential_store.OAuthCredentialUnreadableError):
+            _load(context_b)
+    else:
+        assert _load(context_b) is None
     assert logger.info_calls == [("oauth_group_member_skipped", {"provider_id": "b", "reason": "scopes_not_granted"})]
 
 

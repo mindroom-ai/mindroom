@@ -4399,7 +4399,17 @@ def test_single_gmail_callback_requires_mailbox_scope_but_not_filters(
         assert status.json()["reconnect_to_enable"] == ["Gmail filters"]
 
 
-def test_callback_preserves_old_refresh_token_when_provider_omits_new_one(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("granted_scopes", "expected_status"),
+    [(("scope.read",), 307), (("scope.other",), 400)],
+    ids=["omitted-offline-access", "missing-api-scope"],
+)
+def test_callback_preserves_old_refresh_token_when_provider_omits_new_one(
+    tmp_path: Path,
+    granted_scopes: tuple[str, ...],
+    expected_status: int,
+) -> None:
+    """A retained refresh token covers offline access, but cannot cover missing API scopes."""
     runtime_paths = _runtime_paths(
         tmp_path,
         {
@@ -4413,6 +4423,8 @@ def test_callback_preserves_old_refresh_token_when_provider_omits_new_one(tmp_pa
         provider_id="google_drive",
         credential_service="google_drive_oauth",
         include_refresh_token=False,
+        scopes=("scope.read", "offline_access"),
+        granted_scopes=granted_scopes,
     )
     _publish_stored_oauth_credentials(
         provider,
@@ -4425,12 +4437,15 @@ def test_callback_preserves_old_refresh_token_when_provider_omits_new_one(tmp_pa
             "_id_token": "old-raw-id-token",
             "id_token": "old-standard-id-token",
             "client_secret": "old-client-secret",
+            "scopes": list(provider.scopes),
             "_source": "oauth",
             "_oauth_provider": provider.id,
             "_oauth_claims": {"sub": "subject-1", "email": "alice@example.com"},
             "_oauth_claims_verified": True,
         },
     )
+    before = _stored_oauth_credentials(provider, runtime_paths)
+    assert before is not None
 
     with patch("mindroom.api.oauth.snapshot_oauth_providers", return_value={provider.id: provider}):
         with TestClient(api_app) as client:
@@ -4442,11 +4457,16 @@ def test_callback_preserves_old_refresh_token_when_provider_omits_new_one(tmp_pa
                 follow_redirects=False,
             )
 
-    assert callback_response.status_code == 307
+    assert callback_response.status_code == expected_status
     stored_credentials = _stored_oauth_credentials(provider, runtime_paths)
+    if expected_status == 400:
+        assert "did not grant the required permissions" in _error_detail(callback_response)
+        assert stored_credentials == before
+        return
     assert stored_credentials is not None
     assert stored_credentials["token"] == "google_drive-access-token"
     assert stored_credentials["refresh_token"] == "old-refresh-token"
+    assert stored_credentials["scopes"] == list(granted_scopes)
     assert "_id_token" not in stored_credentials
     assert "id_token" not in stored_credentials
     assert "client_secret" not in stored_credentials

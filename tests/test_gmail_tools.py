@@ -1178,7 +1178,7 @@ def test_gmail_compose_and_send_scopes_reject_unauthorized_reads(
             scopes=["https://www.googleapis.com/auth/gmail.compose"],
         )
 
-    with pytest.raises(ValueError, match="email reading operations"):
+    with pytest.raises(ValueError, match="filter listing"):
         GmailTools(
             runtime_paths=runtime_paths,
             credentials_manager=mock_credentials_manager,
@@ -1468,6 +1468,11 @@ def _filter_tools(runtime_paths: RuntimePaths, *, settings_scope: bool = True) -
     )
     gmail_tools = GmailTools(runtime_paths=runtime_paths, credentials_manager=manager)
     gmail_tools._authenticate()
+    return gmail_tools, _filter_service(gmail_tools)
+
+
+def _filter_service(gmail_tools: GmailTools) -> MagicMock:
+    """Attach a fake Gmail API with one system label and one user label."""
     service = MagicMock()
     service.users.return_value.labels.return_value.list.return_value.execute.return_value = {
         "labels": [
@@ -1476,7 +1481,27 @@ def _filter_tools(runtime_paths: RuntimePaths, *, settings_scope: bool = True) -
         ],
     }
     gmail_tools.service = service
-    return gmail_tools, service
+    return service
+
+
+def _explicit_filter_tools(
+    runtime_paths: RuntimePaths,
+    scopes: list[str],
+    *,
+    list_filters: bool | None = None,
+) -> tuple[GmailTools, MagicMock]:
+    gmail_tools = GmailTools(
+        runtime_paths=runtime_paths,
+        credentials_manager=get_runtime_credentials_manager(runtime_paths),
+        creds=GoogleOAuthCredentials(token="supplied-token", scopes=GmailTools._oauth_provider.scopes),  # noqa: S106
+        scopes=scopes,
+        include_tools=["gmail_read", "gmail_filters"],
+        get_draft=False,
+        list_drafts=False,
+        list_filters=list_filters,
+        **_NO_MAILBOX_READS,
+    )
+    return gmail_tools, _filter_service(gmail_tools)
 
 
 def _filters_resource(service: MagicMock) -> MagicMock:
@@ -1517,6 +1542,63 @@ def test_list_filters_without_filters(runtime_paths: RuntimePaths) -> None:
 
     assert json.loads(gmail_tools.gmail_read(action="list_filters")) == {"filters": []}
     service.users.return_value.labels.return_value.list.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("list_filters", "label_scope"),
+    [(None, True), (True, True), (None, False)],
+    ids=["default-toggle", "explicit-toggle", "no-label-scope"],
+)
+def test_list_filters_with_explicit_filter_scopes(
+    runtime_paths: RuntimePaths,
+    list_filters: bool | None,
+    label_scope: bool,
+) -> None:
+    """The settings scope lists filters without mailbox access, and label resolution requires its own scope."""
+    scopes = [_GMAIL_SETTINGS_SCOPE]
+    if label_scope:
+        scopes.append("https://www.googleapis.com/auth/gmail.labels")
+    gmail_tools, service = _explicit_filter_tools(runtime_paths, scopes, list_filters=list_filters)
+    _filters_resource(service).list.return_value.execute.return_value = {
+        "filter": [{"id": "filter-1", "criteria": {"query": "invoice"}, "action": {"addLabelIds": ["Label_1"]}}],
+    }
+
+    assert toolkit_offers(gmail_tools, "gmail_read").parameters["properties"]["action"]["enum"] == ["list_filters"]
+    result = json.loads(gmail_tools.gmail_read(action="list_filters"))
+
+    label = "Receipts" if label_scope else "Label_1"
+    assert result == {
+        "filters": [{"id": "filter-1", "criteria": {"query": "invoice"}, "action": {"add_labels": [label]}}],
+    }
+    assert service.users.return_value.labels.return_value.list.call_count == int(label_scope)
+
+
+@pytest.mark.parametrize("label_read", [True, False], ids=["read-only", "no-label-scope"])
+def test_create_filter_respects_explicit_label_scopes(runtime_paths: RuntimePaths, label_read: bool) -> None:
+    """A broader supplied grant cannot add permission to look up or create labels."""
+    scopes = [_GMAIL_SETTINGS_SCOPE]
+    if label_read:
+        scopes.append("https://www.googleapis.com/auth/gmail.readonly")
+    gmail_tools, service = _explicit_filter_tools(runtime_paths, scopes)
+    labels = service.users.return_value.labels.return_value
+    filters = _filters_resource(service)
+    labels.create.return_value.execute.return_value = {"id": "Label_2"}
+    filters.create.return_value.execute.return_value = {"id": "filter-1"}
+    if label_read:
+        result = json.loads(gmail_tools.gmail_filters(action="create", query="x", label_name="Receipts"))
+        assert result["id"] == "filter-1"
+        filters.create.assert_called_once_with(
+            userId="me",
+            body={"criteria": {"query": "x"}, "action": {"addLabelIds": ["Label_1"]}},
+        )
+        filters.create.reset_mock()
+
+    result = json.loads(gmail_tools.gmail_filters(action="create", query="x", label_name="Missing"))
+
+    assert labels.list.call_count == (2 if label_read else 0)
+    labels.create.assert_not_called()
+    filters.create.assert_not_called()
+    assert ("label-write" if label_read else "label-read") in result["error"]
 
 
 def test_create_filter_labels_by_name_and_archives(runtime_paths: RuntimePaths) -> None:

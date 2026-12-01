@@ -618,10 +618,11 @@ async def _exchange_and_store_oauth_credentials_locked(
         token_url=token_url,
     )
     safe_result = await _safe_token_result(context.provider, result, context.runtime_paths)
-    if not oauth_credentials_have_required_scopes(context.provider, safe_result.token_data):
+    published = await _publish_connection_locked(transaction, context.provider, safe_result.token_data)
+    if published is None:
         msg = f"The {context.provider.display_name} account did not grant the required permissions. Reconnect and grant them to continue."
         raise OAuthUserFacingError(msg)
-    return await _publish_connection_locked(transaction, safe_result.token_data)
+    return published
 
 
 async def _exchange_oauth_code(
@@ -656,13 +657,20 @@ async def _safe_token_result(
 
 async def _publish_connection_locked(
     transaction: OAuthCredentialTransaction,
+    provider: OAuthProvider,
     safe_token_data: dict[str, Any],
-) -> dict[str, Any]:
-    """Publish a new connection, keeping the stored refresh token the grant omits, and commit."""
-    token_data = _token_data_preserving_refresh_token(
-        (await transaction.snapshot()).credentials,
-        safe_token_data,
-    )
+) -> dict[str, Any] | None:
+    """Keep an eligible refresh token, then publish and commit only a grant with the required scopes."""
+    try:
+        existing_credentials = (await transaction.snapshot()).credentials
+    except OAuthCredentialUnreadableError:
+        # An unreadable prior grant must not turn a missing-scope refusal into a group callback failure.
+        if not oauth_credentials_have_required_scopes(provider, safe_token_data):
+            return None
+        raise
+    token_data = _token_data_preserving_refresh_token(existing_credentials, safe_token_data)
+    if not oauth_credentials_have_required_scopes(provider, token_data):
+        return None
     published = await transaction.publish(
         token_data,
         advance_connection_generation=True,
@@ -737,9 +745,8 @@ async def _store_oauth_group_member(
             safe_result = await _safe_token_result(provider, result, context.runtime_paths)
         except OAuthClaimValidationError:
             return "account_not_allowed"
-        if not oauth_credentials_have_required_scopes(provider, safe_result.token_data):
+        if await _publish_connection_locked(transaction, provider, safe_result.token_data) is None:
             return "scopes_not_granted"
-        await _publish_connection_locked(transaction, safe_result.token_data)
     return None
 
 
