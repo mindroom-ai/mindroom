@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from . import approval_calls
-from .schema import TOOL_JOB_METADATA_COLUMNS
+from .schema import SQLITE_DIALECT, TOOL_JOB_METADATA_COLUMNS
 from .turn_rows import fetch_in
 
 if TYPE_CHECKING:
@@ -22,15 +22,21 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled", "denied", "interrupted"})
 _BACKFILL_BATCH_SIZE = 1000
 _LOAD_ALL_SQL = "SELECT job_id, job_json FROM tool_jobs"
-_BACKFILL_FIRST_PAGE_SQL = "SELECT job_id, job_json FROM tool_jobs ORDER BY job_id LIMIT ?"
-_BACKFILL_NEXT_PAGE_SQL = "SELECT job_id, job_json FROM tool_jobs WHERE job_id > ? ORDER BY job_id LIMIT ?"
+_BACKFILL_FIRST_PAGE_SQL = "SELECT job_id, job_json FROM tool_jobs WHERE session_id IS NULL ORDER BY job_id LIMIT ?"
+_BACKFILL_NEXT_PAGE_SQL = (
+    "SELECT job_id, job_json FROM tool_jobs WHERE session_id IS NULL AND job_id > ? ORDER BY job_id LIMIT ?"
+)
 
-# LEGACY_COMPAT: tool_jobs rows stored before indexed metadata columns were added.
-# Legacy format: tool_jobs had only (job_id, job_json, result_payload_json), forcing startup to scan every row.
-# Last legacy release: v2026.11.671; replacement: unreleased, adds the 6 metadata columns and partial indexes.
-# Handling: upgrade_tool_jobs_metadata adds the 6 metadata columns with defaults and backfills existing rows in
-# bounded keyset-paginated batches, tolerating malformed legacy JSON so startup never crashes on backfill.
-# Coverage: tests/test_event_journal_tool_jobs.py::test_legacy_tool_jobs_table_upgrades_and_backfills_metadata.
+# LEGACY_COMPAT: tool_jobs rows stored before session-indexed list metadata.
+# Legacy format: three snapshot columns alone, or six additional metadata columns plus a room-wide list index.
+# Rollback recreates that index and leaves session_id NULL on new rows even when the column already exists.
+# Last legacy release: v2026.11.671 for the three-column schema; the six metadata columns shipped in v2026.11.689
+# and are replaced by the session-indexed schema in this unreleased upgrade. Recovery is schema-based.
+# Handling: add missing columns, backfill NULL session metadata in bounded batches, and drop the old index.
+# Unindexable session IDs stay NULL without sending already consumed jobs through recovery.
+# Coverage: tests/test_event_journal_tool_jobs.py::test_legacy_tool_jobs_table_upgrades_and_backfills_metadata,
+# tests/test_event_journal_tool_jobs.py::test_tool_jobs_reupgrade_backfills_rows_written_after_rollback,
+# tests/test_event_journal_tool_jobs.py::test_recover_ignores_cold_legacy_job_with_unindexable_session.
 _METADATA_COLUMN_NAMES = tuple(name for name, _ddl in TOOL_JOB_METADATA_COLUMNS)
 _METADATA_COLUMNS = frozenset(_METADATA_COLUMN_NAMES)
 _METADATA_SET_SQL = ", ".join(f"{name} = ?" for name in _METADATA_COLUMN_NAMES)
@@ -52,6 +58,13 @@ class SavedToolJob:
 
     job_id: str
     job_json: str
+
+
+@dataclass(frozen=True, slots=True)
+class ListableToolJob(SavedToolJob):
+    """A cold snapshot with its indexed timestamp for advancing the list cursor."""
+
+    updated_at_us: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,7 +101,8 @@ def _datetime_to_epoch_us(dt: datetime) -> int:
     return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
 
 
-def _iso_to_epoch_us(value: object) -> int:
+def tool_job_updated_at_us(value: object) -> int:
+    """Order job timestamps by their UTC instant, using the epoch for unreadable timestamps."""
     if not isinstance(value, str):
         return 0
     try:
@@ -110,17 +124,17 @@ def _safe_text(value: object) -> tuple[str | None, bool]:
 
 
 def _extract_metadata(job_json: str) -> tuple[object, ...]:
-    """Return the 6 indexed metadata column values from *job_json*, tolerating legacy or corrupt payloads."""
+    """Return the indexed metadata column values from *job_json*, tolerating legacy or corrupt payloads."""
     try:
         raw = json.loads(job_json)
     except ValueError:
         raw = None
     if not isinstance(raw, dict):
         # Keep corrupt rows hot (cold=False) so startup validation still sees them.
-        return (False, False, 0, None, None, None)
+        return (False, False, 0, None, None, None, None)
     kind = raw.get("kind") if isinstance(raw.get("kind"), str) else "tool"
     adapter, owner = raw.get("adapter"), raw.get("owner")
-    raw_recipient = raw_room_id = None
+    raw_recipient = raw_room_id = raw_session_id = None
     if isinstance(owner, dict):
         transport, agent = owner.get("transport_agent_name"), owner.get("agent_name")
         raw_recipient = (
@@ -129,8 +143,10 @@ def _extract_metadata(job_json: str) -> tuple[object, ...]:
             else (agent if isinstance(agent, str) and agent else None)
         )
         raw_room_id = owner.get("room_id")
+        raw_session_id = owner.get("session_id")
     recipient, ok_recipient = _safe_text(raw_recipient)
     room_id, ok_room = _safe_text(raw_room_id)
+    session_id, _ = _safe_text(raw_session_id)
     delegation_id, ok_deleg = _safe_text(job_delegation_id_from_payload(kind, adapter))
     status = raw.get("status")
     cold = (
@@ -148,10 +164,11 @@ def _extract_metadata(job_json: str) -> tuple[object, ...]:
     return (
         cold,
         raw.get("returned_inline") is True,
-        _iso_to_epoch_us(raw.get("updated_at")),
+        tool_job_updated_at_us(raw.get("updated_at")),
         recipient,
         room_id,
         delegation_id,
+        session_id,
     )
 
 
@@ -162,7 +179,16 @@ def _saved_jobs(rows: Sequence[Row]) -> tuple[SavedToolJob, ...]:
 def upgrade_tool_jobs_metadata(transaction: Transaction, inspector: SchemaInspector) -> None:
     """Add indexed metadata columns to an existing tool_jobs table and backfill them in bounded batches."""
     columns = inspector.columns("tool_jobs")
-    if not columns or columns >= _METADATA_COLUMNS:
+    if not columns:
+        return
+    # The old index can reappear after rollback even though session_id still exists.
+    legacy_index = transaction.fetchone(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'tool_jobs' AND name = 'tool_jobs_list'"
+        if inspector.dialect is SQLITE_DIALECT
+        else "SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() "
+        "AND tablename = 'tool_jobs' AND indexname = 'tool_jobs_list'",
+    )
+    if columns >= _METADATA_COLUMNS and legacy_index is None:
         return
     for name, ddl in TOOL_JOB_METADATA_COLUMNS:
         if name not in columns:
@@ -183,6 +209,8 @@ def upgrade_tool_jobs_metadata(transaction: Transaction, inspector: SchemaInspec
                 (*_extract_metadata(str(row["job_json"])), job_id),
             )
         after_job_id = str(rows[-1]["job_id"])
+    if legacy_index is not None:
+        transaction.execute("DROP INDEX tool_jobs_list")
 
 
 def take_ownership(transaction: Transaction, runtime_generation: str) -> None:
@@ -312,16 +340,44 @@ def load_by_prefix(transaction: Transaction, prefix: str) -> tuple[SavedToolJob,
     return _saved_jobs(transaction.fetchall(sql, params))
 
 
-def load_listable(transaction: Transaction, *, recipient: str, room_id: str | None) -> tuple[SavedToolJob, ...]:
-    """Return cold non-inline saved jobs belonging to *(recipient, room_id)*, newest first."""
-    room_clause, params = (
-        (" AND room_id IS NULL", (recipient,)) if room_id is None else (" AND room_id = ?", (recipient, room_id))
-    )
+def load_listable(
+    transaction: Transaction,
+    *,
+    recipient: str,
+    room_id: str | None,
+    session_id: str,
+    limit: int | None = None,
+    after_updated_at_us: int | None = None,
+    after_job_id: str | None = None,
+) -> tuple[ListableToolJob, ...]:
+    """Return cold non-inline jobs for one session, newest first, optionally after a page cursor."""
+    if (after_updated_at_us is None) != (after_job_id is None):
+        msg = "A list cursor requires both updated_at_us and job_id."
+        raise ValueError(msg)
+    if limit is not None and limit <= 0:
+        msg = "A list limit must be positive."
+        raise ValueError(msg)
+    params: tuple[str | int, ...] = (recipient, session_id)
+    room_clause = " AND room_id IS NULL" if room_id is None else " AND room_id = ?"
+    if room_id is not None:
+        params += (room_id,)
+    cursor_clause = ""
+    if after_updated_at_us is not None and after_job_id is not None:
+        # The redundant upper bound lets the index seek past newer timestamps instead of scanning them again.
+        cursor_clause = " AND updated_at_us <= ? AND (updated_at_us < ? OR (updated_at_us = ? AND job_id/*bytes*/ > ?))"
+        params += (after_updated_at_us, after_updated_at_us, after_updated_at_us, after_job_id)
+    limit_clause = " LIMIT ?" if limit is not None else ""
+    if limit is not None:
+        params += (limit,)
     sql = (
-        "SELECT job_id, job_json FROM tool_jobs "  # noqa: S608 - fixed room filter clause
-        f"WHERE cold AND NOT returned_inline AND recipient = ?{room_clause} ORDER BY updated_at_us DESC, job_id/*bytes*/"
+        "SELECT job_id, job_json, updated_at_us FROM tool_jobs "  # noqa: S608 - fixed filter and limit clauses
+        f"WHERE cold AND NOT returned_inline AND recipient = ? AND session_id = ?{room_clause}{cursor_clause} "
+        f"ORDER BY updated_at_us DESC, job_id/*bytes*/{limit_clause}"
     )
-    return _saved_jobs(transaction.fetchall(sql, params))
+    return tuple(
+        ListableToolJob(str(row["job_id"]), str(row["job_json"]), int(row["updated_at_us"]))
+        for row in transaction.fetchall(sql, params)
+    )
 
 
 def load_expirable(

@@ -330,7 +330,7 @@ If `matty threads` looks empty or flaky, use `matty messages --format json` to d
 
 ## Helper Scripts and Run Records
 
-The standard-library scripts in `scripts/` run from the repo root as `uv run python .claude/skills/live-test/scripts/<name>.py`; `--help` shows their options.
+The scripts in `scripts/` run from the repo root as `uv run python .claude/skills/live-test/scripts/<name>.py`; `--help` shows their options.
 
 - `approval_cards.py list|wait|approve "$room_id"` lists a room's tool-approval cards with their current status, waits for a pending one, or approves one with `✅`, as the account whose token is in `LIVE_TEST_ACCESS_TOKEN`; only the card's approver can approve it.
   A card is an `io.mindroom.tool_approval` event from the router, not an `m.room.message`, with `tool_name`, `arguments`, `agent_name`, `approver_user_id`, `thread_id`, and `status: pending`; each status change is an `m.replace` edit of the same type whose `m.new_content.status` is `approved`, `denied`, or `expired`.
@@ -339,6 +339,8 @@ The standard-library scripts in `scripts/` run from the repo root as `uv run pyt
 
 The backend log and `mindroom_data/tracking/tool_calls.jsonl`, which records every tool call with its sanitized arguments and result, use UTC with a `Z` suffix.
 The LLM request log `mindroom_data/logs/llm_requests/llm-requests-YYYY-MM-DD.jsonl` uses local time with an offset and names its files by local date, so compare parsed times, not strings; `llm_requests.py` prints UTC.
+Closed past days are zstd-compressed (`.jsonl.zst`); `llm_requests.py` reads both formats.
+Reading archives requires Python 3.14+ or `backports.zstd`; plain `.jsonl` files need neither.
 Before each scenario, note `date -u +%Y-%m-%dT%H:%M:%S` and the backend log's byte size (`stat -c %s`), so later reads and waits start there.
 
 Gotchas:

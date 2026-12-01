@@ -24,7 +24,7 @@ Neither lets an agent's own shell run a command on a pod it chooses, which is wh
 - **Two layers remove a named worker.**
   The fleet removes its workers when it is released, and cleanup removes any named worker in which no call ran for its idle timeout or that reached its maximum age.
   The second layer needs no memory of who started what, so it also covers a primary that restarted, a failed removal, and a start that failed.
-  The maximum age is the only bound on a command that hangs inside a job without a `timeout`.
+  The maximum age is the only bound on a command that hangs inside a job without `kill_after`.
 - **A stopped named worker is removed, never restarted.**
   The next call with its name starts an empty one with its full lifetime, where a restart would inherit the old creation time and be stopped at once.
   A subagent's worker keeps its restart, because a follow-up continues the same child.

@@ -9,6 +9,7 @@ from functools import partial
 from time import perf_counter
 from typing import TYPE_CHECKING, Literal
 
+from mindroom.budgets.pricing import model_prices, price_provider_calls
 from mindroom.config.judgment import LLMJudgmentConfig, OpenAIDecisionsJudgmentConfig
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.sync import get_api_key_for_provider, get_api_key_for_service
@@ -65,6 +66,7 @@ def create_judgment_evaluator(
         question_id=question_id,
         threshold=None if isinstance(settings, LLMJudgmentConfig) else threshold,
         summary_question_id=summary_question_id,
+        config=config,
     )
 
 
@@ -97,6 +99,7 @@ def create_choice_evaluator(
         question_id=question_id,
         threshold=None if isinstance(settings, LLMJudgmentConfig) else threshold,
         kind="choice",
+        config=config,
     )
 
 
@@ -208,6 +211,7 @@ def _logged_evaluator[T](
     threshold: float | None,
     kind: Literal["boolean", "choice", "batch"] = "boolean",
     summary_question_id: str | None = None,
+    config: Config | None = None,
 ) -> _JudgmentEvaluator[T]:
     model_alias = settings.model if isinstance(settings, LLMJudgmentConfig) else None
 
@@ -240,6 +244,7 @@ def _logged_evaluator[T](
         if observer is None:
             return
         choice, answered, refused, outcome = _summarize_decision(None if result is None else result.decision, failure)
+        priced_calls, _ = price_provider_calls(calls, model_prices(config) if config is not None else {})
         summary = JudgmentSummary(
             question_id=summary_question_id or question_id,
             kind=kind,
@@ -257,7 +262,7 @@ def _logged_evaluator[T](
             output_tokens=None if result is None else result.output_tokens,
             batch_answered=answered,
             batch_abstained=refused,
-            provider_calls=calls,
+            provider_calls=priced_calls,
         )
         try:
             observer(summary)

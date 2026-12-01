@@ -112,7 +112,7 @@ async def test_an_excluded_shell_command_stops_at_its_timeout_without_a_job(
         stopped, schemas = await _invoke(
             actor,
             "run_shell_command",
-            timeout=1,
+            kill_after=1,
             args="echo $$ > started; while [ ! -f release ]; do sleep 0.01; done; printf 'native result'",
         )
         assert stopped.is_error, stopped.result
@@ -123,7 +123,7 @@ async def test_an_excluded_shell_command_stops_at_its_timeout_without_a_job(
         for name in toolkit_function_names(toolkit):
             assert "background_after" not in schemas[name]["properties"]
         run_schema = schemas["run_shell_command"]
-        assert "timeout" in run_schema["properties"]
+        assert "kill_after" in run_schema["properties"]
         assert "mindroom_output_path" in run_schema["properties"]
     finally:
         (tmp_path / "release").touch()
@@ -167,7 +167,7 @@ async def test_human_followup_keeps_shell_under_native_wait(tmp_path: Path, shel
             _invoke(
                 actor,
                 "run_shell_command",
-                timeout=5,
+                kill_after=5,
                 args="echo started > started; while [ ! -f release ]; do sleep 0.01; done; printf 'native result'",
             ),
         )

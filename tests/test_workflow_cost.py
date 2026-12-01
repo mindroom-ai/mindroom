@@ -371,7 +371,12 @@ async def test_cut_short_stream_with_output_and_no_usage_report_keeps_cost_unkno
 
 
 @pytest.mark.asyncio
-async def test_continuation_with_no_cut_usage_keeps_current_attempt_cost(stack: WorkflowStack) -> None:
+@pytest.mark.parametrize("unreadable", [False, True], ids=["readable", "store-locked"])
+async def test_continuation_with_no_cut_usage_keeps_current_attempt_cost(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    unreadable: bool,
+) -> None:
     """A turn interrupted before any output or usage still bills its priced continuation to the current attempt."""
     stack.continues = lambda job: job.kind == "delegation"
     started = asyncio.Event()
@@ -390,10 +395,25 @@ async def test_continuation_with_no_cut_usage_keeps_current_attempt_cost(stack: 
     stack.child_script(answer("continued", _usd(0.20)))
     await stack.continue_agents()
     await stack.until(lambda: stack.node_job("@0").status == "completed")
-    assert await stack.result("@0", "agent", _PROMPT) == "continued"
+    if unreadable:
+
+        async def locked(*_args: object, **_kwargs: object) -> None:
+            msg = "database is locked"
+            raise sqlite3.OperationalError(msg)
+
+        monkeypatch.setattr(agent_nodes, "read_child_run", locked)
+        with pytest.raises(NodeFailed, match="database is locked"):
+            await stack.result("@0", "agent", _PROMPT)
+        job = stack.node_job("@0")
+        waited = await stack.jobs.wait(job.job_id, owner=stack.context.execution_identity, depth=0)
+        assert waited.claim is not None
+        assert not waited.job.consumed
+        await stack.jobs.release_wait(job.job_id, waited.claim)
+    else:
+        assert await stack.result("@0", "agent", _PROMPT) == "continued"
 
     node = stack.store.get_node(stack.run_id, "@0")
     assert node is not None
     assert node.generation == 1
     assert _ledger(stack) == [("@0", 1, "1")]
-    assert _costs(stack) == (pytest.approx(0.20), pytest.approx(0.20), False)
+    assert _costs(stack) == (pytest.approx(0.20), pytest.approx(0.20), unreadable)

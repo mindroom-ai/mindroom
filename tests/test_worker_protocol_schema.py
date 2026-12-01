@@ -28,6 +28,7 @@ _SCHEMA_DIGESTS = {
     12: "25d680524f1632af22f889aa725da1d9efa512dc2cda7e6080b8563d54961e45",
     13: "170aae16eebaeda975f897e98c9dcf8e6ac12613d9d2e63be24194c0e79807e6",
     14: "5ea67313bd11253bfeded87408407a95aa11c7bf2a6207033640641c7de3197b",
+    15: "713e07702fafc6329a29fb64d9931103a0e420d8ae7e36b99fcc8c747fe0c6ee",
 }
 # The opt-in fields of each wire model, with the worker protocol that was current when each one was added.
 _OPT_IN_FIELDS = {

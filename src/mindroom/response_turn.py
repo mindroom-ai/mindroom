@@ -45,7 +45,7 @@ from mindroom.constants import (
     MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
     MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY,
 )
-from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost, stored_receipts
+from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.state import DelegationState
 from mindroom.error_handling import describe_reply_error, model_error_labels
 from mindroom.helper_usage import helper_usage_context
@@ -1195,7 +1195,7 @@ async def stream_response_turn[ChunkT](
     lifetime = CliTurnLifetime()
     subagent_cost = SubagentCost() if sinks.subagent_cost is None else sinks.subagent_cost
     # The turn goes on from what its run metadata holds: a replay's, what the attempts a restart cut short received.
-    subagent_cost.add(stored_receipts(ctx.matrix_run_metadata))
+    subagent_cost.add_stored(ctx.matrix_run_metadata)
     if sinks.live_ai_run is not None:
         sinks.live_ai_run.bind_subagent_cost(subagent_cost)
 

@@ -53,6 +53,7 @@ from mindroom.attachments.storage import load_attachment, parent_attachment_refs
 from mindroom.authorization import is_sender_allowed_for_entity_replies_in_room
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.constants import (
+    COMPACTIONS_CONTENT_KEY,
     RESOLVED_IN_TURN_KEY,
     STREAM_STATUS_APPROVAL_PENDING,
     STREAM_STATUS_KEY,
@@ -489,7 +490,7 @@ class ApprovalContinuationRunner:
         runtime_model_name: str | None,
         handle: SpanHandle,
     ) -> dict[str, Any]:
-        """Build pause write metadata carrying stream status and provisional active run progress."""
+        """Build pause write metadata with stream status, provisional run progress, and compaction entries."""
         extra_content: dict[str, Any] = {STREAM_STATUS_KEY: stream_status}
         if runtime_model_name is not None:
             model = model_payload(self.deps.runtime.config, runtime_model_name)
@@ -499,6 +500,8 @@ class ApprovalContinuationRunner:
             if not handle.ai_run_progress.has_metrics():
                 handle.ai_run_progress.set_model(model)
         extra_content.update(handle.ai_run_progress.content(fallback_model=handle.reply_model))
+        if (compactions := handle.compactions.content()) is not None:
+            extra_content[COMPACTIONS_CONTENT_KEY] = compactions
         return extra_content
 
     async def _show_pause(

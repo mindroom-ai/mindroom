@@ -6,8 +6,15 @@ from dataclasses import replace
 
 import pytest
 
-from mindroom.desktop.accessibility import STATE_TTL_SECONDS, AccessibilityElement, AccessibilityState, DesktopRect
-from mindroom.desktop.observations import DesktopObservations, ResolvedBatchStep
+from mindroom.desktop.accessibility import (
+    STATE_TTL_SECONDS,
+    AccessibilityElement,
+    AccessibilityState,
+    DesktopRect,
+    DesktopWindowInfo,
+    state_fingerprint,
+)
+from mindroom.desktop.observations import DesktopObservations, ResolvedBatchStep, redact_accessibility_state
 from mindroom.desktop.protocol import DesktopCommand, DesktopProtocolError, validate_batch_steps
 
 ELEMENT = AccessibilityElement(0, 0, None, "AXButton", None, "Save", None, True, False, None, ("AXPress",))
@@ -616,3 +623,83 @@ def test_batch_resolution_with_delta_filtered_and_pinned_observations() -> None:
                 ],
             ),
         )
+
+
+def test_redact_accessibility_state_and_remember_scrub_secrets_and_preserve_secure_masking() -> None:
+    """Observations redact secrets from text/title fields, preserve AXSecureTextField masking, and keep raw fingerprint."""
+    raw_state = AccessibilityState(
+        state_id="snapshot-secrets",
+        app_id="com.example.Editor",
+        app_name="Editor",
+        window=DesktopRect(0, 0, 800, 600),
+        window_title="Session Bearer tok_secret_987654",
+        windows=(
+            DesktopWindowInfo(1, "Key AKIAIOSFODNN7EXAMPLE", True),
+            DesktopWindowInfo(2, "Plain Window", False),
+        ),
+        elements=(
+            AccessibilityElement(
+                0,
+                0,
+                None,
+                "AXTextField",
+                None,
+                "Token sk-proj-1234567890abcdef1234",
+                "Card 4532-0151-1283-0366",
+                True,
+                True,
+                None,
+                (),
+                description="DB_PASSWORD=supersecret99",
+            ),
+            AccessibilityElement(
+                1,
+                0,
+                None,
+                "AXSecureTextField",
+                None,
+                "Password",
+                "••••••••••••",
+                True,
+                False,
+                None,
+                (),
+            ),
+            AccessibilityElement(
+                2,
+                0,
+                None,
+                "AXSecureTextField",
+                None,
+                "PIN",
+                None,
+                True,
+                False,
+                None,
+                (),
+            ),
+        ),
+        truncated=False,
+    )
+
+    redacted = redact_accessibility_state(raw_state)
+    assert redacted.window_title == "Session [REDACTED_BEARER]"
+    assert redacted.windows[0].title == "Key [REDACTED_AWS_KEY]"
+    assert redacted.elements[0].name == "Token [REDACTED_API_KEY]"
+    assert redacted.elements[0].value == "Card [REDACTED_CREDIT_CARD]"
+    assert redacted.elements[0].description == "DB_PASSWORD=[REDACTED_SECRET]"
+    # AXSecureTextField masking (bullets and None) is preserved untouched.
+    assert redacted.elements[1].value == "••••••••••••"
+    assert redacted.elements[2].value is None
+    assert redacted.element_refs() == raw_state.element_refs()
+
+    observations = DesktopObservations(clock=lambda: 10.0)
+    cmd = replace(COMMAND, parameters={"app": "com.example.Editor", "state_id": "snapshot-secrets", "element_index": 0})
+    observations.remember(raw_state, cmd)
+    # Retained state is redacted, while structural fingerprint still matches the unredacted backend snapshot.
+    retained = observations.previous_state("com.example.Editor", command=cmd)
+    assert retained is not None
+    assert retained.elements[0].name == "Token [REDACTED_API_KEY]"
+    assert observations.state_fingerprint("snapshot-secrets") == state_fingerprint(raw_state)
+    # Re-remembering the exact same raw state is idempotent.
+    observations.remember(raw_state, cmd)

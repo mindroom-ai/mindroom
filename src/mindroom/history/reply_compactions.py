@@ -10,16 +10,20 @@ from __future__ import annotations
 import copy
 import json
 import time
+from dataclasses import asdict
 from typing import TYPE_CHECKING, Protocol
 from uuid import uuid4
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from mindroom.history.types import (
         CompactionLifecycle,
         CompactionLifecycleFailure,
         CompactionLifecycleProgress,
         CompactionLifecycleStart,
         CompactionOutcome,
+        PendingIdleCompaction,
     )
 
 # Every later write of the reply repeats the entry, so a provider's long error or a long model alias must not crowd
@@ -58,6 +62,7 @@ class ReplyCompactions:
     def __init__(self) -> None:
         self._entries: list[dict[str, object]] = []
         self._progress: _ReplyProgress | None = None
+        self._on_idle_delivered: dict[str, Callable[[], Awaitable[None]]] = {}
         self.version: int = 0
 
     def bind(self, progress: _ReplyProgress) -> None:
@@ -67,6 +72,41 @@ class ReplyCompactions:
     def unbind(self) -> None:
         """Detach the delivery, which no longer shows the reply."""
         self._progress = None
+
+    def record_idle(self, pending: PendingIdleCompaction, on_delivered: Callable[[], Awaitable[None]]) -> bool:
+        """Place a completed idle compaction before any reply progress."""
+        if any(entry["id"] == pending.id for entry in self._entries):
+            return True
+        if self._progress is not None and self._progress.has_progress():
+            return False
+        entry = asdict(pending)
+        del entry["summary_row_id"]  # Only the store needs to know which summary is current.
+        if pending.history_budget_tokens is None:
+            del entry["history_budget_tokens"]
+        entry.update(
+            phase="pre_turn",
+            mode="idle",
+            after_tool=0,
+            status="success",
+            summary_model=_capped("summary_model", pending.summary_model),
+        )
+        self._entries.append(entry)
+        self._on_idle_delivered[pending.id] = on_delivered
+        self.version += 1
+        return True
+
+    def has_pending_acknowledgments(self) -> bool:
+        """Return whether an idle entry still awaits delivery acknowledgment."""
+        return bool(self._on_idle_delivered)
+
+    async def mark_delivered(self, entries: object) -> None:
+        """Acknowledge entries in the payload accepted by Matrix or owed by the durable outbox."""
+        if not self._on_idle_delivered or not isinstance(entries, list):
+            return
+        for entry in entries:
+            match entry:
+                case {"id": str(entry_id)} if (notify := self._on_idle_delivered.pop(entry_id, None)) is not None:
+                    await notify()
 
     def start(self, event: CompactionLifecycleStart) -> str:
         """Record a running compaction where the reply stands, and return its id.
@@ -120,22 +160,28 @@ class ReplyCompactions:
 class ReplyCompactionLifecycle:
     """Compaction lifecycle that records automatic compactions on the reply and sends manual ones as notices.
 
-    Every lifecycle event carries its compaction's mode, which picks the sink.
+    Without a notice sink, only completed idle compactions are recorded on the reply.
     """
 
-    def __init__(self, recorder: ReplyCompactions, notice: CompactionLifecycle) -> None:
+    def __init__(self, recorder: ReplyCompactions, notice: CompactionLifecycle | None) -> None:
         self._recorder = recorder
         self._notice = notice
 
+    def record_idle(self, pending: PendingIdleCompaction, on_delivered: Callable[[], Awaitable[None]]) -> bool:
+        """Report idle compaction on the reply only."""
+        return self._recorder.record_idle(pending, on_delivered)
+
     async def start(self, event: CompactionLifecycleStart) -> str | None:
         """Send a manual compaction's notice, or record an automatic one on the reply."""
+        if self._notice is None:
+            return None
         if event.mode == "manual":
             return await self._notice.start(event)
         return self._recorder.start(event)
 
     async def progress(self, event: CompactionLifecycleProgress) -> None:
         """Report persisted compaction progress to whichever sink the compaction started in."""
-        if event.notice_event_id is None:
+        if self._notice is None or event.notice_event_id is None:
             return
         if event.mode == "manual":
             await self._notice.progress(event)
@@ -153,7 +199,7 @@ class ReplyCompactionLifecycle:
     async def complete_success(self, outcome: CompactionOutcome) -> None:
         """Report a successful compaction to whichever sink it started in."""
         entry_id = outcome.lifecycle_notice_event_id
-        if entry_id is None:
+        if self._notice is None or entry_id is None:
             return
         if outcome.mode == "manual":
             await self._notice.complete_success(outcome)
@@ -170,7 +216,7 @@ class ReplyCompactionLifecycle:
 
     async def complete_failure(self, event: CompactionLifecycleFailure) -> None:
         """Report a failed compaction to whichever sink it started in."""
-        if event.notice_event_id is None:
+        if self._notice is None or event.notice_event_id is None:
             return
         if event.mode == "manual":
             await self._notice.complete_failure(event)

@@ -198,6 +198,16 @@ def test_hand_off_drops_a_crafted_way_back(signin: dict[str, Any], crafted: str)
     assert hand_off(client, "alice").headers["location"] == "/connections/"
 
 
+@pytest.mark.parametrize("query", ["loginToken=sample-token", "%61ccess_token"])
+def test_hand_off_drops_a_way_back_with_a_credential_query(signin: dict[str, Any], query: str) -> None:
+    """Even a live report is not a valid landing page when its return cookie carries credentials."""
+    client = _signed_in_mode(signin)
+    slug, _ = _publish_static_site(client)
+    client.cookies.set(RETURN_COOKIE, quote(f"{slug}/?{query}", safe=""))
+
+    assert hand_off(client, "alice").headers["location"] == "/connections/"
+
+
 def test_https_hand_off_ignores_a_way_back_a_sibling_host_could_plant(signin: dict[str, Any]) -> None:
     """Over HTTPS only the `__Host-` cookie counts, which no other host can set."""
     client = _signed_in_mode(signin)
@@ -246,6 +256,24 @@ def test_signed_in_person_sees_the_whole_static_site(signin: dict[str, Any]) -> 
 
     deep = _view_link(client, f"/reports/public/{slug}/app.js")
     assert cookieless.get(deep).text == script.text
+
+
+def test_sign_in_and_view_links_reject_credential_queries(signin: dict[str, Any]) -> None:
+    """No sign-in state lets a credential query reach the report, a redirect, or a return cookie."""
+    client = _signed_in_mode(signin)
+    slug, _ = _publish_static_site(client)
+    path = f"/reports/public/{slug}/"
+    assert sign_in(client, "alice").status_code == 200
+    view = _view_link(client, path)
+    cookieless = TestClient(main.app, base_url=PORTAL_ORIGIN)
+    assert cookieless.get(view).status_code == 200
+
+    for browser, entry in ((cookieless, path), (client, path), (cookieless, view)):
+        response = browser.get(f"{entry}?loginToken=sample-token", follow_redirects=False)
+        assert response.status_code == 400
+        assert "location" not in response.headers
+        assert "set-cookie" not in response.headers
+        assert "sample-token" not in response.text
 
 
 def test_signed_in_person_opens_a_single_html_report(signin: dict[str, Any]) -> None:

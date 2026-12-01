@@ -30,8 +30,10 @@ from mindroom.hooks import (
     hook,
 )
 from mindroom.llm.errors import ProviderError
+from mindroom.llm.provider import UsageReported
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
-from mindroom.llm.usage import RunMetrics
+from mindroom.llm.usage import ProviderCall, RunMetrics, TokenCounts
+from mindroom.run_telemetry import workflow_reply_summary
 from mindroom.script_runs import manager
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
@@ -40,7 +42,7 @@ from mindroom.tool_system.worker_routing import serialize_tool_execution_identit
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs.models import WorkflowRunState
 from mindroom.workflow_runs.saved import save_source
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from tests.conftest import SETTLE_TIMEOUT_SECONDS, install_model_providers
 from tests.fakes.scripted_model import answer, calls, tool_call, usage
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
     agent_cli_api,
@@ -49,11 +51,12 @@ from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a py
     settled_receipt,
     shell_cli_owner,
 )
+from tests.providers.gemini_ollama_support import gemini_without_final_usage, priced_gemini_model
 from tests.providers.golden_support import pipeline_provider
 from tests.response_runner_helpers import _plain_request, _target
 from tests.scripted_agent_helpers import raising
 from tests.streaming_metadata_helpers import ai_run, assert_no_json_floats
-from tests.test_reply_endings_characterization import _turn
+from tests.test_reply_endings_characterization import _ECHO_TOOL, _turn, echo_tool  # noqa: F401 - pytest fixture
 from tests.test_turn_lifecycle_events import _publish_hooks
 from tests.test_workflow_nested import _nested, _report
 from tests.tool_job_helpers import job_child, wait_for_status
@@ -71,6 +74,7 @@ if TYPE_CHECKING:
     from mindroom.delegation.recovery import ChildToolEvidence
     from mindroom.hooks import TurnLifecycleContext, TurnPlanContext
     from mindroom.response_sources import SourceFate
+    from mindroom.run_telemetry import RunTelemetry
     from mindroom.tool_jobs.runtime import BackgroundJob
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from tests.test_reply_endings_characterization import _Turn
@@ -147,6 +151,19 @@ async def _start(turn: _Turn, stack: WorkflowStack) -> asyncio.Task[SourceFate]:
     return task
 
 
+async def _finish_and_read_run(
+    stack: WorkflowStack,
+    task: asyncio.Task[SourceFate],
+    ended: list[TurnLifecycleContext],
+    text: str = "Done.",
+) -> RunTelemetry:
+    await stack.finish_attempt(text)
+    await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
+    report = ended[-1].run
+    assert report is not None
+    return report
+
+
 def _payload(turn: _Turn) -> dict[str, Any]:
     payload = next(payload for write in reversed(turn.homeserver.writes) if (payload := ai_run(write)) is not None)
     assert_no_json_floats(payload)
@@ -183,7 +200,7 @@ async def test_parallel_and_nested_attempt_evidence_is_not_billed_to_reply(
     stack.script_agents(monkeypatch, provider=pipeline_provider)
     task = await _start(turn, stack)
     parent = stack.run_id
-    first = await stack.submit("@0", "agent", {"prompt": "First."})
+    first = await stack.submit("@0", "agent", {"prompt": "First."}, {"name": "draft"})
     await stack.until(lambda: len(child.requests) == 1)
     second = await stack.submit("@1", "agent", {"prompt": "Second."})
     assert (await stack.settled(first)).state == "completed"
@@ -200,18 +217,18 @@ async def test_parallel_and_nested_attempt_evidence_is_not_billed_to_reply(
     records = [await _stored_child_run(turn, job) for job in jobs]
     expected = {call.provider_attempt_id for record in records for call in record.provider_calls}
     assert len(expected) == 3
-    await stack.finish_attempt("All done.")
-    await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
-    telemetry = ended[-1].run
-    assert telemetry is not None
+    telemetry = await _finish_and_read_run(stack, task, ended, "All done.")
     assert {call.provider_attempt_id for call in telemetry.provider_calls} == expected
     assert {call.outcome for call in telemetry.provider_calls} == {"completed", "failed"}
     assert telemetry.tokens is not None
     assert telemetry.tokens.cache_read_tokens == 2
     assert telemetry.cost_usd is None
     assert telemetry.subagents_cost_usd is not None
+    priced = {call.node_name: call.cost_usd for call in telemetry.provider_calls}
+    assert priced == {"draft": 0.000018, "@1": None, "@0": 0.00001}
     payload = _payload(turn)
-    assert payload["cost_unknown"]
+    assert not telemetry.cost_unknown
+    assert "cost_unknown" not in payload
     assert "usd" not in payload["cost"]
     assert "model" not in payload
     storage = turn.runner.deps.state_writer.create_storage(stack.context.execution_identity)
@@ -238,7 +255,10 @@ async def test_unpriced_received_grandchild_attempt_is_reported_without_granting
         answer("Finished."),
         agent="general",
     )
-    stack.child_script([raising(ProviderError("Rejected", provider="OpenAI"))], agent="writer")
+    stack.child_script(
+        [UsageReported(usage(8, 1)), raising(ProviderError("Rejected", provider="OpenAI"))],
+        agent="writer",
+    )
     stack.script_agents(monkeypatch, provider=pipeline_provider)
 
     async def read(
@@ -264,10 +284,7 @@ async def test_unpriced_received_grandchild_attempt_is_reported_without_granting
     child_record = await read_child_run(worker, turn.bot.config, turn.bot.runtime_paths)
     assert child_record is not None
     [failed] = child_record.provider_calls
-    await stack.finish_attempt("All done.")
-    await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
-    report = ended[-1].run
-    assert report is not None
+    report = await _finish_and_read_run(stack, task, ended, "All done.")
     expected = {call.provider_attempt_id for call in record.provider_calls}
     if not unreadable:
         expected.add(failed.provider_attempt_id)
@@ -275,7 +292,104 @@ async def test_unpriced_received_grandchild_attempt_is_reported_without_granting
             call for call in report.provider_calls if call.provider_attempt_id == failed.provider_attempt_id
         )
         assert projected.workflow_run_id == stack.run_id
+        assert projected.node_name is None
+    assert {
+        call.node_name for call in report.provider_calls if call.provider_attempt_id != failed.provider_attempt_id
+    } == {
+        "@0",
+    }
     assert {call.provider_attempt_id for call in report.provider_calls} == expected
+
+
+@pytest.mark.parametrize("input_tokens", [0, 10], ids=["reported-zero", "priced-at-settlement"])
+async def test_workflow_settles_attempt_cost_once(
+    direct: tuple[_Turn, WorkflowStack],
+    monkeypatch: pytest.MonkeyPatch,
+    input_tokens: int,
+) -> None:
+    """Known zero and priced attempts agree between the ledger and the later reply, even after a price change."""
+    turn, stack = direct
+    _, ended = _planner(turn)
+    turn.bot.config.models["default"].pricing = ModelPricing(input=1, output=1)
+    stack.child_script(answer("Done.", usage(input_tokens, 0)), agent="general")
+    stack.script_agents(monkeypatch, provider=pipeline_provider)
+    task = await _start(turn, stack)
+    assert await stack.result("@0", "agent", {"prompt": "Work."}, {"name": "draft"}) == "Done."
+    [entry] = stack.store.tree_usage_entries(stack.run_id)
+    [attempt] = entry["provider_calls"]
+    cost = input_tokens / 1_000_000
+    assert attempt.get("cost_usd") == (cost if input_tokens else None)
+    assert entry["cost_usd"] == cost
+    assert not stack.store.usage_summary(stack.run_id).totals["cost_unknown"]
+    # A later legacy copy of the same attempt lacks node attribution and prices.
+    copy = {key: value for key, value in attempt.items() if key not in {"node_name", "cost_usd"}}
+    stack.store.add_usage(stack.run_id, "@1", 1, 1, 1, {"cost_usd": 0.0, "provider_calls": [copy]})
+    recorded = await _finish_and_read_run(stack, task, ended)
+    assert not recorded.cost_unknown
+    assert recorded.subagents_cost_usd == Decimal(str(cost))
+    assert "cost_unknown" not in _payload(turn)
+
+    changed = turn.bot.config.model_copy(deep=True)
+    changed.models["default"].pricing = ModelPricing(input=10, output=10)
+    owner = stack.store.get_run(stack.run_id).owner
+    replayed, _ = workflow_reply_summary(stack.store, owner, "reply", "session", changed)
+    [call] = replayed.provider_calls
+    assert (call.node_name, call.cost_usd) == ("draft", attempt.get("cost_usd"))
+    assert not replayed.cost_unknown
+
+
+@pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize("named", [True, False], ids=["named", "unnamed"])
+async def test_workflow_reply_keeps_gemini_provisional_spend_and_redacts_node_name(
+    direct: tuple[_Turn, WorkflowStack],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    named: bool,
+) -> None:
+    """Keep the final and provisional subtotals without exposing credentials in the node name or fallback key."""
+    turn, stack = direct
+    _, ended = _planner(turn)
+    model = priced_gemini_model()
+    turn.bot.config.models["default"] = model
+    turn.bot.config.agents["general"].tools = ["workflow", _ECHO_TOOL]
+    provider = gemini_without_final_usage(model, tmp_path / "gemini", with_tool=True)
+    install_model_providers(monkeypatch, {"default": provider})
+    task = await _start(turn, stack)
+    sample = "sk-inventedinventedinvented1234"
+    label = f"Review api_key={sample}"
+    key, meta = ("@0", {"name": label}) if named else (f"{label}@0", {})
+    assert await stack.result(key, "agent", {"prompt": "Work."}, meta) == "Done."
+    [entry] = stack.store.tree_usage_entries(stack.run_id)
+    assert entry["cost_usd"] == pytest.approx(0.12)
+    assert entry["tool_calls"] == 1
+    assert entry["cost_unknown"] is True
+    report = await _finish_and_read_run(stack, task, ended)
+    assert report.cost_unknown
+    assert report.subagents_cost_usd == pytest.approx(Decimal("0.12"))
+    assert [call.cost_usd for call in report.provider_calls] == [0.10, 0.02]
+    assert {call.node_name for call in report.provider_calls} == {"Review api_key=***redacted***"}
+
+
+@pytest.mark.parametrize("entry_flag", [True, False], ids=["ledger-flag", "unpriced-attempt"])
+async def test_workflow_known_spend_can_be_incomplete(direct: tuple[_Turn, WorkflowStack], entry_flag: bool) -> None:
+    """A positive ledger sum does not hide unknown spend from the hook or the Matrix payload."""
+    turn, stack = direct
+    _, ended = _planner(turn)
+    task = await _start(turn, stack)
+    call = ProviderCall(
+        provider_attempt_id="missed",
+        provider="OpenAI",
+        model_id="unpriced",
+        started_at=0,
+        duration_ms=1,
+        outcome="failed",
+        tokens=TokenCounts(input_tokens=4),
+    )
+    entry = {"cost_unknown": True} if entry_flag else {"provider_calls": [call.to_dict()]}
+    stack.store.add_usage(stack.run_id, "@0", 1, 1, 1, {"cost_usd": 0.25, **entry})
+    report = await _finish_and_read_run(stack, task, ended)
+    assert report.subagents_cost_usd == Decimal("0.25")
+    assert report.cost_unknown is _payload(turn)["cost_unknown"] is True
 
 
 @pytest.mark.parametrize("overlap", [True, False], ids=["also-spent", "prior-only"])
@@ -333,9 +447,9 @@ async def test_received_job_does_not_count_an_attempt_twice_when_final_run_carri
     entry = await agent_nodes._spent(
         parent,
         None,
-        None,
         runtime,
         "workflow",
+        node_name="node",
         evidence={parent.run_id: parent.tools or []},
     )
     assert entry["tokens"] == usage(18, 5).tokens.to_dict()
@@ -352,7 +466,14 @@ async def test_count_each_tool_execution_when_a_run_reuses_a_call_id(direct: tup
     ]
     run = RunRecord(run_id="parent", tools=tools)
     runtime = agent_nodes.AgentRuntime(stack.jobs, stack.context.config, stack.context.runtime_paths)
-    entry = await agent_nodes._spent(run, None, None, runtime, "workflow", evidence={run.run_id: tools})
+    entry = await agent_nodes._spent(
+        run,
+        None,
+        runtime,
+        "workflow",
+        node_name="node",
+        evidence={run.run_id: tools},
+    )
     assert (entry["tool_calls"], entry["mutating_tool_calls"], entry["tools"]) == (2, 1, 2)
 
 
@@ -389,9 +510,9 @@ async def test_independent_children_can_reuse_a_tool_call_id(direct: tuple[_Turn
     entry = await agent_nodes._spent(
         parent,
         None,
-        None,
         runtime,
         "workflow",
+        node_name="node",
         evidence={parent.run_id: parent.tools or []},
     )
     assert entry["tools"] == 3
@@ -412,7 +533,7 @@ async def test_minimal_workflow_agent_accounts_for_its_direct_cli_delegation(
 
     receipts = []
 
-    async def run_shell_command(args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ARG001, ASYNC109
+    async def run_shell_command(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
         owner = shell_cli_owner(turn.bot.orchestrator.agent_cli_registry)
         call_id = uuid4()
         await owner.operation(
@@ -457,11 +578,11 @@ async def test_minimal_workflow_agent_accounts_for_its_direct_cli_delegation(
     [usage_entry] = [entry for entry in stack.store.tree_usage_entries(stack.run_id) if "provider_calls" in entry]
     assert {item["provider_attempt_id"] for item in usage_entry["provider_calls"]} == expected
     assert usage_entry["tokens"]["input_tokens"] == 13
-    await stack.finish_attempt("Done.")
-    await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
-    report = ended[-1].run
-    assert report is not None
-    assert {item.provider_attempt_id for item in report.provider_calls} == expected
+    report = await _finish_and_read_run(stack, task, ended)
+    projected = {item.provider_attempt_id: item.cost_usd for item in report.provider_calls}
+    assert projected.keys() == expected
+    assert projected[call.provider_attempt_id] == 0.00001
+    assert not report.cost_unknown
     assert report.tokens == usage(13, 3).tokens
     config, paths = turn.bot.config, turn.bot.runtime_paths
     spend = collect_monthly_spend(config, paths, datetime.now(UTC), model_prices(config))

@@ -161,12 +161,8 @@ async def test_second_turn_continues_the_same_child_as_its_own_job(stack: Workfl
     graph = graph_rows(stack.store.nodes(stack.run_id), usage_by_node, (), ())
     by_id = {row["id"]: row for row in graph.nodes}
     session_row, turn1_row, turn2_row = by_id[f"n{session.seq}"], by_id[f"n{turn1.seq}"], by_id[f"n{turn2.seq}"]
-    assert (session_row["kind"], session_row["label"], session_row["turns"], session_row["subagent"]) == (
-        "session",
-        "dev",
-        2,
-        child1.subagent_id,
-    )
+    assert (session_row["kind"], session_row["label"], session_row["turns"]) == ("session", "dev", 2)
+    assert "subagent" not in session_row
     assert (turn1_row["kind"], turn1_row["label"], turn1_row["session"]) == ("turn", "Step one", session_row["id"])
     assert (turn2_row["kind"], turn2_row["label"], turn2_row["session"]) == ("turn", "Step two", session_row["id"])
 

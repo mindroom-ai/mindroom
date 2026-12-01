@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.delegation.background import ACKNOWLEDGED_BY, delegation_child
+from mindroom.delegation.background import ACKNOWLEDGED_BY, DELEGATION_VETOED_KEY, delegation_child
 from mindroom.delegation.cost import receive_subagent_cost
 from mindroom.delegation.parent_updates import grant_parent_attachments, parent_channel_result
 from mindroom.llm.runs import RunRecord, TeamRunRecord
@@ -391,7 +391,7 @@ class _StagedPayload:
     claim: JobClaim
     payload: ToolResultPayload
     returned_inline: bool
-    subagent_cost: tuple[str, float | None] | None
+    subagent_cost: tuple[str, float | None, bool] | None
 
 
 @dataclass
@@ -422,8 +422,16 @@ class StagedConsumptions:
             if self.job_call is not None and owner is not None:
                 _require_call_identity(self.job_call)
             subagent_cost = (
-                (child.delegation_id, child.cost_usd)
-                if job.kind == "delegation" and not job.consumed and (child := delegation_child(job))
+                (child.delegation_id, child.cost_usd, child.cost_unknown)
+                if job.kind == "delegation"
+                and not job.consumed
+                and (child := delegation_child(job))
+                # A vetoed continuation can still carry spend from the turn it was continuing.
+                and (
+                    job.adapter.get(DELEGATION_VETOED_KEY) is not True
+                    or child.cost_usd is not None
+                    or child.cost_unknown
+                )
                 else None
             )
         except BaseException:

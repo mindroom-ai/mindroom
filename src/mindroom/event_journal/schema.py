@@ -21,6 +21,7 @@ TOOL_JOB_METADATA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("recipient", "TEXT"),
     ("room_id", "TEXT"),
     ("delegation_id", "TEXT"),
+    ("session_id", "TEXT"),
 )
 
 
@@ -914,10 +915,11 @@ _INDEXES = (
         "CREATE INDEX IF NOT EXISTS tool_jobs_ended_rooms ON tool_jobs (recipient, room_id) "
         "WHERE cold AND recipient IS NOT NULL AND room_id IS NOT NULL"
     ),
-    # list_jobs fetches cold non-inline jobs for one conversation's (recipient, room_id).
+    # List cold non-inline jobs for one session, newest first.
     (
-        "CREATE INDEX IF NOT EXISTS tool_jobs_list "
-        "ON tool_jobs (recipient, room_id, updated_at_us DESC, job_id/*bytes*/) WHERE cold AND NOT returned_inline"
+        "CREATE INDEX IF NOT EXISTS tool_jobs_list_session "
+        "ON tool_jobs (recipient, room_id, session_id, updated_at_us DESC, job_id/*bytes*/) "
+        "WHERE cold AND NOT returned_inline"
     ),
     # Expiry sweeps cold inline and non-inline jobs past their respective retention cutoffs.
     (

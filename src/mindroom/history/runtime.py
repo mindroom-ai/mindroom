@@ -38,8 +38,10 @@ from mindroom.history.replay import (
 )
 from mindroom.history.request_size import RequestSize, request_sizer
 from mindroom.history.storage import (
+    latest_summary_row_id,
     read_scope_state,
     set_force_compaction,
+    set_pending_idle_compaction,
     update_pruned_tool_outputs,
 )
 from mindroom.history.summarizer import load_summarizer
@@ -385,7 +387,7 @@ async def _size_scope_replay(
 
 
 @timed("system_prompt_assembly.history_prepare.scope_history")
-async def prepare_scope_history(
+async def prepare_scope_history(  # noqa: C901
     *,
     sizer: RequestSizer,
     frame: RequestFrame,
@@ -438,6 +440,17 @@ async def prepare_scope_history(
         lambda: scope_context.storage,
         partial(_prepare_scope_state_for_run, session=session, execution_plan=execution_plan),
     )
+    pending = state.pending_idle_compaction
+    if pending is not None and compaction_lifecycle is not None:
+        clear = partial(set_pending_idle_compaction, session=session, pending=None, expected_id=pending.id)
+
+        async def on_delivered() -> None:
+            try:
+                await run_session_storage_operation(lambda: scope_context.storage, clear)
+            except Exception:
+                logger.exception("Could not clear delivered idle compaction entry", session_id=session.session_id)
+
+        compaction_lifecycle.record_idle(pending, on_delivered)
     visible_runs = scope_visible_runs(session)
     native_history = configure_native(session=session, runs=visible_runs)
     if state.force_compact_before_next_run and native_history is not None:
@@ -639,16 +652,12 @@ async def scope_fork_from_warm_frame(
 
 
 def _manual_summary_cap(runs: Sequence[AnyRunRecord], limit: int, identity: ModelIdentity) -> int:
-    return summary_cap_for_runs(runs, limit, identity)
-
-
-def summary_cap_for_runs(runs: Sequence[AnyRunRecord], limit: int, identity: ModelIdentity) -> int:
     """Bound a stored summary to half the usable window and the budget left by the last static prompt."""
-    return min(limit // 2, max(0, limit - _extract_last_static_tokens(runs, identity)))
+    return min(limit // 2, history_budget_for_runs(runs, limit, identity))
 
 
-def _extract_last_static_tokens(runs: Sequence[AnyRunRecord], identity: ModelIdentity) -> int:
-    """Return the most recent same-model estimate for request tokens outside persisted history."""
+def history_budget_for_runs(runs: Sequence[AnyRunRecord], limit: int, identity: ModelIdentity) -> int:
+    """Return the replay limit less the last known static prompt size for this model."""
     for run in reversed(runs):
         if (run.model, run.model_provider) != (identity.id, identity.provider):
             continue
@@ -657,8 +666,8 @@ def _extract_last_static_tokens(runs: Sequence[AnyRunRecord], identity: ModelIde
                 "prepared_context": {"tokens": int(total)},
                 "compaction": {"replay_plan": {"estimated_tokens": int(history)}},
             } if type(total) is int and type(history) is int and 0 <= history <= total:
-                return total - history
-    return 0
+                return max(0, limit - (total - history))
+    return max(0, limit)
 
 
 type _Progress = Callable[[CompactionLifecycleProgress], Awaitable[None]]
@@ -735,7 +744,7 @@ async def run_scope_compaction_with_lifecycle(
         return outcome
 
     try:
-        outcome = await compact(_progress if lifecycle is not None else None, _complete)
+        outcome = await compact(_progress if notices is not None else None, _complete)
     except asyncio.CancelledError as error:
         # A cancel cuts the compaction short; it did not fail. An automatic one rides on its reply, whose ending
         # already tells it was cut short, so its entry stays running. A manual notice has no other ending.
@@ -994,4 +1003,10 @@ def _prepare_scope_state_for_run(
             scope=owner_scope(session).key,
             reason=describe_compaction_unavailability(execution_plan),
         )
+    pending = state.pending_idle_compaction
+    if pending is not None and (
+        session.summary is None or latest_summary_row_id(storage, session) != pending.summary_row_id
+    ):
+        set_pending_idle_compaction(storage, session=session, pending=None, expected_id=pending.id)
+        state = replace(state, pending_idle_compaction=None)
     return state
