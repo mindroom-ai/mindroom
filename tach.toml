@@ -6220,6 +6220,7 @@ visibility = ["mindroom.memory.functions"]
 [[modules]]
 path = "mindroom.memory.auto_flush"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.constants",
     "mindroom.contacts.turns",
     "mindroom.helper_usage",

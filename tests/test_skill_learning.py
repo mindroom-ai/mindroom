@@ -24,6 +24,7 @@ from mindroom.agent_loop.output_limit import CUT_OFF_TOOL_CALL_RESULT
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import AgentSpec
 from mindroom.agents import create_agent
+from mindroom.ai_policy import AIPolicyError
 from mindroom.ai_runtime import queued_message_signal_context
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
@@ -61,9 +62,7 @@ from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvider
 from mindroom.providers.registry import build_model_provider
 from mindroom.providers.tool_policy import disables_tools
-from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.reply_turn.request import PreparedResponseRuntime, ResponseRequest
-from mindroom.response_runner import ResponseRunner
 from mindroom.response_sources import ResponseSources
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage import summary_rows
@@ -96,6 +95,7 @@ from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.fakes.token_counter import fake_token_counter
 from tests.providers.golden_support import SentRequest, httpx2_transport, streamed_reply
 from tests.providers.openai_family_support import provider_runtime
+from tests.reply_turn_helpers import runner_for
 from tests.tool_job_helpers import NewerMessageWaits
 from tests.turn_model_helpers import turn_model
 
@@ -104,6 +104,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
+    from mindroom.config.ai_policy import AIPurpose
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import ModelProvider, StreamEvent
     from mindroom.tool_system.tool_function import ToolFunction
@@ -1744,14 +1745,7 @@ async def test_post_reply_review_uses_reloaded_models_and_learning_setting(tmp_p
     config.models["backup"] = ModelConfig(provider="openai", id="old-backup")
     runtime_view = MagicMock(config=config)
     runtime_view.orchestrator.skill_reviews = _runner(paths)
-    locked = LockedTurns(MagicMock(agent_name="mind", runtime=runtime_view))
-    runner = ResponseRunner(
-        locked=locked,
-        approvals=MagicMock(),
-        inbox=MagicMock(),
-        lifecycle_coordinator=MagicMock(),
-        cli_waiters=MagicMock(),
-    )
+    runner = runner_for(MagicMock(agent_name="mind", runtime=runtime_view))
     envelope = request_envelope(agent_name="mind")
     request = ResponseRequest(
         thread_history=(),
@@ -1773,18 +1767,36 @@ async def test_post_reply_review_uses_reloaded_models_and_learning_setting(tmp_p
         reloaded.models["backup"] = ModelConfig(provider="openai", id="new-backup")
     runtime_view.config = reloaded
     replay = _model()
-    with patch(
-        "mindroom.providers.registry.build_model_provider",
-        wraps=build_model_provider if block_memory else None,
-    ) as load:
+    denials: list[AIPolicyError] = []
+
+    def load_provider(
+        snapshot: Config,
+        paths: RuntimePaths,
+        alias: str,
+        *,
+        execution_identity: ToolExecutionIdentity | None,
+        purpose: AIPurpose,
+    ) -> ModelProvider:
         if not block_memory:
-            load.return_value = replay
+            return replay
+        try:
+            return build_model_provider(snapshot, paths, alias, execution_identity=execution_identity, purpose=purpose)
+        except AIPolicyError as exc:
+            denials.append(exc)
+            raise
+
+    with (
+        patch("mindroom.providers.registry.build_model_provider", side_effect=load_provider) as load,
+        patch("mindroom.providers.registry._build_adapter", side_effect=AssertionError("adapter reached")) as build,
+    ):
         await count("r1")
         assert await wait_for_background_tasks(10)
         load.assert_called_once_with(reloaded, paths, "default", execution_identity=None, purpose="memory")
         assert len(primary.requests) == 1
         if block_memory:
-            assert not replay.requests
+            [denial] = denials
+            assert (denial.purpose, denial.destination) == ("memory", "models.default")
+            build.assert_not_called()
         else:
             assert len(replay.requests) == 1
             assert "<conversation>" in replay.requests[0][-1]

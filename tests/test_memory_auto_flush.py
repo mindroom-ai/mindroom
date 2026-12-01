@@ -8,7 +8,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from structlog.testing import capture_logs
@@ -1104,6 +1104,34 @@ async def test_a_policy_reload_leaves_the_rest_of_the_flush_pass_due(
     current = config
     await worker._run_cycle(current)
     assert extractor.lines() == [_lines("r1"), _lines("r2")]
+
+
+@pytest.mark.asyncio
+async def test_a_standing_memory_policy_denial_leaves_turns_pending(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A policy denial does not enter failure backoff or discard turns after the stale TTL."""
+    config, clock = _config(tmp_path, stale_ttl_seconds=3600), _Clock()
+    worker = await _started(config, clock)
+    session = _thread("t1")
+    _seed(config, session, [_run("r1", session, T0 + 10)])
+    config.ai_policy = AIPolicyConfig(default="any", purposes={"memory": []})
+    failure = Mock(wraps=auto_flush._record_failure)
+    monkeypatch.setattr(auto_flush, "_record_failure", failure)
+
+    await worker._run_cycle(config)
+    clock.now += 3601
+    await worker._run_cycle(config)
+
+    failure.assert_not_called()
+    assert _general_notes(tmp_path) == []
+    config.ai_policy = None
+    extract = _Extractor()
+    monkeypatch.setattr(auto_flush, "_extract_memory_summary", extract)
+    await worker._run_cycle(config)
+    assert extract.lines() == [_lines("r1")]
+    assert _entry(tmp_path, session)["seq"] == 1
 
 
 @pytest.mark.asyncio

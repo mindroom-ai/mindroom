@@ -95,14 +95,16 @@ Generate the topic:"""
 
     try:
         provider = provider_registry.build_model_provider(config, runtime_paths, "default", purpose="summary")
+    except AIPolicyError:
+        return None
+
+    try:
         response = await complete_prompt(
             provider,
             prompt,
             instructions=["Generate contextual room topics"],
             schema=_RoomTopic,
         )
-    except AIPolicyError:
-        return None
     except Exception:
         logger.exception("room_topic_generation_failed", room_key=room_key)
         return None

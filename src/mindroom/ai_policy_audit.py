@@ -178,7 +178,14 @@ def _agent_sites(config: Config) -> Iterator[_Site | tuple[str, str]]:
             metadata = tools.get(tool)
             if is_ai_service_tool(tool, metadata):
                 opts = tool_overrides.get(tool, {})
-                host = next((opts[key] for key in ("base_url", "host", "api_base", "endpoint") if opts.get(key)), None)
+                host = next(
+                    (
+                        opts[key]
+                        for key in ("base_url", "host", "api_base", "endpoint", "anthropic_base_url")
+                        if opts.get(key)
+                    ),
+                    None,
+                )
                 yield _Site(tool_site, "ai_tool", (f"tools.{tool}", tool, tool_tags.get(tool, []), host))
             elif metadata and _network_or_code(metadata):
                 yield tool_site, "tool"
@@ -235,7 +242,8 @@ def _memory_sites(config: Config) -> Iterator[_Site]:
     backends.update(team_memory_backend(config, team.agents) for team in config.teams.values())
     uses_mem0 = "mem0" in (backends or {memory.backend})
     graph = bool(config.knowledge_graph_agents())
-    if graph or semantic_embedder_configured(config):
+    semantic = semantic_embedder_configured(config)
+    if graph or semantic:
         embed = memory.embedder
         host = embed.config.host if embed.provider in {"openai", "ollama"} else None
         yield _Site("memory.embedder", "embedding", (embed.config.model, embed.provider, embed.tags, host))
@@ -252,7 +260,14 @@ def _memory_sites(config: Config) -> Iterator[_Site]:
     for name, base in config.knowledge_bases.items():
         if base.mode == "semantic":
             yield _Site(f"knowledge_bases.{name}.chunk_context_model", "memory", base.chunk_context_model)
-    if rerank := config.reranker:
+    if (rerank := config.reranker) and (
+        semantic
+        or config.knowledge_bases
+        or any(
+            agent.private and agent.private.knowledge and agent.private.knowledge.enabled
+            for agent in config.agents.values()
+        )
+    ):
         model = rerank.model if isinstance(rerank, KnowledgeRerankerConfig) else rerank.provider
         host = rerank.url if rerank.provider == "cohere" else None
         yield _Site("reranker", "rerank", (model, rerank.provider, rerank.tags, host))

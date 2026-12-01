@@ -34,8 +34,8 @@ from mindroom.embeddings.factory import create_configured_embedder, embedder_cli
 from mindroom.error_handling import describe_reply_error
 from mindroom.history.summarizer import _load_compaction_model
 from mindroom.hooks import HookBindings
-from mindroom.judgment.evaluator import create_judgment_evaluator
-from mindroom.judgment.state import JudgmentMessage, JudgmentQuestion, build_judgment_request
+from mindroom.judgment.evaluator import create_choice_evaluator, create_judgment_evaluator
+from mindroom.judgment.state import JudgmentMessage, JudgmentQuestion, JudgmentRequest, build_judgment_request
 from mindroom.knowledge.retrieval import Candidate, Selection, retrieve
 from mindroom.knowledge.utils import configured_reranker
 from mindroom.llm.errors import AuthenticationFailed, ProviderError
@@ -45,6 +45,14 @@ from mindroom.llm.provider import ModelRequest, TurnCompleted
 from mindroom.matrix_rtc import call_backends
 from mindroom.message_target import MessageTarget
 from mindroom.providers import registry
+from mindroom.reactive_triggers.models import (
+    ReactiveTriggerRecord,
+    RoomMessageSourceSpec,
+    TriageSpec,
+    TriggerEvent,
+    TriggerTargetSpec,
+)
+from mindroom.reactive_triggers.triage import TriageOutcome, evaluate_triage
 from mindroom.token_counting import families
 from mindroom.tool_system import dependencies, metadata, tool_hooks
 from mindroom.tool_system.agent_tools import resolve_agent_tools
@@ -327,19 +335,76 @@ async def test_judgment_abstains_before_network(
     )
     settings = config.judgments["judge"]
     evaluate = create_judgment_evaluator(settings, config, runtime_paths, threshold=0.5, owner="test", question_id="q")
-    if backend == "llm":
-        assert evaluate is not None
-        request = build_judgment_request(
-            JudgmentQuestion(id="q", instructions="Is it simple?", when_true="Yes", when_false="No"),
-            (JudgmentMessage("user", "Sort apple and pear."),),
-            instructions="",
-        )
-        result = await evaluate(request)
-        assert result.decision is None
-        assert result.failure == "policy_blocked"
-    else:
-        assert evaluate is None
+    assert evaluate is not None
+    result = await evaluate(_judgment_request())
+    assert result.decision is None
+    assert result.failure == "policy_blocked"
     assert forbid_outbound_network == []
+
+
+def _judgment_request() -> JudgmentRequest:
+    return build_judgment_request(
+        JudgmentQuestion(id="q", instructions="Is it simple?", when_true="Yes", when_false="No"),
+        (JudgmentMessage("user", "Sort apple and pear."),),
+        instructions="",
+    )
+
+
+@pytest.mark.asyncio
+async def test_probability_judgment_denials_use_distinct_aliases(runtime_paths: RuntimePaths) -> None:
+    """Distinct aliases can hold equal settings; a copy still resolves by equality."""
+    config = Config.model_validate(
+        {
+            "ai_policy": {"default": "any", "purposes": {"judgment": []}},
+            "judgments": {alias: {"provider": "typesafe"} for alias in ("first", "second")},
+        },
+    )
+    with capture_logs() as logs:
+        for settings in (
+            config.judgments["first"].model_copy(),
+            config.judgments["second"],
+            config.judgments["second"],
+        ):
+            evaluate = create_choice_evaluator(
+                settings,
+                config,
+                runtime_paths,
+                owner="test",
+                question_id="q",
+                threshold=0.5,
+            )
+            assert evaluate is not None
+            result = await evaluate(_judgment_request())
+            assert result.decision is None
+            assert result.failure == "policy_blocked"
+    assert [(row["destination"], row["site"]) for row in logs if row["event"] == "ai_policy_blocked"] == [
+        ("judgments.first", "judgments.first"),
+        ("judgments.second", "judgments.second"),
+    ]
+    assert [row["failure"] for row in logs if row["event"] == "Judgment evaluated"] == ["policy_blocked"] * 3
+
+
+@pytest.mark.asyncio
+async def test_triage_preserves_probability_policy_block(runtime_paths: RuntimePaths) -> None:
+    """Triage fails closed with the policy failure, not a missing-credential report."""
+    config = Config.model_validate(
+        {"ai_policy": {"default": []}, "judgments": {"cheap": {"provider": "typesafe"}}},
+    )
+    room = "!test:example.org"
+    rule = ReactiveTriggerRecord(
+        trigger_id="watch",
+        owner_user_id="@test:example.org",
+        created_at=1,
+        updated_at=1,
+        source=RoomMessageSourceSpec(room_id=room),
+        target=TriggerTargetSpec(agent="mind", room_id=room, prompt="Check the watch"),
+        triage=TriageSpec(instructions="Check the condition", judgment="cheap"),
+    )
+    event = TriggerEvent(source_type="room_message", source_id=room, kind="message", event_id="$ev", timestamp=1)
+    assert await evaluate_triage(rule, event, config=config, runtime_paths=runtime_paths) == TriageOutcome(
+        act=False,
+        failure="policy_blocked",
+    )
 
 
 @pytest.mark.asyncio
@@ -349,7 +414,13 @@ async def test_stt_and_call_transcripts_refuse_before_credentials_or_audio(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Direct STT and call transcripts refuse the same destination."""
-    config = Config.model_validate({"voice": {"dictation": True}, "ai_policy": {"default": ["local"]}})
+    config = Config.model_validate(
+        {
+            "models": {"default": {"provider": "openai", "id": "normalizer"}},
+            "voice": {"dictation": True},
+            "ai_policy": {"default": ["local"]},
+        },
+    )
     lookup = Mock(wraps=voice_handler.get_api_key_for_service)
     monkeypatch.setattr(voice_handler, "get_api_key_for_service", lookup)
     assert voice_handler.resolve_stt_connection(config, runtime_paths) is None
@@ -357,7 +428,11 @@ async def test_stt_and_call_transcripts_refuse_before_credentials_or_audio(
         await voice_handler.transcribe_speech(b"audio", config, runtime_paths)
     transcriber = SpeechTranscriber(lambda: config, runtime_paths)
     assert await transcriber.transcribe(b"audio", call_id="call", user_id="user", seconds=1) is None
-    assert await voice_handler._process_transcription("raw transcript", config, runtime_paths) == "raw transcript"
+    with capture_logs() as logs:
+        assert await voice_handler._process_transcription("raw transcript", config, runtime_paths) == "raw transcript"
+    assert [(row["destination"], row["purpose"]) for row in logs if row["event"] == "ai_policy_blocked"] == [
+        ("models.default", "speech"),
+    ]
     lookup.assert_not_called()
     assert forbid_outbound_network == []
     config.voice.stt.tags = ["local"]

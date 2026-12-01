@@ -26,7 +26,6 @@ from mindroom.logging_config import get_logger
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from mindroom.config.ai_policy import AIPolicyConfig
     from mindroom.config.judgment import JudgmentConfig, ProbabilityJudgmentConfig
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -56,14 +55,10 @@ def create_judgment_evaluator(
     """Bind a boolean backend without starting an inference request."""
     if isinstance(settings, LLMJudgmentConfig):
         evaluate = partial(judge_with_llm, settings=settings, config=config, runtime_paths=runtime_paths, owner=owner)
+    elif _probability_blocked(settings, config):
+        evaluate = _policy_blocked
     else:
-        client = _probability_client(
-            settings,
-            runtime_paths,
-            question_id=question_id,
-            threshold=threshold,
-            ai_policy=config.ai_policy,
-        )
+        client = _probability_client(settings, runtime_paths, question_id=question_id, threshold=threshold)
         if client is None:
             return None
         evaluate = partial(client.judge, owner=owner, allow_network=True)
@@ -94,14 +89,10 @@ def create_choice_evaluator(
             runtime_paths=runtime_paths,
             owner=owner,
         )
+    elif _probability_blocked(settings, config):
+        evaluate = _policy_blocked
     else:
-        client = _probability_client(
-            settings,
-            runtime_paths,
-            question_id=question_id,
-            threshold=threshold,
-            ai_policy=config.ai_policy,
-        )
+        client = _probability_client(settings, runtime_paths, question_id=question_id, threshold=threshold)
         if client is None:
             return None
         evaluate = partial(client.judge_choice, owner=owner, allow_network=True)
@@ -132,13 +123,7 @@ def create_batch_evaluator(
     threshold: float,
 ) -> BatchEvaluator | None:
     """Bind a probability backend's batched predicates under their own capacity."""
-    client = _probability_client(
-        settings,
-        runtime_paths,
-        question_id=_BATCH,
-        threshold=threshold,
-        capacity=capacity,
-    )
+    client = _probability_client(settings, runtime_paths, question_id=_BATCH, threshold=threshold, capacity=capacity)
     if client is None:
         return None
     return BatchEvaluator(
@@ -154,25 +139,47 @@ def create_batch_evaluator(
     )
 
 
+def _probability_blocked(settings: ProbabilityJudgmentConfig, config: Config) -> bool:
+    if config.ai_policy is None:
+        return False
+    alias = next((name for name, candidate in config.judgments.items() if candidate is settings), None)
+    if alias is None:
+        alias = next((name for name, candidate in config.judgments.items() if candidate == settings), settings.provider)
+    destination = f"judgments.{alias}"
+    return (
+        check_tags_allowed(
+            config.ai_policy,
+            purpose="judgment",
+            destination=destination,
+            tags=settings.tags,
+            site=destination,
+            consequence="abstained",
+        )
+        is not None
+    )
+
+
+async def _policy_blocked[T](request: JudgmentRequest) -> JudgmentResult[T]:
+    return JudgmentResult(
+        decision=None,
+        probability=None,
+        failure="policy_blocked",
+        model_id=None,
+        latency_ms=0,
+        input_tokens=None,
+        output_tokens=None,
+        state_bytes=request.state_bytes,
+    )
+
+
 def _probability_client(
     settings: ProbabilityJudgmentConfig,
     runtime_paths: RuntimePaths,
     *,
     question_id: str,
     threshold: float,
-    ai_policy: AIPolicyConfig | None = None,
     capacity: JudgmentCapacity = SHARED_CAPACITY,
 ) -> JudgmentClient | None:
-    destination = f"judgments.{settings.provider}"
-    if check_tags_allowed(
-        ai_policy,
-        purpose="judgment",
-        destination=destination,
-        tags=settings.tags,
-        site=destination,
-        consequence="abstained",
-    ):
-        return None
     credentials_service = None
     if isinstance(settings, OpenAIDecisionsJudgmentConfig):
         credentials_service = settings.credentials_service

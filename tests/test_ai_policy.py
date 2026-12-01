@@ -437,7 +437,10 @@ def test_audit_ai_tool_hosts_use_effective_overrides_without_secrets() -> None:
             "models": {"default": {"provider": "openai", "id": "test"}},
             "defaults": {"tools": [{tool: {"base_url": "https://user:pw@kokoro.internal:8880/v1?k=v"}}]},
             "agents": {
-                "mind": {"display_name": "Mind", "tools": [tool]},
+                "mind": {
+                    "display_name": "Mind",
+                    "tools": [tool, {"claude_agent": {"anthropic_base_url": "https://anthropic-gateway.test/v1"}}],
+                },
                 "guest": {"display_name": "Guest", "tools": [{tool: {"base_url": "https://other.test/speech"}}]},
             },
         },
@@ -446,6 +449,7 @@ def test_audit_ai_tool_hosts_use_effective_overrides_without_secrets() -> None:
     assert hosts == {
         f"agents.mind.tools.{tool}": "https://kokoro.internal:8880",
         f"agents.guest.tools.{tool}": "https://other.test",
+        "agents.mind.tools.claude_agent": "https://anthropic-gateway.test",
     }
 
 
@@ -496,6 +500,33 @@ def _audit_config_path(tmp_path: Path, *, primary_blocked: bool) -> Path:
         encoding="utf-8",
     )
     return path
+
+
+def test_strict_ignores_dormant_reranker(tmp_path: Path) -> None:
+    """An unused reranker contributes tag inventory but cannot fail strict mode."""
+    path = _audit_config_path(tmp_path, primary_blocked=False)
+    source = yaml.safe_load(path.read_text(encoding="utf-8"))
+    source["reranker"] = {"provider": "cohere", "model": "test", "tags": ["reranker-only"]}
+    source["ai_policy"]["purposes"] = {"rerank": []}
+    source["ai_policy"]["default"].append("reranker-only")
+    path.write_text(yaml.safe_dump(source), encoding="utf-8")
+    args = ["config", "ai-policy", "-p", str(path), "--strict", "--json"]
+    runner = CliRunner()
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)
+    assert all(row["site"] != "reranker" for row in report["entries"])
+    assert not any("reranker-only" in text for _, text in report["findings"])
+
+    source["knowledge_bases"] = {"docs": {"mode": "files"}}
+    path.write_text(yaml.safe_dump(source), encoding="utf-8")
+    result = runner.invoke(app, args)
+    assert result.exit_code == 1, result.output
+    assert [
+        (row["site"], row["verdict"]) for row in json.loads(result.stdout)["entries"] if row["site"] == "reranker"
+    ] == [
+        ("reranker", "BLOCK"),
+    ]
 
 
 @pytest.mark.parametrize("primary_blocked", [False, True])

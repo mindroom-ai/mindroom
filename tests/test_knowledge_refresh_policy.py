@@ -380,7 +380,7 @@ async def test_reindex_existing_base_rejects_snapshot_disagreement(
 ) -> None:
     """A dashboard save must not refresh with stale destinations, even if each snapshot permits its own."""
     published = _config(tmp_path)
-    published.ai_policy = AIPolicyConfig(default=["cloud"])
+    published.ai_policy = AIPolicyConfig(default=["cloud", "local"])
     published.memory.embedder.tags = ["cloud"]
     if change == "fallback":
         published.knowledge_bases["docs"].chunk_context_model = "default"
@@ -393,7 +393,6 @@ async def test_reindex_existing_base_rejects_snapshot_disagreement(
     if change in {"policy", "mode-and-policy"}:
         request_config.ai_policy = AIPolicyConfig(default=["cloud"], purposes={"embedding": []})
     elif change == "embedder":
-        request_config.ai_policy = AIPolicyConfig(default=["local"])
         request_config.memory.embedder.provider = "ollama"
         request_config.memory.embedder.tags = ["local"]
     elif change == "fallback":

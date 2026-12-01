@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, TypedDict
 from uuid import uuid4
 
 from mindroom.agent_loop.helper import complete_prompt
+from mindroom.ai_policy import AIPolicyError
 from mindroom.background_tasks import SupervisedLoop
 from mindroom.config.resolution import entity_model_name, memory_backend
 from mindroom.constants import tracking_dir
@@ -461,7 +462,7 @@ class _MemoryAutoFlushWorker:
             _record_unreadable(entry, settings, unreadable.updated_at, self.clock())
         return scan.due, bool(scan.empty or scan.unreadable)
 
-    async def _flush(
+    async def _flush(  # noqa: C901
         self,
         config: Config,
         scope: _FlushScope,
@@ -519,6 +520,8 @@ class _MemoryAutoFlushWorker:
                 session_id=session_id,
             )
             batch = _next_batch(fresh, settings)[0]
+        except AIPolicyError:
+            return 0
         except Exception as exc:
             if isinstance(exc, TimeoutError):
                 logger.warning(
