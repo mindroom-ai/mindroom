@@ -4740,6 +4740,7 @@ depends_on = [
     "mindroom.native_compaction",
     "mindroom.providers.identity",
     "mindroom.providers.prompt_cache_policy",
+    "mindroom.session_storage.lanes",
 ]
 visibility = ["mindroom.orchestration.idle_compaction_runtime"]
 
