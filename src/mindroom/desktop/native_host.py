@@ -1488,6 +1488,7 @@ def _browser_status_payload(
         "cdp_url": config.browser.cdp_url if config else None,
         "profile_dir": str(config.browser.profile_dir) if config and config.browser.profile_dir else None,
         "allow_private_networks": config.browser.allow_private_networks if config else False,
+        "allow_loopback": config.browser.allow_loopback if config else False,
         "executable_path": str(config.browser.executable_path) if config and config.browser.executable_path else None,
         "user_data_dir": str(config.browser.user_data_dir) if config and config.browser.user_data_dir else None,
         "runtime": "available" if _browser_runtime_available(config) else "missing",
@@ -1507,6 +1508,7 @@ _SET_BROWSER_CONFIG_ALLOWED_KEYS = frozenset(
         "cdp_url",
         "profile_dir",
         "allow_private_networks",
+        "allow_loopback",
     },
 )
 
@@ -1538,6 +1540,7 @@ def _updated_browser_config(current: NativeDesktopConfig, browser_raw: object) -
             str(current.browser.profile_dir) if same_mode and current.browser.profile_dir else None,
         ),
         "allow_private_networks": browser.get("allow_private_networks", current.browser.allow_private_networks),
+        "allow_loopback": browser.get("allow_loopback", current.browser.allow_loopback),
     }
     payload = current.to_payload()
     payload["browser"] = merged_browser

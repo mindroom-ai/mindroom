@@ -253,7 +253,7 @@ def _validated_host_addresses(
         _validate_ip_address(
             address,
             allow_private_networks=allow_private_networks,
-            allow_loopback=allow_loopback,
+            allow_loopback=allow_loopback and loopback_hostname,
             private_networks=private_networks,
         )
     return addresses

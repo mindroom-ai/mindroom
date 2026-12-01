@@ -3154,6 +3154,68 @@ def test_set_browser_config_supports_profile_and_cdp_modes_and_connects_without_
     assert loaded.browser.cdp_url == "http://127.0.0.1:9222"
 
 
+def test_native_host_browser_allow_loopback_status_update_and_preservation(tmp_path: Path) -> None:
+    """Native host advertises allow_loopback, updates it via set_browser_config, and preserves it when omitted."""
+    host = _host(tmp_path, FakeRuntime())
+    assert cast("dict[str, object]", host.status()["browser"])["allow_loopback"] is False
+
+    asyncio.run(host.handle(_request("configure", expected_revision=0, config=_config_payload())))
+    initial_browser = cast("dict[str, object]", host.status()["browser"])
+    assert initial_browser["allow_loopback"] is False
+    assert initial_browser["allow_private_networks"] is False
+
+    enabled = asyncio.run(
+        host.handle(
+            _request(
+                "set_browser_config",
+                expected_revision=1,
+                browser={"enabled": True, "mode": "profile", "allow_loopback": True},
+            ),
+        ),
+    )
+    enabled_browser = cast("dict[str, object]", enabled["status"]["browser"])
+    assert enabled_browser["allow_loopback"] is True
+    assert enabled_browser["allow_private_networks"] is False
+
+    # Omitting allow_loopback in a subsequent update preserves the saved True value.
+    preserved = asyncio.run(
+        host.handle(
+            _request(
+                "set_browser_config",
+                expected_revision=2,
+                browser={"enabled": True, "mode": "cdp", "cdp_url": "http://127.0.0.1:9222"},
+            ),
+        ),
+    )
+    assert cast("dict[str, object]", preserved["status"]["browser"])["allow_loopback"] is True
+    assert load_native_config(native_config_path(tmp_path)).browser.allow_loopback is True
+
+    # Explicitly setting allow_loopback=False disables it again; non-boolean values fail closed.
+    disabled = asyncio.run(
+        host.handle(
+            _request(
+                "set_browser_config",
+                expected_revision=3,
+                browser={"enabled": True, "allow_loopback": False},
+            ),
+        ),
+    )
+    assert cast("dict[str, object]", disabled["status"]["browser"])["allow_loopback"] is False
+    assert load_native_config(native_config_path(tmp_path)).browser.allow_loopback is False
+
+    with pytest.raises(NativeProtocolError) as invalid_flag:
+        asyncio.run(
+            host.handle(
+                _request(
+                    "set_browser_config",
+                    expected_revision=4,
+                    browser={"enabled": True, "allow_loopback": "true"},
+                ),
+            ),
+        )
+    assert invalid_flag.value.code == "invalid_request"
+
+
 @pytest.mark.asyncio
 async def test_native_host_browser_extension_state_tracks_session_separately_from_live_peer(tmp_path: Path) -> None:
     """browser.extension reflects provider session state while browser.extension_peer tracks live hub peers."""

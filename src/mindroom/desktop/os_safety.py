@@ -85,6 +85,39 @@ _BENIGN_PLACEHOLDERS = frozenset(
 _MASK_CHARS = frozenset({"•", "*", "●"})
 _SECRET_PUNCT = frozenset("/+=$!@#%^&*~")
 
+_MESSAGING_APP_HINT = (
+    "Messaging hint: Return/Enter sends immediately; avoid bare \\n while drafting, "
+    "verify the active chat/recipient before typing, and confirm with the user before sending."
+)
+_MAIL_APP_HINT = (
+    "Mail hint: verify To, CC, and Subject and focus the message body before typing; "
+    "confirm with the user before clicking Send or pressing send shortcuts (Cmd+Shift+D / Cmd+Return)."
+)
+_TERMINAL_APP_HINT = (
+    "Terminal hint: prefer the desktop shell tool for running commands and reading full output; "
+    "confirm with the user before running destructive or irreversible commands."
+)
+_CODE_EDITOR_HINT = (
+    "Code editor hint: prefer desktop file/shell tools for reading or editing files; "
+    "in the UI, use Cmd+Shift+P or Cmd+P instead of fragile sidebar tree clicks."
+)
+_SPREADSHEET_APP_HINT = (
+    "Spreadsheet hint: select an exact cell or formula bar before typing, commit entries with Return or Tab, "
+    "and avoid bare \\n inside cell input."
+)
+_DOCUMENT_DECK_APP_HINT = (
+    "Document/slide hint: click the target body, text box, or slide canvas before typing, "
+    "and verify layout or formatting changes via fresh state or screenshot."
+)
+_NON_CHROMIUM_BROWSER_HINT = (
+    "Browser hint: non-Chromium browsers cannot use the MindRoom browser tool; "
+    "use Cmd+L to focus the address bar, wait for pages to load, and confirm before form submissions or logins."
+)
+_ELECTRON_WORKSPACE_HINT = (
+    "Workspace hint: custom web views often expose sparse AX trees; prefer command palettes (Cmd+K / Cmd+P), "
+    "focus the target editor before typing, and verify edits via fresh state or screenshot."
+)
+
 _PER_APP_GUIDANCE_HINTS: dict[str, str] = {
     "com.tinyspeck.slackmacgap": (
         "Slack hint: newlines (\\n) or Enter in the composer may send immediately; avoid bare \\n while drafting, "
@@ -101,6 +134,45 @@ _PER_APP_GUIDANCE_HINTS: dict[str, str] = {
     "com.apple.finder": (
         "Finder hint: prefer read-only desktop folder tools or shell for listing/reading files; "
         "in Finder UI, select an item before acting and confirm before moving to Trash or deleting."
+    ),
+    "com.apple.MobileSMS": _MESSAGING_APP_HINT,
+    "com.hnc.Discord": _MESSAGING_APP_HINT,
+    "ru.keepcoder.Telegram": _MESSAGING_APP_HINT,
+    "net.whatsapp.WhatsApp": _MESSAGING_APP_HINT,
+    "com.apple.mail": _MAIL_APP_HINT,
+    "com.microsoft.Outlook": _MAIL_APP_HINT,
+    "com.apple.Terminal": _TERMINAL_APP_HINT,
+    "com.googlecode.iterm2": _TERMINAL_APP_HINT,
+    "com.mitchellh.ghostty": _TERMINAL_APP_HINT,
+    "dev.warp.Warp-Stable": _TERMINAL_APP_HINT,
+    "com.microsoft.VSCode": _CODE_EDITOR_HINT,
+    "com.todesktop.230313mzl4w4u92": _CODE_EDITOR_HINT,
+    "com.microsoft.Excel": _SPREADSHEET_APP_HINT,
+    "com.apple.iWork.Pages": _DOCUMENT_DECK_APP_HINT,
+    "com.apple.iWork.Keynote": _DOCUMENT_DECK_APP_HINT,
+    "com.apple.Notes": (
+        "Notes hint: verify the selected note in the sidebar and click inside the note body before typing, "
+        "since Return in the note list can change focus instead of inserting text."
+    ),
+    "com.apple.iCal": (
+        "Calendar hint: verify the date, time zone, target calendar, and attendees before saving, "
+        "and confirm with the user before sending invites or deleting events."
+    ),
+    "com.apple.Preview": (
+        "Preview hint: prefer desktop file tools for reading text from local files; "
+        "rendered PDF and image pages expose sparse AX trees, so verify annotations or selections via screenshot."
+    ),
+    "com.apple.Safari": _NON_CHROMIUM_BROWSER_HINT,
+    "org.mozilla.firefox": _NON_CHROMIUM_BROWSER_HINT,
+    "com.figma.Desktop": (
+        "Canvas hint: design canvases render outside the AX tree; inspect visual positions via screenshot, "
+        "use keyboard shortcuts or the layers panel to select objects, and verify changes visually."
+    ),
+    "md.obsidian": _ELECTRON_WORKSPACE_HINT,
+    "com.linear": _ELECTRON_WORKSPACE_HINT,
+    "com.apple.systempreferences": (
+        "System Settings hint: panes load asynchronously and some toggles require authentication; "
+        "use the search field to locate a pane and confirm with the user before changing system or privacy settings."
     ),
 }
 

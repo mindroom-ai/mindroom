@@ -79,6 +79,7 @@ class LocalPlaywrightDesktopBrowser:
         cdp_url: str | None = None,
         call_timeout_seconds: float = 90.0,
         allow_private_networks: bool = False,
+        allow_loopback: bool = False,
         headless: bool = False,
         filesystem: DesktopFilesystem | None = None,
         extension_hub: BrowserExtensionHub | None = None,
@@ -104,6 +105,7 @@ class LocalPlaywrightDesktopBrowser:
         self._cdp_url = validated_cdp_url
         self._call_timeout_seconds = float(call_timeout_seconds)
         self._allow_private_networks = allow_private_networks
+        self._allow_loopback = allow_loopback
         self._headless = headless
         self.filesystem = filesystem
 
@@ -164,7 +166,7 @@ class LocalPlaywrightDesktopBrowser:
 
     def capabilities(self) -> dict[str, object]:
         """Report full stable-targeted capabilities for desktop status responses."""
-        return {**self._capability_fields(), "running": self.running}
+        return {**self._capability_fields(), "allow_loopback": self._allow_loopback, "running": self.running}
 
     def _capability_fields(self) -> dict[str, object]:
         fields: dict[str, object] = {
@@ -312,7 +314,10 @@ class LocalPlaywrightDesktopBrowser:
         profile_dir.chmod(0o700)
         clear_stale_singleton_locks(profile_dir)
 
-        destination_proxy = BrowserDestinationProxy(allow_private_networks=self._allow_private_networks)
+        destination_proxy = BrowserDestinationProxy(
+            allow_private_networks=self._allow_private_networks,
+            allow_loopback=self._allow_loopback,
+        )
         await destination_proxy.start()
         self._destination_proxy = destination_proxy
 
@@ -431,10 +436,11 @@ class LocalPlaywrightDesktopBrowser:
         return tuple(page for context in self._contexts() for page in context.pages)
 
     async def install_page_route(self, page: Page) -> None:
-        """Install the private-network fetch and WebSocket guards on one bridge-owned page."""
+        """Install the private-network and loopback fetch/WebSocket guards on one bridge-owned page."""
         await install_browser_page_guards(
             page,
             allow_private_networks=self._allow_private_networks,
+            allow_loopback=self._allow_loopback,
             resolve_hostnames=True,
         )
 
@@ -447,6 +453,7 @@ class LocalPlaywrightDesktopBrowser:
                     lambda route: continue_or_abort_browser_fetch(
                         route,
                         allow_private_networks=self._allow_private_networks,
+                        allow_loopback=self._allow_loopback,
                     ),
                 )
             context.on("page", self._on_profile_page)
@@ -564,8 +571,12 @@ class LocalPlaywrightDesktopBrowser:
         return tab.target_id, tab
 
     async def validate_url(self, raw_url: str) -> str:
-        """Validate one target URL against the desktop browser's private-network and scheme policy."""
-        return await validate_local_browser_url(raw_url, allow_private_networks=self._allow_private_networks)
+        """Validate one target URL against the desktop browser's private-network, loopback, and scheme policy."""
+        return await validate_local_browser_url(
+            raw_url,
+            allow_private_networks=self._allow_private_networks,
+            allow_loopback=self._allow_loopback,
+        )
 
 
 def build_desktop_browser_provider(
@@ -584,6 +595,7 @@ def build_desktop_browser_provider(
         cdp_url=config.cdp_url,
         call_timeout_seconds=config.timeout_seconds,
         allow_private_networks=config.allow_private_networks,
+        allow_loopback=config.allow_loopback,
         filesystem=filesystem,
         extension_hub=extension_hub,
     )

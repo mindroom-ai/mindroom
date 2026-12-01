@@ -16,6 +16,7 @@ import pytest
 
 from mindroom.desktop.command_journal import controller_journal_key
 from mindroom.desktop.native_config import (
+    NativeBrowserConfig,
     NativeConfigError,
     NativeControllerEntry,
     NativeDesktopConfig,
@@ -561,6 +562,8 @@ def test_browser_modes_profile_and_cdp_round_trip(tmp_path: Path) -> None:
         {"mode": "profile", "profile_dir": "relative/profile"},
         {"mode": "profile", "profile_dir": "/selected/a/../b"},
         {"allow_private_networks": "yes"},
+        {"allow_loopback": "yes"},
+        {"allow_loopback": 1},
     ],
 )
 def test_browser_mode_validation_rejects_invalid_settings(browser_updates: dict[str, object]) -> None:
@@ -593,3 +596,38 @@ def test_browser_profile_dir_rejects_existing_regular_file(tmp_path: Path) -> No
             ),
         )
     assert caught.value.code == "invalid_request"
+
+
+def test_browser_allow_loopback_defaults_false_and_round_trips(tmp_path: Path) -> None:
+    default_cfg = NativeDesktopConfig.from_payload(_payload())
+    assert default_cfg.browser.allow_loopback is False
+    assert default_cfg.browser.allow_private_networks is False
+    assert "allow_loopback" not in default_cfg.to_payload()["browser"]
+
+    loopback_cfg = NativeDesktopConfig.from_payload(
+        _payload(
+            browser={
+                "enabled": True,
+                "executable_path": None,
+                "user_data_dir": None,
+                "timeout_seconds": 60,
+                "mode": "profile",
+                "allow_loopback": True,
+            },
+        ),
+    )
+    assert loopback_cfg.browser.allow_loopback is True
+    assert loopback_cfg.browser.allow_private_networks is False
+    assert loopback_cfg.to_payload()["browser"]["allow_loopback"] is True
+    assert "allow_private_networks" not in loopback_cfg.to_payload()["browser"]
+
+    path = native_config_path(tmp_path)
+    saved = save_native_config(path, loopback_cfg, expected_revision=0)
+    reloaded = load_native_config(path)
+    assert reloaded == saved
+    assert reloaded.browser.allow_loopback is True
+    assert reloaded.browser.allow_private_networks is False
+
+    with pytest.raises(NativeConfigError, match="allow_loopback must be a boolean") as bad_direct:
+        NativeBrowserConfig(allow_loopback="yes")  # type: ignore[arg-type]
+    assert bad_direct.value.code == "invalid_request"

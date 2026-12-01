@@ -19,6 +19,7 @@ from itertools import count
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from playwright.async_api import BrowserContext, Page, Playwright, async_playwright
@@ -366,6 +367,28 @@ async def _host_call_within_time_limit[T](action: str, call: Awaitable[T]) -> T:
         raise HostCallTimeLimitError(msg) from None
 
 
+def _is_loopback_hostname_url(url: str) -> bool:
+    """Return whether ``url`` uses ``localhost`` or a ``*.localhost`` hostname."""
+    try:
+        hostname = urlsplit(url.strip()).hostname
+    except ValueError:
+        return False
+    if hostname is None:
+        return False
+    host = hostname.rstrip(".").lower()
+    return host == "localhost" or host.endswith(".localhost")
+
+
+def _validate_desktop_browser_url(url: str, *, allow_private_networks: bool) -> str:
+    """Validate a desktop browser URL on the server while deferring loopback policy to the Mac bridge."""
+    return validate_server_fetch_url(
+        url,
+        allow_private_networks=allow_private_networks,
+        allow_loopback=True,
+        resolve_hostnames=not _is_loopback_hostname_url(url),
+    )
+
+
 def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
     action: str,
     *,
@@ -441,14 +464,16 @@ def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
         if normalized_url is None:
             msg = "targetUrl required for action=open"
             raise ValueError(msg)
-        return {"targetUrl": validate_server_fetch_url(normalized_url, allow_private_networks=allow_private_networks)}
+        return {
+            "targetUrl": _validate_desktop_browser_url(normalized_url, allow_private_networks=allow_private_networks),
+        }
     if action == "navigate":
         normalized_url = _clean_str(target_url)
         if normalized_url is None:
             msg = "targetUrl required for action=navigate"
             raise ValueError(msg)
         parameters: dict[str, object] = {
-            "targetUrl": validate_server_fetch_url(normalized_url, allow_private_networks=allow_private_networks),
+            "targetUrl": _validate_desktop_browser_url(normalized_url, allow_private_networks=allow_private_networks),
         }
         if normalized_target_id is not None:
             parameters["targetId"] = normalized_target_id

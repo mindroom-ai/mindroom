@@ -1247,6 +1247,77 @@ async def test_desktop_target_dispatches_full_stable_targeting_parity(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_desktop_target_forwards_loopback_urls_while_blocking_private_and_host_loopback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Desktop browser dispatches localhost/loopback to the Mac bridge while keeping host loopback and LAN/metadata blocked."""
+    dns_queries: list[str] = []
+
+    def fake_getaddrinfo(host: str, port: object, *_args: object, **_kwargs: object) -> list[Any]:
+        dns_queries.append(host)
+        if host == "rebind.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", int(port or 80)))]
+        raise socket.gaierror
+
+    monkeypatch.setattr("mindroom.server_fetch_url.socket.getaddrinfo", fake_getaddrinfo)
+    forwarded_urls = [
+        ("open", "http://localhost:3000/app"),
+        ("open", "http://sub.localhost:5173/dev"),
+        ("navigate", "http://127.0.0.1:5173/dashboard"),
+        ("navigate", "http://[::1]:8000/api"),
+    ]
+    ok_resp = lambda rid, act: DesktopResponse(  # noqa: E731
+        request_id=rid,
+        session_id="session",
+        ok=True,
+        result={"action": act, "mode": "profile", "stable_targeting": True, "status": "ok"},
+    )
+    request = AsyncMock(
+        side_effect=[ok_resp("status", "status"), *(ok_resp(f"req-{i}", a) for i, (a, _) in enumerate(forwarded_urls))],
+    )
+    tool = _desktop_browser(monkeypatch, request)
+    await tool.browser_read(action="status")
+    for action, url in forwarded_urls:
+        await tool.browser_control(action=action, targetUrl=url)
+
+    assert [call.args[1].parameters["browser_parameters"]["targetUrl"] for call in request.await_args_list[1:]] == [
+        url for _action, url in forwarded_urls
+    ]
+    assert dns_queries == []
+
+    # Server-side desktop validation still blocks file://, LANs, link-local, metadata, and DNS-rebound hosts up front.
+    request.reset_mock()
+    for blocked_url in (
+        "file:///etc/passwd",
+        "http://10.0.0.1/internal",
+        "http://192.168.1.10/admin",
+        "http://169.254.169.254/latest/meta-data",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://[fe80::1]/",
+        "http://rebind.example/steal",
+    ):
+        with pytest.raises(ServerFetchUrlError):
+            await tool.browser_control(action="open", targetUrl=blocked_url)
+    request.assert_not_awaited()
+    assert dns_queries == ["rebind.example"]
+
+    # Host browser target (without worker display) still blocks loopback on both open and navigate.
+    host_tool = BrowserTools(TEST_RUNTIME_PATHS)
+    open_tab, navigate = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(host_tool, "_open_tab", open_tab)
+    monkeypatch.setattr(host_tool, "_navigate", navigate)
+    for host_action, host_url in (
+        ("open", "http://localhost:3000/"),
+        ("open", "http://127.0.0.1:5173/"),
+        ("navigate", "http://[::1]:8000/"),
+    ):
+        with pytest.raises(ServerFetchUrlError):
+            await host_tool.browser_control(action=host_action, targetUrl=host_url)
+    open_tab.assert_not_awaited()
+    navigate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("action", "arguments"),
     [

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import ipaddress
 import json
 import os
 import re
@@ -39,6 +40,11 @@ if TYPE_CHECKING:
 type LocalBrowserMode = Literal["extension", "profile", "cdp"]
 
 _ALL_WEBSOCKETS_PATTERN = re.compile(r".*")
+_LOOPBACK_BLOCKED_GUIDANCE = (
+    "Localhost/loopback URLs are blocked by the desktop browser policy. "
+    "Enable localhost/loopback access in Settings -> This Mac -> Browser Control "
+    "(or set `browser.allow_loopback` to true)."
+)
 _CDP_DISCOVERY_MAX_BYTES = 64 * 1024
 _CDP_DISCOVERY_TIMEOUT_SECONDS = 10.0
 _MACOS_CHROMIUM_BINARIES = (
@@ -265,10 +271,34 @@ def write_pdf_artifact(output_dir: Path, pdf_bytes: bytes) -> Path:
     return output_dir / "pdfs" / filename
 
 
+def _is_loopback_http_url(raw_url: str) -> bool:
+    """Return whether ``raw_url`` is an HTTP(S) URL targeting localhost, *.localhost, or a loopback IP literal."""
+    try:
+        parsed = urlsplit(raw_url.strip())
+        if parsed.scheme.lower() not in {"http", "https"}:
+            return False
+        hostname = parsed.hostname
+    except ValueError:
+        return False
+    if not hostname:
+        return False
+    host = hostname.rstrip(".").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address.is_loopback
+
+
 async def install_browser_page_guards(
     page: Page,
     *,
     allow_private_networks: bool = False,
+    allow_loopback: bool = False,
     resolve_hostnames: bool = True,
 ) -> None:
     """Install HTTP fetch and WebSocket destination guards on one bridge-owned CDP page."""
@@ -279,6 +309,7 @@ async def install_browser_page_guards(
             lambda route: continue_or_abort_browser_fetch(
                 route,
                 allow_private_networks=allow_private_networks,
+                allow_loopback=allow_loopback,
                 resolve_hostnames=resolve_hostnames,
             ),
         )
@@ -289,20 +320,36 @@ async def install_browser_page_guards(
             lambda ws_route: continue_or_abort_browser_websocket(
                 ws_route,
                 allow_private_networks=allow_private_networks,
+                allow_loopback=allow_loopback,
                 resolve_hostnames=resolve_hostnames,
             ),
         )
 
 
-async def validate_local_browser_url(raw_url: str, *, allow_private_networks: bool) -> str:
-    """Validate one target URL against the desktop browser's private-network and scheme policy."""
+async def validate_local_browser_url(
+    raw_url: str,
+    *,
+    allow_private_networks: bool,
+    allow_loopback: bool = False,
+) -> str:
+    """Validate one target URL against the desktop browser's private-network, loopback, and scheme policy."""
     try:
         return await run_browser_tool_url_check(
             validate_server_fetch_url,
             raw_url,
             allow_private_networks=allow_private_networks,
+            allow_loopback=allow_loopback,
         )
-    except (ServerFetchUrlError, ValueError) as exc:
+    except ServerFetchUrlError as exc:
+        if (
+            not allow_loopback
+            and not allow_private_networks
+            and exc.reason in {"private_hostname", "private_address", "blocked_address"}
+            and _is_loopback_http_url(raw_url)
+        ):
+            raise PlaywrightBrowserError(_LOOPBACK_BLOCKED_GUIDANCE) from exc
+        raise PlaywrightBrowserError(str(exc)) from exc
+    except ValueError as exc:
         raise PlaywrightBrowserError(str(exc)) from exc
 
 
