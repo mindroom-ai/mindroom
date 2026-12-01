@@ -234,16 +234,16 @@ def build_resume_request(
 
 
 def _with_scope_summary(messages: list[Message], summary: ScopeSummary | None) -> list[Message]:
-    """Insert the scope summary once, as the first message after the prompt messages.
+    """Insert the scope summary after the leading marked turn-start stem, or before history when none is marked.
 
-    When that first message is a prompt a mid-turn compaction placed the summary after, the summary stays after it; a
-    turn that replays ahead of that run, such as an approval completed after it, was built on the summary instead.
+    A mid-turn scope fold marks its kept prompt and standing context so replay puts the summary before any later
+    runtime events. Older rows with only their prompt marked still replay the summary right after that prompt.
     """
     text = summary.text.strip() if summary is not None else ""
     if not text or any(is_scope_summary(message) for message in messages):
         return messages
     index = next((i for i, message in enumerate(messages) if message.role != "system"), len(messages))
-    if index < len(messages) and summary_follows(messages[index]):
+    while index < len(messages) and summary_follows(messages[index]):
         index += 1
     return [*messages[:index], compaction_summary_message(text, run_local=False), *messages[index:]]
 

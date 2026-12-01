@@ -1,7 +1,6 @@
 """List, in a thread reply's turn context, the room's other threads with messages since the agent's last reply there.
 
-The note is ``persist=False`` enrichment, so it rides after the prompt in the turn context, which never takes a cache
-breakpoint and replays where it was sent: later requests still extend this one, and the system prompt never changes.
+The note is a one-shot runtime event in turn context: it follows the prompt without taking a cache breakpoint.
 It is read from the agent's own projection of the room, so it names only threads its Matrix account received there,
 and it carries no message text beyond each thread's title.
 """
@@ -13,7 +12,9 @@ from typing import TYPE_CHECKING
 
 from mindroom.config.resolution import room_activity
 from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY
-from mindroom.hooks import EnrichmentItem
+from mindroom.hooks.enrichment import render_enrichment_block, render_transient_context
+from mindroom.hooks.types import EnrichmentItem
+from mindroom.llm.messages import Message, MessageMeta
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_visible_messages import message_preview, trusted_visible_sender_ids
 from mindroom.matrix.conversation_reads import projected_visible_message
@@ -46,11 +47,6 @@ _READ_TOOL = "matrix_message"
 _FOOTER = f'Read one with {_READ_TOOL}(action="read", thread_id="...") if it bears on this request.'
 
 
-def _room_activity_item(text: str) -> EnrichmentItem:
-    """Return the note as this turn's transient context, which is never stored as conversation."""
-    return EnrichmentItem(key=_ROOM_ACTIVITY_ENRICHMENT_KEY, text=text, cache_policy="volatile", persist=False)
-
-
 def _offers_read_tool(ctx: ResponseTurnContext, config: Config) -> bool:
     """Return whether this turn can read another thread, without which the note only costs tokens."""
     return room_turn_offers(config, ctx.entity_label, _READ_TOOL) and (
@@ -58,16 +54,15 @@ def _offers_read_tool(ctx: ResponseTurnContext, config: Config) -> bool:
     )
 
 
-async def with_room_activity_note(
+async def room_activity_context_message(
     ctx: ResponseTurnContext,
     *,
     runtime: BotRuntimeView,
     runtime_paths: RuntimePaths,
     reader: ConversationReader,
     agent_user_id: str,
-) -> tuple[EnrichmentItem, ...]:
-    """Add the note to an agent's thread reply when its ``room_activity`` setting is on and other threads changed."""
-    items = tuple(ctx.transient_enrichment_items)
+) -> Message | None:
+    """Build a notice for a thread reply when room activity is enabled and other threads changed."""
     config = runtime.config
     settings = room_activity(config, ctx.entity_label)
     client = runtime.client
@@ -80,7 +75,7 @@ async def with_room_activity_note(
         or client is None
         or not _offers_read_tool(ctx, config)
     ):
-        return items
+        return None
     # The note is optional turn context, so failing to build it never costs the reply; a stop still stops it.
     try:
         note = await _room_activity_note(
@@ -104,8 +99,16 @@ async def with_room_activity_note(
         )
     except Exception as error:
         logger.warning("Room activity note unavailable", room_id=ctx.room_id, error_type=type(error).__name__)
-        return items
-    return items if note is None else (*items, _room_activity_item(note))
+        return None
+    if note is None:
+        return None
+    item = EnrichmentItem(key=_ROOM_ACTIVITY_ENRICHMENT_KEY, text=note, cache_policy="volatile", persist=False)
+    return Message(
+        role="user",
+        content=render_transient_context((render_enrichment_block([item]),)),
+        is_turn_context=True,
+        meta=MessageMeta(runtime_event="notice"),
+    )
 
 
 async def _room_activity_note(

@@ -19,7 +19,7 @@ from mindroom.constants import (
 from mindroom.history.conversation_text import spoken_message
 from mindroom.history.message_content import media_payload_snapshot, message_media_entries, render_message_content
 from mindroom.history.request_messages import filter_tool_calls, replayable_messages
-from mindroom.llm.messages import is_ephemeral_turn_context, stable_serialize
+from mindroom.llm.messages import included_in_summary_input, stable_serialize
 from mindroom.timing import timed
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY
 
@@ -209,14 +209,10 @@ def _serialize_run_excerpt(
 def _compaction_replay_messages(run: AnyRunRecord, history_settings: ResolvedHistorySettings) -> list[Message]:
     """Return the run's messages a summary reads, windowed as replay windows them; the stored objects, not copies.
 
-    Standing turn context is omitted; ephemeral job notices are included so compaction can preserve unaddressed
-    subagent blockers and uncollected results. An agent's own tagged thread message reads as the assistant's words.
+    Standing context and notices are excluded; wake prompts and handoffs can carry outstanding work. The agent's
+    own thread message, a tagged user message in a request, is the one copy of the assistant's words.
     """
-    messages = [
-        message
-        for message in replayable_messages([run])
-        if not message.is_turn_context or is_ephemeral_turn_context(message)
-    ]
+    messages = [message for message in replayable_messages([run]) if included_in_summary_input(message)]
     if history_settings.max_tool_calls_from_history is not None:
         messages = filter_tool_calls(messages, history_settings.max_tool_calls_from_history)
     return [spoken_message(message) for message in messages]

@@ -119,17 +119,16 @@ async def _turn_start_job_note() -> str | None:
 
 
 async def turn_start_job_context_message() -> Message | None:
-    """Build the turn-start background-jobs context message, marked ephemeral so compaction can fold it once seen."""
+    """Return the turn-start handoff when the reply has background work to pick up."""
     note = await _turn_start_job_note()
     if note is None:
         return None
     item = EnrichmentItem(key="background_jobs", text=note, cache_policy="volatile", persist=False)
-    content = render_transient_context((render_enrichment_block([item]),))
     return Message(
         role="user",
-        content=content,
+        content=render_transient_context((render_enrichment_block([item]),)),
         is_turn_context=True,
-        meta=MessageMeta(ephemeral_turn_context=True),
+        meta=MessageMeta(runtime_event="handoff"),
     )
 
 

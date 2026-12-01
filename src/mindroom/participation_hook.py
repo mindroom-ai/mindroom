@@ -28,7 +28,7 @@ from mindroom.hooks.enrichment import render_transient_context
 from mindroom.json_utils import object_with_unique_keys
 from mindroom.judgment.state import JudgmentMessage
 from mindroom.llm.media import rendered_label
-from mindroom.llm.messages import Message, is_media_follow_up
+from mindroom.llm.messages import Message, is_consumable_runtime_event, is_media_follow_up, is_queued_notice_message
 from mindroom.llm.provider import complete, count_turn_usage
 from mindroom.logging_config import get_logger
 from mindroom.memory import strip_user_turn_time_prefix
@@ -136,6 +136,8 @@ def _external_decision_messages(messages: Sequence[Message]) -> tuple[JudgmentMe
         and not message.is_turn_context
         and not is_compaction_summary(message)
         and not is_media_follow_up(message)
+        and not is_consumable_runtime_event(message)
+        and not is_queued_notice_message(message)
     ]
     # The judge reads the last eight messages, counting a run of agent messages, such as one reply's tool calls, as one.
     starts = [

@@ -326,13 +326,24 @@ def test_turn_context_replays_where_it_was_sent_but_takes_no_slot_in_a_message_w
             messages=[
                 Message(role="user", content=f"{run_id} question"),
                 Message(role="user", content=f"{run_id} memories", is_turn_context=True),
+                Message(
+                    role="user",
+                    content=f"{run_id} receipt",
+                    is_turn_context=True,
+                    meta=MessageMeta(runtime_event="notice"),
+                ),
                 Message(role="assistant", content=f"{run_id} answer"),
             ],
         )
         for run_id in ("one", "two", "three")
     ]
 
-    assert _contents(_replay(runs, num_history_runs=1)) == ["three question", "three memories", "three answer"]
+    assert _contents(_replay(runs, num_history_runs=1)) == [
+        "three question",
+        "three memories",
+        "three receipt",
+        "three answer",
+    ]
     assert _contents(_replay(runs, num_history_messages=4)) == [
         "two question",
         "two answer",
@@ -569,8 +580,10 @@ def test_summary_replays_without_runs_and_with_its_text_trimmed() -> None:
 
 def test_summary_follows_the_prompt_a_mid_turn_compaction_placed_it_after() -> None:
     folded_prompt = Message(role="user", content="long task", meta=_SUMMARY_FOLLOWS)
+    # A legacy mid-turn fold marked only the prompt, not its following context.
+    context = Message(role="user", content="remembered context", is_turn_context=True)
     runs: list[AnyRunRecord] = [
-        _agent_run("folded", messages=[folded_prompt, Message(role="assistant", content="done")]),
+        _agent_run("folded", messages=[folded_prompt, context, Message(role="assistant", content="done")]),
     ]
     turn = TurnMessages(prompt=Message(role="user", content="next request"))
 
@@ -580,6 +593,7 @@ def test_summary_follows_the_prompt_a_mid_turn_compaction_placed_it_after() -> N
         "Be precise.",
         "long task",
         _rendered_summary(_SUMMARY.text),
+        "remembered context",
         "done",
         "next request",
     ]
@@ -790,13 +804,39 @@ def test_a_run_s_turn_input_holds_its_own_fold_summary_in_place_of_the_context_t
         content="A newer message arrived.",
         meta=MessageMeta(queued_message_notice=True, queued_notice_turn_id="a"),
     )
+    standing = Message(role="user", content="standing context", is_turn_context=True)
     stored = _paused_row(
-        [_system(), Message(role="user", content="multiply"), summary, notice, _tool_call("call-multiply")],
+        [_system(), Message(role="user", content="multiply"), standing, summary, notice, _tool_call("call-multiply")],
     ).messages
 
     turn_input = stored_turn_input(stored)
     assert turn_input.context == ()
     assert [message.id for message in turn_input.summary] == [summary.id]
+
+
+@pytest.mark.parametrize("run_local", [False, True])
+def test_cli_recovery_does_not_reconstruct_a_folded_wake_from_the_original_prompt(run_local: bool) -> None:
+    summary = compaction_summary_message("Job collected.", run_local=run_local)
+    standing = Message(role="user", content="Standing context", is_turn_context=True)
+    paused = _paused_row([_system(), standing, _tool_call("next")])
+    turn_input = stored_turn_input([*paused.messages[:2], summary, paused.messages[-1]])
+    snapshot = build_interrupted_replay_snapshot(
+        user_message="Collect the completed job.",
+        user_message_is_structured=False,
+        partial_text="Partial answer",
+        completed_tools=(),
+        interrupted_tools=(),
+        run_metadata=None,
+        turn_input=turn_input,
+    )
+    replay = _build_interrupted_replay_run(
+        snapshot=snapshot,
+        run_id="stopped",
+        session=new_scope_session(session_id="s", scope=_AGENT),
+    )
+
+    assert turn_input.prompt_folded
+    assert [message for message in replay.messages if message.role == "user"] == ([summary] if run_local else [])
 
 
 def test_a_resume_leaves_out_the_queued_notice_of_the_reply_that_paused() -> None:
@@ -855,8 +895,12 @@ def test_resuming_messages_that_carry_the_scope_summary_keeps_that_one() -> None
 
 def test_resume_places_the_summary_after_a_paused_prompt_marked_for_it() -> None:
     prompt = Message(role="user", content="long task", meta=_SUMMARY_FOLLOWS)
-    paused = [_system(), prompt, _tool_call("call")]
+    context = Message(role="user", content="standing context", is_turn_context=True, meta=_SUMMARY_FOLLOWS)
+    call = _tool_call("call")
+    paused = _paused_row([_system(), prompt, context, call])
 
-    resumed = build_resume_request(paused=paused, summary=_SUMMARY, history=[])
+    resumed = build_resume_request(paused=paused.messages, summary=_SUMMARY, history=[])
 
-    assert _contents(resumed) == ["Be precise.", "long task", _rendered_summary(_SUMMARY.text), None]
+    assert _shape(resumed) == _shape(
+        [_system(), prompt, context, compaction_summary_message(_SUMMARY.text, run_local=False), call],
+    )

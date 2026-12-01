@@ -20,7 +20,8 @@ from mindroom.agent_loop.model_loop import LoopHooks, LoopState, SendRequest
 from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
-from mindroom.agent_run_context import append_knowledge_availability_enrichment
+from mindroom.approval.receipt import approval_receipt_hook
+from mindroom.approval.receipt_readers import approval_receipt_context
 from mindroom.automations.steps import AUTOMATION_HOOK_PREFIX
 from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.constants import (
@@ -29,9 +30,9 @@ from mindroom.constants import (
     TURN_INTENT_RUN_METADATA_KEY,
 )
 from mindroom.custom_tools.compact_context import CompactContextTools
+from mindroom.event_journal import approval_arguments_digest
 from mindroom.helper_usage import HelperUsageOwner, helper_usage_owner_context
 from mindroom.history import compaction, mid_turn_compaction
-from mindroom.history.interrupted_replay import persist_interrupted_replay_snapshot, stored_turn_input
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.replay import configured_replay_plan, estimate_summary_text_tokens, prompt_visible_history
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
@@ -61,13 +62,10 @@ from mindroom.hooks import (
     TranscriptLine,
     hook,
     render_enrichment_block,
-    render_transient_context,
 )
-from mindroom.knowledge.utils import KnowledgeAvailability, KnowledgeAvailabilityDetail
-from mindroom.llm.errors import ProviderError
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import File, Image
-from mindroom.llm.messages import Message, MessageMeta, is_media_follow_up
+from mindroom.llm.messages import Message, MessageMeta, is_consumable_runtime_event
 from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE
 from mindroom.llm.provider import (
     Capabilities,
@@ -77,7 +75,7 @@ from mindroom.llm.provider import (
     TurnCompleted,
 )
 from mindroom.llm.request_identity import request_prefixes
-from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
+from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
 from mindroom.model_usage import message_context_tokens
@@ -96,13 +94,15 @@ from mindroom.tool_system.runtime_context import (
     detached_requester_context,
     tool_runtime_context,
 )
-from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_origin import TurnIntent
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY, run_usage_snapshot
+from tests.agent_loop.helpers import collect, gated, spec
+from tests.agent_loop.helpers import context as loop_context
+from tests.approval_continuation_helpers import RECEIPT_CALLS, RECEIPT_TEXT
 from tests.conftest import install_model_providers, prepare_history_for_run_for_test, seed_session
-from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, estimate_only_model, tool_call, usage
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, estimate_only_model, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.history_helpers import (
     TEST_AGENT_SCOPE,
@@ -616,101 +616,26 @@ async def test_usage_less_server_never_anchors_sizing(tmp_path: Path, summary_ca
     assert max(request.roles.count("tool") for request in model.requests) < 5
 
 
-def _job_context(text: str) -> Message:
-    return Message(
-        role="user",
-        content=render_transient_context((render_enrichment_block([EnrichmentItem("background_jobs", text)]),)),
-        is_turn_context=True,
-        meta=MessageMeta(ephemeral_turn_context=True),
-    )
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize("prior_turn", [False, True], ids=["first-turn", "later-turn"])
-async def test_first_request_compaction_keeps_unseen_job_follow_up_prompt_and_context(
+async def test_unseen_thread_context_is_folded_and_transient_context_kept(
     tmp_path: Path,
     summary_calls: SummaryCalls,
-    prior_turn: bool,
 ) -> None:
     config, paths = _config(tmp_path)
-    model = ToolLoopModel(tool_rounds=0)
-    storage = seeded_storage(config, paths) if prior_turn else None
-    unseen = Message(role="user", content="u" * 16_000)
+    model = ToolLoopModel(tool_rounds=4)
+    unseen = Message(role="user", content="u" * 6000)
     transient = Message(role="user", content="transient turn context", is_turn_context=True)
-    job = _job_context("A job is ready to collect.")
-    prompt = Message(role="user", content=BACKGROUND_JOBS_FOLLOW_UP_PROMPT)
-
-    agent = _Agent(model, config, paths, store=storage, replays_history=prior_turn)
-    await _run(agent, [unseen, prompt, transient, job], metadata={TURN_INTENT_RUN_METADATA_KEY: "job_follow_up"})
-
-    [request] = model.requests
-    assert unseen.content not in request.contents
-    assert request.messages[-4] == prompt
-    assert is_compaction_summary(request.messages[-3])
-    assert request.messages[-2:] == [transient, job]
-    assert "u" * 100 in summary_calls.inputs[0]
-    assert ("\na2\n" in summary_calls.inputs[0]) is prior_turn
-    assert "A job is ready to collect." not in summary_calls.inputs[0]
-    assert "transient turn context" not in summary_calls.inputs[0]
-
-
-@pytest.mark.asyncio
-async def test_resuming_legacy_paused_turn_keeps_unmarked_context(tmp_path: Path, summary_calls: SummaryCalls) -> None:
-    config, paths = _config(tmp_path)
     prompt = Message(role="user", content="Do the task")
-    legacy = {
-        "id": "legacy",
-        "role": "user",
-        "content": render_transient_context(("Retained context",)),
-        "add_to_agent_memory": False,
-        "created_at": 42,
-    }
-    paused = RunRecord(
-        run_id="paused-run",
-        status=RunStatus.paused,
-        messages=[
-            prompt,
-            Message.from_dict(legacy),
-            Message(role="assistant", tool_calls=[tool_call("probe", "wait")]),
-        ],
-        tools=[ToolExecution(tool_call_id="wait", tool_name="probe", tool_args={}, requires_confirmation=True)],
-    )
-    model = ScriptedModel([answer("Done.")])
-    hook = mid_turn_compaction_hook(
-        config=config,
-        runtime_paths=paths,
-        scope=TEST_AGENT_SCOPE,
-        model_name="default",
-        model=model,
-        history_settings=config.resolve_scope("test_agent").history_settings,
-        storage=None,
-        replay_plan=None,
-        prompt_id=prompt.id,
-        lifecycle=None,
-        turn_recorder=None,
-    )
-    events = resume_agent(
-        _Agent(model, config, paths).spec(),
-        paused,
-        build_resume_request(paused=paused.messages, summary=None, history=()),
-        approved=(),
-        denied={"wait": "Not approved."},
-        external_results={},
-        context=lambda run_id: RunContext(
-            run_id=run_id,
-            session=UnstoredSession("session-1"),
-            compaction_requests={TEST_AGENT_SCOPE},
-        ),
-        hooks=LoopHooks(before_request=(hook,)),
-        persist=None,
-        request_template=ModelRequest(messages=()),
-    )
 
-    assert isinstance([event async for event in events][-1], RunFinished)
-    _, summary, retained = model.requests[0].messages
-    assert is_compaction_summary(summary)
-    assert retained.to_dict() == legacy
-    assert "Not approved." in summary_calls.inputs[0]
+    await _run(_Agent(model, config, paths), [unseen, transient, prompt])
+
+    compacted = _first_compacted(model)
+    assert "u" * 6000 not in compacted.contents
+    assert compacted.contents[-3] == "Do the task"
+    assert compacted.contents[-2] == "transient turn context"
+    assert is_compaction_summary(compacted.messages[-1])
+    assert "u" * 100 in summary_calls.inputs[0]
+    assert "transient turn context" not in summary_calls.inputs[0]
 
 
 @pytest.mark.asyncio
@@ -721,6 +646,11 @@ async def test_an_earlier_turns_stored_context_folds_as_history_not_as_this_turn
     config, paths = _config(tmp_path)
     storage = create_session_storage("test_agent", config, paths, execution_identity=None)
     earlier_context = Message(role="user", content="earlier turn context", is_turn_context=True)
+    queued = Message(
+        role="user",
+        content="A pending message from the last turn.",
+        meta=MessageMeta(queued_message_notice=True),
+    )
     seed_session(
         storage,
         _session(
@@ -731,6 +661,7 @@ async def test_an_earlier_turns_stored_context_folds_as_history_not_as_this_turn
                     messages=[
                         Message(role="user", content="q1"),
                         earlier_context,
+                        queued,
                         Message(role="assistant", content="a1"),
                     ],
                 ),
@@ -742,14 +673,239 @@ async def test_an_earlier_turns_stored_context_folds_as_history_not_as_this_turn
 
     await _run(_scoped_agent(model, config, paths, storage), [Message(role="user", content="Do the task"), transient])
 
-    assert model.requests[0].contents[:3] == ["q1", "earlier turn context", "a1"]
+    assert model.requests[0].contents[:4] == ["q1", "earlier turn context", queued.content, "a1"]
     compacted = _first_compacted(model)
     assert "earlier turn context" not in compacted.contents
     assert compacted.contents[-3] == "Do the task"
-    assert is_compaction_summary(compacted.messages[-2])
-    assert compacted.contents[-1] == "transient turn context"
+    assert compacted.contents[-2] == "transient turn context"
+    assert is_compaction_summary(compacted.messages[-1])
     assert "q1" in summary_calls.inputs[0]
     assert "earlier turn context" not in summary_calls.inputs[0]
+    assert queued.get_content_string() not in summary_calls.inputs[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("collect_first", [False, True], ids=["uncollected", "collected"])
+async def test_wake_handoff_and_notices_are_kept_until_the_first_answer(
+    tmp_path: Path,
+    summary_calls: SummaryCalls,
+    collect_first: bool,
+) -> None:
+    config, paths = _config(tmp_path, context_window=48_000)
+    store = seeded_storage(config, paths)
+    wake = Message(role="user", content=BACKGROUND_JOBS_FOLLOW_UP_PROMPT, meta=MessageMeta(runtime_event="wake"))
+    handoff = Message(
+        role="user",
+        content="Job build-42 still waits for the report.",
+        is_turn_context=True,
+        meta=MessageMeta(runtime_event="handoff"),
+    )
+    activity = Message(
+        role="user",
+        content="Another thread has activity.",
+        is_turn_context=True,
+        meta=MessageMeta(runtime_event="notice"),
+    )
+
+    def collect_result() -> str:
+        """Collect the finished job's output."""
+        return "Collected build-42: artifacts are ready."
+
+    def force_fold(state: LoopState) -> None:
+        assert state.run.compaction_requests is not None
+        state.run.compaction_requests.add(TEST_AGENT_SCOPE)
+
+    model = ScriptedModel(
+        [
+            calls(tool_call("collect_result" if collect_first else "probe", "first")),
+            calls(tool_call("probe" if collect_first else "collect_result", "second")),
+            answer("Done."),
+        ],
+    )
+    agent = _scoped_agent(
+        model,
+        config,
+        paths,
+        store,
+        tools=[collect_result, probe],
+        before_request=(_before_each_request(force_fold),),
+    )
+    output = await _run(agent, [wake, handoff, activity])
+
+    initial, compacted, second_fold = model.requests
+    assert is_scope_summary(initial.messages[0])
+    assert initial.messages[1:] == (wake, handoff, activity)
+    assert all(
+        len(request.messages) == 1 and is_scope_summary(request.messages[0]) for request in (compacted, second_fold)
+    )
+    historical, first, second = summary_calls.inputs
+    assert str(wake.content) not in historical
+    assert str(handoff.content) not in historical
+    assert first.count(str(wake.content)) == 1
+    assert str(handoff.content) in first
+    assert str(activity.content) not in first
+    assert str(wake.content) not in second
+    assert ("Collected build-42" in first, "Collected build-42" in second) == (collect_first, not collect_first)
+    assert not any(is_consumable_runtime_event(message) for message in output.messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scoped", [False, True], ids=["run-local", "scope"])
+async def test_wake_fold_is_committed_before_interruption(
+    tmp_path: Path,
+    scoped: bool,
+    summary_calls: SummaryCalls,
+) -> None:
+    config, paths = _config(tmp_path, context_window=48_000)
+    store = create_session_storage("test_agent", config, paths, execution_identity=None)
+    recorder = TurnRecorder(user_message=BACKGROUND_JOBS_FOLLOW_UP_PROMPT)
+    wake = Message(role="user", content=recorder.user_message, meta=MessageMeta(runtime_event="wake"))
+    system = Message(role="system", content="Help with the current task.")
+    lifecycle = _CancelOnSuccess() if scoped else None
+
+    def force_after_answer(state: LoopState) -> None:
+        if any(message.role == "assistant" for message in state.messages):
+            assert state.run.compaction_requests is not None
+            state.run.compaction_requests.add(TEST_AGENT_SCOPE)
+
+    model = ScriptedModel([calls(tool_call("probe", "first")), answer("Done.")])
+    agent = _scoped_agent(
+        model,
+        config,
+        paths,
+        store,
+        folds_into_scope=scoped,
+        lifecycle=lifecycle,
+        turn_recorder=recorder,
+        system_messages=(system,),
+        before_request=(_before_each_request(force_after_answer),),
+    )
+    if scoped:
+        with pytest.raises(asyncio.CancelledError):
+            await _run(agent, [wake])
+        assert len(model.requests) == 1  # No post-fold message survives to infer that the prompt was folded.
+    else:
+        await _run(agent, [wake])
+        assert is_compaction_summary(model.requests[-1].messages[-1])
+    assert len(summary_calls.inputs) == 1
+    assert recorder.prompt_folded
+    assert not recorder.interrupted_snapshot().user_message
+
+
+@pytest.mark.asyncio
+async def test_a_warm_fork_consumes_the_wake_and_can_fork_again(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, paths = _config(tmp_path, context_window=48_000)
+    assert config.defaults.compaction is not None
+    config.defaults.compaction.model = None
+    store = create_session_storage("test_agent", config, paths, execution_identity=None)
+    metrics = usage(input_tokens=1_000, output_tokens=10, cache_read_tokens=900)
+    model = ScriptedModel(
+        [
+            calls(tool_call("probe", "first"), metrics=metrics),
+            answer("Folded the wake."),
+            calls(tool_call("probe", "second"), metrics=metrics),
+            answer("Folded more work."),
+            answer("Done."),
+        ],
+        capabilities=Capabilities(prompt_cache=ELASTIC_PROMPT_CACHE),
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    wake = Message(role="user", content=BACKGROUND_JOBS_FOLLOW_UP_PROMPT, meta=MessageMeta(runtime_event="wake"))
+
+    def force_after_answer(state: LoopState) -> None:
+        if any(message.role == "assistant" for message in state.messages):
+            assert state.run.compaction_requests is not None
+            state.run.compaction_requests.add(TEST_AGENT_SCOPE)
+
+    agent = _scoped_agent(model, config, paths, store, before_request=(_before_each_request(force_after_answer),))
+    await _run(agent, [wake])
+
+    _, fork, resumed, second_fork, last = model.requests
+    assert fork.messages[0].content == wake.content
+    for directive in (fork.messages[-1].get_content_string(), second_fork.messages[-1].get_content_string()):
+        assert "will not remain verbatim" in directive
+        assert "uncollected jobs" in directive
+    for request in (resumed, last):
+        assert len(request.messages) == 1
+        assert is_scope_summary(request.messages[0])
+    assert len(summary_rows_of(store, TEST_AGENT_SCOPE.key)) == 2
+
+
+@pytest.mark.asyncio
+async def test_approval_resume_consumes_seen_wake_but_not_its_new_receipt(
+    tmp_path: Path,
+    summary_calls: SummaryCalls,
+) -> None:
+    config, paths = _config(tmp_path, context_window=48_000)
+    wake = Message(role="user", content=BACKGROUND_JOBS_FOLLOW_UP_PROMPT, meta=MessageMeta(runtime_event="wake"))
+    model = ScriptedModel([calls(tool_call("probe", "call-1")), calls(tool_call("_ping", "next")), answer("Done.")])
+    agent = spec(model, gated(probe), adapt_toolkit(Toolkit(name="more", tools=[_ping])))
+    _, paused = await collect(
+        run_agent(
+            agent,
+            [wake],
+            ctx=loop_context(),
+            hooks=LoopHooks(),
+            persist=None,
+            request_template=ModelRequest(messages=()),
+        ),
+    )
+    assert paused.status is RunStatus.paused
+
+    def force(state: LoopState) -> None:
+        assert state.run.compaction_requests is not None
+        state.run.compaction_requests.add(TEST_AGENT_SCOPE)
+
+    hook = mid_turn_compaction_hook(
+        config=config,
+        runtime_paths=paths,
+        scope=TEST_AGENT_SCOPE,
+        model_name="default",
+        model=model,
+        history_settings=config.resolve_scope("test_agent").history_settings,
+        storage=None,
+        replay_plan=None,
+        prompt_id=None,
+        lifecycle=None,
+        turn_recorder=None,
+    )
+    approval = replace(
+        RECEIPT_CALLS[0],
+        tool_call_id="call-1",
+        tool_name="probe",
+        invoking_agent="code",
+        toolkit_name="gated",
+        expires_at_ns=2**62,
+        arguments_digest=approval_arguments_digest({}),
+    )
+    with approval_receipt_context(RECEIPT_CALLS, run_id=paused.run_id):
+        _, output = await collect(
+            resume_agent(
+                agent,
+                paused,
+                build_resume_request(paused=paused.messages, summary=None, history=[]),
+                approved=[approval],
+                denied={},
+                external_results={},
+                context=lambda run_id: loop_context(run_id=run_id),
+                hooks=LoopHooks(before_request=(approval_receipt_hook, _before_each_request(force), hook)),
+                persist=None,
+                request_template=ModelRequest(messages=()),
+            ),
+        )
+
+    assert output.status is RunStatus.completed
+    assert len(summary_calls.inputs) == 2
+    assert all(RECEIPT_TEXT not in request.get_content_string() for request in model.requests[-1].messages)
+    first = model.requests[1].messages
+    assert is_compaction_summary(first[-2])
+    assert first[-1].content == RECEIPT_TEXT
+    assert first[-1].meta.runtime_event == "notice"
+    assert str(wake.content) in summary_calls.inputs[0]
+    assert all(RECEIPT_TEXT not in xml for xml in summary_calls.inputs)
 
 
 @pytest.mark.asyncio
@@ -1590,31 +1746,12 @@ async def test_next_turn_reuses_the_post_compaction_prefix(tmp_path: Path, summa
     storage = seeded_storage(config, paths)
     model = ToolLoopModel(tool_rounds=5)
     agent = _scoped_agent(model, config, paths, storage)
-    items = append_knowledge_availability_enrichment(
-        (
-            EnrichmentItem("matrix_message_target", "Reply in this Matrix thread.", cache_policy="stable"),
-            EnrichmentItem("plugin_turn_hint", "Use the short name.", persist=False),
-            EnrichmentItem("background_jobs", "Plugin item with a colliding name.", persist=False),
-        ),
-        {"docs": KnowledgeAvailabilityDetail(availability=KnowledgeAvailability.STALE, search_available=True)},
-    )
-    retained = Message(
-        role="user",
-        content=render_transient_context(("Recalled memory", render_enrichment_block(list(items)))),
-        is_turn_context=True,
-    )
-    job = _job_context("Job 42 completed; collect its result.")
-    record = await _run(agent, [Message(role="user", content="Do the task"), retained, job])
-    assert model.requests[0].messages[-2:] == [retained, job]
-    compacted = _first_compacted(model)
-    summary_index = next(index for index, message in enumerate(compacted.messages) if is_scope_summary(message))
-    assert compacted.messages[summary_index + 1] == retained
-    assert all(message.id != job.id for message in compacted.messages)
-    first_fold = folds_of(storage, TEST_AGENT_SCOPE.key)[0]
-    assert first_fold.run_id == record.run_id
-    assert job.to_dict() in first_fold.messages
-    assert "Plugin item with a colliding name." not in summary_calls.inputs[0]
+    standing = Message(role="user", content="Standing context", is_turn_context=True)
+    await _run(agent, [Message(role="user", content="Do the task"), standing])
     last_request = model.requests[-1]
+    assert last_request.contents[:2] == ["Do the task", "Standing context"]
+    assert all(summary_follows(message) for message in last_request.messages[:2])
+    assert is_scope_summary(last_request.messages[2])
     calls_after_first_turn = len(summary_calls.inputs)
     model.requests.clear()
     model.tool_rounds = 0
@@ -1622,13 +1759,12 @@ async def test_next_turn_reuses_the_post_compaction_prefix(tmp_path: Path, summa
     await _run(agent, "Thanks")
 
     next_request = model.requests[0]
+    assert calls_after_first_turn
     assert len(summary_calls.inputs) == calls_after_first_turn
-    assert request_prefixes(model, next_request.request)[: len(last_request.messages) + 1] == request_prefixes(
-        model,
-        last_request.request,
-    )
-    assert any(message.id == retained.id and message.content == retained.content for message in next_request.messages)
-    assert all(message.id != job.id for message in next_request.messages)
+    assert next_request.roles[: len(last_request.roles)] == last_request.roles
+    assert next_request.contents[: len(last_request.contents)] == last_request.contents
+    prefixes = request_prefixes(model, last_request.request)
+    assert request_prefixes(model, next_request.request)[: len(prefixes)] == prefixes
     assert not {"q1", "a1", "q2", "a2"} & set(next_request.contents)
 
 
@@ -2402,7 +2538,6 @@ async def test_compact_context_tool_compacts_immediately_mid_turn_once(
     """Calling compact_context compacts immediately before the next request, even far below limit, and only once."""
     config, paths = _config(tmp_path, context_window=48_000)
     storage = seeded_storage(config, paths)
-    job = _job_context("Running subagent: Blocked until the reviewer grants access.")
     lifecycle = RecordingCompactionLifecycle()
     hook_context, observed = _observed_compaction_hooks(config, paths)
     model = ScriptedModel(
@@ -2424,15 +2559,12 @@ async def test_compact_context_tool_compacts_immediately_mid_turn_once(
                 extra_toolkits=(_compact_context_toolkit(config, paths),),
                 lifecycle=lifecycle,
             ),
-            [Message(role="user", content="Compact and continue"), job],
+            "Compact and continue",
         )
 
     assert output.content == "All done."
     assert len(summary_calls.inputs) == 1
     assert len(model.requests) == 3
-    assert model.requests[0].messages[-1] == job
-    assert all(message.id != job.id for message in model.requests[1].messages)
-    assert "Blocked until the reviewer grants access." in summary_calls.inputs[0]
     assert any(is_scope_summary(message) for message in model.requests[1].messages)
     assert any(message.role == "tool" and message.content == "pong" for message in model.requests[2].messages)
     assert len(summary_rows_of(storage, TEST_AGENT_SCOPE.key)) == 1
@@ -2441,164 +2573,6 @@ async def test_compact_context_tool_compacts_immediately_mid_turn_once(
     assert [ctx.event_name for ctx in observed] == [EVENT_COMPACTION_BEFORE, EVENT_COMPACTION_AFTER]
     assert observed[0].kind == observed[1].kind == "mid_turn"
     assert observed[0].mode == observed[1].mode == "manual"
-
-
-@pytest.mark.asyncio
-async def test_seen_job_wake_folds_without_replay(tmp_path: Path, summary_calls: SummaryCalls) -> None:
-    config, paths = _config(tmp_path, context_window=48_000)
-    storage = seeded_storage(config, paths)
-    context, _ = _observed_compaction_hooks(config, paths)
-    system = Message(role="system", content="Help with the current task.")
-    prompt = Message(role="user", content=BACKGROUND_JOBS_FOLLOW_UP_PROMPT)
-    retained = Message(role="user", content="Standing context", is_turn_context=True)
-    job = _job_context("The build job ended.")
-
-    def collect_result() -> str:
-        """Read the finished job's result."""
-        return "The build passed."
-
-    def render_chart() -> ToolValue:
-        """Render a chart of the finished job."""
-        return ToolValue(content="Build chart", images=(Image(content=b"image", mime_type="image/png"),))
-
-    model = ScriptedModel(
-        [
-            calls(tool_call("collect_result", "collect")),
-            calls(tool_call("compact_context", "compact-1")),
-            # The chart's media follow-up arrives before the second fold but after the last assistant answer.
-            calls(tool_call("render_chart", "chart"), tool_call("compact_context", "compact-2")),
-            answer("Build passed."),
-            answer("You're welcome."),
-        ],
-    )
-    agent = _scoped_agent(
-        model,
-        config,
-        paths,
-        storage,
-        tools=[collect_result, render_chart],
-        extra_toolkits=(_compact_context_toolkit(config, paths),),
-        system_messages=(system,),
-    )
-    with tool_runtime_context(context), capture_logs() as logs:
-        record = await _run(agent, [prompt, retained, job], metadata={TURN_INTENT_RUN_METADATA_KEY: "job_follow_up"})
-
-    initial, _, first_compacted, last_compacted = model.requests
-    assert initial.messages[-3].content == prompt.content
-    assert initial.messages[-2:] == (retained, job)
-    for request in (first_compacted, last_compacted):
-        assert all(message.id not in {prompt.id, job.id} for message in request.messages)
-        assert not any(is_media_follow_up(message) for message in request.messages)
-        leading, summary, standing = request.messages
-        assert leading == system
-        assert is_scope_summary(summary)
-        assert standing == retained
-    assert not any(log.get("fork_skip_reason") == "fold_basis_mismatch" for log in logs)
-    first_input, second_input = summary_calls.inputs
-    assert first_input.count(BACKGROUND_JOBS_FOLLOW_UP_PROMPT) == 1
-    assert "The build passed." in first_input
-    assert "The build job ended." in first_input
-    assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in second_input
-    first_fold, second_fold = folds_of(storage, TEST_AGENT_SCOPE.key)
-    assert first_fold.run_id == second_fold.run_id == record.run_id
-    assert first_fold.messages[:2] == [prompt.to_dict(), job.to_dict()]  # No summary_follows marker on the prompt.
-    [media] = [message for raw in second_fold.messages if is_media_follow_up(message := Message.from_dict(raw))]
-    assert media.images
-    assert not summary_follows(media)
-    # Legacy resumes without a bound prompt ID must also ignore tool media when inferring the prompt.
-    assert mid_turn_compaction._layout([media], None, scoped=True).prompt is None
-
-    await _run(agent, "Thanks")
-
-    assert request_prefixes(model, model.requests[-1])[: len(last_compacted.messages) + 1] == request_prefixes(
-        model,
-        last_compacted,
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("summary_calls")
-@pytest.mark.parametrize("fold", ["unseen", "scoped", "run-local"])
-async def test_interrupted_job_follow_up_only_replays_an_unfolded_wake(tmp_path: Path, fold: str) -> None:
-    config, paths = _config(tmp_path, context_window=48_000)
-    storage = create_session_storage("test_agent", config, paths, execution_identity=None)
-    context, _ = _observed_compaction_hooks(config, paths)
-    system = Message(role="system", content="Help with the current task.")
-    wake = BACKGROUND_JOBS_FOLLOW_UP_PROMPT
-    metadata = {TURN_INTENT_RUN_METADATA_KEY: TurnIntent.JOB_FOLLOW_UP.value}
-    recorder = TurnRecorder()
-    recorder.start(user_message=wake, user_message_is_structured=False, run_metadata=metadata)
-
-    async def reject_request() -> Never:
-        msg = "Provider rejected the request"
-        raise ProviderError(msg, provider="Synthetic")
-
-    compact = [calls(tool_call("compact_context", "compact"))] if fold != "unseen" else []
-    model = ScriptedModel([*compact, [Await(reject_request)], answer("Continuing.")])
-    agent = _scoped_agent(
-        model,
-        config,
-        paths,
-        storage,
-        folds_into_scope=fold == "scoped",
-        extra_toolkits=(_compact_context_toolkit(config, paths),),
-        system_messages=(system,),
-        turn_recorder=recorder,
-    )
-    with tool_runtime_context(context), pytest.raises(ProviderError, match="Provider rejected"):
-        await _run(agent, wake, metadata=metadata)
-
-    [failed] = agent.records
-    recorder.record_interrupted(
-        run_id=failed.run_id,
-        run_metadata=failed.metadata,
-        assistant_text=None,
-        completed_tools=(),
-        interrupted_tools=(),
-        original_status=failed.status,
-        turn_input=stored_turn_input(failed.messages),
-    )
-    session = storage.load_session("session-1")
-    assert session is not None
-    persist_interrupted_replay_snapshot(
-        storage=storage,
-        session=session,
-        run_id=failed.run_id,
-        snapshot=recorder.interrupted_snapshot(),
-    )
-    await _run(agent, "What's next?")
-
-    messages = model.requests[-1].messages
-    assert any(message.content == wake for message in messages) is (fold == "unseen")
-    leading, wake_or_summary, interrupted, next_prompt = messages
-    assert leading == system
-    assert is_compaction_summary(wake_or_summary) is (fold != "unseen")
-    assert interrupted.role == "assistant"
-    assert "turn failed before completion" in interrupted.get_content_string()
-    assert next_prompt.content == "What's next?"
-
-
-@pytest.mark.asyncio
-async def test_pre_reply_compaction_reads_stored_job_context(tmp_path: Path, summary_calls: SummaryCalls) -> None:
-    config, paths = _config(tmp_path)
-    blocker = "Blocked until the requester supplies the report."
-    storage = create_session_storage("test_agent", config, paths, execution_identity=None)
-    messages = [Message(role="user", content="Review"), _job_context(blocker), Message(role="assistant", content="OK.")]
-    completed = _completed_run("review", messages=messages)
-    stored = _session("session-1", runs=[completed], metadata=with_force_compaction(None))
-    seed_session(storage, stored)
-
-    await prepare_history_for_run_for_test(
-        agent_name="test_agent",
-        full_prompt="Continue",
-        session_id="session-1",
-        runtime_paths=paths,
-        config=config,
-        execution_identity=None,
-        storage=storage,
-    )
-
-    assert blocker in summary_calls.inputs[0]
 
 
 @pytest.mark.asyncio
@@ -2701,12 +2675,32 @@ async def test_compact_context_in_team_member_compacts_leader_in_team_scope(
     team.config.agents["writer"].tools = ["compact_context"]
     team.config.agents["checker"].tools = []
 
-    chunks = await team.stream()
+    notice = Message(
+        role="user",
+        content="Other threads changed.",
+        is_turn_context=True,
+        meta=MessageMeta(runtime_event="notice"),
+    )
+    handoff = Message(
+        role="user",
+        content="The build is blocked on a report.",
+        is_turn_context=True,
+        meta=MessageMeta(runtime_event="handoff"),
+    )
+    chunks = await team.stream(
+        message=BACKGROUND_JOBS_FOLLOW_UP_PROMPT,
+        prompt_meta=MessageMeta(runtime_event="wake"),
+        runtime_context_messages=(notice, handoff),
+        transient_enrichment_items=tuple(
+            EnrichmentItem(key=key, text=f"Plugin {key}", persist=False) for key in ("background_jobs", "room_activity")
+        ),
+    )
 
     assert chunks[-1].content.endswith("Leader finished.")
     assert len(summary_calls.inputs) == 1
     writer_requests = team.models["writer-model"].requests
     assert len(writer_requests) == 2
+    assert not any(is_consumable_runtime_event(message) for request in writer_requests for message in request.messages)
     assert not any(is_compaction_summary(message) for request in writer_requests for message in request.messages)
     assert any(
         message.role == "tool" and "before the next model request in this scope" in str(message.content)
@@ -2714,7 +2708,16 @@ async def test_compact_context_in_team_member_compacts_leader_in_team_scope(
     )
     leader_requests = team.models["default"].requests
     assert len(leader_requests) == 2
-    assert any(is_scope_summary(message) for message in leader_requests[1].messages)
+    assert any(message.meta.runtime_event == "wake" for message in leader_requests[0].messages)
+    assert not any(is_consumable_runtime_event(message) for message in leader_requests[1].messages)
+    assert is_scope_summary(leader_requests[1].messages[-1])
+    standing = leader_requests[1].messages[-2]
+    assert standing.is_turn_context
+    assert summary_follows(standing)
+    assert all(f"Plugin {key}" in standing.get_content_string() for key in ("background_jobs", "room_activity"))
+    assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT in summary_calls.inputs[0]
+    assert notice.get_content_string() not in summary_calls.inputs[0]
+    assert handoff.get_content_string() in summary_calls.inputs[0]
     assert len(summary_rows_of(team.storage, team.scope.key, session_id=SESSION_ID)) == 1
     assert not has_queued_force_compaction(team.storage, SESSION_ID)
 

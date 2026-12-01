@@ -53,11 +53,6 @@ def _media_list[T](decode: Callable[[Mapping[str, Any]], T], items: list[Mapping
     return [decode(item) for item in items]
 
 
-def is_ephemeral_turn_context(message: Message) -> bool:
-    """Return whether this turn context can fold into a summary once seen."""
-    return message.is_turn_context and message.meta.ephemeral_turn_context
-
-
 def is_parent_steering_message(message: Message) -> bool:
     """Return whether this input was sent by the parent of a delegated turn."""
     return message.meta.parent_steering
@@ -75,6 +70,24 @@ def is_queued_notice_message(message: Message) -> bool:
     # Handling: such a notice reads as a notice, as one marked ``True`` does; both replay alike, so no row is rewritten.
     # Coverage: tests/test_agent_turn_runtime.py::test_a_notice_an_earlier_release_stored_replays_as_it_is_stored
     return marker is True or marker == "persisted"
+
+
+def is_consumable_runtime_event(message: Message) -> bool:
+    """Return whether the runtime sent a one-shot event, rather than standing context or live queue state."""
+    return message.meta.runtime_event is not None or is_parent_steering_message(message)
+
+
+def is_standing_turn_context(message: Message) -> bool:
+    """Return whether the context should stay verbatim for the whole turn."""
+    return message.is_turn_context and not is_consumable_runtime_event(message)
+
+
+def included_in_summary_input(message: Message) -> bool:
+    """Return whether portable compaction should read this message."""
+    event = message.meta.runtime_event
+    return event in ("handoff", "wake") or (
+        not message.is_turn_context and event != "notice" and not is_queued_notice_message(message)
+    )
 
 
 MEDIA_FOLLOW_UP_TEXT = "The tool call above generated the attached media."
@@ -108,7 +121,7 @@ class Message:
     marks a copy replayed from a stored run (never stored again), and ``is_turn_context=True`` marks turn context
     MindRoom sent to the model rather than conversation, such as memory results and the approval receipt: a run stores
     it where it was sent, unless it stopped after a call, so a resume and later turns send it again unchanged, except
-    under a message limit. Readers of what was said omit it; text summaries omit it except for ephemeral job notices.
+    under a message limit, while text summaries and the readers of what was said leave it out.
     """
 
     role: Literal["system", "user", "assistant", "tool"]
@@ -401,11 +414,13 @@ __all__ = [
     "ModelProvenance",
     "ToolResultView",
     "Unset",
-    "is_ephemeral_turn_context",
+    "included_in_summary_input",
+    "is_consumable_runtime_event",
     "is_media_follow_up",
     "is_own_model_message",
     "is_parent_steering_message",
     "is_queued_notice_message",
+    "is_standing_turn_context",
     "media_items",
     "stable_serialize",
     "stored_tool_call",

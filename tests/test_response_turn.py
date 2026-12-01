@@ -1009,7 +1009,8 @@ async def test_a_second_cancel_waits_for_the_interrupted_record_store(monkeypatc
     assert stored == ["run-1"]
 
 
-def test_continuation_advances_and_resets_turn_state() -> None:
+@pytest.mark.parametrize("wake_folded", [False, True])
+def test_continuation_advances_and_resets_turn_state(wake_folded: bool) -> None:
     """A model-switch attempt is dropped, and the turn reruns with the continuation prompt."""
     recorder = _FakeTurnRecorder()
     prompts: list[str] = []
@@ -1026,6 +1027,7 @@ def test_continuation_advances_and_resets_turn_state() -> None:
         run.attempt = _FixedAttempt()
         prompts.append(continuation.active_prompt)
         if len(prompts) == 1:
+            run.record.record_folded_tool_calls((), prompt_folded=wake_folded)
             return CompletedAttempt(
                 attempt_run_id="run-1",
                 tool_executions=(_model_switch_execution("after-toolcall"),),
@@ -1047,7 +1049,9 @@ def test_continuation_advances_and_resets_turn_state() -> None:
     assert chunks == ["notice:final"]
     assert len(prompts) == 2
     assert prompts[0] == "original ask"
-    assert "MODEL SWITCH TOOL CALL COMPLETED" in prompts[1]
+    notice = "[SYSTEM NOTICE - MODEL SWITCH TOOL CALL COMPLETED]"
+    assert prompts[1].startswith(notice if wake_folded else f"original ask\n\n{notice}")
+    assert ("original ask" in prompts[1]) is not wake_folded
     assert live_at_start == [None, None]
     # The continuation dropped the spent attempt and carries its finished tools into the next one.
     assert prior_tools_at_start == [(), (first_trace,)]

@@ -72,9 +72,9 @@ def _switched_model(call: ReportedCall) -> str | None:
 
 def _model_switch_continuation_prompt(original_prompt: str, *, model_name: str) -> str:
     """Append the hidden instruction that resumes a stopped model-switch call."""
+    prefix = f"{original_prompt}\n\n" if original_prompt else ""
     return (
-        f"{original_prompt}\n\n"
-        "[SYSTEM NOTICE - MODEL SWITCH TOOL CALL COMPLETED]\n"
+        f"{prefix}[SYSTEM NOTICE - MODEL SWITCH TOOL CALL COMPLETED]\n"
         f"The previous model step switched this thread to `{model_name}` with timing `after-toolcall`. "
         f"Continue the same task with `{model_name}` now. Do not repeat the model switch."
     )

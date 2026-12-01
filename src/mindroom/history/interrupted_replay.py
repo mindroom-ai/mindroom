@@ -10,7 +10,14 @@ from typing import TYPE_CHECKING, Any
 from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY, MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.history.storage import run_folded_tool_call_ids
 from mindroom.history.summary_message import is_compaction_summary, mark_summary_follows, summary_follows
-from mindroom.llm.messages import Message, is_own_model_message, is_parent_steering_message, is_queued_notice_message
+from mindroom.llm.messages import (
+    Message,
+    is_consumable_runtime_event,
+    is_media_follow_up,
+    is_own_model_message,
+    is_queued_notice_message,
+    is_standing_turn_context,
+)
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.redaction import redact_sensitive_text
@@ -53,6 +60,7 @@ class TurnInput:
     context: tuple[Message, ...] = ()
     summary: tuple[Message, ...] = ()
     scope_summary_follows: bool = False
+    prompt_folded: bool = False
 
 
 NO_TURN_INPUT = TurnInput()
@@ -61,26 +69,31 @@ NO_TURN_INPUT = TurnInput()
 def stored_turn_input(messages: Sequence[Message]) -> TurnInput:
     """Return the turn input a run's stored ``messages`` hold around its prompt.
 
-    They start with it, after the system messages: the context, the prompt, then the run's own fold summary when a fold
-    made one. The run's turn context (``is_turn_context=True``), a queued-message notice, or the model's first
-    answer follows.
+    Standing context can sit before a run-local summary but is not part of the reconstructed conversation.
+    If the run has messages but no remaining prompt, do not rebuild its consumed runtime wake.
     """
-    turn_input = list(takewhile(_is_turn_input, (message for message in messages if message.role != "system")))
-    before_summary = [message for message in turn_input if not is_compaction_summary(message)]
+    non_system = [message for message in messages if message.role != "system" and not message.from_history]
+    turn_input = list(takewhile(_is_turn_input, non_system))
+    before_summary = [
+        message
+        for message in turn_input
+        if not is_compaction_summary(message) and not is_standing_turn_context(message)
+    ]
     return TurnInput(
         context=tuple(before_summary[:-1]),
         summary=tuple(message for message in turn_input if is_compaction_summary(message)),
         scope_summary_follows=bool(before_summary) and summary_follows(before_summary[-1]),
+        prompt_folded=bool(non_system) and not before_summary,
     )
 
 
 def _is_turn_input(message: Message) -> bool:
     """Return whether a stored message, read in order after the run's system messages, still belongs to its input."""
     if (
-        message.is_turn_context
-        or is_own_model_message(message)
+        is_own_model_message(message)
         or is_queued_notice_message(message)
-        or is_parent_steering_message(message)
+        or (is_consumable_runtime_event(message) and message.meta.runtime_event != "wake")
+        or is_media_follow_up(message)
     ):
         return False
     # LEGACY_COMPAT: Paused rows whose model answers name no model.
@@ -298,7 +311,7 @@ def _build_interrupted_replay_run(
     """
     content = _render_interrupted_replay_content(snapshot)
     messages = list(snapshot.turn_input.context)
-    if snapshot.user_message:
+    if snapshot.user_message and not snapshot.turn_input.prompt_folded:
         requester_id = snapshot.run_metadata.get("requester_id")
         source_event_id = snapshot.run_metadata.get(MATRIX_EVENT_ID_METADATA_KEY)
         user_content = snapshot.user_message

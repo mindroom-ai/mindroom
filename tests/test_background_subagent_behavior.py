@@ -1449,12 +1449,10 @@ async def test_the_turn_that_started_a_continued_subagent_is_told_it_continues(
             assert await conversation.runtime.ended_jobs(_KEY) == ()
             context = _delegate_runtime_context(conversation.config, conversation.paths, execution_identity=_IDENTITY)
             with tool_runtime_context(replace(context, membership_turn_id="$turn1")), job_notice_context(JobNotices()):
-                notice = await turn_start_job_context_message()
-            assert notice is not None
-            assert (
-                f"`{job.job_id}` (code subagent) running\n{BACKGROUND_JOBS_CONTINUED_NOTICE}"
-                in notice.get_content_string()
-            )
+                note = await turn_start_job_context_message()
+            assert note is not None
+            assert note.meta.runtime_event == "handoff"
+            assert f"`{job.job_id}` (code subagent) running\n{BACKGROUND_JOBS_CONTINUED_NOTICE}" in str(note.content)
             with tool_runtime_context(replace(context, membership_turn_id="$turn2")), job_notice_context(JobNotices()):
                 assert await turn_start_job_context_message() is None
             # A job whose requester's access is unresolved or gone is named to nobody.
@@ -1498,9 +1496,9 @@ async def test_a_job_that_ends_while_the_turn_note_is_read_is_still_named(
         monkeypatch.setattr(runtime, "ended_jobs", ended_then_the_job_ends)
         context = _delegate_runtime_context(conversation.config, conversation.paths, execution_identity=_IDENTITY)
         with tool_runtime_context(replace(context, membership_turn_id="$turn1")), job_notice_context(JobNotices()):
-            notice = await turn_start_job_context_message()
-        assert notice is not None
-        assert f"\n`{job_id}` (code subagent) " in notice.get_content_string()
+            note = await turn_start_job_context_message()
+        assert note is not None
+        assert f"`{job_id}` (code subagent) " in str(note.content)
     finally:
         finish.set()
         await conversation.close()

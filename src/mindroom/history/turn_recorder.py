@@ -26,8 +26,8 @@ type _TurnOutcome = Literal["pending", "completed", "skipped", "suspended", "int
 class TurnRecorder:
     """What one top-level turn was asked, how it ended, and what an interruption keeps of it.
 
-    Only the turn driver writes it, besides mid-turn compaction, which notes a folded wake prompt and calls, and a voice
-    call, which seeds the transcript it answers; callers read it once the turn ended.
+    Only the turn driver writes it, besides the run's mid-turn compaction, which notes the calls a fold summarized, and
+    a voice call, which seeds the transcript it answers; callers read it once the turn ended.
     """
 
     user_message: str = ""
@@ -42,9 +42,9 @@ class TurnRecorder:
     # Tool calls a mid-turn compaction folded into its summary; an interrupted record leaves these calls out. The stored
     # folds name the attempt that made them, so only this set knows the folds of the turn's earlier attempts.
     folded_tool_call_ids: set[str] = field(default_factory=set)
-    prompt_folded: bool = False
     # The input around the prompt that an interrupted turn's run stores, which its record keeps.
     turn_input: TurnInput = NO_TURN_INPUT
+    prompt_folded: bool = False
 
     telemetry: TurnTelemetry | None = field(default=None, repr=False)
 
@@ -55,9 +55,9 @@ class TurnRecorder:
         self.run_metadata = dict(run_metadata)
 
     def record_folded_tool_calls(self, tool_call_ids: Iterable[str], *, prompt_folded: bool = False) -> None:
-        """Keep a wake prompt and tool calls already folded into a summary out of interrupted replay."""
+        """Remember which calls and wake prompt compaction already summarized for interrupted replay."""
         self.folded_tool_call_ids.update(tool_call_ids)
-        self.prompt_folded = self.prompt_folded or prompt_folded
+        self.prompt_folded |= prompt_folded
 
     def record_completed(
         self,

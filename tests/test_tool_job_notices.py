@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Never
 
 import pytest
 
@@ -12,8 +12,6 @@ from mindroom import ai
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.history.turn_recorder import TurnRecorder
-from mindroom.hooks import EnrichmentItem, render_enrichment_block, render_transient_context
-from mindroom.llm.messages import is_ephemeral_turn_context
 from mindroom.prompts import BACKGROUND_JOBS_ENDED_NOTICE
 from mindroom.response_turn import TurnContinuationRunState
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -31,18 +29,15 @@ from mindroom.tool_jobs.notices import (
 from mindroom.tool_jobs.runtime import BackgroundOutcome, register_background_runtime
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_callable
-from tests.conftest import install_model_providers, make_turn_context
+from tests.conftest import make_turn_context
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
-from tests.fakes.scripted_model import ScriptedModel, ScriptStep, answer, calls, estimate_only_model, tool_call
-from tests.identity_helpers import persist_entity_accounts
-from tests.test_background_delegation import _prepared_child
+from tests.fakes.scripted_model import ScriptedModel, ScriptStep, answer, calls, tool_call
 from tests.tool_job_helpers import (
     always_owned,
     job_actor,
     job_tool,
     lookup,
     run_job_turn,
-    start_delegation_job,
     start_job,
     tool_job_runtime,
     wait_for_status,
@@ -55,6 +50,7 @@ if TYPE_CHECKING:
     from mindroom.agent_modes import AgentMode
     from mindroom.llm.messages import Message
     from mindroom.llm.runs import RunRecord
+    from mindroom.response_turn import ResponseTurnContext
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_jobs.runtime import ToolJobRuntime
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -403,58 +399,48 @@ async def test_every_attempt_of_a_reply_opens_with_the_same_note(tmp_path: Path)
 
         with tool_runtime_context(conversation.context):
             first, retry = await blocking()
-            # Another reply is told again: only collecting the job acknowledges it.
-            streamed_first, streamed_retry = [message async for message in streaming()]
+            streamed = [items async for items in streaming()]
         assert first is not None
-        assert "`finished`" in first.get_content_string()
-        for message in (retry, streamed_first, streamed_retry):
-            assert message is not None
-            assert message.content == first.content
+        assert first.is_turn_context
+        assert first.meta.runtime_event == "handoff"
+        assert 'key="background_jobs"' in str(first.content)
+        assert "`finished`" in str(first.content)
+        # Another reply is told again: only collecting the job acknowledges it.
+        assert [note.content for note in [retry, *streamed] if note is not None] == [first.content] * 3
     finally:
         await conversation.runtime.shutdown()
 
 
+class _PreparationStoppedError(Exception):
+    """Stops a reply's preparation once the test has seen what it was given."""
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("agent_mode", "blocker"),
-    [("standard", None), ("standard", "Waiting for the reviewer's approval."), ("minimal", None)],
-    ids=["ended-job", "parent-update", "minimal"],
-)
+@pytest.mark.parametrize("agent_mode", ["standard", "minimal"])
 async def test_only_a_standard_reply_opens_with_the_job_note(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     agent_mode: AgentMode,
-    blocker: str | None,
 ) -> None:
     """A minimal-mode reply cannot collect jobs, so it leaves them to the agent's next standard reply."""
     conversation = await _conversation(tmp_path)
-    install_model_providers(monkeypatch, {"default": estimate_only_model()})
-    config, paths = conversation.context.config, conversation.context.runtime_paths
-    config.agents["leader"].memory_backend = "none"
-    persist_entity_accounts(config, paths)
-    item = EnrichmentItem("background_jobs", "Plugin's standing hint", persist=False, minimal_required=True)
-    turn = make_turn_context("leader", transient_enrichment_items=(item,))
+    seen: list[tuple[Message, ...]] = []
+
+    async def prepare(turn: ResponseTurnContext, **_kwargs: object) -> Never:
+        seen.append(turn.runtime_context_messages)
+        raise _PreparationStoppedError
+
+    monkeypatch.setattr(ai, "_prepare_agent_and_prompt", prepare)
     try:
-        with tool_runtime_context(conversation.context), job_notice_context(JobNotices()):
-            assert await turn_start_job_context_message() is None
-        if blocker is None:
-            await conversation.start("job_a")
-            await conversation.end("job_a")
-        else:
-            _, owner, child = _prepared_child(paths)
-            runtime = conversation.runtime
-            parked: asyncio.Future[BackgroundOutcome] = asyncio.Future()
-            job = await start_delegation_job(runtime, child, owner=owner, operation=lambda: parked)
-            await runtime.record_parent_update(
-                job.job_id,
-                delegation_id=child.delegation_id,
-                message=blocker,
-                attachment_ids=(),
-                kind="blocker",
-            )
-        with tool_runtime_context(conversation.context), job_notice_context(JobNotices()):
-            run = await ai._prepare_agent_run_context(
-                replace(turn, agent_mode=agent_mode),
+        await conversation.start("job_a")
+        await conversation.end("job_a")
+        with (
+            tool_runtime_context(conversation.context),
+            job_notice_context(JobNotices()),
+            pytest.raises(_PreparationStoppedError),
+        ):
+            await ai._prepare_agent_run_context(
+                replace(make_turn_context("leader"), agent_mode=agent_mode),
                 TurnContinuationRunState.initial(
                     prompt="hello",
                     model_prompt=None,
@@ -465,26 +451,11 @@ async def test_only_a_standard_reply_opens_with_the_job_note(
                     continuation_model_prompt_tail="",
                 ),
                 session_id=conversation.context.session_id,
-                runtime_paths=paths,
-                config=config,
+                runtime_paths=conversation.context.runtime_paths,
+                config=conversation.context.config,
                 scope_context=None,
                 turn_recorder=TurnRecorder(),
             )
-            retained, *notices = run.prepared_run.turn.transient
-            assert retained.is_turn_context
-            assert not is_ephemeral_turn_context(retained)
-            assert retained.content == render_transient_context((render_enrichment_block([item]),))
-            assert len(notices) == int(agent_mode == "standard")
-            if notices:
-                [notice] = notices
-                assert is_ephemeral_turn_context(notice)
-                assert '<item key="background_jobs" cache_policy="volatile">' in notice.get_content_string()
-                assert (blocker or "`job_a` (tool_job_a) completed") in notice.get_content_string()
-                retry = await turn_start_job_context_message()
-                assert retry is not None
-                assert retry.content == notice.content
-        if blocker is not None:
-            with tool_runtime_context(conversation.context), job_notice_context(JobNotices()):
-                assert await turn_start_job_context_message() is None  # The previous reply acknowledged it.
+        assert [msg.meta.runtime_event for msg in seen[0]] == (["handoff"] if agent_mode == "standard" else [])
     finally:
         await conversation.runtime.shutdown()

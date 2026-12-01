@@ -54,6 +54,7 @@ from mindroom.history.run_checkpoint import recover_stopped_run
 from mindroom.history.session_context import load_scrubbed_scope_session
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.messages import EMPTY_META, MessageMeta
 from mindroom.llm.request_context import bind_llm_request_log_context
 from mindroom.llm.runs import RunRequirement, RunStatus, ToolExecution
 from mindroom.logging_config import get_logger
@@ -79,6 +80,7 @@ if TYPE_CHECKING:
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.knowledge.search import AgentKnowledge
     from mindroom.llm.events import ReportedCall
+    from mindroom.llm.messages import Message
     from mindroom.llm.request_context import RequestAttribution
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import RunMetrics
@@ -357,6 +359,7 @@ class ResponseTurnContext:
     active_model_name: str | None = None
     active_event_ids: frozenset[str] = frozenset()
     transient_enrichment_items: tuple[EnrichmentItem, ...] = ()
+    runtime_context_messages: tuple[Message, ...] = ()
     system_enrichment_items: tuple[EnrichmentItem, ...] = ()
     allow_no_report_response: bool = False
     background_tool_jobs: bool = False
@@ -386,6 +389,7 @@ class ResponseTurnContext:
     # The current message: what the requester wrote, and the model-facing prompt around it when it differs.
     prompt: str = ""
     model_prompt: str | None = None
+    prompt_meta: MessageMeta = EMPTY_META
     current_timestamp_ms: float | None = None
     # Whether the current prompt already carries trusted message tags.
     current_prompt_is_structured: bool = False
@@ -1142,7 +1146,7 @@ def _settle_completed_attempt(
         )
     decision = continuation_decision_from_tools(
         (*stopped_calls(resolution.tool_executions), *resolution.control_calls),
-        original_prompt=continuation.original_prompt,
+        original_prompt="" if run.record.prompt_folded else continuation.original_prompt,
         continuation_count=continuation_count,
     )
     if decision.continuation is not None:

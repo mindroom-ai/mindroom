@@ -5810,6 +5810,7 @@ depends_on = [
     "mindroom.run_telemetry",
     "mindroom.turn_plan",
     "mindroom.reply_turn.workflow",
+    "mindroom.llm",
 ]
 
 [[modules]]
@@ -7673,7 +7674,9 @@ path = "mindroom.room_activity.note"
 depends_on = [
     "mindroom.config.resolution",
     "mindroom.constants",
-    "mindroom.hooks",
+    "mindroom.hooks.enrichment",
+    "mindroom.hooks.types",
+    "mindroom.llm",
     "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.conversation_reads",
     "mindroom.thread_summary.state",

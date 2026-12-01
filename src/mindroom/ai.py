@@ -44,7 +44,11 @@ from mindroom.delegation.lifecycle import (
 )
 from mindroom.delegation.state import DelegationExecutor, child_execution_identity
 from mindroom.error_handling import empty_response_error_info, log_reply_error, model_error_labels
-from mindroom.execution_preparation import prepare_agent_execution_context, render_prepared_messages_text
+from mindroom.execution_preparation import (
+    prepare_agent_execution_context,
+    render_prepared_messages_text,
+    transient_turn_messages,
+)
 from mindroom.failure_text import failure_text
 from mindroom.history.interrupted_replay import TurnInput, stored_turn_input
 from mindroom.history.mid_turn_compaction import without_run_usage
@@ -62,7 +66,7 @@ from mindroom.hooks import (
 )
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import ReasoningDelta, RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import EMPTY_META, Message
 from mindroom.llm.prompt_cache import PromptCachePolicy
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -924,7 +928,6 @@ async def _prepare_agent_and_prompt(
     config: Config,
     scope_context: ScopeSessionContext | None,
     current_event_id: str | None,
-    turn_start_job_message: Message | None = None,
     on_model_resolved: Callable[[str], None] | None = None,
 ) -> _PreparedAgentRun:
     """Prepare the agent build, this turn's system messages (stable, then turn), and its request input.
@@ -1055,12 +1058,7 @@ async def _prepare_agent_and_prompt(
         build=presented_build(build) if build.surface.mode == "minimal" else build,
         system_messages=system_messages,
         prompt=current_turn_prompt,
-        transient_context_messages=(
-            (Message(role="user", content=transient_turn_context, is_turn_context=True),)
-            if transient_turn_context
-            else ()
-        )
-        + ((turn_start_job_message,) if turn_start_job_message is not None else ()),
+        transient_context_messages=transient_turn_messages(ctx, transient_turn_context),
         thread_history=ctx.thread_history,
         runtime_paths=runtime_paths,
         config=config,
@@ -1138,6 +1136,7 @@ async def _prepare_agent_run_context(
     ctx = replace(
         ctx,
         prompt=continuation.active_prompt,
+        prompt_meta=EMPTY_META if turn_recorder.prompt_folded else ctx.prompt_meta,
         model_prompt=continuation.active_model_prompt,
         current_timestamp_ms=continuation.active_current_timestamp_ms,
         current_prompt_is_structured=continuation.active_current_prompt_is_structured,
@@ -1147,16 +1146,18 @@ async def _prepare_agent_run_context(
     if pipeline_timing is not None:
         pipeline_timing.mark("ai_prepare_start", overwrite=True)
     # Only a top-level standard reply can collect jobs, so only it hears which ended.
-    turn_start_job_message = (
-        await turn_start_job_context_message() if ctx.delegation_depth == 0 and ctx.agent_mode != "minimal" else None
-    )
+    if (
+        ctx.delegation_depth == 0
+        and ctx.agent_mode != "minimal"
+        and (job_message := await turn_start_job_context_message()) is not None
+    ):
+        ctx = replace(ctx, runtime_context_messages=(*ctx.runtime_context_messages, job_message))
     prepared_run = await _prepare_agent_and_prompt(
         ctx,
         runtime_paths=runtime_paths,
         config=config,
         scope_context=scope_context,
         current_event_id=continuation.active_current_event_id,
-        turn_start_job_message=turn_start_job_message,
         on_model_resolved=on_model_resolved,
     )
     if pipeline_timing is not None:
