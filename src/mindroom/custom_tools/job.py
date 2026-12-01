@@ -28,7 +28,6 @@ from mindroom.tool_system.output_files import (
     active_tool_output_file_request,
     finalize_tool_output_file,
     saved_output_envelope,
-    skips_explicit_output_redirect,
 )
 from mindroom.tool_system.runtime_context import current_execution_identity
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
@@ -70,8 +69,7 @@ async def _finish_staged_result(staging: StagedConsumptions, result: object) -> 
         return result
     finalized = finalize_tool_output_file(output_request, result)
     saved = finalized.saved_output if isinstance(finalized, ToolOutcome) else saved_output_envelope(finalized)
-    redirected_explicit = output_request.path is not None and not skips_explicit_output_redirect(result)
-    output_errored = (redirected_explicit or finalized is not result) and saved is None
+    output_errored = finalized is not result and saved is None
     await (staging.release() if output_errored else staging.commit())
     return ToolOutputFileHandled(finalized)
 
