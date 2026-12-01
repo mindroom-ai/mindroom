@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock
@@ -28,6 +29,8 @@ from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.plugin_api import (
     EVENT_APPROVAL_DECIDED,
     EVENT_APPROVAL_REQUESTED,
+    EVENT_BOT_READY,
+    AgentLifecycleContext,
     ApprovalDecidedContext,
     ApprovalOutcome,
     ApprovalRequestedContext,
@@ -45,7 +48,14 @@ from mindroom.tool_system.invocation import ToolCall
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.access_schema_support import joined_members_response
 from tests.bot_helpers import _hook_plugin
-from tests.conftest import bind_runtime_paths, handle_card_response_for_test, test_runtime_paths
+from tests.conftest import (
+    SETTLE_TIMEOUT_SECONDS,
+    bind_runtime_paths,
+    handle_card_response_for_test,
+    install_bots,
+    test_runtime_paths,
+)
+from tests.test_orchestrator_runtime import _matrix_free_startup, _startable_bot
 from tests.test_scheduled_tool_approval import _schedule
 from tests.test_tool_approval_grants import _JOB_DECISION_WAIT_SECONDS, _approve, _card, _job_call, _manager, _stop
 from tests.test_tool_approval_grants import _posted_job_card as _wait_for_job_card
@@ -735,6 +745,83 @@ async def test_approval_dispatch_continues_after_a_binding_failure(approval_runt
         assert [ctx.approval.approval_id for ctx in heard.requested()] == ["card-second"]
 
 
+async def _assert_approval_decisions_unbound() -> None:
+    with pytest.raises(RuntimeError, match="until MindRoom has started"):
+        await decide_tool_approval("unknown", acting_user_id=_REQUESTER, approve=True)
+
+
+async def test_orchestrator_binds_approval_decisions_at_startup_publication(
+    journal_store: EventJournalStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Decision access starts after config publication, not while transport, bots, and jobs are starting."""
+    config = _config(tmp_path)
+    config.memory.backend = "none"
+    orchestrator = _MultiAgentOrchestrator(
+        runtime_paths=test_runtime_paths(tmp_path),
+        config=config,
+        api_enabled=False,
+    )
+    monkeypatch.setattr(orchestrator, "event_journal_store", lambda: journal_store)
+    phases: list[str] = []
+
+    async def check_starting(phase: str) -> None:
+        assert orchestrator._approval_hook_events._signals is journal_store.approval_signals
+        await _assert_approval_decisions_unbound()
+        phases.append(phase)
+
+    async def initialize() -> None:
+        orchestrator._configure_approval_store_transport()
+        await check_starting("transport")
+        bot = _startable_bot("code", start=AsyncMock(side_effect=partial(check_starting, "bot start")))
+        bot.client = None
+        install_bots(orchestrator, {"code": bot})
+
+    publish = orchestrator.config_reload.startup_published
+
+    def publish_unbound(config: Config) -> None:
+        assert plugin_decisions._RUNTIME is None
+        publish(config)
+        phases.append("config published")
+
+    def check_ready() -> None:
+        assert orchestrator.config_reload.fully_applied_config is orchestrator.config
+        assert plugin_decisions._RUNTIME is orchestrator
+        phases.append("runtime ready")
+
+    @hook(EVENT_BOT_READY, scope="service")
+    async def on_ready(_ctx: AgentLifecycleContext) -> None:
+        try:
+            assert orchestrator._runtime_ready_event.is_set()
+            result = await decide_tool_approval("unknown", acting_user_id=_REQUESTER, approve=True)
+            assert result == ToolApprovalDecisionResult("not_found")
+            phases.append("bot:ready")
+        finally:
+            assert orchestrator._runtime_shutdown_event is not None
+            orchestrator._runtime_shutdown_event.set()
+
+    monkeypatch.setattr(orchestrator, "initialize", initialize)
+    monkeypatch.setattr(orchestrator.config_reload, "startup_published", publish_unbound)
+    monkeypatch.setattr(orchestrator_module, "set_runtime_ready", check_ready)
+    monkeypatch.setattr(
+        orchestrator._tool_job_runtime,
+        "sync",
+        AsyncMock(side_effect=partial(check_starting, "tool-job sync")),
+    )
+    orchestrator.hook_registry_state.registry = HookRegistry.from_plugins(
+        [_hook_plugin("approvals-plugin", [on_ready])],
+    )
+    bind_tool_approval_decisions(None)
+    with _matrix_free_startup(orchestrator):
+        try:
+            await asyncio.wait_for(orchestrator._start_runtime(), timeout=SETTLE_TIMEOUT_SECONDS)
+        finally:
+            await orchestrator.stop()
+
+    assert phases == ["transport", "bot start", "tool-job sync", "config published", "runtime ready", "bot:ready"]
+
+
 async def test_orchestrator_stops_approval_decisions_and_hooks_before_tearing_down_work(
     journal_store: EventJournalStore,
     tmp_path: Path,
@@ -751,9 +838,9 @@ async def test_orchestrator_stops_approval_decisions_and_hooks_before_tearing_do
     events = orchestrator._approval_hook_events
 
     async def check_approvals() -> None:
+        assert events._closed
         assert events._signals is None
-        with pytest.raises(RuntimeError, match="until MindRoom has started"):
-            await decide_tool_approval("unknown", acting_user_id=_REQUESTER, approve=True)
+        await _assert_approval_decisions_unbound()
 
     completed_checks = 0
 
@@ -773,9 +860,9 @@ async def test_orchestrator_stops_approval_decisions_and_hooks_before_tearing_do
         "shutdown_approval_runtime",
         AsyncMock(side_effect=RuntimeError("stop boundary")),
     )
-    bind_tool_approval_decisions(None)
     try:
         orchestrator._configure_approval_store_transport()
+        bind_tool_approval_decisions(orchestrator)
         assert events._signals is journal_store.approval_signals
         assert await decide_tool_approval("unknown", acting_user_id=_REQUESTER, approve=True) == (
             ToolApprovalDecisionResult("not_found")

@@ -778,7 +778,6 @@ class _MultiAgentOrchestrator:
         )
         if not self._stopping:
             self._approval_hook_events.follow(cards.approvals.signals)
-            bind_tool_approval_decisions(self)
 
     def _running_bots_for_entities(self, entity_names: Iterable[str]) -> list[AgentBot]:
         """Return running bots for the given entity names."""
@@ -1188,7 +1187,7 @@ class _MultiAgentOrchestrator:
             now_ns=time.time_ns(),
         )
 
-    async def _start_runtime(self) -> None:
+    async def _start_runtime(self) -> None:  # noqa: PLR0915 - one ordered startup sequence
         """Run the startup sequence before handing off to the sync loops."""
         self._stopping = False
         runtime_shutdown_event = self._reset_runtime_shutdown_event()
@@ -1263,6 +1262,8 @@ class _MultiAgentOrchestrator:
                 if runtime_shutdown_event.is_set():
                     return
                 self.config_reload.startup_published(config)
+                if not self._stopping:
+                    bind_tool_approval_decisions(self)
                 maintenance_bots = self._running_bots_for_entities(self.agent_bots)
                 self._startup_maintenance.start(
                     maintenance_bots,
