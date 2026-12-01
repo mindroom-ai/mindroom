@@ -15,7 +15,12 @@ from mindroom.llm.request_context import with_request_headers
 from mindroom.native_compaction import native_compaction_route
 from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, finished_turn
 from mindroom.providers.extra_kwargs import sdk_request_body, settings_params
-from mindroom.providers.openai.adapter_common import SDKClients, request_settings, with_large_fields_untyped
+from mindroom.providers.openai.adapter_common import (
+    SDKClients,
+    request_settings,
+    uses_openai_local_tokenizer,
+    with_large_fields_untyped,
+)
 from mindroom.providers.openai.chat_wire import SDK_OPTION_KEYS
 from mindroom.providers.openai.errors import provider_error, rejected_media, sdk_failures
 from mindroom.providers.openai.replay_estimate import (
@@ -107,11 +112,6 @@ class ResponsesAdapter:
     @property
     def token_counter(self) -> TokenCounter:
         """OpenAI's own endpoint and Codex serve OpenAI's models, which tiktoken counts; a proxy may serve any model."""
-        # The builder imports this adapter.
-        from mindroom.providers.openai.build import (  # noqa: PLC0415
-            uses_openai_local_tokenizer,
-        )
-
         return counter_for_model(
             self.identity,
             local_encoder=uses_openai_local_tokenizer(

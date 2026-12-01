@@ -39,7 +39,7 @@ from mindroom.providers.extra_kwargs import settings_from_extra_kwargs, settings
 from mindroom.providers.identity import model_identity
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.names import provider_route
-from mindroom.providers.openai.adapter_common import SDKClients
+from mindroom.providers.openai.adapter_common import SDKClients, uses_openai_local_tokenizer
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.chat_wire import ChatWire, deepseek_request_thinks
 from mindroom.providers.openai.codex_auth import CODEX_BASE_URL, CodexAuthError, borrow_codex_key
@@ -280,19 +280,6 @@ def _route_base_url(
     if route_key == "cerebras":
         return f"{(configured or CEREBRAS_HOST_DEFAULT).rstrip('/')}/v1"
     return configured or route.base_url or ""
-
-
-def uses_openai_local_tokenizer(
-    route: str,
-    model_id: str,
-    endpoint: str | None | Callable[[], str],
-    *,
-    chat: bool,
-) -> bool:
-    """Check whether the route serves OpenAI tokenization, resolving its endpoint only if needed."""
-    if route in {"azure", "codex"} or (chat and route == "openrouter" and model_id.startswith("openai/")):
-        return True
-    return (endpoint() if callable(endpoint) else endpoint) == OPENAI_BASE_URL_DEFAULT
 
 
 def configured_openai_local_tokenizer(model: ModelConfig, model_id: str, runtime_paths: RuntimePaths) -> bool:
