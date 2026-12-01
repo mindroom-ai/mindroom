@@ -1013,15 +1013,17 @@ def test_doctor_does_not_probe_unbound_anthropic_keys_under_policy(
     assert ("no permitted destination" in capsys.readouterr().out) == (probes == 0)
 
 
-def test_doctor_does_not_probe_an_anthropic_gateway_key_with_bearer_header_and_no_policy(
+@pytest.mark.parametrize("headers", ["Authorization: Bearer gw-token", "X-Api-Key: custom-key"])
+def test_doctor_does_not_probe_an_anthropic_gateway_key_with_custom_headers_and_no_policy(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    headers: str,
 ) -> None:
-    """The gateway receives both headers; its key must not go to the public Anthropic API."""
+    """The gateway may receive or replace the shared key; the public API must not receive it."""
     paths = _runtime_with_env(
         tmp_path,
         {"ANTHROPIC_API_KEY": "gateway-key"},
-        {"ANTHROPIC_CUSTOM_HEADERS": "Authorization: Bearer gw-token"},
+        {"ANTHROPIC_CUSTOM_HEADERS": headers},
     )
     sent = _record_key_checks(monkeypatch)
     config = Config(

@@ -55,6 +55,7 @@ from mindroom.api import config_lifecycle, main
 from mindroom.api import knowledge as knowledge_api
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, AgentPrivateKnowledgeConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeGitConfig
 from mindroom.config.main import Config
 from mindroom.config.resolution import memory_search
@@ -648,6 +649,7 @@ async def test_file_memory_knowledge_is_cross_agent_isolated(tmp_path: Path) -> 
 def _published_result_index(
     base_id: str,
     *,
+    config: Config,
     runtime_paths: RuntimePaths,
     **_kwargs: object,
 ) -> knowledge_registry.PublishedIndexResolution:
@@ -675,7 +677,12 @@ def _published_result_index(
             knowledge_path=str(storage),
             indexing_settings=settings,
         ),
-        reader=PublishedIndexReader(path=storage, embedder=_FakeEmbedder(), settings=settings),
+        reader=PublishedIndexReader(
+            path=storage,
+            embedder=_FakeEmbedder(),
+            settings=settings,
+            memory_config=config.memory,
+        ),
         publication=publication,
         status=RefreshStatus(),
         availability=KnowledgeAvailability.READY,
@@ -690,24 +697,27 @@ async def test_retained_knowledge_search_rechecks_live_embedder_policy(
     change: str,
 ) -> None:
     """A retained search tool cannot send a query to an embedder the current config no longer allows."""
-    paths = test_runtime_paths(tmp_path)
-    config = Config.model_validate(
-        {
-            "agents": {"agent": {"display_name": "Agent", "knowledge_bases": ["docs"]}},
-            "knowledge_bases": {"docs": {"path": str(tmp_path / "docs")}},
-            "ai_policy": {"default": ["trusted"]},
-            "memory": {"embedder": {"tags": ["trusted"]}},
-        },
-    )
-    published = _published_result_index("docs", runtime_paths=paths)
-    assert published.reader is not None
-    embed = AsyncMock(wraps=published.reader.embedder.aembed)
-    monkeypatch.setattr(published.reader.embedder, "aembed", embed)
-    monkeypatch.setattr(knowledge_utils, "get_published_index", lambda *_a, **_kw: published)
-    knowledge = resolve_agent_knowledge_access("agent", config, paths).knowledge
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "notes.md").write_text("Published notes about the project.", encoding="utf-8")
+    config = _config(tmp_path, bases={"docs": docs}, agent_bases=["docs"], memory={"embedder": {"tags": ["trusted"]}})
+    config.ai_policy = AIPolicyConfig(default=["trusted"])
+    paths = runtime_paths_for(config)
+    await refresh_knowledge_binding("docs", config=config, runtime_paths=paths)
+    expected_reader = get_published_index("docs", config=config, runtime_paths=paths).reader
+    assert expected_reader is not None
+    embed = AsyncMock(wraps=expected_reader.embedder.aembed)
+    monkeypatch.setattr(expected_reader.embedder, "aembed", embed)
+    knowledge = resolve_agent_knowledge_access("helper", config, paths).knowledge
+    resolved_again = resolve_agent_knowledge_access("helper", config, paths).knowledge
     assert knowledge is not None
+    assert resolved_again is not None
+    assert knowledge.sources[0].index is resolved_again.sources[0].index is expected_reader
+    assert knowledge_utils.knowledge_runtime_identity(knowledge) == knowledge_utils.knowledge_runtime_identity(
+        resolved_again,
+    )
     search = knowledge.search_function(memory_search_available=False)
-    assert "result from docs" in str(await call_entrypoint(search, query="docs"))
+    assert "Published notes about the project." in str(await call_entrypoint(search, query="notes"))
     embed.assert_awaited_once()
     embed.reset_mock()
 

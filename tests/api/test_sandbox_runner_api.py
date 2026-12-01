@@ -1989,6 +1989,20 @@ def test_subprocess_config_projection_keeps_effective_policy_and_omits_agents() 
     }
 
 
+@pytest.mark.parametrize("tool_name", ["openai", "groq", "agentql"])
+def test_subprocess_config_projection_keeps_ai_policy_for_builtin_tools(tool_name: str) -> None:
+    """An AI-service toolkit's subprocess receives the same outbound policy as the runner."""
+    config = Config.model_validate(
+        {"ai_policy": {"default": ["trusted"], "purposes": {"ai_tool": []}, "tool_tags": {tool_name: ["trusted"]}}},
+    )
+
+    payload = yaml_io.safe_load(sandbox_runner_module._subprocess_config_yaml(config, tool_name))
+
+    assert config.ai_policy is not None
+    assert payload["ai_policy"] == config.ai_policy.model_dump()
+    assert Config.model_validate(payload).ai_policy == config.ai_policy
+
+
 def test_subprocess_config_projection_keeps_agent_file_access() -> None:
     """Worker subprocesses must resolve the routing agent's file_access, not fall back to workspace."""
     config = Config.model_validate(

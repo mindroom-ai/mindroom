@@ -12198,8 +12198,10 @@ depends_on = []
 [[modules]]
 path = "mindroom.knowledge.index_reader"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.knowledge.collection_lifetime",
     "mindroom.knowledge.vector_store",
+    "mindroom.tool_system.runtime_context",
 ]
 
 [[modules]]

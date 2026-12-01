@@ -1788,10 +1788,12 @@ def _shell_subprocess_dispatch_context(
 def _subprocess_config_yaml(config: Config, tool_name: str) -> str:
     """Serialize the validated config needed by one subprocess tool call."""
     builtin_metadata = builtin_tool_registry().get(tool_name)
-    include: dict[str, IncEx] | None = None
+    include: dict[str, IncEx | bool] | None = None
     if builtin_metadata is not None and ToolManagedInitArg.RUNTIME_CONFIG not in builtin_metadata.managed_init_args:
         default_fields = {"worker_grantable_credentials", "tool_output_auto_save_threshold_bytes"}
         include = {"defaults": default_fields}
+        if config.ai_policy is not None:
+            include["ai_policy"] = True
         if ToolManagedInitArg.FILE_ACCESS in builtin_metadata.managed_init_args:
             # The injected file_access resolves the routing agent through config.resolution.file_access().
             default_fields.add("file_access")

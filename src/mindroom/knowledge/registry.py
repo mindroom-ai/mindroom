@@ -292,6 +292,7 @@ def _build_published_index_reader(
         path=published_index_storage_path(key),
         embedder=create_configured_embedder(config, runtime_paths),
         settings=key.indexing_settings,
+        memory_config=config.memory,
         max_matrix_bytes=(
             _WORKER_WRITTEN_BASE_MATRIX_BYTES
             if _workers_write_sources(Path(key.knowledge_path), shared_storage_root(runtime_paths.storage_root))

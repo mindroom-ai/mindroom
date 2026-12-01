@@ -737,6 +737,8 @@ def _check_shared_key(
         # `_check_providers` already warned about the missing variable.
         return 0, 0, 0
     variables = _endpoint_variables(env_key, runtime_paths)
+    if provider == "anthropic" and anthropic_auth_header_overrides_key(runtime_paths):
+        variables.append("ANTHROPIC_CUSTOM_HEADERS")
     consumer_settings = [
         _endpoint_settings({"host": model.host, "extra_kwargs": model.extra_kwargs}, f"models.{name}")
         for name, model in _models_reading_shared_key(config, env_key, runtime_paths).items()
