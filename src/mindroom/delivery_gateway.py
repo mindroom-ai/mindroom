@@ -260,17 +260,14 @@ async def _whole_reply_progress(
     handle: SpanHandle,
 ) -> AsyncIterator[ProgressPublisher]:
     """Publish each span update as a whole reply, with the owned presentation used to render it."""
-    owned_trace: list[ToolTraceEntry] = []
-    owned_team_state: dict[str, object] | None = None
+    span_trace: list[ToolTraceEntry] = []
     async with progress as publish:
 
         async def publish_whole(chunk: StructuredStreamChunk) -> None:
-            nonlocal owned_trace, owned_team_state
+            nonlocal span_trace
             # Producers can complete a tool in place or reuse the team's nested document state.
-            owned_trace = copy_changed_tool_trace(owned_trace, chunk.tool_trace or ())
-            if chunk.presentation_state != owned_team_state:
-                owned_team_state = deepcopy(chunk.presentation_state)
-            shown = handle.presentation(chunk.content, tuple(owned_trace), team_state=owned_team_state)
+            span_trace = copy_changed_tool_trace(span_trace, chunk.tool_trace or ())
+            shown = handle.presentation(chunk.content, tuple(span_trace), team_state=deepcopy(chunk.presentation_state))
             body, trace = render_body(shown)
             await publish(replace(chunk, content=body, tool_trace=list(trace)), provenance=shown)
 
@@ -555,7 +552,7 @@ class StreamingDeliveryRequest:
     existing_event_id: str | None = None
     adopt_existing_placeholder: bool = False
     show_tool_calls: bool = False
-    extra_content: Mapping[str, Any] | None = None
+    extra_content: MutableMapping[str, Any] | None = None
     tool_trace_collector: list[ToolTraceEntry] | None = None
     # The automatic compactions the reply runs, which its writes carry.
     compactions: ReplyCompactions | None = None
@@ -2298,8 +2295,7 @@ class DeliveryGateway:
             # A live view, because the caller keeps adding run metadata to its dict while the stream runs.
             extra_content=ChainMap(
                 self._acting_requester_content(request.identity),
-                # ChainMap writes only to its first map, and the streamer only reads the view.
-                cast("MutableMapping[str, Any]", request.extra_content) if request.extra_content is not None else {},
+                request.extra_content if request.extra_content is not None else {},
             ),
             tool_trace_collector=request.tool_trace_collector,
             compactions=request.compactions,

@@ -942,12 +942,17 @@ async def test_terminal_notes_always_carry_terminal_ai_run_status(
         monkeypatch,
         scripts={"default": [_gated_answer("Working", gate, " more")]},
     )
-    cancel_task = asyncio.create_task(turn_cancel.runner.generate_response(_plain_request(_target())))
+    cancel_request = replace(_plain_request(_target()), attachment_ids=("att_cancel",))
+    cancel_task = asyncio.create_task(turn_cancel.runner.generate_response(cancel_request))
     try:
+        writes = turn_cancel.homeserver.writes
         for _ in range(100):
-            if any(_stream_status(w) == STREAM_STATUS_STREAMING for w in turn_cancel.homeserver.writes):
+            streamed = next((w for w in writes if _stream_status(w) == STREAM_STATUS_STREAMING), None)
+            if streamed is not None:
                 break
             await asyncio.sleep(0.01)
+        assert streamed is not None
+        assert _visible_content(streamed)[ATTACHMENT_IDS_KEY] == ["att_cancel"]
         reply = await turn_cancel.bot.journal_principal().replies.for_sources((_SOURCE,))
         assert reply is not None
         assert reply.event_id is not None

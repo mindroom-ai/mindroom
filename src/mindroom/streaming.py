@@ -301,11 +301,8 @@ class _CommittedDeliveryState:
     rendered_body: str
     visible_body_state: Literal["placeholder_only", "visible_body"]
     interactive_metadata: interactive.InteractiveMetadata | None
-    # The text before the final transform reshaped it, when it did.
-    untransformed_text: str | None = None
     tool_trace_version: int = 0
     ai_run_version: tuple[int, str | None] | None = None
-    progress_provenance: object | None = None
 
 
 def _normalize_stream_accumulated_text(text: str) -> str:
@@ -408,6 +405,9 @@ class _PreparedStreamingDelivery:
     had_warmup_suffix: bool
     # The stream's pending-character count when this delivery's state was captured.
     chars_since_last_update: int
+    # The text before the final transform reshaped it, when it did.
+    untransformed_text: str | None = None
+    progress_provenance: object | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -439,14 +439,15 @@ class _StreamingDeliverySnapshot:
     progress_provenance: object | None = None
 
 
-def _progress_state(committed: _CommittedDeliveryState) -> ProgressState:
+def _progress_state(prepared: _PreparedStreamingDelivery) -> ProgressState:
+    committed = prepared.committed_state
     return ProgressState(
         text=committed.accumulated_text,
         tool_trace=tuple(committed.tool_trace),
         presentation_state=deepcopy(committed.presentation_state),
         placeholder_only=committed.visible_body_state == "placeholder_only",
-        untransformed_text=committed.untransformed_text,
-        provenance=committed.progress_provenance,
+        untransformed_text=prepared.untransformed_text,
+        provenance=prepared.progress_provenance,
     )
 
 
@@ -542,20 +543,20 @@ def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _Pr
         committed_state=_CommittedDeliveryState(
             accumulated_text=_normalize_stream_accumulated_text(snapshot.accumulated_text),
             tool_trace=tool_trace,
-            presentation_state=deepcopy(snapshot.presentation_state),
+            presentation_state=snapshot.presentation_state,
             placeholder_progress_sent=not snapshot.accumulated_text.strip(),
             rendered_body=canonical_visible_body,
             visible_body_state=(
                 "placeholder_only" if canonical_visible_body == _PROGRESS_PLACEHOLDER else "visible_body"
             ),
             interactive_metadata=interactive_metadata,
-            untransformed_text=snapshot.untransformed_text,
             tool_trace_version=snapshot.tool_trace_version,
             ai_run_version=snapshot.ai_run_version,
-            progress_provenance=snapshot.progress_provenance,
         ),
         had_warmup_suffix=bool(snapshot.warmup_suffix_lines),
         chars_since_last_update=snapshot.chars_since_last_update,
+        untransformed_text=snapshot.untransformed_text,
+        progress_provenance=snapshot.progress_provenance,
     )
 
 
@@ -1298,7 +1299,7 @@ class StreamingResponse:
                 display_text=prepared_delivery.display_text,
                 retry_on_failure=retry_on_failure,
                 is_final=is_final,
-                progress=_progress_state(prepared_delivery.committed_state),
+                progress=_progress_state(prepared_delivery),
             )
         finally:
             if self._inflight_nonterminal_capture is capture:
@@ -1313,7 +1314,7 @@ class StreamingResponse:
         if not is_final:
             self._shows_stream = True
             if not is_initial_send and self.event_id is not None:
-                self.progress_delivered(_progress_state(prepared_delivery.committed_state), self.event_id)
+                self.progress_delivered(_progress_state(prepared_delivery), self.event_id)
             self._warmup_state.note_nonterminal_delivery(
                 had_warmup_suffix=prepared_delivery.had_warmup_suffix,
             )
@@ -1349,7 +1350,7 @@ class StreamingResponse:
         capture_completions: tuple[asyncio.Future[None], ...],
     ) -> bool:
         """Ask the reply's records about one progress edit: ``False`` defers it, and a refusal fails the stream."""
-        permission = await self.progress_write_ahead(_progress_state(prepared_delivery.committed_state))
+        permission = await self.progress_write_ahead(_progress_state(prepared_delivery))
         if permission is ProgressPermission.SEND:
             return True
         _complete_capture_completions(capture_completions)
@@ -1568,13 +1569,7 @@ class StreamingResponse:
 
     def _mark_delivery_committed(self, committed_state: _CommittedDeliveryState) -> None:
         """Own the last non-terminal progress that actually reached Matrix."""
-        self._acknowledged_progress = replace(
-            committed_state,
-            tool_trace=deepcopy(committed_state.tool_trace),
-            presentation_state=deepcopy(committed_state.presentation_state),
-            # Only the latest publication and the edit in flight need the opaque provenance.
-            progress_provenance=None,
-        )
+        self._acknowledged_progress = replace(committed_state, tool_trace=deepcopy(committed_state.tool_trace))
         self.placeholder_progress_sent = committed_state.placeholder_progress_sent
         if self.visible_progress_callback is not None:
             # Hidden tool calls leave no markers, so the text keeps its marker-shaped lines.
@@ -1630,20 +1625,18 @@ class StreamingResponse:
     def has_uncommitted_presentation(self) -> bool:
         """Return whether buffered ordered presentation state has not reached Matrix."""
         ack = self._acknowledged_progress
-        delivered_text = ack.accumulated_text if ack is not None else ""
-        if self.accumulated_text != delivered_text and _normalize_stream_accumulated_text(
-            self.accumulated_text,
-        ) != _normalize_stream_accumulated_text(delivered_text):
-            return True
-        delivered_state = ack.presentation_state if ack is not None else None
-        if self.presentation_state is not delivered_state:
-            matched = self._matched_presentation_state
-            if matched is None or self.presentation_state is not matched[0] or delivered_state is not matched[1]:
-                if self.presentation_state != delivered_state:
-                    return True
-                self._matched_presentation_state = (self.presentation_state, delivered_state)
         if ack is None:
-            return bool(self.tool_trace)
+            return bool(self.accumulated_text.strip() or self.tool_trace) or self.presentation_state is not None
+        if self.accumulated_text != ack.accumulated_text and _normalize_stream_accumulated_text(
+            self.accumulated_text,
+        ) != _normalize_stream_accumulated_text(ack.accumulated_text):
+            return True
+        if self.presentation_state is not ack.presentation_state:
+            matched = self._matched_presentation_state
+            if matched is None or self.presentation_state is not matched[0] or ack.presentation_state is not matched[1]:
+                if self.presentation_state != ack.presentation_state:
+                    return True
+                self._matched_presentation_state = (self.presentation_state, ack.presentation_state)
         if self._tool_trace_version == ack.tool_trace_version and len(self.tool_trace) == len(ack.tool_trace):
             return False
         return not _tool_traces_match(self.tool_trace, ack.tool_trace)
@@ -1663,7 +1656,7 @@ class StreamingResponse:
         try:
             prepared = await self._prepare_delivery_async(is_final=False, allow_empty_progress=False)
             if prepared is not None:
-                await self.progress_write_ahead(_progress_state(prepared.committed_state), shown_live=True)
+                await self.progress_write_ahead(_progress_state(prepared), shown_live=True)
         except Exception:
             logger.warning(
                 "live_presentation_not_recorded",
@@ -2224,23 +2217,15 @@ async def _drive_stream_delivery(  # noqa: C901, PLR0912
             )
 
         try:
-            prepared_phase_boundary_flush = None
             if merged_request.phase_boundary_flush and (
                 streaming.chars_since_last_update > 0 and streaming.accumulated_text.strip()
             ):
-                prepared_phase_boundary_flush = await streaming._prepare_delivery_async(
-                    is_final=False,
-                    allow_empty_progress=False,
-                )
-            if prepared_phase_boundary_flush is None:
-                _complete_capture_completions(tuple(phase_boundary_capture_completions))
-            if prepared_phase_boundary_flush is not None:
-                await streaming._send_prepared_delivery(
+                await streaming._send_or_edit_message(
                     client,
-                    prepared_delivery=prepared_phase_boundary_flush,
-                    is_final=False,
                     capture_completions=tuple(phase_boundary_capture_completions),
                 )
+            else:
+                _complete_capture_completions(tuple(phase_boundary_capture_completions))
             # While frames carry progress, an immediate refresh or tool boundary waits for the next checkpoint, unless
             # a writer waits for its capture.
             live_checkpoints_only = streaming.live_active and not boundary_refresh_capture_completions
@@ -2825,7 +2810,8 @@ async def stream_progress_edits(
             nonlocal published
             if delivery_task.done():
                 return
-            streaming._progress_provenance = provenance
+            if not published or chunk.content or not streaming.accumulated_text:
+                streaming._progress_provenance = provenance
             if chunk.tool_progress is not None:
                 # Only live frames show it; no write carries it.
                 streaming.replace_tool_progress(chunk.tool_progress)

@@ -103,7 +103,7 @@ from mindroom.response_payload_preparation import (
 )
 from mindroom.response_runner import ResponseRunner
 from mindroom.response_sources import Owned, ResponseSources, Unclaimed, UnclaimedReason
-from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, ResponsePausedForApproval
+from mindroom.response_turn import PausedAttempt, ResponsePausedForApproval
 from mindroom.session_storage.types import ConversationSession
 from mindroom.streaming import PausePresentationError, StreamingDeliveryError
 from mindroom.timing import DispatchPipelineTiming
@@ -1351,12 +1351,12 @@ class TestAgentBot(AgentBotTestBase):
         assert merge_response_extra_content(None, []) is None
 
     def test_merge_response_extra_content_does_not_mutate_completed_approval_metadata(self) -> None:
-        """Delivery overlays the continuation's attachment IDs without writing into its completed run."""
+        """Delivery overlays the continuation's attachment IDs without mutating its metadata."""
         original = {AI_RUN_METADATA_KEY: {"version": 1, "run_id": "run-123"}, ATTACHMENT_IDS_KEY: ["old"]}
-        completed = CompletedApprovalRun(response_text="Done", metadata_content=dict(original))
-        result = merge_response_extra_content(completed.metadata_content, ("att_1",))
+        metadata = dict(original)
+        result = merge_response_extra_content(metadata, ("att_1",))
         assert result == {**original, ATTACHMENT_IDS_KEY: ["att_1"]}
-        assert completed.metadata_content == original
+        assert metadata == original
         assert merge_response_extra_content(None, ["att_1"]) == {ATTACHMENT_IDS_KEY: ["att_1"]}
 
     @pytest.mark.asyncio

@@ -31,7 +31,6 @@ from mindroom.config.judgment_resolution import cold_cache
 from mindroom.config.resolution import entity_timezone, show_reasoning, show_tool_calls
 from mindroom.constants import (
     AI_RUN_METADATA_KEY,
-    ATTACHMENT_IDS_KEY,
     COMPACTIONS_CONTENT_KEY,
     CONTINUED_RUNS_METADATA_KEY,
     HOOK_SOURCE_RUN_METADATA_KEY,
@@ -2426,10 +2425,9 @@ class ResponseRunner:
                         adopt_existing_placeholder=_shows_placeholder(request),
                         show_tool_calls=runtime.show_tool_calls,
                         # Keep the collector live until the stream snapshots settled metadata for the final edit.
-                        extra_content=(
-                            ChainMap({ATTACHMENT_IDS_KEY: list(request.attachment_ids)}, run_metadata_content)
-                            if request.attachment_ids
-                            else run_metadata_content
+                        extra_content=ChainMap(
+                            merge_response_extra_content(None, request.attachment_ids) or {},
+                            run_metadata_content,
                         ),
                         tool_trace_collector=tool_trace,
                         compactions=compactions,

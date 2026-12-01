@@ -3187,14 +3187,14 @@ class TestStreamingBehavior:
         entered = asyncio.Event()
         release = asyncio.Event()
         records = FakeReplyRecords()
-        visible: list[tuple[str, int]] = []
+        visible: list[str] = []
         sent_entry = _call("search_web")
         sent_state = {"steps": ["A"]}
 
         def note_visible(body: str, _trace: Sequence[ToolTraceEntry]) -> None:
             assert records.writes[-1].kind == "progress_delivered"
             assert streaming.committed_presentation().rendered_response_text == body
-            visible.append((body, streaming._committed_live_seq))
+            visible.append(body)
 
         streaming = StreamingResponse(
             target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
@@ -3243,7 +3243,7 @@ class TestStreamingBehavior:
         assert outcome.rendered_body == ("A" if accepted else "Thinking...")
         assert outcome.visible_body_state == ("visible_body" if accepted else "placeholder_only")
         assert streaming._committed_live_seq == (7 if accepted else -1)
-        assert visible == ([("A", -1)] if accepted else [])
+        assert visible == (["A"] if accepted else [])
         assert streaming.accumulated_text == "A then B"
         assert streaming.chars_since_last_update == len(" then B" if accepted else "A then B")
         assert streaming.has_uncommitted_presentation()

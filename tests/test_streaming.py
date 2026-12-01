@@ -1275,6 +1275,31 @@ class _ProgressProvenance:
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("fake_clock")
+async def test_empty_progress_replacement_preserves_buffered_body_provenance(config: Config) -> None:
+    """An empty replacement cannot relabel the body waiting behind an in-flight edit."""
+    blocked = _BlockingEdit()
+    records = FakeReplyRecords()
+    first, ignored = object(), object()
+
+    with patch("mindroom.streaming.edit_message_result", new=blocked.edit):
+        async with _progress_edits(config, records) as publish:
+            await publish(StructuredStreamChunk(content="Starting"))
+            try:
+                await asyncio.wait_for(blocked.started.wait(), timeout=5)
+                await publish(StructuredStreamChunk(content="Working"), provenance=first)
+                await publish(StructuredStreamChunk(content=""), provenance=ignored)
+            finally:
+                blocked.release.set()
+
+    delivered = [write.progress for write in records.writes if write.kind == "progress_delivered"]
+    assert [(progress.text, progress.provenance) for progress in delivered] == [
+        ("Starting", None),
+        ("Working", first),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fake_clock")
 async def test_blocked_progress_edit_does_not_retain_superseded_provenance(config: Config) -> None:
     """Only the captured edit and the latest publication survive when producers outrun Matrix."""
     blocked = _BlockingEdit()
@@ -1514,7 +1539,6 @@ async def _run_resumed_stream(
     *,
     hooks: ReplyStreamHooks,
     streaming_cls: type[StreamingResponse] = StreamingResponse,
-    tool_trace_collector: list[ToolTraceEntry] | None = None,
 ) -> StreamTransportOutcome:
     return await send_streaming_response(
         client=make_matrix_client_mock(user_id="@mindroom_helper:localhost"),
@@ -1526,7 +1550,6 @@ async def _run_resumed_stream(
         existing_event_id="$reply",
         adopt_existing_placeholder=True,
         resumed=_STOPPED_REPLY,
-        tool_trace_collector=tool_trace_collector,
         **hooks,
     )
 
