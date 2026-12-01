@@ -354,7 +354,7 @@ async def _execute_child(
             run_child,
             config,
             runtime_paths,
-            prompt=prompt or child.task,
+            prompt=child.task if prompt is None else prompt,
             refresh_scheduler=refresh_scheduler,
         )
     assert context is not None

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from mindroom.desktop import macos_skylight
+from mindroom.desktop.os_safety import tag_macos_synthetic_event
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -17,14 +18,17 @@ if TYPE_CHECKING:
 _CLICK_GROUP_IDS = itertools.count(1)
 _MAX_BACKGROUND_UTF16_UNITS = 16
 _CMD_FLAG_MASK = 0x00100000
+_ALT_FLAG_MASK = 0x00080000
 _CTRL_FLAG_MASK = 0x00040000
 _SHIFT_FLAG_MASK = 0x00020000
 _CMD_DEVICE_MASK = 0x00000008
+_ALT_DEVICE_MASK = 0x00000020
 _CTRL_DEVICE_MASK = 0x00000001
 _SHIFT_DEVICE_MASK = 0x00000002
 
 _MACOS_KEYCODES: dict[str, int] = {
     "a": 0,
+    "s": 1,
     "f": 3,
     "z": 6,
     "x": 7,
@@ -32,7 +36,10 @@ _MACOS_KEYCODES: dict[str, int] = {
     "v": 9,
     "return": 36,
     "enter": 36,
+    "l": 37,
+    "k": 40,
     "tab": 48,
+    "space": 49,
     "backspace": 51,
     "escape": 53,
     "esc": 53,
@@ -78,10 +85,31 @@ def _create_mouse_event(api: Any, kind: int, point: tuple[int, int], button: int
     return event
 
 
-def _mouse(kind: int, point: tuple[int, int], button: int, *, count: int = 1) -> None:
+def _modifier_flags(api: Any, modifiers: Sequence[str]) -> int:  # noqa: ANN401
+    masks = {
+        "cmd": int(getattr(api, "kCGEventFlagMaskCommand", _CMD_FLAG_MASK)) | _CMD_DEVICE_MASK,
+        "command": int(getattr(api, "kCGEventFlagMaskCommand", _CMD_FLAG_MASK)) | _CMD_DEVICE_MASK,
+        "alt": int(getattr(api, "kCGEventFlagMaskAlternate", _ALT_FLAG_MASK)) | _ALT_DEVICE_MASK,
+        "option": int(getattr(api, "kCGEventFlagMaskAlternate", _ALT_FLAG_MASK)) | _ALT_DEVICE_MASK,
+        "ctrl": int(getattr(api, "kCGEventFlagMaskControl", _CTRL_FLAG_MASK)) | _CTRL_DEVICE_MASK,
+        "control": int(getattr(api, "kCGEventFlagMaskControl", _CTRL_FLAG_MASK)) | _CTRL_DEVICE_MASK,
+        "shift": int(getattr(api, "kCGEventFlagMaskShift", _SHIFT_FLAG_MASK)) | _SHIFT_DEVICE_MASK,
+    }
+    flags = 0
+    for modifier in modifiers:
+        if modifier not in masks:
+            msg = f"Unsupported macOS modifier: {modifier!r}."
+            raise ValueError(msg)
+        flags |= masks[modifier]
+    return flags
+
+
+def _mouse(kind: int, point: tuple[int, int], button: int, *, count: int = 1, flags: int = 0) -> None:
     api = _quartz()
     event = _create_mouse_event(api, kind, point, button)
     api.CGEventSetIntegerValueField(event, api.kCGMouseEventClickState, count)
+    if flags:
+        api.CGEventSetFlags(event, flags)
     api.CGEventPost(api.kCGHIDEventTap, event)
 
 
@@ -129,6 +157,7 @@ def _post_pid_mouse(
     button_number: int = 0,
     subtype: int = 3,
     preserve_raw: bool = False,
+    flags: int = 0,
 ) -> None:
     api = _quartz()
     event = _create_mouse_event(api, kind, point, button)
@@ -137,7 +166,7 @@ def _post_pid_mouse(
     _stamp_window_fields(api, event, target.pid, target.window_id)
     loc_x, loc_y = _window_location(point, target.window_rect, preserve_raw=preserve_raw)
     macos_skylight.set_window_location(event, loc_x, loc_y)
-    api.CGEventSetFlags(event, 0)
+    api.CGEventSetFlags(event, flags)
     _deliver_pid_event(api, target.pid, event, attach_auth_message=False)
 
 
@@ -181,6 +210,7 @@ def _post_pid_key(
         api.CGEventKeyboardSetUnicodeString(key_down, utf16_length, unicode_chunk)
         api.CGEventKeyboardSetUnicodeString(key_up, utf16_length, unicode_chunk)
     for index, event in enumerate((key_down, key_up)):
+        tag_macos_synthetic_event(api, event)
         if window_id is not None:
             _stamp_window_fields(api, event, pid, window_id)
         if index:
@@ -218,17 +248,20 @@ def click(
     *,
     button: str,
     count: int,
+    modifiers: Sequence[str] = (),
     check: Callable[[tuple[int, int]], None] | None = None,
 ) -> None:
-    """Post matching down/up pairs and explicit double-click event counts on the global HID tap."""
-    down, up, mouse_button, _ = _button_spec(_quartz(), button)
+    """Post matching down/up pairs with explicit click counts and optional modifiers on the global HID tap."""
+    api = _quartz()
+    down, up, mouse_button, _ = _button_spec(api, button)
+    flags = _modifier_flags(api, modifiers) if modifiers else 0
     for click_count in range(1, count + 1):
         _run_check(check, (x, y))
         try:
-            _mouse(down, (x, y), mouse_button, count=click_count)
+            _mouse(down, (x, y), mouse_button, count=click_count, flags=flags)
             _run_check(check, (x, y))
         finally:
-            _mouse(up, (x, y), mouse_button, count=click_count)
+            _mouse(up, (x, y), mouse_button, count=click_count, flags=flags)
         if click_count < count:
             time.sleep(0.1)
 
@@ -313,9 +346,12 @@ def click_background(
     window_id: int | None,
     window_rect: DesktopRect | None,
     check: Callable[[tuple[int, int]], None],
+    modifiers: Sequence[str] = (),
 ) -> None:
-    """Deliver background click/double-click events to one app without raising it or moving the cursor."""
-    down_kind, up_kind, mouse_button, button_number = _button_spec(_quartz(), button)
+    """Deliver background click events with optional count/modifiers without raising the app or moving the cursor."""
+    api = _quartz()
+    down_kind, up_kind, mouse_button, button_number = _button_spec(api, button)
+    flags = _modifier_flags(api, modifiers) if modifiers else 0
     target = _PidTarget(pid, window_id, window_rect, next(_CLICK_GROUP_IDS))
     check((x, y))
     _activate_window(pid, window_id)
@@ -334,6 +370,7 @@ def click_background(
                 mouse_button,
                 click_state=click_count,
                 button_number=button_number,
+                flags=flags,
             )
             pressed = True
             time.sleep(0.001 if button == "left" else 0.025)
@@ -346,6 +383,7 @@ def click_background(
                     mouse_button,
                     click_state=click_count,
                     button_number=button_number,
+                    flags=flags,
                 )
         if click_count < count:
             time.sleep(0.08)
@@ -446,20 +484,10 @@ def type_text_background(
 def keypress_background(pid: int, window_id: int | None, keys: Sequence[str]) -> None:
     """Post one normalized macOS key chord directly to one background PID."""
     api = _quartz()
-    modifier_flags = {
-        "command": int(getattr(api, "kCGEventFlagMaskCommand", _CMD_FLAG_MASK)) | _CMD_DEVICE_MASK,
-        "ctrl": int(getattr(api, "kCGEventFlagMaskControl", _CTRL_FLAG_MASK)) | _CTRL_DEVICE_MASK,
-        "shift": int(getattr(api, "kCGEventFlagMaskShift", _SHIFT_FLAG_MASK)) | _SHIFT_DEVICE_MASK,
-    }
     if not keys or keys[-1] not in _MACOS_KEYCODES:
         msg = f"Unsupported macOS background key chord: {list(keys)!r}."
         raise ValueError(msg)
-    flags = 0
-    for modifier in keys[:-1]:
-        if modifier not in modifier_flags:
-            msg = f"Unsupported macOS background modifier: {modifier!r}."
-            raise ValueError(msg)
-        flags |= modifier_flags[modifier]
+    flags = _modifier_flags(api, keys[:-1]) if len(keys) > 1 else 0
     _activate_window(pid, window_id)
     _post_pid_key(pid, _MACOS_KEYCODES[keys[-1]], window_id=window_id, flags=flags)
 

@@ -32,7 +32,19 @@ def test_triggers_defaults() -> None:
     assert policy.default_max_body_bytes == 65536
     assert policy.max_body_bytes == 262144
     assert policy.max_triggers_per_owner == 20
+    assert policy.callback_ttl_seconds == 86400
     assert policy.admin_users == []
+
+
+@pytest.mark.parametrize(("seconds", "valid"), [(59, False), (60, True), (2592000, True), (2592001, False)])
+def test_callback_ttl_bounds(seconds: int, *, valid: bool) -> None:
+    """The callback lifetime accepts the inclusive range from one minute to thirty days."""
+    raw = {**_base_config(), "triggers": {"callback_ttl_seconds": seconds}}
+    if valid:
+        assert Config.model_validate(raw).triggers.callback_ttl_seconds == seconds
+    else:
+        with pytest.raises(ValueError, match="callback_ttl_seconds"):
+            Config.model_validate(raw)
 
 
 @pytest.mark.parametrize("value", [{"campground": {}}, {}, None])

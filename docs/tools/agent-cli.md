@@ -100,9 +100,10 @@ A toolkit keeps its own tool name when a preset or another tool brings it in, so
 Discovery and calls use the current agent's permissions and requester context.
 Use command-specific `--help` for arguments and options.
 
-`tools call` waits up to 30 seconds and prints the call's receipt: call ID, status, and the outcome once finished.
-Use `--timeout SECONDS` to wait longer, or `--timeout 0` to return at once.
-For a call that is still queued, running, or waiting for a decision, `calls wait` polls for up to 30 seconds (or `--timeout SECONDS`) and then returns the current receipt with exit code `3`; reaching the timeout does not cancel the tool.
+`tools call` submits a tool call, waits for it to finish, and prints its receipt: call ID, status, and outcome.
+`calls wait CALL_ID` waits for an existing call to finish and prints its receipt.
+Use `--timeout SECONDS` to limit how long either command waits; if the call is still pending when that limit expires, the CLI prints the current receipt and exits with code `3` without cancelling the call.
+With `--timeout 0`, `tools call` prints the submission receipt without polling, and `calls wait` fetches the current receipt once.
 Waiting pauses that shell command and its response; other conversations continue.
 
 Arguments come from `--json`, a final positional argument (`tools call TOOLKIT FUNCTION '{...}'`), `--json-file arguments.json`, or `--json-stdin`.
@@ -114,9 +115,9 @@ Use `--call-id UUID` to fix the call ID before submission; reusing an ID with th
 | `tools list` | `--cursor`, `--limit` (default 100) |
 | `tools search QUERY` | `--toolkit`, `--limit` (default 20) |
 | `tools describe TOOLKIT [FUNCTION]` | None |
-| `tools call TOOLKIT [FUNCTION] [JSON]` | `--call-id`, `--json`, `--json-file`, `--json-stdin`, `--timeout` (seconds to wait for the result, default 30) |
+| `tools call TOOLKIT [FUNCTION] [JSON]` | `--call-id`, `--json`, `--json-file`, `--json-stdin`, `--timeout` |
 | `calls get CALL_ID` | None |
-| `calls wait CALL_ID` | `--timeout` (polling seconds, default 30) |
+| `calls wait CALL_ID` | `--timeout` |
 | `context list` | `--cursor`, `--limit` (default 100) |
 | `context read NAME` | `--offset` (default 0), `--limit` (default 8000) |
 
@@ -205,7 +206,10 @@ Run such a script as a [background job](agent-orchestration.md#background-jobs) 
 
 CLI calls follow the agent's existing approval rules and interactive questions, and an approval applies to the exact tool and arguments shown.
 Each Bash command starts a fresh shell: workspace files persist, but shell variables and directory changes do not carry over.
-By default a minimal-mode Bash command (including in a minimal subagent) waits at most 120 seconds in the foreground: values of `timeout` <= 120 stop the command inline with its output so far, while an omitted `timeout` or value > 120 moves the command to the background after 120 seconds with a live `.mindroom/shell/` log and stops it automatically when `timeout` expires or when the turn ends.
+Use `bash(command=..., workdir=...)` to change directories for one call; relative paths start at the default command directory, as with [`run_shell_command`](execution-and-coding.md#shell).
+Omit `tail` to let large output spill to a file when storage is writable.
+Omit `timeout` unless the command may hang: it stops the command, not just the wait.
+A minimal-mode Bash command still running after 120 seconds moves to the background with a live `.mindroom/shell/` log and stops when `timeout` expires or when the turn ends.
 To keep work running past the end of the turn, start it detached (`nohup cmd > out.log 2>&1 &`) and read its log in later commands.
 Shell commands can run in parallel, and each keeps its own calls and media.
 A command can submit new `mindroom-agent` calls only while its Bash call is running or its earlier calls are finishing; when a Bash command moves to the background, any already-admitted `mindroom-agent` calls still settle before the Bash call returns, and no new CLI calls are admitted after handoff (later submissions are rejected rather than queued).

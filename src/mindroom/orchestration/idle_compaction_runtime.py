@@ -16,6 +16,7 @@ from mindroom.history.idle_compaction import (
     compact_idle_scope,
     fast_below_idle_threshold,
     idle_compaction_window,
+    idle_policy_eligible,
     idle_session_blocked,
     resolve_idle_compaction_threshold,
     resolve_idle_prompt_cache_policy,
@@ -26,7 +27,8 @@ from mindroom.history.session_context import load_scope_session, scope_session_d
 from mindroom.history.storage import remove_history_of_redacted_events
 from mindroom.history.summary_fork import has_fork_frame, warm_frame_key
 from mindroom.history.types import HistoryScope
-from mindroom.logging_config import get_logger
+from mindroom.llm.request_context import bind_llm_request_log_context
+from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.providers import registry as provider_registry
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, ThreadTagsError, get_thread_tag_content, parse_thread_tag_record
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -61,6 +63,19 @@ class _PendingCandidate:
     requester_id: str | None
     wake_at: float
     retried: bool = False
+
+
+def _idle_log_context(key: _CandidateKey, candidate: _PendingCandidate, correlation_id: str) -> dict[str, str]:
+    fields = {
+        "agent_id": key.entity_name,
+        "session_id": key.session_id,
+        "requester_id": candidate.requester_id,
+        "room_id": candidate.target.room_id,
+        "thread_id": candidate.target.resolved_thread_id,
+        "correlation_id": correlation_id,
+        "kind": "idle_compaction",
+    }
+    return {name: value for name, value in fields.items() if value is not None}
 
 
 def _enabled_history(config: Config, entity: str) -> ResolvedHistorySettings | None:
@@ -146,32 +161,56 @@ class IdleCompactionService:
                 await asyncio.wait_for(self._wake.wait(), timeout=delay)
 
     async def _process_candidate(self, key: _CandidateKey, candidate: _PendingCandidate) -> None:
-        try:
-            await self._attempt(key, candidate)
-        except ConversationChangedError:
-            logger.debug("Idle compaction no longer eligible", entity=key.entity_name, session_id=key.session_id)
-        except SummaryBudgetExceededError as exc:
-            logger.warning("Idle compaction skipped", entity=key.entity_name, session_id=key.session_id, error=str(exc))
-        except Exception:
-            logger.warning("Idle compaction failed", entity=key.entity_name, session_id=key.session_id, exc_info=True)
-        finally:
-            if self._pending.get(key) is candidate:
-                del self._pending[key]
+        correlation_id = f"idle-compact:{uuid4().hex}"
+        log_context = _idle_log_context(key, candidate, correlation_id)
+        with bound_log_context(**log_context), bind_llm_request_log_context(**log_context):
+            try:
+                await self._attempt(key, candidate, correlation_id)
+            except ConversationChangedError:
+                logger.debug("Idle compaction no longer eligible", entity=key.entity_name)
+            except SummaryBudgetExceededError as exc:
+                logger.warning(
+                    "Idle compaction skipped",
+                    kind="idle",
+                    reason="summary_budget_exceeded",
+                    entity=key.entity_name,
+                    error=str(exc),
+                )
+            except Exception:
+                logger.warning("Idle compaction failed", entity=key.entity_name, exc_info=True)
+            finally:
+                if self._pending.get(key) is candidate:
+                    del self._pending[key]
 
-    async def _attempt(self, key: _CandidateKey, candidate: _PendingCandidate) -> None:  # noqa: C901, PLR0911, PLR0915
+    async def _attempt(self, key: _CandidateKey, candidate: _PendingCandidate, correlation_id: str) -> None:  # noqa: C901, PLR0911, PLR0915
         entity, session_id = key.entity_name, key.session_id
         target, requester_id = candidate.target, candidate.requester_id
         room, thread = target.room_id, target.resolved_thread_id
         config = self.config_provider()
         history = _enabled_history(config, entity)
-        if history is None or key.execution_identity_key != _execution_identity_key(config, entity, requester_id):
+        if (
+            history is None
+            or key.execution_identity_key != _execution_identity_key(config, entity, requester_id)
+            or (bot := self.bot_provider(entity)) is None
+            or (client := bot.client) is None
+            or room not in client.rooms
+        ):
             return
-        bot = self.bot_provider(entity)
-        if bot is None or (client := bot.client) is None or room not in client.rooms:
+        paths = self.runtime_paths
+        turn_model = resolve_turn_model(
+            config,
+            paths,
+            ModelScope(entity, room, thread),
+            TurnBudget(self.budget_monitor, requester_id, log_fallback=False),
+        )
+        model_name = turn_model.model_name
+        idle = history.compaction_config.idle
+        assert idle is not None
+        policy = resolve_idle_prompt_cache_policy(config, model_name)
+        if not idle_policy_eligible(policy, idle.idle_seconds):
             return
         scope = HistoryScope("team" if entity in config.teams else "agent", entity)
         identity = bot.tool_runtime_support.build_execution_identity(target=target, user_id=requester_id)
-        paths = self.runtime_paths
 
         def load_warm_session() -> ScopeSessionContext | None:
             path = scope_session_database_path(
@@ -189,20 +228,11 @@ class IdleCompactionService:
         if context is None or (session := context.session) is None or idle_session_blocked(session):
             return
         runs = scope_visible_runs(session)
-        turn_model = resolve_turn_model(
-            config,
-            paths,
-            ModelScope(entity, room, thread),
-            TurnBudget(self.budget_monitor, requester_id, log_fallback=False),
-        )
-        model_name = turn_model.model_name
-        idle = history.compaction_config.idle
-        assert idle is not None
         now = self.clock()
         window = idle_compaction_window(
             session.updated_at,
             runs,
-            policy=resolve_idle_prompt_cache_policy(config, model_name),
+            policy=policy,
             idle_seconds_override=idle.idle_seconds,
             now=now,
         )
@@ -253,13 +283,22 @@ class IdleCompactionService:
                 raise ConversationChangedError
 
         if self.clock() >= warm_expires_at:
+            logger.info(
+                "Idle compaction skipped",
+                kind="idle",
+                reason="cache_cold",
+                scope=scope.key,
+                session_id=session_id,
+                model_name=model_name,
+                threshold_tokens=threshold,
+            )
             return
         before_request()
         tool_context = bot.tool_runtime_support.build_turn_context(
             target,
             user_id=requester_id,
             active_model_name=model_name,
-            turn_id=f"idle-compact:{uuid4().hex}",
+            turn_id=correlation_id,
         )
 
         async def compact(guard: CompactionCommitGuard) -> CompactionOutcome | None:

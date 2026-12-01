@@ -1321,32 +1321,31 @@ def _workspace_shell_entrypoint(tmp_path: Path) -> tuple[Path, ToolFunction]:
 
 @pytest.mark.asyncio
 async def test_scoped_auto_background_untimed_streams_log_and_exits_cleanly(tmp_path: Path) -> None:
-    """An untimed scoped command past the wait limit moves to the background with a live log and exit trailer."""
-    workspace, fn = _workspace_shell_entrypoint(tmp_path)
+    """The background receipt can wait and print the quoted log from a call in a different directory."""
+    root = tmp_path / "agent's files"
+    root.mkdir()
+    workspace, fn = _workspace_shell_entrypoint(root)
+    (workspace / "build").mkdir()
     cmd = "echo before-out; echo before-err >&2; sleep 0.5; echo after-out; echo after-err >&2"
 
-    with patch("mindroom.shell.policy._DEFAULT_RUN_TIMEOUT_SECONDS", 0.2):
-        async with shell_background_scope() as scope:
-            receipt = await fn.entrypoint(["bash", "-c", cmd])
-            assert isinstance(receipt, str)
-            assert scope.had_backgrounded is True
-            pid, rel_log = _parse_background_receipt(receipt)
-            assert receipt.startswith(f"Still running after 0.2s; moved to the background (PID {pid}).")
-            assert rel_log.startswith(".mindroom/shell/")
-            assert (
-                f"Wait: end=$((SECONDS+110)); while ((SECONDS<end)) && kill -0 {pid} 2>/dev/null; do sleep 2; done"
-                in receipt
-            )
-            assert f"Stop: kill -- -{pid}" in receipt
-            assert "It is stopped automatically when this turn ends." in receipt
+    async with shell_background_scope() as scope:
+        with patch("mindroom.shell.policy._DEFAULT_RUN_TIMEOUT_SECONDS", 0.2):
+            receipt = await fn.entrypoint(cmd, workdir="build")
+        assert isinstance(receipt, str)
+        assert scope.had_backgrounded is True
+        pid, rel_log = _parse_background_receipt(receipt)
+        assert receipt.startswith(f"Still running after 0.2s; moved to the background (PID {pid}).")
+        assert rel_log.startswith(".mindroom/shell/")
+        assert f"Stop: kill -- -{pid}" in receipt
+        assert "It is stopped automatically when this turn ends." in receipt
 
-            log_path = workspace / rel_log
-            log_text = await _wait_for_log_marker(log_path, "[MindRoom: exited with code 0]")
-            assert "before-out" in log_text
-            assert "before-err" in log_text
-            assert "after-out" in log_text
-            assert "after-err" in log_text
-            assert "[MindRoom: exited with code 0]" in log_text
+        wait = next(line.removeprefix("Wait: ") for line in receipt.splitlines() if line.startswith("Wait: "))
+        log_path = workspace.resolve() / rel_log
+        assert wait.endswith(f"&& tail -n 200 -- {shlex.quote(str(log_path))}")
+        log_text = await fn.entrypoint(wait, workdir="build", timeout=5)
+        assert isinstance(log_text, str)
+        assert all(text in log_text for text in ("before-out", "before-err", "after-out", "after-err"))
+        assert "[MindRoom: exited with code 0]" in log_text
 
     # Verify receipt preview formatting deterministically without relying on subprocess startup timing.
     stdout_buf = ShellOutputBuffer()

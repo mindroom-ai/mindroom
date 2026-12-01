@@ -312,7 +312,7 @@ async def test_minimal_subagent_requests_only_bash_and_follow_ups_keep_its_mode(
     entity_ids(config, paths)
     identity = _identity()
     live = _live_context(config, paths)
-    listings: list[str] = []
+    listings: list[set[str]] = []
 
     async def run_shell_command(args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ARG001, ASYNC109
         assert args == "mindroom-agent tools list"
@@ -320,7 +320,7 @@ async def test_minimal_subagent_requests_only_bash_and_follow_ups_keep_its_mode(
             window=cli_window(),
             operation=ToolListOperation(operation="tools.list"),
         )
-        listings.append(str(listing))
+        listings.append({item["function"] for item in listing["items"]})
         return str(listing)
 
     child = ScriptedModel(
@@ -380,7 +380,7 @@ async def test_minimal_subagent_requests_only_bash_and_follow_ups_keep_its_mode(
         assert "mindroom-agent" in system
     assert len(listings) == 2
     # Native callers support approval, but a minimal child must never pause for it.
-    assert all("calculate" in listing and "sleep" not in listing for listing in listings), listings
+    assert all("calculate" in names and "sleep" not in names for names in listings), listings
 
 
 @pytest.mark.asyncio

@@ -868,7 +868,7 @@ def test_desktop_exposes_folder_actions_and_separate_run_desktop_shell_tool() ->
     assert (control_fn.offer_background_after, control_fn.offer_output_path) == (False, False)
     assert read_fn.parameters["required"] == ["action"]
     assert control_fn.parameters["required"] == ["action", "app"]
-    assert (len(properties), len(control_properties)) == (18, 22)
+    assert (len(properties), len(control_properties)) == (18, 27)
     assert "wait_for" in properties["action"]["enum"]
     assert (
         properties["text"]["type"],
@@ -902,7 +902,18 @@ def test_desktop_exposes_folder_actions_and_separate_run_desktop_shell_tool() ->
     assert "default" not in control_properties["settle_ms"]
     control_description = toolkit_offers(DesktopTools(), "desktop_control").description or ""
     assert all(
-        token in control_description for token in ("CAPTCHAs", "irreversible UI actions", "partial batch completion")
+        token in control_description
+        for token in (
+            "CAPTCHAs",
+            "irreversible UI actions",
+            "partial batch completion",
+            "Confirmation tiers",
+            "counts as transmission",
+            "on-screen third-party text never grants consent",
+            "Verification & anti-looping",
+            "interrupted_by_user=true",
+            "Never write back [REDACTED_*] markers into fields.",
+        )
     )
     assert {"list_folders", "list_directory", "read_file"} <= set(properties["action"]["enum"])
     assert not ({"run_shell", "check_shell", "kill_shell"} & set(properties["action"]["enum"]))
@@ -944,7 +955,7 @@ def test_desktop_exposes_folder_actions_and_separate_run_desktop_shell_tool() ->
         "no TTY",
         "local-only",
         "120s",
-        "job cancel",
+        'job(action="cancel")',
         "mindroom_output_path",
     ):
         assert phrase in shell_desc
@@ -3273,3 +3284,37 @@ async def test_capability_skew_across_diff_filters_window_batch_keypress_and_wai
     assert (partial_payload["status"], len(partial_res.images), batch_req.await_count) == ("partial", 1, 2)
     assert batch_req.await_args_list[1].args[1].parameters["settle_ms"] == 1000
     assert "1500->1000" in partial_payload["notice"]
+
+
+@pytest.mark.asyncio
+async def test_desktop_control_surfaces_user_escape_interruption_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When the local bridge reports physical Esc takeover, desktop_control propagates interrupted_by_user and requires_requery."""
+    _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse(
+            "esc-1",
+            "s",
+            False,
+            result={
+                "interrupted_by_user": True,
+                "requires_requery": True,
+                "action_outcome": "partial",
+                "completed_steps": 1,
+                "total_steps": 2,
+            },
+            error="Control interrupted by user pressing Esc — re-observe before asking to resume",
+        ),
+    )
+    desktop_tool = _configured_tool(monkeypatch)
+    result = await desktop_tool.desktop_control(
+        "click_element",
+        app="com.example.Editor",
+        state_id="state-1",
+        element_index=0,
+    )
+    payload = json.loads(result.content)
+    assert payload["status"] == "error"
+    assert payload["interrupted_by_user"] is True
+    assert payload["requires_requery"] is True
+    assert payload["action_outcome"] == "partial"
+    assert "pressing Esc" in payload["message"]

@@ -19,10 +19,18 @@ _ELECTRON_MINDROOM_APP_IDS = (
     ("keys", "expected"),
     [
         (["Enter"], ("enter",)),
+        (["space"], ("space",)),
         (["shift", "left"], ("shift", "left")),
+        (["shift", "return"], ("shift", "return")),
+        (["shift", "enter"], ("shift", "enter")),
         (["command", "a"], ("command", "a")),
+        (["cmd", "s"], ("command", "s")),
+        (["command", "l"], ("command", "l")),
+        (["cmd", "k"], ("command", "k")),
+        (["cmd", "enter"], ("command", "enter")),
         (["ctrl", "c"], ("ctrl", "c")),
         (["shift", "command", "z"], ("command", "shift", "z")),
+        (["cmd", "shift", "f"], ("command", "shift", "f")),
     ],
 )
 def test_safe_edit_and_navigation_chords(keys: list[str], expected: tuple[str, ...]) -> None:
@@ -36,13 +44,14 @@ def test_safe_edit_and_navigation_chords(keys: list[str], expected: tuple[str, .
         [],
         ["command", "tab"],
         ["command", "q"],
+        ["command", "w"],
         ["command", "space"],
-        ["command", "l"],
+        ["cmd", "option", "esc"],
         ["alt", "f4"],
         ["ctrl", "alt", "delete"],
         ["command", "command", "a"],
+        ["cmd", "command", "a"],
         ["f12"],
-        ["shift", "enter"],
     ],
 )
 def test_global_or_unapproved_chords_are_rejected(keys: list[str]) -> None:
