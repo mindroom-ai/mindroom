@@ -25,6 +25,7 @@ from mindroom.oauth.credential_lifecycle import (
     load_oauth_credentials_snapshot_sync,
     oauth_credential_generation,
     oauth_credentials_have_required_scopes,
+    oauth_credentials_have_scopes,
     oauth_credentials_match_client_id,
     oauth_credentials_satisfy_identity_policy,
     refresh_oauth_credentials_sync,
@@ -40,6 +41,7 @@ from mindroom.oauth.providers import (
 )
 from mindroom.oauth.service import (
     OAUTH_ACCESS_REJECTED_REASON,
+    OAUTH_MISSING_WRITE_SCOPE_REASON,
     OAUTH_REFRESH_REJECTED_REASON,
     OAUTH_RESET_REQUIRED_REASON,
     oauth_connection_required,
@@ -567,6 +569,10 @@ class ScopedOAuthClientMixin:
             refreshed["expires_at"] = refreshed_expires_at
         if credentials.refresh_token:
             refreshed["refresh_token"] = credentials.refresh_token
+        # Google may answer with a narrower grant; keep the stored scopes only when it names none.
+        if credentials.granted_scopes is not None:
+            refreshed["scopes"] = list(credentials.granted_scopes)
+            refreshed.pop("scope", None)
         return refreshed
 
     def _consume_oauth_connection_required(self) -> tuple[bool, str | None]:
@@ -589,6 +595,19 @@ class ScopedOAuthClientMixin:
     def _stored_credentials_have_required_scopes(self, token_data: dict[str, Any]) -> bool:
         """Return whether stored credentials can authenticate this toolkit."""
         return oauth_credentials_have_required_scopes(self._oauth_provider, token_data)
+
+    def _write_scope_upgrade_result(self) -> str | None:
+        """Return the reconnect prompt when the stored grant authenticates this toolkit but lacks a provider scope."""
+        if self._provided_credentials is not None or self._should_fallback_to_original_auth():
+            return None
+        token_data = self._load_token_data()
+        if (
+            not token_data
+            or oauth_credentials_have_scopes(token_data, self._oauth_provider.scopes)
+            or not self._stored_credentials_have_required_scopes(token_data)
+        ):
+            return None
+        return self._structured_auth_failure(self._connection_required(reason=OAUTH_MISSING_WRITE_SCOPE_REASON))
 
     def _should_fallback_to_original_auth(self) -> bool:
         """Return whether the tool should defer to its original auth flow."""

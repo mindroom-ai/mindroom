@@ -15,7 +15,7 @@ import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar, Self
 from unittest.mock import patch
 
@@ -500,6 +500,7 @@ class _FakeMcpOAuthProvider:
     display_name = "Demo MCP"
     credential_service = "mcp_demo_oauth"
     scopes: tuple[str, ...] = ()
+    optional_scopes: Mapping[str, str] = MappingProxyType({})
     claim_validator = None
     requester_scoped_credentials = True
     legacy_credentials = None

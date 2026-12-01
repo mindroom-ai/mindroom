@@ -70,6 +70,7 @@ from mindroom.oauth.credential_lifecycle import (
     load_oauth_credentials_snapshot,
     load_oauth_credentials_status,
     oauth_account_label,
+    oauth_credentials_have_scopes,
     oauth_credentials_usable,
     oauth_verified_claim,
     refresh_oauth_credentials,
@@ -153,6 +154,8 @@ class OAuthStatusResponse(BaseModel):
     account_label: str | None = None
     hosted_domain: str | None = None
     capabilities: list[str] = Field(default_factory=list)
+    # Capabilities the connected grant lacks until the account reconnects, from the provider's optional scopes.
+    reconnect_to_enable: list[str] = Field(default_factory=list)
 
 
 class _UnknownOAuthProviderError(HTTPException):
@@ -1532,6 +1535,13 @@ async def connection_status(
         account_label=oauth_account_label(credentials),
         hosted_domain=oauth_verified_claim(credentials, "hd"),
         capabilities=list(provider.status_capabilities),
+        reconnect_to_enable=[
+            capability
+            for scope, capability in provider.optional_scopes.items()
+            if credentials_usable
+            and not has_service_account_config
+            and not oauth_credentials_have_scopes(credentials, (scope,))
+        ],
     )
 
 

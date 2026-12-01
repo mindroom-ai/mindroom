@@ -9,6 +9,7 @@ import base64
 import hashlib
 import json
 import threading
+import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -6810,6 +6811,53 @@ def test_oauth_credentials_usable_rejects_refresh_only_without_expiry(tmp_path: 
         )
         is False
     )
+
+
+@pytest.mark.parametrize(("service_account", "reconnect_to_enable"), [(False, ["Test filters"]), (True, [])])
+def test_status_keeps_a_grant_without_optional_scopes_connected_and_names_what_it_lacks(
+    tmp_path: Path,
+    service_account: bool,
+    reconnect_to_enable: list[str],
+) -> None:
+    """A reconnect cannot add a scope while a service account serves the provider, so status names none then."""
+    runtime_paths = _runtime_paths(
+        tmp_path,
+        {
+            "TEST_OAUTH_CLIENT_ID": "client-id",
+            "TEST_OAUTH_CLIENT_SECRET": "client-secret",
+            constants.OWNER_MATRIX_USER_ID_ENV: "@alice:example.org",
+        },
+    )
+    api_app = _make_test_app(runtime_paths, _config_payload(worker_scope="user_agent"))
+    provider = replace(
+        _fake_provider(scopes=("scope.read", "scope.filters")),
+        optional_scopes={"scope.filters": "Test filters"},
+    )
+    _publish_stored_oauth_credentials(
+        provider,
+        runtime_paths,
+        {
+            "client_id": "client-id",
+            "token": "stored-token",
+            "refresh_token": "stored-refresh-token",
+            "expires_at": time.time() + 3600,
+            "scopes": ["scope.read"],
+            "_source": "oauth",
+            "_oauth_provider": provider.id,
+        },
+    )
+
+    with (
+        patch("mindroom.api.oauth.snapshot_oauth_providers", return_value={provider.id: provider}),
+        patch("mindroom.api.oauth.oauth_provider_service_account_configured", return_value=service_account),
+        TestClient(api_app) as client,
+    ):
+        login_with_api_key(client)
+        status_response = client.get(f"/api/oauth/{provider.id}/status?agent_name=general")
+
+    assert status_response.status_code == 200
+    assert status_response.json()["connected"] is True
+    assert status_response.json()["reconnect_to_enable"] == reconnect_to_enable
 
 
 def test_status_rejects_refresh_only_credentials_without_expiry(tmp_path: Path) -> None:

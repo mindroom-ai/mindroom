@@ -55,6 +55,7 @@ GOOGLE_DRIVE_READ_OAUTH_SCOPES = (
     "https://www.googleapis.com/auth/drive.readonly",
 )
 GOOGLE_DRIVE_WRITE_SCOPE = "https://www.googleapis.com/auth/drive"
+GOOGLE_GMAIL_SETTINGS_SCOPE = "https://www.googleapis.com/auth/gmail.settings.basic"
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +67,8 @@ class _GoogleProviderSpec:
     # Requested after `_GOOGLE_IDENTITY_SCOPES`.
     service_scopes: tuple[str, ...]
     status_capabilities: tuple[str, ...]
+    # Service scopes a stored grant may lack and stay connected, with the capability each adds.
+    optional_service_scopes: tuple[tuple[str, str], ...] = ()
     include_granted_scopes: bool = True
     # The provisioned client is not verified for this scope, so Google warns about or blocks a request that asks for it;
     # the provider keeps its own sign-in instead of joining the Google consent group.
@@ -109,8 +112,9 @@ _GOOGLE_PROVIDERS = {
     "google_gmail": _GoogleProviderSpec(
         display_name="Gmail",
         tool_config_service="gmail",
-        service_scopes=("https://www.googleapis.com/auth/gmail.modify",),
-        status_capabilities=("Gmail read, send, draft, and mailbox management",),
+        service_scopes=("https://www.googleapis.com/auth/gmail.modify", GOOGLE_GMAIL_SETTINGS_SCOPE),
+        status_capabilities=("Gmail read, send, draft, and mailbox management", "Gmail filters"),
+        optional_service_scopes=((GOOGLE_GMAIL_SETTINGS_SCOPE, "Gmail filters"),),
     ),
     "google_sheets": _GoogleProviderSpec(
         display_name="Google Sheets",
@@ -375,6 +379,7 @@ def google_oauth_provider(provider_id: str) -> OAuthProvider:
         pkce_code_challenge_method="S256",
         runtime_bootstrapper=_google_runtime_bootstrapper,
         status_capabilities=spec.status_capabilities,
+        optional_scopes=dict(spec.optional_service_scopes),
         token_parser=_google_token_parser,
     )
 

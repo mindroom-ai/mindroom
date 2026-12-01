@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, cast
 
 import httpx
@@ -109,6 +110,7 @@ class _FakeOAuthProvider:
     credential_service = "demo_oauth"
     requester_scoped_credentials = False
     scopes: tuple[str, ...] = ()
+    optional_scopes: Mapping[str, str] = MappingProxyType({})
     claim_validator = None
     token_url = "https://oauth.example.test/token"  # noqa: S105
     legacy_credentials = None

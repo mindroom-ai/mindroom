@@ -16,6 +16,7 @@ from authlib.integrations.httpx_client import AsyncOAuth2Client
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials import manager as credentials_module
 from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.oauth.credential_lifecycle import oauth_credentials_have_required_scopes
 from mindroom.oauth.google import (
     _GOOGLE_IDENTITY_SCOPES,
     _GOOGLE_PROVISIONED_CLIENT_FETCHED_AT_KEY,
@@ -130,8 +131,8 @@ _CALENDAR_SCOPES = (
             "google_gmail",
             "Gmail",
             "gmail",
-            ("https://www.googleapis.com/auth/gmail.modify",),
-            ("Gmail read, send, draft, and mailbox management",),
+            ("https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.settings.basic"),
+            ("Gmail read, send, draft, and mailbox management", "Gmail filters"),
             True,
         ),
         (
@@ -965,3 +966,21 @@ def test_build_oauth_reconnect_instruction_omits_expiry_for_dashboard_link() -> 
         "Reconnect it with this MindRoom link. After reconnecting, retry the request. "
         f"Reconnect here: {connect_url}"
     )
+
+
+def test_gmail_grants_without_the_filter_scope_stay_usable() -> None:
+    """Gmail requests the filter scope but does not require it, so grants from before filters stay connected."""
+    provider = google_oauth_provider("google_gmail")
+
+    assert provider.optional_scopes == {"https://www.googleapis.com/auth/gmail.settings.basic": "Gmail filters"}
+    assert oauth_credentials_have_required_scopes(
+        provider,
+        {"scopes": [*_GOOGLE_IDENTITY_SCOPES, "https://www.googleapis.com/auth/gmail.modify"]},
+    )
+    assert not oauth_credentials_have_required_scopes(provider, {"scopes": list(_GOOGLE_IDENTITY_SCOPES)})
+
+
+def test_optional_scopes_must_be_requested() -> None:
+    """A provider cannot mark a scope optional that it never requests."""
+    with pytest.raises(ValueError, match="optional scopes"):
+        replace(google_oauth_provider("google_gmail"), optional_scopes={"https://example.com/unrequested": "Nothing"})

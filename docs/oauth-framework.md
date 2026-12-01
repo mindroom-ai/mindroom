@@ -167,6 +167,7 @@ These rules apply to built-in providers and to providers that plugins register (
   Saving a confidential client may omit `client_secret` only when `client_id` is unchanged, so changing its `client_id` requires the matching new secret.
 - Client config services cannot be copied through the generic copy route.
 - Automatic discovery with `oauth_runtime_bootstrapper()` can register a client dynamically, or use a client ID metadata document for a public client as described in [OAuth Client Registration](mcp.md#oauth-client-registration), only when the provider declares a provider-specific `client_config_services` entry to store it in.
+- `optional_scopes` (mapping of scope to capability name, default `{}`) lists requested scopes a stored grant may lack and stay connected; `/status` lists the capabilities such a grant lacks under `reconnect_to_enable`.
 - `requester_scoped_credentials=True` always stores the provider's tokens in the requester's `user` scope.
 - `pkce_code_challenge_method="S256"` enables PKCE; a custom `token_exchanger` receives `(provider, code, client_config, runtime_paths, code_verifier)` so it can send the verifier.
 - `allowed_email_domains`, `allowed_hosted_domains`, and a custom `claim_validator` restrict which accounts may connect.
