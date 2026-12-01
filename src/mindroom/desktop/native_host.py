@@ -32,6 +32,7 @@ from mindroom.desktop.native_config import (
     load_native_config,
     merge_single_controller_update,
     native_config_path,
+    new_pairing_id,
     save_native_config,
 )
 from mindroom.desktop.native_protocol import (
@@ -256,6 +257,7 @@ class NativeDesktopHost:
                         "ed25519": entry.controller.ed25519,
                         "allowed_requester_ids": list(entry.allowed_requester_ids),
                         "allowed_agent_names": list(entry.allowed_agent_names),
+                        "pairing_id": entry.pairing_id,
                     }
                     for entry in (config.controllers if config is not None else ())
                 ],
@@ -361,6 +363,11 @@ class NativeDesktopHost:
                 else:
                     raw_config = parameters.get("config")
                     config = NativeDesktopConfig.from_payload(raw_config)
+                    # Assign IDs to incoming entries only. A v1 update may carry over saved siblings below.
+                    config = replace(
+                        config,
+                        controllers=tuple(replace(entry, pairing_id=new_pairing_id()) for entry in config.controllers),
+                    )
                     if isinstance(raw_config, dict) and raw_config.get("v") == 1:
                         controllers, preserve_local_access = merge_single_controller_update(
                             self._config,
@@ -439,6 +446,7 @@ class NativeDesktopHost:
                         "controller": parameters.get("controller"),
                         "allowed_requester_ids": parameters.get("allowed_requester_ids"),
                         "allowed_agent_names": parameters.get("allowed_agent_names"),
+                        "pairing_id": new_pairing_id(),
                     },
                 )
                 try:
