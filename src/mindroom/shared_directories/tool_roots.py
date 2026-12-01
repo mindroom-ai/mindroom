@@ -10,6 +10,7 @@ process working directory its base dir falls back to.
 from __future__ import annotations
 
 import copy
+import functools
 import inspect
 import os
 from dataclasses import dataclass
@@ -17,7 +18,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from mindroom.path_safety import resolve_tool_base_dir, spell_output_paths
-from mindroom.tool_system.authoring import forwarding_wraps
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -84,7 +84,7 @@ def shared_directory_aware(path_parameter: str, *, writes: bool) -> Callable[[Ca
     def decorator(method: Callable[..., str]) -> Callable[..., str]:
         signature = inspect.signature(method)
 
-        @forwarding_wraps(method)
+        @functools.wraps(method)
         def wrapper(*args: object, **kwargs: object) -> str:
             bound = signature.bind(*args, **kwargs)
             toolkit: _SharedDirectoryAwareToolkit = bound.arguments["self"]

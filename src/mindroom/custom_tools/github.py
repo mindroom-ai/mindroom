@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from functools import wraps
 from html import unescape
 from itertools import islice
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, get_args
@@ -36,7 +37,7 @@ from mindroom.oauth.service import (
     oauth_connection_required,
 )
 from mindroom.redaction import redact_sensitive_text
-from mindroom.tool_system.authoring import Toolkit, forwarding_wraps, tool
+from mindroom.tool_system.authoring import Toolkit, tool
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -484,21 +485,23 @@ class GithubTools(Toolkit):
         return _github_provider_error_result(status_code, detail)
 
     def _wrap_oauth_function_entrypoints(self) -> None:
-        def with_oauth(entrypoint: Callable[..., str], name: str) -> Callable[..., str]:
-            @forwarding_wraps(entrypoint)
-            def oauth_entrypoint(*args: object, **kwargs: object) -> str:
+        for name, entrypoint in tuple(self.functions.items()):
+
+            @wraps(entrypoint)
+            def oauth_entrypoint(
+                *args: object,
+                _entrypoint: Callable[..., str] = entrypoint,
+                _tool_name: str = name,
+                **kwargs: object,
+            ) -> str:
                 try:
                     self._ensure_authenticated()
-                    return entrypoint(*args, **kwargs)
+                    return _entrypoint(*args, **kwargs)
                 except OAuthConnectionRequired as exc:
                     return json.dumps(oauth_connection_required_payload(exc))
                 except GithubException as exc:
-                    return self._handle_github_exception(name, exc)
+                    return self._handle_github_exception(_tool_name, exc)
 
-            return oauth_entrypoint
-
-        for name, entrypoint in tuple(self.functions.items()):
-            oauth_entrypoint = with_oauth(entrypoint, name)
             self.functions[name] = oauth_entrypoint
             setattr(self, name, oauth_entrypoint)
 

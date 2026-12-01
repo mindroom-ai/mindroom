@@ -11,7 +11,6 @@ from mindroom.agent_cli.lifetime import current_cli_lifetime
 from mindroom.agent_cli.shell_access import minimal_shell_problems
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_active
-from mindroom.tool_system.authoring import forwarding_wraps
 from mindroom.tool_system.tool_function import CONFIRMATION_GATES
 
 if TYPE_CHECKING:
@@ -63,7 +62,7 @@ def wrap_native_shell_window(toolkits: Sequence[AdaptedToolkit]) -> tuple[Adapte
 
 
 def _windowed(original: Callable[..., Any]) -> Callable[..., Any]:
-    @forwarding_wraps(original)
+    @functools.wraps(original)
     async def windowed(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         lifetime = current_cli_lifetime()
         owner = lifetime.owner if lifetime is not None else None

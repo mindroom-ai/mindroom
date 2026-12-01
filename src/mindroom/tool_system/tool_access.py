@@ -13,9 +13,8 @@ from typing import TYPE_CHECKING, Any
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
+from pydantic import ValidationError as PydanticValidationError
 from referencing import Registry
-
-from mindroom.tool_system.tool_schema import entrypoint_keywords
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Sequence
@@ -37,6 +36,30 @@ class InvalidToolArgumentsError(ValueError):
         if len(message) > _VALIDATION_MESSAGE_LIMIT:
             message = f"{message[: _VALIDATION_MESSAGE_LIMIT - 3]}..."
         super().__init__(message)
+
+    @classmethod
+    def from_unexpected_keyword(
+        cls,
+        parameters: Mapping[str, Any],
+        arguments: Mapping[str, object],
+        error: BaseException,
+    ) -> InvalidToolArgumentsError | None:
+        """Format a top-level keyword the runtime rejected, using only offered properties for hints."""
+        if not isinstance(error, PydanticValidationError):
+            return None
+        for item in error.errors(include_url=False, include_context=False, include_input=False):
+            loc = item.get("loc", ())
+            if (
+                item.get("type") == "unexpected_keyword_argument"
+                and len(loc) == 1
+                and isinstance(key := loc[0], str)
+                and key in arguments
+            ):
+                if not isinstance(properties := parameters.get("properties"), Mapping):
+                    return cls(f"Unexpected property {_property_label(key)} at $")
+                if key not in properties:
+                    return cls(_unexpected_property_detail({"properties": properties}, {key: None}, "$"))
+        return None
 
 
 class UnknownToolError(ValueError):
@@ -149,55 +172,16 @@ def _validation_detail(error: ValidationError) -> str:
     return f"{path}: value does not match the schema"
 
 
-_EXPLICIT_PROPERTY_RULES = {
-    "$ref",
-    "$dynamicRef",
-    "additionalProperties",
-    "patternProperties",
-    "unevaluatedProperties",
-    "allOf",
-    "anyOf",
-    "oneOf",
-    "not",
-    "if",
-    "dependentSchemas",
-}
-
-
-def _validate_implicit_tool_keywords(
-    function: ToolFunction,
-    schema: Mapping[str, Any],
-    arguments: dict[str, object],
-    runtime_keywords: AbstractSet[str],
-) -> None:
-    """Check extra keys when the entrypoint, not the schema author, decides which are accepted."""
-    properties = schema.get("properties")
-    if (
-        not isinstance(properties, Mapping)
-        or _EXPLICIT_PROPERTY_RULES.intersection(schema)
-        or not (unlisted := arguments.keys() - properties.keys() - runtime_keywords)
-    ):
-        return
-    keywords = entrypoint_keywords(function.entrypoint)
-    if keywords is not None and (rejected := unlisted - keywords):
-        # Hidden runtime keywords are accepted, but must never become suggestion candidates.
-        unexpected = {name: value for name, value in arguments.items() if name in rejected}
-        raise InvalidToolArgumentsError(_unexpected_property_detail(schema, unexpected, "$"))
-
-
 def validate_tool_arguments(
     schema: Mapping[str, Any] | ToolFunction,
     arguments: dict[str, object],
     *,
     nullable_optional_parameters: Collection[str] = (),
-    runtime_keywords: AbstractSet[str] = frozenset(),
 ) -> None:
     """Validate arguments locally without resolving remote schema references.
 
     When given a ``ToolFunction`` or ``nullable_optional_parameters``, explicit JSON ``null`` is admitted for optional
-    properties whose derived schema omitted ``null`` because their Python default is ``None``. For a ``ToolFunction``,
-    reject unrecognized keywords the entrypoint cannot accept unless the schema explicitly controls extra keys.
-    ``runtime_keywords`` are exact keys owned by the caller's middleware, exempt only from this implicit check.
+    properties whose derived schema omitted ``null`` because their Python default is ``None``.
     """
     if isinstance(schema, Mapping):
         raw_schema = schema
@@ -206,8 +190,6 @@ def validate_tool_arguments(
         raw_schema = schema.parameters
         nullable = (*schema.nullable_optional_parameters, *nullable_optional_parameters)
     validation_schema = _with_nullable_optional_properties(raw_schema, arguments, nullable)
-    if not isinstance(schema, Mapping):
-        _validate_implicit_tool_keywords(schema, validation_schema, arguments, runtime_keywords)
     try:
         Draft202012Validator(validation_schema, registry=Registry()).validate(arguments)
     except ValidationError as exc:

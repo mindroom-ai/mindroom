@@ -7,6 +7,7 @@ the schema. ``validated_entrypoint`` validates a call's arguments against the an
 
 from __future__ import annotations
 
+import functools
 import inspect
 from enum import Enum
 from types import NoneType, SimpleNamespace, UnionType
@@ -14,9 +15,6 @@ from typing import TYPE_CHECKING, Any, Literal, Union, cast, get_args, get_origi
 
 from docstring_parser import parse
 from pydantic import BaseModel, ConfigDict, validate_call
-from pydantic.experimental.arguments_schema import generate_arguments_schema
-
-from mindroom.tool_system.authoring import forwarding_wraps, forwards_keywords
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Collection, Mapping
@@ -35,13 +33,11 @@ _JSON_TYPES = {
     "frozenset": "array",
 }
 _UNNAMED_PARAMETERS = (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
-_OWN_VALIDATION = "__mindroom_validate_call__"
-_VALIDATION_CONFIG = ConfigDict(arbitrary_types_allowed=True)
 # Built once at import, which leaves pydantic no caller's namespace to keep: called inside a function, validate_call
 # keeps that frame's locals to resolve forward references, and from Python 3.13 those locals are a proxy that keeps the
 # frame and every frame below it alive for as long as the wrapper, and so the tool, lives. A tool's annotations resolve
 # in its own module either way. Types pydantic has no schema for, such as a client object, are checked with isinstance.
-_validate_call = validate_call(config=_VALIDATION_CONFIG)
+_validate_call = validate_call(config=ConfigDict(arbitrary_types_allowed=True))
 
 
 def tool_description(entrypoint: Callable[..., Any]) -> str:
@@ -121,11 +117,10 @@ def validated_entrypoint[F: Callable[..., Any]](entrypoint: F) -> F:
     tool stays an async generator function, so callers still recognize it as one.
     """
     validated = _validate_call(entrypoint)
-    vars(validated)[_OWN_VALIDATION] = entrypoint
     if not inspect.isasyncgenfunction(entrypoint):
         return validated
 
-    @forwarding_wraps(validated)
+    @functools.wraps(entrypoint)
     async def stream(*args: object, **kwargs: object) -> AsyncIterator[object]:
         inner = validated(*args, **kwargs)
         try:
@@ -135,56 +130,6 @@ def validated_entrypoint[F: Callable[..., Any]](entrypoint: F) -> F:
             await inner.aclose()
 
     return cast("F", stream)
-
-
-def entrypoint_keywords(entrypoint: Callable[..., Any]) -> set[str] | None:
-    """Return the runtime keyword names, or None for variadic or opaque entrypoints."""
-    keywords: set[str] = set()
-    seen: set[int] = set()
-    try:
-        while id(entrypoint) not in seen:
-            seen.add(id(entrypoint))
-            parameters = inspect.signature(entrypoint, follow_wrapped=False).parameters.values()
-            keywords.update(p.name for p in parameters if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY))
-            if not any(p.kind is p.VAR_KEYWORD for p in parameters):
-                return keywords
-            wrapped = getattr(entrypoint, "__wrapped__", None)
-            if wrapped is None:
-                return None
-            if getattr(entrypoint, _OWN_VALIDATION, None) is wrapped:
-                if (aliases := _validation_aliases(wrapped)) is None:
-                    return None
-                keywords.update(aliases)
-            elif not forwards_keywords(entrypoint, wrapped):
-                # Unknown wrappers (including external validate_call) may consume or translate extra keywords.
-                return None
-            entrypoint = wrapped
-    except (NameError, TypeError, ValueError):
-        return None
-    return None
-
-
-def _validation_aliases(entrypoint: Callable[..., Any]) -> set[str] | None:
-    """Read the argument schema; validate_call does not expose it on its wrapper."""
-    schema = generate_arguments_schema(entrypoint, schema_type="arguments", config=_VALIDATION_CONFIG)
-    if schema["type"] == "definitions":
-        schema = schema["schema"]
-    if schema["type"] != "arguments":
-        return None
-    aliases: set[str] = set()
-    for parameter in schema["arguments_schema"]:
-        alias = parameter.get("alias")
-        if alias is None or parameter.get("mode") == "positional_only":
-            continue
-        if isinstance(alias, str):
-            aliases.add(alias)
-            continue
-        paths = alias if alias and isinstance(alias[0], list) else [alias]
-        for path in paths:
-            if not isinstance(path, list) or len(path) != 1 or not isinstance(path[0], str):
-                return None
-            aliases.add(path[0])
-    return aliases
 
 
 def _resolved_annotations(entrypoint: Callable[..., Any], names: Collection[str]) -> dict[str, Any]:
@@ -306,7 +251,6 @@ def _inlined(node: Any, definitions: dict[str, Any], active: frozenset[str]) -> 
 
 __all__ = [
     "closed_parameters",
-    "entrypoint_keywords",
     "nullable_optional_parameters",
     "tool_description",
     "tool_parameters",

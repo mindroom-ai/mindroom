@@ -47,6 +47,7 @@ from mindroom.agent_cli.shell_contract import (
 )
 from mindroom.api.agent_cli import bind_agent_cli_registry, router
 from mindroom.cancellation import request_task_cancel
+from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.custom_tools.sleep import SleepTools
 from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, ToolBeforeCallContext, hook
 from mindroom.llm.media import Image
@@ -62,7 +63,7 @@ from mindroom.tool_system.authoring import Toolkit, current_call, passthrough_to
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, ToolValue
-from mindroom.tool_system.toolkits import adapt_toolkit
+from mindroom.tool_system.toolkits import adapt_toolkit, configure_toolkit_functions
 from tests.agent_tool_helpers import detached_policy
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, live_turn_tools_for_test, stored_session_state
 from tests.minimal_agent_fixtures import capture_bash_batch, cli_window, run_bash_batch, settled_receipt
@@ -319,7 +320,14 @@ async def _call_receipt(owner: LiveTurnTools, function: str) -> dict:
     return await settled_receipt(owner, queued["call_id"])
 
 
-async def _start_call(owner: LiveTurnTools, toolkit: str, function: str, **arguments: object) -> dict[str, object]:
+async def _start_call(
+    owner: LiveTurnTools,
+    toolkit: str,
+    function: str,
+    *,
+    raw_result: bool = False,
+    **arguments: object,
+) -> dict[str, object]:
     return await owner.operation(
         window=cli_window(),
         operation=ToolCallOperation(
@@ -328,6 +336,7 @@ async def _start_call(owner: LiveTurnTools, toolkit: str, function: str, **argum
             toolkit=toolkit,
             function=function,
             arguments=arguments,
+            raw_result=raw_result,
         ),
     )
 
@@ -337,33 +346,49 @@ async def _allow(key, arguments) -> None:
 
 
 @pytest.mark.asyncio
-async def test_cli_sleep_leaves_background_after_to_job_admission(tmp_path: Path) -> None:
-    """The CLI runs a valid sleep inline and leaves exact wait-budget validation to job middleware."""
+async def test_cli_keyword_hint_preserves_job_and_output_arguments(tmp_path: Path) -> None:
+    """The CLI hints on actual keyword errors and leaves reserved arguments to their middleware."""
+
+    def room_info(room_id: str = "") -> str:
+        pytest.fail(f"room_info ran with {room_id=}")
+
     sleep = SleepTools()
+    workspace = tmp_path / "workspace"
+    calculator = configure_toolkit_functions(CalculatorTools(), output_files=ToolOutputFilePolicy(workspace))
     actor = job_actor(*toolkit_job_tools(sleep, authored_name="sleep").values(), name="helper")
     owner = await _native_owner(
         tmp_path,
-        [],
+        [room_info],
         _allow,
         with_job_admission(actor, ()),
-        extra_toolkits=(adapt_toolkit(sleep, key="sleep"),),
+        extra_toolkits=(adapt_toolkit(sleep, key="sleep"), adapt_toolkit(calculator, key="calculator")),
     )
     runtime = await tool_job_runtime(tmp_path)
 
     async def command() -> None:
-        accepted = await _start_call(owner, "sleep", "sleep", seconds=0, background_after=None)
-        valid = await settled_receipt(owner, accepted["call_id"])
-        assert (valid["status"], valid["outcome"]) == ("completed", "Slept for 0 seconds")
+        for raw_result in (False, True):
+            typo = await _start_call(owner, "calls", "room_info", roomd="room", raw_result=raw_result)
+            failed = await owner.get_call(str(typo["call_id"]), wait=SETTLE_TIMEOUT_SECONDS, window=cli_window())
+            assert failed["status"] == "failed"
+            assert (
+                failed["outcome"] == 'Invalid tool arguments: Unexpected property "roomd" at $; did you mean "room_id"?'
+            )
 
-        invalid = await _start_call(owner, "sleep", "sleep", seconds=0, background_after="fast")
-        rejected = await settled_receipt(owner, invalid["call_id"])
-        assert rejected["status"] == "failed"
-        assert "background_after must be null or a finite nonnegative number" in str(rejected["outcome"])
+        queued = await _start_call(owner, "sleep", "sleep", seconds=0, background_after=None)
+        result = await settled_receipt(owner, queued["call_id"])
+        assert (result["status"], result["outcome"]) == ("completed", "Slept for 0 seconds")
 
-        typo = await _start_call(owner, "sleep", "sleep", seconds=0, background_aftr=None)
-        rejected = await settled_receipt(owner, typo["call_id"])
-        assert rejected["status"] == "failed"
-        assert rejected["outcome"] == 'Invalid tool arguments: Unexpected property "background_aftr" at $'
+        queued = await _start_call(
+            owner,
+            "calculator",
+            "calculate",
+            action="add",
+            a=1,
+            b=2,
+            mindroom_output_path="sum.json",
+        )
+        assert (await settled_receipt(owner, queued["call_id"]))["status"] == "completed"
+        assert json.loads((workspace / "sum.json").read_text())["result"] == 3
 
     try:
         with background_runtime_scope(owner.catalog.runtime_paths, runtime):

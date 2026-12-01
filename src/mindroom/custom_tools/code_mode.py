@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
 from pydantic import StrictFloat  # noqa: TC002 - the tool's runtime schema uses this annotation.
@@ -254,7 +254,13 @@ class _ScriptCalls:
             binding = await self.catalog.bind(key)
             self.calls[index] = name, "failed"
             authorize = partial(self._authorize, binding, invoking=True)
-            events = execute_agent_tool_call(binding, uuid4().hex, kwargs, authorize=authorize)
+            events = execute_agent_tool_call(
+                binding,
+                uuid4().hex,
+                kwargs,
+                authorize=authorize,
+                argument_error_parameters=cast("Mapping[str, object]", _guest_definition(binding)["parameters"]),
+            )
             with (
                 _session_scope(None),
                 recording_tool_call_summaries("Code Mode"),

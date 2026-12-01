@@ -21,10 +21,9 @@ from mindroom.agent_loop.spec import UnstoredSession
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.runs import RunRequirement
 from mindroom.runtime_resolution import resolve_agent_execution
-from mindroom.tool_jobs.background_after import BACKGROUND_AFTER
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
-from mindroom.tool_system.invocation import execute_tool_call, model_tool_outcome, run_tool_call
+from mindroom.tool_system.invocation import CallResult, model_tool_outcome, run_tool_call
 from mindroom.tool_system.progress import structured_result_requested
 from mindroom.tool_system.runtime_context import (
     detached_authority_scope,
@@ -41,6 +40,7 @@ from mindroom.tool_system.tool_function import (
     EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
     POLICY_CONFIRMATION_APPROVAL_TYPE,
     ToolGate,
+    ToolOutcome,
     close_toolkits,
     connect_toolkits,
 )
@@ -49,7 +49,7 @@ from mindroom.workers.named import named_workers_refusal
 from mindroom.workers.placements import placement_for_session
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 
     from mindroom.agent_loop.spec import RunContext
     from mindroom.config.main import Config
@@ -57,7 +57,7 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import RunRecord
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
-    from mindroom.tool_system.invocation import CallResult, ToolMiddleware
+    from mindroom.tool_system.invocation import ToolMiddleware
     from mindroom.tool_system.runtime_context import DetachedRequesterContext, ToolRuntimeContext
     from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolkitClose, ToolValue
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
@@ -541,14 +541,23 @@ def execute_agent_tool_call(
     *,
     authorize: Callable[[], Awaitable[None]] | None = None,
     requirement: RunRequirement | None = None,
+    argument_error_parameters: Mapping[str, object] | None = None,
 ) -> AsyncIterator[AgentToolCallEvent]:
     """Execute a prepared call without a provider request or transcript insertion.
 
     Caller must authorize immediately before dispatch. Waiting and continuation
     events require the response owner's control adapter; never bypass pause checks.
     Closing/cancelling waits for the synchronous leaves a call started before releasing the catalog.
+    Argument-error hints use the binding schema unless the caller supplies its own projection.
     """
-    return _execute_agent_tool_call(binding, call_id, arguments, authorize=authorize, requirement=requirement)
+    return _execute_agent_tool_call(
+        binding,
+        call_id,
+        arguments,
+        authorize=authorize,
+        requirement=requirement,
+        argument_error_parameters=argument_error_parameters,
+    )
 
 
 def execute_agent_shell_call(
@@ -591,7 +600,7 @@ def _admit_call(
         if not requirement.confirmation:
             return _failure(binding, call_id, arguments, requirement.denial_note)
     try:
-        validate_tool_arguments(binding.function, arguments, runtime_keywords={BACKGROUND_AFTER})
+        validate_tool_arguments(binding.function, arguments)
     except InvalidToolArgumentsError as exc:
         return _failure(binding, call_id, arguments, _invalid_arguments_reason(binding, arguments) or str(exc))
     limit = catalog.max_tool_calls_per_turn
@@ -625,6 +634,7 @@ async def _execute_agent_tool_call(
     shell_leaf: Callable[[dict[str, object]], Awaitable[object]] | None = None,
     authorize: Callable[[], Awaitable[None]] | None = None,
     requirement: RunRequirement | None = None,
+    argument_error_parameters: Mapping[str, object] | None = None,
 ) -> AsyncIterator[AgentToolCallEvent]:
     catalog = binding.catalog
     # The call runs with the arguments it was admitted with, whatever the caller does with its dict later.
@@ -656,13 +666,15 @@ async def _execute_agent_tool_call(
             async with owned_sync_tool_completion(JOB_CALL_EXECUTOR if job_owns_execution() else None):
                 with cli_dispatch_scope():
                     context = catalog.run.call_context(call_id)
-                    structured = None
-                    if structured_result_requested():
-                        structured = await run_tool_call(function, arguments, context, middleware=catalog.middleware)
-                        outcome = model_tool_outcome(function, structured)
+                    result = await run_tool_call(function, arguments, context, middleware=catalog.middleware)
+                    if (error := result.error) is not None:
+                        params = function.parameters if argument_error_parameters is None else argument_error_parameters
+                        if arg_error := InvalidToolArgumentsError.from_unexpected_keyword(params, arguments, error):
+                            result = CallResult("failed", ToolOutcome(content=str(arg_error), is_error=True))
+                    outcome = model_tool_outcome(function, result)
+                    structured = result if structured_result_requested() else None
+                    if structured is not None:
                         outcome = replace(outcome, content=structured_result_preview(outcome.content))
-                    else:
-                        outcome = await execute_tool_call(function, arguments, context, middleware=catalog.middleware)
         if outcome.images or outcome.audios or outcome.videos or outcome.files:
             yield AgentToolCallMedia(outcome)
         kind = "continuation_required" if outcome.stop_after_call else "completed"

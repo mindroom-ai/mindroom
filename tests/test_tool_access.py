@@ -2,25 +2,14 @@
 
 from __future__ import annotations
 
-import json
-from collections.abc import AsyncIterator  # noqa: TC003 - Validation resolves the tool's return annotation.
 from dataclasses import replace
-from functools import wraps
-from typing import TYPE_CHECKING, Annotated, Any, Optional
+from typing import Optional
 
 import pytest
-from pydantic import AliasChoices, ConfigDict, Field, validate_call
+from pydantic import ValidationError, validate_call
 
-from mindroom.custom_tools.calculator import CalculatorTools
-from mindroom.custom_tools.filesystem import FilesystemTools
-from mindroom.custom_tools.matrix_room import MatrixRoomTools
-from mindroom.custom_tools.sleep import SleepTools
 from mindroom.llm.provider import ToolSpec
-from mindroom.tool_jobs.background_after import BACKGROUND_AFTER
-from mindroom.tool_jobs.execution import project_definitions
-from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool
-from mindroom.tool_system.invocation import DETACHED_SESSION_ID, ToolCallContext, run_tool_call
-from mindroom.tool_system.output_files import ToolOutputFilePolicy
+from mindroom.tool_system.authoring import passthrough_tool
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.tool_access import (
     InvalidToolArgumentsError,
@@ -28,12 +17,8 @@ from mindroom.tool_system.tool_access import (
     tool_definition,
     validate_tool_arguments,
 )
-from mindroom.tool_system.tool_schema import entrypoint_keywords
-from mindroom.tool_system.toolkits import adapt_callable, configure_toolkit_functions, toolkit_function
+from mindroom.tool_system.toolkits import adapt_callable, toolkit_function
 from mindroom.tools.website import website_tools
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 def test_adapted_schema_is_a_copy_that_leaves_the_function_unchanged() -> None:
@@ -201,6 +186,44 @@ def test_validate_tool_arguments_reports_safe_field_details(schema: dict, argume
     assert str(exc.value) == f"Invalid tool arguments: {detail}"
 
 
+@pytest.mark.parametrize(
+    ("parameters", "detail"),
+    [
+        ({"properties": {"room_id": {}}}, 'Unexpected property "roomd" at $; did you mean "room_id"?'),
+        ({"properties": {"roomd": {}}}, None),
+        ({"properties": {}}, 'Unexpected property "roomd" at $'),
+        ({}, 'Unexpected property "roomd" at $'),
+    ],
+)
+def test_unexpected_keyword_error_uses_only_offered_properties(parameters: dict, detail: str | None) -> None:
+    """Do not report unoffered names as hints, and never include the input value."""
+
+    @validate_call
+    def lookup(room_id: str = "") -> str:
+        return room_id
+
+    arguments = {"roomd": "private-value"}
+    with pytest.raises(ValidationError) as exc:
+        lookup(**arguments)
+
+    error = InvalidToolArgumentsError.from_unexpected_keyword(parameters, arguments, exc.value)
+    assert (str(error) if error is not None else None) == (f"Invalid tool arguments: {detail}" if detail else None)
+    assert InvalidToolArgumentsError.from_unexpected_keyword(parameters, {}, exc.value) is None
+
+
+def test_unexpected_keyword_error_ignores_other_failures() -> None:
+    """A normal type error, even on an originally supplied key, is not a keyword rejection."""
+
+    @validate_call
+    def lookup(count: int) -> int:
+        return count
+
+    with pytest.raises(ValidationError) as exc:
+        lookup(count="wrong")
+    assert InvalidToolArgumentsError.from_unexpected_keyword({}, {"count": "wrong"}, exc.value) is None
+    assert InvalidToolArgumentsError.from_unexpected_keyword({}, {}, RuntimeError("internal")) is None
+
+
 def test_validate_tool_arguments_does_not_echo_large_values_or_keys() -> None:
     """Property names may be truncated, but submitted values must never appear in diagnostics."""
     secret = "private-value" * 10_000
@@ -290,205 +313,3 @@ def test_validate_tool_arguments_allows_explicit_null_only_for_derived_nullable_
         validate_tool_arguments(authored, {"query": "hi", "tag": None})
     with pytest.raises(ValueError, match="Invalid tool arguments"):
         validate_tool_arguments(authored_schema, {"query": "hi", "tag": None})
-
-
-def test_validate_tool_arguments_suggests_keyword_for_an_open_builtin_schema() -> None:
-    """A typo gets a hint without changing the built-in's published schema or tightening raw schema validation."""
-    function = toolkit_function(MatrixRoomTools(), "matrix_room")
-    assert function is not None
-    arguments = {"action": "agents", "limt": 5}
-
-    validate_tool_arguments(function.parameters, arguments)
-    with pytest.raises(InvalidToolArgumentsError) as exc:
-        validate_tool_arguments(function, arguments)
-    assert str(exc.value) == 'Invalid tool arguments: Unexpected property "limt" at $; did you mean "limit"?'
-    assert "additionalProperties" not in function.definition().parameters
-    validate_tool_arguments(function, {"action": "agents", "limit": 5})
-
-
-def test_validate_tool_arguments_only_exempts_wait_budget_from_implicit_validation() -> None:
-    """A runtime keyword leaves explicit schema rules and the set of offered suggestion candidates intact."""
-    function = toolkit_function(SleepTools(), "sleep")
-    assert function is not None
-    assert BACKGROUND_AFTER not in function.parameters["properties"]
-    runtime_keywords = {BACKGROUND_AFTER}
-    arguments = {"seconds": 0, BACKGROUND_AFTER: None}
-    validate_tool_arguments(function, arguments, runtime_keywords=runtime_keywords)
-
-    closed = replace(function, parameters={**function.parameters, "additionalProperties": False})
-    with pytest.raises(InvalidToolArgumentsError, match='Unexpected property "background_after"'):
-        validate_tool_arguments(closed, arguments, runtime_keywords=runtime_keywords)
-
-    (offered,) = project_definitions((function.definition(),), {function.name: None})
-    with pytest.raises(
-        InvalidToolArgumentsError,
-        match=r'Unexpected property "background_aftr".*did you mean "background_after"',
-    ):
-        validate_tool_arguments(
-            replace(function, parameters=offered.parameters),
-            {"seconds": 0, "background_aftr": None},
-            runtime_keywords=runtime_keywords,
-        )
-
-
-def test_validate_tool_arguments_allows_hidden_calculator_output_path(tmp_path: Path) -> None:
-    """The gateway admits the real wrapper's hidden keyword, but hints only at offered calculator inputs."""
-    calculator = configure_toolkit_functions(CalculatorTools(), output_files=ToolOutputFilePolicy(tmp_path))
-    function = toolkit_function(calculator, "calculate")
-    assert function is not None
-    assert "mindroom_output_path" not in function.parameters["properties"]
-    arguments = {"action": "add", "a": 1, "b": 2}
-    redirect = {"mindroom_output_path": "sum.json"}
-
-    validate_tool_arguments(function, {**arguments, **redirect})
-    receipt = function.entrypoint(**arguments, **redirect)
-    assert receipt["mindroom_tool_output"]["status"] == "saved_to_file"
-    assert json.loads((tmp_path / "sum.json").read_text())["result"] == 3
-
-    with pytest.raises(InvalidToolArgumentsError) as exc:
-        validate_tool_arguments(function, {"acton": "add", "a": 1, "b": 2, **redirect})
-    assert str(exc.value) == 'Invalid tool arguments: Unexpected property "acton" at $; did you mean "action"?'
-
-    for valid_redirect in ({}, redirect):
-        with pytest.raises(InvalidToolArgumentsError) as exc:
-            validate_tool_arguments(function, {**arguments, **valid_redirect, "mindroom_output_pat": "unused"})
-        assert str(exc.value) == 'Invalid tool arguments: Unexpected property "mindroom_output_pat" at $'
-
-
-def test_validate_tool_arguments_keeps_filesystem_wrapper_closed(tmp_path: Path) -> None:
-    """The actual shared-directory wrapper preserves closed keyword validation and typo hints."""
-    toolkit = configure_toolkit_functions(
-        FilesystemTools(base_dir=tmp_path),
-        output_files=ToolOutputFilePolicy(tmp_path),
-    )
-    function = toolkit_function(toolkit, "read_file")
-    assert function is not None
-    assert "additionalProperties" not in function.parameters
-    with pytest.raises(
-        InvalidToolArgumentsError,
-        match=r'Unexpected property "limt".*did you mean "limit"',
-    ):
-        validate_tool_arguments(function, {"path": "notes.txt", "limt": 5})
-
-
-@pytest.mark.asyncio
-async def test_validate_tool_arguments_leaves_wrapped_plugin_keywords_opaque(tmp_path: Path) -> None:
-    """A plugin may translate a legacy key; wraps copies the inner stream wrapper's metadata, not its behavior."""
-
-    async def lookup(query: str = "") -> AsyncIterator[str]:
-        yield query
-
-    stream = adapt_callable(lookup)
-    assert entrypoint_keywords(stream.entrypoint) == {"query"}
-
-    @passthrough_tool(parameters=dict(stream.parameters))
-    @wraps(stream.entrypoint)
-    async def legacy(*args: object, **kwargs: object) -> str:
-        if "q" in kwargs:
-            kwargs["query"] = kwargs.pop("q")
-        return "".join([chunk async for chunk in stream.entrypoint(*args, **kwargs)])
-
-    toolkit = configure_toolkit_functions(Toolkit(tools=[legacy]), output_files=ToolOutputFilePolicy(tmp_path))
-    function = toolkit_function(toolkit, "lookup")
-    assert function is not None
-    assert entrypoint_keywords(function.entrypoint) is None
-    arguments = {"q": "room"}
-    validate_tool_arguments(function, arguments)
-    context = ToolCallContext(run_id="gateway", session_id=DETACHED_SESSION_ID, user_id=None)
-    result = await run_tool_call(function, arguments, context, middleware=())
-    assert result.succeeded
-    assert result.value == "room"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("name", "expected"), [("choose", "room!"), ("validate_alias", "room"), ("alias", "room")])
-async def test_validate_tool_arguments_accepts_pydantic_validation_aliases(name: str, expected: str) -> None:
-    """Gateway admission preserves hidden Pydantic aliases, including on streaming @tool methods."""
-    alias_field = Field(alias="q")
-
-    class SearchTools(Toolkit):
-        @tool
-        async def choose(
-            self,
-            query: Annotated[str, Field(validation_alias=AliasChoices("query", "q"))] = "",
-        ) -> AsyncIterator[str]:
-            yield query
-            yield "!"
-
-        @tool
-        async def validate_alias(self, query: Annotated[str, Field(validation_alias="q")] = "") -> str:
-            return query
-
-        @tool
-        def alias(self, query: str = alias_field) -> str:
-            return query
-
-    function = toolkit_function(SearchTools(), name)
-    assert function is not None
-    assert set(function.parameters["properties"]) == {"query"}
-    arguments = {"q": "room"}
-    validate_tool_arguments(function, arguments)
-    context = ToolCallContext(run_id="gateway", session_id=DETACHED_SESSION_ID, user_id=None)
-    result = await run_tool_call(function, arguments, context, middleware=())
-    assert result.succeeded
-    assert result.value == expected
-
-    with pytest.raises(InvalidToolArgumentsError) as exc:
-        validate_tool_arguments(function, {**arguments, "quey": "typo"})
-    assert str(exc.value) == 'Invalid tool arguments: Unexpected property "quey" at $; did you mean "query"?'
-
-
-def test_validate_tool_arguments_leaves_opaque_pydantic_rules_to_runtime() -> None:
-    """An external validate_call can supply aliases and extra-key rules the gateway cannot inspect."""
-
-    @passthrough_tool(parameters={"type": "object", "properties": {"query": {"type": "string"}}})
-    @validate_call(config=ConfigDict(alias_generator=str.upper, extra="allow"))
-    def lookup(query: str = "") -> str:
-        return query
-
-    function = adapt_callable(lookup)
-    arguments = {"QUERY": "room"}
-    validate_tool_arguments(function, arguments)
-    assert function.entrypoint(**arguments) == "room"
-
-
-def test_validate_tool_arguments_allows_kwargs_and_named_compat_parameters() -> None:
-    """Extra keys remain valid when the entrypoint actually accepts them."""
-
-    def flexible(query: str, **options: object) -> object:
-        return options.get(query)
-
-    def lookup(query: str, *, legacy_tag: str = "") -> str:
-        return query + legacy_tag
-
-    validate_tool_arguments(adapt_callable(flexible), {"query": "hi", "extra": "value"})
-    function = adapt_callable(lookup)
-    validate_tool_arguments(
-        replace(
-            function,
-            parameters={**function.parameters, "properties": {"query": {"type": "string"}}},
-            compat_parameters=frozenset({"legacy_tag"}),
-        ),
-        {"query": "hi", "legacy_tag": "value"},
-    )
-
-
-@pytest.mark.parametrize(
-    "extra_schema",
-    [
-        {"additionalProperties": True},
-        {"additionalProperties": {"type": "integer"}},
-        {"patternProperties": {"^extra$": {"type": "integer"}}},
-        {"unevaluatedProperties": {"type": "integer"}},
-        *({key: [{"properties": {"extra": {"type": "integer"}}}]} for key in ("allOf", "anyOf", "oneOf")),
-        {"$ref": "#/$defs/options", "$defs": {"options": {"properties": {"extra": {"type": "integer"}}}}},
-    ],
-)
-def test_validate_tool_arguments_preserves_explicit_schema_rules(extra_schema: dict[str, Any]) -> None:
-    """Authored root rules take precedence over inferred keyword validation."""
-
-    @passthrough_tool(parameters={"type": "object", "properties": {"query": {"type": "string"}}, **extra_schema})
-    def lookup(query: str) -> str:
-        return query
-
-    validate_tool_arguments(adapt_callable(lookup), {"query": "hi", "extra": 5})

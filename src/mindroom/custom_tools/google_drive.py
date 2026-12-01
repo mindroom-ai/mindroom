@@ -8,6 +8,7 @@ import mimetypes
 import re
 import textwrap
 from contextlib import contextmanager
+from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
@@ -37,7 +38,6 @@ from mindroom.path_confinement import (
     open_directory_within_root,
     resolve_path_within_root,
 )
-from mindroom.tool_system.authoring import forwarding_wraps
 from mindroom.tool_system.settings import coerce_optional_finite_number
 from mindroom.tool_system.toolkits import toolkit_function_names
 from mindroom.tools.native_helpers import restrict_actions
@@ -412,19 +412,23 @@ class GoogleDriveTools(GoogleApiToolkit):
 
     def _wrap_write_scope_entrypoints(self) -> None:
         """Require full Drive scope only for registered write functions."""
-        function_name = "google_drive_write"
-        entrypoint = self.functions.get(function_name)
-        if entrypoint is None:
-            return
+        for function_name in ("google_drive_write",):
+            entrypoint = self.functions.get(function_name)
+            if entrypoint is None:
+                continue
 
-        @forwarding_wraps(entrypoint)
-        def write_scope_entrypoint(*args: object, **kwargs: object) -> object:
-            if result := self._write_scope_upgrade_result():
-                return result
-            return entrypoint(*args, **kwargs)
+            @wraps(entrypoint)
+            def write_scope_entrypoint(
+                *args: object,
+                _entrypoint: Callable[..., object] = entrypoint,
+                **kwargs: object,
+            ) -> object:
+                if result := self._write_scope_upgrade_result():
+                    return result
+                return _entrypoint(*args, **kwargs)
 
-        self.functions[function_name] = write_scope_entrypoint
-        setattr(self, function_name, write_scope_entrypoint)
+            self.functions[function_name] = write_scope_entrypoint
+            setattr(self, function_name, write_scope_entrypoint)
 
     def _coerce_size_limit(self, field_name: str, value: object) -> int | float | None:
         try:

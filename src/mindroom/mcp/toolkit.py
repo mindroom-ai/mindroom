@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 from contextlib import contextmanager
@@ -11,7 +12,7 @@ from typing import TYPE_CHECKING, cast
 from mindroom.mcp.config import resolved_mcp_tool_prefix
 from mindroom.mcp.errors import MCPToolCallError, MCPToolUnavailableError
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
-from mindroom.tool_system.authoring import Toolkit, forwarding_wraps, passthrough_tool
+from mindroom.tool_system.authoring import Toolkit, passthrough_tool
 from mindroom.tool_system.filters import tool_name_allowed
 
 if TYPE_CHECKING:
@@ -311,7 +312,7 @@ class MindRoomMCPToolkit(Toolkit):
 def _forwarding[T](method: Callable[..., Awaitable[T]]) -> Callable[..., Awaitable[T]]:
     """Return a function of its own that calls ``method``, so marking it as a tool leaves the method unmarked."""
 
-    @forwarding_wraps(method)
+    @functools.wraps(method)
     async def forward(*args: object, **kwargs: object) -> T:
         return await method(*args, **kwargs)
 

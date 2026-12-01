@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import replace
+from functools import wraps
 from typing import TYPE_CHECKING, Annotated
 from unittest.mock import AsyncMock
 
@@ -22,7 +23,6 @@ from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.code_mode import _SESSION
 from mindroom.custom_tools.job import JobTools
-from mindroom.custom_tools.sleep import SleepTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
 from mindroom.delegation.lifecycle import child_run_context, child_tool_runtime_context, start_child_turn
 from mindroom.delegation.state import DelegationChild
@@ -34,7 +34,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.session_storage.types import ConversationSession
 from mindroom.teams.members import _as_member
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
-from mindroom.tool_system.authoring import Toolkit, tool
+from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.declarations import ToolCategory, ToolExecutionTarget, ToolFileAccess, ToolStatus
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -50,6 +50,7 @@ from mindroom.tool_system.runtime_context import (
 )
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
+from mindroom.tool_system.tool_schema import validated_entrypoint
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, serialize_tool_execution_identity
 from mindroom.workers.models import WorkerSandboxConfig
@@ -516,13 +517,6 @@ async def test_guest_schemas_omit_reserved_arguments_without_changing_native_sch
     }
     parameters = {**total.parameters, "properties": properties, "required": ["scores", "mindroom_output_path"]}
     data = replace(data, functions=(replace(total, parameters=parameters),))
-    calculator = get_tool_by_name(
-        "calculator",
-        authority.runtime_paths,
-        tools=builtin_tool_registry(),
-        runtime_config=authority.config,
-        worker_target=None,
-    )
     result = await _script_result(
         f"""{_REFUSAL}
 schema = describe_tool('data', 'total')['parameters']
@@ -532,36 +526,18 @@ assert schema['required'] == ['scores']
 assert 'save their result to a file' in refusal(
     lambda: tool('data.total', scores=[1], mindroom_output_path='unused'), 'output path accepted',
 )
-assert 'save their result to a file' in refusal(
-    lambda: tool('calculator.calculate', action='add', a=1, b=2, mindroom_output_path='sum.json'),
-    'hidden calculator output path accepted',
-)
-assert '"result": 3' in tool('calculator.calculate', action='add', a=1, b=2)
 assert 'run in the background' in refusal(
-    lambda: tool('data.total', scores=[1], background_after=0), 'backgrounding accepted',
+    lambda: tool('data.total', scores=[1], background_after=None), 'backgrounding accepted',
 )
 'projected'
 """,
         authority,
         data,
-        adapt_toolkit(calculator, key="calculator"),
     )
     assert "Result: projected" in result
     assert "mindroom_output_path" in parameters["properties"]
     assert "background_after" in parameters["properties"]
     assert parameters["required"] == ["scores", "mindroom_output_path"]
-
-
-@pytest.mark.asyncio
-async def test_guest_sleep_rejects_background_after_even_when_null(authority: DetachedRequesterContext) -> None:
-    """The same sleep call admitted by the CLI is refused before guest tool validation."""
-    result = await _script_result(
-        "tool('sleep.sleep', seconds=0, background_after=None)",
-        authority,
-        adapt_toolkit(SleepTools(), key="sleep"),
-        error=True,
-    )
-    assert "Code Mode tool calls cannot run in the background" in result
 
 
 @pytest.mark.asyncio
@@ -627,30 +603,53 @@ print(refusal(lambda: tool('data.fail'), 'invalid arguments did not raise'))
 
 
 @pytest.mark.asyncio
-async def test_guest_keyword_typo_suggests_a_fix_before_dispatch(authority: DetachedRequesterContext) -> None:
-    """A plugin's derived schema gives the guest a hint without blocking its runtime aliases."""
+async def test_guest_keyword_typos_use_runtime_validation(authority: DetachedRequesterContext) -> None:
+    """Only rejected keywords get hints; native aliases and legacy plugin translations still reach the body."""
 
     class EntriesTools(Toolkit):
+        @tool
+        def room_info(self, room_id: str = "") -> str:
+            pytest.fail(f"room_info ran with {room_id=}")
+
         @tool
         def list_entries(self, query: Annotated[str, Field(validation_alias=AliasChoices("query", "q"))] = "") -> str:
             return json.dumps({"query": query})
 
-        @tool
-        def lookup(self, query: Annotated[str, Field(alias="q")] = "") -> str:
-            return query
+    @validated_entrypoint
+    def lookup(query: str = "") -> str:
+        return query
+
+    @passthrough_tool(parameters={"type": "object", "properties": {"query": {"type": "string"}}})
+    @wraps(lookup)
+    def legacy_lookup(**kwargs: str) -> str:
+        if "q" in kwargs:
+            kwargs["query"] = kwargs.pop("q")
+        return lookup(**kwargs)
+
+    entries = adapt_toolkit(EntriesTools(), key="entries")
+    room_info, *other = entries.functions
+    properties = {**room_info.parameters["properties"], "mindroom_output_path": {}, "background_after": {}}
+    room_info = replace(room_info, parameters={**room_info.parameters, "properties": properties})
 
     result = await _script_result(
         f"""{_REFUSAL}
 import json
-print(refusal(lambda: tool('entries.list_entries', q='room', quey='typo'), 'typo accepted'))
-assert tool('entries.lookup', q='room') == 'room'
-json.loads(tool('entries.list_entries', q='room'))['query']
+print(refusal(lambda: tool('entries.room_info', roomd='room'), 'typo accepted'))
+for typo in ('background_aftr', 'mindroom_output_pat'):
+    error = refusal(lambda: tool('entries.room_info', **{{typo: 'unused'}}), 'typo accepted')
+    assert error == f'Invalid tool arguments: Unexpected property "{{typo}}" at $', error
+print(refusal(lambda: tool('entries.list_entries', quey='private-value'), 'typo accepted'))
+assert tool('plugin.lookup', q='legacy') == 'legacy'
+json.loads(tool('entries.list_entries', q='works'))['query']
 """,
         authority,
-        adapt_toolkit(EntriesTools(), key="entries"),
+        replace(entries, functions=(room_info, *other)),
+        adapt_toolkit(Toolkit(tools=[legacy_lookup]), key="plugin"),
     )
+    assert 'Invalid tool arguments: Unexpected property "roomd" at $; did you mean "room_id"?' in result
     assert 'Invalid tool arguments: Unexpected property "quey" at $; did you mean "query"?' in result
-    assert "Result: room" in result
+    assert "private-value" not in result
+    assert "Result: works" in result
 
 
 @pytest.mark.asyncio
