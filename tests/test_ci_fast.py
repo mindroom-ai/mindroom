@@ -120,6 +120,21 @@ def test_revision_and_working_tree_are_isolated(checkout: tuple[Path, Path], mon
     assert untracked.read_text(encoding="utf-8") == "untracked file detected\n"
 
 
+def test_custom_log_root_keeps_existing_runs(checkout: tuple[Path, Path]) -> None:
+    """A caller-owned log root is not subject to the runner's retention policy."""
+    repo, venv = checkout
+    old_run = repo.parent / "logs" / "run-unrelated"
+    old_run.mkdir(parents=True)
+    marker = old_run / "keep.txt"
+    marker.write_text("keep me\n", encoding="utf-8")
+    os.utime(old_run, (0, 0))
+
+    result = _run(repo, "--venv", str(venv), "--rev", "HEAD")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert marker.read_text(encoding="utf-8") == "keep me\n"
+
+
 def test_working_tree_ignores_linked_node_modules(checkout: tuple[Path, Path]) -> None:
     """Dependency symlinks are not copied, even if Git lists them as untracked files."""
     repo, venv = checkout

@@ -42,7 +42,9 @@ fork=; if [[ -n $base_sha ]]; then fork=$(git_repo merge-base "$base_sha" "$sha"
 log_root=${MINDROOM_CI_FAST_LOG_ROOT:-${TMPDIR:-/tmp}/mindroom-ci-fast-$(id -u)}
 mkdir -p "$log_root"
 [[ -O $log_root && ! -L $log_root ]] || die "log root must be a directory you own: $log_root"
-find "$log_root" -mindepth 1 -maxdepth 1 -type d -name 'run-*' -mmin +2880 -exec rm -rf {} +
+if [[ -z ${MINDROOM_CI_FAST_LOG_ROOT+x} ]]; then
+    find "$log_root" -mindepth 1 -maxdepth 1 -type d -name 'run-*' -mmin +2880 -exec rm -rf {} +
+fi
 run=$(mktemp -d "$log_root/run-${sha:0:12}-$(date +%Y%m%dT%H%M%S)-XXXXXX")
 run=$(cd "$run" && pwd -P)
 logs=$run/logs; tree=$run/tree
@@ -218,7 +220,13 @@ frontend() {
         if [[ $path =~ ^frontend/.*\.(js|jsx|ts|tsx|json|css|scss|md)$ ]]; then
             files+=("./${path#frontend/}")
         fi
-    done < <(if $all; then git ls-files -z -- frontend/; else cat "$run/paths"; fi)
+    done < <(
+        if changed frontend/.prettierignore 'frontend/.prettierrc*' 'frontend/prettier.config.*' frontend/package.json; then
+            git ls-files -z -- frontend/
+        else
+            cat "$run/paths"
+        fi
+    )
     cd frontend
     local modules=$repo/frontend/node_modules
     if [[ -d $modules && $modules -nt $repo/frontend/bun.lock && $modules -nt $repo/frontend/package.json ]] &&
@@ -257,7 +265,7 @@ if changed src/mindroom/ .github/scripts/generate_config_schema.py frontend/src/
 if changed scripts/sync_config.py src/mindroom/cli/config.py src/mindroom/model_defaults.py cluster/k8s/instance/default-config.yaml; then commands+=(scripts/sync_config.py); fi
 if changed src/mindroom/commands.py src/mindroom/commands/ README.md; then commands+=(README.md); fi
 render_markdown=false
-if changed docs/ src/mindroom/ README.md skills/mindroom-docs/references/; then
+if changed docs/ src/mindroom/ README.md skills/mindroom-docs/references/ pyproject.toml uv.lock; then
     render_markdown=true
     commands+=(docs/run_markdown_code_runner.py)
 fi
