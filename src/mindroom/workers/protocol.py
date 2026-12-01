@@ -38,9 +38,10 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity, WorkerSco
 # 13: ExecuteResponse carries `is_error` and `counts_as_tool_failure` so failed tool outcomes cross the worker boundary without raising.
 # 14: sandbox requests confine runner-side filesystem tools to file_access="workspace" with no shared directory roots.
 # 15: shell execution requests use `kill_after` instead of `timeout` in tool kwargs.
+# 16: ExecuteRequest config_snapshot may carry ai_policy for worker-side AI-service tool enforcement.
 # A wire model change bumps this, except an opt-in field declared with ``exclude_if``;
 # `tests/test_worker_protocol_schema.py` pins each version's schema.
-WORKER_PROTOCOL_VERSION = 15
+WORKER_PROTOCOL_VERSION = 16
 
 FailureKind = Literal["tool", "worker"]
 
@@ -57,8 +58,9 @@ class WorkerRoute(_WireModel):
 
     ``execution_identity`` is written by ``serialize_tool_execution_identity`` and read back by
     ``parse_tool_execution_identity_payload``. ``config_snapshot`` holds the live config fields runners resolve,
-    for runners that mount no config. ``base_dir`` is the calling agent's tool workspace, relative to the shared
-    storage root when the request names a worker, which the worker confines before acting in it.
+    or just ``ai_policy`` for a Docker worker that reads its projected startup config. ``base_dir`` is the calling
+    agent's tool workspace, relative to the shared storage root when the request names a worker, which confines it
+    before acting in it.
     """
 
     protocol: int

@@ -193,7 +193,7 @@ def test_worker_projection_preserves_policy_not_provider_secrets() -> None:
             "models": {"default": {"provider": "openai", "id": "test", "api_key": "test-key"}},
         },
     )
-    projected = worker_config_data(config.runtime_model_dump())
+    projected = worker_config_data(config.runtime_model_dump(), include_ai_policy=True)
     policy = Config.model_validate(projected).ai_policy
     assert policy is not None
     assert policy == config.ai_policy

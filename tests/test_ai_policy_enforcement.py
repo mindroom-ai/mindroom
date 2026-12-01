@@ -828,8 +828,66 @@ async def test_ai_tool_retag_cannot_authorize_a_retained_endpoint(
     with tool_runtime_context(context), pytest.raises(AIPolicyError, match=name) as blocked:
         await middleware(call, retained_entrypoint)
     retained_entrypoint.assert_not_awaited()
-    assert blocked.value.destination_tags == (("cloud",) if originally_tagged else ())
+    assert blocked.value.destination_tags == ()
     assert forbid_outbound_network == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_defaults", [False, True], ids=["agent", "defaults"])
+@pytest.mark.parametrize("change", ["retag", "endpoint", "remove-tool", "remove-agent", "unrelated"])
+async def test_retained_ai_tool_needs_surviving_tags_and_unchanged_settings(
+    runtime_paths: RuntimePaths,
+    use_defaults: bool,
+    change: str,
+) -> None:
+    """A new policy cannot authorize a retired Jina binding, even if it accepts both tags."""
+    endpoint = {"jina": {"base_url": "https://retiring.example.test"}}
+    config = Config.model_validate(
+        {
+            "agents": {"agent": {"display_name": "Agent", **({"tools": [endpoint]} if not use_defaults else {})}},
+            "defaults": {"tools": [endpoint]} if use_defaults else {},
+            "ai_policy": {"default": ["zdr", "local"], "tool_tags": {"jina": ["zdr"]}},
+        },
+    )
+    live = config.model_copy(deep=True)
+    assert live.ai_policy is not None
+    holder = live.defaults if use_defaults else live.agents["agent"]
+    match change:
+        case "retag":
+            live.ai_policy.tool_tags["jina"] = ["local"]
+        case "endpoint":
+            holder.tools[0].overrides["base_url"] = "https://replacement.example.test"
+        case "remove-tool":
+            holder.tools.clear()
+        case "remove-agent":
+            live.agents.pop("agent")
+        case "unrelated":
+            live.ai_policy.purposes["summary"] = []
+    context = _retained_tool_context(config, runtime_paths, lambda: live)
+    entrypoint = AsyncMock(return_value="sent")
+    function = ToolFunction(
+        name="jina",
+        registered_toolkit="jina",
+        description=None,
+        parameters={},
+        entrypoint=entrypoint,
+    )
+    call = ToolCall(
+        function=function,
+        arguments={},
+        context=ToolCallContext(run_id="run", session_id="session", user_id=None),
+    )
+    middleware = tool_hooks.build_tool_hook_middleware(HookBindings(), config, runtime_paths)
+
+    with tool_runtime_context(context):
+        if change == "unrelated":
+            assert await middleware(call, entrypoint) == "sent"
+            entrypoint.assert_awaited_once_with({})
+        else:
+            with pytest.raises(AIPolicyError, match=r"tools\.jina is blocked") as blocked:
+                await middleware(call, entrypoint)
+            assert blocked.value.destination_tags == ()
+            entrypoint.assert_not_called()
 
 
 async def _retained_memory_call(

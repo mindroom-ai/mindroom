@@ -9171,6 +9171,7 @@ visibility = [
 path = "mindroom.tool_system.tool_hooks"
 depends_on = [
     "mindroom.ai_policy",
+    "mindroom.config.resolution",
     "mindroom.tool_system.declarations",
     "mindroom.egress_broker",
     "mindroom.egress_broker.env",

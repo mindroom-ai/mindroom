@@ -724,8 +724,8 @@ def app_sandbox_mount(app: FastAPI) -> _PinnedSandboxMount | None:
 def request_runtime_config(app: FastAPI, config_snapshot: dict[str, Any] | None) -> Config:
     """Return the config one request runs under: the primary's live snapshot when sent, else the startup config.
 
-    Deployments give runners no config file from the primary, so agents exist only
-    in the allowlisted snapshot the authenticated primary sends.
+    Static and Kubernetes runners resolve agents from the primary's allowlisted snapshot. A policy-only
+    request to a dedicated Docker worker keeps the container-relative paths from its startup projection.
     Plugins missing from this runner are skipped silently here, because every
     request carries the snapshot and would otherwise repeat the same log line.
     """
@@ -733,9 +733,12 @@ def request_runtime_config(app: FastAPI, config_snapshot: dict[str, Any] | None)
     if config_snapshot is None:
         return context.config
     try:
-        return _primary_validated_config(config_snapshot, context.runtime_paths, log_skipped_plugins=False)
+        config = _primary_validated_config(config_snapshot, context.runtime_paths, log_skipped_plugins=False)
     except ValidationError as exc:
         raise HTTPException(status_code=400, detail=f"Invalid config_snapshot: {exc}") from exc
+    if config_snapshot.keys() == {"ai_policy"} and sandbox_exec.runner_uses_dedicated_worker(context.runtime_paths):
+        return context.config.model_copy(update={"ai_policy": config.ai_policy})
+    return config
 
 
 def _protocol_failure(protocol: int) -> WorkerFailure | None:

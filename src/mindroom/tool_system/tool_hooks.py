@@ -18,8 +18,9 @@ from functools import reduce
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
-from mindroom.ai_policy import require_tags_allowed, require_tool_allowed
+from mindroom.ai_policy import require_tags_allowed
 from mindroom.background_tasks import wait_for_future_until_complete
+from mindroom.config.resolution import authored_tool_entries
 from mindroom.egress_broker.env import egress_broker_enabled
 from mindroom.hooks import (
     EVENT_TOOL_AFTER_CALL,
@@ -638,28 +639,54 @@ def _record_failure(
     )
 
 
+def _authored_tool_overrides(config: Config, agent_name: str | None, toolkit: str) -> dict[str, object] | None:
+    """Return the effective overrides of an offered toolkit, or None if it is no longer configured."""
+    if agent_name is not None and agent_name not in config.agents:
+        return None
+    entries = (
+        ((entry.name, entry.overrides) for entry in config.defaults.tools)
+        if agent_name is None
+        else ((entry.name, entry.tool_config_overrides) for entry in authored_tool_entries(config, agent_name))
+    )
+    expanded: dict[str, object] | None = None
+    for name, overrides in entries:
+        if name == toolkit:
+            return overrides
+        if toolkit in config.expand_tool_names([name]):
+            expanded = {}  # An implied or preset toolkit does not inherit its owner's overrides.
+    return expanded
+
+
 def _require_live_ai_tool_policy(
     resolved_context: _ResolvedToolContext,
     registered_toolkit: str | None,
     construction_config: Config,
 ) -> None:
     """Check live policy against the registered toolkit and its retained endpoint's tags."""
-    policy = resolved_context.current_config.ai_policy
-    if registered_toolkit is None or policy is None:
+    live = resolved_context.current_config
+    if registered_toolkit is None or (policy := live.ai_policy) is None:
         return
-    # Tool factories stay pinned to the turn, but policy can be tightened mid-turn.
     tools = current_plugins(resolved_context.config, resolved_context.runtime_paths).tools
-    is_ai_service = is_ai_service_tool(registered_toolkit, tools.get(registered_toolkit))
-    require_tool_allowed(policy, registered_toolkit, is_ai_service=is_ai_service)
-    if is_ai_service and (construction_policy := construction_config.ai_policy) is not policy:
-        tags = () if construction_policy is None else construction_policy.tool_tags.get(registered_toolkit, ())
-        require_tags_allowed(
-            policy,
-            purpose="ai_tool",
-            destination=f"tools.{registered_toolkit}",
-            tags=tags,
-            site="ai_tool",
+    if not is_ai_service_tool(registered_toolkit, tools.get(registered_toolkit)):
+        return
+    tags = policy.tool_tags.get(registered_toolkit, ())
+    if live is not construction_config:
+        old_policy = construction_config.ai_policy
+        old_tags = old_policy.tool_tags.get(registered_toolkit, ()) if old_policy is not None else ()
+        settings = _authored_tool_overrides(live, resolved_context.agent_name, registered_toolkit)
+        unchanged = settings is not None and settings == _authored_tool_overrides(
+            construction_config,
+            resolved_context.agent_name,
+            registered_toolkit,
         )
+        tags = tuple(tag for tag in tags if tag in old_tags) if unchanged else ()
+    require_tags_allowed(
+        policy,
+        purpose="ai_tool",
+        destination=f"tools.{registered_toolkit}",
+        tags=tags,
+        site="ai_tool",
+    )
 
 
 async def _execute_bridge(  # noqa: C901, PLR0915
