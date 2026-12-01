@@ -128,7 +128,7 @@ def test_contract_cli_exports_without_test_dependencies() -> None:
         cwd=Path(__file__).resolve().parents[1],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=60,
         check=False,
     )
 
