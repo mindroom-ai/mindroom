@@ -114,11 +114,6 @@ class PendingEvent:
     # A held-back message can keep its released notice after an edit addresses someone else.
     for_this_agent: bool = True
 
-    @property
-    def display_event_ids(self) -> tuple[str, ...]:
-        """Return the visible messages the queue indicator belongs to, not their hidden route."""
-        return self.facts.routed_event_ids or (self.event.event_id,)
-
     def close(self) -> None:
         """Release this event's claim and queued notice when it will not dispatch; idempotent."""
         if self.claim is not None:

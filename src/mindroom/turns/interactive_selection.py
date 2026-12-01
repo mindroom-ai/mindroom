@@ -160,7 +160,6 @@ class InteractiveSelections:
         try:
             reservation = await self.deps.response_runner.lifecycle_coordinator.reserve_response_lifecycle(
                 response_envelope,
-                display_event_ids=facts.routed_event_ids,
             )
         except BaseException:
             self.deps.retry_dispatch_sources(response_target.room_id, (source_event_id,))

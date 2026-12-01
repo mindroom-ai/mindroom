@@ -1887,6 +1887,22 @@ async def test_pending_mid_turn_shows_a_bystanders_judged_correction_but_not_the
     assert queue.pending_mid_turn_snapshot() == ({"event_id": "$fix", "state": "steering"},)
 
 
+def test_active_requesters_queue_badge_survives_rebinding_before_release() -> None:
+    """A queued remark previously made for the active reply stays visible without steering the next one."""
+    queue = _Conversation(active_requester_id=_REQUESTER)
+    queue.add_waiting_human_message("$next", requester_id=_REQUESTER, mentions_nobody=True)
+    queue.bind_active_requester(_OTHER)
+    assert queue.pending_mid_turn_snapshot() == ({"event_id": "$next", "state": "queued"},)
+
+
+def test_pending_mid_turn_omits_synthetic_rerun_ids() -> None:
+    """A rerun waiting for the lock still queues internally but cannot receive a Matrix badge."""
+    queue = _Conversation()
+    queue.add_waiting_human_message("rerun:$reaction")
+    assert queue.pending_human_messages == 1
+    assert queue.pending_mid_turn_snapshot() == ()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("verdict", [False, True], ids=["cannot-wait", "can-wait"])
 async def test_a_verdict_after_a_tool_batch_marks_the_waiting_message(*, verdict: bool) -> None:

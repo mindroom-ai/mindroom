@@ -1449,6 +1449,7 @@ visibility = [
     "mindroom.response_turn",
     "mindroom.reply_turn.locked_turn",
     "mindroom.teams",
+    "mindroom.approval.execution",
 ]
 
 [[modules]]
@@ -1592,6 +1593,7 @@ depends_on = [
     "mindroom.agents",
     "mindroom.ai",
     "mindroom.ai_run_metadata",
+    "mindroom.ai_runtime",
     "mindroom.approval.receipt_readers",
     "mindroom.approval.resume",
     "mindroom.approval.tool_owners",
@@ -9714,7 +9716,6 @@ depends_on = [
     "mindroom.coalescing.policy",
     "mindroom.constants",
     "mindroom.dispatch_recovery_context",
-    "mindroom.mid_turn",
     "mindroom.model_selection",
     "mindroom.response_admission",
     "mindroom.dispatch_source",
@@ -14757,7 +14758,6 @@ visibility = [
     "mindroom.turns.ingress",
     "mindroom.voice.ingress",
     "mindroom.coalescing.batch",
-    "mindroom.coalescing.gate",
 ]
 
 [[modules]]

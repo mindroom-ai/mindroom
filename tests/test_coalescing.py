@@ -2504,7 +2504,7 @@ async def test_held_follow_ups_keep_their_indicators_and_fifo_order_across_reque
         is_shutting_down=lambda: False,
         wait_for_thread_response_idle=lifecycle.wait_for_thread_idle,
     )
-    lifecycle.queued_follow_up_event_ids = gate.queued_follow_up_event_ids
+    lifecycle.queued_follow_up_notices = gate.queued_follow_up_notices
     snapshot = lifecycle.pending_mid_turn_callback(target)
     assert snapshot is not None
     for event_id, requester, send_mode, mentions in (

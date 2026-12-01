@@ -272,12 +272,18 @@ def _last_edit(turn: _Turn, event_id: str) -> dict[str, Any]:
     return [c for c in turn.homeserver.writes if c.get("m.relates_to", {}).get("event_id") == event_id][-1]
 
 
-def _assert_steered(final: dict[str, Any], *, show_reasoning: bool = False) -> None:
-    """A steered reply remains completed, including in its Matrix replacement content."""
+def _completed_run_metadata(final: dict[str, Any]) -> dict[str, Any]:
     assert final[STREAM_STATUS_KEY] == "completed"
     run_metadata = ai_run(final)
     assert run_metadata is not None
-    assert (run_metadata["status"], run_metadata["ended_for"]) == ("completed", "steer")
+    assert run_metadata["status"] == "completed"
+    return run_metadata
+
+
+def _assert_steered(final: dict[str, Any], *, show_reasoning: bool = False) -> None:
+    """A steered reply remains completed, including in its Matrix replacement content."""
+    run_metadata = _completed_run_metadata(final)
+    assert run_metadata["ended_for"] == "steer"
     assert run_metadata["model"]
     if show_reasoning:
         reasoning = visible_content_from_content(final)[REASONING_CONTENT_KEY]
@@ -402,7 +408,7 @@ async def test_steer_finishes_old_reply_and_followup_replays_its_tools(
     assert new_reply.event_id is not None
     assert new_reply.event_id != old_reply.event_id
     assert _answered_sources(turn) == [_SOURCE, _STEER]
-    assert "ended_for" not in (ai_run(_last_edit(turn, new_reply.event_id)) or {})
+    assert "ended_for" not in _completed_run_metadata(_last_edit(turn, new_reply.event_id))
     await _assert_settled(turn, _SOURCE)
     await _assert_settled(turn, _STEER)
 

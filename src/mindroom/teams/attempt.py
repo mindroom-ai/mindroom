@@ -197,7 +197,7 @@ class TeamAttempt:
             tool_count=len(run_tool_executions(record)),
             prepared_history=self.prepared_history,
             error_info=error_info,
-            ended_for="steer" if reply_ended_for_follow_up() else None,
+            ended_for_follow_up=reply_ended_for_follow_up(),
         )
         if self.configured_team_name is None:
             content[TEAM_MEMBERS_CONTENT_KEY] = list(self.members.requested_agent_names)

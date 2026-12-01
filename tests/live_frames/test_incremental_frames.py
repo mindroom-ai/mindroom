@@ -616,6 +616,15 @@ async def test_every_mutation_path_updates_live_frame(tmp_path: Path, monkeypatc
         await harness.check(streaming, expect=True)
         await harness.check(streaming, expect=False)
 
+    pending: tuple[dict[str, str], ...] = ()
+    streaming.pending_mid_turn_callback = lambda: pending
+    await harness.check(streaming, expect=False)
+    for pending in (({"event_id": "$next", "state": "queued"},), ({"event_id": "$next", "state": "steering"},), ()):
+        frame = await harness.check(streaming, expect=True)
+        assert frame is not None
+        assert frame["delta"] == {"pending_mid_turn": list(pending)}
+        await harness.check(streaming, expect=False)
+
     streaming.event_id = "$reply-2"
     state = streaming.live_state()
     assert state is not None

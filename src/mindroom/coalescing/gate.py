@@ -17,7 +17,6 @@ from mindroom.constants import MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import VOICE_SOURCE_KIND, source_kind_bypasses_coalescing
 from mindroom.logging_config import get_logger
-from mindroom.mid_turn import is_ambient_auto_message, mid_turn_mode
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.runtime_shutdown import (
@@ -60,6 +59,7 @@ from .policy import (
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping
 
+    from mindroom.response_lifecycle import QueuedHumanNoticeReservation
     from mindroom.turn_store import TurnClaim
     from mindroom.turns.facts import RunIdentity
 
@@ -371,33 +371,18 @@ class CoalescingGate:
         gate = self._gates.get(key)
         return tuple(queued.pending_event for queued in gate.queue) if gate is not None else ()
 
-    def queued_follow_up_event_ids(
+    def queued_follow_up_notices(
         self,
         room_id: str,
         thread_id: str | None,
-        requester_id: str | None,
-        visible_event_ids: Collection[str] = (),
-    ) -> tuple[str, ...]:
-        """Read the display IDs of admitted follow-ups in FIFO order, keeping those already visible in the reply."""
-        ids: list[str] = []
+    ) -> tuple[QueuedHumanNoticeReservation, ...]:
+        """Return the notices of admitted follow-ups still queued for this agent, in FIFO order."""
         key = active_follow_up_coalescing_key(room_id, thread_id)
-        for pending in self.queued_pending_events(key):
-            # The notice, not raw addressing, establishes that ingress admitted this event for the agent.
-            if not pending.for_this_agent or (notice := pending.notice) is None:
-                continue
-            event = pending.event
-            display_ids = pending.display_event_ids
-            keeps_visibility = notice.stopped_reply or notice.admitted_for_active_requester
-            if not keeps_visibility and is_ambient_auto_message(
-                requester_id,
-                pending.facts.run_requester_id,
-                mentions_nobody=notice.mentions_nobody,
-                mode=mid_turn_mode(event.source.get("content")),
-            ):
-                ids.extend(event_id for event_id in display_ids if event_id in visible_event_ids)
-            else:
-                ids.extend(display_ids)
-        return tuple(ids)
+        return tuple(
+            pending.notice
+            for pending in self.queued_pending_events(key)
+            if pending.for_this_agent and pending.notice is not None
+        )
 
     def queues_other_run(self, key: CoalescingKey, run_identity: RunIdentity) -> bool:
         """Return whether a queue still holds a run other than this run identity's own messages for this agent."""

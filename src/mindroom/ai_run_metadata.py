@@ -493,7 +493,7 @@ def build_ai_run_metadata_content(
     context_run: AnyRunRecord | None = None,
     prepared_history: PreparedHistoryState | None = None,
     error_info: Mapping[str, Any] | None = None,
-    ended_for: Literal["steer"] | None = None,
+    ended_for_follow_up: bool = False,
 ) -> dict[str, Any]:
     """Build the Matrix event content fragment for a reply whose turn ended with one AI run.
 
@@ -535,7 +535,7 @@ def build_ai_run_metadata_content(
     payload["tools"] = {"count": tool_count}
     if error_info is not None:
         payload["error"] = dict(error_info)
-    if ended_for is not None and payload["status"] == "completed":
-        payload["ended_for"] = ended_for
+    if ended_for_follow_up and payload["status"] == "completed":
+        payload["ended_for"] = "steer"
 
     return {AI_RUN_METADATA_KEY: payload}

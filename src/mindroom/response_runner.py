@@ -663,7 +663,7 @@ class ResponseRunner:
                             signal_queued_message=signal_queued_message and not request.quiet,
                             notices=request.notices,
                             mid_turn_mode=request.mid_turn_mode,
-                            display_event_ids=(
+                            routed_event_ids=(
                                 request.prompt_source_event_ids
                                 if request.response_envelope.origin.intent is TurnIntent.ROUTER_HANDOFF
                                 else ()
