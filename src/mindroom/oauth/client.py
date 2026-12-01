@@ -130,6 +130,7 @@ class _OAuthClientThreadState(threading.local):
         self.connection_required = False
         self.connection_reason: str | None = None
         self.entrypoint_depth = 0
+        self.include_optional_scopes = False
 
 
 class ScopedOAuthClientMixin:
@@ -228,6 +229,7 @@ class ScopedOAuthClientMixin:
         state = self._oauth_call_state
         outermost = state.entrypoint_depth == 0
         if outermost:
+            state.include_optional_scopes = False
             self._clear_oauth_connection_required()
             self._reset_google_authorization_rejected()
         state.entrypoint_depth += 1
@@ -236,6 +238,7 @@ class ScopedOAuthClientMixin:
         finally:
             state.entrypoint_depth -= 1
             if outermost:
+                state.include_optional_scopes = False
                 self._clear_oauth_connection_required()
                 self._reset_google_authorization_rejected()
 
@@ -285,6 +288,7 @@ class ScopedOAuthClientMixin:
                 self._oauth_credential_context(),
                 reason=OAUTH_ACCESS_REJECTED_REASON,
                 retry_safe=partial_result is None,
+                include_optional_scopes=self._oauth_call_state.include_optional_scopes,
             ),
         )
         if partial_result is not None:
@@ -359,7 +363,12 @@ class ScopedOAuthClientMixin:
         )
 
     def _connection_required(self, *, reason: str | None = None) -> OAuthConnectionRequired:
-        return oauth_connection_required(self._oauth_credential_context(), reason=reason)
+        return oauth_connection_required(
+            self._oauth_credential_context(),
+            reason=reason,
+            include_optional_scopes=self._oauth_call_state.include_optional_scopes
+            and reason != OAUTH_RESET_REQUIRED_REASON,
+        )
 
     def _raise_connection_required(self) -> NoReturn:
         raise self._connection_required()
@@ -368,18 +377,11 @@ class ScopedOAuthClientMixin:
         return json.dumps(oauth_connection_required_payload(exc))
 
     def _ensure_structured_auth(self, *, include_optional_scopes: bool = False) -> str | None:
+        self._oauth_call_state.include_optional_scopes = include_optional_scopes
         try:
             self._authenticate()
         except OAuthConnectionRequired as exc:
             self._mark_oauth_connection_required(reason=exc.reason)
-            if include_optional_scopes and exc.reason != OAUTH_RESET_REQUIRED_REASON:
-                # Clear the marker so the outer entrypoint does not replace this link with a default one.
-                self._consume_oauth_connection_required()
-                exc = oauth_connection_required(
-                    self._oauth_credential_context(),
-                    reason=exc.reason,
-                    include_optional_scopes=True,
-                )
             return self._structured_auth_failure(exc)
         return None
 

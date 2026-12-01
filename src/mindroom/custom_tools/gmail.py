@@ -90,16 +90,7 @@ _GMAIL_MODIFY_SCOPES = frozenset(
         "https://www.googleapis.com/auth/gmail.modify",
     },
 )
-_GMAIL_FILTER_WRITE_SCOPES = frozenset(
-    {GOOGLE_GMAIL_SETTINGS_SCOPE, "https://www.googleapis.com/auth/gmail.settings.filters"},
-)
-_GMAIL_FILTER_READ_SCOPES = (
-    _GMAIL_READ_SCOPES
-    | _GMAIL_FILTER_WRITE_SCOPES
-    | {
-        "https://www.googleapis.com/auth/gmail.settings.filters.readonly",
-    }
-)
+_GMAIL_FILTER_READ_SCOPES = _GMAIL_READ_SCOPES | {GOOGLE_GMAIL_SETTINGS_SCOPE}
 _GMAIL_LABEL_SCOPE = "https://www.googleapis.com/auth/gmail.labels"
 _GMAIL_LABEL_READ_SCOPES = _GMAIL_READ_SCOPES | {_GMAIL_LABEL_SCOPE, "https://www.googleapis.com/auth/gmail.metadata"}
 _GMAIL_LABEL_WRITE_SCOPES = _GMAIL_MODIFY_SCOPES | {_GMAIL_LABEL_SCOPE}
@@ -530,7 +521,7 @@ class GmailTools(GoogleApiToolkit):
         self._send_actions: tuple[str, ...] = tuple(action for enabled, action in send_toggles if enabled)
         self._manage_actions: tuple[str, ...] = tuple(action for enabled, action in manage_toggles if enabled)
         self._filter_actions: tuple[str, ...] = ()
-        if scopes is None or _GMAIL_FILTER_WRITE_SCOPES.intersection(self.scopes):
+        if scopes is None or GOOGLE_GMAIL_SETTINGS_SCOPE in self.scopes:
             self._filter_actions = tuple(
                 action for enabled, action in ((create_filter, "create"), (delete_filter, "delete")) if enabled
             )
@@ -587,7 +578,7 @@ class GmailTools(GoogleApiToolkit):
         if (
             self._provided_credentials is None
             and self._should_fallback_to_original_auth()
-            and not _GMAIL_FILTER_WRITE_SCOPES.intersection(self.scopes)
+            and GOOGLE_GMAIL_SETTINGS_SCOPE not in self.scopes
         ):
             self.functions.pop("gmail_filters", None)
             self._filter_actions = ()

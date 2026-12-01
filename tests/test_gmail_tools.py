@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, Mock, patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+from google.auth.exceptions import RefreshError
 from google.oauth2.credentials import Credentials as GoogleOAuthCredentials
 from googleapiclient.errors import HttpError
 
@@ -26,6 +27,7 @@ from mindroom.credentials.manager import CredentialsManager, get_runtime_credent
 from mindroom.custom_tools.gmail import GmailTools
 from mindroom.custom_tools.google_service import GoogleApiToolkit
 from mindroom.oauth.credential_lifecycle import load_oauth_credentials_snapshot_sync
+from mindroom.oauth.credential_store import _oauth_credential_database_path
 from mindroom.oauth.google import google_oauth_provider
 from mindroom.oauth.providers import OAuthConnectionRequired
 from mindroom.path_confinement import resolve_path_within_root
@@ -34,7 +36,7 @@ from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.tool_function import ToolGate
 from tests.agent_tool_helpers import toolkit_offers
-from tests.oauth_test_utils import publish_oauth_credentials
+from tests.oauth_test_utils import corrupt_oauth_credential_payload, publish_oauth_credentials
 from tests.tool_approval_helpers import gated_functions
 
 
@@ -1574,28 +1576,17 @@ def test_list_filters_without_filters(runtime_paths: RuntimePaths) -> None:
 
 
 @pytest.mark.parametrize(
-    ("filter_scope", "list_filters", "label_scope"),
-    [
-        pytest.param(_GMAIL_SETTINGS_SCOPE, None, True, id="default-toggle"),
-        pytest.param(_GMAIL_SETTINGS_SCOPE, True, True, id="explicit-toggle"),
-        pytest.param(_GMAIL_SETTINGS_SCOPE, None, False, id="no-label-scope"),
-        pytest.param("https://www.googleapis.com/auth/gmail.settings.filters", None, False, id="filters"),
-        pytest.param(
-            "https://www.googleapis.com/auth/gmail.settings.filters.readonly",
-            None,
-            False,
-            id="filters-readonly",
-        ),
-    ],
+    ("list_filters", "label_scope"),
+    [(None, True), (True, True), (None, False)],
+    ids=["default-toggle", "explicit-toggle", "no-label-scope"],
 )
 def test_list_filters_with_explicit_filter_scopes(
     runtime_paths: RuntimePaths,
-    filter_scope: str,
     list_filters: bool | None,
     label_scope: bool,
 ) -> None:
     """The settings scope lists filters without mailbox access, and label resolution requires its own scope."""
-    scopes = [filter_scope]
+    scopes = [_GMAIL_SETTINGS_SCOPE]
     if label_scope:
         scopes.append("https://www.googleapis.com/auth/gmail.labels")
     gmail_tools, service = _explicit_filter_tools(runtime_paths, scopes, list_filters=list_filters)
@@ -1793,8 +1784,8 @@ def test_first_filter_change_requests_optional_scope_while_read_does_not(runtime
         credentials_manager=get_runtime_credentials_manager(runtime_paths),
     )
 
-    read = json.loads(gmail_tools.gmail_read(action="latest"))
     change = json.loads(gmail_tools.gmail_filters(action="create", query="invoice", archive=True))
+    read = json.loads(gmail_tools.gmail_read(action="latest"))
 
     assert read["oauth_connection_required"] is change["oauth_connection_required"] is True
     assert (
@@ -1805,6 +1796,19 @@ def test_first_filter_change_requests_optional_scope_while_read_does_not(runtime
     assert not urlparse(read["connect_url"]).query
     assert parse_qs(urlparse(change["connect_url"]).query) == {"include_optional_scopes": ["true"]}
     assert change["error"].count(change["connect_url"]) == 1
+
+
+def test_filter_reset_required_does_not_offer_an_upgrade_link(runtime_paths: RuntimePaths) -> None:
+    """An unreadable grant still requires a dashboard reset rather than optional-scope consent."""
+    gmail_tools, _ = _filter_tools(runtime_paths)
+    database = _oauth_credential_database_path(gmail_tools._oauth_credential_context())
+    corrupt_oauth_credential_payload(database, b"unreadable")
+
+    result = json.loads(gmail_tools.gmail_filters(action="delete", filter_id="filter-1"))
+
+    assert result["reason"] == "reset_required"
+    assert result["reset_required"] is True
+    assert result["connect_url"] is None
 
 
 def test_filter_changes_on_a_grant_without_the_settings_scope_ask_for_a_reconnect(runtime_paths: RuntimePaths) -> None:
@@ -1970,18 +1974,6 @@ def test_service_account_env_only_hides_filter_changes_when_used(tmp_path: Path,
     assert ("gmail_filters" in gmail_tools.functions) is supplied
 
 
-def test_explicit_filter_write_scope_offers_filter_changes(runtime_paths: RuntimePaths) -> None:
-    """Python callers can opt in with an already-granted filter-only write scope."""
-    gmail_tools = GmailTools(
-        runtime_paths=runtime_paths,
-        credentials_manager=get_runtime_credentials_manager(runtime_paths),
-        scopes=["https://www.googleapis.com/auth/gmail.settings.filters"],
-        include_tools=["gmail_filters"],
-    )
-
-    assert set(gmail_tools.functions) == {"gmail_filters"}
-
-
 @pytest.mark.parametrize("only_filters", [False, True], ids=["default-selection", "include-only-filters"])
 def test_explicit_readonly_scopes_never_offer_filter_changes(runtime_paths: RuntimePaths, only_filters: bool) -> None:
     """Explicit scopes limit registration even when the supplied credential grants broader access."""
@@ -2042,6 +2034,49 @@ def test_refresh_that_narrows_the_grant_keeps_mail_and_asks_to_reconnect_for_fil
     gmail_tools.service = MagicMock()
     result = json.loads(gmail_tools.gmail_filters(action="create", query="x", archive=True))
     assert result["reason"] == "missing_write_scope"
+
+
+@pytest.mark.parametrize("reason", ["refresh_rejected", "access_rejected"])
+@pytest.mark.parametrize("filters", [True, False], ids=["filter-write", "read"])
+def test_mid_call_gmail_rejection_retains_the_entrypoints_scope_selection(
+    monkeypatch: pytest.MonkeyPatch,
+    runtime_paths: RuntimePaths,
+    reason: str,
+    filters: bool,
+) -> None:
+    """Both a failed lazy refresh and an exhausted API retry preserve the scope selection of the tool call."""
+    gmail_tools, service = _filter_tools(runtime_paths)
+    refresh_count = 0
+
+    def refresh(credentials: GoogleOAuthCredentials, _request: object) -> None:
+        nonlocal refresh_count
+        if reason == "refresh_rejected":
+            msg = "refresh grant revoked"
+            raise RefreshError(msg, {"error": "invalid_grant"})
+        refresh_count += 1
+        credentials.token = f"rotated-token-{refresh_count}"
+        credentials.expiry = datetime(2100, 1, 1)  # noqa: DTZ001
+
+    monkeypatch.setattr(GoogleOAuthCredentials, "refresh", refresh)
+    http = gmail_tools._google_authorized_http(gmail_tools.creds)
+    request = http.http.request = Mock(return_value=(SimpleNamespace(status=401, reason="Unauthorized"), b""))
+
+    def reject() -> None:
+        response, content = http.request("https://gmail.googleapis.com/gmail/v1/users/me/settings/filters")
+        raise HttpError(response, content)
+
+    resource = _filters_resource(service)
+    (resource.delete if filters else resource.list).return_value.execute.side_effect = reject
+    result = json.loads(
+        gmail_tools.gmail_filters(action="delete", filter_id="filter-1")
+        if filters
+        else gmail_tools.gmail_read(action="list_filters"),
+    )
+
+    assert result["oauth_connection_required"] is True
+    assert result["reason"] == reason
+    assert parse_qs(urlparse(result["connect_url"]).query) == ({"include_optional_scopes": ["true"]} if filters else {})
+    assert request.call_count == (1 if reason == "refresh_rejected" else 3)
 
 
 def test_lazy_refresh_missing_mailbox_scope_stops_gmail_retry(
