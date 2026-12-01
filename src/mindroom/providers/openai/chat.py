@@ -17,7 +17,6 @@ from mindroom.llm.messages import system_texts
 from mindroom.llm.provider import ToolCallReady
 from mindroom.llm.request_context import with_request_headers
 from mindroom.logging_config import get_logger
-from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
 from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, finished_turn
 from mindroom.providers.extra_kwargs import sdk_request_body, settings_params
 from mindroom.providers.openai.adapter_common import SDKClients, request_settings, with_large_fields_untyped
@@ -102,12 +101,19 @@ class ChatAdapter:
 
         Any other route may serve another model under an OpenAI name, so the name only picks its estimate.
         """
-        route = self.wire.route
+        # The builder imports this adapter.
+        from mindroom.providers.openai.build import (  # noqa: PLC0415
+            uses_openai_local_tokenizer,
+        )
+
         return counter_for_model(
             self.identity,
-            local_encoder=self.identity.endpoint == OPENAI_BASE_URL_DEFAULT
-            or route == "azure"
-            or (route == "openrouter" and self.identity.id.startswith("openai/")),
+            local_encoder=uses_openai_local_tokenizer(
+                self.wire.route,
+                self.identity.id,
+                self.identity.endpoint,
+                chat=True,
+            ),
         )
 
     def request_tokens(self, request: ModelRequest, *, start: int = 0) -> int:

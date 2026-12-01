@@ -13,7 +13,7 @@ from mindroom.coalescing.batch import PendingEvent, requester_coalescing_key
 from mindroom.coalescing.gate import ReadyPendingEvent
 from mindroom.coalescing.ingress_lanes import IngressRetryError
 from mindroom.coalescing.policy import submission_marker_from_source
-from mindroom.constants import VOICE_RAW_AUDIO_FALLBACK_KEY
+from mindroom.constants import VOICE_RAW_AUDIO_FALLBACK_KEY, VOICE_STT_POLICY_BLOCKED_MESSAGE
 from mindroom.delivery_gateway import SendTextRequest
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active
@@ -238,7 +238,7 @@ class VoiceIngress:
         notice_id = await self.deps.delivery_gateway.send_text(
             SendTextRequest(
                 target=target,
-                response_text="Audio wasn't processed because voice.stt is blocked by AI policy (speech).",
+                response_text=f"Audio wasn't processed because {VOICE_STT_POLICY_BLOCKED_MESSAGE}",
                 skip_mentions=True,
                 extra_content={"msgtype": "m.notice"},
                 # A retry after a lost acknowledgement resends the same Matrix transaction.

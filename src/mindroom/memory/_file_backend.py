@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 from zoneinfo import ZoneInfo
 
-from mindroom.ai_policy import AIPolicyError, require_tags_allowed
+from mindroom.ai_policy import AIPolicyError, require_embedder_allowed
 from mindroom.atomic_file import atomic_write_bytes_at, existing_file_mode
 from mindroom.config.resolution import entity_timezone, memory_search
 from mindroom.embeddings.errors import classified_embedder_error
@@ -865,12 +865,7 @@ class FileMemoryBackend:
             candidate_limit = max(limit, _RECALL_SEARCH_LIMIT)
         if semantic_search:
             try:
-                require_tags_allowed(
-                    config.ai_policy,
-                    purpose="embedding",
-                    destination="memory.embedder",
-                    tags=config.memory.embedder.tags,
-                )
+                require_embedder_allowed(config)
                 results = await search_semantic_file_memories(
                     query,
                     scope_user_id=agent_scope.user_id,

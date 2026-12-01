@@ -331,11 +331,10 @@ def _fork(
     if sent * _CONVERSATION_BUDGET_SHARE > _review_input_budget_tokens(config, captured.model_name):
         return None
     # A gated call pauses its run, asks as its job, or runs elsewhere.
-    awaiting_decision = frozenset(function.name for function in captured.functions if function.gate is not None)
     functions, runnable, deferred_runnable = _review_tools(
         request.tools,
         tools,
-        awaiting_decision=awaiting_decision,
+        awaiting_decision=captured.awaiting_decision,
         deferred_tools=request.deferred_tools,
     )
     if "skill_manage" not in runnable or (

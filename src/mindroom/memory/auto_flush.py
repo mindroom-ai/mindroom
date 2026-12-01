@@ -400,23 +400,26 @@ class _MemoryAutoFlushWorker:
         start = self._passes % len(scopes) if scopes else 0
         self._passes += 1
         for scope in [*scopes[start:], *scopes[:start]]:
-            if budget <= 0 or self.config_provider() is not config:
+            if budget <= 0 or self._superseded(config):
                 break
             # One agent or private instance whose conversations cannot be listed must not stop the others.
             try:
                 limit = min(budget, settings.batch.max_sessions_per_agent_per_cycle)
                 due, changed = await asyncio.to_thread(self._due, config, scope, state, now, limit)
-                if self.config_provider() is not config:
+                if self._superseded(config):
                     return
                 if changed:
                     await self._persist(state)
                 for conversation in due:
                     # Reload publishes a new Config. Leave the rest of the pass for that generation.
-                    if self.config_provider() is not config:
+                    if self._superseded(config):
                         return
                     budget -= await self._flush(config, scope, state, conversation)
             except Exception:
                 logger.exception("Memory auto-flush failed for an agent", agent=scope.agent_name)
+
+    def _superseded(self, config: Config) -> bool:
+        return self.config_provider() is not config
 
     def _due(
         self,
@@ -490,7 +493,7 @@ class _MemoryAutoFlushWorker:
             )
             await self._persist(state)
             return 0
-        if kept is None or self.config_provider() is not config:
+        if kept is None or self._superseded(config):
             # Wait for a later pass if the agent cannot check redactions yet or the settings changed.
             return 0
         entry, start = _progress(conversations, session_id, conversation.turns, state["agents"][scope.agent_name])
@@ -505,7 +508,7 @@ class _MemoryAutoFlushWorker:
                     limit=sys.maxsize,
                     execution_identity=scope.execution_identity,
                 )
-                if self.config_provider() is not config:
+                if self._superseded(config):
                     return 0
                 # A note written by an attempt whose progress was not saved already covers its turns.
                 fresh = _unflushed_turns(pending, conversation.turns, session_id, memories)

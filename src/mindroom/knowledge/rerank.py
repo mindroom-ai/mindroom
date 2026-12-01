@@ -41,7 +41,7 @@ _VERTEX_AI_RECORDS_PER_REQUEST = 100
 #: in to Google, and cross-encoder scoring, which is serialized anyway. A step that outlasts its caller's deadline then
 #: holds up later reranking only, never the shared default executor the rest of a reply needs.
 _rerank_thread = ThreadPoolExecutor(1, thread_name_prefix="knowledge-rerank")
-#: The latest build of each reranker config, so a build still running is awaited instead of started again.
+#: Share in-flight builds by reranker config; completed entries are cleared before starting another build.
 _builds: dict[str, Future[Reranker]] = {}
 
 
@@ -218,7 +218,7 @@ async def build_reranker(
     config: RerankerConfig,
     runtime_paths: RuntimePaths,
     *,
-    ai_policy: AIPolicyConfig | None = None,
+    ai_policy: AIPolicyConfig | None,
 ) -> Reranker:
     """Build the configured reranker on the reranker thread.
 
@@ -235,7 +235,7 @@ async def build_reranker(
     key = config.model_dump_json()
     build = _builds.get(key)
     if build is None or build.done():
-        for completed in [key for key, pending in _builds.items() if pending.done()]:
+        for completed in [build_key for build_key, pending in _builds.items() if pending.done()]:
             del _builds[completed]
         build = _builds[key] = _rerank_thread.submit(_create_reranker, config, runtime_paths)
     return await asyncio.shield(asyncio.wrap_future(build))

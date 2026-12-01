@@ -250,7 +250,8 @@ class Mem0MemoryBackend:
         outcome itself. Mem0's search embeds the query without swallowing
         (verified against mem0ai 2.2.1), so a completed search proves the
         embedder round-tripped and a propagated provider error classifies
-        into a degraded outcome instead of raising. Every scope's search embeds
+        into a degraded outcome instead of raising. Policy denials also degrade
+        the result, without recording a provider health failure. Every scope's search embeds
         the query with the same embedder, so the first failure ends the search
         with the hits found so far. The two stores are searched one at a time,
         each released before the next is built, because each Mem0 instance builds

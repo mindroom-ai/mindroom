@@ -77,7 +77,7 @@ def managed_room_alias_localpart(room_key: str, runtime_paths: RuntimePaths) -> 
 
 def authored_rooms_match(left: str, right: str) -> bool:
     """Match mixed room references by the unnamespaced localpart, but never conflate IDs or aliases of the same form."""
-    if left[:1] == right[:1] and not is_managed_room_key(left):
+    if left[:1] == right[:1]:
         return left == right
     left_part, right_part = (ref if is_managed_room_key(ref) else ref[1:].partition(":")[0] for ref in (left, right))
     return left_part == right_part

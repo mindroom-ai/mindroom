@@ -1857,7 +1857,7 @@ class CallManager:
 
     @property
     def voice_backend_available(self) -> bool:
-        """Return whether the configured voice backend has its runtime credentials."""
+        """Return whether the configured voice backend is allowed by AI policy and has its runtime credentials."""
         return (
             resolve_voice_backend(
                 self._call_config,

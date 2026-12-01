@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any
 from mindroom.llm.errors import ENCRYPTED_REPLAY_REJECTED, InvalidRequest, ProviderError, RateLimited
 from mindroom.llm.provider import NativeCompactionReplay
 from mindroom.llm.request_context import with_request_headers
-from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
 from mindroom.native_compaction import native_compaction_route
 from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, finished_turn
 from mindroom.providers.extra_kwargs import sdk_request_body, settings_params
@@ -108,9 +107,19 @@ class ResponsesAdapter:
     @property
     def token_counter(self) -> TokenCounter:
         """OpenAI's own endpoint and Codex serve OpenAI's models, which tiktoken counts; a proxy may serve any model."""
+        # The builder imports this adapter.
+        from mindroom.providers.openai.build import (  # noqa: PLC0415
+            uses_openai_local_tokenizer,
+        )
+
         return counter_for_model(
             self.identity,
-            local_encoder=self.identity.endpoint == OPENAI_BASE_URL_DEFAULT or self.wire.route == "codex",
+            local_encoder=uses_openai_local_tokenizer(
+                self.wire.route,
+                self.identity.id,
+                self.identity.endpoint,
+                chat=False,
+            ),
         )
 
     def native_compaction_settings(

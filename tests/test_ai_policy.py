@@ -127,7 +127,7 @@ def test_destination_fields_and_inheritance() -> None:
 
 
 def test_workflows_and_scope() -> None:
-    """Check every purpose under each operator workflow, including a narrower scope."""
+    """Check every purpose under each operator workflow."""
     local = AIPolicyConfig(default=["local"])
     mixed = AIPolicyConfig(
         default=["local"],
@@ -147,22 +147,19 @@ def test_workflows_and_scope() -> None:
             {"local", "zdr"},
         )
         assert check_tags_allowed(AIPolicyConfig(default=[]), purpose=purpose, destination="test", tags=["local"])
-    assert allowed_tags(incremental, "chat", scope_allowed=["zdr"]) == {"zdr"}
-    assert allowed_tags(mixed, "chat", scope_allowed=["zdr", "untrusted"]) == {"zdr"}
-    assert allowed_tags(local, "chat", scope_allowed=["zdr"]) == set()
     assert check_tags_allowed(local, purpose="chat", destination="test", tags=[]) is not None
     assert check_tags_allowed(mixed, purpose="chat", destination="test", tags=["untrusted", "zdr"]) is None
 
 
 def test_replacement_hint_only_applies_to_replaced_default_tags() -> None:
-    """Explain a replaced default without suggesting that a narrower scope can be widened."""
+    """Explain a replaced default only when it would allow this destination."""
     policy = AIPolicyConfig(default=["local"], purposes={"chat": ["zdr"]})
     with pytest.raises(AIPolicyError, match=r"purposes\.chat replaces default; include 'local'") as blocked:
         require_tags_allowed(policy, purpose="chat", destination="test", tags=["local"])
     assert blocked.value.allowed_tags == ("zdr",)
-    scoped = check_tags_allowed(policy, purpose="chat", destination="test", tags=["zdr"], scope_allowed=[])
-    assert scoped is not None
-    assert scoped.hint is None
+    unrelated = check_tags_allowed(policy, purpose="chat", destination="test", tags=["cloud"])
+    assert unrelated is not None
+    assert unrelated.hint is None
 
 
 def test_worker_projection_preserves_policy_not_provider_secrets() -> None:

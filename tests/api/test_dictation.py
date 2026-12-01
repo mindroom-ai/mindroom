@@ -38,11 +38,11 @@ from mindroom.config.main import Config
 from mindroom.config.models import RouterConfig
 from mindroom.config.voice import VoiceConfig, VoiceSTTConfig
 from mindroom.constants import ROUTER_AGENT_NAME, RuntimePaths, resolve_runtime_paths
+from mindroom.credentials import sync as credential_keys
 from mindroom.entity_resolution import current_entity_id, persist_offline_entity_accounts
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix_identifiers import agent_username_localpart
 from mindroom.requester_identity import runtime_matrix_domain
-from mindroom.voice import handler as voice_handler
 from tests.api.conftest import publish_api_config
 from tests.runtime_fakes import bind_test_embedded_runtime
 
@@ -368,7 +368,7 @@ async def test_status_respects_dictation_override_and_stt_readiness(
         {"enabled": True, "maxSegmentSeconds": 30, "maxSegmentBytes": 1_000_000},
     )
 
-    monkeypatch.setattr(voice_handler, "get_api_key_for_service", lambda *_args: None)
+    monkeypatch.setattr(credential_keys, "get_api_key_for_service", lambda *_args: None)
     api.publish(_base_config(enabled=True, stt=VoiceSTTConfig(credentials_service="openai")))
     _refusal(await api.status(ALICE), 404, "not-found")
     _refusal(await api.transcribe(ALICE, audio=_wav()), 404, "not-found")

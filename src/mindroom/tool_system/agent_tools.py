@@ -93,19 +93,16 @@ class AgentTools:
     def tool_names(self) -> tuple[str, ...]:
         """Every available toolkit the agent's entries name, presets and implied toolkits expanded, initial and deferred.
 
-        An authored tool whose plugin did not load, or one this runtime cannot run, is not offered, yet stays authored.
+        Unavailable or AI-policy-blocked toolkits stay authored but are not offered.
         """
         return tuple(name for name in self.facts.tool_names if self._available(name))
 
     def _available(self, name: str) -> bool:
         if not self.tools.available(name):
             return False
-        policy = self.config.ai_policy
-        if policy is None:
-            return True
         return (
             check_tool_allowed(
-                policy,
+                self.config.ai_policy,
                 name,
                 is_ai_service=is_ai_service_tool(name, self.tools.get(name)),
                 site="agent_tools",

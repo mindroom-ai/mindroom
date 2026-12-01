@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 
 from mindroom.config.ai_policy import AITags  # noqa: TC001 - Pydantic needs the runtime type
 from mindroom.config.schema_hints import dashboard_hint
-from mindroom.config.validation import CredentialServiceName  # noqa: TC001
+from mindroom.config.validation import CredentialServiceName, validate_assigned_call_profiles
 from mindroom.config.voice import SpeechServiceConfig  # noqa: TC001 - Pydantic needs the runtime model
 
 REALTIME_SPEAKING_RATE_BOUNDS: tuple[float, float] = (0.25, 1.5)
@@ -197,8 +197,5 @@ class CallsConfig(BaseModel):
     @model_validator(mode="after")
     def _validate_agent_profiles(self) -> Self:
         """Require every calls-enabled agent to select a defined profile."""
-        missing_profiles = sorted({profile for profile in self.agents.values() if profile not in self.profiles})
-        if missing_profiles:
-            msg = "calls.agents references unknown profile(s): " + ", ".join(missing_profiles)
-            raise ValueError(msg)
+        validate_assigned_call_profiles(self.agents.values(), self.profiles)
         return self

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import re
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import AfterValidator
+
+if TYPE_CHECKING:
+    from collections.abc import Collection, Iterable
 
 
 def duplicate_items(values: list[str]) -> list[str]:
@@ -27,6 +30,13 @@ def validate_unique_entries(values: list[str], *, field_name: str) -> list[str]:
         msg = f"Duplicate {field_name} are not allowed: {', '.join(duplicates)}"
         raise ValueError(msg)
     return values
+
+
+def validate_assigned_call_profiles(assigned: Iterable[str], profiles: Collection[str]) -> None:
+    """Reject call assignments that name profiles not in the catalog."""
+    if missing := sorted(set(assigned).difference(profiles)):
+        msg = f"calls.agents references unknown profile(s): {', '.join(missing)}"
+        raise ValueError(msg)
 
 
 def validate_history_limit_choice(

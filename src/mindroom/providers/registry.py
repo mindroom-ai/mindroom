@@ -10,7 +10,7 @@ from __future__ import annotations
 from functools import cache, partial
 from typing import TYPE_CHECKING, Any, cast, get_args
 
-from mindroom.ai_policy import check_tags_allowed, model_tags, require_tags_allowed
+from mindroom.ai_policy import check_tags_allowed, model_tags
 from mindroom.config.models import (
     fallback_references,
     split_model_reference,
@@ -18,7 +18,6 @@ from mindroom.config.models import (
 )
 from mindroom.llm.errors import AuthenticationFailed
 from mindroom.logging_config import get_logger
-from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
 from mindroom.providers.anthropic.settings import ACCEPTED_KEYS as CLAUDE_ACCEPTED_KEYS
 from mindroom.providers.anthropic.settings import ENDPOINT_VARIABLES as CLAUDE_ENDPOINT_VARIABLES
 from mindroom.providers.anthropic.settings import ClaudeRouteKind
@@ -35,7 +34,7 @@ from mindroom.providers.identity import model_identity
 from mindroom.providers.names import provider_route
 from mindroom.providers.ollama.settings import OllamaSettings
 from mindroom.providers.openai.build import ENDPOINT_VARIABLES as OPENAI_ENDPOINT_VARIABLES
-from mindroom.providers.openai.build import OPENAI_FAMILY_PROVIDERS, ProviderRuntime, _route_base_url
+from mindroom.providers.openai.build import OPENAI_FAMILY_PROVIDERS, ProviderRuntime, configured_openai_local_tokenizer
 from mindroom.providers.openai.build import accepted_extra_kwargs as openai_accepted_extra_kwargs
 from mindroom.providers.openai.build import build_provider as build_openai_provider
 from mindroom.providers.pipeline.compose import wrap_provider
@@ -52,6 +51,7 @@ from mindroom.tool_system.context_scope import current_budget_monitor, current_r
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
+    from mindroom.ai_policy import AIPolicyError
     from mindroom.config.ai_policy import AIPurpose
     from mindroom.config.main import Config
     from mindroom.config.models import ModelConfig
@@ -163,6 +163,24 @@ def _unset_key_stage(inner: ModelProvider, _request: ModelRequest, *, variable: 
     raise AuthenticationFailed(msg, provider=inner.identity.provider, status_code=401)
 
 
+def _model_denial(
+    config: Config,
+    model_name: str,
+    purpose: AIPurpose,
+    *,
+    site: str,
+    consequence: str = "refused",
+) -> AIPolicyError | None:
+    return check_tags_allowed(
+        config.ai_policy,
+        purpose=purpose,
+        destination=f"models.{model_name}",
+        tags=model_tags(config.models, model_name),
+        site=site,
+        consequence=consequence,
+    )
+
+
 def build_model_provider(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -191,14 +209,7 @@ def build_model_provider(
         bound_requester = execution_identity.requester_id if execution_identity is not None else None
 
         def allow_fallback(candidate_ref: str) -> bool:
-            if check_tags_allowed(
-                config.ai_policy,
-                purpose=purpose,
-                destination=f"models.{candidate_ref}",
-                tags=model_tags(config.models, candidate_ref),
-                site="model_fallback",
-                consequence="excluded_fallback",
-            ):
+            if _model_denial(config, candidate_ref, purpose, site="model_fallback", consequence="excluded_fallback"):
                 return False
             return config.budgets is None or _budget_allows_fallback(
                 config,
@@ -283,17 +294,12 @@ def _build_single_provider(
     model_name: str,
     *,
     execution_identity: ToolExecutionIdentity | None,
+    purpose: AIPurpose,
     fallback: bool = False,
-    purpose: AIPurpose = "chat",
 ) -> ModelProvider:
     """Return the provider of the model configured as ``model_name`` alone, without its fallback chain."""
-    require_tags_allowed(
-        config.ai_policy,
-        purpose=purpose,
-        destination=f"models.{model_name}",
-        tags=model_tags(config.models, model_name),
-        site="model_provider",
-    )
+    if denial := _model_denial(config, model_name, purpose, site="model_provider"):
+        raise denial
     model_config = configured_model(config, runtime_paths, model_name)
     adapter = _build_adapter(model_config, config, runtime_paths, execution_identity=execution_identity)
     # A reference ``configured_model`` left in place has no value, so it must not be sent as the key.
@@ -325,13 +331,7 @@ def model_token_counter(config: Config, runtime_paths: RuntimePaths, model_name:
     model = _model_config(config, model_name)
     identity = model_identity(model)
     route = provider_route(model.provider)
-    local_encoder = route in {"azure", "codex"} or (
-        route == "openrouter" and model.api != "responses" and identity.id.startswith("openai/")
-    )
-    if not local_encoder and route in OPENAI_FAMILY_PROVIDERS:
-        extra = model.extra_kwargs or {}
-        endpoint = _route_base_url(route, extra.get("client_params"), extra.get("base_url"), runtime_paths)
-        local_encoder = endpoint.rstrip("/") == OPENAI_BASE_URL_DEFAULT
+    local_encoder = configured_openai_local_tokenizer(model, identity.id, runtime_paths)
     return counter_for_model(identity, local_encoder=local_encoder, family=_COUNTER_FAMILIES.get(route))
 
 

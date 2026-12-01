@@ -19,7 +19,7 @@ from mindroom.inbound_turn_normalizer import VoiceNormalizationRequest
 from mindroom.matrix.media import carried_media_content, extract_media_caption
 from mindroom.timing import attach_dispatch_pipeline_timing
 from mindroom.turn_record import PreparedVoiceSource
-from mindroom.voice.handler import require_stt_allowed
+from mindroom.voice.handler import require_voice_message_stt_allowed
 
 if TYPE_CHECKING:
     import nio
@@ -90,9 +90,7 @@ class VoiceReadiness:
         try:
             checkpoint = await self.prepared_source(event.event_id)
             if checkpoint is not None:
-                config = self.normalizer.deps.runtime.config
-                if config.voice.enabled:
-                    require_stt_allowed(config)
+                require_voice_message_stt_allowed(self.normalizer.deps.runtime.config)
                 prepared_event = PreparedIngress(
                     sender=event.sender,
                     event_id=event.event_id,

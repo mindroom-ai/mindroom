@@ -2055,6 +2055,7 @@ expose = [
     "get_openai_base_url",
     "provider_key_with_source",
     "resolve_provider_service_api_key",
+    "resolve_speech_api_key",
 ]
 
 [[modules]]
@@ -8607,7 +8608,7 @@ expose = [
 
 [[modules]]
 path = "mindroom.tool_system.declarations"
-depends_on = ["mindroom.config.tool_aliases"]
+depends_on = []
 
 [[modules]]
 path = "mindroom.tool_system.registration"
@@ -8965,7 +8966,6 @@ visibility = [
 path = "mindroom.tool_system.tool_hooks"
 depends_on = [
     "mindroom.ai_policy",
-    "mindroom.config.tool_aliases",
     "mindroom.tool_system.declarations",
     "mindroom.egress_broker",
     "mindroom.egress_broker.env",
@@ -10734,7 +10734,6 @@ exclusive = true
 [[interfaces]]
 expose = [
     "ApprovalAlias",
-    "BUILTIN_AI_SERVICE_TOOLS",
     "ConfigField",
     "MATRIX_ROOM_RUNTIME_TOOL_NAMES",
     "SetupType",
@@ -12530,7 +12529,6 @@ visibility = ["mindroom.providers.claude_code", "mindroom.providers.gemini", "mi
 [[modules]]
 path = "mindroom.providers.registry"
 depends_on = [
-    "mindroom.model_defaults",
     "mindroom.providers.identity",
     "mindroom.token_counting.families",
     "mindroom.ai_policy",

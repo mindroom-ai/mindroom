@@ -25,7 +25,7 @@ import math
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn
 from uuid import uuid4
 
 from mindroom.agent_loop.build import prompt_for_turn
@@ -52,6 +52,7 @@ from mindroom.history.types import HistoryScope
 from mindroom.hooks import EnrichmentItem, render_system_enrichment_block
 from mindroom.knowledge.utils import knowledge_runtime_identity, resolve_agent_knowledge_access_async
 from mindroom.llm.messages import ModelProvenance, system_text
+from mindroom.llm.provider import Capabilities, ModelIdentity, TokenCounter
 from mindroom.llm.runs import RunStatus
 from mindroom.llm.usage import HelperUsage, MessageMetrics, ModelMetrics, RequestUsage, RunMetrics, VoiceDuration
 from mindroom.logging_config import get_logger
@@ -90,7 +91,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.knowledge.search import AgentKnowledge
-    from mindroom.llm.provider import TokenCounter
     from mindroom.matrix_rtc.voice_agent import LiveVoiceUsage, RealtimeCallUsage
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.declarations import ApprovalAlias
@@ -115,6 +115,26 @@ _MAX_TOOL_RESULT_CHARS = 8000
 _CALL_UNAVAILABLE_COMPOSITE_FUNCTIONS = frozenset({"run_workflow"})
 _ROOM_INSTRUCTIONS_TIMEOUT_SECONDS = 5.0
 _SET_SPEAKING_RATE_TOOL_NAME = "set_speaking_rate"
+
+
+class _ToolsOnlyModel:
+    """A model-free agent surface must never run a chat request."""
+
+    identity = ModelIdentity(id="", provider="none")
+    capabilities = Capabilities()
+    native_history_route = None
+    token_counter = TokenCounter(estimate=lambda _text: None)
+    model_params: ClassVar[dict[str, Any]] = {}
+
+    @staticmethod
+    def _unavailable(*_args: object, **_kwargs: object) -> NoReturn:
+        msg = "A tools-only agent has no chat model"
+        raise RuntimeError(msg)
+
+    stream = request_tokens = context_key = _unavailable
+
+
+_TOOLS_ONLY_MODEL = _ToolsOnlyModel()
 
 
 def _speaking_rate_tool_function(
@@ -728,7 +748,7 @@ async def build_call_tools(
                 inline_tools=True,
                 include_tool_output_lookup=False,
                 model=turn_model,
-                build_model=False,
+                provider=_TOOLS_ONLY_MODEL,
                 delegation_executor=DelegationExecutor(
                     run_child=run_delegated_child_response,
                     run_direct_child=run_delegated_child_response,

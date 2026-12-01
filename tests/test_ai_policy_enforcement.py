@@ -27,6 +27,7 @@ from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.calls import CascadedCallProfile, LiveCallProfile, RealtimeCallProfile
 from mindroom.config.main import Config
 from mindroom.constants import ATTACHMENT_IDS_KEY, VOICE_RAW_AUDIO_FALLBACK_KEY
+from mindroom.credentials import sync as credential_keys
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.embeddings.embedder_health import probe_embedder
 from mindroom.embeddings.errors import EmbedderRequestError
@@ -421,8 +422,8 @@ async def test_stt_and_call_transcripts_refuse_before_credentials_or_audio(
             "ai_policy": {"default": ["local"]},
         },
     )
-    lookup = Mock(wraps=voice_handler.get_api_key_for_service)
-    monkeypatch.setattr(voice_handler, "get_api_key_for_service", lookup)
+    lookup = Mock(wraps=credential_keys.get_api_key_for_service)
+    monkeypatch.setattr(credential_keys, "get_api_key_for_service", lookup)
     assert voice_handler.resolve_stt_connection(config, runtime_paths) is None
     with pytest.raises(AIPolicyError, match=r"voice\.stt.*speech"):
         await voice_handler.transcribe_speech(b"audio", config, runtime_paths)
@@ -614,8 +615,8 @@ def test_call_backend_gates_every_component_before_any_credential_lookup(
     else:
         services = {name: {**fields, "tags": [] if name == blocked else ["local"]} for name in ("stt", "tts")}
         profile = CascadedCallProfile.model_validate({"backend": "cascaded", **services})
-    lookup = Mock(wraps=call_backends.get_api_key_for_service)
-    monkeypatch.setattr(call_backends, "get_api_key_for_service", lookup)
+    lookup = Mock(wraps=credential_keys.get_api_key_for_service)
+    monkeypatch.setattr(credential_keys, "get_api_key_for_service", lookup)
     kwargs = {"agent_name": "agent", "room_id": None}
     policy = AIPolicyConfig(default=["local"])
     assert call_backends.resolve_voice_backend(profile, runtime_paths, ai_policy=policy, **kwargs) is None

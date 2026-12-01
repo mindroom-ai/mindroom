@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from itertools import chain, combinations, product
+from itertools import combinations, product
 from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import urlparse
 
@@ -22,7 +22,7 @@ from mindroom.tool_system.declarations import SetupType, ToolCategory, ToolFileA
 from mindroom.tool_system.registry import builtin_tool_registry
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
     from pathlib import Path
     from typing import Any
 
@@ -34,14 +34,18 @@ if TYPE_CHECKING:
     from mindroom.tool_system.declarations import ToolMetadata
 
 
-type _Target = tuple[str, str, list[str], object]  # Destination, provider, tags, configured endpoint.
+class _Target(NamedTuple):
+    destination: str
+    provider: str
+    tags: Sequence[str]
+    endpoint: str | None
 
 
 class _Site(NamedTuple):
     name: str
     purpose: AIPurpose
     target: str | _Target | None
-    safeguard: str | None = None
+    fallback_model: str | None = None
 
 
 type AIPolicyAuditReport = dict[str, Any]  # JSON, shared directly by the CLI and startup warnings.
@@ -63,8 +67,7 @@ def _host(value: object) -> str:
 
 def _model_host(model: ModelConfig) -> object:
     settings = model.extra_kwargs or {}
-    client = settings.get("client_params")
-    client = client if isinstance(client, dict) else {}
+    client = settings.get("client_params") or {}
     route = provider_route(model.provider)
     if route == "google":
         options = client.get("http_options")
@@ -85,12 +88,12 @@ def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any]]:
     refs = [(use.name, target)]
     if isinstance(target, str):
         refs.extend((use.name, ref) for ref in fallback_references(config.models, target))
-    if (backup := use.safeguard) is not None and backup in config.models:
+    if (backup := use.fallback_model) is not None and backup in config.models:
         site = f"{use.name.removesuffix('.model')}.fallback_model"
         refs.append((site, backup))
         if is_model_allowed(config.ai_policy, config.models, backup, purpose=use.purpose):
             refs.extend((site, ref) for ref in fallback_references(config.models, backup))
-    blocked = False
+    primary_blocked = False
     for i, (site, ref) in enumerate(refs):
         if isinstance(ref, str):
             model = config.models[ref]
@@ -98,7 +101,15 @@ def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any]]:
         else:
             dest, provider, tags, host = ref
         error = check_tags_allowed(config.ai_policy, purpose=use.purpose, destination=dest, tags=tags)
-        verdict = "EXCLUDED" if i and error else "BLOCK" if error else "ALLOW"
+        if primary_blocked:
+            verdict = "UNREACHED"
+        elif error is None:
+            verdict = "ALLOW"
+        elif i:
+            verdict = "EXCLUDED"
+        else:
+            verdict = "BLOCK"
+            primary_blocked = True
         yield {
             "site": site,
             "purpose": use.purpose,
@@ -106,17 +117,20 @@ def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any]]:
             "provider": provider,
             "host": _host(host),
             "tags": tags,
-            "verdict": "UNREACHED" if blocked else verdict,
+            "verdict": verdict,
             "hint": error.hint if error else None,
             "fallback_of": use.name if i else None,
         }
-        blocked |= verdict == "BLOCK"
 
 
 def _judgment(site: str, judge: JudgmentConfig | None) -> _Site:
     if judge is None:
         return _Site(site, "judgment", None)
-    target = judge.model if isinstance(judge, LLMJudgmentConfig) else (judge.provider, judge.provider, judge.tags, None)
+    target = (
+        judge.model
+        if isinstance(judge, LLMJudgmentConfig)
+        else _Target(judge.provider, judge.provider, judge.tags, None)
+    )
     return _Site(site, "judgment", target)
 
 
@@ -186,16 +200,13 @@ def _agent_sites(config: Config) -> Iterator[_Site | tuple[str, str]]:
                     ),
                     None,
                 )
-                yield _Site(tool_site, "ai_tool", (f"tools.{tool}", tool, tool_tags.get(tool, []), host))
+                endpoint = host if isinstance(host, str) else None
+                yield _Site(tool_site, "ai_tool", _Target(f"tools.{tool}", tool, tool_tags.get(tool, []), endpoint))
             elif metadata and _network_or_code(metadata):
                 yield tool_site, "tool"
 
 
-def _active_sites(config: Config, triage: dict[str, str | None]) -> Iterator[_Site | tuple[str, str]]:
-    yield from _agent_sites(config)
-    for name, team in config.teams.items():
-        yield _Site(f"teams.{name}", "chat", team.model)
-        yield _compaction(f"teams.{name}", config.resolve_scope(name).history_settings.compaction_config, team.model)
+def _room_sites(config: Config) -> Iterator[_Site]:
     entities = (*config.agents.values(), *config.teams.values())
     judge = judgments.router_judgment(config)
     # Keep the most specific reference to each shared room: ID, alias, then managed key.
@@ -219,9 +230,21 @@ def _active_sites(config: Config, triage: dict[str, str | None]) -> Iterator[_Si
         yield _Site("router.model", "routing", config.router.model)
         inherited_model = config.router.model if inherited_rooms else None
         yield _judgment("router.judgment", judge) if judge else _Site("router.judgment", "judgment", inherited_model)
+
+
+def _active_sites(config: Config, triage: dict[str, str | None]) -> Iterator[_Site | tuple[str, str]]:
+    # Ad hoc teams need two real agents, not two projections of a personal-agent template.
+    if len(config.agents) >= 2 and (defaults := config.defaults.compaction) is not None:
+        yield _compaction("defaults", defaults, "default")
+    config = _with_templates(config)
+    yield from _agent_sites(config)
+    for name, team in config.teams.items():
+        yield _Site(f"teams.{name}", "chat", team.model)
+        yield _compaction(f"teams.{name}", config.resolve_scope(name).history_settings.compaction_config, team.model)
+    yield from _room_sites(config)
     for trigger, alias in triage.items():
         yield _judgment(f"reactive_triggers.{trigger}.triage", judgments.resolve_judgment(config, alias))
-    if config.defaults.thread_summary_model or entities:
+    if config.defaults.thread_summary_model or config.agents or config.teams:
         yield _Site("defaults.thread_summary_model", "summary", config.defaults.thread_summary_model or "default")
     rooms = (config.rooms.get(key) for key in config.managed_room_keys())
     if any(room is None or not room.description.strip() for room in rooms):
@@ -245,16 +268,24 @@ def _memory_sites(config: Config) -> Iterator[_Site]:
     semantic = semantic_embedder_configured(config)
     if graph or semantic:
         embed = memory.embedder
-        host = embed.config.host if embed.provider in {"openai", "ollama"} else None
-        yield _Site("memory.embedder", "embedding", (embed.config.model, embed.provider, embed.tags, host))
+        yield _Site(
+            "memory.embedder",
+            "embedding",
+            _Target(embed.config.model, embed.provider, embed.tags, embed.config.host),
+        )
     if uses_mem0:
-        target: _Target = ("ollama/default", "ollama", [], None)
+        target = _Target("ollama/default", "ollama", [], None)
         if llm := memory.llm:
             host = llm.config.get(f"{llm.provider}_base_url")
             if not host and (alternate_host := {"ollama": "host", "openrouter": "openai_base_url"}.get(llm.provider)):
                 host = llm.config.get(alternate_host)
             model = llm.config.get("model")
-            target = (f"{llm.provider}/{model if isinstance(model, str) else 'default'}", llm.provider, llm.tags, host)
+            target = _Target(
+                f"{llm.provider}/{model if isinstance(model, str) else 'default'}",
+                llm.provider,
+                llm.tags,
+                host if isinstance(host, str) else None,
+            )
         yield _Site("memory.llm", "memory", target)
     yield _Site("knowledge_graph.model", "memory", config.knowledge_graph.model if graph else None)
     for name, base in config.knowledge_bases.items():
@@ -270,11 +301,11 @@ def _memory_sites(config: Config) -> Iterator[_Site]:
     ):
         model = rerank.model if isinstance(rerank, KnowledgeRerankerConfig) else rerank.provider
         host = rerank.url if rerank.provider == "cohere" else None
-        yield _Site("reranker", "rerank", (model, rerank.provider, rerank.tags, host))
+        yield _Site("reranker", "rerank", _Target(model, rerank.provider, rerank.tags, host))
 
 
 def _speech(site: str, service: SpeechServiceConfig) -> _Site:
-    return _Site(site, "speech", (service.model, service.provider, service.tags, service.host))
+    return _Site(site, "speech", _Target(service.model, service.provider, service.tags, service.host))
 
 
 def _voice_sites(config: Config) -> Iterator[_Site]:
@@ -285,28 +316,34 @@ def _voice_sites(config: Config) -> Iterator[_Site]:
         yield _Site("voice.intelligence.model", "speech", voice.intelligence.model)
     if calls.transcripts.enabled:
         yield _Site("calls.transcripts.notes_model", "summary", calls.transcripts.notes_model)
-    authored = config.authored_model_dump().get("calls", {}) if calls.enabled and config.personal_agents else {}
-    for name in dict.fromkeys((*calls.agents.values(), *authored.get("agents", {}).values())) if calls.enabled else ():
+    if not calls.enabled:
+        return
+    authored = config.authored_model_dump().get("calls", {}) if config.personal_agents else {}
+    for name in dict.fromkeys((*calls.agents.values(), *authored.get("agents", {}).values())):
         profile, site = calls.profiles[name], f"calls.profiles.{name}"
         if profile.backend == "cascaded":
             yield _speech(f"{site}.stt", profile.stt)
             yield _speech(f"{site}.tts", profile.tts)
             yield _Site(f"{site}.model", "chat", profile.model)
         else:
-            yield _Site(site, "speech", (profile.model, "openai", profile.tags, None))
+            yield _Site(site, "speech", _Target(profile.model, "openai", profile.tags, None))
             if profile.backend == "live":
                 yield _Site(f"{site}.agent_model", "chat", profile.agent_model)
 
 
 def _configured_tags(config: Config) -> set[str]:
-    destinations = (*config.models.values(), *config.judgments.values(), *config.calls.profiles.values())
-    tags = {tag for destination in destinations for tag in getattr(destination, "tags", ())}
+    tags = {tag for model in config.models.values() for tag in model.tags}
+    for judge in config.judgments.values():
+        if not isinstance(judge, LLMJudgmentConfig):
+            tags.update(judge.tags)
     for destination in (config.memory.embedder, config.memory.llm, config.reranker, config.voice.stt):
         if destination is not None:
             tags.update(destination.tags)
     for profile in config.calls.profiles.values():
         if profile.backend == "cascaded":
             tags.update(profile.stt.tags, profile.tts.tags)
+        else:
+            tags.update(profile.tags)
     if config.ai_policy:
         tools = builtin_tool_registry()
         for name, values in config.ai_policy.tool_tags.items():
@@ -349,17 +386,13 @@ def audit_ai_policy(
         active_triage_judgments(control_state_root) if control_state_root and config.triggers.is_reactive_active else {}
     )
     entries, egress, findings = [], {}, []
-    blocked = excluded = 0
     if triage is None:
         findings.append(("warning", "Could not read reactive trigger state; triage judgments were not audited."))
     if unused := referenced - configured:
         findings.append(("warning", f"ai_policy tags matching no configured destination: {', '.join(sorted(unused))}"))
     if policy and (unused := configured - referenced):
         findings.append(("warning", f"Destination tags not referenced by ai_policy: {', '.join(sorted(unused))}"))
-    # Ad hoc teams need two real agents, not two projections of a personal-agent template.
-    defaults = config.defaults.compaction
-    ad_hoc = (_compaction("defaults", defaults, "default"),) if len(config.agents) >= 2 and defaults is not None else ()
-    for use in chain(ad_hoc, _active_sites(_with_templates(config), triage or {})):
+    for use in _active_sites(config, triage or {}):
         if not isinstance(use, _Site):
             site, kind = use
             egress[site] = kind
@@ -367,10 +400,8 @@ def audit_ai_policy(
         for row in _rows(config, use):
             verdict, dest, hint = row["verdict"], row["destination"], row["hint"] or ""
             if verdict == "BLOCK":
-                blocked += 1
                 findings.append(("warning", f"{row['site']}: {dest} is blocked for {use.purpose}. {hint}".rstrip()))
             elif verdict == "EXCLUDED":
-                excluded += 1
                 findings.append(("info", f"{row['site']}: fallback {dest} excluded for {use.purpose}. {hint}".rstrip()))
             if not blocked_only or verdict in {"BLOCK", "EXCLUDED"}:
                 entries.append(row)
@@ -381,6 +412,6 @@ def audit_ai_policy(
         "entries": entries,
         "ungoverned_egress": egress,
         "findings": findings,
-        "blocked_primary_count": blocked,
-        "degraded_fallback_count": excluded,
+        "blocked_primary_count": sum(row["verdict"] == "BLOCK" for row in entries),
+        "degraded_fallback_count": sum(row["verdict"] == "EXCLUDED" for row in entries),
     }

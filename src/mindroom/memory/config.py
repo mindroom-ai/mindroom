@@ -10,7 +10,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
-from mindroom.ai_policy import require_tags_allowed
+from mindroom.ai_policy import require_embedder_allowed, require_tags_allowed
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.sync import get_api_key_for_provider, get_ollama_host, get_openai_base_url
 from mindroom.embeddings.errors import EmbedderRequestError, embedder_request_error, openai_embedder_error
@@ -234,7 +234,7 @@ def _mem0_llm_config(config: Config, runtime_paths: RuntimePaths) -> dict[str, A
             get_secret_from_env("ANTHROPIC_BASE_URL", runtime_paths=runtime_paths) or ANTHROPIC_BASE_URL_DEFAULT
         )
 
-    if llm_provider in {"openai", "anthropic", "openrouter"} and not llm_provider_config.get("api_key"):
+    if memory_llm.uses_shared_provider_key and not llm_provider_config.get("api_key"):
         api_key = get_api_key_for_provider(llm_provider, runtime_paths=runtime_paths)
         if api_key:
             llm_provider_config["api_key"] = api_key
@@ -343,12 +343,7 @@ async def create_memory_instance(
         Configured AsyncMemory instance
 
     """
-    require_tags_allowed(
-        config.ai_policy,
-        purpose="embedding",
-        destination="memory.embedder",
-        tags=config.memory.embedder.tags,
-    )
+    require_embedder_allowed(config)
     if needs_llm:
         require_tags_allowed(
             config.ai_policy,
@@ -413,10 +408,10 @@ async def create_memory_instance(
 
 def _configure_mem0_llm(memory: AsyncMemory, config: Config) -> None:
     memory_llm = config.memory.llm
+    provider = memory_llm.provider if memory_llm else "ollama"
     llm_config = memory.llm.config
     if (
-        memory_llm is not None
-        and memory_llm.provider in {"openai", "openrouter"}
+        provider in {"openai", "openrouter"}
         and llm_config.is_reasoning_model is None
         and openai_rejects_sampling_controls(str(llm_config.model))
     ):
@@ -425,10 +420,10 @@ def _configure_mem0_llm(memory: AsyncMemory, config: Config) -> None:
         # sampling values, and their max_completion_tokens cap would also count reasoning, so they get Mem0's
         # reasoning-model request instead, unless the config sets ``is_reasoning_model`` itself.
         llm_config.is_reasoning_model = True
-    if memory_llm is not None and memory_llm.provider == "anthropic":
+    if provider == "anthropic":
         # Mem0 builds its own Claude client, whose key SDK 2 would send as a bearer; it goes in X-Api-Key as on the chat route.
         from mindroom.providers.anthropic.messages import send_key_as_x_api_key  # noqa: PLC0415
 
         client = cast("Any", memory.llm).client
         send_key_as_x_api_key(client, client.api_key)
-    install_mem0_usage_capture(memory.llm, memory_llm.provider if memory_llm is not None else "ollama")
+    install_mem0_usage_capture(memory.llm, provider)

@@ -27,7 +27,7 @@ from mindroom.constants import (
     VOICE_RAW_AUDIO_FALLBACK_KEY,
     VOICE_TRANSCRIPT_KEY,
 )
-from mindroom.credentials.sync import get_api_key_for_service
+from mindroom.credentials.sync import resolve_speech_api_key
 from mindroom.dispatch_source import VOICE_SOURCE_KIND
 from mindroom.entity_resolution import EntityIdentityRegistry, entity_identity_registry
 from mindroom.helper_usage import record_system_usage
@@ -44,7 +44,7 @@ from mindroom.matrix.media import (
     media_mime_type,
 )
 from mindroom.matrix.mentions import format_message_with_mentions, resolve_entity_name_for_mention_localpart
-from mindroom.model_defaults import LOCAL_OPENAI_API_KEY_DEFAULT, OPENAI_BASE_URL_DEFAULT
+from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
 from mindroom.providers import registry as provider_registry
 
 if TYPE_CHECKING:
@@ -264,8 +264,7 @@ async def prepare_voice_message(
     membership_index: AgentReplyMembershipIndex,
 ) -> _PreparedVoiceMessage | None:
     """Download/register audio and normalize it into a synthetic text event."""
-    if config.voice.enabled:
-        require_stt_allowed(config)
+    require_voice_message_stt_allowed(config)
     normalized = await _normalize_voice_message(
         client,
         storage_path,
@@ -306,8 +305,7 @@ async def prepare_raw_voice_fallback_message(
     thread_id: str | None,
 ) -> _PreparedVoiceMessage:
     """Download/register audio and build a fallback text event without STT."""
-    if config.voice.enabled:
-        require_stt_allowed(config)
+    require_voice_message_stt_allowed(config)
     attachment_id = None
     try:
         async with asyncio.timeout(_VOICE_NORMALIZATION_TOTAL_TIMEOUT_SECONDS):
@@ -594,25 +592,28 @@ def require_stt_allowed(config: Config) -> None:
     require_tags_allowed(config.ai_policy, purpose="speech", destination="voice.stt", tags=config.voice.stt.tags)
 
 
+def require_voice_message_stt_allowed(config: Config) -> None:
+    """Refuse voice message processing only when voice STT is enabled and blocked."""
+    if config.voice.enabled:
+        require_stt_allowed(config)
+
+
+def _resolve_stt_connection_or_raise(config: Config, runtime_paths: RuntimePaths) -> tuple[str, str] | None:
+    """Resolve the STT endpoint and key, refusing policy-blocked destinations before reading credentials."""
+    require_stt_allowed(config)
+    stt_base_url = normalize_speech_base_url(config.voice.stt.host)
+    api_key = resolve_speech_api_key(config.voice.stt, runtime_paths)
+    if not api_key:
+        return None
+    return f"{stt_base_url or OPENAI_BASE_URL_DEFAULT}/audio/transcriptions", api_key
+
+
 def resolve_stt_connection(config: Config, runtime_paths: RuntimePaths) -> tuple[str, str] | None:
     """Return the configured STT endpoint and bearer key, or None if blocked or missing credentials."""
     try:
-        require_stt_allowed(config)
+        return _resolve_stt_connection_or_raise(config, runtime_paths)
     except AIPolicyError:
         return None
-    stt_base_url = normalize_speech_base_url(config.voice.stt.host)
-    url = f"{stt_base_url or OPENAI_BASE_URL_DEFAULT}/audio/transcriptions"
-
-    api_key = config.voice.stt.api_key
-    if api_key is None:
-        credentials_service = config.voice.stt.credentials_service
-        if credentials_service is not None:
-            api_key = get_api_key_for_service(credentials_service, runtime_paths)
-        elif config.voice.stt.provider == "openai_compatible":
-            api_key = LOCAL_OPENAI_API_KEY_DEFAULT
-    if not api_key:
-        return None
-    return url, api_key
 
 
 def _apply_stt_prompt(form_data: dict[str, object], prompt: str | None) -> None:
@@ -672,10 +673,9 @@ async def transcribe_speech(
         The transcript, or None if transcription failed
 
     """
-    require_stt_allowed(config)
     effective_timeout = _STT_TOTAL_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
     try:
-        connection = resolve_stt_connection(config, runtime_paths)
+        connection = _resolve_stt_connection_or_raise(config, runtime_paths)
         if connection is None:
             logger.error("No OpenAI-compatible STT API key configured for speech-to-text")
             return None
@@ -722,6 +722,8 @@ async def transcribe_speech(
             )
         return SpeechTranscript(text=result.get("text", "").strip(), usage=usage)
 
+    except AIPolicyError:
+        raise
     except TimeoutError:
         logger.warning("stt_transcription_timeout", timeout_seconds=effective_timeout)
         return None

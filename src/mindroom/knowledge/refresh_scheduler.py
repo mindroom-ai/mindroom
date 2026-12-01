@@ -323,8 +323,6 @@ _runtime_scheduler: KnowledgeRefreshScheduler | None = None
 
 def runtime_refresh_scheduler(
     runtime_paths: RuntimePaths,
-    *,
-    config_provider: Callable[[], Config] | None = None,
 ) -> KnowledgeRefreshScheduler:
     """Return this process's one refresh scheduler, created with its runtime's refresh limit; a bad value raises.
 
@@ -335,6 +333,4 @@ def runtime_refresh_scheduler(
         _runtime_scheduler = KnowledgeRefreshScheduler(
             max_concurrent_refreshes=_max_concurrent_refreshes(runtime_paths),
         )
-    if config_provider is not None:
-        _runtime_scheduler.config_provider = config_provider
     return _runtime_scheduler

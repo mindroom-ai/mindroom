@@ -21,13 +21,13 @@ from mindroom.api.app_state import app_state, ensure_app_state
 from mindroom.api.auth import is_administrator
 from mindroom.api.bounded_form import InvalidMultipartFormError, RequestBodyTooLargeError, parse_multipart_form
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
-from mindroom.constants import ROUTER_AGENT_NAME
+from mindroom.constants import ROUTER_AGENT_NAME, VOICE_STT_POLICY_BLOCKED_MESSAGE
 from mindroom.entity_resolution import prepared_entity_names_by_user_id
 from mindroom.helper_usage import record_system_usage
 from mindroom.logging_config import get_logger
 from mindroom.plugin_http import require_client_user
 from mindroom.requester_identity import is_access_checked_requester_id, resolve_human_requester_alias
-from mindroom.voice.handler import require_stt_allowed, resolve_stt_connection, transcribe_speech
+from mindroom.voice.handler import _resolve_stt_connection_or_raise, transcribe_speech
 from mindroom.voice.wav import WavError, wav_seconds
 
 if TYPE_CHECKING:
@@ -234,23 +234,19 @@ async def close_dictation_http_client(api_app: FastAPI) -> None:
         await client.aclose()
 
 
-def _require_enabled_snapshot(request: Request) -> tuple[ApiSnapshot, Config]:
+def _dictation_availability(request: Request) -> tuple[ApiSnapshot, Config, bool]:
+    """Bind the snapshot; report policy denial as disabled, and missing configuration as not found."""
     snapshot = config_lifecycle.bind_current_request_snapshot(request)
     config = snapshot.runtime_config
     if config is None or not config.voice.dictation_enabled:
         raise _DictationRefusedError(code="not-found", message=_DICTATION_OFF)
-    return snapshot, config
-
-
-def _stt_available(config: Config, snapshot: ApiSnapshot) -> bool:
-    """Return false on policy denial; missing STT configuration keeps the feature not found."""
     try:
-        require_stt_allowed(config)
+        connection = _resolve_stt_connection_or_raise(config, snapshot.runtime_paths)
     except AIPolicyError:
-        return False
-    if resolve_stt_connection(config, snapshot.runtime_paths) is None:
+        return snapshot, config, False
+    if connection is None:
         raise _DictationRefusedError(code="not-found", message=_DICTATION_OFF)
-    return True
+    return snapshot, config, True
 
 
 def _allowed_any_responder(
@@ -375,6 +371,7 @@ async def _authorize_user(
         allowed, pending = _allowed_any_responder(user_id, responders, None, config, runtime_paths, memberships)
         if allowed:
             return
+    room_id = room_id.strip() if room_id is not None else None
     if room_id and await _authorized_in_room(request, user_id, room_id, config, runtime_paths, memberships):
         return
     if pending:
@@ -442,10 +439,8 @@ async def _read_dictation_form(request: Request) -> dict[str, bytes]:
 async def dictation_status(request: Request, room_id: str | None = None) -> dict[str, object]:
     """Return dictation availability and segment limits for an authorized client session."""
     user = await require_client_user(request)
-    snapshot, config = _require_enabled_snapshot(request)
-    enabled = _stt_available(config, snapshot)
-    cleaned_room_id = room_id.strip() or None if room_id is not None else None
-    await _authorize_user(request, user.user_id, snapshot, config, room_id=cleaned_room_id)
+    snapshot, config, enabled = _dictation_availability(request)
+    await _authorize_user(request, user.user_id, snapshot, config, room_id=room_id)
     return {"enabled": enabled, "maxSegmentSeconds": _MAX_SEGMENT_SECONDS, "maxSegmentBytes": _MAX_SEGMENT_BYTES}
 
 
@@ -453,11 +448,10 @@ async def dictation_status(request: Request, room_id: str | None = None) -> dict
 async def transcribe_dictation(request: Request, room_id: str | None = None) -> dict[str, object]:
     """Transcribe one bounded 16 kHz mono 16-bit PCM WAV segment strictly in memory."""
     user = await require_client_user(request)
-    snapshot, config = _require_enabled_snapshot(request)
-    if not _stt_available(config, snapshot):
-        raise _DictationRefusedError(code="forbidden", message="voice.stt is blocked by AI policy (speech).")
-    cleaned_room_id = room_id.strip() or None if room_id is not None else None
-    await _authorize_user(request, user.user_id, snapshot, config, room_id=cleaned_room_id)
+    snapshot, config, enabled = _dictation_availability(request)
+    if not enabled:
+        raise _DictationRefusedError(code="forbidden", message=VOICE_STT_POLICY_BLOCKED_MESSAGE)
+    await _authorize_user(request, user.user_id, snapshot, config, room_id=room_id)
 
     limiter = _dictation_limiter(request.app)
     limiter._acquire_slot(user.user_id)

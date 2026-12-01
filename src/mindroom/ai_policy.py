@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Mapping
 
     from mindroom.config.ai_policy import AIPolicyConfig, AIPurpose
+    from mindroom.config.main import Config
     from mindroom.config.models import ModelConfig
 
 __all__ = [
@@ -21,6 +22,7 @@ __all__ = [
     "check_tool_allowed",
     "is_model_allowed",
     "model_tags",
+    "require_embedder_allowed",
     "require_tags_allowed",
     "require_tool_allowed",
     "reset_reported_blocks",
@@ -52,18 +54,10 @@ class AIPolicyError(RuntimeError):
         super().__init__(f"{message} {hint}" if hint else message)
 
 
-def allowed_tags(
-    policy: AIPolicyConfig | None,
-    purpose: AIPurpose,
-    *,
-    scope_allowed: Collection[str] | None = None,
-) -> frozenset[str] | None:
+def allowed_tags(policy: AIPolicyConfig | None, purpose: AIPurpose) -> frozenset[str] | None:
     """Return the effective allowlist, or None when unrestricted."""
     entry = "any" if policy is None else policy.purposes.get(purpose, policy.default)
-    base = None if entry == "any" else frozenset(entry)
-    if scope_allowed is None:
-        return base
-    return frozenset(scope_allowed) if base is None else base.intersection(scope_allowed)
+    return None if entry == "any" else frozenset(entry)
 
 
 def check_tags_allowed(
@@ -72,23 +66,23 @@ def check_tags_allowed(
     purpose: AIPurpose,
     destination: str,
     tags: Collection[str],
-    scope_allowed: Collection[str] | None = None,
     site: str | None = None,
     consequence: str = "refused",
 ) -> AIPolicyError | None:
     """Describe a denial without raising it; report it only when a runtime site is supplied."""
-    accepted = allowed_tags(policy, purpose, scope_allowed=scope_allowed)
+    if policy is None:
+        return None
+    accepted = allowed_tags(policy, purpose)
     if accepted is None or not accepted.isdisjoint(tags):
         return None
     hint = None
-    override = None if policy is None else policy.purposes.get(purpose)
+    override = policy.purposes.get(purpose)
     if (
-        policy is not None
-        and policy.default != "any"
+        policy.default != "any"
         and isinstance(override, list)
-        and (omitted := sorted(set(policy.default).intersection(tags).difference(override)))
+        and (omitted := min(set(policy.default).intersection(tags).difference(override), default=None)) is not None
     ):
-        hint = f"purposes.{purpose} replaces default; include '{omitted[0]}' to allow both"
+        hint = f"purposes.{purpose} replaces default; include '{omitted}' to allow both"
     error = AIPolicyError(purpose, destination, tags, accepted, hint)
     if site is not None:
         _report_block(policy, error, site=site, consequence=consequence)
@@ -114,6 +108,16 @@ def require_tags_allowed(
         consequence=consequence,
     ):
         raise error
+
+
+def require_embedder_allowed(config: Config) -> None:
+    """Refuse to use the configured memory embedder before constructing a client."""
+    require_tags_allowed(
+        config.ai_policy,
+        purpose="embedding",
+        destination="memory.embedder",
+        tags=config.memory.embedder.tags,
+    )
 
 
 def model_tags(models: Mapping[str, ModelConfig], model_name: str) -> tuple[str, ...]:
@@ -162,10 +166,9 @@ def require_tool_allowed(policy: AIPolicyConfig | None, tool_name: str, *, is_ai
         raise error
 
 
-def _report_block(policy: AIPolicyConfig | None, error: AIPolicyError, *, site: str, consequence: str) -> None:
+def _report_block(policy: AIPolicyConfig, error: AIPolicyError, *, site: str, consequence: str) -> None:
     """Report the block once per site, purpose, destination and policy revision."""
-    instance_id = 0 if policy is None else policy._policy_instance_id
-    key = (instance_id, site, error.purpose, error.destination)
+    key = (policy._policy_instance_id, site, error.purpose, error.destination)
     with _report_lock:
         if key in _reported_blocks:
             return

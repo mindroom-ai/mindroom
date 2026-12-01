@@ -76,6 +76,7 @@ __all__ = [
     "ProviderRuntime",
     "accepted_extra_kwargs",
     "build_provider",
+    "configured_openai_local_tokenizer",
 ]
 
 logger = get_logger(__name__)
@@ -279,6 +280,32 @@ def _route_base_url(
     if route_key == "cerebras":
         return f"{(configured or CEREBRAS_HOST_DEFAULT).rstrip('/')}/v1"
     return configured or route.base_url or ""
+
+
+def uses_openai_local_tokenizer(
+    route: str,
+    model_id: str,
+    endpoint: str | None | Callable[[], str],
+    *,
+    chat: bool,
+) -> bool:
+    """Check whether the route serves OpenAI tokenization, resolving its endpoint only if needed."""
+    if route in {"azure", "codex"} or (chat and route == "openrouter" and model_id.startswith("openai/")):
+        return True
+    return (endpoint() if callable(endpoint) else endpoint) == OPENAI_BASE_URL_DEFAULT
+
+
+def configured_openai_local_tokenizer(model: ModelConfig, model_id: str, runtime_paths: RuntimePaths) -> bool:
+    """Make the same tokenizer decision for a model whose adapter has not been built."""
+    route = provider_route(model.provider)
+    if route not in OPENAI_FAMILY_PROVIDERS:
+        return False
+
+    def resolve_endpoint() -> str:
+        extra = model.extra_kwargs or {}
+        return _route_base_url(route, extra.get("client_params"), extra.get("base_url"), runtime_paths).rstrip("/")
+
+    return uses_openai_local_tokenizer(route, model_id, resolve_endpoint, chat=model.api != "responses")
 
 
 def _keyed_client_factory(

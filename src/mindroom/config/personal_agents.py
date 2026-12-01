@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validat
 from mindroom.config.access import validate_concrete_matrix_user_ids
 from mindroom.config.agent import AgentConfig
 from mindroom.config.schema_hints import dashboard_hint
-from mindroom.config.validation import validate_matrix_localpart
+from mindroom.config.validation import validate_assigned_call_profiles, validate_matrix_localpart
 from mindroom.constants import AGENT_NAME_PATTERN, config_relative_path, tracking_dir
 from mindroom.workspaces import MIND_TEMPLATE_CONTEXT_FILES, MIND_WORKSPACE_TEMPLATE, validate_workspace_template_dir
 
@@ -390,9 +390,7 @@ def _call_templates(config: Mapping[str, Any], templates: Mapping[str, object], 
     }
     # Expansion removes these keys, so check their profiles before CallsConfig sees the remaining assignments.
     profiles = calls.get("profiles")
-    if unknown := sorted({p for p in assigned.values() if not isinstance(profiles, dict) or p not in profiles}):
-        msg = f"calls.agents references unknown profile(s): {', '.join(unknown)}"
-        raise ValueError(msg)
+    validate_assigned_call_profiles(assigned.values(), profiles if isinstance(profiles, dict) else ())
     return assigned
 
 

@@ -691,7 +691,7 @@ def _immediate_reconcile_reruns(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture(autouse=True)
 def _stub_join_externals(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        "mindroom.matrix_rtc.call_backends.get_api_key_for_service",
+        "mindroom.credentials.sync.get_api_key_for_service",
         lambda _service, _paths: "sk-test",
     )
 
@@ -1254,7 +1254,7 @@ async def test_manager_selects_live_backend_with_normal_agent_delegate(  # noqa:
         return {"openai_live": "sk-live", "openai": "sk-other"}.get(service)
 
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", fake_tools)
-    monkeypatch.setattr("mindroom.matrix_rtc.call_backends.get_api_key_for_service", get_key)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", get_key)
     client = _client()
     client.room_get_state.return_value = _state_response(_remote_member_event())
     bridge = FakeBridge()
@@ -1330,7 +1330,7 @@ def test_live_backend_requires_its_named_credential(
         services.append(service)
         return "sk-other" if service == "openai" else None
 
-    monkeypatch.setattr("mindroom.matrix_rtc.call_backends.get_api_key_for_service", get_key)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", get_key)
     manager = _manager(_client(), FakeBridge(), tmp_path, _live_config())
 
     assert manager.voice_backend_available is False
@@ -1389,7 +1389,7 @@ def test_fully_local_speech_services_never_resolve_cloud_credentials(
         msg = "cloud credential lookup is forbidden"
         raise AssertionError(msg)
 
-    monkeypatch.setattr("mindroom.matrix_rtc.call_backends.get_api_key_for_service", reject_cloud_lookup)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", reject_cloud_lookup)
     manager = _manager(_client(), FakeBridge(), tmp_path, _cascaded_config(local=True))
 
     backend = resolve_voice_backend(manager._call_config, manager._runtime_paths, agent_name="helper", room_id=ROOM_ID)
@@ -1426,7 +1426,7 @@ def test_each_speech_service_selects_its_own_credential(
 ) -> None:
     """Each cascaded speech leg resolves only its explicitly selected credential, with or without a custom host."""
     lookup = MagicMock(return_value="speech-key")
-    monkeypatch.setattr("mindroom.matrix_rtc.call_backends.get_api_key_for_service", lookup)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", lookup)
     runtime_paths = test_runtime_paths(tmp_path)
 
     service = _resolve_speech_service(
@@ -1450,7 +1450,7 @@ def test_missing_speech_credential_does_not_fall_back(
 ) -> None:
     """A missing named speech credential cannot silently use another service."""
     service_lookup = MagicMock(return_value=None)
-    monkeypatch.setattr("mindroom.matrix_rtc.call_backends.get_api_key_for_service", service_lookup)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", service_lookup)
     runtime_paths = test_runtime_paths(tmp_path)
 
     service = _resolve_speech_service(
@@ -1513,7 +1513,7 @@ def test_call_manager_uses_assigned_realtime_profile(
         ),
     )
     key_lookup = MagicMock(return_value="sk-global")
-    monkeypatch.setattr("mindroom.matrix_rtc.call_backends.get_api_key_for_service", key_lookup)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", key_lookup)
 
     manager = _manager(_client(), FakeBridge(), tmp_path, config)
 
@@ -2706,7 +2706,7 @@ async def test_manager_uses_reloaded_call_profile_on_next_call(
 
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", fake_tools)
     monkeypatch.setattr(
-        "mindroom.matrix_rtc.call_backends.get_api_key_for_service",
+        "mindroom.credentials.sync.get_api_key_for_service",
         lambda service, _paths: "sk-live" if service == "openai_live" else None,
     )
     client = _client()
@@ -2734,7 +2734,7 @@ async def test_update_config_retries_waiting_caller_after_missing_credential_is_
 ) -> None:
     """Fixing a broken call credential retries a waiting caller blocked by the earlier config failure."""
     monkeypatch.setattr(
-        "mindroom.matrix_rtc.call_backends.get_api_key_for_service",
+        "mindroom.credentials.sync.get_api_key_for_service",
         lambda service, _paths: "sk-openai" if service == "openai" else None,
     )
     room = _room()
@@ -3156,7 +3156,7 @@ async def test_scoped_reconciliation_does_not_join_after_room_leave(tmp_path: Pa
 @pytest.mark.asyncio
 async def test_manager_skips_join_without_openai_key(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Manager skips join without openai key."""
-    monkeypatch.setattr("mindroom.matrix_rtc.call_backends.get_api_key_for_service", lambda _service, _paths: None)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", lambda _service, _paths: None)
     client = _client()
     client.room_get_state.return_value = _state_response(_remote_member_event())
     bridge = FakeBridge()
@@ -3181,7 +3181,7 @@ async def test_manager_reads_key_from_configured_credentials_service(
         requested_services.append(service)
         return "sk-dashboard"
 
-    monkeypatch.setattr("mindroom.matrix_rtc.call_backends.get_api_key_for_service", fake_api_key)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", fake_api_key)
     client = _client()
     client.room_get_state.return_value = _state_response(_remote_member_event())
     bridge = FakeBridge()
@@ -3420,7 +3420,7 @@ def test_voice_backend_availability_requires_runtime_credentials(
 ) -> None:
     """Presence readiness is false when the realtime backend cannot authenticate."""
     monkeypatch.setattr(
-        "mindroom.matrix_rtc.call_backends.get_api_key_for_service",
+        "mindroom.credentials.sync.get_api_key_for_service",
         lambda _service, _paths: None,
     )
     manager = _manager(_client(), FakeBridge(), tmp_path, _config(credentials_service="openai-realtime"))
@@ -3452,7 +3452,7 @@ def test_realtime_backend_uses_configured_credential_service(
         selected_services.append(service)
         return "sk-realtime"
 
-    monkeypatch.setattr("mindroom.matrix_rtc.call_backends.get_api_key_for_service", lookup)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", lookup)
     config = _config(credentials_service="openai-realtime")
     manager = _manager(_client(), FakeBridge(), tmp_path, config)
 
@@ -3469,7 +3469,7 @@ def test_realtime_backend_defaults_to_openai_credential_service(
 ) -> None:
     """Existing installs keep using the shared OpenAI credential by default."""
     monkeypatch.setattr(
-        "mindroom.matrix_rtc.call_backends.get_api_key_for_service",
+        "mindroom.credentials.sync.get_api_key_for_service",
         lambda service, _paths: "sk-shared" if service == "openai" else None,
     )
     manager = _manager(_client(), FakeBridge(), tmp_path)
@@ -7731,7 +7731,7 @@ async def test_manager_wires_profile_speed_custom_voice_and_speaking_rate_callba
 
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", fake_tools)
     monkeypatch.setattr(
-        "mindroom.matrix_rtc.call_backends.get_api_key_for_service",
+        "mindroom.credentials.sync.get_api_key_for_service",
         lambda _service, _runtime_paths: "sk-test",
     )
     config = _config()
@@ -7825,7 +7825,7 @@ async def test_manager_reconnect_preserves_mid_call_speaking_rate(
 
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", fake_tools)
     monkeypatch.setattr(
-        "mindroom.matrix_rtc.call_backends.get_api_key_for_service",
+        "mindroom.credentials.sync.get_api_key_for_service",
         lambda _service, _runtime_paths: "sk-test",
     )
     config = _config()

@@ -131,11 +131,9 @@ async def check_embedder_health(
 
 
 def handle_embedder_config_reload(current_config: Config, new_config: Config, runtime_paths: RuntimePaths) -> None:
-    """Reset recorded health and re-probe when a reload changed embedder use.
+    """Reset recorded health when the embedder, its use, or its policy allowlist changes.
 
-    A reload that only enables or disables the last semantic consumer changes
-    what the recorded health describes even when the embedder block itself is
-    identical, so both signals reset the generation.
+    Re-probe only when a consumer still uses the embedder after reload.
     """
     if (
         current_config.memory.embedder == new_config.memory.embedder

@@ -2,7 +2,6 @@
 
 - **Date:** 2026-11-30
 - **Branch:** `feat/ai-trust-gate`
-- **Status:** Design resolved across Opus 5.5, Astra, and Neon (`xhigh`) — ready for confirmation before implementation planning
 **Target size:** ~670–830 net production LOC (~34–36 Python files + `tach.toml`), ~600–750 test LOC
 
 ## 1. Goal, Threat Model & Scope
@@ -96,22 +95,10 @@ On root `Config`:
 In `src/mindroom/ai_policy.py` (leaf module depending only on `mindroom.config.ai_policy` and `mindroom.logging_config`):
 
 ```python
-def allowed_tags(
-    policy: AIPolicyConfig | None,
-    purpose: AIPurpose,
-    *,
-    scope_allowed: Collection[str] | None = None,  # PR 2 monotonic narrowing
-) -> frozenset[str] | None:
+def allowed_tags(policy: AIPolicyConfig | None, purpose: AIPurpose) -> frozenset[str] | None:
     """Return allowed tag set for purpose, or None when unrestricted."""
-    if policy is None:
-        base: frozenset[str] | None = None
-    else:
-        entry = policy.purposes.get(purpose, policy.default)
-        base = None if entry == "any" else frozenset(entry)
-    if scope_allowed is None:
-        return base
-    narrowed = frozenset(scope_allowed)
-    return narrowed if base is None else (base & narrowed)
+    entry = "any" if policy is None else policy.purposes.get(purpose, policy.default)
+    return None if entry == "any" else frozenset(entry)
 ```
 
 - A destination with `dest_tags` is permitted iff `allowed is None or bool(frozenset(dest_tags) & allowed)`.
@@ -196,10 +183,10 @@ Two subtle call sites handled explicitly:
 |---|---|---|---|
 | **1** | **LLM Pipeline**<br>`providers/registry.py`<br>`error_handling.py`<br>`skill_learning/reviewer.py`<br>8×1L `purpose=` callers | 1. **Build-time check** in `_build_single_provider` *before* `configured_model()` / `_build_adapter()` (prevents credential reads, SDK init, and `claude_code`/`github_copilot` optional dep installs).<br>2. **Fallback filtering:** `allow_fallback` combines the bound config’s AI policy and the route’s budget check, skipping disallowed fallbacks before `member.build()` runs.<br>3. `budgets.fallback_model`, `cold_cache.cheap_model`, `compaction.{model,fallback_model}`, and `run_subagent(model=...)` all flow through `build_model_provider` and are gated automatically. | **Fail-closed (`AIPolicyError`).** Visible error in chat for replies; callers already designed to degrade (`voice._process_transcription` → raw transcript, `teams.formation` → fallback mode, `topic_generator` → `None`, `judgment/llm.py` → abstention) catch it cleanly. |
 | **2** | **Embeddings & Mem0**<br>`embeddings/factory.py`<br>`embeddings/embedder_health.py`<br>`memory/config.py` | 1. `create_configured_embedder` enforces `memory.embedder.tags` under `purpose="embedding"` before credential/SDK initialization.<br>2. `embedder_client_signature()` includes `sorted(config.memory.embedder.tags)` and the `embedding` allowlist — invalidates cached runtime read handles on policy/tag hot-reload with **zero re-embedding**.<br>3. `handle_embedder_config_reload` re-probes on embedding policy or tag changes.<br>4. `create_memory_instance` (`memory/config.py`) gates `memory.embedder.tags` (`embedding`) before dependency setup and checks `memory.llm.tags` (`memory`) only for extraction. A missing `memory.llm` is untagged; non-extraction operations do not initialize its LLM client. | **Fail-closed (`AIPolicyError`).** `probe_embedder` reports the policy block without sending a probe request. |
-| **3** | **Reranker**<br>`knowledge/rerank.py`<br>`knowledge/utils.py`<br>`knowledge/retrieval.py`<br>`judgment/rerank.py` | `configured_reranker(config, runtime_paths)` passes `config.ai_policy` into `_DeferredReranker` → `build_reranker(..., ai_policy=...)`. Checks `reranker_cfg.tags` under `purpose="rerank"` *before* `_rerank_thread.submit`, `sentence_transformers` install, Google ADC refresh, or `create_judgment_reranker` (which forwards `ai_policy` to `create_batch_evaluator`). | `build_reranker` raises `AIPolicyError`; `retrieve()` catches it cleanly (rate-limited `ai_policy_blocked`, no traceback) and keeps hybrid BM25+vector order. |
-| **4** | **Judgments**<br>`judgment/evaluator.py`<br>`judgment/answers.py` | Checks probability backends (`typesafe`, `openai_decisions`) when binding the judgment evaluator under `purpose="judgment"`; the reranker builder checks `purpose="rerank"` before binding its batch evaluator. Catches `AIPolicyError` from `LLMJudgmentConfig` → `JudgmentResult(decision=None, failure="policy_blocked")`. Adds `"policy_blocked"` to `JudgmentFailure`. | **Graceful abstention** (`None` evaluator / `failure="policy_blocked"`), matching every judgment consumer's safe-fallback contract. |
+| **3** | **Reranker**<br>`knowledge/rerank.py`<br>`knowledge/utils.py`<br>`knowledge/retrieval.py`<br>`judgment/rerank.py` | `configured_reranker(config, runtime_paths)` passes `config.ai_policy` into `_DeferredReranker` → `build_reranker(..., ai_policy=...)`. Checks `reranker_cfg.tags` under `purpose="rerank"` *before* `_rerank_thread.submit`, `sentence_transformers` install, Google ADC refresh, or `create_judgment_reranker`. | `build_reranker` raises `AIPolicyError`; `retrieve()` catches it cleanly (rate-limited `ai_policy_blocked`, no traceback) and keeps hybrid BM25+vector order. |
+| **4** | **Judgments**<br>`judgment/evaluator.py`<br>`judgment/answers.py` | Checks probability backends (`typesafe`, `openai_decisions`) when binding the judgment evaluator under `purpose="judgment"`; the reranker builder checks `purpose="rerank"` before binding its batch evaluator. Catches `AIPolicyError` from `LLMJudgmentConfig` → `JudgmentResult(decision=None, failure="policy_blocked")`. Adds `"policy_blocked"` to `JudgmentFailure`. | **Graceful abstention** (`decision=None`, `failure="policy_blocked"`), matching every judgment consumer's safe-fallback contract. |
 | **5** | **Speech & Calls**<br>`voice/handler.py`<br>`voice/readiness.py`<br>`voice/ingress.py`<br>`api/dictation.py`<br>`matrix_rtc/{call_backends,call_manager}.py` | 1. Check `config.voice.stt.tags` under `purpose="speech"` *before* `_voice_normalization_cache` lookup, audio download, key reads, or `httpx.AsyncClient` creation (never cache policy-blocked outcomes). Covers Matrix voice messages, composer dictation, and call transcripts.<br>2. **Close the `voice/readiness.py` raw-audio bypass & surface visible notice:** when `voice.stt` is blocked by policy, `VoiceReadiness._normalize` propagates a policy-blocked outcome instead of falling through to `prepare_raw_voice_fallback_event` (which would forward raw audio to the chat model). `VoiceIngress` skips enqueuing an empty turn and posts one deduplicated user-visible notice (via `journal.claim_room_event`, respecting `send_refused(room_id)`): *"Audio wasn't processed because `voice.stt` is blocked by AI policy (`speech`)."* `api/dictation.py` returns a clear policy-blocked refusal.<br>3. `resolve_voice_backend(..., ai_policy=config.ai_policy)` checks `RealtimeCallProfile.tags` / `LiveCallProfile.tags` or both `CascadedCallProfile.{stt,tts}.tags` under `purpose="speech"` before credential lookup; `call_manager.py` passes `ai_policy` at both probe & join sites. | **Fail-closed unavailability + visible user notice on dropped voice input / dictation; `config_skip` before SFU/OpenAI connect on calls.** |
-| **6** | **AI-Service Tools**<br>`tool_system/{declarations,registration,agent_tools,metadata,tool_hooks}.py`<br>`config/worker_projection.py`<br>`avatar_generation.py`<br>`cli/doctor.py` | 1. Add `ai_service_tool: bool = False` to `ToolMetadata` and `register_tool_with_metadata` (for plugins; omitted from `tools_metadata.json` export), backed by centralized `BUILTIN_AI_SERVICE_TOOLS: frozenset[str]` in `tool_system/declarations.py` covering 20 external AI/hybrid toolkits:<br>• Direct AI / hosted-memory APIs (12): `openai`, `gemini`, `groq`, `cartesia`, `eleven_labs`, `fal`, `replicate`, `modelslabs`, `lumalabs`, `claude_agent`, `mem0`, `zep`.<br>• Hybrid AI search/extract/speech (8): `matrix_voice_message`, `agentql`, `scrapegraph`, `tavily`, `linkup`, `exa`, `jina`, `firecrawl`.<br>*(Non-AI tools like `shell`, `browser`, `duckduckgo`, `serper`, `website`, MCP servers, and internal tools already gated by Choke Points 1–3 are `False` and surfaced under "Ungoverned egress" in the audit.)*<br>2. Filter blocked AI tools in `AgentTools` (`agent_tools.py`) so agents never see or spend prompt tokens on them.<br>3. Enforce in `get_tool_by_name` (`metadata.py`) *before* `ensure_tool_deps` / SDK import / client init, **and** at invocation time in `tool_hooks.py::_execute_bridge` using `registered_toolkit` and live runtime policy when available (otherwise the resolved tool context’s config). Forward `ai_policy` in `worker_projection.py`.<br>4. Gate `avatar_generation.py` under `purpose="ai_tool"` (`tool_tags.get("avatar_generation", ())`) and skip blocked inference probes in `cli/doctor.py`. | **Omitted from `AgentTools`; fail-closed `AIPolicyError` on direct construction, worker execution, or retained-handle invocation.** |
+| **6** | **AI-Service Tools**<br>`tool_system/{declarations,registration,agent_tools,metadata,tool_hooks}.py`<br>`config/worker_projection.py`<br>`avatar_generation.py`<br>`cli/doctor.py` | 1. Add `ai_service_tool: bool = False` to `ToolMetadata` and `register_tool_with_metadata` (for plugins; omitted from `tools_metadata.json` export), backed by centralized `_BUILTIN_AI_SERVICE_TOOLS: frozenset[str]` in `tool_system/declarations.py` covering 20 external AI/hybrid toolkits:<br>• Direct AI / hosted-memory APIs (12): `openai`, `gemini`, `groq`, `cartesia`, `eleven_labs`, `fal`, `replicate`, `modelslabs`, `lumalabs`, `claude_agent`, `mem0`, `zep`.<br>• Hybrid AI search/extract/speech (8): `matrix_voice_message`, `agentql`, `scrapegraph`, `tavily`, `linkup`, `exa`, `jina`, `firecrawl`.<br>*(Non-AI tools like `shell`, `browser`, `duckduckgo`, `serper`, `website`, MCP servers, and internal tools already gated by Choke Points 1–3 are `False` and surfaced under "Ungoverned egress" in the audit.)*<br>2. Filter blocked AI tools in `AgentTools` (`agent_tools.py`) so agents never see or spend prompt tokens on them.<br>3. Enforce in `get_tool_by_name` (`metadata.py`) *before* `ensure_tool_deps` / SDK import / client init, **and** at invocation time in `tool_hooks.py::_execute_bridge` using `registered_toolkit` and live runtime policy when available (otherwise the resolved tool context’s config). Forward `ai_policy` in `worker_projection.py`.<br>4. Gate `avatar_generation.py` under `purpose="ai_tool"` (`tool_tags.get("avatar_generation", ())`) and skip blocked inference probes in `cli/doctor.py`. | **Omitted from `AgentTools`; fail-closed `AIPolicyError` on direct construction, worker execution, or retained-handle invocation.** |
 
 ---
 
@@ -234,8 +221,9 @@ Two subtle call sites handled explicitly:
 
 ## 6. PR 2 Compatibility (`AgentConfig.allow_ai_tags`)
 
-PR 1's pure `allowed_tags(policy, purpose, *, scope_allowed=None)` already implements monotonic set intersection. When PR 2 adds `AgentConfig.allow_ai_tags: AITags | None = None` (~200–250 LOC):
-1. Propagate the active narrowed `scope_allowed` (`ContextVar` in-turn + explicit serialization across subagent continuations, background jobs, and worker requests).
+PR 1 computes an instance-wide allowlist.
+Per-agent policy in PR 2 should narrow that allowlist by intersection, never widen it:
+1. Propagate the active per-agent allowlist (`ContextVar` in-turn + explicit serialization across subagent continuations, background jobs, and worker requests).
 2. Pass the scope to policy checks and add per-scope checks wherever clients, evaluators, or other handles outlive the scope that built them.
    PR 1 intentionally has no stream-time provider, per-embedding, or evaluation-time judgment gate; PR 2 must check at use or bind/cache by scope where needed.
 3. Add per-agent `AgentTools` filtering (+2 LOC) and per-agent rows in `ai_policy_audit.py`.
@@ -248,7 +236,7 @@ Two focused test files matching the ~1:1 test:prod target:
 
 1. **`tests/test_ai_policy.py` (~280–340 LOC):**
    - Tag slug validation, reserved `"any"` rejection, required `default` when `ai_policy` present, accidental no-op `default: any` rejection, canonicalized `tool_tags`, `tags` on all 6 destination models + `name@level` inheritance.
-   - All 5 policy workflows: off (`None`), local-only (`default: [local]`), mixed (`default: [local]` + `purposes`), Goal D (`default: any` + `purposes`), negative exceptions & `[]` kill switch; replacement hint when a `default` tag is omitted from `purposes.<p>`; unused-tag warnings; monotonic `scope_allowed` intersection.
+   - All 5 policy workflows: off (`None`), local-only (`default: [local]`), mixed (`default: [local]` + `purposes`), Goal D (`default: any` + `purposes`), negative exceptions & `[]` kill switch; replacement hint when a `default` tag is omitted from `purposes.<p>`; unused-tag warnings.
    - Offline audit tests (with and without `ai_policy`): all active sites, provider + sanitized host (asserting zero secrets/userinfo/query), fallback breakdown, ungoverned egress section, `--json` schema, `--strict` exit codes (`0` vs `1`), `config validate` warnings, and `worker_projection` forwarding `ai_policy`.
 2. **`tests/test_ai_policy_enforcement.py` (~320–410 LOC) — Zero-Request Canary:**
    - Shared `forbid_outbound_network` fixture counting and failing any call to `httpx.Client.send`, `httpx.AsyncClient.send`, `httpx2.Client.send`, `httpx2.AsyncClient.send`, `socket.create_connection`, and `ensure_optional_deps`, with seeded fake credentials (so missing-key paths cannot mask a broken gate), counter asserted outside any `try/except`, plus a permitted control proving the spy fires when allowed.
@@ -281,4 +269,4 @@ Two focused test files matching the ~1:1 test:prod target:
 ### Module dependency boundaries (`tach.toml`)
 - `mindroom.config.ai_policy` → `depends_on = ["mindroom.config.tool_aliases"]`
 - `mindroom.ai_policy` → `depends_on = ["mindroom.config.ai_policy", "mindroom.logging_config"]` (leaf; no import of `mindroom.config.main`, zero cycles)
-- `mindroom.ai_policy_audit` → `depends_on = ["mindroom.ai_policy", "mindroom.config.*", "mindroom.tool_system.agent_tools", "mindroom.tool_system.declarations"]` (imported by `mindroom.cli.config` and `mindroom.orchestration.config_warnings`)
+- `mindroom.ai_policy_audit` inventories config and tool declarations without constructing providers or loading plugins. Its direct imports are tracked in `tach.toml`.

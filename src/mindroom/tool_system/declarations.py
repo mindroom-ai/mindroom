@@ -10,7 +10,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
 
-BUILTIN_AI_SERVICE_TOOLS: frozenset[str] = frozenset(
+_BUILTIN_AI_SERVICE_TOOLS: frozenset[str] = frozenset(
     {
         "openai",
         "gemini",
@@ -251,12 +251,9 @@ class ToolMetadata:
         return not (self.requires_room_context or self.requires_conversation)
 
 
-def is_ai_service_tool(tool_name: str, metadata: ToolMetadata | None = None) -> bool:
-    """Return whether this built-in or plugin toolkit uses an external AI service."""
-    # Keep Pydantic out of this leaf module at import time.
-    from mindroom.config.tool_aliases import canonical_tool_name  # noqa: PLC0415
-
-    return canonical_tool_name(tool_name) in BUILTIN_AI_SERVICE_TOOLS or bool(metadata and metadata.ai_service_tool)
+def is_ai_service_tool(tool_name: str, metadata: ToolMetadata | None) -> bool:
+    """Return whether this registered toolkit uses an external AI service."""
+    return tool_name in _BUILTIN_AI_SERVICE_TOOLS or bool(metadata and metadata.ai_service_tool)
 
 
 def unconfined_by_file_access(metadata: ToolMetadata, file_access: str) -> bool:

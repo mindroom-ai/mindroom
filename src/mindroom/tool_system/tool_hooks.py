@@ -20,7 +20,6 @@ from uuid import uuid4
 
 from mindroom.ai_policy import require_tags_allowed, require_tool_allowed
 from mindroom.background_tasks import wait_for_future_until_complete
-from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.egress_broker.env import egress_broker_enabled
 from mindroom.hooks import (
     EVENT_TOOL_AFTER_CALL,
@@ -212,6 +211,12 @@ class _ResolvedToolContext:
     shown: bool = False
     turn_id: str | None = None
     parent_turn_id: str | None = None
+
+    @property
+    def current_config(self) -> Config:
+        """Read the live runtime config, or fall back to the resolved snapshot when detached."""
+        runtime_context = get_tool_runtime_context()
+        return runtime_context.current_config if runtime_context is not None else self.config
 
     @property
     def agent_name(self) -> str | None:
@@ -583,9 +588,7 @@ def _record_answer(
             **resolved_context.record_kwargs(),
         )
         return
-    runtime_context = get_tool_runtime_context()
-    log_config = runtime_context.current_config if runtime_context is not None else resolved_context.config
-    if not log_config.debug.log_llm_requests:
+    if not resolved_context.current_config.debug.log_llm_requests:
         return
     record_tool_success(
         tool_name=tool_name,
@@ -631,7 +634,31 @@ def _record_failure(
     )
 
 
-async def _execute_bridge(  # noqa: C901, PLR0912, PLR0915
+def _require_live_ai_tool_policy(
+    resolved_context: _ResolvedToolContext,
+    registered_toolkit: str | None,
+    construction_config: Config,
+) -> None:
+    """Check live policy against the registered toolkit and its retained endpoint's tags."""
+    policy = resolved_context.current_config.ai_policy
+    if registered_toolkit is None or policy is None:
+        return
+    # Tool factories stay pinned to the turn, but policy can be tightened mid-turn.
+    tools = current_plugins(resolved_context.config, resolved_context.runtime_paths).tools
+    is_ai_service = is_ai_service_tool(registered_toolkit, tools.get(registered_toolkit))
+    require_tool_allowed(policy, registered_toolkit, is_ai_service=is_ai_service)
+    if is_ai_service and (construction_policy := construction_config.ai_policy) is not policy:
+        tags = () if construction_policy is None else construction_policy.tool_tags.get(registered_toolkit, ())
+        require_tags_allowed(
+            policy,
+            purpose="ai_tool",
+            destination=f"tools.{registered_toolkit}",
+            tags=tags,
+            site="ai_tool",
+        )
+
+
+async def _execute_bridge(  # noqa: C901, PLR0915
     tool_name: str,
     func: Callable[..., Awaitable[_ToolHookResult]],
     args: dict[str, Any],
@@ -652,17 +679,7 @@ async def _execute_bridge(  # noqa: C901, PLR0912, PLR0915
         runtime_paths=runtime_paths,
         origin=origin,
     )
-    # Tool factories stay pinned to the turn, but policy can be tightened mid-turn.
-    runtime_context = get_tool_runtime_context()
-    policy = (runtime_context.current_config if runtime_context is not None else resolved_context.config).ai_policy
-    if registered_toolkit is not None and policy is not None:
-        tools = current_plugins(resolved_context.config, resolved_context.runtime_paths).tools
-        is_ai_service = is_ai_service_tool(registered_toolkit, tools.get(registered_toolkit))
-        require_tool_allowed(policy, registered_toolkit, is_ai_service=is_ai_service)
-        if is_ai_service and (construction_policy := config.ai_policy) is not policy:
-            name = canonical_tool_name(registered_toolkit)
-            tags = () if construction_policy is None else construction_policy.tool_tags.get(name, ())
-            require_tags_allowed(policy, purpose="ai_tool", destination=f"tools.{name}", tags=tags, site="ai_tool")
+    _require_live_ai_tool_policy(resolved_context, registered_toolkit, config)
     hook_registry = resolved_context.hooks.registry
     has_before_hooks = hook_registry.has_hooks(EVENT_TOOL_BEFORE_CALL)
     has_after_hooks = hook_registry.has_hooks(EVENT_TOOL_AFTER_CALL)

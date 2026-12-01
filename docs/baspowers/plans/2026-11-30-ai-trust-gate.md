@@ -6,7 +6,7 @@
 
 **Goal:** Add explicit destination trust `tags`, an instance-wide positive-allowlist `ai_policy` (`default`, `purposes`, `tool_tags`), fail-closed enforcement across all 6 outbound AI choke points, and an offline `mindroom config ai-policy` audit CLI.
 
-**Architecture:** One leaf schema module (`mindroom.config.ai_policy`) and one leaf policy gate module (`mindroom.ai_policy`) evaluate a pure set-intersection lattice (`allowed_tags(policy, purpose, scope_allowed=None)`). All 6 outbound AI boundaries (LLM pipeline, embeddings/Mem0, reranker, judgments, speech/calls, AI-service tools) enforce fail-closed before credential reads, SDK imports/installs, or HTTP calls, while `mindroom.ai_policy_audit` powers both the offline CLI and startup/`config validate` warnings.
+**Architecture:** One leaf schema module (`mindroom.config.ai_policy`) and one leaf policy gate module (`mindroom.ai_policy`) evaluate whether a destination’s tags intersect the effective allowlist (`allowed_tags(policy, purpose)`). All 6 outbound AI boundaries (LLM pipeline, embeddings/Mem0, reranker, judgments, speech/calls, AI-service tools) enforce fail-closed before credential reads, SDK imports/installs, or HTTP calls, while `mindroom.ai_policy_audit` powers both the offline CLI and startup/`config validate` warnings.
 
 **Tech Stack:** Python 3.13+, Pydantic v2, Typer + Rich, structlog, pytest / pytest-asyncio, tach.
 
@@ -26,7 +26,7 @@
 
 ## Review Focus
 
-1. **Cached/reused handles across reloads or purposes:** Cached `ModelProvider`s, `_PolicyGatedEmbedder` (plus `embedder_client_signature` invalidation without re-embedding), `skill_learning/reviewer.py::_fork` reusing a `chat` provider for `memory`, and retained tool handles in `tool_hooks.py::_execute_bridge` must enforce policy at use time.
+1. **Cached/reused handles across reloads or purposes:** Probe or rebuild retained handles against the appropriate policy: include the embedding allowlist in `embedder_client_signature` without re-embedding; check `memory` before a skill review reuses a `chat` provider; and check live policy when invoking retained tools.
 2. **Voice raw-audio bypass & notice deduplication:** When `voice.stt` is blocked by policy, `VoiceReadiness._normalize` must NOT fall through to `prepare_raw_voice_fallback_event` or `_text_only_fallback`; `VoiceIngress` must post one deduplicated notice without enqueuing an empty turn, and never cache a policy-blocked normalization result.
 3. **Fallback chains & local-only helpers:** A blocked primary model must fail closed (`AIPolicyError`) without failing over; an allowed primary failing on outage/quota must skip disallowed fallbacks before `member.build()` and still succeed on a permitted fallback; `model_token_counter` must stay local-only and never fail on a blocked model.
 4. **Silent credential-missing masking in tests:** Zero-request canary tests must seed fake credentials so missing-key early returns can never mask a broken policy gate, and assert transport call counters outside any `try/except` alongside a permitted control.
@@ -56,21 +56,19 @@
   - `AIPolicyConfig(default: AITagAllowlist, purposes: dict[AIPurpose, AITagAllowlist] = {}, tool_tags: dict[str, AITags] = {})`
 - Produces in `mindroom.ai_policy`:
   - `AIPolicyError(RuntimeError)` with attributes `purpose`, `destination`, `destination_tags`, `allowed_tags`, `hint`
-  - `allowed_tags(policy: AIPolicyConfig | None, purpose: AIPurpose, *, scope_allowed: Collection[str] | None = None) -> frozenset[str] | None`
-  - `check_tags_allowed(policy: AIPolicyConfig | None, *, purpose: AIPurpose, destination: str, tags: Collection[str], scope_allowed: Collection[str] | None = None) -> AIPolicyError | None`
+  - `allowed_tags(policy: AIPolicyConfig | None, purpose: AIPurpose) -> frozenset[str] | None`
+  - `check_tags_allowed(policy: AIPolicyConfig | None, *, purpose: AIPurpose, destination: str, tags: Collection[str]) -> AIPolicyError | None`
   - `require_tags_allowed(...) -> None` (raises `AIPolicyError` and emits rate-limited `ai_policy_blocked` log)
   - `model_tags(models: Mapping[str, ModelConfig], model_name: str) -> tuple[str, ...]` (handles `name@level`)
   - `is_model_allowed(policy: AIPolicyConfig | None, models: Mapping[str, ModelConfig], model_name: str, *, purpose: AIPurpose) -> bool`
-  - `require_model_allowed(policy: AIPolicyConfig | None, models: Mapping[str, ModelConfig], model_name: str, *, purpose: AIPurpose) -> None`
-  - `log_ai_policy_blocked(*, site: str, purpose: AIPurpose, destination: str, error: AIPolicyError, consequence: str) -> None` (rate-limited per `(site, purpose, destination, policy_fingerprint)` so reload resets rate limit)
 
 - [ ] **Step 1:** Implement `src/mindroom/config/ai_policy.py` and `src/mindroom/ai_policy.py`, add `tags: AITags = Field(default_factory=list)` to all 6 destination config models, add `ai_policy: AIPolicyConfig | None = Field(default=None)` to `Config`, and forward `ai_policy` in `config/worker_projection.py`.
-- [ ] **Step 2:** Wire Choke Point 1 in `providers/registry.py` (`build_model_provider(..., purpose: AIPurpose = "chat")`, build-time check before `configured_model`/`_build_adapter`, stream-time `_policy_gate_stage` outside `wrap_provider` and `fallback_stream`, `allow_fallback` policy+budget composition, local-only `model_token_counter`), `error_handling.py` (`AIPolicyError` formatting), `skill_learning/reviewer.py::_fork` (`is_model_allowed(..., purpose="memory")`), and explicit `purpose=` args on the non-`chat` LLM callers.
-- [ ] **Step 3:** Wire Choke Point 2 in `embeddings/factory.py` (gate before credential/SDK init + `_PolicyGatedEmbedder` + `embedder_client_signature` including tags & `embedding` allowlist), `embeddings/embedder_health.py` (unwrap `getattr(embedder, "inner", embedder)` in `_bound_probe_client_timeout` + re-probe on `embedding` policy change), and `memory/config.py` (gate both `memory.embedder` under `embedding` and `memory.llm` — or `()` when null — under `memory` before `ensure_optional_deps` / `AsyncMemory.from_config`).
-- [ ] **Step 4:** Wire Choke Points 3 & 4 in `knowledge/rerank.py` + `knowledge/utils.py` + `knowledge/retrieval.py` + `judgment/rerank.py` (`build_reranker` fails closed before thread/SDK/ADC/batch; `retrieve()` catches `AIPolicyError` cleanly and preserves hybrid order) and `judgment/evaluator.py` + `judgment/answers.py` (add `"policy_blocked"` to `JudgmentFailure`; gate probability backends at bind & evaluate time; catch `AIPolicyError` from `LLMJudgmentConfig` → safe abstention).
+- [ ] **Step 2:** Wire Choke Point 1 in `providers/registry.py` (`build_model_provider(..., purpose: AIPurpose = "chat")`, build-time check before `configured_model`/`_build_adapter`, `allow_fallback` policy+budget composition, local-only `model_token_counter`), `error_handling.py` (`AIPolicyError` formatting), `skill_learning/reviewer.py::_fork` (checks `memory`, rebuilding from the current config when it changed), and explicit `purpose=` args on the non-`chat` LLM callers.
+- [ ] **Step 3:** Wire Choke Point 2 in `embeddings/factory.py` (gate before credential/SDK init + `embedder_client_signature` including tags & `embedding` allowlist), `embeddings/embedder_health.py` (re-probe on `embedding` policy change), and `memory/config.py` (gate both `memory.embedder` under `embedding` and `memory.llm` — or `()` when null — under `memory` before `ensure_optional_deps` / `AsyncMemory.from_config`).
+- [ ] **Step 4:** Wire Choke Points 3 & 4 in `knowledge/rerank.py` + `knowledge/utils.py` + `knowledge/retrieval.py` + `judgment/rerank.py` (`build_reranker` fails closed before thread/SDK/ADC/batch; `retrieve()` catches `AIPolicyError` cleanly and preserves hybrid order) and `judgment/evaluator.py` + `judgment/answers.py` (add `"policy_blocked"` to `JudgmentFailure`; gate probability backends at bind time; catch `AIPolicyError` from `LLMJudgmentConfig` → safe abstention).
 - [ ] **Step 5:** Update `tach.toml` for `mindroom.config.ai_policy` and `mindroom.ai_policy` and all modified modules.
-- [ ] **Step 6:** Write `tests/test_ai_policy.py` (schema validation, tag inheritance, all 5 policy workflows, replacement hints, `scope_allowed` intersection, `worker_projection`) and `tests/test_ai_policy_enforcement.py` (shared `forbid_outbound_network` zero-request canary fixture + Choke Points 1–4 coverage including permitted controls).
-- [ ] **Step 7:** Verify remotely (`dev-lxc` or `m5`): run `pytest tests/test_ai_policy.py tests/test_ai_policy_enforcement.py tests/test_tach_visibility.py` (default addopts), targeted existing tests (`test_knowledge_rerank.py`, `test_embedder_health.py`, `test_judgment*.py`, `test_fallback*.py`), `ruff check`, `mypy`, and `tach check --dependencies --interfaces`. Commit Milestone 1.
+- [ ] **Step 6:** Write `tests/test_ai_policy.py` (schema validation, tag inheritance, all 5 policy workflows, replacement hints, `worker_projection`) and `tests/test_ai_policy_enforcement.py` (shared `forbid_outbound_network` zero-request canary fixture + Choke Points 1–4 coverage including permitted controls).
+- [ ] **Step 7:** Verify remotely (`dev-lxc` or `m5`): run `pytest tests/test_ai_policy.py tests/test_ai_policy_enforcement.py tests/test_tach_visibility.py` (default addopts), targeted existing tests (`test_knowledge_rerank.py`, `test_embedder_health.py`, `test_judgment*.py`, `test_fallback*.py`), `ruff check`, `ty check`, and `tach check --dependencies --interfaces`. Commit Milestone 1.
 
 ---
 
@@ -85,10 +83,10 @@
 - Test: `tests/test_ai_policy_enforcement.py`
 
 **Interfaces:**
-- Consumes: `mindroom.ai_policy` (`AIPolicyError`, `check_tags_allowed`, `require_tags_allowed`, `log_ai_policy_blocked`)
+- Consumes: `mindroom.ai_policy` (`AIPolicyError`, `check_tags_allowed`, `require_tags_allowed`)
 - Produces:
-  - `BUILTIN_AI_SERVICE_TOOLS: frozenset[str]` (the 20 built-in external AI/hybrid toolkits) and `ToolMetadata.ai_service_tool: bool = False` in `mindroom.tool_system.declarations` (omitted from `export_tools_metadata` in `tool_system/settings.py`)
-  - `is_ai_service_tool(tool_name: str, metadata: ToolMetadata | None = None) -> bool` and `check_tool_allowed(policy, tool_name, metadata=None)` / `require_tool_allowed(...)` in `mindroom.ai_policy` (or taking `is_ai_service: bool` so `mindroom.ai_policy` remains a pure leaf without importing `tool_system`!)
+  - `_BUILTIN_AI_SERVICE_TOOLS: frozenset[str]` (the 20 built-in external AI/hybrid toolkits) and `ToolMetadata.ai_service_tool: bool = False` in `mindroom.tool_system.declarations` (omitted from `export_tools_metadata` in `tool_system/settings.py`)
+  - `is_ai_service_tool(tool_name: str, metadata: ToolMetadata | None) -> bool` and `check_tool_allowed(policy, tool_name, is_ai_service=...)` / `require_tool_allowed(...)` in `mindroom.ai_policy`
 
 - [ ] **Step 1:** Wire Choke Point 5 for STT & Voice:
   - Gate `resolve_stt_connection` and `transcribe_speech` in `voice/handler.py` under `purpose="speech"` before key lookup or `httpx.AsyncClient`.
@@ -97,16 +95,16 @@
   - Update `VoiceIngress` (`voice/ingress.py`) to catch `AIPolicyError` from readiness, skip enqueuing an empty turn, log `ai_policy_blocked`, and send one deduplicated user-visible notice (via `journal.claim_room_event` with key `"voice_policy_blocked"`, skipping rooms where `send_refused(room_id)` is true): `"Audio wasn't processed because voice.stt is blocked by AI policy (speech)."`
   - Update `api/dictation.py` so policy-blocked `voice.stt` returns a clear 403/policy refusal instead of silent `_DICTATION_OFF`.
 - [ ] **Step 2:** Wire Choke Point 5 for MatrixRTC Calls:
-  - Update `resolve_voice_backend` (`matrix_rtc/call_backends.py`) to accept `ai_policy: AIPolicyConfig | None = None` and check `RealtimeCallProfile.tags` / `LiveCallProfile.tags`, or both `CascadedCallProfile.{stt,tts}.tags`, under `purpose="speech"` before credential lookup (returning `None` + logging `ai_policy_blocked`).
+  - Update `resolve_voice_backend` (`matrix_rtc/call_backends.py`) to require `ai_policy: AIPolicyConfig | None` and check `RealtimeCallProfile.tags` / `LiveCallProfile.tags`, or both `CascadedCallProfile.{stt,tts}.tags`, under `purpose="speech"` before credential lookup (returning `None` + logging `ai_policy_blocked`).
   - Pass `ai_policy=self._config.ai_policy` from both `resolve_voice_backend` call sites in `matrix_rtc/call_manager.py`.
 - [ ] **Step 3:** Wire Choke Point 6 for AI-Service Tools, Avatar CLI & Doctor:
-  - Add `BUILTIN_AI_SERVICE_TOOLS: frozenset[str]` (the 20 toolkits from spec §4) and `ai_service_tool: bool = False` on `ToolMetadata` (`declarations.py`), plumb into `register_tool_with_metadata` (`registration.py`), and omit `ai_service_tool` from `export_tools_metadata` (`settings.py`).
+  - Add `_BUILTIN_AI_SERVICE_TOOLS: frozenset[str]` (the 20 toolkits from spec §4) and `ai_service_tool: bool = False` on `ToolMetadata` (`declarations.py`), plumb into `register_tool_with_metadata` (`registration.py`), and omit `ai_service_tool` from `export_tools_metadata` (`settings.py`).
   - Filter policy-blocked AI-service tools in `AgentTools` (`tool_system/agent_tools.py`: `tool_names`, `_available_authored`, `_visible_authored`) while keeping `facts.tool_names` unfiltered for audit.
   - Enforce in `get_tool_by_name` (`tool_system/metadata.py`) before `ensure_tool_deps` / class load, and in `tool_system/tool_hooks.py::_execute_bridge` on `registered_toolkit` + `resolved_context.config` (covers retained handles & workers).
   - Gate `avatar_generation.py` under `purpose="ai_tool"` (`tool_tags.get("avatar_generation", ())`) and skip policy-blocked inference probes in `cli/doctor.py`.
 - [ ] **Step 4:** Update `tach.toml` for all modified modules.
 - [ ] **Step 5:** Extend `tests/test_ai_policy_enforcement.py` with zero-request canary tests for Choke Points 5 & 6 (STT, dictation refusal, `VoiceReadiness`+`VoiceIngress` raw-audio suppression + deduplicated notice, `voice.intelligence` raw-transcript fallback, `resolve_voice_backend` realtime/live/cascaded, `AgentTools` filtering, `get_tool_by_name`, `tool_hooks._execute_bridge` retained-handle revoke-then-use, `avatar_generation`).
-- [ ] **Step 6:** Verify remotely (`dev-lxc` or `m5`): run `tests/test_ai_policy*.py`, targeted voice/call/tool tests, `tests/test_tach_visibility.py`, `ruff check`, `mypy`, and `tach check --dependencies --interfaces`. Commit Milestone 2.
+- [ ] **Step 6:** Verify remotely (`dev-lxc` or `m5`): run `tests/test_ai_policy*.py`, targeted voice/call/tool tests, `tests/test_tach_visibility.py`, `ruff check`, `ty check`, and `tach check --dependencies --interfaces`. Commit Milestone 2.
 
 ---
 
@@ -129,4 +127,4 @@
 - [ ] **Step 3:** Add `_warn_about_ai_policy(config)` to `src/mindroom/orchestration/config_warnings.py` (startup & reload warnings for blocked active sites and unused tags; excluded fallbacks logged at info, not warning).
 - [ ] **Step 4:** Update `tach.toml` for `mindroom.ai_policy_audit`, `mindroom.cli.config`, and `mindroom.orchestration.config_warnings`.
 - [ ] **Step 5:** Add comprehensive audit, CLI (`--json`, `--strict`, `--blocked-only`, policy-off mode, secret-free host sanitization, ungoverned egress), and `config validate` / startup warning tests to `tests/test_ai_policy.py`.
-- [ ] **Step 6:** Run full verification remotely (`dev-lxc` or `m5`): `pytest` on all new & touched suites with default addopts, `tests/test_tach_visibility.py`, `ruff check`, `ruff format --check` on changed files, `mypy`, and `tach check --dependencies --interfaces`. Commit Milestone 3.
+- [ ] **Step 6:** Run full verification remotely (`dev-lxc` or `m5`): `pytest` on all new & touched suites with default addopts, `tests/test_tach_visibility.py`, `ruff check`, `ruff format --check` on changed files, `ty check`, and `tach check --dependencies --interfaces`. Commit Milestone 3.

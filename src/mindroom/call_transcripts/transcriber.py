@@ -15,7 +15,6 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.voice.handler import SpeechTranscript
 
 logger = get_logger(__name__)
 
@@ -32,7 +31,7 @@ class SpeechTranscriber:
         config = self.config()
         languages = config.calls.transcripts.languages
         try:
-            transcript: SpeechTranscript | None = await transcribe_speech(
+            transcript = await transcribe_speech(
                 audio,
                 config,
                 self.runtime_paths,

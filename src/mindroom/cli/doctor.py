@@ -6,7 +6,7 @@ import asyncio
 import ipaddress
 import os
 import tempfile
-from collections import Counter
+from collections import defaultdict
 from collections.abc import Mapping
 from functools import partial
 from pathlib import Path
@@ -61,7 +61,7 @@ from .config import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterator, Sequence
+    from collections.abc import Callable, Collection, Sequence
 
     from google.auth.exceptions import DefaultCredentialsError
 
@@ -217,7 +217,7 @@ def _check_config_valid(runtime_paths: RuntimePaths) -> tuple[Config | None, int
 
 
 def _models_reading_shared_key(config: Config, env_key: str, runtime_paths: RuntimePaths) -> dict[str, ModelConfig]:
-    """Find shared-key consumers in the full catalog; only legacy probes can guess when the store is unreadable."""
+    """Find shared-key consumers; if credential lookup fails, assume consumers only when policy is off."""
     models = {name: model for name, model in config.models.items() if env_key_for_provider(model.provider) == env_key}
     try:
         return {
@@ -487,7 +487,11 @@ def _check_ollama_server(subject: str, options: Mapping[str, Any]) -> tuple[int,
     )
 
 
-def _check_ollama_models(config: Config, runtime_paths: RuntimePaths) -> tuple[int, int, int]:
+def _check_ollama_models(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    model_names: Collection[str],
+) -> tuple[int, int, int]:
     """Check the server each Ollama model reaches through the client the runtime builds for it, once per client.
 
     The check sets its own timeout, so models whose other client options match, such as the same server and key,
@@ -495,7 +499,7 @@ def _check_ollama_models(config: Config, runtime_paths: RuntimePaths) -> tuple[i
     """
     probes: list[tuple[list[str], Mapping[str, Any]]] = []
     passed = failed = warnings = 0
-    for name, _ in _chat_probe_models(config, "ollama"):
+    for name in model_names:
         options = _ollama_options(f"models.{name}", partial(_ollama_model_options, config, name, runtime_paths))
         if options is None:
             warnings += 1
@@ -529,38 +533,38 @@ def _probe_skipped(config: Config, purpose: AIPurpose, destination: str, tags: C
     return error is not None
 
 
-def _chat_probe_models(config: Config, provider: str) -> Iterator[tuple[str, ModelConfig]]:
-    """Yield permitted chat models for one route without altering the catalog."""
-    for name, model in config.models.items():
-        if provider_route(model.provider) != provider:
-            continue
-        if is_model_allowed(config.ai_policy, config.models, name, purpose="chat"):
-            yield name, model
-
-
 def _check_providers(config: Config, runtime_paths: RuntimePaths) -> tuple[int, int, int]:
     """Print the providers by route and validate their API keys. Returns (passed, failed, warnings)."""
-    models = {
-        name: model
-        for name, model in config.models.items()
-        if not _probe_skipped(config, "chat", f"models.{name}", model.tags)
-    }
-    provider_models = Counter(provider_route(model.provider) for model in models.values())
-    if not provider_models:
+    routes: dict[str, dict[str, ModelConfig]] = defaultdict(dict)
+    permitted_names: set[str] = set()
+    for name, model in config.models.items():
+        if not _probe_skipped(config, "chat", f"models.{name}", model.tags):
+            routes[provider_route(model.provider)][name] = model
+            permitted_names.add(name)
+    if not routes:
         return 0, 0, 0
 
-    parts = [f"{provider} ({n} model{'s' if n != 1 else ''})" for provider, n in sorted(provider_models.items())]
+    parts = [
+        f"{provider} ({len(models)} model{'s' if len(models) != 1 else ''})"
+        for provider, models in sorted(routes.items())
+    ]
     console.print(f"  Providers: {', '.join(parts)}")
 
     # Report missing variables only for models doctor is allowed to probe.
     passed = failed = warnings = 0
     for variable in find_missing_env_variables(config, runtime_paths):
-        if names := tuple(name for name in variable.model_names if name in models):
+        if names := tuple(name for name in variable.model_names if name in permitted_names):
             print_literal("[yellow]![/yellow] ", variable._replace(model_names=names).message)
             warnings += 1
 
-    for provider in sorted(provider_models):
-        p, f, w = _check_single_provider(provider, config, runtime_paths)
+    for provider, models in sorted(routes.items()):
+        p, f, w = _check_single_provider(
+            provider,
+            config,
+            runtime_paths,
+            models=models,
+            permitted_names=permitted_names,
+        )
         passed += p
         failed += f
         warnings += w
@@ -586,11 +590,28 @@ def _print_validation(
     return 0, 0, 1
 
 
-def _check_single_provider(provider: str, config: Config, runtime_paths: RuntimePaths) -> tuple[int, int, int]:
-    """Validate the models of one route, as ``provider_route`` names it. Returns (passed, failed, warnings)."""
+def _check_single_provider(
+    provider: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    models: Mapping[str, ModelConfig] | None = None,
+    permitted_names: Collection[str] | None = None,
+) -> tuple[int, int, int]:
+    """Validate permitted models on one canonical route. Returns (passed, failed, warnings)."""
+    if permitted_names is None:
+        permitted_names = {
+            name for name in config.models if is_model_allowed(config.ai_policy, config.models, name, purpose="chat")
+        }
+    if models is None:
+        models = {
+            name: model
+            for name, model in config.models.items()
+            if name in permitted_names and provider_route(model.provider) == provider
+        }
     if provider == "vertexai_claude":
         passed = failed = warnings = 0
-        for _, model_config in _chat_probe_models(config, provider):
+        for model_config in models.values():
             valid, detail = _validate_vertexai_claude_connection(model_config, runtime_paths)
             p, f, w = _print_validation(
                 valid,
@@ -605,22 +626,22 @@ def _check_single_provider(provider: str, config: Config, runtime_paths: Runtime
         return passed, failed, warnings
 
     if provider == "ollama":
-        return _check_ollama_models(config, runtime_paths)
+        return _check_ollama_models(config, runtime_paths, models.keys())
 
     if provider == "claude_code":
-        return _check_claude_code(config, runtime_paths)
+        return _check_claude_code(models, runtime_paths)
 
     if provider == "github_copilot":
-        return _check_github_copilot(config, runtime_paths)
+        return _check_github_copilot(config, runtime_paths, models.keys())
 
     env_key = env_key_for_provider(provider)
     if not env_key:
         return 0, 0, 0
 
-    return _check_shared_key(provider, env_key, config, runtime_paths)
+    return _check_shared_key(provider, env_key, config, runtime_paths, permitted_names)
 
 
-def _check_claude_code(config: Config, runtime_paths: RuntimePaths) -> tuple[int, int, int]:
+def _check_claude_code(models: Mapping[str, ModelConfig], runtime_paths: RuntimePaths) -> tuple[int, int, int]:
     """Check each Claude Code executable the ``claude_code`` models run. Returns (passed, failed, warnings).
 
     Claude Code is started as a request would start it and closed without a prompt, so the check spends nothing of
@@ -630,7 +651,7 @@ def _check_claude_code(config: Config, runtime_paths: RuntimePaths) -> tuple[int
 
     passed = failed = warnings = 0
     checked: set[str | None] = set()
-    for _, model_config in _chat_probe_models(config, "claude_code"):
+    for model_config in models.values():
         try:
             provider = build_provider(
                 apply_reasoning_level(model_config),
@@ -659,14 +680,18 @@ def _check_claude_code(config: Config, runtime_paths: RuntimePaths) -> tuple[int
     return passed, failed, warnings
 
 
-def _check_github_copilot(config: Config, runtime_paths: RuntimePaths) -> tuple[int, int, int]:
+def _check_github_copilot(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    model_names: Collection[str],
+) -> tuple[int, int, int]:
     """Check each model's Copilot sign-in, entitlement, and settings without sending a prompt."""
     from mindroom.providers.github_copilot.builder import build_provider  # noqa: PLC0415 - optional SDK route
     from mindroom.providers.registry import configured_model  # noqa: PLC0415 - loads the provider families
 
     passed = failed = warnings = 0
     valid: bool | None
-    for name, _ in _chat_probe_models(config, "github_copilot"):
+    for name in model_names:
         try:
             resolved = configured_model(config, runtime_paths, name)
             if variable := unset_api_key_variable(resolved, runtime_paths):
@@ -700,7 +725,13 @@ def _skip_unbound_shared_key(subject: str) -> tuple[int, int, int]:
     return 0, 0, 0
 
 
-def _check_shared_key(provider: str, env_key: str, config: Config, runtime_paths: RuntimePaths) -> tuple[int, int, int]:
+def _check_shared_key(
+    provider: str,
+    env_key: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    permitted_names: Collection[str],
+) -> tuple[int, int, int]:
     """Check a shared key at the provider's API; opted-in policy requires a permitted, unredirected consumer."""
     require_binding = config.ai_policy is not None and provider in PROVIDER_KEY_CHECKS
     shared = _shared_key(provider, env_key, runtime_paths, allow_env_fallback=not require_binding)
@@ -714,7 +745,7 @@ def _check_shared_key(provider: str, env_key: str, config: Config, runtime_paths
     consumer_settings = [
         _endpoint_settings({"host": model.host, "extra_kwargs": model.extra_kwargs}, f"models.{name}")
         for name, model in _models_reading_shared_key(config, env_key, runtime_paths).items()
-        if is_model_allowed(config.ai_policy, config.models, name, purpose="chat")
+        if name in permitted_names
     ]
     # A missing consumer (empty list) is not evidence of a default endpoint.
     if require_binding and (variables or all(consumer_settings)):
@@ -742,11 +773,7 @@ def _check_api_key(subject: str, provider: str, api_key: str, key_name: str) -> 
 
 def _check_memory_config(config: Config, runtime_paths: RuntimePaths) -> tuple[int, int, int]:
     """Check memory LLM and embedder configuration. Returns (passed, failed, warnings)."""
-    backends = (
-        {config.memory.backend}
-        if not config.agents
-        else {memory_backend(config, agent_name) for agent_name in config.agents}
-    )
+    backends = {memory_backend(config, name) for name in config.agents or (None,)}
 
     if backends == {"none"}:
         console.print("[green]✓[/green] Memory backend: disabled")
@@ -755,16 +782,12 @@ def _check_memory_config(config: Config, runtime_paths: RuntimePaths) -> tuple[i
     elif len(backends) > 1:
         labels = "/".join("disabled" if backend == "none" else backend for backend in sorted(backends))
         console.print(f"[green]✓[/green] Memory backend: mixed (per-agent {labels})")
-    if "mem0" not in backends:
-        # Semantic knowledge bases and file-backend semantic memory search still need the shared embedder.
-        if semantic_embedder_configured(config):
-            p, f, w = _check_memory_embedder(config, runtime_paths=runtime_paths)
-            return 1 + p, f, w
-        return 1, 0, 0
-
-    p1, f1, w1 = _check_memory_llm(config, runtime_paths=runtime_paths)
-    p2, f2, w2 = _check_memory_embedder(config, runtime_paths=runtime_paths)
-    return p1 + p2, f1 + f2, w1 + w2
+    uses_mem0 = "mem0" in backends
+    passed, failed, warnings = _check_memory_llm(config, runtime_paths=runtime_paths) if uses_mem0 else (1, 0, 0)
+    if uses_mem0 or semantic_embedder_configured(config):
+        p, f, w = _check_memory_embedder(config, runtime_paths=runtime_paths)
+        return passed + p, failed + f, warnings + w
+    return passed, failed, warnings
 
 
 def _check_ollama_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tuple[int, int, int]:
@@ -800,12 +823,11 @@ def _check_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tuple[int,
     env_key = env_key_for_provider(llm.provider)
     route = provider_route(llm.provider)
     configured_key = llm.config.get("api_key")
-    require_binding = config.ai_policy is not None and route in PROVIDER_KEY_CHECKS and not configured_key
     if configured_key:
         api_key, key_name = configured_key, "memory.llm.config.api_key"
     elif env_key:
-        # These are the LLM providers MindRoom passes its shared credential to in Mem0.
-        if (require_binding and llm.provider not in {"openai", "openrouter", "anthropic"}) or (
+        require_binding = config.ai_policy is not None and route in PROVIDER_KEY_CHECKS
+        if (require_binding and not llm.uses_shared_provider_key) or (
             shared := _shared_key(llm.provider, env_key, runtime_paths, allow_env_fallback=not require_binding)
         ) is None:
             return _skip_unbound_shared_key(subject)
