@@ -39,7 +39,7 @@ _PUNCTUATION = str.maketrans(
 )
 
 
-class ApplyPatchError(Exception):
+class _ApplyPatchError(Exception):
     """The patch could not be parsed or applied."""
 
 
@@ -73,7 +73,7 @@ class _Hunk:
 def _check_chunk(chunk: _Chunk, lineno: int) -> None:
     if not (chunk.old or chunk.new):
         msg = f"Invalid patch hunk on line {lineno}: Update hunk does not contain any lines"
-        raise ApplyPatchError(msg)
+        raise _ApplyPatchError(msg)
 
 
 def _parse_update_line(hunk: _Hunk, line: str, lineno: int) -> None:
@@ -90,7 +90,7 @@ def _parse_update_line(hunk: _Hunk, line: str, lineno: int) -> None:
     if chunk is not None and chunk.eof:
         if marker:
             msg = f"Invalid patch hunk on line {lineno}: Expected @@ after {_EOF}, got {line!r}"
-            raise ApplyPatchError(msg)
+            raise _ApplyPatchError(msg)
         return
     if marker == _EOF:
         if chunk is not None:
@@ -104,7 +104,7 @@ def _parse_update_line(hunk: _Hunk, line: str, lineno: int) -> None:
         chunk.append(line)
         return
     msg = f"Invalid patch hunk on line {lineno}: Unexpected update line {line!r}"
-    raise ApplyPatchError(msg)
+    raise _ApplyPatchError(msg)
 
 
 def _patch_body(patch: str) -> list[str]:
@@ -114,10 +114,10 @@ def _patch_body(patch: str) -> list[str]:
         lines = lines[1:-1]
     if lines[0].strip() != _BEGIN:
         msg = f"Invalid patch: The first line of the patch must be '{_BEGIN}'"
-        raise ApplyPatchError(msg)
+        raise _ApplyPatchError(msg)
     if lines[-1].strip() != _END:
         msg = f"Invalid patch: The last line of the patch must be '{_END}'"
-        raise ApplyPatchError(msg)
+        raise _ApplyPatchError(msg)
 
     return lines[1:-1]
 
@@ -131,7 +131,7 @@ def _parse_patch(patch: str) -> list[_Hunk]:
         if lineno == 2 and marker.startswith(_ENVIRONMENT):
             if not marker.removeprefix(_ENVIRONMENT).strip():
                 msg = "Invalid patch: apply_patch environment_id cannot be empty"
-                raise ApplyPatchError(msg)
+                raise _ApplyPatchError(msg)
             continue
         if header := _FILE_HEADER.fullmatch(marker):
             hunk = _Hunk(header[1], header[2])
@@ -142,15 +142,15 @@ def _parse_patch(patch: str) -> list[_Hunk]:
             _parse_update_line(hunk, line, lineno)
         else:
             msg = f"Invalid patch hunk on line {lineno}: {line!r} is not a valid hunk header"
-            raise ApplyPatchError(msg)
+            raise _ApplyPatchError(msg)
 
     for hunk in hunks:
         if "\0" in hunk.path or (hunk.destination is not None and "\0" in hunk.destination):
             msg = "Invalid patch: File paths cannot contain a NUL byte"
-            raise ApplyPatchError(msg)
+            raise _ApplyPatchError(msg)
         if hunk.action == "Update" and (not hunk.chunks or not (hunk.chunks[-1].old or hunk.chunks[-1].new)):
             msg = f"Invalid patch hunk: Update file hunk for path {hunk.path!r} is empty"
-            raise ApplyPatchError(msg)
+            raise _ApplyPatchError(msg)
     return hunks
 
 
@@ -182,7 +182,7 @@ def _locate_chunk(lines: list[str], chunk: _Chunk, start: int, path: str) -> tup
         index = _seek(lines, old, start, chunk.eof)
     if index is None:
         msg = f"Failed to find expected lines in {path}:\n" + "\n".join(chunk.old)
-        raise ApplyPatchError(msg)
+        raise _ApplyPatchError(msg)
     return index, len(old), new
 
 
@@ -194,7 +194,7 @@ def _replacements(lines: list[str], chunks: list[_Chunk], path: str) -> list[tup
             anchor = _seek(lines, [chunk.anchor], start)
             if anchor is None:
                 msg = f"Failed to find context {chunk.anchor!r} in {path}"
-                raise ApplyPatchError(msg)
+                raise _ApplyPatchError(msg)
             start = anchor + 1
         if not chunk.old:
             # Codex appends insertion-only chunks even when they have an anchor.
@@ -241,7 +241,7 @@ def _regular_stat(path: Path) -> os.stat_result:
     if not stat.S_ISREG(mode):
         kind = "Is a directory" if stat.S_ISDIR(mode) else "Not a regular file"
         msg = f"{kind}: {path}"
-        raise ApplyPatchError(msg)
+        raise _ApplyPatchError(msg)
     return info
 
 
@@ -321,12 +321,12 @@ def _apply_update(path: Path, hunk: _Hunk) -> None:
         path.unlink()
 
 
-def apply_patch(patch: str) -> list[str]:
+def _apply_patch(patch: str) -> list[str]:
     """Apply a patch relative to the current directory and return its summary lines."""
     hunks = _parse_patch(patch)
     if not hunks:
         msg = "No files were modified."
-        raise ApplyPatchError(msg)
+        raise _ApplyPatchError(msg)
 
     affected: dict[str, list[str]] = {status: [] for status in _STATUS.values()}
     try:
@@ -335,7 +335,7 @@ def apply_patch(patch: str) -> list[str]:
             if hunk.action == "Delete":
                 if path.is_dir():
                     msg = f"Cannot delete {hunk.path!r}: path is a directory"
-                    raise ApplyPatchError(msg)
+                    raise _ApplyPatchError(msg)
                 path.unlink()
             elif hunk.action == "Add":
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -344,7 +344,7 @@ def apply_patch(patch: str) -> list[str]:
                 _apply_update(path, hunk)
             affected[_STATUS[hunk.action]].append(hunk.destination or hunk.path)
     except (OSError, UnicodeError) as error:
-        raise ApplyPatchError(str(error)) from error
+        raise _ApplyPatchError(str(error)) from error
     return [f"{status} {path}" for status, paths in affected.items() for path in paths]
 
 
@@ -365,8 +365,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not patch:
                 print("Usage: apply_patch 'PATCH'\n       echo 'PATCH' | apply_patch", file=sys.stderr)
                 return 2
-        summary = apply_patch(patch)
-    except (ApplyPatchError, OSError, UnicodeError) as error:
+        summary = _apply_patch(patch)
+    except (_ApplyPatchError, OSError, UnicodeError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
 
