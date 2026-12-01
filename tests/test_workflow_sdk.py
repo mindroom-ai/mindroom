@@ -640,6 +640,50 @@ def test_foreach_does_not_promote_inputs_to_labels_by_default(gateway: FakeWorkf
     assert all("label" not in cast("dict[str, object]", node["meta"]) for node in gateway.nodes)
 
 
+def test_foreach_labels_unnamed_agents_without_changing_their_requests(
+    gateway: FakeWorkflowGateway,
+    run_source: Callable[[str], None],
+) -> None:
+    """Text and structured agents inherit only display labels; explicit names keep their original wire format."""
+    baseline: dict[str, str] = {}
+    for mode in ("default", "labels", "blank"):
+        gateway.args = mode
+        start = len(gateway.nodes)
+        run_source("""\
+from mindroom.workflow import agent, foreach
+
+def main(mode):
+    def review(item):
+        agent("Plain reply")
+        agent("Structured reply", schema={"type": "object"})
+        agent("Final reply", name=f"review-{item}")
+    options = {} if mode == "default" else {"item_label": lambda item: item.title() if mode == "labels" else " "}
+    foreach(["west", "east"], review, **options)
+""")
+        agents = {node["key"]: node for node in gateway.nodes[start:] if node["kind"] == "agent"}
+        for item in ("west", "east"):
+            name = f"review-{item}"
+            requests = (
+                {"prompt": "Plain reply"},
+                {"prompt": "Structured reply", "schema": {"type": "object"}},
+                {"prompt": "Final reply", "name": name},
+            )
+            for index, expected in enumerate(requests):
+                key = f"/0:{_item(item)}@{index}"
+                args = cast("dict[str, object]", agents[key]["args"])
+                assert args == expected
+                meta: dict[str, object] = {"cached": True}
+                if index == 2:
+                    meta["name"] = name
+                elif mode == "labels":
+                    meta["label"] = item.title()
+                assert agents[key]["meta"] == meta
+                digest = node_digest("agent", args)
+                if mode == "default":
+                    baseline[key] = digest
+                assert digest == baseline[key]
+
+
 @pytest.mark.usefixtures("in_main")
 def test_durable_foreach_rejects_noncallable_item_label(gateway: FakeWorkflowGateway, sdk: ModuleType) -> None:
     """Bad label callbacks fail before a durable group is registered."""

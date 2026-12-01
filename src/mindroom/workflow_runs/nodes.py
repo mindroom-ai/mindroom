@@ -178,6 +178,10 @@ def _tool_grant(request: dict[str, object]) -> tuple[ScriptToolGrant, dict[str, 
     return ScriptToolGrant(str(request["toolkit"]), str(request["function"])), arguments
 
 
+def _request_label(kind: str, args: dict[str, object], label: object) -> str:
+    return node_label(kind, args, label or args.get("name"))
+
+
 def _timeout(meta: dict[str, object]) -> float | None:
     """Return the seconds of work an agent call gives its turn, which is no part of what the call is."""
     seconds = meta.get("timeout")
@@ -342,7 +346,11 @@ async def _resolve_saved(
         return saved, None, receipt(await asked(engine, run, saved, epoch))
     live, handle = False, None
     if saved.state in LIVE_NODE_STATES:
-        live, handle = await reconcile(engine, run, saved, epoch), saved.handle
+        current = saved
+        # Reconciling a matching agent can start a schema-correction job before the node is restamped.
+        if saved.kind == "agent" and saved.digest == digest:
+            current = replace(saved, label=_request_label(saved.kind, saved.request, request.meta.get("label")))
+        live, handle = await reconcile(engine, run, current, epoch), saved.handle
         saved = cast("WorkflowNode", engine.store.get_node(run.run_id, request.key))
     cached = request.meta.get("cached") is not False
     action = decide(saved, digest, cached=cached)
@@ -387,14 +395,15 @@ async def _reuse_saved(
         _SHELL_COMMAND.toolkit_name,
         _SHELL_COMMAND.function_name,
     )
-    # Shell and fan-out labels belong to this attempt, even when no label is authored now.
-    authoritative = shell or (saved.kind == "group" and saved.request.get("op") in ("foreach", "parallel"))
+    # Agent, shell, and fan-out labels belong to this attempt, even when no label is authored now.
+    fan_out = saved.kind == "group" and saved.request.get("op") in ("foreach", "parallel")
+    authoritative = shell or saved.kind == "agent" or fan_out
     can_relabel = action != "raise_indeterminate"
     authored_label = meta.get("label")
     if (
         can_relabel
         and (authoritative or authored_label)
-        and (label := node_label(saved.kind, saved.request, authored_label)) != saved.label
+        and (label := _request_label(saved.kind, saved.request, authored_label)) != saved.label
         and (authoritative or label)
     ):
         extra["label"] = label
@@ -422,7 +431,7 @@ async def _reuse_saved(
             if _sleep_remaining(saved) <= 0:
                 return receipt(await _wake_sleep(engine, saved, epoch))
         else:
-            wait_for_agent(engine, run, saved, epoch)
+            wait_for_agent(engine, run, replace(saved, label=extra.get("label", saved.label)), epoch)
         await engine.restate(run.run_id)
     return replace(receipt(saved), cached=action == "hit")
 
@@ -624,7 +633,7 @@ async def _dispatch_new(
         generation=generation,
         state=WorkflowNodeState.COMPLETED,
         attempt=run.attempt,
-        label=node_label(shown, asked_args, meta.get("label") or asked_args.get("name")),
+        label=_request_label(shown, asked_args, meta.get("label")),
         name=node_name,
         phase=cast("str | None", meta.get("phase")),
         members=members,

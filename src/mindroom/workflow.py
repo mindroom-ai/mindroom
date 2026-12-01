@@ -383,12 +383,13 @@ def agent(
     `dedicated_worker`, `resource_profile`, `sandbox`, `mount_dir`, and `mount_read_only` match run_subagent.
     Raises AgentError when the turn fails, is cancelled, is denied, or times out after `timeout` seconds.
     """
-    _current_lane("agent")
+    lane = _current_lane("agent")
     given = _agent_options("agent", locals(), unknown, extra=frozenset({"name", "schema", "timeout"}))
     call = {"prompt": str(prompt), **given}
+    label = lane.branch_label if name is None else None
     if schema is None:
-        return str(_call("agent", call, name=name, timeout=timeout))
-    return _call("agent", {**call, "schema": schema}, name=name, timeout=timeout)
+        return str(_call("agent", call, label=label, name=name, timeout=timeout))
+    return _call("agent", {**call, "schema": schema}, label=label, name=name, timeout=timeout)
 
 
 _SHARED_OPTIONS = (
@@ -493,7 +494,7 @@ def foreach(
     *,
     max_concurrent: int | None = None,
     name: str | None = None,
-    item_label: Callable[[Any], str] | None = None,
+    item_label: Callable[[Any], object] | None = None,
 ) -> list[object]:
     """Call fn(item) for every item in parallel and return the results in item order.
 
