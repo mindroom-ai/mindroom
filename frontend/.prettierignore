@@ -18,9 +18,6 @@ src/test/fixtures/config-schema.json
 src/components/Usage/__fixtures__/providerUsageContract.json
 src/test/fixtures/egressPresets.json
 
-# The CI Prettier hook does not format CommonJS scripts.
-*.cjs
-
 # IDE
 .vscode/
 .idea/

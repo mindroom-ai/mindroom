@@ -268,8 +268,9 @@ test-minimal-agent-worker-smoke image evidence_dir:
     uv run python -m tests.manual.minimal_agent_worker_smoke --image {{quote(image)}} --evidence-dir {{quote(evidence_dir)}}
 
 # Run fast CI checks locally against the working tree or a commit
+[positional-arguments]
 ci-fast *args:
-    bash scripts/ci_fast.sh {{args}}
+    bash scripts/ci_fast.sh "$@"
 
 # Check for public symbols that should be private
 check-module-privacy:

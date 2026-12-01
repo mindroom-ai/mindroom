@@ -39,7 +39,7 @@ commits=$(git_repo rev-list --count "$range")
 fork=; if [[ -n $base_sha ]]; then fork=$(git_repo merge-base "$base_sha" "$sha" || :); fi
 [[ -n $fork ]] || all=true
 
-log_root=${MINDROOM_CI_FAST_LOG_ROOT:-/tmp/mindroom-ci-fast}
+log_root=${MINDROOM_CI_FAST_LOG_ROOT:-${TMPDIR:-/tmp}/mindroom-ci-fast-$(id -u)}
 mkdir -p "$log_root"
 [[ -O $log_root && ! -L $log_root ]] || die "log root must be a directory you own: $log_root"
 find "$log_root" -mindepth 1 -maxdepth 1 -type d -name 'run-*' -mmin +2880 -exec rm -rf {} +
@@ -47,7 +47,7 @@ run=$(mktemp -d "$log_root/run-${sha:0:12}-$(date +%Y%m%dT%H%M%S)-XXXXXX")
 run=$(cd "$run" && pwd -P)
 logs=$run/logs; tree=$run/tree
 mkdir "$logs" "$tree"
-names=() pids=() setup_pid= lockdir= staging= lease=
+names=() pids=() setup_pid= staging= lease=
 cleanup() {
     local rc=$? pid
     trap '' INT TERM
@@ -57,7 +57,6 @@ cleanup() {
     done
     wait
     [[ -z $staging ]] || rm -rf -- "$staging"
-    [[ -z $lockdir ]] || rmdir -- "$lockdir"
     [[ -z $lease ]] || rm -f -- "$lease"
     if ((rc != 0)) || $keep; then
         find "$run" -mindepth 1 -maxdepth 1 ! -name logs -exec rm -rf {} +
@@ -78,7 +77,7 @@ else
     git_repo ls-files --deduplicate --cached --others --exclude-standard -z | (
         cd "$repo"
         while IFS= read -r -d '' path; do
-            case /$path in */.git/*|*/.venv/*|*/node_modules/*|*/.pytest_cache/*|*/site/*|*/dist/*) continue ;; esac
+            case /$path/ in */.git/*|*/.venv/*|*/node_modules/*|*/.pytest_cache/*|*/site/*|*/dist/*) continue ;; esac
             if [[ -f $path || -L $path ]]; then printf '%s\0' "$path"; fi
         done | tar -cf - --null -T -
     ) | tar -xf - -C "$tree"
@@ -103,26 +102,21 @@ wait_setup() {
     return "$rc"
 }
 shared_venv() {
-    local cache hash lock pid old user count=0
+    local cache hash pid old user count=0
     if command -v sha256sum >/dev/null; then hash=$(sha256sum uv.lock); else hash=$(shasum -a 256 uv.lock); fi
     hash=${hash:0:12}
     cache=${MINDROOM_CI_VENV_ROOT:-$HOME/.cache/mindroom-ci-venv}
     [[ $cache = /* ]] || cache=$invoked_from/$cache
     mkdir -p "$cache"; cache=$(cd "$cache" && pwd -P); venv=$cache/$hash
-    # One short cache lock serializes publishes, lease creation and pruning, not check runs.
-    if command -v flock >/dev/null; then
-        exec 9>"$cache/.lock"
-        flock 9 & wait_setup
-    else
-        lock=$cache/.lockdir
-        until mkdir "$lock" 2>/dev/null; do sleep 0.2; done
-        lockdir=$lock
-    fi
+    # flock is tied to the inherited open file description: Bash holds it after Python exits.
+    exec 9>>"$cache/.lock"
+    python3 -Ic 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' &
+    wait_setup || die "could not lock shared venv cache: $cache"
     if [[ ! -x $venv/bin/python ]]; then
         staging=$cache/.tmp-$hash-$$
-        # Console-script shebangs must survive the atomic rename.
+        # Relocatable shebangs survive publication. Do not give uv a copy of the cache lock.
         (uv venv --relocatable --python 3.13 "$staging" &&
-         UV_PROJECT_ENVIRONMENT="$staging" UV_PYTHON=3.13 uv sync --frozen --all-extras --no-install-project) > "$logs/venv.log" 2>&1 &
+         UV_PROJECT_ENVIRONMENT="$staging" UV_PYTHON=3.13 uv sync --frozen --all-extras --no-install-project) 9>&- > "$logs/venv.log" 2>&1 &
         wait_setup || { tail -n 30 "$logs/venv.log" >&2; die 'could not build shared venv'; }
         if [[ ! -x $venv/bin/python ]]; then rm -rf -- "$venv"; mv "$staging" "$venv"; fi
         rm -rf -- "$staging"; staging=
@@ -140,7 +134,7 @@ shared_venv() {
         done
         rm -rf -- "$cache/$old"
     done < <(cd "$cache" && ls -dt -- [0-9a-f]*)
-    if [[ -n $lockdir ]]; then rmdir "$lockdir"; lockdir=; else exec 9>&-; fi
+    exec 9>&-
 }
 if [[ -n $venv ]]; then
     [[ $venv = /* ]] || venv=$invoked_from/$venv
@@ -177,11 +171,13 @@ hygiene() {
         files=(--files)
         while IFS= read -r -d '' path; do files+=("./$path"); done < "$run/paths"
     fi
-    if command -v prek >/dev/null; then
+    local prek_cache=${PREK_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/prek}
+    if command -v prek >/dev/null && mkdir -p "$prek_cache" 2>/dev/null && [[ -w $prek_cache && -x $prek_cache ]]; then
         prek run "${ids[@]}" --show-diff-on-failure "${files[@]}" && return
         printf 'Run in your checkout: '; printf '%q ' prek run "${ids[@]}" "${files[@]}"; printf '\n'
         return 1
     fi
+    echo "Using pre-commit: prek unavailable or cache not writable ($prek_cache)"
     for id in "${ids[@]}"; do
         if ! "$venv/bin/pre-commit" run "$id" --show-diff-on-failure "${files[@]}"; then
             printf 'Run in your checkout: '; printf '%q ' uv run pre-commit run "$id" "${files[@]}"; printf '\n'
@@ -217,6 +213,12 @@ generate() {
 build_docs() { "$venv/bin/zensical" build; test -f site/index.html; }
 frontend() {
     local path files=()
+    # Keep both modes aligned with the Prettier hook in .pre-commit-config.yaml.
+    while IFS= read -r -d '' path; do
+        if [[ $path =~ ^frontend/.*\.(js|jsx|ts|tsx|json|css|scss|md)$ ]]; then
+            files+=("./${path#frontend/}")
+        fi
+    done < <(if $all; then git ls-files -z -- frontend/; else cat "$run/paths"; fi)
     cd frontend
     local modules=$repo/frontend/node_modules
     if [[ -d $modules && $modules -nt $repo/frontend/bun.lock && $modules -nt $repo/frontend/package.json ]] &&
@@ -224,15 +226,6 @@ frontend() {
         ln -s "$modules" node_modules
     else
         PUPPETEER_SKIP_DOWNLOAD=true bun install --frozen-lockfile
-    fi
-    if $all; then
-        files=(.)
-    else
-        while IFS= read -r -d '' path; do
-            case $path in frontend/*.[jt]s|frontend/*.[jt]sx|frontend/*.json|frontend/*.css|frontend/*.scss|frontend/*.md)
-                files+=("./${path#frontend/}") ;;
-            esac
-        done < "$run/paths"
     fi
     if [[ -n ${files[0]-} ]]; then bun x prettier --check "${files[@]}"; fi
     bun run type-check
@@ -260,11 +253,17 @@ launch() {
 
 # Decide change scoping before any tools start (each writer gets its own copy).
 commands=()
-if changed src/mindroom/ .github/scripts/generate_config_schema.py; then commands+=(.github/scripts/generate_config_schema.py); fi
+if changed src/mindroom/ .github/scripts/generate_config_schema.py frontend/src/test/fixtures/config-schema.json; then commands+=(.github/scripts/generate_config_schema.py); fi
 if changed scripts/sync_config.py src/mindroom/cli/config.py src/mindroom/model_defaults.py cluster/k8s/instance/default-config.yaml; then commands+=(scripts/sync_config.py); fi
 if changed src/mindroom/commands.py src/mindroom/commands/ README.md; then commands+=(README.md); fi
-if changed docs/ src/mindroom/ README.md; then commands+=(docs/run_markdown_code_runner.py); fi
-if changed docs/ zensical.toml .github/scripts/generate_skill_references.py src/mindroom/ README.md; then commands+=(.github/scripts/generate_skill_references.py); fi
+render_markdown=false
+if changed docs/ src/mindroom/ README.md skills/mindroom-docs/references/; then
+    render_markdown=true
+    commands+=(docs/run_markdown_code_runner.py)
+fi
+if $render_markdown || changed zensical.toml .github/scripts/generate_skill_references.py; then
+    commands+=(.github/scripts/generate_skill_references.py)
+fi
 
 hygiene_needed=false; docs_needed=false; frontend_needed=false
 if $all || [[ -s $run/paths ]]; then hygiene_needed=true; fi

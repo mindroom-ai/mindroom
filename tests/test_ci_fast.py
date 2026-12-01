@@ -17,6 +17,12 @@ def _git(repo: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout
 
 
+def _save_base(repo: Path, message: str) -> None:
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.name=Tester", "-c", "user.email=test@example.com", "commit", "--no-gpg-sign", "-m", message)
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+
 def _stub(path: Path, body: str) -> None:
     path.write_text(f"#!/usr/bin/env bash\n{body}\n", encoding="utf-8")
     path.chmod(0o755)
@@ -29,7 +35,7 @@ def _run(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         check=False,
         text=True,
-        timeout=20,
+        timeout=60,
     )
 
 
@@ -41,9 +47,7 @@ def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Pat
     shutil.copy2(SCRIPT, repo / "scripts" / SCRIPT.name)
     (repo / "tracked.txt").write_text("committed\n", encoding="utf-8")
     _git(repo, "init", "--quiet")
-    _git(repo, "add", ".")
-    _git(repo, "-c", "user.name=Tester", "-c", "user.email=test@example.com", "commit", "--no-gpg-sign", "-m", "Base")
-    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _save_base(repo, "Base")
 
     venv = tmp_path / "stub venv"
     tools = venv / "bin"
@@ -59,6 +63,7 @@ def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Pat
     )
     _stub(tools / "prek", "printf 'hook edit\\n' > tracked.txt\ngit diff --exit-code")
     monkeypatch.setenv("MINDROOM_CI_FAST_LOG_ROOT", str(tmp_path / "logs"))
+    monkeypatch.setenv("PREK_HOME", str(tmp_path / "prek-cache"))
     monkeypatch.setenv("VIRTUAL_ENV", str(tmp_path / "unrelated venv"))
     return repo, venv
 
@@ -115,21 +120,71 @@ def test_revision_and_working_tree_are_isolated(checkout: tuple[Path, Path], mon
     assert untracked.read_text(encoding="utf-8") == "untracked file detected\n"
 
 
-def test_generator_reports_added_and_modified_files(checkout: tuple[Path, Path]) -> None:
-    """Diff generators against the copied inputs, including newly generated output."""
+def test_working_tree_ignores_linked_node_modules(checkout: tuple[Path, Path]) -> None:
+    """Dependency symlinks are not copied, even if Git lists them as untracked files."""
     repo, venv = checkout
-    generator = repo / ".github" / "scripts" / "generate_config_schema.py"
+    modules = repo.parent / "external dependencies"
+    modules.mkdir()
+    (repo / "frontend").mkdir()
+    for directory in (repo, repo / "frontend"):
+        (directory / "node_modules").symlink_to(modules, target_is_directory=True)
+    assert "frontend/node_modules" in _git(repo, "ls-files", "--others", "--exclude-standard")
+
+    result = _run(repo, "--venv", str(venv))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "frontend       SKIP" in result.stdout
+    assert (repo / "frontend" / "node_modules").resolve() == modules
+
+
+@pytest.mark.parametrize(
+    ("script", "output"),
+    [
+        ("generate_config_schema.py", "frontend/src/test/fixtures/config-schema.json"),
+        ("generate_skill_references.py", "skills/mindroom-docs/references/page.md"),
+    ],
+)
+def test_generated_output_edits_trigger_regeneration(checkout: tuple[Path, Path], script: str, output: str) -> None:
+    """A scoped run catches hand edits to generated files, including writes to new paths."""
+    repo, venv = checkout
+    generator = repo / ".github" / "scripts" / script
     generator.parent.mkdir(parents=True)
     generator.write_text(
-        'from pathlib import Path\nPath("tracked.txt").write_text("generated\\n")\n'
+        f'from pathlib import Path\nPath({output!r}).write_text("canonical\\n")\n'
         'Path("new.txt").write_text("generated\\n")\n',
         encoding="utf-8",
     )
+    (repo / "docs").mkdir()
+    (repo / "docs" / "run_markdown_code_runner.py").write_text('print("markdown checked")\n', encoding="utf-8")
+    generated = repo / output
+    generated.parent.mkdir(parents=True)
+    generated.write_text("canonical\n", encoding="utf-8")
+    _save_base(repo, "Outputs")
+    _stub(venv / "bin" / "bun", "exit 0")
+    generated.write_text("hand edit\n", encoding="utf-8")
+
     result = _run(repo, "--venv", str(venv))
 
     assert result.returncode == 1, result.stdout + result.stderr
     assert "generators     FAIL" in result.stdout
     assert "2 files changed" in result.stdout
-    assert "uv run --all-extras python .github/scripts/generate_config_schema.py" in result.stdout
+    assert f"uv run --all-extras python .github/scripts/{script}" in result.stdout
+    if output.endswith(".md"):
+        assert "markdown checked" in result.stdout
     assert not (repo / "new.txt").exists()
-    assert (repo / "tracked.txt").read_text(encoding="utf-8") == "committed\n"
+    assert generated.read_text(encoding="utf-8") == "hand edit\n"
+
+
+def test_unusable_prek_cache_falls_back(checkout: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    """An installed prek with an unusable cache must not make hygiene fail."""
+    repo, venv = checkout
+    bad_cache = repo.parent / "not a directory"
+    bad_cache.touch()
+    monkeypatch.setenv("PREK_HOME", str(bad_cache))
+    _stub(venv / "bin" / "pre-commit", "[[ $1 == run ]]")
+    (repo / "tracked.txt").write_text("modified\n", encoding="utf-8")
+
+    result = _run(repo, "--venv", str(venv))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "hygiene        PASS" in result.stdout
