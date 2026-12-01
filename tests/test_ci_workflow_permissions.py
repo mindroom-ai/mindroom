@@ -82,8 +82,9 @@ def test_every_workflow_job_declares_token_permissions(workflow_path: Path) -> N
     ids=lambda path: path.name,
 )
 def test_self_hosted_runner_routing_checks_the_pull_request_repository(workflow_path: Path) -> None:
-    """Require a guarded runner choice with a GitHub-hosted fallback for normal fork PRs."""
-    guard = re.escape(
+    """Reserve self-hosted runners for upstream and fall back to GitHub-hosted runners for forks."""
+    repo_guard = re.escape("github.repository == 'mindroom-ai/mindroom'")
+    pr_guard = re.escape(
         "(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)",
     )
     matrix_gate = r"(?:matrix\.[\w-]+ == '[\w.-]+' && )?"
@@ -96,7 +97,7 @@ def test_self_hosted_runner_routing_checks_the_pull_request_repository(workflow_
             continue
         fallback = "ubuntu-latest" if pytest_job else r"(?:ubuntu|macos|windows)-(?:latest|\d+(?:\.\d+)?)"
         assert isinstance(runs_on, str), (job_name, runs_on)
-        selector = rf"\$\{{\{{ {matrix_gate}{guard} && {labels} \|\| '{fallback}' \}}\}}"
+        selector = rf"\$\{{\{{ {matrix_gate}{repo_guard} && {pr_guard} && {labels} \|\| '{fallback}' \}}\}}"
         assert re.fullmatch(selector, " ".join(runs_on.split())), (job_name, runs_on)
 
 

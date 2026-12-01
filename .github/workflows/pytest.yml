@@ -18,10 +18,12 @@ jobs:
   test:
     # The 3.13 full suite is split by test file into three shards so a lost runner loses only a third of the run.
     name: test (${{ matrix.python-version }}${{ matrix.shard && format(', shard {0}', matrix.shard) || '' }})
-    # 3.13 full-suite shards use ephemeral 8-vCPU AWS Spot; 3.14 and external fork PRs stay on GitHub-hosted ubuntu-latest.
+    # 3.13 full-suite shards use ephemeral 8-vCPU AWS Spot only upstream with trusted code.
+    # Fork runs, external PRs, and 3.14 use GitHub-hosted ubuntu-latest.
     runs-on: >-
       ${{
       matrix.python-version == '3.13' &&
+      github.repository == 'mindroom-ai/mindroom' &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
       fromJSON('["self-hosted", "linux", "x64", "aws-8vcpu"]') ||
       'ubuntu-latest'
@@ -61,12 +63,24 @@ jobs:
         with:
           tool: just@1.58.0
 
+      - name: Set up Helm
+        if: matrix.python-version == '3.13'
+        uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+
       # Content-bundle init scripts must also run with BusyBox applets; those tests fail in CI without it.
       # The voice message tests need ffmpeg and ffprobe and are skipped without them.
-      - name: Install BusyBox and ffmpeg for script and voice message tests
+      - name: Install missing system tools for tests
         run: |
-          if ! command -v busybox >/dev/null || ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
-            sudo apt-get update && sudo apt-get install -y --no-install-recommends busybox ffmpeg
+          packages=()
+          command -v busybox >/dev/null || packages+=(busybox)
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            packages+=(ffmpeg)
+          fi
+          command -v git-lfs >/dev/null || packages+=(git-lfs)
+          command -v rg >/dev/null || packages+=(ripgrep)
+          command -v lsof >/dev/null || packages+=(lsof)
+          if ((${#packages[@]})); then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends "${packages[@]}"
           fi
 
       # The root-squash cases run the init in an unprivileged user namespace, which Ubuntu's AppArmor blocks by default.
