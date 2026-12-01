@@ -45,6 +45,7 @@ from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.turn_continuation import continuation_decision_from_tools
+from mindroom.turn_origin import TurnIntent
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -320,24 +321,28 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         if entry.tool_call_id not in known_ids:
             (completed_trace if entry.type == "tool_call_completed" else interrupted_trace).append(entry)
     turn_input = stored_turn_input(persisted.messages)
-    prompt_folded = turn_input.prompt_folded or await asyncio.to_thread(
-        has_folded_wake,
-        store,
-        session_id=continuation.session_id,
-        scope_key=owner_scope(session).key,
-        event_ids=continuation.source_event_ids,
+    wake_folded = continuation.origin.intent is TurnIntent.JOB_FOLLOW_UP and (
+        turn_input.prompt_folded
+        or await asyncio.to_thread(
+            has_folded_wake,
+            store,
+            session_id=session.session_id,
+            scope_key=owner_scope(session).key,
+            event_ids=continuation.source_event_ids,
+        )
     )
-    prompt = "" if prompt_folded else continuation.request_body
+    prompt = "" if wake_folded else continuation.request_body
+    saved_prompt = turn_input.prompt_text if wake_folded else None
     snapshot = build_interrupted_replay_snapshot(
-        user_message=prompt,
-        user_message_is_structured=False,
+        user_message=saved_prompt if wake_folded else prompt,
+        user_message_is_structured=saved_prompt is not None,
         partial_text=paused_answer.text,
         completed_tools=completed_trace,
         interrupted_tools=interrupted_trace,
         run_metadata=persisted.metadata,
         response_event_id=continuation.response_event_id,
         # The paused run's metadata marks the thread messages its turn read seen, so the replay run keeps its input.
-        turn_input=turn_input,
+        turn_input=replace(turn_input, prompt_folded=True) if wake_folded and saved_prompt is None else turn_input,
     )
     # The replay run and the state the recovered call left commit together.
     await write_with_session_state(
@@ -363,7 +368,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             tool_trace_collector.extend(presentation.tool_trace)
         return CompletedApprovalRun(response_text=presentation.final_text(), metadata_content={})
     switch = decision.continuation
-    if prompt_folded:
+    if wake_folded:
         prompt = (
             "[SYSTEM NOTICE - CLI APPROVAL RECOVERY] Continue from the compacted history and saved tool outcome above."
         )
@@ -372,7 +377,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
     return CliFollowUpTurn(
         ctx=replace(
             turn,
-            prompt_meta=EMPTY_META if prompt_folded else MessageMeta(runtime_event=turn_input.prompt_runtime_event),
+            prompt_meta=EMPTY_META if wake_folded else MessageMeta(runtime_event=turn_input.prompt_runtime_event),
             matrix_run_metadata=deepcopy(persisted.metadata),
             active_model_name=continuation.runtime_model_name if switch is None else switch.model_name,
             transient_enrichment_items=(

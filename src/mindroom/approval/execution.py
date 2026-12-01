@@ -65,6 +65,7 @@ from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation, with_stored_calls
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_model import ModelScope, resolve_turn_model
+from mindroom.turn_origin import TurnIntent
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Sequence
@@ -314,7 +315,12 @@ async def _continue_persisted_agent(
     response_input = stored_turn_input(response.messages)
     prompt_folded = persisted_input.prompt_folded or response_input.prompt_folded
     prompt_folded |= bool(turn_recorder and turn_recorder.prompt_folded)
-    if not prompt_folded and (store := storage.store) is not None and (scope := storage.scope) is not None:
+    if (
+        continuation.origin.intent is TurnIntent.JOB_FOLLOW_UP
+        and not prompt_folded
+        and (store := storage.store) is not None
+        and (scope := storage.scope) is not None
+    ):
         prompt_folded = await asyncio.to_thread(
             has_folded_wake,
             store,

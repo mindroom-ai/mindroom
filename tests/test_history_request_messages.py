@@ -892,6 +892,8 @@ def test_interrupted_replay_keeps_an_unread_wake_after_the_run_local_summary() -
 def test_cli_recovery_does_not_reconstruct_a_folded_wake_from_the_original_prompt(run_local: bool) -> None:
     summary = compaction_summary_message("Job collected.", run_local=run_local)
     standing = Message(role="user", content="Standing context", is_turn_context=True)
+    if not run_local:
+        mark_summary_follows(standing)
     paused = _paused_row([_system(), standing, _tool_call("next")])
     turn_input = stored_turn_input([*paused.messages[:2], summary, paused.messages[-1]])
     snapshot = build_interrupted_replay_snapshot(
@@ -910,7 +912,8 @@ def test_cli_recovery_does_not_reconstruct_a_folded_wake_from_the_original_promp
     )
 
     assert turn_input.prompt_folded
-    assert [message for message in replay.messages if message.role == "user"] == ([summary] if run_local else [])
+    expected = summary if run_local else standing
+    assert [message for message in replay.messages if message.role == "user"] == [expected]
 
 
 def test_a_resume_leaves_out_the_queued_notice_of_the_reply_that_paused() -> None:

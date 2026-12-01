@@ -9,6 +9,7 @@ import os
 import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -252,6 +253,8 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
         ),
         paths,
     )
+    has_folded_wake = Mock(return_value=True)
+    monkeypatch.setattr(approval_execution_module, "has_folded_wake", has_folded_wake)
     identity = _identity("named-worker-approval")
     args = {"args": ["printf", "approved"], "worker": "build"}
     model = _CheckedModel([_call("run_shell_command", "approved", **args), answer("Done.")])
@@ -313,6 +316,7 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
             quiet=False,
         )
     assert isinstance(result, CompletedApprovalRun)
+    has_folded_wake.assert_not_called()
     assert len(backend.specs) == 1, [msg.content for msg in model.requests[-1].messages if msg.role == "tool"]
     [spec] = backend.specs
     [(_, request)] = posts

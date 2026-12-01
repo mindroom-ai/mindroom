@@ -10,7 +10,7 @@ import time
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import nio
@@ -39,7 +39,7 @@ from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.delegation.cost import SubagentCost
 from mindroom.event_journal import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
-from mindroom.history.summary_message import compaction_summary_message
+from mindroom.history.summary_message import compaction_summary_message, is_scope_summary, summary_follows
 from mindroom.history.types import HistoryScope
 from mindroom.hooks import EnrichmentItem
 from mindroom.knowledge.read_protocol import SearchHit
@@ -77,6 +77,7 @@ from mindroom.tool_system.runtime_context import (
 )
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolGate, ToolOutcome, ToolValue
 from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit
+from mindroom.turn_origin import TurnIntent
 from tests.approval_continuation_helpers import (
     RECEIPT_CALLS,
     RECEIPT_TEXT,
@@ -92,6 +93,7 @@ from tests.conftest import (
     install_model_providers,
     install_runtime_journal_support,
     make_matrix_client_mock,
+    message_origin,
     stored_session_state,
     unwrap_extracted_collaborator,
 )
@@ -123,6 +125,11 @@ if TYPE_CHECKING:
     from mindroom.event_journal import ApprovalContinuation
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.turn_origin import TurnOrigin
+
+
+def _job_follow_up_origin(runtime: ToolRuntimeContext) -> TurnOrigin:
+    return replace(message_origin(sender_id=runtime.requester_id), intent=TurnIntent.JOB_FOLLOW_UP)
 
 
 def _minimal_build(runtime: ToolRuntimeContext, **options) -> AgentBuild:
@@ -245,13 +252,13 @@ def _approval_execution(tmp_path: Path, runtime: ToolRuntimeContext, monkeypatch
 @pytest.mark.usefixtures("agent_cli_api")
 @pytest.mark.parametrize(
     ("continuation_count", "prompt_state"),
-    [(2, "ordinary"), (2, "folded"), (2, "restarted"), (4, "ordinary")],
+    [(2, "ordinary"), (2, "unfolded"), (2, "folded"), (2, "restarted"), (4, "ordinary")],
 )
 async def test_recovered_model_switch_call_retains_response_lifecycle(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     continuation_count: int,
-    prompt_state: Literal["ordinary", "folded", "restarted"],
+    prompt_state: Literal["ordinary", "unfolded", "folded", "restarted"],
 ) -> None:
     """Recovery preserves knowledge, cancellation registration and the remaining budget.
 
@@ -290,6 +297,7 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
     store = create_session_storage("helper", runtime.config, runtime.runtime_paths, identity)
     prompt = {
         "ordinary": "Keep this model and answer using knowledge",
+        "unfolded": BACKGROUND_JOBS_FOLLOW_UP_PROMPT,
         "folded": BACKGROUND_JOBS_FOLLOW_UP_PROMPT,
         "restarted": "[SYSTEM NOTICE - INTERRUPTED TURN RESUMED] Continue from the compacted history.",
     }[prompt_state]
@@ -305,7 +313,11 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
             messages=[
                 compaction_summary_message("Job was already collected.", run_local=True)
                 if prompt_state == "folded"
-                else Message(role="user", content=prompt),
+                else Message(
+                    role="user",
+                    content=prompt,
+                    meta=MessageMeta(runtime_event="wake" if prompt_state == "unfolded" else None),
+                ),
             ],
         ),
     )
@@ -329,6 +341,9 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
         sources=ResponseSources((runtime.reply_to_event_id,), (runtime.reply_to_event_id,)),
         state="claimed",
         request_body=prompt,
+        origin=_job_follow_up_origin(runtime)
+        if prompt_state in {"folded", "unfolded"}
+        else message_origin(sender_id=runtime.requester_id),
         continuation_count=continuation_count,
         calls=(
             ApprovalCall(
@@ -383,11 +398,12 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
         assert "Recovered with knowledge." in result.response_text
         assert len(model.requests) == 1
         assert carries_approval_receipt(model.requests[0])
-        if prompt_state != "ordinary":
-            contents = [message.get_content_string() for message in model.requests[0].messages]
-            assert all(BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in text for text in contents)
-            if prompt_state == "restarted":
-                assert any(prompt in text and "MODEL SWITCH TOOL CALL COMPLETED" in text for text in contents)
+        contents = [message.get_content_string() for message in model.requests[0].messages]
+        assert any(BACKGROUND_JOBS_FOLLOW_UP_PROMPT in text for text in contents) == (prompt_state == "unfolded")
+        if prompt_state == "unfolded":
+            assert any(m.meta.runtime_event == "wake" for m in model.requests[0].messages if not m.from_history)
+        if prompt_state == "restarted":
+            assert any(prompt in text and "MODEL SWITCH TOOL CALL COMPLETED" in text for text in contents)
         assert instruction.text in system_text(model.requests[0].messages)
         assert len(builds) == 2
         # The fresh minimal turn is built with the knowledge the recovery resolved.
@@ -513,25 +529,14 @@ DENIED_WITHOUT_A_REASON = (False, None, "Not approved by requester")
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("approved", "reason", "denial"), [APPROVED, DENIED, DENIED_WITHOUT_A_REASON])
-@pytest.mark.parametrize(
-    ("control", "wake"),
-    [
-        (None, None),
-        ("after-toolcall", None),
-        ("next-turn", None),
-        ("invalid", None),
-        (None, "unfolded"),
-        ("after-toolcall", "unfolded"),
-        (None, "empty"),
-    ],
-)
+@pytest.mark.parametrize("control", [None, "after-toolcall", "next-turn", "invalid"])
 async def test_restart_resolves_hidden_call_and_never_replays_parent(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     approved: bool,
     reason: str | None,
     denial: str | None,
     control: str | None,
-    wake: str | None,
 ) -> None:
     """Real prepared execution keeps arguments, while normal response gets an honest notice."""
     effects = []
@@ -559,13 +564,8 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
         _minimal_build(runtime),
         _actions(name, action, requires_confirmation=True, stop_after_tool_call=bool(control)),
     )
-    request_body = {None: "Hello", "unfolded": BACKGROUND_JOBS_FOLLOW_UP_PROMPT, "empty": ""}[wake]
-    prompt = Message(
-        role="user",
-        content=request_body,
-        meta=MessageMeta(runtime_event="wake" if wake == "unfolded" else None),
-        images=[Image(url="https://example.test/diagram.png")] if wake == "empty" else None,
-    )
+    has_folded_wake = Mock(return_value=True)
+    monkeypatch.setattr(cli_approval_recovery, "has_folded_wake", has_folded_wake)
     store = create_agent_state_storage("helper", tmp_path)
     persisted, session = _saved(
         store,
@@ -577,7 +577,6 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
             status=RunStatus.cancelled,
             metadata={"source": "original"},
             messages=[
-                prompt,
                 Message(
                     role="assistant",
                     tool_calls=[
@@ -612,7 +611,7 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
         room_id=runtime.room_id,
         requester_id=runtime.requester_id,
         response_event_id="$response",
-        request_body=request_body,
+        request_body="Hello",
         state="claimed",
         calls=(
             ApprovalCall(
@@ -666,18 +665,19 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
             progress=publish,
         )
     assert isinstance(follow_up, cli_approval_recovery.CliFollowUpTurn)
-    assert follow_up.ctx.prompt_meta.runtime_event == ("wake" if wake == "unfolded" else None)
+    assert follow_up.ctx.prompt_meta.runtime_event is None
     # The turn after the recovered call answers the event its tools answer, which a routed turn's source is not.
     assert follow_up.ctx.reply_to_event_id == runtime.reply_to_event_id != continuation.source_event_ids[0]
     if control == "after-toolcall" and approved:
         assert follow_up.reusable_build is None
         assert follow_up.ctx.active_model_name == "new-model"
         assert "SYSTEM NOTICE" in follow_up.prompt
-        assert (BACKGROUND_JOBS_FOLLOW_UP_PROMPT in follow_up.prompt) == (wake == "unfolded")
+        assert continuation.request_body in follow_up.prompt
     else:
         # Any other call's result reaches the follow-up turn on its build through the recovery notice below.
         assert follow_up.reusable_build is build
         assert follow_up.prompt == continuation.request_body
+    has_folded_wake.assert_not_called()
     trace = follow_up.presentation.tool_trace
     assert len(trace) == 1
     assert trace[0].type == "tool_call_completed"
@@ -705,6 +705,8 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
     assert saved is not None
     assert saved.metadata["mindroom_replay_state"] == "interrupted"
     assert all(not message.tool_calls for message in saved.messages)
+    assert saved.messages[0].role == "user"
+    assert saved.messages[0].content == continuation.request_body
     replayed = saved.messages[-1].get_content_string()
     assert "turn stopped before completion" in replayed
     # Later turns see the recovered call whole, as the tool got and returned it.
@@ -1042,6 +1044,7 @@ async def test_a_recovered_approval_saves_no_tool_call_its_fold_already_summariz
         requester_id=runtime.requester_id,
         response_event_id="$response",
         request_body=BACKGROUND_JOBS_FOLLOW_UP_PROMPT,
+        origin=_job_follow_up_origin(runtime),
         state="claimed",
         calls=(
             ApprovalCall(
@@ -1696,7 +1699,7 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """After a restart, the second approval's run has only a switch prompt, but its source already folded the wake."""
+    """Recover the paused switch attempt's own compacted prefix without repeating the source's folded wake."""
     runtime = _helper_runtime(tmp_path, tools=["shell", "matrix_message", "compact_context", "thread_model"])
     runtime.config.defaults.compaction = CompactionConfig(model="summary")
     runtime.config.models["default"].context_window = 48_000
@@ -1748,7 +1751,7 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
 
     install_scripted_shell(monkeypatch, run_shell_command)
     default = ScriptedProvider(steps=[[("bash", {"command": cmd})] for cmd in ("attachments", "compact", "switch")])
-    alternate = ScriptedProvider(steps=[[("bash", {"command": "attachments"})], "Done."])
+    alternate = ScriptedProvider(steps=[[("bash", {"command": cmd})] for cmd in ("compact", "attachments")] + ["Done."])
     install_model_providers(monkeypatch, {"default": default, "alternate": alternate, "summary": summary_model()})
     summaries = SummaryCalls()
     monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", summaries)
@@ -1849,12 +1852,19 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
         assert second.run_id != first.run_id
         assert second.runtime_model_name == "alternate"
         await runner.approvals._advance_pause(claimed, second, target=runtime.target)
-    [folded] = summaries.inputs
-    assert wake in folded
-    [switched] = alternate.requests
+    folded_wake, folded_switch = summaries.inputs
+    assert wake in folded_wake
+    assert wake not in folded_switch
+    switched, compacted = alternate.requests
     texts = [message.get_content_string() for message in switched.messages]
     assert any("MODEL SWITCH TOOL CALL COMPLETED" in text for text in texts)
     assert all(wake not in text for text in texts)
+    prompt, standing, summary, *_ = [message for message in compacted.messages if message.role != "system"]
+    assert "MODEL SWITCH TOOL CALL COMPLETED" in prompt.get_content_string()
+    assert standing.is_turn_context
+    assert summary_follows(prompt)
+    assert summary_follows(standing)
+    assert is_scope_summary(summary)
     ready = await approve_generation()
     assert ready.approval_id == gen1.approval_id
     assert ready.generation == gen1.generation + 1
@@ -1884,6 +1894,13 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
     )
     assert isinstance(result, CompletedApprovalRun)
     assert result.response_text.endswith("Done.")
-    _, recovered = alternate.requests
+    _, _, recovered = alternate.requests
     assert instruction.text in system_text(recovered.messages)
+    replay = [message for message in recovered.messages if message.role != "system"]
+    assert [(m.content, m.meta, m.is_turn_context) for m in replay[:3]] == [
+        (m.content, m.meta, m.is_turn_context) for m in (prompt, standing, summary)
+    ]
+    assert any(
+        not m.from_history and "[SYSTEM NOTICE - CLI APPROVAL RECOVERY]" in m.get_content_string() for m in replay[3:]
+    )
     assert all(wake not in message.get_content_string() for message in recovered.messages)

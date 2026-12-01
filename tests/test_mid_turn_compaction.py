@@ -927,6 +927,60 @@ async def test_model_switch_and_empty_retry_keep_the_wake_and_handoff_not_replay
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("summary_calls")
+async def test_interrupted_switch_attempt_keeps_its_own_compacted_prompt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, paths = _config(tmp_path, context_window=48_000)
+    config.memory.backend = "none"
+    config.agents["test_agent"].tools = ["compact_context", "thread_model"]
+    config.models["alternate"] = ModelConfig(provider="openai", id="alternate", context_window=48_000)
+    original = ScriptedModel(
+        [
+            calls(tool_call("compact_context", "compact")),
+            calls(tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall")),
+        ],
+    )
+
+    async def stop() -> None:
+        raise asyncio.CancelledError
+
+    alternate = ScriptedModel([calls(tool_call("compact_context", "compact-again")), [Await(stop)]])
+    install_model_providers(monkeypatch, {"default": original, "alternate": alternate})
+    runtime = _hook_runtime_context(
+        config=config,
+        runtime_paths=paths,
+        registry=HookRegistry.empty(),
+        session_id="session-1",
+    )
+    recorder = TurnRecorder()
+    ctx = replace(
+        make_turn_context("test_agent", session_id=runtime.session_id),
+        execution_identity=runtime.execution_identity,
+        prompt=BACKGROUND_JOBS_FOLLOW_UP_PROMPT,
+        prompt_meta=MessageMeta(runtime_event="wake"),
+        transient_enrichment_items=(EnrichmentItem(key="plugin", text="Standing context.", persist=False),),
+    )
+    with tool_runtime_context(runtime), pytest.raises(asyncio.CancelledError):
+        await ai_response(ctx, paths, config, sinks=TurnSinks(turn_recorder=recorder))
+
+    assert recorder.prompt_folded
+    _, compacted = alternate.requests
+    prompt, standing, summary, *_ = [message for message in compacted.messages if message.role != "system"]
+    assert "MODEL SWITCH TOOL CALL COMPLETED" in prompt.get_content_string()
+    assert standing.is_turn_context
+    assert summary_follows(prompt)
+    assert summary_follows(standing)
+    assert is_scope_summary(summary)
+    snapshot = recorder.interrupted_snapshot()
+    assert snapshot.user_message == prompt.get_content_string()
+    assert snapshot.user_message_is_structured
+    assert snapshot.turn_input.scope_summary_follows
+    assert not snapshot.turn_input.prompt_folded
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("summary_calls")
 async def test_empty_retry_of_a_scoped_folded_wake_sends_a_neutral_prompt_at_the_same_event(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

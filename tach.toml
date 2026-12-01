@@ -1598,6 +1598,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.approval.execution"
 depends_on = [
+    "mindroom.turn_origin",
     "mindroom.history.interrupted_replay",
     "mindroom.agent_loop.build",
     "mindroom.agent_cli.cli_approval_recovery",
@@ -14187,6 +14188,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.agent_cli.cli_approval_recovery"
 depends_on = [
+    "mindroom.turn_origin",
     "mindroom.agent_cli.session",
     "mindroom.agent_cli.delegation",
     "mindroom.agent_cli.events",

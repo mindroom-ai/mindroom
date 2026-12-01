@@ -66,6 +66,7 @@ class TurnInput:
     prompt_folded: bool = False
     prompt_runtime_event: Literal["wake"] | None = None
     summary_before_prompt: bool = False
+    prompt_text: str | None = None
 
 
 NO_TURN_INPUT = TurnInput()
@@ -75,7 +76,7 @@ def stored_turn_input(messages: Sequence[Message]) -> TurnInput:
     """Return the turn input a run's stored ``messages`` hold around its prompt.
 
     Standing context is reconstructed only when it is part of the scope summary's kept prefix.
-    If the run has messages but no remaining prompt, do not rebuild its consumed runtime wake.
+    A missing prompt only indicates a folded wake when the stored input shows a fold.
     """
     non_system = [message for message in messages if message.role != "system" and not message.from_history]
     turn_input = list(takewhile(_is_turn_input, non_system))
@@ -86,12 +87,14 @@ def stored_turn_input(messages: Sequence[Message]) -> TurnInput:
     ]
     prompt = before_summary[-1] if before_summary else None
     summary = tuple(message for message in turn_input if is_compaction_summary(message))
+    standing_before_summary = tuple(m for m in turn_input if is_standing_turn_context(m) and summary_follows(m))
     return TurnInput(
         context=tuple(before_summary[:-1]),
-        standing_before_summary=tuple(m for m in turn_input if is_standing_turn_context(m) and summary_follows(m)),
+        standing_before_summary=standing_before_summary,
         summary=summary,
         scope_summary_follows=prompt is not None and summary_follows(prompt),
-        prompt_folded=bool(non_system) and prompt is None,
+        prompt_folded=not before_summary and (bool(standing_before_summary) or bool(summary)),
+        prompt_text=prompt.get_content_string() if prompt is not None else None,
         prompt_runtime_event="wake" if prompt is not None and prompt.meta.runtime_event == "wake" else None,
         summary_before_prompt=(
             prompt is not None and bool(summary) and turn_input.index(summary[-1]) < turn_input.index(prompt)
@@ -404,7 +407,7 @@ def build_interrupted_replay_snapshot(
     else:
         metadata.pop(MATRIX_RESPONSE_EVENT_ID_METADATA_KEY, None)
     return InterruptedReplaySnapshot(
-        user_message=(user_message or "").strip(),
+        user_message=(user_message or "") if user_message_is_structured else (user_message or "").strip(),
         partial_text=(partial_text or "").strip(),
         completed_tools=_unfolded(completed_tools, folded_tool_call_ids),
         interrupted_tools=_unfolded(interrupted_tools, folded_tool_call_ids),
