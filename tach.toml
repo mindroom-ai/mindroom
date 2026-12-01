@@ -18307,6 +18307,22 @@ visibility = [
 ]
 
 [[modules]]
+path = "mindroom.browser.browser_settle"
+depends_on = []
+visibility = [
+    "mindroom.browser.page_act",
+    "mindroom.browser.page_act_schema",
+    "mindroom.browser.page_controller",
+]
+
+[[modules]]
+path = "mindroom.browser.page_forms"
+depends_on = []
+visibility = [
+    "mindroom.browser.page_act",
+]
+
+[[modules]]
 path = "mindroom.browser.browser_snapshot_models"
 depends_on = []
 visibility = [
@@ -18344,7 +18360,7 @@ visibility = [
 path = "mindroom.browser.cdp_targeting"
 depends_on = []
 visibility = [
-    "mindroom.browser.page_controller",
+    "mindroom.browser.page_act",
     "mindroom.browser.page_snapshot",
 ]
 
@@ -18358,14 +18374,42 @@ depends_on = [
     "mindroom.browser.cdp_targeting",
 ]
 visibility = [
+    "mindroom.browser.page_act",
+    "mindroom.browser.page_act_schema",
+    "mindroom.browser.page_controller",
+]
+
+[[modules]]
+path = "mindroom.browser.page_act_schema"
+depends_on = [
+    "mindroom.browser.page_snapshot",
+    "mindroom.browser.browser_settle",
+]
+visibility = [
+    "mindroom.browser.page_act",
+    "mindroom.browser.page_controller",
+]
+
+[[modules]]
+path = "mindroom.browser.page_act"
+depends_on = [
+    "mindroom.browser.browser_settle",
+    "mindroom.browser.cdp_targeting",
+    "mindroom.browser.page_act_schema",
+    "mindroom.browser.page_forms",
+    "mindroom.browser.page_snapshot",
+]
+visibility = [
     "mindroom.browser.page_controller",
 ]
 
 [[modules]]
 path = "mindroom.browser.page_controller"
 depends_on = [
-    "mindroom.browser.cdp_targeting",
+    "mindroom.browser.page_act",
+    "mindroom.browser.page_act_schema",
     "mindroom.browser.page_snapshot",
+    "mindroom.browser.browser_settle",
 ]
 visibility = [
     "mindroom.custom_tools.browser",
