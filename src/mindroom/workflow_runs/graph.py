@@ -153,7 +153,7 @@ def node_label(kind: str, args: Mapping[str, object], name: object = None) -> st
 
 
 def redacted_title(title: str | None) -> str | None:
-    """Return a room-safe run title, redacted and capped at 80 characters as the run card shows it."""
+    """Return a room-safe workflow title or node name, redacted and capped at 80 characters."""
     return redact_sensitive_text(title, max_length=_NAME_CHARS) if title else None
 
 
@@ -264,7 +264,7 @@ def _group_label(node: WorkflowNode, kind: str, names: Sequence[str]) -> str | N
     label = node.label.strip()
     if not label or label in (kind, "group"):
         label = _shared_name_prefix(names) if kind in FAN_OUT_OPS else None
-    return redact_sensitive_text(label, max_length=_NAME_CHARS) if label else None
+    return redacted_title(label)
 
 
 def graph_rows(
@@ -348,7 +348,7 @@ def graph_rows(
             "id": ids[node.key],
             "kind": node.kind,
             "label": node.label,
-            "name": redact_sensitive_text(node.name, max_length=_NAME_CHARS) if node.name else None,
+            "name": redacted_title(node.name),
             "phase": phase_index.get(node.phase),
             "group": ids[parent] if parent in groups else None,
             "status": state.value,

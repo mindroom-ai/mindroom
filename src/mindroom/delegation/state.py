@@ -11,13 +11,13 @@ from mindroom.tool_system.worker_routing import parse_tool_execution_identity_pa
 from mindroom.workers.models import WorkerSandboxConfig
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping, Sequence
+    from collections.abc import Collection, Mapping
 
     from mindroom.agent_modes import AgentMode
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
-    from mindroom.llm.runs import RunRecord, RunRequirement
+    from mindroom.llm.runs import RunRequirement
     from mindroom.llm.usage import RunMetrics
     from mindroom.tool_jobs.runtime import JobSpec, ToolJobRuntime
     from mindroom.tool_system.tool_function import ToolFunction
@@ -194,6 +194,12 @@ class DelegationChild:
     # What the settled turn cost: its own priced usage plus that of the subagent turns it received, None while unsettled
     # or when none of it used a priced model. The turn that receives the child's result adds it to its reply's.
     cost_usd: float | None = None
+    # LEGACY_COMPAT: Child snapshots written before own spend carried a completeness flag.
+    # Legacy format: DelegationChild snapshots without own_cost_unknown, through the release preceding Plugin API 1.46.
+    # Last legacy release: v2026.12.2; the next release writes the field.
+    # Handling: Keep their original priced amount and any known incompleteness from subagents_cost_unknown.
+    # Coverage: tests/test_subagent_reply_cost.py::test_a_child_snapshot_keeps_its_cost_and_one_saved_without_it_reads_as_unknown.
+    own_cost_unknown: bool = False
     # What the subagent turns whose results the turn received cost so far, across its pauses, None for none of known cost.
     subagents_cost_usd: float | None = None
     # LEGACY_COMPAT: Delegation child snapshots stored before a child kept that a subagent's cost was unknown.
@@ -239,6 +245,11 @@ class DelegationChild:
     workflow_run_id: str | None = None
     workflow_node_key: str | None = None
     workflow_generation: int | None = None
+
+    @property
+    def cost_unknown(self) -> bool:
+        """Whether this turn or one of its received children has incomplete spend."""
+        return self.own_cost_unknown or self.subagents_cost_unknown
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DelegationChild:
@@ -492,9 +503,6 @@ class _DelegationJobBuilder(Protocol):
         config: Config,
         runtime_paths: RuntimePaths,
         refresh_scheduler: KnowledgeRefreshScheduler | None,
-        prompt: str | None = None,
-        paused: tuple[RunRecord, Sequence[Sequence[str]]] | None = None,
-        receipts: Mapping[str, float] | None = None,
     ) -> JobSpec | str:
         """Return the job or explain why the prepared call cannot run."""
         ...

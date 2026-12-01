@@ -23,15 +23,17 @@ from google.oauth2.credentials import Credentials
 from pydantic import ValidationError
 from structlog.testing import capture_logs
 
+from mindroom.budgets.pricing import model_prices, price_run_usage
 from mindroom.config.main import Config, iter_config_validation_messages
-from mindroom.config.models import DebugConfig, ModelConfig
+from mindroom.config.models import DebugConfig, ModelConfig, ModelPricing
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.llm.errors import MALFORMED_TOOL_CALL, MISSING_API_KEY, ModelSafeguardRefusal, ProviderError
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelRequest, ToolSpec, TurnCompleted, UsageReported, complete
+from mindroom.llm.provider import ModelRequest, ProviderCallSink, ToolSpec, TurnCompleted, UsageReported, complete
 from mindroom.llm.request_context import bind_request_headers
+from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.providers import names
 from mindroom.providers.anthropic.messages import ClaudeProvider
 from mindroom.providers.anthropic.settings import ClaudeRouteKind
@@ -68,6 +70,7 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import StreamEvent
+    from mindroom.llm.usage import ProviderCall
 
 _GOOGLE_TOKEN = "parity-google-token"  # noqa: S105 - synthetic SDK credential
 _BAD_REQUEST = {"type": "error", "error": {"type": "invalid_request_error", "message": "bad", "code": 400}}
@@ -1202,17 +1205,29 @@ async def test_a_malformed_tool_call_is_answered_once_with_guidance_that_is_not_
 
 
 @pytest.mark.asyncio
-async def test_the_usage_of_a_malformed_tool_call_counts_toward_the_retried_turn(runtime_paths: RuntimePaths) -> None:
-    """The provider bills the attempt that wrote the malformed call, so its usage joins the guidance retry's turn."""
+@pytest.mark.parametrize("reports_usage", [False, True], ids=["missing-usage", "reported-usage"])
+async def test_the_usage_of_a_malformed_tool_call_counts_toward_the_retried_turn(
+    runtime_paths: RuntimePaths,
+    reports_usage: bool,
+) -> None:
+    """The malformed attempt contributes its known cost or marks the retry's spend incomplete."""
     candidate = {"content": {"role": "model", "parts": []}, "finishReason": "MALFORMED_FUNCTION_CALL"}
-    malformed = {"candidates": [candidate], "usageMetadata": {"promptTokenCount": 30, "candidatesTokenCount": 5}}
+    malformed: dict[str, Any] = {"candidates": [candidate]}
+    if reports_usage:
+        malformed["usageMetadata"] = {"promptTokenCount": 30, "candidatesTokenCount": 5}
     answered = {
         "candidates": [{"content": {"role": "model", "parts": [{"text": "Sunny."}]}, "finishReason": "STOP"}],
         "usageMetadata": {"promptTokenCount": 40, "candidatesTokenCount": 9},
     }
     wire = Wire(sse_response([malformed]), sse_response([answered]))
-    provider = build_model_provider(_gemini_config(wire), runtime_paths, "gemini")
-    request = ModelRequest(messages=[_user("Weather in Paris?")])
+    config = _gemini_config(wire)
+    config.models["gemini"].pricing = ModelPricing(input=1, output=2)
+    provider = build_model_provider(config, runtime_paths, "gemini")
+    attempts: list[ProviderCall] = []
+    request = ModelRequest(
+        messages=[_user("Weather in Paris?")],
+        provider_call_sink=ProviderCallSink(record=attempts.append),
+    )
 
     events = [event async for event in provider.stream(request)]
 
@@ -1224,10 +1239,33 @@ async def test_the_usage_of_a_malformed_tool_call_counts_toward_the_retried_turn
     turn = events[-1]
     assert isinstance(turn, TurnCompleted)
     # Each attempt reports its usage as it arrives; the guidance retry settles the malformed attempt's report first.
-    assert reports == [(30, 5, False), (30, 5, True), (40, 9, False), (40, 9, True)]
-    assert (turn.message.metrics.tokens.input_tokens, turn.message.metrics.tokens.output_tokens) == (70, 14)
-    assert turn.message.meta.aggregate_usage is True
+    earlier = [(30, 5, False), (30, 5, True)] if reports_usage else []
+    assert reports == [*earlier, (40, 9, False), (40, 9, True)]
     assert len(wire.requests) == 2
+    assert turn.message.metrics is not None
+    tokens = turn.message.metrics.tokens
+    assert (tokens.input_tokens, tokens.output_tokens) == ((70, 14) if reports_usage else (40, 9))
+    assert bool(turn.message.meta.aggregate_usage) is reports_usage
+    failed, _completed = attempts
+    assert failed.outcome == "failed"
+    assert failed.tokens == (TokenCounts(input_tokens=30, output_tokens=5, total_tokens=35) if reports_usage else None)
+    assert failed.cost_unknown is not reports_usage
+
+    cost, unknown, (failed, completed) = price_run_usage(
+        RunMetrics(tokens=tokens),
+        attempts,
+        model_provider=provider.identity.provider,
+        model_id=provider.identity.id,
+        prices=model_prices(config),
+    )
+    assert cost == pytest.approx(0.000098 if reports_usage else 0.000058)
+    assert unknown is not reports_usage
+    assert failed.cost_usd == (pytest.approx(0.000040) if reports_usage else None)
+    assert (completed.outcome, completed.cost_usd, completed.cost_unknown) == (
+        "completed",
+        pytest.approx(0.000058),
+        False,
+    )
 
 
 @pytest.mark.asyncio

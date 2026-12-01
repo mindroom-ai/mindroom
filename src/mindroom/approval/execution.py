@@ -22,7 +22,7 @@ from mindroom.approval.tool_owners import (
     required_approval_tool_names,
     validate_approval_tool_owners,
 )
-from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost, stored_receipts
+from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.execution import (
     answered_delegation_calls,
     delegation_call_job,
@@ -575,7 +575,7 @@ class AgentApprovalExecution:
         )
         storage = scope_run_storage(scope_context, telemetry=telemetry)
         # The resumed turn goes on from what its subagents had cost before the pause.
-        subagent_cost = SubagentCost(stored_receipts(persisted.metadata))
+        subagent_cost = SubagentCost.from_metadata(persisted.metadata)
         delegation_depth = cli_call.delegation_depth if cli_call is not None else 0
         span_handle = current_span()
         live_ai_run = span_handle.ai_run_progress if delegation_depth == 0 and span_handle is not None else None
