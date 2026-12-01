@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import io
+import os
 import re
+import stat
 import sys
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from mindroom.atomic_file import atomic_write_bytes_at
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
 _BEGIN = "*** Begin Patch"
 _END = "*** End Patch"
+_ENVIRONMENT = "*** Environment ID:"
 _FILE_HEADER = re.compile(r"\*\*\* (Add|Delete|Update) File: (.+)")
 _MOVE = "*** Move to: "
 _EOF = "*** End of File"
@@ -81,14 +87,16 @@ def _parse_update_line(hunk: _Hunk, line: str, lineno: int) -> None:
         hunk.chunks.append(_Chunk(anchor=marker[3:] or None))
         return
     if chunk is not None and chunk.eof:
-        if not marker:
-            return
-    elif marker == _EOF:
+        if marker:
+            msg = f"Invalid patch hunk on line {lineno}: Expected @@ after {_EOF}, got {line!r}"
+            raise ApplyPatchError(msg)
+        return
+    if marker == _EOF:
         if chunk is not None:
             _check_chunk(chunk, lineno)
             chunk.eof = True
         return
-    elif not line or line[0] in " +-":
+    if not line or line[0] in " +-":
         if chunk is None:
             chunk = _Chunk()
             hunk.chunks.append(chunk)
@@ -119,6 +127,11 @@ def _parse_patch(patch: str) -> list[_Hunk]:
     for lineno, line in enumerate(_patch_body(patch), 2):
         # In an update, a leading space makes even a header-looking line into context.
         marker = line.rstrip() if hunk is not None and hunk.action == "Update" else line.strip()
+        if lineno == 2 and marker.startswith(_ENVIRONMENT):
+            if not marker.removeprefix(_ENVIRONMENT).strip():
+                msg = "Invalid patch: apply_patch environment_id cannot be empty"
+                raise ApplyPatchError(msg)
+            continue
         if header := _FILE_HEADER.fullmatch(marker):
             hunk = _Hunk(header[1], header[2])
             hunks.append(hunk)
@@ -221,6 +234,79 @@ def _update(path: Path, hunk: _Hunk) -> str:
     return "".join(result)
 
 
+def _regular_mode(path: Path) -> int:
+    mode = path.stat().st_mode
+    if not stat.S_ISREG(mode):
+        kind = "Is a directory" if stat.S_ISDIR(mode) else "Not a regular file"
+        msg = f"{kind}: {path}"
+        raise ApplyPatchError(msg)
+    return stat.S_IMODE(mode) & 0o777
+
+
+def _write_file(path: Path, payload: bytes, mode: int | None = None) -> None:
+    if mode is None:
+        # A new Add uses the process umask; exclusive creation cannot truncate an existing file.
+        try:
+            new_file = path.open("xb")
+        except FileExistsError:
+            mode = _regular_mode(path)
+        else:
+            with new_file:
+                new_file.write(payload)
+            return
+    else:
+        # Atomic replacement must not turn a special file (e.g. a device) into a regular file.
+        with suppress(FileNotFoundError):
+            _regular_mode(path)
+
+    directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        atomic_write_bytes_at(directory_fd, path.name, payload, file_mode=mode)
+    finally:
+        os.close(directory_fd)
+
+
+def _target(path: Path) -> Path:
+    # Replace the referent, not the symlink that an ordinary write would follow.
+    return path.resolve() if path.is_symlink() else path
+
+
+def _same_file(path: Path, destination: Path) -> bool:
+    try:
+        return path.samefile(destination)
+    except FileNotFoundError:
+        return False
+
+
+def _apply_update(path: Path, hunk: _Hunk) -> None:
+    source = _target(path)
+    mode = _regular_mode(source)
+    payload = _update(source, hunk).encode("utf-8")
+    if hunk.destination is None:
+        _write_file(source, payload, mode)
+        return
+
+    destination = Path(hunk.destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    same_file = _same_file(path, destination)
+    if (
+        same_file
+        and path.name != destination.name
+        and path.name.casefold() == destination.name.casefold()
+        and _same_file(path.parent, destination.parent)
+        and os.path.samestat(path.lstat(), destination.lstat())
+    ):
+        # On case-insensitive filesystems, write the entry once, then change its spelling.
+        _write_file(source, payload, mode)
+        path.rename(destination)
+        return
+
+    target = _target(destination)
+    _write_file(target, payload, mode)
+    if not same_file and not _same_file(path, destination) and not _same_file(path, target):
+        path.unlink()
+
+
 def apply_patch(patch: str) -> list[str]:
     """Apply a patch relative to the current directory and return its summary lines."""
     hunks = _parse_patch(patch)
@@ -232,20 +318,16 @@ def apply_patch(patch: str) -> list[str]:
     try:
         for hunk in hunks:
             path = Path(hunk.path)
-            destination = Path(hunk.destination) if hunk.destination is not None else path
             if hunk.action == "Delete":
                 if path.is_dir():
                     msg = f"Cannot delete {hunk.path!r}: path is a directory"
                     raise ApplyPatchError(msg)
                 path.unlink()
+            elif hunk.action == "Add":
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _write_file(_target(path), "".join(hunk.additions).encode("utf-8"))
             else:
-                contents = "".join(hunk.additions) if hunk.action == "Add" else _update(path, hunk)
-                remove_source = hunk.destination is not None and destination.resolve() != path.resolve()
-                if hunk.action == "Add" or hunk.destination is not None:
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_text(contents, encoding="utf-8", newline="")
-                if remove_source:
-                    path.unlink()
+                _apply_update(path, hunk)
             affected[_STATUS[hunk.action]].append(hunk.destination or hunk.path)
     except (OSError, UnicodeError) as error:
         raise ApplyPatchError(str(error)) from error
@@ -261,8 +343,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         if args:
-            patch = args[0]
-            patch.encode("utf-8")  # Reject argv bytes decoded with surrogateescape.
+            patch = os.fsencode(args[0]).decode("utf-8")
         else:
             patch = (
                 sys.stdin.buffer.read().decode("utf-8") if isinstance(sys.stdin, io.TextIOWrapper) else sys.stdin.read()
@@ -271,8 +352,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print("Usage: apply_patch 'PATCH'\n       echo 'PATCH' | apply_patch", file=sys.stderr)
                 return 2
         summary = apply_patch(patch)
-        print("Success. Updated the following files:", *summary, sep="\n")
     except (ApplyPatchError, OSError, UnicodeError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
+
+    print("Success. Updated the following files:", *summary, sep="\n")
     return 0

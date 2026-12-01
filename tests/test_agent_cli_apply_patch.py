@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import io
+import os
+import stat
 import sys
 from typing import TYPE_CHECKING
 
@@ -109,6 +112,121 @@ def test_update_and_move(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, destin
     target = tmp_path / destination
     assert target.read_bytes() == b"after\n"
     assert source.exists() == (source == target.resolve())
+
+
+def test_case_only_move_changes_the_directory_entry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """On case-insensitive APFS both paths still resolve; inspect the stored spelling instead."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "Foo.txt").write_bytes(b"before\n")
+    patch = _patch("*** Update File: Foo.txt\n*** Move to: foo.txt\n-before\n+after")
+
+    assert apply_patch(patch) == ["M foo.txt"]
+    assert {entry.name for entry in tmp_path.iterdir()} == {"foo.txt"}
+    assert (tmp_path / "foo.txt").read_bytes() == b"after\n"
+
+
+@pytest.mark.parametrize("mode", [0o755, 0o600], ids=["executable", "private"])
+@pytest.mark.parametrize("move", [False, True], ids=["update", "move"])
+def test_update_and_move_preserve_source_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: int,
+    move: bool,
+) -> None:
+    """Preserve executable and private bits, even when moving over an existing file."""
+    monkeypatch.chdir(tmp_path)
+    source = tmp_path / "script.sh"
+    source.write_bytes(b"before\n")
+    source.chmod(mode)
+    target = tmp_path / ("moved.sh" if move else "script.sh")
+    if move:
+        target.write_bytes(b"previous destination\n")
+        target.chmod(0o644)
+    move_line = f"*** Move to: {target.name}\n" if move else ""
+    patch = _patch(f"*** Update File: script.sh\n{move_line}-before\n+after")
+
+    assert apply_patch(patch) == [f"M {target.name}"]
+    assert target.read_bytes() == b"after\n"
+    assert stat.S_IMODE(target.stat().st_mode) == mode
+    assert source.exists() == (not move)
+
+
+def test_add_preserves_umask_and_existing_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """New additions have normal permissions; overwriting does not expose a private file."""
+    monkeypatch.chdir(tmp_path)
+    probe = tmp_path / "probe"
+    probe.touch()
+    target = tmp_path / "new.txt"
+
+    add = _patch("*** Add File: new.txt\n+added")
+    assert apply_patch(add) == ["A new.txt"]
+    assert stat.S_IMODE(target.stat().st_mode) == stat.S_IMODE(probe.stat().st_mode)
+    target.chmod(0o600)
+
+    assert apply_patch(_patch("*** Add File: new.txt\n+overwritten")) == ["A new.txt"]
+    assert target.read_bytes() == b"overwritten\n"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize(
+    "hunk",
+    [
+        "*** Update File: old.txt\n-before\n+after",
+        "*** Add File: old.txt\n+overwritten",
+        "*** Update File: old.txt\n*** Move to: destination.txt\n-before\n+after",
+    ],
+    ids=["update", "add-overwrite", "move-overwrite"],
+)
+def test_failed_atomic_write_keeps_existing_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hunk: str,
+) -> None:
+    """Fail after writing the temp file but before publication, with no loss or leaked temp."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "old.txt").write_bytes(b"before\n")
+    (tmp_path / "destination.txt").write_bytes(b"destination\n")
+
+    def disk_full(_fd: int) -> None:
+        raise OSError(errno.ENOSPC, "simulated disk full")
+
+    with monkeypatch.context() as write_failure:
+        write_failure.setattr(os, "fsync", disk_full)
+        with pytest.raises(ApplyPatchError, match="simulated disk full"):
+            apply_patch(_patch(hunk))
+
+    assert {entry.name: entry.read_bytes() for entry in tmp_path.iterdir()} == {
+        "old.txt": b"before\n",
+        "destination.txt": b"destination\n",
+    }
+
+
+@pytest.mark.parametrize("move_to_alias", [False, True], ids=["in-place", "move-to-symlink"])
+def test_update_through_a_symlink_preserves_the_link(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    move_to_alias: bool,
+) -> None:
+    """Atomic publication follows a symlink and never deletes the shared referent on move."""
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "target.txt"
+    target.write_bytes(b"before\n")
+    link = tmp_path / "link.txt"
+    link.symlink_to(target.name)
+    header = "*** Update File: target.txt\n*** Move to: link.txt" if move_to_alias else "*** Update File: link.txt"
+
+    assert apply_patch(_patch(f"{header}\n-before\n+after")) == ["M link.txt"]
+    assert link.is_symlink()
+    assert link.read_bytes() == target.read_bytes() == b"after\n"
+
+
+def test_environment_id_preamble_is_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The standalone CLI applies an environment-tagged patch to the current directory."""
+    monkeypatch.chdir(tmp_path)
+    patch = _patch("*** Environment ID: local\n*** Add File: local.txt\n+added")
+
+    assert apply_patch(patch) == ["A local.txt"]
+    assert (tmp_path / "local.txt").read_bytes() == b"added\n"
 
 
 @pytest.mark.parametrize(

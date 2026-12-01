@@ -360,7 +360,7 @@ expose = [
 
 [[modules]]
 path = "mindroom.agent_cli.apply_patch"
-depends_on = []
+depends_on = ["mindroom.atomic_file"]
 visibility = []
 
 [[modules]]
