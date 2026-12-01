@@ -653,6 +653,34 @@ json.loads(tool('entries.list_entries', q='works'))['query']
 
 
 @pytest.mark.asyncio
+async def test_guest_admission_uses_projected_schema(authority: DetachedRequesterContext) -> None:
+    """Closed schemas only suggest guest arguments and still accept explicit null for derived optionals."""
+
+    def snapshot(filename: str | None = None) -> str:
+        return f"filename={filename!r}"
+
+    browser = adapt_toolkit(Toolkit(tools=[snapshot]), key="browser")
+    (function,) = browser.functions
+    parameters = {
+        **function.parameters,
+        "properties": {**function.parameters["properties"], "mindroom_output_path": {"type": "string"}},
+        "additionalProperties": False,
+    }
+    result = await _script_result(
+        f"""{_REFUSAL}
+print(refusal(lambda: tool('browser.snapshot', output_path='page.txt'), 'output_path accepted'))
+print(refusal(lambda: tool('browser.snapshot', filenam='page.txt'), 'filenam accepted'))
+tool('browser.snapshot', filename=None)
+""",
+        authority,
+        replace(browser, functions=(replace(function, parameters=parameters),)),
+    )
+    assert 'Invalid tool arguments: Unexpected property "output_path" at $' in result.splitlines()
+    assert 'Invalid tool arguments: Unexpected property "filenam" at $; did you mean "filename"?' in result
+    assert "Result: filename=None" in result
+
+
+@pytest.mark.asyncio
 async def test_calls_and_discovery_recheck_authority(authority: DetachedRequesterContext) -> None:
     """A tool can change current config; the next lookup and dispatch fail closed without starting a host call."""
     current = authority.config

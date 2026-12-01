@@ -259,7 +259,7 @@ class _ScriptCalls:
                 uuid4().hex,
                 kwargs,
                 authorize=authorize,
-                argument_error_parameters=cast("Mapping[str, object]", _guest_definition(binding)["parameters"]),
+                validation_parameters=cast("Mapping[str, object]", _guest_definition(binding)["parameters"]),
             )
             with (
                 _session_scope(None),

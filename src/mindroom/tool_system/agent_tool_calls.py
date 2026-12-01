@@ -541,14 +541,14 @@ def execute_agent_tool_call(
     *,
     authorize: Callable[[], Awaitable[None]] | None = None,
     requirement: RunRequirement | None = None,
-    argument_error_parameters: Mapping[str, object] | None = None,
+    validation_parameters: Mapping[str, object] | None = None,
 ) -> AsyncIterator[AgentToolCallEvent]:
     """Execute a prepared call without a provider request or transcript insertion.
 
     Caller must authorize immediately before dispatch. Waiting and continuation
     events require the response owner's control adapter; never bypass pause checks.
     Closing/cancelling waits for the synchronous leaves a call started before releasing the catalog.
-    Argument-error hints use the binding schema unless the caller supplies its own projection.
+    Validation and argument-error hints use the binding schema unless the caller supplies its own projection.
     """
     return _execute_agent_tool_call(
         binding,
@@ -556,7 +556,7 @@ def execute_agent_tool_call(
         arguments,
         authorize=authorize,
         requirement=requirement,
-        argument_error_parameters=argument_error_parameters,
+        validation_parameters=validation_parameters,
     )
 
 
@@ -592,6 +592,7 @@ def _admit_call(
     call_id: str,
     arguments: dict[str, object],
     requirement: RunRequirement | None,
+    validation_parameters: Mapping[str, object] | None,
 ) -> AgentToolCallStep | AgentToolCallWaiting | None:
     """Validate, plan, and charge the call under the catalog's admission lock."""
     catalog = binding.catalog
@@ -600,7 +601,11 @@ def _admit_call(
         if not requirement.confirmation:
             return _failure(binding, call_id, arguments, requirement.denial_note)
     try:
-        validate_tool_arguments(binding.function, arguments)
+        if validation_parameters is None:
+            validate_tool_arguments(binding.function, arguments)
+        else:
+            nullable = binding.function.nullable_optional_parameters
+            validate_tool_arguments(validation_parameters, arguments, nullable_optional_parameters=nullable)
     except InvalidToolArgumentsError as exc:
         return _failure(binding, call_id, arguments, _invalid_arguments_reason(binding, arguments) or str(exc))
     limit = catalog.max_tool_calls_per_turn
@@ -634,7 +639,7 @@ async def _execute_agent_tool_call(
     shell_leaf: Callable[[dict[str, object]], Awaitable[object]] | None = None,
     authorize: Callable[[], Awaitable[None]] | None = None,
     requirement: RunRequirement | None = None,
-    argument_error_parameters: Mapping[str, object] | None = None,
+    validation_parameters: Mapping[str, object] | None = None,
 ) -> AsyncIterator[AgentToolCallEvent]:
     catalog = binding.catalog
     # The call runs with the arguments it was admitted with, whatever the caller does with its dict later.
@@ -644,7 +649,7 @@ async def _execute_agent_tool_call(
         binding,
         authorize,
         exclusive=binding.function.controls_run,
-        admit=lambda: _admit_call(binding, call_id, arguments, requirement),
+        admit=lambda: _admit_call(binding, call_id, arguments, requirement, validation_parameters),
     ) as early:
         if early is not None:
             yield early
@@ -668,7 +673,7 @@ async def _execute_agent_tool_call(
                     context = catalog.run.call_context(call_id)
                     result = await run_tool_call(function, arguments, context, middleware=catalog.middleware)
                     if (error := result.error) is not None:
-                        params = function.parameters if argument_error_parameters is None else argument_error_parameters
+                        params = function.parameters if validation_parameters is None else validation_parameters
                         if arg_error := InvalidToolArgumentsError.from_unexpected_keyword(params, arguments, error):
                             result = CallResult("failed", ToolOutcome(content=str(arg_error), is_error=True))
                     outcome = model_tool_outcome(function, result)
