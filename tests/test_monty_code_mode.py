@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 import nio
 import pytest
 from pydantic import AliasChoices, Field
+from structlog.testing import capture_logs
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS, LoopHooks
 from mindroom.agent_loop.run import run_agent
@@ -21,6 +22,7 @@ from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
+from mindroom.custom_tools import code_mode
 from mindroom.custom_tools.code_mode import _SESSION
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
@@ -442,6 +444,7 @@ assert tool('e2b.e2b_inspect') == 'inspect available'
 for qualified in {keys!r}:
     owner, name = qualified.split('.')
     refusal(lambda: describe_tool(owner, name), 'describe offered a hidden tool')
+    refusal(lambda: describe_tool(qualified), 'qualified describe offered a hidden tool')
     refusal(lambda: tool(qualified), 'a hidden tool ran')
 'filtered'
 """,
@@ -516,13 +519,20 @@ async def test_guest_schemas_omit_reserved_arguments_without_changing_native_sch
         "background_after": {"type": "number"},
     }
     parameters = {**total.parameters, "properties": properties, "required": ["scores", "mindroom_output_path"]}
-    data = replace(data, functions=(replace(total, parameters=parameters),))
+    total = replace(total, parameters=parameters, output_schema={"type": "integer"}, returns="Sum of scores.")
+    data = replace(data, functions=(total,))
     result = await _script_result(
         f"""{_REFUSAL}
-schema = describe_tool('data', 'total')['parameters']
-assert schema == describe_tool('data')[0]['parameters']
+definition = describe_tool('data.total')
+assert definition == describe_tool('data', 'total') == describe_tool('data')[0]
+assert definition['output_schema'] == {{'type': 'integer'}}
+assert definition['returns'] == 'Sum of scores.'
+schema = definition['parameters']
 assert list(schema['properties']) == ['scores']
 assert schema['required'] == ['scores']
+for invalid in ('.total', 'data.', 'x' * 129 + '.total', 'data.' + 'x' * 129):
+    assert 'Expected a non-empty toolkit or function name' in refusal(lambda: describe_tool(invalid), 'invalid name')
+assert tool('data.total', scores=[1, 2]) == 3
 assert 'save their result to a file' in refusal(
     lambda: tool('data.total', scores=[1], mindroom_output_path='unused'), 'output path accepted',
 )
@@ -1104,6 +1114,62 @@ async def test_unsupported_suspension_is_not_a_worker_failure(
     assert "Code Mode cannot handle this script suspension." in result
     assert "before suspension" in result
     assert record.failing_tools == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stage", "error_type", "expression", "message"),
+    [
+        ("prepare", ValueError, "list_tools()", "Code Mode requires an authenticated native agent run"),
+        ("authorize", RuntimeError, "describe_tool('data', 'total')", "Invalid arguments or unavailable tool"),
+        (
+            "invoke",
+            ValueError,
+            "tool('data.total', scores=[123456])",
+            "Tool data.total failed or rejected its arguments",
+        ),
+        ("reply", ValueError, "describe_tool('data', 'total')", "Code Mode helper describe_tool() failed."),
+        ("reply", OSError, "describe_tool('data', 'total')", "Code Mode helper describe_tool() failed."),
+        ("reply", TimeoutError, "describe_tool('data', 'total')", "Code Mode helper describe_tool() failed."),
+    ],
+)
+async def test_guest_host_failures_log_only_safe_breadcrumbs(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    error_type: type[Exception],
+    expression: str,
+    message: str,
+) -> None:
+    """Host faults leave type-only diagnostics without leaking payloads or blaming a healthy worker."""
+    detail = "private host payload for blocked.tool"
+    fault = AsyncMock(side_effect=error_type(detail))
+    if stage == "authorize":
+        monkeypatch.setattr(code_mode, "authorize_prepared_tool_call", fault)
+    else:
+        monkeypatch.setattr(PreparedAgentToolCatalog, "prepare" if stage == "prepare" else "bind", fault)
+
+    with capture_logs() as logs:
+        _, record = await _run(_script(f"print('before helper')\n{expression}"), authority, _data())
+
+    result = _result(record, error=True)
+    assert message in result
+    assert detail not in result
+    if stage != "prepare":
+        assert "before helper" in result
+        assert record.failing_tools == {}
+
+    event = "code_mode_host_error"
+    breadcrumb = {
+        "event": event,
+        "log_level": "warning",
+        "stage": stage,
+        "run_id": record.run_id,
+        "error_type": error_type.__name__,
+    }
+    if stage == "reply":
+        breadcrumb["helper"] = "describe_tool"
+    assert [log for log in logs if log["event"] == event] == [breadcrumb]
 
 
 @pytest.mark.asyncio

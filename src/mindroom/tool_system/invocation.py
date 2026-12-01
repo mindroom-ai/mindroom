@@ -34,7 +34,6 @@ from mindroom.tool_system.output_files import (
     normalize_output_path_argument,
     saved_output_envelope,
 )
-from mindroom.tool_system.progress import structured_result_requested
 from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_model_context
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue, media_reference, read_tool_value, tool_outcome
 from mindroom.tool_system.tool_hooks import run_sync_tool_entrypoint
@@ -314,19 +313,19 @@ async def run_tool_call(
     return _call_result(value)
 
 
-def client_tool_result(result: object) -> object:
+def client_tool_result(result: object, *, structured: bool = False) -> object:
     """Return what a runner outside the model loop hands its client for a tool's own return value.
 
-    A ``ToolValue`` gives its presentation text, or its explicit JSON data when the caller requested structured
-    results. Media adds an envelope with that value under ``content`` beside ``attachments`` (references only,
-    never media bytes). Other return values, including JSON-looking strings, pass through unchanged.
+    A ``ToolValue`` gives its presentation text, or its explicit JSON data with ``structured=True``. Media adds
+    an envelope with that value under ``content`` beside ``attachments`` (references only, never media bytes).
+    A saved output without media gives its receipt. Other values, including JSON-looking strings, pass unchanged.
     """
     if not isinstance(result, ToolValue):
         return result
     attachments = [media_reference(kind, item) for kind, item in result.media()]
     if not attachments and isinstance(result, ToolOutcome) and result.saved_output is not None:
         return result.saved_output
-    content = result.structured_content if structured_result_requested() else None
+    content = result.structured_content if structured else None
     if content is None:
         content = result.content
     return {"content": content, "attachments": attachments} if attachments else content

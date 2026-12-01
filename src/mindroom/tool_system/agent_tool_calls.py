@@ -135,7 +135,7 @@ class AgentToolCallWaiting:
 
 @dataclass(frozen=True, slots=True)
 class AgentToolCallMedia:
-    """The media a successful CLI call returned beside its text."""
+    """The media a CLI call returned beside its text, without the programmatic payload."""
 
     media: ToolValue
 
@@ -681,7 +681,7 @@ async def _execute_agent_tool_call(
                     if structured is not None:
                         outcome = replace(outcome, content=structured_result_preview(outcome.content))
         if outcome.images or outcome.audios or outcome.videos or outcome.files:
-            yield AgentToolCallMedia(outcome)
+            yield AgentToolCallMedia(replace(outcome, structured_content=None))
         kind = "continuation_required" if outcome.stop_after_call else "completed"
         yield AgentToolCallStep(
             kind,

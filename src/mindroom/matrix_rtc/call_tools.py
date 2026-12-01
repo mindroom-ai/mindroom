@@ -1236,6 +1236,6 @@ def _wrap_tool_function(
             if result.error is not None:
                 logger.warning("call_tool_failed", tool=function.name, agent=agent_name, error=str(result.error))
                 return f"Tool {function.name} failed: {result.failure_text}"
-        return _normalize_tool_result(client_tool_result(result.value))
+        return _normalize_tool_result(client_tool_result(result.value, structured=False))
 
     return llm.function_tool(_handler, raw_schema=raw_schema)
