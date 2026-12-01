@@ -132,7 +132,7 @@ async def resolve_subagent_id(
     depth: int,
     exclude_workflow: bool = False,
 ) -> str:
-    """Resolve a full 32-hex subagent ID or a unique owned 8..31-hex prefix to the full ID."""
+    """Resolve full IDs or unique owned prefixes, suggesting owned handles with the same first eight hex digits."""
     if _SUBAGENT_ID_PATTERN.fullmatch(subagent_id):
         return subagent_id
     if not owner.session_id or not _LOOKUP_PATTERN.fullmatch(subagent_id):

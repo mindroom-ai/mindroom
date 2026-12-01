@@ -23,7 +23,7 @@ MAX_STEERING_CHARS = 4_000
 MAX_PENDING_STEERS = 5
 MAX_TOTAL_STEERS_PER_TURN = 20
 STEERING_UNAVAILABLE = "Subagent ID is not available in this conversation."
-STEERING_ID_PATTERN = re.compile(r"[a-f0-9]{8,32}")
+_STEERING_ID_PATTERN = re.compile(r"[a-f0-9]{8,32}")
 
 type _ChildStatus = Literal["running", "awaiting_approval"]
 
@@ -164,7 +164,7 @@ def find_owned_steering_channel(
     caller_depth: int,
 ) -> SteeringChannel | tuple[str, ...] | None:
     """Resolve a full ID or unique prefix among this caller's active children only."""
-    if not STEERING_ID_PATTERN.fullmatch(subagent_id):
+    if not _STEERING_ID_PATTERN.fullmatch(subagent_id):
         return None
     root, canonical = storage_root.resolve(), _canonical_steering_owner(owner)
     with _registry_lock:
