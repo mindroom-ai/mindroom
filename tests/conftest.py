@@ -3,6 +3,7 @@
 import asyncio
 import fcntl
 import gc
+import hashlib
 import ipaddress
 import json
 import logging
@@ -135,6 +136,7 @@ from mindroom.event_journal import (
 from mindroom.event_journal import reads as journal_reads
 from mindroom.event_journal.outbox import matrix_delivery_payload
 from mindroom.execution_preparation import _build_unseen_context_messages
+from mindroom.file_locks import advisory_file_lock
 from mindroom.final_delivery import Completed, Failed, FailureCause, FinalDeliveryOutcome, TurnEnding
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.request_messages import TurnMessages
@@ -1214,6 +1216,57 @@ def _postgres_container_name(run_id: str, prefix: str) -> str:
 # on its directory. Captured at import, before pytest-shm points each process's
 # temp root into that process's own pytest base directory at session start.
 _OWNER_PIPE_ROOT = Path(tempfile.gettempdir())
+_DOCKER_IMAGE_MIRROR_PREFIXES = ("mirror.gcr.io/library", "public.ecr.aws/docker/library")
+_DOCKER_PULL_MAX_ROUNDS = 3
+_DOCKER_PULL_BASE_DELAY_SECONDS = 1.0
+_DOCKER_PULL_TRANSIENT_ERROR = re.compile(
+    r"\b(?:429|500|502|503|504)\b|too many requests|toomanyrequests|tls handshake timeout|i/o timeout|"
+    r"connection reset|unexpected eof|temporary failure|service unavailable|bad gateway|gateway timeout",
+    re.IGNORECASE,
+)
+
+
+def _cached_docker_image(docker: str, candidates: tuple[str, ...]) -> str | None:
+    for candidate in candidates:
+        if subprocess.run([docker, "image", "inspect", candidate], check=False, capture_output=True).returncode == 0:
+            return candidate
+    return None
+
+
+def ensure_docker_library_image(docker: str, image: str) -> str:
+    """Return a cached official image ref, serializing cold pulls across pytest workers."""
+    candidates = tuple(f"{prefix}/{image}" for prefix in _DOCKER_IMAGE_MIRROR_PREFIXES)
+    if cached := _cached_docker_image(docker, candidates):
+        return cached
+
+    # Use the temp root captured before pytest-shm redirects each worker's TMPDIR.
+    user = os.getuid() if hasattr(os, "getuid") else "default"
+    key = hashlib.sha256("\n".join(candidates).encode()).hexdigest()
+    lock_path = _OWNER_PIPE_ROOT / f"mindroom-pytest-docker-images-{user}" / f"{key}.lock"
+    errors: list[str] = []
+    with advisory_file_lock(lock_path, exclusive=True):
+        if cached := _cached_docker_image(docker, candidates):
+            return cached
+
+        for round_index in range(_DOCKER_PULL_MAX_ROUNDS):
+            transient = False
+            for candidate in candidates:
+                command = [docker, "pull", "--quiet", candidate]
+                result = subprocess.run(command, check=False, capture_output=True, text=True)
+                if result.returncode == 0:
+                    return candidate
+                error = f"{result.stderr}\n{result.stdout}".strip()
+                label = f"{candidate} (round {round_index + 1}, exit {result.returncode})"
+                errors.append(f"{label}: {error or 'no output'}")
+                transient = transient or _DOCKER_PULL_TRANSIENT_ERROR.search(error) is not None
+
+            if not transient or round_index + 1 == _DOCKER_PULL_MAX_ROUNDS:
+                break
+            time.sleep(_DOCKER_PULL_BASE_DELAY_SECONDS * (2**round_index))
+
+    details = "\n".join(errors)
+    msg = f"Could not pull official Docker image {image}:\n{details}"
+    raise RuntimeError(msg)
 
 
 def _owner_pipe_dir(run_id: str) -> Path:
@@ -1240,7 +1293,13 @@ def _hold_owner_pipe(run_id: str) -> None:
     os.open(pipe, os.O_RDWR)
 
 
-def _postgres_run_command(docker: str, container_name: str, run_id: str) -> list[str]:
+def _postgres_run_command(
+    docker: str,
+    container_name: str,
+    run_id: str,
+    *,
+    image: str = _POSTGRES_JOURNAL_IMAGE,
+) -> list[str]:
     """Return the argv that starts one disposable Postgres journal server."""
     return [
         docker, "run", "--rm", "-d",
@@ -1258,7 +1317,7 @@ def _postgres_run_command(docker: str, container_name: str, run_id: str) -> list
         "-e", f"POSTGRES_INITDB_ARGS=--locale={_POSTGRES_JOURNAL_LOCALE}",
         "-p", "127.0.0.1::5432",
         "--entrypoint", "bash",
-        _POSTGRES_JOURNAL_IMAGE,
+        image,
         "-c", _POSTGRES_JOURNAL_ENTRYPOINT_SCRIPT,
     ]  # fmt: skip
 
@@ -1339,6 +1398,7 @@ def postgres_journal_url(worker_id: str, testrun_uid: str) -> Iterator[str]:
     if subprocess.run([docker, "info"], check=False, capture_output=True).returncode != 0:
         pytest.skip("Docker daemon is unavailable for Postgres event-journal parity tests")
 
+    image = ensure_docker_library_image(docker, "postgres:16")
     shared_across_workers = worker_id != "master"
     run_id = testrun_uid if shared_across_workers else uuid.uuid4().hex
     container_name = _postgres_container_name(run_id, _POSTGRES_JOURNAL_CONTAINER_PREFIX)
@@ -1347,7 +1407,7 @@ def postgres_journal_url(worker_id: str, testrun_uid: str) -> Iterator[str]:
         # controller has already done this, before any worker got to run.
         _hold_owner_pipe(run_id)
     run_result = subprocess.run(
-        _postgres_run_command(docker, container_name, run_id),
+        _postgres_run_command(docker, container_name, run_id, image=image),
         check=False,
         capture_output=True,
         text=True,
