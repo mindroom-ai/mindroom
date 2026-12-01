@@ -321,7 +321,7 @@ class LoadedPlugin:
                 config=self.config,
                 runtime_paths=self.runtime_paths,
                 hook_context=_StandIn("bot hooks", send_message=self._send),
-                admission_fence=nullcontext,
+                new_work_admission_fence=nullcontext,
             )
             self._bots[name] = cast("AgentBot", bot)
         return cast("nio.AsyncClient", self._bots[name].client)
