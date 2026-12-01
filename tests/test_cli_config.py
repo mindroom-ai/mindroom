@@ -4536,12 +4536,7 @@ def _ambient_google_credentials(monkeypatch: pytest.MonkeyPatch, failure: Except
 
 def _patch_homeserver_ok(monkeypatch: pytest.MonkeyPatch) -> None:
     """Patch httpx.get to simulate a reachable homeserver."""
-    resp = httpx.Response(200, json={"versions": ["v1.1"]})
-    monkeypatch.setattr(
-        "mindroom.cli.doctor.constants.runtime_matrix_homeserver",
-        lambda *_args, **_kwargs: "http://localhost:8008",
-    )
-    monkeypatch.setattr("mindroom.cli.doctor.httpx.get", lambda *_a, **_kw: resp)
+    _record_doctor_requests(monkeypatch)
 
 
 def _patch_homeserver_fail(monkeypatch: pytest.MonkeyPatch) -> None:

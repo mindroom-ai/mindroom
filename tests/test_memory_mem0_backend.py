@@ -249,14 +249,18 @@ class _OllamaMemoryServer:
         return OllamaChatResponse(model="extractor", message=OllamaMessage(role="assistant", content=content))
 
 
+def _use_ollama_memory(config: Config) -> None:
+    config.memory.backend = "mem0"
+    config.memory.embedder = _MemoryEmbedderConfig(provider="ollama", config=EmbedderConfig(model="nomic-embed-text"))
+    config.memory.llm = _MemoryLLMConfig(provider="ollama", config={"model": "extractor"})
+
+
 @pytest.mark.asyncio
 async def test_a_memory_whose_ollama_embedding_fails_after_extraction_is_not_saved_silently(
     config: Config,
 ) -> None:
     """Mem0 drops the extracted facts it cannot embed and reports the add as done, so the save raises the failure."""
-    config.memory.backend = "mem0"
-    config.memory.embedder = _MemoryEmbedderConfig(provider="ollama", config=EmbedderConfig(model="nomic-embed-text"))
-    config.memory.llm = _MemoryLLMConfig(provider="ollama", config={"model": "extractor"})
+    _use_ollama_memory(config)
     server = _OllamaMemoryServer(["Atlas ships Friday"], fail_after_extraction=True)
     runtime_paths = runtime_paths_for(config)
 
@@ -279,9 +283,7 @@ async def test_a_memory_whose_ollama_embedding_fails_after_extraction_is_not_sav
 @pytest.mark.asyncio
 async def test_mem0_non_extraction_crud_survives_memory_llm_denial(config: Config) -> None:
     """Search, list, get, update, and delete work locally without building the denied extraction model."""
-    config.memory.backend = "mem0"
-    config.memory.embedder = _MemoryEmbedderConfig(provider="ollama", config=EmbedderConfig(model="nomic-embed-text"))
-    config.memory.llm = _MemoryLLMConfig(provider="ollama", config={"model": "extractor"})
+    _use_ollama_memory(config)
     runtime_paths = runtime_paths_for(config)
     text = "Atlas ships Friday"
     server = _OllamaMemoryServer([text])

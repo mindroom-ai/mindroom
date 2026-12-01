@@ -1392,7 +1392,13 @@ def test_fully_local_speech_services_never_resolve_cloud_credentials(
     monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", reject_cloud_lookup)
     manager = _manager(_client(), FakeBridge(), tmp_path, _cascaded_config(local=True))
 
-    backend = resolve_voice_backend(manager._call_config, manager._runtime_paths, agent_name="helper", room_id=ROOM_ID)
+    backend = resolve_voice_backend(
+        manager._call_config,
+        manager._runtime_paths,
+        ai_policy=None,
+        agent_name="helper",
+        room_id=ROOM_ID,
+    )
     model = bare_adapter(build_model_provider(manager._config, manager._runtime_paths))
     assert isinstance(model, ChatAdapter)
 
@@ -1517,7 +1523,13 @@ def test_call_manager_uses_assigned_realtime_profile(
 
     manager = _manager(_client(), FakeBridge(), tmp_path, config)
 
-    backend = resolve_voice_backend(manager._call_config, manager._runtime_paths, agent_name="helper", room_id=ROOM_ID)
+    backend = resolve_voice_backend(
+        manager._call_config,
+        manager._runtime_paths,
+        ai_policy=None,
+        agent_name="helper",
+        room_id=ROOM_ID,
+    )
 
     assert manager._call_config.backend == "realtime"
     assert manager._call_config.model == "gpt-realtime-global"
@@ -3430,7 +3442,13 @@ def test_voice_backend_availability_requires_runtime_credentials(
         warning.assert_not_called()
 
         assert (
-            resolve_voice_backend(manager._call_config, manager._runtime_paths, agent_name="helper", room_id=ROOM_ID)
+            resolve_voice_backend(
+                manager._call_config,
+                manager._runtime_paths,
+                ai_policy=None,
+                agent_name="helper",
+                room_id=ROOM_ID,
+            )
             is None
         )
         warning.assert_called_once_with(
@@ -3456,7 +3474,13 @@ def test_realtime_backend_uses_configured_credential_service(
     config = _config(credentials_service="openai-realtime")
     manager = _manager(_client(), FakeBridge(), tmp_path, config)
 
-    backend = resolve_voice_backend(manager._call_config, manager._runtime_paths, agent_name="helper", room_id=ROOM_ID)
+    backend = resolve_voice_backend(
+        manager._call_config,
+        manager._runtime_paths,
+        ai_policy=None,
+        agent_name="helper",
+        room_id=ROOM_ID,
+    )
 
     assert backend is not None
     assert backend.realtime_api_key == "sk-realtime"
@@ -3474,7 +3498,13 @@ def test_realtime_backend_defaults_to_openai_credential_service(
     )
     manager = _manager(_client(), FakeBridge(), tmp_path)
 
-    backend = resolve_voice_backend(manager._call_config, manager._runtime_paths, agent_name="helper", room_id=ROOM_ID)
+    backend = resolve_voice_backend(
+        manager._call_config,
+        manager._runtime_paths,
+        ai_policy=None,
+        agent_name="helper",
+        room_id=ROOM_ID,
+    )
 
     assert backend is not None
     assert backend.realtime_api_key == "sk-shared"

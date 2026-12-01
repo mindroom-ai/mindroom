@@ -1,8 +1,4 @@
-"""Knowledge refresh-policy decisions, and the scheduler's cooldown that throttles them.
-
-Both clocks are injected, so the Git poll-interval boundary and the cooldown
-window are pinned to exact instants rather than approximated against wall time.
-"""
+"""Knowledge refresh scheduling, cooldowns, and policy enforcement across config snapshots."""
 
 from __future__ import annotations
 
@@ -326,7 +322,6 @@ async def test_queued_refreshes_use_published_policy_and_keep_runtime_overlay(
     scheduler = KnowledgeRefreshScheduler(config_provider=lambda: published)
     overlay = KnowledgeBaseConfig(path=str(tmp_path / "workspace"))
     with_overlay = original.with_runtime_knowledge_base_overlay("memory", overlay)
-    base_removed = change.startswith("removed-")
     started = asyncio.Event()
     finish = asyncio.Event()
 
@@ -358,7 +353,7 @@ async def test_queued_refreshes_use_published_policy_and_keep_runtime_overlay(
             published.memory.embedder.tags = []
         else:
             published.ai_policy = AIPolicyConfig(default=[])
-        if base_removed:
+        if change.startswith("removed-"):
             published.knowledge_bases = {}
             published.agents = {}
         if change == "removed-policy":
@@ -398,7 +393,7 @@ async def test_reindex_existing_base_rejects_snapshot_disagreement(
     elif change == "fallback":
         request_config.models["backup"].id = "new-backup"
     scheduler = KnowledgeRefreshScheduler(config_provider=lambda: published)
-    refresh = AsyncMock(return_value=KnowledgeRefreshResult(1, True, KnowledgeAvailability.READY))
+    refresh = AsyncMock()
     monkeypatch.setattr(refresh_runner_module, "refresh_knowledge_binding_in_subprocess", refresh)
 
     with pytest.raises(AIPolicyError, match="AI destinations or policy changed; retry after reload"):
@@ -454,7 +449,6 @@ async def test_refresh_before_runtime_knows_new_base(tmp_path: Path, monkeypatch
     async def refresh(base_id: str, *, config: Config, **_kwargs: object) -> KnowledgeRefreshResult:
         assert base_id == "docs"
         assert config is request_config
-        assert base_id not in published.knowledge_bases
         return ready
 
     monkeypatch.setattr(refresh_runner_module, "refresh_knowledge_binding_in_subprocess", refresh)

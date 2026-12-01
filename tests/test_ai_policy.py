@@ -1,4 +1,4 @@
-"""Schema and pure policy semantics, independent of credentials and providers."""
+"""AI policy schema, allowlist semantics, denial reporting, and offline audit."""
 
 from __future__ import annotations
 
@@ -48,15 +48,10 @@ from mindroom.tool_system import plugins
 from tests.conftest import test_runtime_paths
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
     from pathlib import Path
+    from typing import Any
 
-
-@pytest.fixture(autouse=True)
-def _reset_blocks() -> Iterator[None]:
-    reset_reported_blocks()
-    yield
-    reset_reported_blocks()
+    from mindroom.ai_policy_audit import AIPolicyAuditReport
 
 
 @pytest.mark.parametrize(
@@ -160,6 +155,33 @@ def test_replacement_hint_only_applies_to_replaced_default_tags() -> None:
     unrelated = check_tags_allowed(policy, purpose="chat", destination="test", tags=["cloud"])
     assert unrelated is not None
     assert unrelated.hint is None
+
+
+def test_block_reporting_resets_for_a_reloaded_policy() -> None:
+    """An identical reload gets its own report, while a check without a runtime site stays quiet."""
+    policy = AIPolicyConfig(default=["local"])
+    reloaded = AIPolicyConfig.model_validate(policy.model_dump())
+    assert policy == reloaded
+    with capture_logs() as logs:
+        assert check_tags_allowed(policy, purpose="chat", destination="models.test", tags=[])
+        for snapshot in (policy, policy, reloaded):
+            assert check_tags_allowed(
+                snapshot,
+                purpose="chat",
+                destination="models.test",
+                tags=[],
+                site="model_fallback",
+                consequence="excluded_fallback",
+            )
+        assert check_tags_allowed(reloaded, purpose="chat", destination="models.test", tags=[], site="model_provider")
+        reset_reported_blocks()
+        assert check_tags_allowed(reloaded, purpose="chat", destination="models.test", tags=[], site="model_provider")
+    assert [(event["site"], event["consequence"]) for event in logs] == [
+        ("model_fallback", "excluded_fallback"),
+        ("model_fallback", "excluded_fallback"),
+        ("model_provider", "refused"),
+        ("model_provider", "refused"),
+    ]
 
 
 def test_worker_projection_preserves_policy_not_provider_secrets() -> None:
@@ -466,70 +488,72 @@ def test_audit_reports_wildcards_and_dormant_tags(mixed_trust: Config) -> None:
     assert all(entry["site"] != "calls.profiles.unused" for entry in report["entries"])
 
 
-def _audit_config_path(tmp_path: Path, *, primary_blocked: bool) -> Path:
-    path = tmp_path / "config.yaml"
-    path.write_text(
-        yaml.safe_dump(
-            {
-                "ai_policy": {"default": ["local", "phantom"]},
-                "models": {
-                    "default": {"provider": "ollama", "id": "main", "tags": ["local"], "fallbacks": ["cloud"]},
-                    "cloud": {
-                        "provider": "ollama",
-                        "id": "cloud",
-                        "tags": ["unclaimed"],
-                        "fallbacks": ["backup"],
-                        "context_window": 100_000,
-                    },
-                    "backup": {"provider": "ollama", "id": "backup", "tags": ["local"]},
-                },
-                "agents": {
-                    "mind": {
-                        "display_name": "Mind",
-                        "model": "cloud" if primary_blocked else "default",
-                        "tools": ["shell"],
-                    },
-                },
-                "defaults": {"thread_summary_model": "backup"},
-                "memory": "none",
+def _audit_source(*, primary_blocked: bool = False) -> dict[str, Any]:
+    return {
+        "ai_policy": {"default": ["local", "phantom"]},
+        "models": {
+            "default": {"provider": "ollama", "id": "main", "tags": ["local"], "fallbacks": ["cloud"]},
+            "cloud": {
+                "provider": "ollama",
+                "id": "cloud",
+                "tags": ["unclaimed"],
+                "fallbacks": ["backup"],
+                "context_window": 100_000,
             },
-        ),
-        encoding="utf-8",
-    )
+            "backup": {"provider": "ollama", "id": "backup", "tags": ["local"]},
+        },
+        "agents": {
+            "mind": {
+                "display_name": "Mind",
+                "model": "cloud" if primary_blocked else "default",
+                "tools": ["shell"],
+            },
+        },
+        "defaults": {"thread_summary_model": "backup"},
+        "memory": "none",
+    }
+
+
+def _write_config(tmp_path: Path, source: dict[str, Any]) -> Path:
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(source), encoding="utf-8")
     return path
+
+
+def _strict_report(path: Path, *, exit_code: int = 0, blocked_only: bool = False) -> AIPolicyAuditReport:
+    args = ["config", "ai-policy", "-p", str(path), "--strict", "--json"]
+    if blocked_only:
+        args.append("--blocked-only")
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == exit_code, result.output
+    return json.loads(result.stdout)
+
+
+def _primary_by_site(report: AIPolicyAuditReport) -> dict[str, dict[str, Any]]:
+    return {row["site"]: row for row in report["entries"] if row["fallback_of"] is None}
 
 
 def test_strict_ignores_dormant_reranker(tmp_path: Path) -> None:
     """An unused reranker contributes tag inventory but cannot fail strict mode."""
-    path = _audit_config_path(tmp_path, primary_blocked=False)
-    source = yaml.safe_load(path.read_text(encoding="utf-8"))
+    source = _audit_source()
     source["reranker"] = {"provider": "cohere", "model": "test", "tags": ["reranker-only"]}
     source["ai_policy"]["purposes"] = {"rerank": []}
     source["ai_policy"]["default"].append("reranker-only")
-    path.write_text(yaml.safe_dump(source), encoding="utf-8")
-    args = ["config", "ai-policy", "-p", str(path), "--strict", "--json"]
-    runner = CliRunner()
-    result = runner.invoke(app, args)
-    assert result.exit_code == 0, result.output
-    report = json.loads(result.stdout)
+    path = _write_config(tmp_path, source)
+    report = _strict_report(path)
     assert all(row["site"] != "reranker" for row in report["entries"])
     assert not any("reranker-only" in text for _, text in report["findings"])
 
     source["knowledge_bases"] = {"docs": {"mode": "files"}}
-    path.write_text(yaml.safe_dump(source), encoding="utf-8")
-    result = runner.invoke(app, args)
-    assert result.exit_code == 1, result.output
-    assert [
-        (row["site"], row["verdict"]) for row in json.loads(result.stdout)["entries"] if row["site"] == "reranker"
-    ] == [
-        ("reranker", "BLOCK"),
-    ]
+    path = _write_config(tmp_path, source)
+    primary = _primary_by_site(_strict_report(path, exit_code=1))
+    assert primary["reranker"]["verdict"] == "BLOCK"
 
 
 @pytest.mark.parametrize("primary_blocked", [False, True])
 def test_ai_policy_cli(tmp_path: Path, primary_blocked: bool) -> None:
     """Strict fails only on blocked primary calls; filters work in JSON and human mode."""
-    path = _audit_config_path(tmp_path, primary_blocked=primary_blocked)
+    path = _write_config(tmp_path, _audit_source(primary_blocked=primary_blocked))
     runner = CliRunner()
     args = ["config", "ai-policy", "-p", str(path), "--strict", "--blocked-only"]
     result = runner.invoke(app, [*args, "--json"])
@@ -571,13 +595,12 @@ def test_cli_audit_is_offline(
     monkeypatch.setattr(registry, "configured_model", forbidden)
     monkeypatch.setattr(plugins, "prepare_plugins", forbidden)
     monkeypatch.setattr(socket, "create_connection", forbidden)
-    path = tmp_path / "config.yaml"
     source = mixed_trust.authored_model_dump()
     source["personal_agents"] = {"pet": {"agent": {"display_name": "Pet", "memory_backend": "none"}}}
     source["calls"]["agents"]["pet"] = "unused"
     if not policy_enabled:
         source.pop("ai_policy")
-    path.write_text(yaml.safe_dump(source), encoding="utf-8")
+    path = _write_config(tmp_path, source)
     result = CliRunner().invoke(app, ["config", "ai-policy", "--path", str(path), "--json"])
     assert result.exit_code == 0, result.output
     report = json.loads(result.stdout)
@@ -605,8 +628,7 @@ def test_cli_audits_explicit_personal_call_assignments_without_roster(
     expected_status: int,
 ) -> None:
     """The roster may retain old names, but every assigned profile must still validate."""
-    path = _audit_config_path(tmp_path, primary_blocked=False)
-    source = yaml.safe_load(path.read_text(encoding="utf-8"))
+    source = _audit_source()
     source["personal_agents"] = {
         "pet": {"name": template_name, "agent": {"display_name": "Pet", "compaction": {"enabled": False}}},
     }
@@ -630,7 +652,7 @@ def test_cli_audits_explicit_personal_call_assignments_without_roster(
             "backend": "live",
             "agent_model": "unknown_model",
         }
-    path.write_text(yaml.safe_dump(source), encoding="utf-8")
+    path = _write_config(tmp_path, source)
 
     result = CliRunner().invoke(app, ["config", "ai-policy", "-p", str(path), "--strict", "--json"])
     assert result.exit_code == expected_status, result.output
@@ -647,7 +669,7 @@ def test_cli_audits_explicit_personal_call_assignments_without_roster(
 def test_audit_validate_and_startup_warn_without_rejecting(tmp_path: Path) -> None:
     """A valid mixed-policy configuration emits warnings, but excluded fallbacks are informational only."""
     paths = test_runtime_paths(tmp_path)
-    path = _audit_config_path(tmp_path, primary_blocked=True)
+    path = _write_config(tmp_path, _audit_source(primary_blocked=True))
     result = CliRunner().invoke(app, ["config", "validate", "--path", str(path)])
     assert result.exit_code == 0, result.output
     for text in ("Configuration is valid", "agents.mind", "is blocked", "phantom", "unclaimed", "excluded"):
@@ -689,52 +711,47 @@ def test_audit_openai_only_reports_endpoints_its_builder_uses() -> None:
 
 def test_strict_includes_implicit_active_helpers_and_authored_personal_agents(tmp_path: Path) -> None:
     """Allowed chat alone must not hide blocked helpers, a team's own compaction or an empty roster's template."""
-    path = tmp_path / "config.yaml"
-    path.write_text(
-        yaml.safe_dump(
-            {
-                "ai_policy": {"default": ["chat"], "purposes": {"summary": ["private"], "memory": ["private"]}},
-                "models": {
-                    "default": {"provider": "ollama", "id": "test", "tags": ["chat"], "context_window": 100_000},
-                    "author": {"provider": "ollama", "id": "test", "tags": ["chat"], "context_window": 100_000},
-                    "external": {"provider": "openai", "id": "test", "context_window": 100_000},
-                },
-                "agents": {
-                    "mind": {
-                        "display_name": "Mind",
-                        "model": "author",
-                        "cheap_model": "external",
-                        "cold_cache": {"enabled": False},
-                        "rooms": ["work"],
-                        "tools": ["memory", "react"],
-                        "listen": {"rooms": ["work"], "model": "external"},
-                    },
-                    "guest": {"display_name": "Guest", "memory_backend": "none"},
-                },
-                "teams": {
-                    "helpers": {
-                        "display_name": "Helpers",
-                        "role": "Help",
-                        "agents": ["mind", "guest"],
-                        "compaction": {"model": "external"},
-                    },
-                },
-                "personal_agents": {
-                    "pet": {
-                        "agent": {"display_name": "Pet", "model": "external", "memory_backend": "none"},
-                        "users": {"@alice:example.org": {"model": "default"}},
-                    },
-                },
-                "rooms": {"work": {}},
-                "defaults": {"automations": [{"name": "dreaming", "model": "external"}]},
-                "memory": {"backend": "file", "search": {"mode": "keyword"}, "auto_flush": {"enabled": True}},
+    path = _write_config(
+        tmp_path,
+        {
+            "ai_policy": {"default": ["chat"], "purposes": {"summary": ["private"], "memory": ["private"]}},
+            "models": {
+                "default": {"provider": "ollama", "id": "test", "tags": ["chat"], "context_window": 100_000},
+                "author": {"provider": "ollama", "id": "test", "tags": ["chat"], "context_window": 100_000},
+                "external": {"provider": "openai", "id": "test", "context_window": 100_000},
             },
-        ),
-        encoding="utf-8",
+            "agents": {
+                "mind": {
+                    "display_name": "Mind",
+                    "model": "author",
+                    "cheap_model": "external",
+                    "cold_cache": {"enabled": False},
+                    "rooms": ["work"],
+                    "tools": ["memory", "react"],
+                    "listen": {"rooms": ["work"], "model": "external"},
+                },
+                "guest": {"display_name": "Guest", "memory_backend": "none"},
+            },
+            "teams": {
+                "helpers": {
+                    "display_name": "Helpers",
+                    "role": "Help",
+                    "agents": ["mind", "guest"],
+                    "compaction": {"model": "external"},
+                },
+            },
+            "personal_agents": {
+                "pet": {
+                    "agent": {"display_name": "Pet", "model": "external", "memory_backend": "none"},
+                    "users": {"@alice:example.org": {"model": "default"}},
+                },
+            },
+            "rooms": {"work": {}},
+            "defaults": {"automations": [{"name": "dreaming", "model": "external"}]},
+            "memory": {"backend": "file", "search": {"mode": "keyword"}, "auto_flush": {"enabled": True}},
+        },
     )
-    result = CliRunner().invoke(app, ["config", "ai-policy", "-p", str(path), "--strict", "--json"])
-    assert result.exit_code == 1, result.output
-    entries = {entry["site"]: entry for entry in json.loads(result.stdout)["entries"]}
+    entries = _primary_by_site(_strict_report(path, exit_code=1))
     assert {site for site, entry in entries.items() if entry["verdict"] == "BLOCK"} == {
         "defaults.thread_summary_model",
         "topic_generator",
@@ -772,17 +789,14 @@ def test_strict_audits_the_implicit_thread_responder_judgment(
     model: str | None,
 ) -> None:
     """Only shared rooms judge responses, using their room override instead of the router default where present."""
-    path = _audit_config_path(tmp_path, primary_blocked=False)
-    source = yaml.safe_load(path.read_text(encoding="utf-8"))
+    source = _audit_source()
     source["ai_policy"]["purposes"] = {"judgment": []}
     source["agents"]["mind"]["rooms"] = [first_room]
     source["agents"]["buddy"] = {"display_name": "Buddy", "rooms": [second_room]}
     source["room_models"] = {override: "backup"}
-    path.write_text(yaml.safe_dump(source), encoding="utf-8")
+    path = _write_config(tmp_path, source)
 
-    result = CliRunner().invoke(app, ["config", "ai-policy", "-p", str(path), "--strict", "--json"])
-    assert result.exit_code == int(model is not None), result.output
-    primary = {row["site"]: row for row in json.loads(result.stdout)["entries"] if row["fallback_of"] is None}
+    primary = _primary_by_site(_strict_report(path, exit_code=int(model is not None)))
     assert primary["router.model"]["verdict"] == "ALLOW"
     blocked = {(site, row["purpose"], row["destination"]) for site, row in primary.items() if row["verdict"] == "BLOCK"}
     site = f"room_models.{override}.judgment" if model == "backup" else "router.judgment"
@@ -807,32 +821,27 @@ def test_strict_skill_review_can_inherit_its_rooms_model(
     review_model: str | None,
 ) -> None:
     """A chat-allowed room override still needs memory trust unless review pins its own model."""
-    path = tmp_path / "config.yaml"
-    path.write_text(
-        yaml.safe_dump(
-            {
-                "ai_policy": {"default": ["local", "cloud"], "purposes": {"memory": ["local"]}},
-                "models": {
-                    "default": {"provider": "ollama", "id": "chat", "tags": ["local"]},
-                    "cloud": {"provider": "openai", "id": "chat", "tags": ["cloud"]},
-                },
-                "agents": {
-                    "mind": {
-                        "display_name": "Mind",
-                        "rooms": [room],
-                        "skill_learning": {"enabled": True, "model": review_model},
-                    },
-                    "solo": {"display_name": "Solo", "skill_learning": {"enabled": True}},
-                },
-                "room_models": {override: "cloud", unrelated: "cloud"},
-                "memory": "none",
+    path = _write_config(
+        tmp_path,
+        {
+            "ai_policy": {"default": ["local", "cloud"], "purposes": {"memory": ["local"]}},
+            "models": {
+                "default": {"provider": "ollama", "id": "chat", "tags": ["local"]},
+                "cloud": {"provider": "openai", "id": "chat", "tags": ["cloud"]},
             },
-        ),
-        encoding="utf-8",
+            "agents": {
+                "mind": {
+                    "display_name": "Mind",
+                    "rooms": [room],
+                    "skill_learning": {"enabled": True, "model": review_model},
+                },
+                "solo": {"display_name": "Solo", "skill_learning": {"enabled": True}},
+            },
+            "room_models": {override: "cloud", unrelated: "cloud"},
+            "memory": "none",
+        },
     )
-    result = CliRunner().invoke(app, ["config", "ai-policy", "-p", str(path), "--strict", "--blocked-only", "--json"])
-    assert result.exit_code == int(review_model is None), result.output
-    blocked = json.loads(result.stdout)["entries"]
+    blocked = _strict_report(path, exit_code=int(review_model is None), blocked_only=True)["entries"]
     expected = (
         {(f"agents.mind.skill_learning.room_models.{override}", "memory", "models.cloud")}
         if review_model is None
@@ -856,8 +865,7 @@ def test_strict_skill_review_can_inherit_cheap_or_budget_model(
     blocked: set[str],
 ) -> None:
     """A captured response can use either substitute, even when the agent's primary model is memory-allowed."""
-    path = _audit_config_path(tmp_path, primary_blocked=False)
-    source = yaml.safe_load(path.read_text(encoding="utf-8"))
+    source = _audit_source()
     source["ai_policy"] = {"default": "any", "purposes": {"memory": ["local"]}}
     source["models"]["default"]["context_window"] = 100_000
     source["models"]["budget"] = {"provider": "ollama", "id": "budget"}
@@ -867,11 +875,10 @@ def test_strict_skill_review_can_inherit_cheap_or_budget_model(
         cold_cache={"enabled": cold_cache},
         skill_learning={"enabled": True, "model": review_model},
     )
-    path.write_text(yaml.safe_dump(source), encoding="utf-8")
+    path = _write_config(tmp_path, source)
 
-    result = CliRunner().invoke(app, ["config", "ai-policy", "-p", str(path), "--strict", "--json"])
-    assert result.exit_code == int(bool(blocked)), result.output
-    assert {row["site"] for row in json.loads(result.stdout)["entries"] if row["verdict"] == "BLOCK"} == {
+    entries = _strict_report(path, exit_code=int(bool(blocked)))["entries"]
+    assert {row["site"] for row in entries if row["verdict"] == "BLOCK"} == {
         f"agents.mind.skill_learning.{site}" for site in blocked
     }
 
@@ -887,19 +894,17 @@ def test_strict_memory_respects_effective_backend_and_private_knowledge(
     blocked: set[str],
 ) -> None:
     """Private semantic knowledge embeds even with memory off; only active Mem0 backends run its extractor."""
-    path = _audit_config_path(tmp_path, primary_blocked=False)
-    source = yaml.safe_load(path.read_text(encoding="utf-8"))
+    source = _audit_source()
     source["memory"] = {"backend": "mem0"}
     source["agents"]["mind"].update(
         memory_backend=backend,
         private={"per": "user", "knowledge": {"path": "notes", "enabled": private_knowledge}},
     )
-    path.write_text(yaml.safe_dump(source), encoding="utf-8")
+    path = _write_config(tmp_path, source)
 
     assert embedder_in_use(Config.model_validate(source)) is ("memory.embedder" in blocked)
-    result = CliRunner().invoke(app, ["config", "ai-policy", "-p", str(path), "--strict", "--json"])
-    assert result.exit_code == int(bool(blocked)), result.output
-    assert {row["site"] for row in json.loads(result.stdout)["entries"] if row["verdict"] == "BLOCK"} == blocked
+    entries = _strict_report(path, exit_code=int(bool(blocked)))["entries"]
+    assert {row["site"] for row in entries if row["verdict"] == "BLOCK"} == blocked
 
 
 @pytest.mark.parametrize("has_plugin", [False, True])
@@ -926,27 +931,20 @@ def test_strict_only_counts_judgments_used_by_persisted_active_triage(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A catalog-only judgment grants tag inventory, but a real active rule makes it a strict audit site."""
-    path = tmp_path / "config.yaml"
     paths = test_runtime_paths(tmp_path)
     assert paths.control_state_root is not None
     monkeypatch.setenv("MINDROOM_CONTROL_STATE_PATH", str(paths.control_state_root))
-    path.write_text(
-        yaml.safe_dump(
-            {
-                "ai_policy": {"default": ["local", "external"], "purposes": {"judgment": []}},
-                "models": {"default": {"provider": "ollama", "id": "test", "tags": ["local"]}},
-                "agents": {"mind": {"display_name": "Mind"}},
-                "judgments": {"cheap": {"provider": "typesafe", "tags": ["external"]}},
-                "memory": "none",
-            },
-        ),
-        encoding="utf-8",
+    path = _write_config(
+        tmp_path,
+        {
+            "ai_policy": {"default": ["local", "external"], "purposes": {"judgment": []}},
+            "models": {"default": {"provider": "ollama", "id": "test", "tags": ["local"]}},
+            "agents": {"mind": {"display_name": "Mind"}},
+            "judgments": {"cheap": {"provider": "typesafe", "tags": ["external"]}},
+            "memory": "none",
+        },
     )
-    args = ["config", "ai-policy", "-p", str(path), "--strict", "--json"]
-    runner = CliRunner()
-    before = runner.invoke(app, args)
-    assert before.exit_code == 0, before.output
-    before_report = json.loads(before.stdout)
+    before_report = _strict_report(path)
     assert "external" in before_report["by_tag"]
     assert not any("matching no configured destination" in text for _, text in before_report["findings"])
     assert not paths.control_state_root.exists()
@@ -963,9 +961,7 @@ def test_strict_only_counts_judgments_used_by_persisted_active_triage(
         triage=TriageSpec(instructions="Check the condition", judgment="cheap"),
     )
     store.create_trigger(rule)
-    after = runner.invoke(app, args)
-    assert after.exit_code == 1, after.output
-    blocked = [e for e in json.loads(after.stdout)["entries"] if e["verdict"] == "BLOCK"]
+    blocked = [e for e in _strict_report(path, exit_code=1)["entries"] if e["verdict"] == "BLOCK"]
     assert [(e["site"], e["purpose"], e["provider"]) for e in blocked] == [
         ("reactive_triggers.watch.triage", "judgment", "typesafe"),
     ]

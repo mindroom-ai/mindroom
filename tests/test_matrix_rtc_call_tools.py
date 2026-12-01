@@ -845,14 +845,8 @@ async def test_each_transcript_of_a_call_runs_its_tools_under_a_turn_id_of_its_o
 async def test_realtime_tools_do_not_need_chat_but_responder_turns_do(tmp_path: Path) -> None:
     """A speech-only deployment can use realtime tools, but a delegated chat turn is still refused."""
     runtime_paths = test_runtime_paths(tmp_path)
-    config = bind_runtime_paths(
-        Config(
-            agents={AGENT: AgentConfig(display_name="Helper", instructions=["Help the person on the call."])},
-            models={"default": ModelConfig(provider="ollama", id="test")},
-            ai_policy=AIPolicyConfig(default="any", purposes={"chat": []}),
-        ),
-        runtime_paths,
-    )
+    config = _ollama_config(runtime_paths, instructions=["Help the person on the call."])
+    config.ai_policy = AIPolicyConfig(default="any", purposes={"chat": []})
     build = partial(
         build_call_tools,
         agent_name=AGENT,

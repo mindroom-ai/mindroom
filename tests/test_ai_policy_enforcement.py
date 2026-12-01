@@ -18,7 +18,7 @@ import mindroom.knowledge.rerank as rerank_module
 import mindroom.memory.config as memory_module
 import mindroom.providers.claude_code.builder as claude_builder
 import mindroom.providers.github_copilot.builder as copilot_builder
-from mindroom.ai_policy import AIPolicyError, reset_reported_blocks
+from mindroom.ai_policy import AIPolicyError
 from mindroom.avatar_generation import _generate_missing_avatars
 from mindroom.budgets.monitor import budget_model
 from mindroom.call_transcripts.transcriber import SpeechTranscriber
@@ -57,8 +57,10 @@ from mindroom.reactive_triggers.triage import TriageOutcome, evaluate_triage
 from mindroom.token_counting import families
 from mindroom.tool_system import dependencies, metadata, tool_hooks
 from mindroom.tool_system.agent_tools import resolve_agent_tools
+from mindroom.tool_system.invocation import ToolCall, ToolCallContext
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.tool_function import ToolFunction
 from mindroom.voice import handler as voice_handler
 from tests.agent_tool_helpers import call_entrypoint, toolkit_offers
 from tests.authorization_helpers import make_test_tool_runtime_context
@@ -66,23 +68,16 @@ from tests.conftest import bind_runtime_paths, test_runtime_paths
 from tests.contacts.test_turns import CONTACT_ROOM, DAVE, DAVE_PERSON, _bot, _contact, _record
 from tests.contacts.test_turns import _setup as _setup_contacts
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
+from tests.providers.bare_adapter import drain
 from tests.test_turns_focused import _build_harness, _entity_user_id, _room_with_members
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable
     from pathlib import Path
 
     from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
-    from mindroom.llm.provider import ModelProvider, StreamEvent
-
-
-@pytest.fixture(autouse=True)
-def _reset_policy_reports() -> Iterator[None]:
-    """Isolate the process-wide log dedupe cache for each test."""
-    reset_reported_blocks()
-    yield
-    reset_reported_blocks()
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 
 @pytest.fixture
@@ -124,10 +119,6 @@ def runtime_paths(tmp_path: Path) -> RuntimePaths:
         paths,
         process_env={**paths.process_env, "OPENAI_API_KEY": "test-openai-key", "TYPESAFE_API_KEY": "test-typesafe-key"},
     )
-
-
-async def _stream(provider: ModelProvider, request: ModelRequest) -> list[StreamEvent]:
-    return [event async for event in provider.stream(request)]
 
 
 @pytest.mark.parametrize(
@@ -203,7 +194,7 @@ async def test_outage_skips_blocked_fallback_before_build(
         return {"default": failed, "allowed": permitted}[model.id]
 
     monkeypatch.setattr(registry, "_build_adapter", build)
-    events = await _stream(
+    events = await drain(
         registry.build_model_provider(config, runtime_paths),
         ModelRequest(messages=(Message(role="user", content="test"),)),
     )
@@ -498,7 +489,7 @@ async def test_voice_policy_notice_retries_without_preparing_audio(
     monkeypatch.setattr(harness.gateway, "send_text", send)
     monkeypatch.setattr(harness.gate, "_on_undelivered_source", retry)
     monkeypatch.setattr(harness.gate, "_on_intentionally_ignored_sources", settle)
-    monkeypatch.setattr(harness.runtime.orchestrator, "event_journal_store", lambda: harness.journal_store)
+    harness.runtime.orchestrator.journal_store = harness.journal_store
     monkeypatch.setattr(voice_handler, "_download_audio", download)
 
     for attempt in range(3):
@@ -621,9 +612,27 @@ def test_call_backend_gates_every_component_before_any_credential_lookup(
     policy = AIPolicyConfig(default=["local"])
     assert call_backends.resolve_voice_backend(profile, runtime_paths, ai_policy=policy, **kwargs) is None
     lookup.assert_not_called()
-    assert call_backends.resolve_voice_backend(profile, runtime_paths, **kwargs) is not None
+    assert call_backends.resolve_voice_backend(profile, runtime_paths, ai_policy=None, **kwargs) is not None
     lookup.assert_called()
     assert forbid_outbound_network == []
+
+
+def _retained_tool_context(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    config_provider: Callable[[], Config] | None = None,
+) -> ToolRuntimeContext:
+    return make_test_tool_runtime_context(
+        agent_name="agent",
+        target=MessageTarget.resolve("!room:localhost", None, "$event"),
+        requester_id="@user:localhost",
+        client=Mock(),
+        config=config,
+        config_provider=config_provider,
+        runtime_paths=runtime_paths,
+        conversation_reader=Mock(),
+        relations=Mock(),
+    )
 
 
 @pytest.mark.asyncio
@@ -650,32 +659,27 @@ async def test_ai_tools_hide_before_construction_and_recheck_retained_calls(
         metadata.get_tool_by_name("openai", runtime_paths, tools=tools, runtime_config=config, worker_target=None)
     install.assert_not_called()
     active = [config]
-    context = make_test_tool_runtime_context(
-        agent_name="agent",
-        target=MessageTarget.resolve("!room:localhost", None, "$event"),
-        requester_id="@user:localhost",
-        client=Mock(),
-        config=config,
-        config_provider=lambda: active[0],
-        runtime_paths=runtime_paths,
-        conversation_reader=Mock(),
-        relations=Mock(),
-    )
+    context = _retained_tool_context(config, runtime_paths, lambda: active[0])
     retained = AsyncMock(return_value="sent")
-    kwargs = {
-        "registered_toolkit": "matrix_voice_message",
-        "detached_hooks": HookBindings(),
-        "config": config,
-        "runtime_paths": runtime_paths,
-        "origin": None,
-        "approval_gate": None,
-    }
+    function = ToolFunction(
+        name="matrix_voice_message",
+        registered_toolkit="matrix_voice_message",
+        description=None,
+        parameters={},
+        entrypoint=retained,
+    )
+    call = ToolCall(
+        function=function,
+        arguments={},
+        context=ToolCallContext(run_id="run", session_id="session", user_id=None),
+    )
+    middleware = tool_hooks.build_tool_hook_middleware(HookBindings(), config, runtime_paths)
     with tool_runtime_context(context):
-        assert await tool_hooks._execute_bridge("matrix_voice_message", retained, {}, **kwargs) == "sent"
+        assert await middleware(call, retained) == "sent"
         active[0] = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
         with pytest.raises(AIPolicyError, match="matrix_voice_message"):
-            await tool_hooks._execute_bridge("matrix_voice_message", retained, {}, **kwargs)
-    retained.assert_awaited_once()
+            await middleware(call, retained)
+    retained.assert_awaited_once_with({})
     assert forbid_outbound_network == []
 
 
@@ -709,34 +713,23 @@ async def test_ai_tool_retag_cannot_authorize_a_retained_endpoint(
         worker_target=None,
         runs_in_worker=False,
     )
-    retained = toolkit_offers(toolkit, name)
+    retained = replace(toolkit_offers(toolkit, name), registered_toolkit=name)
     live = voice_tool_config("http://127.0.0.1:8000", "local")
-    context = make_test_tool_runtime_context(
-        agent_name="agent",
-        target=MessageTarget.resolve("!room:localhost", None, "$event"),
-        requester_id="@user:localhost",
-        client=Mock(),
-        config=live,
-        runtime_paths=runtime_paths,
-        conversation_reader=Mock(),
-        relations=Mock(),
+    context = _retained_tool_context(live, runtime_paths)
+    call = ToolCall(
+        function=retained,
+        arguments={"text": "Private words", "thread_id": "room"},
+        context=ToolCallContext(run_id="run", session_id="session", user_id=None),
     )
+    middleware = tool_hooks.build_tool_hook_middleware(HookBindings(), config, runtime_paths)
 
-    async def call_retained(**arguments: str) -> object:
+    async def call_retained(arguments: dict[str, str]) -> object:
         return await call_entrypoint(retained, **arguments)
 
+    retained_entrypoint = AsyncMock(wraps=call_retained)
     with tool_runtime_context(context), pytest.raises(AIPolicyError, match=name) as blocked:
-        await tool_hooks._execute_bridge(
-            name,
-            call_retained,
-            {"text": "Private words", "thread_id": "room"},
-            registered_toolkit=name,
-            detached_hooks=HookBindings(),
-            config=config,
-            runtime_paths=runtime_paths,
-            origin=None,
-            approval_gate=None,
-        )
+        await middleware(call, retained_entrypoint)
+    retained_entrypoint.assert_not_awaited()
     assert blocked.value.destination_tags == (("cloud",) if originally_tagged else ())
     assert forbid_outbound_network == []
 
