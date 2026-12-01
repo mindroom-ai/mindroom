@@ -65,9 +65,12 @@ from mindroom.event_journal import (
     EventKind,
     InboundEvent,
     MatrixDelivery,
+    UnreadableMatrixDelivery,
     delivery_transaction_id,
 )
 from mindroom.event_journal.approval_cards import terminal_content
+from mindroom.event_journal.approval_signals import DecidedCard
+from mindroom.event_journal.matrix_delivery import RecoveryOutcome
 from mindroom.matrix.large_messages import (
     _MATRIX_EVENT_HARD_LIMIT,
     _calculate_delivery_event_size,
@@ -236,10 +239,10 @@ _TURN_OWNER: contextvars.ContextVar[object | None] = contextvars.ContextVar("tes
 @pytest.mark.asyncio
 async def test_deadline_sweep_started_by_a_turn_does_not_inherit_the_turn_context(tmp_path: Path) -> None:
     """A turn can request an approval before startup recovery starts the sweep, which never ends."""
-    manager = approval_manager_for_test(test_runtime_paths(tmp_path))
+    manager = approval_manager_for_test(test_runtime_paths(tmp_path), cards=MagicMock())
     token = _TURN_OWNER.set(object())
     try:
-        manager._ensure_deadline_sweep()
+        manager.ensure_deadline_sweep()
     finally:
         _TURN_OWNER.reset(token)
 
@@ -248,6 +251,75 @@ async def test_deadline_sweep_started_by_a_turn_does_not_inherit_the_turn_contex
         assert _TURN_OWNER not in manager._deadline_task.get_context()
     finally:
         await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_deadline_sweep_starts_once_and_live_actions_do_not_wake_it(tmp_path: Path) -> None:
+    """Subscribing is synchronous, but the sweep waits a full interval even after live actions."""
+    cards = MagicMock()
+    cards.approvals.approval_card = AsyncMock(return_value=card_view(decided=True))
+    manager = approval_manager_for_test(test_runtime_paths(tmp_path), cards=cards)
+    worker = MagicMock(flush=AsyncMock())
+    follow = cards.approvals.signals.follow_decided_cards
+    try:
+        with (
+            patch.object(manager, "recover_cards_on_startup", new_callable=AsyncMock) as recover,
+            patch.object(manager, "_worker", return_value=worker),
+        ):
+            manager.ensure_deadline_sweep()
+            task = manager._deadline_task
+            assert task is not None
+            follow.assert_called_once_with(manager._card_decided)
+            await asyncio.sleep(0)
+
+            manager.ensure_deadline_sweep()
+            await manager._publish_reserved_cards(["approval-card-1"])
+            result = await handle_card_response_for_test(
+                manager,
+                room_id="!room:localhost",
+                card_event_id="$approval",
+                status="denied",
+                sender_id="@approver:localhost",
+                authorize_responder=lambda _name: True,
+            )
+            await asyncio.sleep(0)
+
+            assert result.consumed
+            assert manager._deadline_task is task
+            follow.assert_called_once()
+            recover.assert_not_awaited()
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_deadline_sweep_cannot_restart_during_or_after_shutdown(tmp_path: Path) -> None:
+    """Even an already queued decision callback cannot start a flush after shutdown begins."""
+    cards = MagicMock()
+    follow = cards.approvals.signals.follow_decided_cards
+    manager = approval_manager_for_test(test_runtime_paths(tmp_path), cards=cards)
+    manager.ensure_deadline_sweep()
+    (decided,) = follow.call_args.args
+    card = MagicMock(
+        spec=DecidedCard,
+        delivery_id="approval-card-1",
+        card_event_id="$approval",
+        room_id="!room:localhost",
+    )
+
+    async def close() -> None:
+        follow.return_value.assert_called_once()
+        decided(card)
+        assert not manager._decided_flushes
+
+    manager.recovery = MagicMock(close=close)
+    await manager.shutdown()
+    manager.ensure_deadline_sweep()
+    decided(card)
+
+    assert manager._deadline_task is None
+    assert not manager._decided_flushes
+    follow.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -441,6 +513,7 @@ async def test_startup_recovery_runs_without_the_owner_account() -> None:
     await recovery.mark_startup_runtime_support_ready()
 
     manager.recover_cards_on_startup.assert_awaited_once()
+    manager.ensure_deadline_sweep.assert_called_once()
 
 
 def test_human_gate_has_no_router_denial(tmp_path: Path) -> None:
@@ -750,10 +823,42 @@ async def test_startup_recovery_settles_only_due_cards(tmp_path: Path) -> None:
         assert sweep.scanned == 2
         assert sweep.discarded == 1
         assert sweep.failed == 0
+        assert manager._deadline_task is None
+        cards.approvals.signals.follow_decided_cards.assert_not_called()
         expire.assert_awaited_once()
         assert expire.await_args.args[0].delivery_id == "recoverable-card"
     finally:
         await manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outbox_owed", [True, False], ids=["unacknowledged", "acknowledged"])
+async def test_startup_counts_an_unsettled_card_once(tmp_path: Path, outbox_owed: bool) -> None:
+    """A due card failed to settle, whether or not its final edit still owes delivery."""
+    card = card_view(decided=True)
+    stage = DeliveryStage.FINAL
+    row = UnreadableMatrixDelivery(card.delivery_id, stage, card.room_id, card.created_at_ns, "invalid payload")
+    cards = MagicMock(unacknowledged_matrix_deliveries=AsyncMock(side_effect=[(row,), ()] if outbox_owed else [()]))
+    cards.approvals.maintain_automatic_approvals = AsyncMock(return_value=())
+    cards.approvals.pending_approval_room_ids = AsyncMock(return_value=(card.room_id,))
+    cards.approvals.pending_approval_cards = AsyncMock(return_value=(card,))
+    cards.approvals.retire_approval_card = AsyncMock(return_value=False)
+    worker = MagicMock(
+        recover=AsyncMock(return_value=RecoveryOutcome(recovered=0, failed=0)),
+        flush=AsyncMock(return_value="$terminal-edit", side_effect=ValueError(row.error) if outbox_owed else None),
+    )
+    manager = approval_manager_for_test(test_runtime_paths(tmp_path), cards=cards)
+
+    with patch.object(manager, "_worker", return_value=worker):
+        sweep = await manager.recover_cards_on_startup()
+
+    assert (sweep.scanned, sweep.discarded, sweep.failed) == (1, 0, 1)
+    worker.flush.assert_awaited_once_with(delivery_id=card.delivery_id, stage=stage)
+    event_type = "io.mindroom.tool_approval"
+    reads = [call(event_type=event_type, after=None)]
+    if outbox_owed:
+        reads.append(call(event_type=event_type, after=(row.created_at_ns, row.delivery_id, stage.value)))
+    assert cards.unacknowledged_matrix_deliveries.await_args_list == reads
 
 
 @pytest.mark.asyncio
@@ -792,18 +897,14 @@ async def test_startup_recovery_drops_a_transport_failure_settled_by_the_same_pa
     """A successful immediate retry must not report delivery debt that is gone."""
     delivery_id = "approval-card-1"
     cards = MagicMock()
+    cards.unacknowledged_matrix_deliveries = AsyncMock(return_value=())
     cards.approvals.maintain_automatic_approvals = AsyncMock(return_value=())
     cards.approvals.pending_approval_room_ids = AsyncMock(return_value=("!room:localhost",))
     cards.approvals.pending_approval_cards = AsyncMock(
         return_value=(card_view(delivery_id=delivery_id, decided=True),),
     )
-    worker = MagicMock()
-    worker.recover = AsyncMock(
-        return_value=MagicMock(
-            failed=1,
-            failed_deliveries=frozenset({(delivery_id, DeliveryStage.FINAL)}),
-        ),
-    )
+    outcome = RecoveryOutcome(recovered=0, failed=1, failed_deliveries=frozenset({(delivery_id, DeliveryStage.FINAL)}))
+    worker = MagicMock(recover=AsyncMock(return_value=outcome))
     manager = approval_manager_for_test(
         test_runtime_paths(tmp_path),
         cards=cards,
