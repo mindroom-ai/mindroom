@@ -35,7 +35,7 @@ from mindroom.media_inputs import MediaInputs
 from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
 from mindroom.providers.openai.build import accepted_extra_kwargs, build_provider
 from mindroom.providers.openai.chat import ChatAdapter
-from mindroom.providers.openai.chat_wire import ChatStream, chat_request_kwargs
+from mindroom.providers.openai.chat_wire import ChatStream, chat_request_kwargs, sdk_call_kwargs
 from mindroom.providers.openai.codex_auth import CODEX_BASE_URL
 from mindroom.providers.openai.media import chat_file_part, responses_file_part
 from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY
@@ -1270,7 +1270,14 @@ async def test_a_reply_stored_without_a_conversation_digest_replays_once(
     assert (sent[1]["previous_response_id"], sent[1]["input"]) == ("resp_1", [{"role": "user", "content": "Thanks."}])
 
 
-@pytest.mark.parametrize("storage", [{"store": False}, {"request_params": {"store": False}}])
+@pytest.mark.parametrize(
+    "storage",
+    [
+        {"store": False},
+        {"request_params": {"store": False}},
+        {"request_params": {"store": True, "extra_body": {"store": False}}},
+    ],
+)
 def test_disabled_storage_replays_explicitly_with_encrypted_reasoning(tmp_path: Path, storage: dict[str, Any]) -> None:
     """A stateless request never continues a stored response and asks for the reasoning it must replay."""
     adapter = responses_adapter(tmp_path, model_id="reasoning-alias", reasoning_effort="high", **storage)
@@ -1308,12 +1315,39 @@ def test_portable_replay_drops_an_authored_continuation(tmp_path: Path, authored
     assert "previous_response_id" not in json.dumps(request)
 
 
+def test_clearing_the_response_id_only_invalidates_a_chained_prefix(tmp_path: Path) -> None:
+    """A null continuation leaves a full replay intact, but detaches a suffix from its provider-side prefix."""
+    adapter = responses_adapter(tmp_path, request_params={"previous_response_id": None})
+    before = [Message(role="user", content="First question.")]
+    answer = Message(role="assistant", content="First answer.", provider_data=_stored_response("resp_1", before))
+    messages = [*before, answer, Message(role="user", content="Follow up.")]
+    body = _request(adapter, messages)
+    assert body["previous_response_id"] is None
+    assert body["input"] == [{"role": "user", "content": "Follow up."}]
+    assert adapter.context_key(ModelRequest(messages=before)) is not None
+    assert adapter.context_key(ModelRequest(messages=messages)) is None
+
+
 @pytest.mark.parametrize("key", ["context_management", "store", "previous_response_id", "background"])
 def test_an_authored_replay_policy_turns_native_compaction_off(tmp_path: Path, key: str) -> None:
     """A raw SDK override must not contradict automatic compaction's replay policy."""
     adapter = responses_adapter(tmp_path, request_params={"extra_body": {key: None}})
 
     assert adapter.native_compaction_settings(threshold=1024, history_generation="", allow_authored=False) is None
+
+
+def test_responses_context_identifies_the_replay_route_not_the_trigger_threshold(tmp_path: Path) -> None:
+    """The replay route, breakpoint, and encrypted replay change the prefix; the future trigger does not."""
+    adapter = responses_adapter(tmp_path, model_id="gpt-6.2-sol")
+    native = adapter.native_compaction_settings(threshold=1024, history_generation="one", allow_authored=False)
+    assert native is not None
+    request = ModelRequest(messages=_messages("Monday"), native_compaction=native)
+    key = adapter.context_key(request)
+    assert key == adapter.context_key(replace(request, native_compaction=replace(native, threshold=2048)))
+    assert key == adapter.context_key(replace(request, portable_replay=True, compact_on_demand=True))
+    assert key != adapter.context_key(replace(request, native_compaction=replace(native, route="other")))
+    assert key != adapter.context_key(replace(request, overrides=RequestOverrides(prompt_cache=False)))
+    assert key != adapter.context_key(replace(request, strip_encrypted_replay=True))
 
 
 @pytest.mark.parametrize(
@@ -1796,6 +1830,7 @@ _CHAT_BODY_VALUES: dict[str, Any] = {
     "repetition_penalty": 1.1,
     "top_k": 5,
     "prompt_cache_retention": "24h",
+    "prompt_cache_options": {"ttl": "30m"},
 }
 # Request settings that are SDK options, a body to merge, or the request's own output format, not body fields.
 _CHAT_NON_BODY_FIELDS = frozenset({"extra_headers", "extra_query", "extra_body", "response_format"})
@@ -1965,3 +2000,9 @@ def test_native_tool_search_gating(
 ) -> None:
     """The OpenAI API and Codex qualify from GPT-5.4 on; compatible OpenAI endpoints do not opt into Responses search."""
     assert openai_native_tool_search_supported(route, model_id, base_url=base_url) is expected
+
+
+def test_invalid_extra_body_cannot_silently_drop_routing_options() -> None:
+    """Reject a list instead of sending an unpinned request to a gateway."""
+    with pytest.raises(TypeError, match="not a mapping"):
+        sdk_call_kwargs({"extra_body": [{"provider": {"only": ["upstream"]}}]}, "chat")

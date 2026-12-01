@@ -491,6 +491,11 @@ class ModelProvider(Protocol):
         """The route's JSON-safe, non-secret settings, which the request log records."""
         ...
 
+    @property
+    def cache_route_key(self) -> str:
+        """The v2 fingerprint of the configured cache route, without per-dispatch headers."""
+        ...
+
     def request_tokens(self, request: ModelRequest, *, start: int = 0) -> int:
         """Estimate what ``request`` gives the route's model, rendered as the route sends it, never over the network.
 
@@ -500,11 +505,11 @@ class ModelProvider(Protocol):
         """
         ...
 
-    def context_key(self, request: ModelRequest) -> str:
+    def context_key(self, request: ModelRequest) -> str | None:
         """Identify what ``request`` gives the route's model besides its messages, as the route renders it.
 
         Two requests with one key and the same messages give the model the same context, so a size the provider
-        reported for one describes the other.
+        reported for one describes the other. None means the route cannot fingerprint the context.
         """
         ...
 

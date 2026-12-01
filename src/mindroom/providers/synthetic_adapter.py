@@ -15,12 +15,13 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from mindroom.llm.messages import stored_tool_call
 from mindroom.llm.provider import Capabilities, ModelIdentity, TextDelta, ToolCallReady
+from mindroom.llm.request_identity import plain_context_key, v2_digest
 from mindroom.providers.assistant_turn import TurnTimer, finished_turn
 from mindroom.providers.extra_kwargs import SECRET, settings_from_extra_kwargs, settings_params
 from mindroom.providers.identity import model_identity
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.token_counting.families import counter_for_model
-from mindroom.token_counting.requests import plain_request_parts, route_context_key, route_request_tokens
+from mindroom.token_counting.requests import plain_request_parts, route_request_tokens
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
@@ -122,9 +123,26 @@ class SyntheticProvider:
         """Estimate ``request`` as a route that sends messages by role renders it; this model reads none of it."""
         return route_request_tokens(self.token_counter, request, start, plain_request_parts)
 
+    @property
+    def cache_route_key(self) -> str:
+        """Identify the synthetic route and its generation settings, ignoring unused credentials."""
+        identity, settings = self.identity, self.settings
+        return v2_digest(
+            (
+                identity.id,
+                identity.provider,
+                identity.endpoint,
+                settings.seed,
+                settings.min_response_chars,
+                settings.max_response_chars,
+                settings.tool_call_probability,
+            ),
+        )
+
     def context_key(self, request: ModelRequest) -> str:
-        """Identify the tool definitions of ``request``."""
-        return route_context_key(self.identity, self.token_counter, request, plain_request_parts)
+        """Identify the tool definitions and selection policy of ``request``."""
+        flags = (request.tool_choice, request.overrides.prompt_cache)
+        return plain_context_key(self.cache_route_key, request, flags=flags)
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Stream the planned text at the configured rate, then the shell call if this turn makes one.

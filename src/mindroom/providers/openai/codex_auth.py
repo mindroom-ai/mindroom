@@ -20,6 +20,7 @@ __all__ = [
     "CodexAuthError",
     "CodexLoginStatus",
     "borrow_codex_key",
+    "codex_account_id",
     "codex_installation_metadata",
     "codex_login_status",
     "codex_session_headers",
@@ -47,25 +48,36 @@ class CodexLoginStatus:
 
 def codex_login_status(*, codex_home: str | Path | None) -> CodexLoginStatus:
     """Return whether ``auth.json`` holds a usable or refreshable ChatGPT login, without refreshing or writing."""
-    auth_path = _codex_home_path(codex_home=codex_home) / "auth.json"
-    if not auth_path.is_file():
-        return CodexLoginStatus(signed_in=False)
-    try:
-        with auth_path.open(encoding="utf-8") as auth_file:
-            auth = json.load(auth_file)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return CodexLoginStatus(signed_in=False)
-    if not isinstance(auth, dict) or auth.get("auth_mode") != "chatgpt":
-        return CodexLoginStatus(signed_in=False)
-    tokens = auth.get("tokens")
-    access_token = tokens.get("access_token") if isinstance(tokens, dict) else None
-    if not isinstance(tokens, dict) or not isinstance(access_token, str) or not access_token.strip():
+    tokens = _chatgpt_tokens(codex_home=codex_home)
+    if tokens is None or not isinstance(access_token := tokens.get("access_token"), str) or not access_token.strip():
         return CodexLoginStatus(signed_in=False)
     refresh_token = tokens.get("refresh_token")
     has_refresh = isinstance(refresh_token, str) and bool(refresh_token.strip())
     if _usable_access_token(tokens) is None and not has_refresh:
         return CodexLoginStatus(signed_in=False)
     return CodexLoginStatus(signed_in=True, plan_type=_codex_plan_type(tokens))
+
+
+def codex_account_id(*, codex_home: str | Path | None) -> str | None:
+    """Read the cache-routing account in the local ChatGPT login without locking or refreshing its credentials."""
+    tokens = _chatgpt_tokens(codex_home=codex_home)
+    return _account_id(tokens) if tokens is not None else None
+
+
+def _chatgpt_tokens(*, codex_home: str | Path | None) -> dict[str, Any] | None:
+    """Read the optional ChatGPT login shared by the static routing and login status probes."""
+    auth_path = _codex_home_path(codex_home=codex_home) / "auth.json"
+    try:
+        if not auth_path.is_file():
+            return None
+        with auth_path.open(encoding="utf-8") as auth_file:
+            auth = json.load(auth_file)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(auth, dict) or auth.get("auth_mode") != "chatgpt":
+        return None
+    tokens = auth.get("tokens")
+    return tokens if isinstance(tokens, dict) else None
 
 
 def borrow_codex_key(*, codex_home: str | Path | None) -> tuple[str, str | None]:

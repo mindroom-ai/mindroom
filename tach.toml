@@ -1494,7 +1494,22 @@ depends_on = []
 # A configured model's identity, read from its config; every provider builder and pricing take it from here.
 [[modules]]
 path = "mindroom.providers.prompt_cache_policy"
-depends_on = ["mindroom.llm", "mindroom.providers.names", "mindroom.providers.openai.openrouter_cache"]
+depends_on = [
+    "mindroom.llm",
+    "mindroom.providers.anthropic.settings",
+    "mindroom.providers.names",
+    "mindroom.providers.ollama.settings",
+    "mindroom.providers.openai.openrouter_cache",
+    "mindroom.providers.openai.settings",
+]
+
+[[modules]]
+path = "mindroom.providers.wire_options"
+depends_on = []
+
+[[modules]]
+path = "mindroom.providers.openai.settings"
+depends_on = ["mindroom.providers.extra_kwargs", "mindroom.providers.wire_options"]
 
 [[modules]]
 path = "mindroom.providers.openai.openrouter_cache"
@@ -4923,7 +4938,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.providers.anthropic.settings"
-depends_on = ["mindroom.providers.extra_kwargs"]
+depends_on = ["mindroom.providers.extra_kwargs", "mindroom.providers.wire_options"]
 
 [[modules]]
 path = "mindroom.providers.anthropic.repairs"
@@ -10062,6 +10077,8 @@ depends_on = [
     "mindroom.providers.prompt_cache_key",
     "mindroom.redaction",
     "mindroom.runtime_env_policy",
+    "mindroom.providers.openai.settings",
+    "mindroom.providers.wire_options",
 ]
 
 [[modules]]
@@ -10072,6 +10089,7 @@ depends_on = [
     "mindroom.constants",
     "mindroom.llm",
     "mindroom.model_usage",
+    "mindroom.providers.extra_kwargs",
     "mindroom.providers.names",
     "mindroom.tls_trust",
     "mindroom.tool_system.context_bound_streams",
@@ -12773,6 +12791,7 @@ depends_on = [
     "mindroom.token_counting.families",
     "mindroom.token_counting.requests",
     "mindroom.model_defaults",
+    "mindroom.providers.wire_options",
 ]
 
 [[modules]]
@@ -12792,6 +12811,7 @@ depends_on = [
     "mindroom.providers.ollama.errors",
     "mindroom.providers.ollama.settings",
     "mindroom.providers.tool_policy",
+    "mindroom.providers.wire_options",
     "mindroom.token_counting.families",
     "mindroom.token_counting.requests",
 ]
@@ -12805,7 +12825,7 @@ visibility = ["mindroom.embeddings.ollama_embedder", "mindroom.memory.config", "
 
 [[modules]]
 path = "mindroom.providers.ollama.settings"
-depends_on = ["mindroom.providers.extra_kwargs"]
+depends_on = ["mindroom.providers.extra_kwargs", "mindroom.providers.wire_options"]
 
 # Claude on the user's own subscription, through the Claude Code CLI; the SDK loads when its model is built.
 [[modules]]

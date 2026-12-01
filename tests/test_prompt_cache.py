@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from dataclasses import replace
 from math import inf, nan
-from typing import cast
+from typing import Literal, cast
 
 import pytest
+from pydantic import BaseModel
 
 from mindroom.config.models import ModelConfig
 from mindroom.history.request_size import RequestSizer
@@ -22,12 +23,27 @@ from mindroom.llm.prompt_cache import (
     assess_request_prompt_cache,
     prompt_activity_window,
 )
-from mindroom.llm.provider import ModelRequest, RequestOverrides
-from mindroom.llm.request_identity import cache_routing_digest
+from mindroom.llm.provider import ModelRequest, RequestOverrides, ToolSpec
+from mindroom.llm.request_identity import plain_context_key, v2_digest
 from mindroom.llm.usage import MessageMetrics
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from tests.fakes.scripted_model import ScriptedModel
 from tests.history_helpers import stamp_request_identity
+
+
+class _AnswerSchema(BaseModel):
+    answer: str
+
+
+def test_plain_context_uses_typed_tools_and_schema_with_only_explicit_flags() -> None:
+    """The shared plain renderer fingerprints schemas, not implicit route policy."""
+    tool = ToolSpec(name="sample", description=None, parameters={"type": "object"}, strict=None)
+    request = ModelRequest(messages=(), tools=(tool,))
+    key = plain_context_key("route", request)
+    assert plain_context_key("route", replace(request, tool_choice="none")) == key
+    assert plain_context_key("route", request, flags=("none",)) != key
+    assert plain_context_key("route", replace(request, tools=(replace(tool, strict=True),))) != key
+    assert plain_context_key("route", replace(request, output_schema=_AnswerSchema)) != key
 
 
 @pytest.mark.parametrize("nominal", [0.0, -1.0, nan, inf])
@@ -147,13 +163,30 @@ def test_cold_safety_scan_uses_the_newest_timestamp_on_matching_routing() -> Non
     model, original = _cache_request()
     old = original.messages[-1]
     recent = replace(old, created_at=1300, meta=replace(old.meta, request_identity=None, attempt_rewritten=True))
-    routing = cache_routing_digest({"prompt_cache_key": "other"})
+    routing = v2_digest("other route")
     different_key = replace(recent, created_at=1400, meta=replace(recent.meta, cache_routing=routing))
     request = replace(original, messages=(*original.messages, recent, old, different_key))
     assert assess_request_prompt_cache(model, request, now=1450).reason == "prefix_unverified"
     assert assess_request_prompt_cache(model, request, now=1660).reason == "idle_expired"
     assert assess_request_prompt_cache(model, request, now=1450, boundary=4).reason == "routing_mismatch"
     assert assess_request_prompt_cache(model, request, now=1200).reason == "clock_skew"
+
+
+@pytest.mark.parametrize("policy", [EXTENDED_PROMPT_CACHE, FIXED_24H_PROMPT_CACHE])
+def test_legacy_stamps_never_prove_warmth_or_early_expiry(policy: PromptCachePolicy) -> None:
+    """Unversioned stamps protect valuable prefixes until the cold TTL, without proving a hit."""
+    model, request = _cache_request()
+    model.capabilities = replace(model.capabilities, prompt_cache=policy)
+    answer = request.messages[-1]
+    answer.meta = replace(answer.meta, request_identity="a" * 64, cache_routing="b" * 64)
+
+    expires = 1000 + policy.cold_ttl_seconds
+    recent = assess_request_prompt_cache(model, request, now=expires - 1)
+    assert (recent.status, recent.reason) == (PromptCacheStatus.UNKNOWN, "prefix_unverified")
+    assert recent.should_preserve_prefix
+    assert not recent.allows_prefix_mutation
+    idle = assess_request_prompt_cache(model, request, now=expires)
+    assert (idle.status, idle.reason) == (PromptCacheStatus.COLD, "idle_expired")
 
 
 def test_an_override_disables_even_an_exact_anchor() -> None:
@@ -208,3 +241,126 @@ def test_configured_cache_policy(provider: str, extra: dict[str, object], expect
 def test_configured_model_family_cache_policy(config: ModelConfig, expected: PromptCachePolicy) -> None:
     """Implicit provider-managed caches use elastic bounds, even for Claude on OpenRouter Responses."""
     assert configured_prompt_cache_policy(config) is expected
+
+
+@pytest.mark.parametrize(
+    ("provider", "api", "extra", "expected"),
+    [
+        ("anthropic", None, {"request_params": {"cache_control": {"ttl": "5m"}}}, FIXED_5M_PROMPT_CACHE),
+        (
+            "bedrock_claude",
+            None,
+            {
+                "extended_cache_time": False,
+                "request_params": {
+                    "cache_control": {"ttl": "5m"},
+                    "extra_body": {"cache_control": {"ttl": "1h"}},
+                },
+            },
+            EXTENDED_PROMPT_CACHE,
+        ),
+        ("openrouter", "chat_completions", {"extended_cache_time": False}, FIXED_5M_PROMPT_CACHE),
+        (
+            "openai",
+            "chat_completions",
+            {
+                "extra_body": {"prompt_cache_retention": "24h"},
+                "request_params": {"extra_body": {}, "prompt_cache_retention": "in_memory"},
+            },
+            ELASTIC_PROMPT_CACHE,
+        ),
+        (
+            "openai",
+            "responses",
+            {
+                "request_params": {
+                    "prompt_cache_retention": "in_memory",
+                    "extra_body": {"prompt_cache_retention": "24h"},
+                },
+            },
+            FIXED_24H_PROMPT_CACHE,
+        ),
+        (
+            "codex",
+            None,
+            {
+                "extra_body": {
+                    "prompt_cache_options": {"ttl": "30m"},
+                    "prompt_cache_retention": "in_memory",
+                },
+            },
+            ELASTIC_PROMPT_CACHE,
+        ),
+        ("openai", "responses", {"request_params": {"prompt_cache_options": {"ttl": "5m"}}}, ELASTIC_PROMPT_CACHE),
+        (
+            "openai",
+            "responses",
+            {"request_params": {"extra_body": {"prompt_cache_options": {"ttl": "30m"}}}},
+            PromptCachePolicy(warm_ttl_seconds=1800, cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds),
+        ),
+        (
+            "openai",
+            "responses",
+            {"prompt_cache_options": {"ttl": "12h"}},
+            PromptCachePolicy(warm_ttl_seconds=12 * 3600, cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds),
+        ),
+        (
+            "openai",
+            "responses",
+            {"prompt_cache_options": {"ttl": "12h", "mode": "explicit"}},
+            None,
+        ),
+        (
+            "openai",
+            None,
+            {"prompt_cache_options": {"ttl": "12h"}},
+            PromptCachePolicy(warm_ttl_seconds=240, cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds),
+        ),
+        ("openai", None, {"prompt_cache_options": {"mode": "explicit"}}, None),
+        ("openai", "chat_completions", {"prompt_cache_options": {"ttl": "12h"}}, ELASTIC_PROMPT_CACHE),
+        (
+            "openai",
+            "chat_completions",
+            {"prompt_cache_retention": "24h", "prompt_cache_options": {"ttl": "12h"}},
+            PromptCachePolicy(warm_ttl_seconds=240, cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds),
+        ),
+        (
+            "openai",
+            "responses",
+            {"prompt_cache_retention": "24h", "prompt_cache_options": {"ttl": "5m"}},
+            PromptCachePolicy(warm_ttl_seconds=240, cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds),
+        ),
+        (
+            "openai",
+            "chat_completions",
+            {"prompt_cache_options": {"ttl": "30m", "mode": "explicit"}},
+            None,
+        ),
+    ],
+)
+def test_cache_policy_uses_effective_wire_overrides(
+    provider: str,
+    api: Literal["responses", "chat_completions"] | None,
+    extra: dict[str, object],
+    expected: PromptCachePolicy | None,
+) -> None:
+    """Only fields that reach the SDK govern policy; a minimum lifetime is not a fixed TTL."""
+    model = "anthropic/claude-sonnet-5.5" if provider == "openrouter" else "test-model"
+    config = ModelConfig(provider=provider, id=model, api=api, extra_kwargs=extra)
+    assert configured_prompt_cache_policy(config) == expected
+
+
+def test_responses_implicit_cache_defaults_to_a_thirty_minute_minimum() -> None:
+    """A 24h retention ceiling does not turn the default cache lifetime into a fixed 24h TTL."""
+    config = ModelConfig(
+        provider="openai",
+        id="test-model",
+        api="responses",
+        extra_kwargs={"prompt_cache_retention": "24h", "prompt_cache_options": {"mode": "implicit"}},
+    )
+    explicit_ttl = config.model_copy(
+        update={"extra_kwargs": {"prompt_cache_retention": "24h", "prompt_cache_options": {"ttl": "30m"}}},
+    )
+    implicit = configured_prompt_cache_policy(config)
+    assert implicit == configured_prompt_cache_policy(explicit_ttl)
+    assert implicit == PromptCachePolicy(warm_ttl_seconds=1800, cold_ttl_seconds=86_700, fixed_ttl=False)

@@ -37,6 +37,7 @@ from mindroom.providers.openai.media import chat_audio_part, chat_file_part, cha
 from mindroom.providers.openai.schema import strict_response_schema
 from mindroom.providers.openai.tool_ids import chat_call_id, reformat_tool_call_ids
 from mindroom.providers.tool_policy import disable_tool_selection, disables_tools
+from mindroom.providers.wire_options import merge_body_layers, merge_headers
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -212,11 +213,7 @@ def wraps_openrouter_gemini_tool_results(wire: ChatWire, params: Mapping[str, An
     """
     if wire.route != "openrouter":
         return False
-    extra_body = params.get("extra_body")
-    if isinstance(extra_body, Mapping) and "model" in extra_body:
-        effective_model = extra_body["model"]
-    else:
-        effective_model = params.get("model", model_id)
+    effective_model = merge_body_layers(params, params.get("extra_body")).get("model", model_id)
     return isinstance(effective_model, str) and is_openrouter_gemini_model(effective_model)
 
 
@@ -403,9 +400,7 @@ def deepseek_request_thinks(settings: ChatSettings) -> bool:
     It thinks as an authored ``extra_body.thinking`` says, else as ``use_thinking`` does. The authored ``extra_body``,
     from ``request_params`` when it sets one, merges over the switch the route sends.
     """
-    request_params = settings.request_params or {}
-    authored = request_params.get("extra_body", settings.extra_body)
-    thinking = authored.get("thinking") if isinstance(authored, Mapping) else None
+    thinking = settings.effective_extra_body().get("thinking")
     if isinstance(thinking, Mapping) and thinking.get("type") in {"enabled", "disabled"}:
         return thinking["type"] == "enabled"
     return settings.use_thinking
@@ -515,6 +510,8 @@ def sdk_call_kwargs(params: Mapping[str, Any], endpoint: _SDKEndpoint) -> dict[s
     unnamed = {key: value for key, value in params.items() if key not in kwargs}
     if body := {**unnamed, **(kwargs.pop("extra_body", None) or {})}:
         kwargs["extra_body"] = body
+    if isinstance(headers := kwargs.get("extra_headers"), Mapping):
+        kwargs["extra_headers"] = merge_headers(headers)
     return kwargs
 
 

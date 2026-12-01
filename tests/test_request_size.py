@@ -26,7 +26,7 @@ from mindroom.llm.provider import (
     NativeCompactionReplay,
     ToolSpec,
 )
-from mindroom.llm.request_identity import request_prefixes
+from mindroom.llm.request_identity import request_prefixes, v2_digest
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers.pipeline.media import media_fallback_projection, media_fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
@@ -80,6 +80,21 @@ def test_a_request_after_an_answer_is_its_reported_size_plus_what_follows(tmp_pa
     size = _sized(tmp_path, model, later)
 
     assert size == RequestSize(_REPORTED + model.request_tokens(later, start=len(first.messages)), reported=True)
+
+
+def test_reported_usage_from_a_different_dispatch_route_is_not_an_anchor(tmp_path: Path) -> None:
+    model = ScriptedModel([])
+    first = _first(Message(role="user", content="Hi"))
+    answer = _answered(model, first, "Hello")
+    later = replace(first, messages=(*first.messages, answer, Message(role="user", content="More")))
+    assert _sized(tmp_path, model, later).reported
+
+    answer.meta = replace(answer.meta, cache_routing=v2_digest("dispatched to another tenant"))
+
+    size = _sized(tmp_path, model, later)
+    assert not size.reported
+    assert size.anchor_index is None
+    assert size.tokens == model.request_tokens(later)
 
 
 def test_a_history_copy_of_an_answer_anchors_the_next_reply(tmp_path: Path) -> None:

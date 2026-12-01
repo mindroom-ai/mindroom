@@ -23,7 +23,11 @@ import httpx2
 import openai
 import pytest
 from openai.types.chat import ChatCompletionChunk
-from openai.types.responses import ResponseOutputItemAddedEvent, ResponseReasoningSummaryTextDeltaEvent
+from openai.types.responses import (
+    ResponseOutputItemAddedEvent,
+    ResponseReasoningSummaryTextDeltaEvent,
+    ResponseToolSearchOutputItem,
+)
 from pydantic import BaseModel
 from structlog.testing import capture_logs
 
@@ -44,10 +48,18 @@ from mindroom.llm.errors import (
     ProviderError,
     ProviderUnavailable,
     RateLimited,
+    WarmCacheUnavailableError,
 )
 from mindroom.llm.media import Audio, File, Image, Video
 from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
-from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE, EXTENDED_PROMPT_CACHE
+from mindroom.llm.prompt_cache import (
+    ELASTIC_PROMPT_CACHE,
+    EXTENDED_PROMPT_CACHE,
+    FIXED_24H_PROMPT_CACHE,
+    PromptCachePolicy,
+    PromptCacheStatus,
+    assess_request_prompt_cache,
+)
 from mindroom.llm.provider import (
     DeferredTools,
     ModelRequest,
@@ -61,7 +73,8 @@ from mindroom.llm.provider import (
     UsageReported,
     complete,
 )
-from mindroom.llm.request_identity import cache_routing_digest
+from mindroom.llm.request_context import bind_request_headers
+from mindroom.llm.request_identity import is_v2_stamp, request_prefixes, v2_digest, wire_context_key
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, checkpoint_items, native_compaction_route
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
@@ -77,10 +90,11 @@ from mindroom.providers.openai.responses_wire import ResponsesStream
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline.guidance_retry import MALFORMED_FUNCTION_CALL_GUIDANCE
 from mindroom.providers.pipeline.media import ANSWERED_AUDIO_MARKER, FALLBACK_MARKER
+from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.providers.registry import check_extra_kwargs, configured_model
 from mindroom.redaction import redact_sensitive_data
 from mindroom.token_counting.counts import count
-from mindroom.token_counting.requests import MEDIA_ALLOWANCE_TOKENS, RequestParts
+from mindroom.token_counting.requests import MEDIA_ALLOWANCE_TOKENS
 from tests.history_helpers import stamp_request_identity
 from tests.providers.golden_support import PacedBytes, encoded_response, httpx2_transport, pipeline_provider
 from tests.providers.openai_family_support import (
@@ -1951,6 +1965,78 @@ async def test_a_codex_request_sends_no_temperature_override_on_any_model(tmp_pa
     assert "temperature" not in built.body()
 
 
+@pytest.mark.asyncio
+async def test_codex_cache_routing_checks_the_account_at_assessment_and_borrow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the borrowed account affects Codex routing, and its stamp survives a switch mid-stream."""
+    monkeypatch.setenv("OPENAI_ORG_ID", "ambient-org")
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "ambient-project")
+    monkeypatch.delenv("OPENAI_CUSTOM_HEADERS", raising=False)
+    home = tmp_path / "login"
+    home.mkdir()
+    access_token = unsigned_jwt({"exp": 4102444800})
+
+    def login(account: str, token: str = access_token) -> None:
+        auth = {"auth_mode": "chatgpt", "tokens": {"account_id": account, "access_token": token}}
+        (home / "auth.json").write_text(json.dumps(auth), encoding="utf-8")
+
+    login("account-a")
+    built = _Built(
+        tmp_path,
+        {"provider": "codex", "id": "gpt-6.2-sol", "extra_kwargs": {"codex_home": str(home), "store": True}},
+        _responses_reply(*_text_events("ok"), _completed()),
+    )
+    request = ModelRequest(messages=[_user()])
+    warm = replace(request, overrides=RequestOverrides(warm_cache_only=True))
+    account_a_route = built.adapter.cache_route_key
+    turn = None
+    async for event in built.adapter.stream(warm):
+        if isinstance(event, TextDelta):
+            login("account-b")
+        elif isinstance(event, TurnCompleted):
+            turn = event
+    assert turn is not None
+    answer = turn.message
+    stamp_request_identity(answer, built.adapter, request)
+    assert answer.meta.cache_routing == account_a_route != built.adapter.cache_route_key
+    answer.created_at = 1000
+    followup = replace(request, messages=[*request.messages, answer, _user("Continue.")])
+    assert assess_request_prompt_cache(built.adapter, followup, now=1001).reason == "routing_mismatch"
+
+    login("account-a")
+    # The model loop digested the newly logged-in account; align the prefix to the originally dispatched account
+    # so the next checks isolate the read-only static account assessment.
+    answer.meta = replace(answer.meta, request_identity=None)
+    stamp_request_identity(answer, built.adapter, request)
+    login("account-a", "rotated-dummy-token")
+    assert assess_request_prompt_cache(built.adapter, followup, now=1001).is_warm
+    login("account-b")
+    assert assess_request_prompt_cache(built.adapter, followup, now=1001).reason == "routing_mismatch"
+
+    borrow = openai_build.borrow_codex_key
+
+    def switch_login(*, codex_home: str | Path | None) -> tuple[str, str | None]:
+        login("account-b")
+        return borrow(codex_home=codex_home)
+
+    monkeypatch.setattr(openai_build, "borrow_codex_key", switch_login)
+    login("account-a")
+    with pytest.raises(WarmCacheUnavailableError, match=r"^routing_key_mismatch$"):
+        await _adapter_turn(built, replace(followup, overrides=RequestOverrides(warm_cache_only=True)))
+    assert len(built.requests) == 1
+
+    login("account-a")
+    changed = await _adapter_turn(built, followup)
+    assert [sent.headers["chatgpt-account-id"] for sent in built.requests] == ["account-a", "account-b"]
+    assert built.requests[0].headers["openai-organization"] == "ambient-org"
+    assert built.requests[0].headers["openai-project"] == "ambient-project"
+    assert changed.message.meta.cache_routing == built.adapter.cache_route_key != answer.meta.cache_routing
+    assert "previous_response_id" not in built.body(1)
+    assert "account-" not in json.dumps(built.adapter.model_params)
+
+
 # --- Responses lifecycle --------------------------------------------------------------------------------------
 
 
@@ -2400,7 +2486,7 @@ async def test_openrouter_provider_responses_sends_low_effort(
             },
             True,
         ),
-        # As on main, an authored replay policy opts out wherever it is written.
+        # An authored replay policy that is replaced does not reach the SDK.
         (
             "openai/gpt-6.2-sol",
             "https://openrouter.ai/api/v1",
@@ -2408,7 +2494,7 @@ async def test_openrouter_provider_responses_sends_low_effort(
                 "extra_body": {"background": True},
                 "request_params": {"extra_body": {"provider": {"order": ["openai"]}}},
             },
-            False,
+            True,
         ),
         # As on main, the ``openai`` route stays eligible at the Codex endpoint.
         ("gpt-6.2-sol", CODEX_BASE_URL, {}, True),
@@ -4003,7 +4089,65 @@ async def test_client_params_override_the_configured_client_options(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("layer", ["none", "default", "client", "extra", "request", "empty"])
+@pytest.mark.parametrize(
+    ("model_config", "reply"),
+    [
+        (_OPENAI_CHAT, _chat_reply(_chunk({"content": "ok"}, finish_reason="stop"))),
+        (_OPENAI_RESPONSES, _responses_reply(*_text_events("ok"), _completed())),
+    ],
+    ids=["chat", "responses"],
+)
+async def test_openai_default_tenant_header_omission_wins_across_casing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model_config: dict[str, Any],
+    reply: dict[str, Any],
+) -> None:
+    """The last spelling wins before the SDK overlays headers onto its canonical tenant defaults."""
+    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "openai-organization: org-custom\nopenai-project: project-custom")
+    monkeypatch.setenv("OPENAI_ORG_ID", "org-env")
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "project-env")
+    options = {
+        "organization": "org-option",
+        "prompt_cache_options": {"ttl": "30m"},
+        "client_params": {
+            "project": "project-option",
+            "default_headers": {
+                "openai-organization": "org-shadowed",
+                "OpenAI-Organization": openai.omit,
+                "openai-project": "project-shadowed",
+                "OpenAI-Project": openai.omit,
+            },
+        },
+    }
+    requests: list[httpx2.Request] = []
+
+    def respond(request: httpx2.Request) -> httpx.Response:
+        requests.append(request)
+        return encoded_response(reply)
+
+    async with httpx2.AsyncClient(transport=httpx2_transport(respond)) as http_client:
+        adapter = build_provider(
+            ModelConfig(**{**model_config, "extra_kwargs": options}),
+            replace(_runtime(tmp_path), http_client=http_client),
+        )
+        await complete(adapter, ModelRequest(messages=[_user()]))
+
+    assert "openai-organization" not in requests[0].headers
+    assert "openai-project" not in requests[0].headers
+    assert json.loads(requests[0].content)["prompt_cache_options"] == {"ttl": "30m"}
+    monkeypatch.delenv("OPENAI_CUSTOM_HEADERS")
+    monkeypatch.delenv("OPENAI_ORG_ID")
+    monkeypatch.delenv("OPENAI_PROJECT_ID")
+    unscoped = build_provider(
+        ModelConfig(**{**model_config, "extra_kwargs": {"prompt_cache_options": {"ttl": "30m"}}}),
+        _runtime(tmp_path),
+    )
+    assert adapter.cache_route_key == unscoped.cache_route_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("layer", ["none", "env", "default", "client", "extra", "request", "empty"])
 async def test_responses_cache_routing_follows_the_wire_organization(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -4011,21 +4155,29 @@ async def test_responses_cache_routing_follows_the_wire_organization(
 ) -> None:
     """Fingerprint the winning organization, without recording any other header."""
     monkeypatch.delenv("OPENAI_ORG_ID", raising=False)
+    monkeypatch.delenv("OPENAI_PROJECT_ID", raising=False)
     monkeypatch.delenv("OPENAI_CUSTOM_HEADERS", raising=False)
+    if layer != "none":
+        monkeypatch.setenv("OPENAI_ORG_ID", "org-env")
+        monkeypatch.setenv("OPENAI_PROJECT_ID", "project-env")
 
     def headers(source: str) -> dict[str, str]:
-        return {"oPeNaI-OrGaNiZaTiOn": f"org-{source}", "X-Private": "not-for-metadata"}
+        return {
+            "oPeNaI-OrGaNiZaTiOn": f"org-{source}",
+            "oPeNaI-PrOjEcT": f"project-{source}",
+            "X-Private": "not-for-metadata",
+        }
 
-    layers = {
+    layers: dict[str, dict[str, Any]] = {
         "default": {"organization": "org-config", "default_headers": headers("default")},
         "client": {"client_params": {"organization": "org-client-option", "default_headers": headers("client")}},
         "extra": {"extra_headers": headers("extra")},
         "request": {"request_params": {"extra_headers": headers("request")}},
         # The SDK overrides replace their header maps; they do not merge with the named settings.
-        "empty": {"request_params": {"extra_headers": {}}, "client_params": {"default_headers": {}}},
+        "empty": {"request_params": {"extra_headers": None}, "client_params": {"default_headers": {}, "project": ""}},
     }
     options: dict[str, Any] = {}
-    if layer != "none":
+    if layer in layers:
         for key, layer_options in layers.items():
             options.update(layer_options)
             if key == layer:
@@ -4040,9 +4192,492 @@ async def test_responses_cache_routing_follows_the_wire_organization(
 
     expected = {"none": None, "empty": "org-config"}.get(layer, f"org-{layer}")
     assert built.requests[0].headers.get("openai-organization") == expected
+    expected_project = {"none": None, "empty": ""}.get(layer, f"project-{layer}")
+    assert built.requests[0].headers.get("openai-project") == expected_project
     params = built.provider.model_params
-    assert cache_routing_digest(params) == cache_routing_digest({"organization": expected})
+    assert params.get("organization") == options.get("organization")
     assert "not-for-metadata" not in json.dumps(params)
+    wire_headers = {
+        key: value
+        for key in ("openai-organization", "openai-project", "x-private")
+        if (value := built.requests[0].headers.get(key)) is not None
+    }
+    identity = built.adapter.identity
+    assert built.adapter.cache_route_key == v2_digest(
+        (
+            identity.id,
+            identity.provider,
+            identity.endpoint,
+            "openai",
+            built.body()["model"],
+            wire_headers,
+            {},
+            (None, None),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+    )
+
+
+_CACHE_WIRE_CASES = [
+    pytest.param(_OPENAI_CHAT, _chat_reply(_chunk({"content": "ok"}, finish_reason="stop")), "messages", id="chat"),
+    pytest.param(_OPENAI_RESPONSES, _responses_reply(*_text_events("ok"), _completed()), "input", id="responses"),
+]
+
+
+@pytest.mark.parametrize("config", [_OPENAI_CHAT, _OPENAI_RESPONSES], ids=["chat", "responses"])
+@pytest.mark.parametrize("cache_key", [None, "cache-bucket"], ids=["legacy-user", "explicit-key"])
+def test_openai_legacy_user_buckets_cache_only_without_a_key(
+    tmp_path: Path,
+    config: dict[str, Any],
+    cache_key: str | None,
+) -> None:
+    keys = []
+    for user in ("user-A", "user-B"):
+        extra = {"user": user, "request_params": {"prompt_cache_key": cache_key} if cache_key else {}}
+        adapter = build_provider(ModelConfig(**config, extra_kwargs=extra), _runtime(tmp_path))
+        keys.append(adapter.cache_route_key)
+
+    assert (keys[0] == keys[1]) is (cache_key is not None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("config", "reply", "history"), _CACHE_WIRE_CASES)
+async def test_openai_custom_project_pins_wire_and_cache_route(
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    config: dict[str, Any],
+    reply: dict[str, Any],
+    history: str,
+) -> None:
+    """Changing the masked env project does nothing; changing the custom project affects the key and wire."""
+    keys = []
+    for ambient, pinned in (("ambient-A", "proj-A"), ("ambient-B", "proj-A"), ("ambient-B", "proj-B")):
+        monkeypatch.setenv("OPENAI_PROJECT_ID", ambient)
+        monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", f"ignored line\n oPeNaI-PrOjEcT : {pinned} \n X-Marker : a:b ")
+        built = _Built(tmp_path_factory.mktemp("project"), config, reply)
+        assert isinstance(built.adapter, (ChatAdapter, ResponsesAdapter))
+        await _adapter_turn(built, ModelRequest(messages=[_user()]))
+        assert built.requests[0].headers.get_list("openai-project") == [pinned]
+        assert built.requests[0].headers["x-marker"] == "a:b"
+        assert history in built.body()
+        keys.append(built.adapter.cache_route_key)
+
+    assert keys[0] == keys[1] != keys[2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bound", [False, True], ids=["static", "bound"])
+async def test_stored_responses_replay_the_transcript_after_a_project_change(
+    tmp_path_factory: pytest.TempPathFactory,
+    *,
+    bound: bool,
+) -> None:
+    """Only the project that stored a response may chain to it, even if the conversation is unchanged."""
+
+    def build(project: str) -> _Built:
+        config = {**_OPENAI_RESPONSES, "extra_kwargs": {"default_headers": {"OpenAI-Project": project}}}
+        completed = _completed()
+        completed["response"]["id"] = f"resp_{project}"
+        reply = _responses_reply(*_text_events("Pack a coat."), completed)
+        return _Built(tmp_path_factory.mktemp("project"), config, reply)
+
+    first = ModelRequest(messages=[_user()])
+    project_a = build("proj-A")
+    answer = (await _adapter_turn(project_a, first)).message
+    stamp_request_identity(answer, project_a.adapter, first)
+    history = replace(first, messages=(*first.messages, answer, _user("Anything else?")))
+    await _adapter_turn(project_a, history)
+    assert project_a.body(1)["previous_response_id"] == "resp_proj-A"
+    assert project_a.body(1)["input"] == [{"role": "user", "content": "Anything else?"}]
+
+    configured_b = build("proj-B")
+    dispatched_b = project_a if bound else configured_b
+    index = len(dispatched_b.requests)
+    loop_thread = threading.get_ident()
+    calls = 0
+
+    def headers() -> dict[str, str]:
+        nonlocal calls
+        assert threading.get_ident() == loop_thread
+        calls += 1
+        return {"openai-project": "proj-B"}
+
+    with bind_request_headers(headers if bound else None):
+        assert dispatched_b.adapter.request_tokens(history) > 0
+        assess_request_prompt_cache(dispatched_b.adapter, history, now=time.time())
+        assert calls == 0
+        next_answer = (await _adapter_turn(dispatched_b, history)).message
+        stamp_request_identity(next_answer, dispatched_b.adapter, history)
+        assert next_answer.meta.cache_routing == configured_b.adapter.cache_route_key
+        assert calls == int(bound)
+        next_answer.metrics.tokens = replace(next_answer.metrics.tokens, reasoning_tokens=271)
+        later = replace(history, messages=(*history.messages, next_answer, _user("Thanks!")))
+        estimated = dispatched_b.adapter.request_tokens(later)
+        assert calls == int(bound)
+        await _adapter_turn(dispatched_b, later)
+
+    assert estimated == dispatched_b.adapter.request_tokens(later) + (271 if bound else 0)
+    assert calls == (2 if bound else 0)
+    assert [sent.headers.get_list("openai-project") for sent in dispatched_b.requests[index:]] == [["proj-B"]] * 2
+    body = dispatched_b.body(index)
+    assert "previous_response_id" not in body
+    assert [item["role"] for item in body["input"]] == ["user", "assistant", "user"]
+    assert "Pack a coat." in json.dumps(body["input"])
+    assert dispatched_b.body(index + 1)["previous_response_id"] == next_answer.provider_data["response_id"]
+    assert dispatched_b.body(index + 1)["input"] == [{"role": "user", "content": "Thanks!"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("config", "reply", "history"), _CACHE_WIRE_CASES)
+async def test_prompt_cache_sdk_defaults_share_route_policy_and_replay(
+    tmp_path_factory: pytest.TempPathFactory,
+    config: dict[str, Any],
+    reply: dict[str, Any],
+    history: str,
+) -> None:
+    first = ModelRequest(messages=[_user()])
+    retention = {"prompt_cache_retention": "24h"}
+    defaults = {"mode": "implicit", "ttl": "30m"}
+    baseline = {**config, "extra_kwargs": {**retention, "prompt_cache_options": defaults}}
+    before = _Built(tmp_path_factory.mktemp("before"), baseline, reply)
+    answer = (await _adapter_turn(before, first)).message
+    stamp_request_identity(answer, before.adapter, first)
+    follow_up = replace(first, messages=(*first.messages, answer, _user("Anything else?")))
+    now = answer.created_at + 2 * 3600
+    policy = PromptCachePolicy(warm_ttl_seconds=1800, cold_ttl_seconds=86700)
+    for options in (
+        {},
+        {"comparison_response_id": "a"},
+        {"comparison_response_id": "b"},
+        {"mode": "implicit"},
+        {"ttl": "30m"},
+        defaults,
+    ):
+        after_config = {**config, "extra_kwargs": {**retention, "prompt_cache_options": options}}
+        after = _Built(tmp_path_factory.mktemp("after"), after_config, reply)
+        assert isinstance(after.adapter, (ChatAdapter, ResponsesAdapter))
+        assert after.adapter.settings.effective_prompt_cache_options() == defaults
+        assert after.adapter.cache_route_key == before.adapter.cache_route_key
+        assert configured_prompt_cache_policy(ModelConfig(**after_config)) == policy
+        state = assess_request_prompt_cache(after.adapter, follow_up, now=now)
+        assert state.status is PromptCacheStatus.EXPIRING
+        assert state.policy == policy
+        await _adapter_turn(after, follow_up)
+        assert after.body()["prompt_cache_options"] == options
+        if history == "input":
+            assert after.body()["previous_response_id"] == answer.provider_data["response_id"]
+
+    removed_config = {**config, "extra_kwargs": retention}
+    removed = _Built(tmp_path_factory.mktemp("removed"), removed_config, reply).adapter
+    assert isinstance(removed, (ChatAdapter, ResponsesAdapter))
+    assert removed.settings.effective_prompt_cache_options() is None
+    assert removed.cache_route_key != before.adapter.cache_route_key
+    assert configured_prompt_cache_policy(ModelConfig(**removed_config)) == FIXED_24H_PROMPT_CACHE
+    assert removed.capabilities.prompt_cache == FIXED_24H_PROMPT_CACHE
+    assert assess_request_prompt_cache(removed, follow_up, now=now).status is PromptCacheStatus.COLD
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "config",
+    [
+        _OPENAI_CHAT,
+        _OPENAI_RESPONSES,
+        {**_OPENAI_CHAT, "api": None, "provider": "azure", "extra_kwargs": _AZURE_CLIENT},
+    ],
+    ids=["chat", "responses", "azure"],
+)
+async def test_sdk_project_env_defaults_identify_fresh_wire_routes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    config: dict[str, Any],
+) -> None:
+    """A fresh client under a different SDK tenant default contacts a different cache partition."""
+    reply = (
+        _responses_reply(*_text_events("ok"), _completed())
+        if config["api"] == "responses"
+        else _chat_reply(_chunk({"content": "ok"}, finish_reason="stop"))
+    )
+    keys = []
+    for project in ("proj-A", "proj-B"):
+        monkeypatch.setenv("OPENAI_PROJECT_ID", project)
+        root = tmp_path / project
+        root.mkdir()
+        built = _Built(root, config, reply)
+        keys.append(built.adapter.cache_route_key)
+        await _adapter_turn(built, ModelRequest(messages=[_user()]))
+        assert built.requests[0].headers["openai-project"] == project
+
+    assert keys[0] != keys[1]
+
+
+@pytest.mark.asyncio
+async def test_explicit_responses_breakpoint_does_not_prove_a_warm_conversation(tmp_path: Path) -> None:
+    built = _Built(
+        tmp_path,
+        {**_OPENAI_RESPONSES, "extra_kwargs": {"prompt_cache_options": {"mode": "explicit"}}},
+        _responses_reply(*_text_events("ok"), _completed()),
+    )
+    first = ModelRequest(messages=[Message(role="system", content="Be brief."), _user()])
+    answer = (await _adapter_turn(built, first)).message
+    stamp_request_identity(answer, built.adapter, first)
+    later = replace(first, messages=(*first.messages, answer, _user("Anything else?")))
+
+    assert built.body()["prompt_cache_options"] == {"mode": "explicit"}
+    assert assess_request_prompt_cache(built.adapter, later, now=time.time()).status is PromptCacheStatus.DISABLED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sdk_item", [False, True], ids=["raw", "sdk"])
+async def test_responses_mcp_credentials_reach_the_wire_but_not_run_metadata_or_request_log(
+    tmp_path: Path,
+    sdk_item: bool,
+) -> None:
+    tool = {"type": "mcp", "server_label": "lookup", "server_url": "https://lookup.test:8443"}
+    wire_tool = {**tool, "server_url": "https://u:p@lookup.test:8443/v1/path-secret/mcp?api_key=query-secret#fragment"}
+    top = {**wire_tool, "headers": {"X-Company-Login": "top-header-value"}, "authorization": "top-auth-value"}
+    extra = {**wire_tool, "headers": {"X-Company-Login": "body-header-value"}, "authorization": "body-auth-value"}
+    item = {"type": "tool_search_output", "call_id": "call_lookup"}
+    inputs = [{**item, "tools": [extra]}]
+    options = {
+        "request_params": {"tools": [top], "input": ({**item, "tools": [top]},)},
+        "extra_body": {"tools": [extra], **({} if sdk_item else {"input": inputs})},
+    }
+    built = _Built(
+        tmp_path,
+        {**_OPENAI_RESPONSES, "extra_kwargs": options},
+        _responses_reply(*_text_events("ok"), _completed()),
+    )
+    adapter = built.adapter
+    if sdk_item:
+        assert isinstance(adapter, ResponsesAdapter)
+        item.update(id="tso_lookup", execution="server", status="completed")
+        inputs = [{**item, "tools": [top]}]
+        sdk_input = ResponseToolSearchOutputItem.model_validate(inputs[0])
+        params = {"tools": [top], "input": (sdk_input,)}
+        adapter = replace(adapter, settings=replace(adapter.settings, request_params=params))
+    log_dir = tmp_path / "requests"
+    await complete(pipeline_provider(adapter, log_dir=log_dir), ModelRequest(messages=[_user()]))
+
+    assert built.body()["tools"] == [extra]
+    assert built.body()["input"] == inputs
+    params = adapter.model_params
+    assert params["request_params"]["tools"] == params["extra_body"]["tools"] == [tool]
+    assert params["request_params"]["input"] == [{**item, "tools": [tool]}]
+    if not sdk_item:
+        assert params["extra_body"]["input"] == params["request_params"]["input"]
+    (log_file,) = log_dir.glob("*.jsonl")
+    logged = log_file.read_text()
+    record = json.loads(logged.splitlines()[0])
+    assert record["body"]["tools"] == [tool]
+    assert record["body"]["input"] == [{**item, "tools": [tool]}]
+    assert record["model_params"] == params
+    assert all(
+        secret not in logged
+        for secret in ("top-header-value", "top-auth-value", "body-header-value", "body-auth-value")
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("config", "reply", "history"), _CACHE_WIRE_CASES)
+async def test_cache_identity_tracks_wire_overrides_not_decoding_or_credentials(
+    tmp_path: Path,
+    config: dict[str, Any],
+    reply: dict[str, Any],
+    history: str,
+) -> None:
+    """Different wire credentials, trace data, and decoding settings can reuse the same cache prefix."""
+
+    def build(name: str, *, changed: bool = False) -> _Built:
+        root = tmp_path / name
+        root.mkdir()
+        useful = {"reasoning_effort": "high"} if history == "messages" else {"instructions": "A different task."}
+        options = {
+            "default_headers": {"X-Api-Key": f"private-header-{name}", "X-Request-ID": name},
+            "default_query": {"token": f"private-query-{name}", "shard": f"shadowed-{name}"},
+            "request_params": {
+                "extra_query": {"shard": "effective"},
+                "extra_body": {
+                    "top_p": 0.8 if name == "base" else 0.9,
+                    "metadata": {"trace": name},
+                    **(useful if changed else {}),
+                },
+            },
+        }
+        return _Built(root, {**config, "api_key": f"private-key-{name}", "extra_kwargs": options}, reply)
+
+    base, rotated, rewritten = build("base"), build("rotated"), build("rewritten", changed=True)
+    request = ModelRequest(messages=[_user()])
+    for name, built in (("base", base), ("rotated", rotated), ("rewritten", rewritten)):
+        await _adapter_turn(built, request)
+        sent = built.requests[0]
+        assert sent.headers["authorization"] == f"Bearer private-key-{name}"
+        assert sent.headers["x-api-key"] == f"private-header-{name}"
+        assert sent.url.params["token"] == f"private-query-{name}"
+        assert sent.url.params["shard"] == "effective"
+        assert "private-" not in json.dumps(built.adapter.model_params)
+
+    assert base.body()["top_p"] != rotated.body()["top_p"]
+    assert base.body()["metadata"] != rotated.body()["metadata"]
+    assert base.adapter.cache_route_key == rotated.adapter.cache_route_key == rewritten.adapter.cache_route_key
+    key = base.adapter.context_key(request)
+    assert is_v2_stamp(key)
+    assert key == rotated.adapter.context_key(request) != rewritten.adapter.context_key(request)
+    field = "reasoning_effort" if history == "messages" else "instructions"
+    assert field not in rotated.body()
+    assert field in rewritten.body()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("config", "reply", "history"), _CACHE_WIRE_CASES)
+@pytest.mark.parametrize("raw_layer", ["extra_body", "request_params"])
+async def test_authored_wire_history_has_no_request_prefix_identity(
+    tmp_path: Path,
+    config: dict[str, Any],
+    reply: dict[str, Any],
+    history: str,
+    raw_layer: str,
+) -> None:
+    """The effective raw history is dispatched, but the typed history can't prove its prefix."""
+    raw = [{"role": "user", "content": text} for text in ("Authored history.", "Authored followup.")]
+    built = _Built(tmp_path, {**config, "extra_kwargs": {raw_layer: {history: raw}}}, reply)
+    request = ModelRequest(messages=[_user()])
+    assert built.adapter.context_key(request) is None
+    assert request_prefixes(built.adapter, request) == [None, None]
+    sizer = RequestSizer(built.adapter, configured_provider="openai")
+    size = sizer.size(request)
+    assert not size.reported
+    assert size.tokens == sizer.size(replace(request, messages=())).tokens > 0
+    await _adapter_turn(built, request)
+    assert built.body()[history] == raw
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_layer", ["extra_body", "request_params"])
+async def test_responses_authored_continuation_has_no_identity_unless_portable(tmp_path: Path, raw_layer: str) -> None:
+    """A server-side prefix named by the config is unknowable; explicit portable replay removes the override."""
+    built = _Built(
+        tmp_path,
+        {**_OPENAI_RESPONSES, "extra_kwargs": {raw_layer: {"previous_response_id": "resp_external"}}},
+        _responses_reply(*_text_events("ok"), _completed()),
+    )
+    request = ModelRequest(messages=[_user()])
+    portable = replace(request, portable_replay=True)
+    assert request_prefixes(built.adapter, request) == [None, None]
+    assert is_v2_stamp(built.adapter.context_key(portable))
+    await _adapter_turn(built, request)
+    await _adapter_turn(built, portable)
+    assert built.body()["previous_response_id"] == "resp_external"
+    assert "previous_response_id" not in built.body(1)
+
+
+@pytest.mark.asyncio
+async def test_responses_authored_conversation_has_no_identity_even_when_portable(tmp_path: Path) -> None:
+    built = _Built(
+        tmp_path,
+        {**_OPENAI_RESPONSES, "extra_kwargs": {"request_params": {"conversation": "conv_external"}}},
+        _responses_reply(*_text_events("ok"), _completed()),
+    )
+    request = ModelRequest(messages=[_user()], portable_replay=True)
+    assert request_prefixes(built.adapter, request) == [None, None]
+    await _adapter_turn(built, request)
+    assert built.body()["conversation"] == "conv_external"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("config", "reply", "history"), _CACHE_WIRE_CASES)
+@pytest.mark.parametrize("name", ["OpenAI-Organization", "X-Tenant-ID", "x-portkey-config"])
+async def test_dynamic_cache_route_rejects_warm_changes_and_ignores_run_headers(
+    tmp_path: Path,
+    config: dict[str, Any],
+    reply: dict[str, Any],
+    history: str,
+    name: str,
+) -> None:
+    """A bound routing override preserves the next turn's prefix without proving a hit."""
+    portkey = name == "x-portkey-config"
+    defaults = {} if portkey else {name: "tenant-static"}
+    bound_value = "backend-a" if portkey else "tenant-live"
+    built = _Built(tmp_path, {**config, "extra_kwargs": {"default_headers": defaults}}, reply)
+    request = ModelRequest(messages=[_user()])
+    warm = replace(request, overrides=RequestOverrides(warm_cache_only=True))
+    injected = {"x-run": "run-42"}
+    calls = 0
+
+    def headers() -> dict[str, str]:
+        nonlocal calls
+        calls += 1
+        return injected
+
+    with bind_request_headers(headers):
+        static = built.adapter.cache_route_key
+        assert is_v2_stamp(built.adapter.context_key(warm))
+        assert calls == 0
+        unchanged = await _adapter_turn(built, warm)
+        assert unchanged.message.meta.cache_routing is None
+        injected[name.lower()] = bound_value
+        with pytest.raises(WarmCacheUnavailableError, match=r"^routing_key_mismatch$"):
+            await _adapter_turn(built, warm)
+        assert len(built.requests) == 1
+        changed = await _adapter_turn(built, request)
+        stamp = changed.message.meta.cache_routing
+        assert is_v2_stamp(stamp)
+        assert stamp != static
+
+    later = replace(request, messages=(*request.messages, changed.message, _user("Anything else?")))
+    now = time.time()
+    assert assess_request_prompt_cache(built.adapter, later, now=now).reason == "routing_mismatch"
+    with bind_request_headers(headers):
+        cache = assess_request_prompt_cache(built.adapter, later, now=now)
+        assert (cache.status, cache.reason) == (PromptCacheStatus.UNKNOWN, "prefix_unverified")
+        assert not cache.allows_prefix_mutation
+        assert not cache.is_cold
+        assert cache.policy is not None
+        expired = assess_request_prompt_cache(built.adapter, later, now=now + cache.policy.cold_ttl_seconds + 1)
+        assert (expired.status, expired.reason) == (PromptCacheStatus.COLD, "idle_expired")
+        assert calls == 3
+        assert (await _adapter_turn(built, later)).message.meta.cache_routing == stamp
+
+    assert calls == 4
+    assert all(sent.headers["x-run"] == "run-42" for sent in built.requests)
+    assert [sent.headers.get_list(name) for sent in built.requests] == [
+        [] if portkey else ["tenant-static"],
+        [bound_value],
+        [bound_value],
+    ]
+    assert history in built.body(1)
+
+
+@pytest.mark.asyncio
+async def test_callback_only_portkey_virtual_key_refuses_warmth_and_foreign_replay(tmp_path: Path) -> None:
+    built = _Built(tmp_path, _OPENAI_RESPONSES, _responses_reply(*_text_events("ok"), _completed()))
+    first = ModelRequest(messages=[_user()])
+    answer = (await _adapter_turn(built, first)).message
+    stamp_request_identity(answer, built.adapter, first)
+    history = replace(first, messages=(*first.messages, answer, _user("Anything else?")))
+    await _adapter_turn(built, history)
+    assert built.body(1)["previous_response_id"] == answer.provider_data["response_id"]
+
+    key = "private-virtual-key"
+    log_dir = tmp_path / "requests"
+    with bind_request_headers(lambda: {"X-Portkey-Virtual-Key": key}), capture_logs() as logs:
+        warm = replace(history, overrides=RequestOverrides(warm_cache_only=True))
+        with pytest.raises(WarmCacheUnavailableError, match=r"^routing_key_mismatch$"):
+            await _adapter_turn(built, warm)
+        assert len(built.requests) == 2
+        await complete(pipeline_provider(built.adapter, log_dir=log_dir), history)
+
+    assert built.requests[2].headers["x-portkey-virtual-key"] == key
+    assert "previous_response_id" not in built.body(2)
+    assert [item["role"] for item in built.body(2)["input"]] == ["user", "assistant", "user"]
+    (log_file,) = log_dir.glob("*.jsonl")
+    assert key not in log_file.read_text()
+    assert key not in repr(logs)
 
 
 @pytest.mark.asyncio
@@ -4143,6 +4778,22 @@ def test_unknown_extra_kwargs_are_rejected_with_the_valid_keys(tmp_path: Path) -
 def _runtime(tmp_path: Path, **env: str) -> ProviderRuntime:
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data", process_env=env)
     return provider_runtime(paths)
+
+
+def test_openrouter_system_updates_ignore_replaced_routing_overrides(tmp_path: Path) -> None:
+    runtime = _runtime(tmp_path)
+    config = ModelConfig(
+        provider="openrouter",
+        id="anthropic/claude-opus-5.5",
+        api_key="test-key",
+        extra_kwargs={"extra_body": {"provider": {"order": ["other"]}}},
+    )
+    assert build_provider(config, runtime).capabilities.system_updates is None
+
+    replaced = config.model_copy(
+        update={"extra_kwargs": {**(config.extra_kwargs or {}), "request_params": {"extra_body": None}}},
+    )
+    assert build_provider(replaced, runtime).capabilities.system_updates is not None
 
 
 @pytest.mark.parametrize(
@@ -4281,6 +4932,16 @@ def _calls(*call_ids: str) -> list[dict[str, Any]]:
     return [{**_CALL, "id": call_id} for call_id in call_ids]
 
 
+def _openrouter_tool_context(built: _Built, request: ModelRequest, *, wrapped: bool) -> str:
+    wrapping = ("openrouter_gemini_tool_results",) if wrapped else ()
+    return wire_context_key(
+        cache_route_key=built.adapter.cache_route_key,
+        body={"model": built.body()["model"]},
+        request=request,
+        flags=(*wrapping, None),
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model_id",
@@ -4356,14 +5017,16 @@ async def test_openrouter_gemini_tool_wrapping_follows_authored_model_override(
     text = "Header\n{}\nFooter"
     assistant = Message(role="assistant", content="", tool_calls=[_CALL])
     result = Message(role="tool", content=text, tool_call_id="call_1", tool_name="get_weather")
+    request = ModelRequest(messages=[_user(), assistant, result])
 
-    await _turn(built, ModelRequest(messages=[_user(), assistant, result]))
+    await _turn(built, request)
 
     sent_content = built.body()["messages"][2]["content"]
     if expect_wrapped:
         assert json.loads(sent_content) == {"result": text}
     else:
         assert sent_content == text
+    assert built.adapter.context_key(request) == _openrouter_tool_context(built, request, wrapped=expect_wrapped)
 
 
 @pytest.mark.asyncio
@@ -4405,9 +5068,7 @@ async def test_openrouter_gemini_null_or_empty_extra_body_model_is_the_effective
     body = built.body()
     assert body["model"] == extra_body_model
     assert [message["content"] for message in body["messages"][2:]] == [quoted_text, compact_json]
-    parts = RequestParts(built.adapter.token_counter)
-    built.adapter._parts(replace(request, messages=()), 0, parts)
-    assert "openrouter_gemini_tool_results" not in parts.flags
+    assert built.adapter.context_key(request) == _openrouter_tool_context(built, request, wrapped=False)
     (log_file,) = log_dir.glob("llm-requests-*.jsonl")
     logged_text = log_file.read_text(encoding="utf-8")
     assert "synthetic-quoted-value" not in logged_text
@@ -4679,31 +5340,6 @@ async def test_request_log_does_not_parse_or_rewrite_non_gemini_tool_results(tmp
     logged_messages = request_record["body"]["messages"]
     assert logged_messages[2]["content"] == compact_json
     assert logged_messages[3]["content"] == deeply_nested
-
-
-def test_openrouter_gemini_context_key_records_wrapper_flag(tmp_path: Path) -> None:
-    """The OpenRouter Gemini route records its wrapper flag in ``RequestParts`` so pre-upgrade anchors miss."""
-    runtime = _runtime(tmp_path)
-    gemini = build_provider(
-        ModelConfig(provider="openrouter", id="google/gemini-4-neon", api_key="k"),
-        runtime,
-    )
-    glm = build_provider(
-        ModelConfig(provider="openrouter", id="z-ai/glm-5.3", api_key="k"),
-        runtime,
-    )
-    assert isinstance(gemini, ChatAdapter)
-    assert isinstance(glm, ChatAdapter)
-    request = ModelRequest(messages=[_user()])
-    gemini_parts = RequestParts(gemini.token_counter)
-    glm_parts = RequestParts(glm.token_counter)
-
-    gemini._parts(replace(request, messages=()), 0, gemini_parts)
-    glm._parts(replace(request, messages=()), 0, glm_parts)
-
-    assert "openrouter_gemini_tool_results" in gemini_parts.flags
-    assert "openrouter_gemini_tool_results" not in glm_parts.flags
-    assert gemini.context_key(request) != glm.context_key(request)
 
 
 @pytest.mark.asyncio
