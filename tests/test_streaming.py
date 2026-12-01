@@ -32,6 +32,7 @@ from mindroom.constants import (
     STREAM_STATUS_STREAMING,
 )
 from mindroom.final_delivery import StreamTransportOutcome
+from mindroom.live_frames.publisher import LivePublisher
 from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolStarted
 from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.matrix import message_builder
@@ -1076,6 +1077,34 @@ def _progress_edits(config: Config) -> AbstractAsyncContextManager[ProgressPubli
         show_tool_calls=True,
         **FakeReplyRecords().progress_hooks(),
     )
+
+
+def test_live_state_refreshes_when_only_pending_mid_turn_changes(config: Config) -> None:
+    """Queue admission, verdict, and removal each invalidate the live-state cache without a model chunk."""
+    target = MessageTarget.resolve("!test:localhost", "$thread", "$original_123")
+    pending: tuple[dict[str, str], ...] = ()
+    streaming = StreamingResponse(
+        target=target,
+        config=config,
+        runtime_paths=runtime_paths_for(config),
+        event_id="$placeholder",
+        pending_mid_turn_callback=lambda: pending,
+        **FakeReplyRecords().progress_hooks(),
+    )
+    streaming._shows_stream = True
+    streaming.live = LivePublisher(client=make_matrix_client_mock(), room_id=target.room_id)
+
+    empty = streaming.live_state()
+    assert empty is not None
+    assert empty[1].pending_mid_turn == ()
+    for state in ("queued", "steering"):
+        pending = ({"event_id": "$next", "state": state},)
+        live = streaming.live_state()
+        assert live is not None
+        assert live[1].pending_mid_turn == pending
+        assert live[1].md == empty[1].md
+    pending = ()
+    assert streaming.live_state() == empty
 
 
 @pytest.mark.asyncio

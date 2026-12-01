@@ -30,6 +30,7 @@ from mindroom.config.judgment_resolution import cold_cache
 from mindroom.config.resolution import entity_timezone, show_reasoning, show_tool_calls
 from mindroom.constants import (
     AI_RUN_METADATA_KEY,
+    AI_RUN_METADATA_VERSION,
     COMPACTIONS_CONTENT_KEY,
     CONTINUED_RUNS_METADATA_KEY,
     HOOK_SOURCE_RUN_METADATA_KEY,
@@ -198,6 +199,7 @@ if TYPE_CHECKING:
     from mindroom.mid_turn import MidTurnGate
     from mindroom.post_response_effects import PostResponseEffectsDeps
     from mindroom.reply_turn.inbox import InboxResponses
+    from mindroom.response_turn import CompletedAttempt
     from mindroom.streaming import StreamInputChunk
     from mindroom.tool_jobs.conversation import ConversationKey
     from mindroom.tool_system.events import ToolTraceEntry
@@ -2301,9 +2303,22 @@ class ResponseRunner:
                 recorder.telemetry.model_name = model_name
             handle.set_reply_model(model_payload(self.deps.runtime.config, model_name))
 
+        def publish_steered_fallback(_completed: CompletedAttempt) -> None:
+            # Publish the recorder fallback before the stream's terminal write snapshots the live collector.
+            if AI_RUN_METADATA_KEY not in run_metadata_content and reply_ended_for_follow_up():
+                fallback = ai_run_extra_content_from_metadata(recorder.run_metadata) or {}
+                run_metadata_content[AI_RUN_METADATA_KEY] = {
+                    "version": AI_RUN_METADATA_VERSION,
+                    **(handle.ai_run_progress.payload(fallback_model=handle.reply_model) or {}),
+                    **fallback.get(AI_RUN_METADATA_KEY, {}),
+                    "status": "completed",
+                    "ended_for": "steer",
+                }
+
         sinks = TurnSinks(
             turn_recorder=recorder,
             run_metadata_collector=run_metadata_content,
+            on_completed=publish_steered_fallback,
             on_model_resolved=note_resolved_model,
             active_model=lambda: handle.reply_model,
             response_event_id=current_reply_event_id,
@@ -2418,6 +2433,9 @@ class ResponseRunner:
                         pipeline_timing=request.pipeline_timing,
                         visible_event_id_callback=progress.note_delivery_started,
                         visible_progress_callback=self.lifecycle_coordinator.visible_progress_callback(
+                            runtime.tool_context.target,
+                        ),
+                        pending_mid_turn_callback=self.lifecycle_coordinator.pending_mid_turn_callback(
                             runtime.tool_context.target,
                         ),
                         allow_new_terminal_message=lambda: participation is None or participation.approved,

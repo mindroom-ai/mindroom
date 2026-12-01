@@ -1814,6 +1814,45 @@ async def test_one_verdict_for_several_peoples_new_messages_marks_none() -> None
 
 
 @pytest.mark.asyncio
+async def test_pending_mid_turn_snapshot_tracks_admission_verdict_and_consumption() -> None:
+    """A bystander's remark stays hidden; the judge's verdict appears before it is reported for handoff."""
+    lifecycle = ResponseLifecycleCoordinator()
+    target = MessageTarget.resolve("!room:localhost", "$thread", "$active")
+    assert lifecycle.pending_mid_turn_callback(target) is None
+    queue = lifecycle._conversation_for(target)
+    queue.bind_active_requester(_REQUESTER)
+    snapshot = lifecycle.pending_mid_turn_callback(target)
+    assert snapshot is not None  # Explicit Queue and Steer do not need a configured judge.
+    queue.add_waiting_human_message("$queue", requester_id=_REQUESTER, mode=MidTurnMode.QUEUE)
+    queue.add_waiting_human_message("$remark", requester_id=_OTHER, mentions_nobody=True)
+    queue.add_waiting_human_message("$auto", text="Wrong file", requester_id=_REQUESTER)
+    queue.add_waiting_human_message("$steer", requester_id=_REQUESTER, mode=MidTurnMode.STEER)
+    queued = {"event_id": "$queue", "state": "queued"}
+    auto = {"event_id": "$auto", "state": "queued"}
+    steer = {"event_id": "$steer", "state": "steering"}
+    assert snapshot() == (queued, auto, steer)
+    queue.consume_waiting_human_message("$steer")
+
+    async def cannot_wait(_request: JudgmentRequest) -> bool:
+        return False
+
+    gate = MidTurnGate(active_text="Do the task", evaluate=cannot_wait, on_stop=queue.mark_stopped_reply)
+    queue.mid_turn_gate = gate
+    pending = tuple(message for message in queue.pending_message_snapshot() if message.event_id == "$auto")
+    assert (await gate.decide(pending, current=lambda: True)) is MidTurnOutcome.CANNOT_WAIT
+    assert not queue.stopped_reply_event_ids
+    judged = {**auto, "state": "steering"}
+    assert snapshot() == (queued, judged)
+
+    gate.report_stop()
+    queue.mid_turn_gate = None
+    assert snapshot() == (queued, judged)
+    queue.consume_waiting_human_message("$auto")
+    queue.consume_waiting_human_message("$queue")
+    assert snapshot() == ()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("verdict", [False, True], ids=["cannot-wait", "can-wait"])
 async def test_a_verdict_after_a_tool_batch_marks_the_waiting_message(*, verdict: bool) -> None:
     """The judgment after a tool batch, where a reply wraps up, marks a message the reply cannot wait for."""

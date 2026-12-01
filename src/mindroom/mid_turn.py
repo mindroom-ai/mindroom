@@ -269,6 +269,10 @@ class MidTurnGate:
         checked = self._checked
         return self._outcome is MidTurnOutcome.CANNOT_WAIT and bool(checked) and set(checked or ()) <= set(waiting)
 
+    def is_stopping_message(self, message: QueuedMessage) -> bool:
+        """Return whether a verdict said this message, as it reads now, could not wait."""
+        return message in self._stopping
+
     def report_stop(self) -> None:
         """Hand ``on_stop`` the messages, as the judge read them, that this reply's verdicts say it cannot wait for."""
         if self.on_stop is not None and self._stopping:

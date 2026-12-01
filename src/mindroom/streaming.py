@@ -366,6 +366,7 @@ class _LiveStateKey:
     activity_key: tuple[int, bool]
     compactions_key: tuple[ReplyCompactions | None, int]
     tools_key: tuple[bool, int, int, int]
+    pending_mid_turn: tuple[dict[str, str], ...]
 
 
 def interactive_response_for_visible_body(
@@ -635,6 +636,7 @@ class StreamingResponse:
     pipeline_timing: DispatchPipelineTiming | None = None
     visible_event_id_callback: Callable[[str], None] | None = None
     visible_progress_callback: Callable[[str, Sequence[ToolTraceEntry]], None] | None = None
+    pending_mid_turn_callback: Callable[[], tuple[dict[str, str], ...]] | None = None
     # The stream writes its reply through the reply's records. Each direct
     # progress edit is recorded before it is sent: ``progress_write_ahead``
     # defers an edit the records hold back, and refuses one they reject, which
@@ -910,6 +912,7 @@ class StreamingResponse:
                 self._tool_progress_version,
                 len(self.tool_trace),
             ),
+            pending_mid_turn=self.pending_mid_turn_callback() if self.pending_mid_turn_callback is not None else (),
         )
         cached = self._live_state_cache
         if cached is not None and cached[0] == key:
@@ -947,6 +950,7 @@ class StreamingResponse:
                 if cached is not None and cached[0].compactions_key == key.compactions_key
                 else (tuple(self.compactions.content() or ()) if self.compactions is not None else ())
             ),
+            pending_mid_turn=key.pending_mid_turn,
         )
         self._live_state_cache = (key, docs)
         return self.event_id, docs
@@ -2563,6 +2567,7 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
     pipeline_timing: DispatchPipelineTiming | None = None,
     visible_event_id_callback: Callable[[str], None] | None = None,
     visible_progress_callback: Callable[[str, Sequence[ToolTraceEntry]], None] | None = None,
+    pending_mid_turn_callback: Callable[[], tuple[dict[str, str], ...]] | None = None,
     latest_thread_event_id: str | None = None,
     final_text_transform: FinalTextTransform | None = None,
     transport_is_current: Callable[[], Awaitable[bool]] | None = None,
@@ -2597,6 +2602,7 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
         pipeline_timing=pipeline_timing,
         visible_event_id_callback=visible_event_id_callback,
         visible_progress_callback=visible_progress_callback,
+        pending_mid_turn_callback=pending_mid_turn_callback,
         terminal_edit=terminal_edit,
         terminal_send=terminal_send,
         transport_is_current=transport_is_current,
@@ -2749,6 +2755,7 @@ async def stream_progress_edits(
     active_model: Callable[[], Mapping[str, str] | None] | None = None,
     ai_run_progress: ReplyAiRunProgress | None = None,
     visible_progress_callback: Callable[[str, Sequence[ToolTraceEntry]], None] | None = None,
+    pending_mid_turn_callback: Callable[[], tuple[dict[str, str], ...]] | None = None,
     transport_is_current: Callable[[], Awaitable[bool]] | None = None,
 ) -> AsyncIterator[ProgressPublisher]:
     """Stream progress into one existing reply whose terminal update belongs to the caller.
@@ -2781,6 +2788,7 @@ async def stream_progress_edits(
         active_model=active_model,
         ai_run_progress=ai_run_progress,
         visible_progress_callback=visible_progress_callback,
+        pending_mid_turn_callback=pending_mid_turn_callback,
         transport_is_current=transport_is_current,
         progress_write_ahead=progress_write_ahead,
         progress_delivered=progress_delivered,

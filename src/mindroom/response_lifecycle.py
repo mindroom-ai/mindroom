@@ -247,6 +247,25 @@ class _Conversation:
         """Snapshot queued text in admission order without consuming any event."""
         return tuple(self._pending_messages.values())
 
+    def pending_mid_turn_snapshot(self) -> tuple[dict[str, str], ...]:
+        """Return pending indicators in admission order, excluding remarks between people."""
+        gate = self.mid_turn_gate
+        entries: list[dict[str, str]] = []
+        for message in self._pending_messages.values():
+            if (
+                self.active_requester_id is not None
+                and message.mentions_nobody
+                and message.requester_id != self.active_requester_id
+            ):
+                continue
+            steering = (
+                self._steers_directly(message)
+                or message.event_id in self.stopped_reply_event_ids
+                or (gate is not None and gate.is_stopping_message(message))
+            )
+            entries.append({"event_id": message.event_id, "state": "steering" if steering else "queued"})
+        return tuple(entries)
+
     def interrupting_snapshot(self) -> tuple[QueuedMessage, ...]:
         """Snapshot the waiting messages that may interrupt the running reply: all but Queue ones."""
         return tuple(message for message in self._pending_messages.values() if message.mode is not MidTurnMode.QUEUE)
@@ -662,6 +681,11 @@ class ResponseLifecycleCoordinator:
         if conversation is None or conversation.mid_turn_gate is None:
             return None
         return conversation.mid_turn_gate.record_visible_response
+
+    def pending_mid_turn_callback(self, target: MessageTarget) -> Callable[[], tuple[dict[str, str], ...]] | None:
+        """Read live indicators from the active conversation, whether or not it has a judge."""
+        conversation = self._conversations.get(target.lifecycle_key)
+        return conversation.pending_mid_turn_snapshot if conversation is not None else None
 
     @staticmethod
     def _should_signal_queued_message(
