@@ -14,6 +14,8 @@ from mindroom.server_fetch_httpx2 import ServerFetchAsyncHTTPX2Transport
 from mindroom.server_fetch_url import (
     ServerFetchAsyncHTTPTransport,
     ServerFetchUrlError,
+    _is_loopback_hostname,
+    is_loopback_url_target,
     validate_server_fetch_url,
     validated_connect_addresses,
 )
@@ -270,6 +272,52 @@ def test_loopback_opt_in_allows_localhost_subdomains_direct_literals_and_public_
         lambda *_args, **_kwargs: _addrinfo(resolved_ip),
     )
     assert validate_server_fetch_url(url, allow_loopback=True) == url
+
+
+@pytest.mark.parametrize(
+    ("hostname", "expected"),
+    [
+        ("localhost", True),
+        ("LOCALHOST.", True),
+        ("app.localhost", True),
+        ("sub.app.localhost.", True),
+        ("localhost.localdomain", False),
+        ("localhost.evil.com", False),
+        (".localhost", False),
+        ("foo%20.localhost", False),
+        ("127.0.0.1", False),
+        ("::1", False),
+        ("", False),
+    ],
+)
+def test_is_loopback_hostname_classifies_localhost_and_subdomains(hostname: str, expected: bool) -> None:
+    """Shared loopback hostname classifier matches localhost and valid *.localhost subdomains only."""
+    assert _is_loopback_hostname(hostname) is expected
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("http://localhost:3000/app", True),
+        ("https://SUB.LOCALHOST.:5173/", True),
+        ("http://127.0.0.1:8080/", True),
+        ("http://127.0.0.2:8080/", True),
+        ("http://[::1]:8000/", True),
+        ("http://[::ffff:127.0.0.1]:8080/", True),
+        ("http://localhost.localdomain:3000/", False),
+        ("http://localhost.evil.com/", False),
+        ("http://10.0.0.1/", False),
+        ("http://0.0.0.0:8080/", False),
+        ("http://169.254.169.254/", False),
+        ("http://[::1%25lo0]:8080/", False),
+        ("http://.localhost:3000/", False),
+        ("ws://localhost:3000/", False),
+        ("file:///etc/passwd", False),
+    ],
+)
+def test_is_loopback_url_target_classifies_http_loopback_urls(url: str, expected: bool) -> None:
+    """Shared loopback URL target classifier matches HTTP(S) localhost, *.localhost, and loopback IP literals."""
+    assert is_loopback_url_target(url) is expected
 
 
 def test_validate_server_fetch_url_keeps_metadata_blocked_when_private_is_enabled() -> None:

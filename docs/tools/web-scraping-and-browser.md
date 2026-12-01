@@ -39,6 +39,7 @@ Private, loopback, link-local, multicast, reserved, and cloud-metadata targets a
 Unless a worker egress proxy is set, DNS answers that change after a URL is checked cannot redirect the connection to an internal service.
 Only the `browser` tool can opt into private networks, with [`allow_private_networks`](#browser-configuration).
 In Computer mode, the `browser` tool also opens worker-local loopback previews such as `http://localhost:5173` without that option; see [Preview a local web app](worker-computer.md#preview-a-local-web-app).
+On a paired desktop bridge with stable targeting, local loopback destinations (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`) are governed locally by `browser.allow_loopback` in the desktop native config (default `false`, separate from `allow_private_networks` so LAN and private ranges stay blocked); changing it requires restarting the desktop bridge.
 
 ### Egress Proxy for Browsers
 
@@ -423,6 +424,8 @@ Chromium is taken from `BROWSER_EXECUTABLE_PATH`, `chromium`, or `google-chrome-
 | `device_id` | `text` | `null` | Required for the desktop target: device ID printed by `mindroom desktop login`. |
 | `device_ed25519` | `text` | `null` | Required for the desktop target: Ed25519 fingerprint of that device. |
 | `timeout_seconds` | `number` | `90` | Desktop-target timeout, from 1 to 120 seconds. |
+
+For loopback-only access on a paired desktop bridge (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`) without enabling `allow_private_networks`, set `browser.allow_loopback: true` in the desktop native config (default `false`; requires restarting the desktop bridge) or toggle **Allow localhost & loopback** in **Settings -> This Mac -> Browser Control**.
 
 ```yaml
 agents:

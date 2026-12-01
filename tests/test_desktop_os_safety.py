@@ -1703,7 +1703,7 @@ def test_per_app_guidance_hint_covers_expanded_macos_app_families() -> None:
         ),
         "browser": (
             ("com.apple.Safari", "org.mozilla.firefox"),
-            ("non-Chromium", "Cmd+L"),
+            ("non-Chromium", "desktop browser target", "Cmd+L"),
         ),
         "workspace": (
             ("md.obsidian", "com.linear"),

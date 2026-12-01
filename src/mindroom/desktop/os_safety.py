@@ -110,7 +110,7 @@ _DOCUMENT_DECK_APP_HINT = (
     "and verify layout or formatting changes via fresh state or screenshot."
 )
 _NON_CHROMIUM_BROWSER_HINT = (
-    "Browser hint: non-Chromium browsers cannot use the MindRoom browser tool; "
+    "Browser hint: non-Chromium browsers cannot be driven by the desktop browser target; "
     "use Cmd+L to focus the address bar, wait for pages to load, and confirm before form submissions or logins."
 )
 _ELECTRON_WORKSPACE_HINT = (

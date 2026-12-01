@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib.util
-import ipaddress
 import json
 import os
 import re
@@ -30,7 +29,7 @@ from mindroom.desktop.browser_contract import (
 )
 from mindroom.desktop.native_config import NativeBrowserConfig, NativeConfigError, validate_local_cdp_url
 from mindroom.path_confinement import open_directory_within_root
-from mindroom.server_fetch_url import ServerFetchUrlError, validate_server_fetch_url
+from mindroom.server_fetch_url import ServerFetchUrlError, is_loopback_url_target, validate_server_fetch_url
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -42,8 +41,8 @@ type LocalBrowserMode = Literal["extension", "profile", "cdp"]
 _ALL_WEBSOCKETS_PATTERN = re.compile(r".*")
 _LOOPBACK_BLOCKED_GUIDANCE = (
     "Localhost/loopback URLs are blocked by the desktop browser policy. "
-    "Enable localhost/loopback access in Settings -> This Mac -> Browser Control "
-    "(or set `browser.allow_loopback` to true)."
+    "Enable `Allow localhost & loopback` in Settings -> This Mac -> Browser Control, "
+    "or set `browser.allow_loopback: true` in native config and restart the desktop bridge."
 )
 _CDP_DISCOVERY_MAX_BYTES = 64 * 1024
 _CDP_DISCOVERY_TIMEOUT_SECONDS = 10.0
@@ -271,29 +270,6 @@ def write_pdf_artifact(output_dir: Path, pdf_bytes: bytes) -> Path:
     return output_dir / "pdfs" / filename
 
 
-def _is_loopback_http_url(raw_url: str) -> bool:
-    """Return whether ``raw_url`` is an HTTP(S) URL targeting localhost, *.localhost, or a loopback IP literal."""
-    try:
-        parsed = urlsplit(raw_url.strip())
-        if parsed.scheme.lower() not in {"http", "https"}:
-            return False
-        hostname = parsed.hostname
-    except ValueError:
-        return False
-    if not hostname:
-        return False
-    host = hostname.rstrip(".").lower()
-    if host == "localhost" or host.endswith(".localhost"):
-        return True
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
-        address = address.ipv4_mapped
-    return address.is_loopback
-
-
 async def install_browser_page_guards(
     page: Page,
     *,
@@ -343,9 +319,8 @@ async def validate_local_browser_url(
     except ServerFetchUrlError as exc:
         if (
             not allow_loopback
-            and not allow_private_networks
             and exc.reason in {"private_hostname", "private_address", "blocked_address"}
-            and _is_loopback_http_url(raw_url)
+            and is_loopback_url_target(raw_url)
         ):
             raise PlaywrightBrowserError(_LOOPBACK_BLOCKED_GUIDANCE) from exc
         raise PlaywrightBrowserError(str(exc)) from exc

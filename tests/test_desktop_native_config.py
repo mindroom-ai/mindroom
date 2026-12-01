@@ -628,6 +628,22 @@ def test_browser_allow_loopback_defaults_false_and_round_trips(tmp_path: Path) -
     assert reloaded.browser.allow_loopback is True
     assert reloaded.browser.allow_private_networks is False
 
-    with pytest.raises(NativeConfigError, match="allow_loopback must be a boolean") as bad_direct:
+    with pytest.raises(NativeConfigError) as bad_direct:
         NativeBrowserConfig(allow_loopback="yes")  # type: ignore[arg-type]
     assert bad_direct.value.code == "invalid_request"
+    assert str(bad_direct.value) == "Native desktop browser allow_loopback must be a boolean."
+
+    with pytest.raises(NativeConfigError) as bad_payload:
+        NativeDesktopConfig.from_payload(
+            _payload(
+                browser={
+                    "enabled": False,
+                    "executable_path": None,
+                    "user_data_dir": None,
+                    "timeout_seconds": 90,
+                    "allow_loopback": "yes",
+                },
+            ),
+        )
+    assert bad_payload.value.code == "invalid_request"
+    assert str(bad_payload.value) == "Native desktop browser allow_loopback must be a boolean."

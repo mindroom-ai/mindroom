@@ -261,6 +261,7 @@ The extension connects automatically over local per-user Native Messaging and re
 Open the **MindRoom Browser Control** toolbar popup to check connection status, pause or resume automation, attach or detach tabs, or click **Use This Browser** to switch the active browser when more than one Chromium browser is connected.
 
 See [`browser`](web-scraping-and-browser.md#browser) for the desktop target's configuration and supported actions.
+Localhost and loopback destinations (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`) are blocked by default on the desktop browser target. To allow local development servers without enabling `allow_private_networks` for LAN addresses, turn on **Allow localhost & loopback** in **Settings -> This Mac -> Browser Control** or set `browser.allow_loopback: true` in the desktop native config (default `false`) and restart the desktop bridge.
 For app-level control of the browser window, or for Safari and other browsers, allowlist the browser as an application.
 
 ## Security Model

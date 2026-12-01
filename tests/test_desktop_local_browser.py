@@ -1659,8 +1659,10 @@ async def test_local_browser_loopback_blocked_guidance_and_profile_opt_in(
     ):
         with pytest.raises(PlaywrightBrowserError) as loopback_err:
             await strict.execute("open", {"targetUrl": loopback_url})
+        assert "Allow localhost & loopback" in str(loopback_err.value)
         assert "Settings -> This Mac -> Browser Control" in str(loopback_err.value)
-        assert "browser.allow_loopback" in str(loopback_err.value)
+        assert "browser.allow_loopback: true" in str(loopback_err.value)
+        assert "restart the desktop bridge" in str(loopback_err.value)
     for non_loopback_blocked in (
         "file:///etc/passwd",
         "http://10.0.0.1/internal",
