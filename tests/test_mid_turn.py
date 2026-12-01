@@ -2608,7 +2608,11 @@ async def test_requester_steer_releases_wait_during_an_unresolved_auto_judgment(
     answer_judgment.set()
     gate.report_stop()
     assert queue.stopped_reply_event_ids == set()
-    assert queue.requester_steer_event_ids == {"$steer"}
+    assert {
+        message.event_id
+        for message in queue.pending_message_snapshot()
+        if QueuedHumanNoticeReservation(queue, message.event_id).stopped_reply
+    } == {"$steer"}
 
 
 @pytest.mark.asyncio
@@ -2689,7 +2693,8 @@ async def test_other_requesters_steer_uses_auto_wait_policy() -> None:
     assert not waiter.done()
     assert len(judged) == 1
     assert queue.requester_steer_snapshot() == ()
-    assert queue.requester_steer_event_ids == set()
+    assert not bob.stopped_reply
+    assert not QueuedHumanNoticeReservation(queue, "$later").stopped_reply
     queue.mid_turn_gate.report_stop()
     assert not bob.stopped_reply
     bob.release()
@@ -2704,15 +2709,16 @@ def test_binding_a_requester_latches_only_their_waiting_steers() -> None:
     queue.add_waiting_human_message("$mine", text="Use X", requester_id=_REQUESTER, mode=MidTurnMode.STEER)
     queue.add_waiting_human_message("$theirs", text="Use Y", requester_id=_OTHER, mode=MidTurnMode.STEER)
     queue.add_waiting_human_message("$auto", text="Use Z", requester_id=_REQUESTER)
+    notices = [QueuedHumanNoticeReservation(queue, event_id) for event_id in ("$mine", "$theirs", "$auto")]
     # Admitted while no reply holds the lock, a Steer is not yet anyone's direct one.
-    assert queue.requester_steer_event_ids == set()
+    assert not any(notice.stopped_reply for notice in notices)
     assert queue.requester_steer_snapshot() == ()
     queue.bind_active_requester(_REQUESTER)
-    assert queue.requester_steer_event_ids == {"$mine"}
+    assert [notice.stopped_reply for notice in notices] == [True, False, False]
     assert [message.event_id for message in queue.requester_steer_snapshot()] == ["$mine"]
     queue.bind_active_requester(None)
     assert queue.requester_steer_snapshot() == ()
-    assert QueuedHumanNoticeReservation(queue, "$mine").stopped_reply
+    assert [notice.stopped_reply for notice in notices] == [True, False, False]
 
 
 async def _steers_after_tool_batch(queue: _Conversation) -> tuple[bool | None, list[Message]]:

@@ -292,15 +292,6 @@ class _Conversation:
         """Snapshot the waiting Steer messages of the person the running reply answers now."""
         return tuple(message for message in self._pending_messages.values() if self._steers_directly(message))
 
-    @property
-    def requester_steer_event_ids(self) -> set[str]:
-        """Return the pending messages sent as Steer by a requester while their reply was active."""
-        return {
-            event_id
-            for event_id in self.active_requester_event_ids
-            if (message := self._pending_messages.get(event_id)) is not None and message.mode is MidTurnMode.STEER
-        }
-
     def _is_requester_steer_event(self, event_id: str) -> bool:
         if event_id not in self.active_requester_event_ids:
             return False

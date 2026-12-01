@@ -3365,7 +3365,7 @@ async def test_explicit_steer_mark_survives_notice_release_and_edit_but_auto_ver
     steer = reserve("$steer", alice, MidTurnMode.STEER)
     auto = reserve("$auto", alice, MidTurnMode.AUTO)
     kept = reserve("$kept", alice, MidTurnMode.STEER)
-    assert queue.requester_steer_event_ids == {"$steer", "$kept"}
+    assert (steer.stopped_reply, auto.stopped_reply, kept.stopped_reply) == (True, False, True)
     judge.set()
     await asyncio.wait_for(judged.wait(), SETTLE_TIMEOUT_SECONDS)
     assert queue.stopped_reply_event_ids == {"$steer", "$auto", "$kept"}
@@ -3383,11 +3383,12 @@ async def test_explicit_steer_mark_survives_notice_release_and_edit_but_auto_ver
     edit(auto, "$auto")
     assert (steer.stopped_reply, auto.stopped_reply) == (True, False)
     assert queue.stopped_reply_event_ids == set()
-    assert queue.requester_steer_event_ids == {"$kept"}
+    assert [message.event_id for message in queue.requester_steer_snapshot()] == ["$kept"]
 
     finish.set()
     await asyncio.wait_for(reply, SETTLE_TIMEOUT_SECONDS)
     assert queue.active_requester_id is None
+    assert queue.requester_steer_snapshot() == ()
     assert kept.stopped_reply
     await asyncio.wait_for(
         lifecycle.run_locked_response(
@@ -3401,7 +3402,7 @@ async def test_explicit_steer_mark_survives_notice_release_and_edit_but_auto_ver
     )
     kept.release()
     assert kept.stopped_reply
-    assert (queue.stopped_reply_event_ids, queue.requester_steer_event_ids) == (set(), set())
+    assert queue.stopped_reply_event_ids == set()
     assert not queue.has_pending_human_messages()
 
 
@@ -3659,9 +3660,9 @@ async def test_lock_acquisition_releases_turn_notices_before_binding_requester()
     async def locked_op() -> str:
         assert conversation.active_requester_id == alice
         assert conversation.pending_human_messages == 0
-        assert conversation.requester_steer_event_ids == set()
         assert conversation.requester_steer_snapshot() == ()
         assert not turn_notice.active
+        assert not turn_notice.stopped_reply
         return "ok"
 
     with patch.object(conversation, "bind_active_requester", side_effect=spy_bind):
@@ -3676,7 +3677,6 @@ async def test_lock_acquisition_releases_turn_notices_before_binding_requester()
     assert result == "ok"
     assert pending_when_binding == [(alice, 0), (None, 0)]
     assert not conversation.has_pending_human_messages()
-    assert conversation.requester_steer_event_ids == set()
 
 
 @pytest.mark.asyncio
@@ -4223,7 +4223,7 @@ async def test_held_notice_hitting_busy_lock_preserves_rich_queued_message_and_r
     )
     await asyncio.wait_for(bob_entered.wait(), timeout=2.0)
 
-    alice_state_in_lock: list[tuple[int, bool, bool, set[str]]] = []
+    alice_state_in_lock: list[tuple[int, bool, bool, bool]] = []
 
     async def alice_reply() -> None:
         alice_state_in_lock.append(
@@ -4231,7 +4231,7 @@ async def test_held_notice_hitting_busy_lock_preserves_rich_queued_message_and_r
                 conversation.pending_human_messages,
                 notice_v1.active,
                 notice_v2.active,
-                set(conversation.requester_steer_event_ids),
+                notice_v1.stopped_reply or notice_v2.stopped_reply,
             ),
         )
 
@@ -4256,7 +4256,7 @@ async def test_held_notice_hitting_busy_lock_preserves_rich_queued_message_and_r
     release_bob.set()
     await asyncio.wait_for(asyncio.gather(bob_task, alice_task), timeout=2.0)
 
-    assert alice_state_in_lock == [(0, False, False, set())]
+    assert alice_state_in_lock == [(0, False, False, False)]
     assert not notice_v1.active
     assert not notice_v2.active
     assert not conversation.has_pending_human_messages()
