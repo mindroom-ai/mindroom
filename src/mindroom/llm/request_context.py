@@ -24,6 +24,7 @@ __all__ = [
     "bind_llm_request_log_context",
     "bind_request_headers",
     "current_llm_request_log_context",
+    "has_bound_request_headers",
     "json_safe",
 ]
 
@@ -101,6 +102,11 @@ def bind_request_headers(headers: Callable[[], Mapping[str, str]] | None) -> Ite
         yield
     finally:
         _REQUEST_HEADERS.reset(token)
+
+
+def has_bound_request_headers() -> bool:
+    """Return whether dispatch has a header callback without calling it."""
+    return _REQUEST_HEADERS.get() is not None
 
 
 def apply_request_headers(kwargs: dict[str, Any]) -> tuple[dict[str, Any], Mapping[str, str]]:

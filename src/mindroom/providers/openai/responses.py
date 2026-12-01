@@ -15,11 +15,10 @@ from mindroom.llm.request_context import apply_request_headers
 from mindroom.llm.request_identity import v2_digest, wire_context_key
 from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
 from mindroom.native_compaction import native_compaction_route
-from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, finished_turn
+from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, cache_route_stamp, finished_turn
 from mindroom.providers.extra_kwargs import sdk_request_body, settings_params
 from mindroom.providers.openai.adapter_common import (
     SDKClients,
-    cache_route_stamp,
     dynamic_routing_headers,
     request_settings,
     with_large_fields_untyped,
@@ -42,7 +41,7 @@ from mindroom.providers.openai.responses_wire import (
     responses_stop_reason,
     usage_report,
 )
-from mindroom.providers.wire_options import extract_header, merge_headers, non_secret_routing_headers
+from mindroom.providers.wire_options import extract_header, merge_headers
 from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import route_request_tokens
 from mindroom.tool_system.context_bound_streams import closing_async_stream
@@ -139,53 +138,34 @@ class ResponsesAdapter:
         client_headers: Mapping[str, Any] | None = None,
     ) -> str:
         settings = self.settings
-        field = settings.effective_body_field
-        cache_key = settings.prompt_cache_key if self.wire.route == "codex" else None
+        defaults, session = None, None
+        codex = self.wire.route == "codex"
+        if codex:
+            defaults = settings.effective_default_headers()
+            if client_headers is not None:
+                # Only the borrowed account can replace a configured default here, not unrelated SDK defaults.
+                defaults.pop(_CODEX_ACCOUNT_HEADER, None)
+                account = extract_header(client_headers, _CODEX_ACCOUNT_HEADER)
+            elif "default_headers" not in (settings.client_params or {}):
+                account = codex_account_id(codex_home=settings.codex_home)
+            else:
+                account = None
+            defaults = merge_headers(defaults, {_CODEX_ACCOUNT_HEADER: account})
+            if settings.session_id:
+                session = codex_session_headers(settings.session_id)
         return v2_digest(
             (
                 self.identity.id,
                 self.identity.provider,
                 self.identity.endpoint,
                 self.wire.route,
-                field("model", self.identity.id),
-                self._routing_headers(injected, client_headers),
-                settings.routing_query(),
-                field("prompt_cache_key", cache_key or None),
-                field("prompt_cache_retention", settings.prompt_cache_retention),
-                field("prompt_cache_options", settings.prompt_cache_options),
-                field("provider"),
-                field("models"),
-                field("route"),
-                field("preset"),
-            ),
-        )
-
-    def _routing_headers(
-        self,
-        injected: Mapping[str, str] | None,
-        client_headers: Mapping[str, Any] | None,
-    ) -> dict[str, str]:
-        settings = self.settings
-        codex = self.wire.route == "codex"
-        default = settings.effective_default_headers()
-        if codex:
-            if client_headers is not None:
-                # Only the borrowed account can replace a configured default here, not unrelated SDK defaults.
-                default.pop(_CODEX_ACCOUNT_HEADER, None)
-                account = extract_header(client_headers, _CODEX_ACCOUNT_HEADER)
-            elif "default_headers" not in (settings.client_params or {}):
-                account = codex_account_id(codex_home=settings.codex_home)
-            else:
-                account = None
-            default = merge_headers(default, {_CODEX_ACCOUNT_HEADER: account})
-        session = codex_session_headers(settings.session_id) if codex and settings.session_id else None
-        return non_secret_routing_headers(
-            merge_headers(
-                settings.client_tenant_headers(),
-                default,
-                session,
-                settings.effective_request_headers(),
-                injected,
+                *settings.routing_parts(
+                    self.identity.id,
+                    injected,
+                    cache_key=settings.prompt_cache_key if codex else None,
+                    defaults=defaults,
+                    session=session,
+                ),
             ),
         )
 
@@ -361,7 +341,7 @@ class ResponsesAdapter:
             raise ValueError(msg)
         timer = TurnTimer()
         kwargs, injected = apply_request_headers(await asyncio.to_thread(self._request_kwargs, request))
-        dynamic = dynamic_routing_headers(kwargs, injected)
+        dynamic = dynamic_routing_headers(kwargs, injected, tracked=self.settings.routing_headers()) if injected else {}
         accumulator = ResponsesStream(
             provider=self.identity.provider,
             store=request_store(self.wire, request),

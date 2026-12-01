@@ -8,6 +8,7 @@ from math import isfinite
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.llm.message_meta import ModelProvenance
+from mindroom.llm.request_context import has_bound_request_headers
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -179,12 +180,15 @@ def _assess_unanchored(
     same_route = [msg for msg in messages if msg.role == "assistant" and _could_match_route(msg, model.identity)]
     # LEGACY_COMPAT: Cache stamps from before wire-derived request identity.
     # Legacy format: unversioned digests (or no stamps) on stored assistant messages.
-    # Last legacy release: v2026.12.11 on main at this change; the replacement writes v2-prefixed digests.
+    # Last legacy release: v2026.12.13 on main at this change; the replacement writes v2-prefixed digests.
     # Handling: a legacy touch can establish idle expiry but cannot prove warmth or a routing mismatch.
     # Coverage: tests/test_prompt_cache.py.
-    candidates = [
-        msg for msg in same_route if not is_v2_stamp(msg.meta.cache_routing) or msg.meta.cache_routing == routing
-    ]
+    # A bound callback may reach the same dynamic route again. Only dispatch can evaluate it.
+    candidates = (
+        same_route
+        if has_bound_request_headers()
+        else [msg for msg in same_route if not is_v2_stamp(msg.meta.cache_routing) or msg.meta.cache_routing == routing]
+    )
     if not candidates:
         return PromptCacheState(
             status=PromptCacheStatus.COLD,
@@ -244,6 +248,7 @@ def assess_request_prompt_cache(
         and is_v2_stamp(meta.request_identity)
         and prefix is not None
         and prefix != meta.request_identity
+        and (not is_v2_stamp(meta.cache_routing) or meta.cache_routing == routing)
         else "prefix_unverified"
     )
     return _assess_unanchored(model, policy, messages[boundary + 1 :], now=now, routing=routing, reason=reason)

@@ -1225,6 +1225,30 @@ async def test_injected_claude_betas_stamp_routing_and_reject_warm_only_dispatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["anthropic", "bedrock_claude"])
+async def test_claude_dispatch_tracks_routing_headers_and_implicit_version(tmp_path: Path, route: str) -> None:
+    """A configured tenant partitions the cache; repeating the SDK version or adding a trace does not."""
+    wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
+    provider = route_provider(route, tmp_path, wire, extra_kwargs={"default_headers": {"X-Tenant-ID": "A"}})
+    warm = ModelRequest(messages=_user(), overrides=RequestOverrides(warm_cache_only=True))
+    await claude_turn(provider, warm)
+    version = wire.requests[0].headers["anthropic-version"]
+    with bind_request_headers(lambda: {"Anthropic-Version": version, "x-trace": "trace-1"}):
+        unchanged = await claude_turn(provider, warm)
+    assert unchanged.message.meta.cache_routing is None
+    assert wire.requests[-1].headers["x-trace"] == "trace-1"
+
+    with bind_request_headers(lambda: {"x-tenant-id": "B"}):
+        with pytest.raises(WarmCacheUnavailableError, match="routing_key_mismatch"):
+            await claude_turn(provider, warm)
+        assert len(wire.requests) == 2
+        changed = await claude_turn(provider, replace(warm, overrides=RequestOverrides()))
+    assert wire.requests[-1].headers.get_list("x-tenant-id") == ["B"]
+    assert is_v2_stamp(changed.message.meta.cache_routing)
+    assert changed.message.meta.cache_routing != provider.cache_route_key
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("route", "bound"),
     [("anthropic", True), ("vertexai_claude", True), ("bedrock_claude", False)],

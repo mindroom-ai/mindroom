@@ -242,7 +242,8 @@ def _plan(inner: ModelProvider, request: ModelRequest, state: _State | None) -> 
 
     None sends it as it was built: an unknown wire context or a read-only request that does not continue the hold.
     """
-    route = inner.context_key(replace(request, messages=()))
+    # A participation decision turns off tool choice but shares the reply's held prompt.
+    route = inner.context_key(replace(request, messages=(), tool_choice=None))
     if route is None:
         return None
     messages = request.messages

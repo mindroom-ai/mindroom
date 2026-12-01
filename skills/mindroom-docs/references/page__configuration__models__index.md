@@ -655,14 +655,14 @@ A null, empty, or whitespace-only `base_url`, `project_id`, `region`, `location`
 | Provider | Accepted keys |
 |----------|---------------|
 | `zai`, `llama_cpp` (standard Chat Completions keys) | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `frequency_penalty`, `logit_bias`, `logprobs`, `max_completion_tokens`, `max_tokens`, `metadata`, `organization`, `presence_penalty`, `reasoning_effort`, `request_params`, `seed`, `service_tier`, `stop`, `store`, `strict_output`, `temperature`, `timeout`, `top_logprobs`, `top_p`, `user`, `verbosity` |
-| `openai` with Chat Completions | The Chat Completions keys, plus `prompt_cache_retention` |
+| `openai` with Chat Completions | The Chat Completions keys, plus `prompt_cache_options`, `prompt_cache_retention` |
 | `azure` | The Chat Completions keys, plus `api_version`, `azure_endpoint`, `azure_deployment`, and `azure_ad_token` |
 | `openrouter` with Chat Completions | The Chat Completions keys, plus `models` and `extended_cache_time` |
 | `deepseek` | The Chat Completions keys, plus `use_thinking` |
 | `kimi` | The Chat Completions keys, plus `kimi_home` and `prompt_cache_key` |
 | `groq` | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_headers`, `extra_query`, `frequency_penalty`, `logit_bias`, `logprobs`, `max_tokens`, `presence_penalty`, `request_params`, `seed`, `stop`, `temperature`, `timeout`, `top_logprobs`, `top_p`, `user` |
 | `cerebras` | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `max_completion_tokens`, `parallel_tool_calls`, `repetition_penalty`, `request_params`, `strict_output`, `temperature`, `timeout`, `top_k`, `top_p` |
-| `openai` or `openrouter` with Responses | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `include`, `max_output_tokens`, `max_tool_calls`, `metadata`, `organization`, `parallel_tool_calls`, `prompt_cache_retention`, `reasoning`, `reasoning_effort`, `reasoning_summary`, `request_params`, `service_tier`, `store`, `strict_output`, `temperature`, `timeout`, `top_p`, `truncation`, `user`, `verbosity` |
+| `openai` or `openrouter` with Responses | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `include`, `max_output_tokens`, `max_tool_calls`, `metadata`, `organization`, `parallel_tool_calls`, `prompt_cache_options`, `prompt_cache_retention`, `reasoning`, `reasoning_effort`, `reasoning_summary`, `request_params`, `service_tier`, `store`, `strict_output`, `temperature`, `timeout`, `top_p`, `truncation`, `user`, `verbosity` |
 | `codex` | The Responses keys without `max_output_tokens` and `temperature`, which the Codex endpoint rejects, plus `codex_home`, `default_instructions`, `prompt_cache_key`, and `session_id` |
 | `anthropic` | `api_key`, `auth_token`, `base_url`, `betas`, `cache_system_prompt`, `client_params`, `context_management`, `default_headers`, `extended_cache_time`, `max_tokens`, `output_config`, `request_params`, `stop_sequences`, `temperature`, `thinking`, `timeout`, `top_k`, `top_p` |
 | `claude_code` | `api_key`, `cli_path`, `effort` |
@@ -699,7 +699,8 @@ Set `extra_kwargs.cache_system_prompt: false` to turn off MindRoom's Claude cach
 
 The `openai` and `openrouter` Responses routes and `codex` rely on provider-managed caching; on the public OpenAI API, GPT-5.6 and later also get an explicit cache breakpoint after the stable part of the system prompt.
 See [OpenAI's prompt caching guide](https://developers.openai.com/api/docs/guides/prompt-caching) for eligibility and accounting.
-Set `extra_kwargs.prompt_cache_retention: "24h"` on a supported OpenAI or Codex model to request 24-hour retention.
+Set `extra_kwargs.prompt_cache_retention: "24h"` on a supported OpenAI or Codex model to request up to 24 hours of retention.
+On OpenAI models that support it, `extra_kwargs.prompt_cache_options` can set a minimum lifetime for each breakpoint: `ttl: "30m"` on Chat Completions, or `ttl: "30m"` or `ttl: "12h"` on Responses.
 Set `extra_kwargs.cache_system_prompt: false` to stop MindRoom from relying on that route's prompt cache; on Responses it also turns off the explicit breakpoint, but does not disable implicit provider caching.
 Chat Completions providers other than OpenRouter Claude routes keep their usual request format.
 

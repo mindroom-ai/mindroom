@@ -292,7 +292,7 @@ def test_configured_model_family_cache_policy(config: ModelConfig, expected: Pro
             "openai",
             "responses",
             {"prompt_cache_options": {"ttl": "12h", "mode": "explicit"}},
-            PromptCachePolicy(warm_ttl_seconds=240, cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds),
+            None,
         ),
         (
             "openai",
@@ -300,6 +300,7 @@ def test_configured_model_family_cache_policy(config: ModelConfig, expected: Pro
             {"prompt_cache_options": {"ttl": "12h"}},
             PromptCachePolicy(warm_ttl_seconds=240, cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds),
         ),
+        ("openai", None, {"prompt_cache_options": {"mode": "explicit"}}, None),
         ("openai", "chat_completions", {"prompt_cache_options": {"ttl": "12h"}}, ELASTIC_PROMPT_CACHE),
         (
             "openai",

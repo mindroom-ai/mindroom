@@ -10087,6 +10087,7 @@ depends_on = [
     "mindroom.constants",
     "mindroom.llm",
     "mindroom.model_usage",
+    "mindroom.providers.extra_kwargs",
     "mindroom.providers.names",
     "mindroom.tls_trust",
     "mindroom.tool_system.context_bound_streams",

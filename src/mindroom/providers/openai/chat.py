@@ -19,11 +19,10 @@ from mindroom.llm.request_context import apply_request_headers
 from mindroom.llm.request_identity import v2_digest, wire_context_key
 from mindroom.logging_config import get_logger
 from mindroom.model_defaults import AZURE_OPENAI_API_VERSION_DEFAULT, OPENAI_BASE_URL_DEFAULT
-from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, finished_turn
+from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, cache_route_stamp, finished_turn
 from mindroom.providers.extra_kwargs import sdk_request_body, settings_params
 from mindroom.providers.openai.adapter_common import (
     SDKClients,
-    cache_route_stamp,
     dynamic_routing_headers,
     request_settings,
     with_large_fields_untyped,
@@ -44,7 +43,6 @@ from mindroom.providers.openai.openrouter_cache import (
     request_kwargs_with_prompt_cache,
     takes_automatic_markers,
 )
-from mindroom.providers.wire_options import merge_headers, non_secret_routing_headers
 from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import RequestParts, route_request_tokens
 
@@ -161,16 +159,7 @@ class ChatAdapter:
 
     def _cache_route_key(self, injected: Mapping[str, str] | None = None) -> str:
         settings = self.settings
-        field = settings.effective_body_field
         client = settings.client_params or {}
-        routing_headers = non_secret_routing_headers(
-            merge_headers(
-                settings.client_tenant_headers(),
-                settings.effective_default_headers(),
-                settings.effective_request_headers(),
-                injected,
-            ),
-        )
         azure_routing = (
             (
                 client.get("azure_deployment", settings.azure_deployment),
@@ -188,18 +177,14 @@ class ChatAdapter:
                 self.identity.endpoint,
                 self.wire.route,
                 self.wire.system_role,
-                field("model", self.identity.id),
                 azure_routing,
-                routing_headers,
-                settings.routing_query(),
-                field("prompt_cache_key", cache_key or None),
-                field("prompt_cache_retention", settings.prompt_cache_retention),
-                field("prompt_cache_options", settings.prompt_cache_options),
-                field("provider"),
-                # The OpenRouter wire puts a configured nonempty model list over even an authored extra body.
-                settings.models if openrouter and settings.models else field("models"),
-                field("route"),
-                field("preset"),
+                *settings.routing_parts(
+                    self.identity.id,
+                    injected,
+                    cache_key=cache_key,
+                    # OpenRouter puts a configured nonempty model list over even an authored extra body.
+                    models=settings.models if openrouter else None,
+                ),
                 (settings.cache_system_prompt, settings.extended_cache_time) if openrouter else None,
             ),
         )
@@ -219,7 +204,7 @@ class ChatAdapter:
             cache_route_key=self.cache_route_key,
             body={key: value for key, value in body.items() if key not in _NON_CONTEXT_FIELDS},
             request=request,
-            flags=(*wrapping, self._cache_control(request), self.capabilities.structured_output),
+            flags=(*wrapping, self._cache_control(request)),
         )
 
     def _parts(self, request: ModelRequest, start: int, parts: RequestParts) -> None:
@@ -282,7 +267,7 @@ class ChatAdapter:
         kwargs, injected = apply_request_headers(
             await asyncio.to_thread(self._request_kwargs, request, for_dispatch=True),
         )
-        dynamic = dynamic_routing_headers(kwargs, injected)
+        dynamic = dynamic_routing_headers(kwargs, injected, tracked=self.settings.routing_headers()) if injected else {}
         cache_routing = (
             cache_route_stamp(
                 self.cache_route_key,

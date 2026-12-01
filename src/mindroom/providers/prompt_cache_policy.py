@@ -53,20 +53,19 @@ def _ollama_prompt_cache(keep_alive: object) -> PromptCachePolicy | None:
 def _openai_prompt_cache(settings: ChatSettings | ResponsesSettings, *, auto_api: bool) -> PromptCachePolicy | None:
     retention = settings.effective_body_field("prompt_cache_retention", settings.prompt_cache_retention)
     options = settings.effective_body_field("prompt_cache_options", settings.prompt_cache_options)
+    if isinstance(options, Mapping) and options.get("mode") == "explicit":
+        # Chat has no authored breakpoints; Responses marks only the first system block, not the conversation.
+        return None
     ttl = options.get("ttl") if isinstance(options, Mapping) else None
-    explicit = isinstance(options, Mapping) and options.get("mode") == "explicit"
     # OpenAI 3.57's TTL is a minimum, independent of the older retention maximum. Only Responses accepts 12h.
     responses_api = isinstance(settings, ResponsesSettings)
-    if explicit and not (responses_api or auto_api) and not settings.has_body_overrides(("messages",)):
-        # MindRoom does not author explicit Chat breakpoints; only a raw messages override could send one.
-        return None
     long_ttl = ttl == "12h" and (responses_api or auto_api)
     has_minimum = ttl == "30m" or long_ttl
-    if not explicit and not has_minimum:
+    if not has_minimum:
         return FIXED_24H_PROMPT_CACHE if retention == "24h" else ELASTIC_PROMPT_CACHE
     warm = ELASTIC_PROMPT_CACHE.warm_ttl_seconds
-    # Explicit mode might have no breakpoint; an auto-selected API might not support the 12h request.
-    if not explicit and retention != "in_memory":
+    # An auto-selected API might not support the 12h request.
+    if retention != "in_memory":
         if ttl == "30m":
             warm = 30 * 60
         elif long_ttl and responses_api:

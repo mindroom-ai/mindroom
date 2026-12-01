@@ -15,20 +15,17 @@ from mindroom.agent_loop.run import run_agent
 from mindroom.judgment.state import JudgmentMessage
 from mindroom.llm.events import ToolStarted
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import Capabilities, DeferredTools, ModelRequest, NativeCompactionReplay, RequestOverrides
+from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay, RequestOverrides
 from mindroom.participation import ParticipationDecision, ParticipationGate
 from mindroom.participation_hook import parse_decision, participation_hook
-from mindroom.providers.pipeline.prompt_hold import held_request, prompt_hold_stream
-from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvider
 from mindroom.providers.tool_policy import disables_tools
 from tests.agent_loop.helpers import collect, context, spec, toolkit
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
-    from pathlib import Path
 
-    from mindroom.llm.provider import ModelProvider, StreamEvent
+    from mindroom.llm.provider import StreamEvent
     from mindroom.llm.runs import RunRecord
     from tests.fakes.scripted_model import ScriptStep
 
@@ -60,7 +57,7 @@ class _PolicyAwareModel(ScriptedModel):
 
 
 async def _reply(
-    model: ModelProvider,
+    model: ScriptedModel,
     gate: ParticipationGate,
     messages: Sequence[Message] | None = None,
     *,
@@ -159,27 +156,6 @@ async def test_the_decision_request_disables_provider_managed_tools() -> None:
     await _reply(model, ParticipationGate())
 
     assert model.tools_disabled == [True, False]
-
-
-@pytest.mark.asyncio
-async def test_the_decision_request_leaves_the_reply_prompt_hold_unchanged(tmp_path: Path) -> None:
-    """A no-tools decision leaves the live reply's hold and its freshness alone."""
-    model = ScriptedModel(
-        [answer(_RESPOND), answer("Useful answer"), answer(_SILENT)],
-        capabilities=Capabilities(system_updates=lambda _request: True),
-    )
-    provider = WrappedProvider(model, prompt_hold_stream, RequestProjection(held_request))
-    hold = tmp_path / "hold.json"
-    template = replace(EMPTY_REQUEST, prompt_hold=hold)
-    _, first = await _reply(provider, ParticipationGate(), request_template=template)
-    before = (hold.read_bytes(), hold.stat().st_mtime_ns)
-
-    gate = ParticipationGate()
-    messages = [*first.messages[1:], Message(role="user", content="Thanks!")]
-    await _reply(provider, gate, messages, run_id="run-2", request_template=template)
-
-    assert gate.is_declined
-    assert (hold.read_bytes(), hold.stat().st_mtime_ns) == before
 
 
 @pytest.mark.parametrize("action", ["respond", "stay_silent"])
@@ -285,6 +261,7 @@ async def test_decision_failover_records_usage_under_answering_model() -> None:
     from mindroom.llm.errors import QUOTA_EXHAUSTED, ProviderError  # noqa: PLC0415
     from mindroom.llm.provider import ModelIdentity, UsageReported  # noqa: PLC0415
     from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream  # noqa: PLC0415
+    from mindroom.providers.pipeline.wrapped import WrappedProvider  # noqa: PLC0415
     from tests.scripted_agent_helpers import raising  # noqa: PLC0415
 
     primary_id = ModelIdentity(id="primary-m", provider="Anthropic")

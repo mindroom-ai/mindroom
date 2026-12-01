@@ -88,10 +88,27 @@ def settings_from_extra_kwargs[T: DataclassInstance](
     return settings_type(**{key: _copied(value) for key, value in values.items()})
 
 
+def strip_sensitive_tool_maps(body: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy the body without credentials for hosted MCP tools, including tools authored in an extra body."""
+    safe = dict(body)
+    if isinstance(tools := safe.get("tools"), list | tuple):
+        safe["tools"] = [
+            {key: value for key, value in tool.items() if key not in {"headers", "authorization"}}
+            if isinstance(tool, Mapping) and tool.get("type") == "mcp"
+            else tool
+            for tool in tools
+        ]
+    if isinstance(extra := safe.get("extra_body"), Mapping):
+        safe["extra_body"] = strip_sensitive_tool_maps(extra)
+    return safe
+
+
 def _without_transport(name: str, value: Mapping[str, Any]) -> dict[str, Any]:
     """Copy the request settings while dropping maps that can carry arbitrarily named credentials."""
     if name == "request_params":
-        return _copied({key: item for key, item in value.items() if key not in {"extra_headers", "extra_query"}})
+        return strip_sensitive_tool_maps(
+            {key: item for key, item in value.items() if key not in {"extra_headers", "extra_query"}},
+        )
     kept: dict[str, Any] = {}
     for key, options in value.items():
         if key not in {"http_options", "httpOptions"}:
@@ -99,7 +116,7 @@ def _without_transport(name: str, value: Mapping[str, Any]) -> dict[str, Any]:
         elif isinstance(options, Mapping):
             kept[key] = {option: item for option, item in options.items() if option not in _GEMINI_HTTP_TRANSPORT}
         # Opaque or iterable SDK options can contain credentials, too. Do not include them in the report.
-    return _copied(kept)
+    return strip_sensitive_tool_maps(kept)
 
 
 def settings_params(settings: DataclassInstance) -> dict[str, Any]:
@@ -115,11 +132,12 @@ def settings_params(settings: DataclassInstance) -> dict[str, Any]:
         value = getattr(settings, field.name)
         if value is None:
             continue
-        if field.name in {"request_params", "generation_config", "generative_model_kwargs"} and isinstance(
-            value,
-            Mapping,
-        ):
+        if field.name in {"request_params", "generation_config", "generative_model_kwargs"}:
+            if not isinstance(value, Mapping):
+                continue
             value = _without_transport(field.name, value)
+        elif field.name == "extra_body" and isinstance(value, Mapping):
+            value = strip_sensitive_tool_maps(value)
         try:
             json.dumps(value)
         except TypeError:
@@ -145,4 +163,5 @@ __all__ = [
     "settings_from_extra_kwargs",
     "settings_keys",
     "settings_params",
+    "strip_sensitive_tool_maps",
 ]

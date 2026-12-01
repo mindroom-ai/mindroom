@@ -618,17 +618,19 @@ def _stamp_answering_model(record: AnyRunRecord, identity: ModelIdentity, model_
 
 
 async def _stamp_request_identity(model: ModelProvider, request: ModelRequest, turn: TurnCompleted) -> None:
-    """Fill missing stamps, preserving what dispatch recorded and skipping rewritten attempts."""
+    """Fill missing stamps only when the dispatched request matches the static route."""
     meta = turn.message.meta
     if meta.attempt_rewritten:
         return
+    static_routing = model.cache_route_key
+    cache_routing = meta.cache_routing if meta.cache_routing is not None else static_routing
     request_identity = meta.request_identity
-    if request_identity is None:
+    if cache_routing != static_routing:
+        # A wrapper may have stamped its projected request using the static route before seeing the answer.
+        request_identity = None
+    elif request_identity is None:
         # Digesting a long history would stall the replies sharing the event loop; the turn is still this stream's.
         request_identity = (await asyncio.to_thread(request_prefixes, model, request))[-1]
-    cache_routing = meta.cache_routing
-    if cache_routing is None:
-        cache_routing = model.cache_route_key
     if request_identity != meta.request_identity or cache_routing != meta.cache_routing:
         turn.message.meta = replace(meta, request_identity=request_identity, cache_routing=cache_routing)
 

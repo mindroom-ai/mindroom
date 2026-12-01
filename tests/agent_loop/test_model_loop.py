@@ -166,7 +166,7 @@ async def test_cache_route_stamping_in_model_loop() -> None:
         cache_routing=expected_digest,
     )
 
-    # Preserve stamps recorded by a pipeline stage or the dispatched provider.
+    # A provider-stamped route survives, but a wrapper's static identity must be cleared.
     attempt_route = v2_digest("routed at dispatch")
     held_identity = v2_digest("held prompt")
     prestamped_turn = TurnCompleted(
@@ -183,7 +183,6 @@ async def test_cache_route_stamping_in_model_loop() -> None:
     await run_loop(spec(held_model), held_messages)
     assert held_messages[-1].meta == MessageMeta(
         model=ModelProvenance("scripted-model", "Synthetic"),
-        request_identity=held_identity,
         cache_routing=attempt_route,
     )
 

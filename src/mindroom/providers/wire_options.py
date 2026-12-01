@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Collection
 
 __all__ = [
     "canonicalize_headers",
@@ -106,17 +109,21 @@ def merge_body_layers(*layers: Mapping[str, Any] | None) -> dict[str, Any]:
     return merged
 
 
-def non_secret_routing_headers(headers: Mapping[str, Any] | None, *, dynamic: bool = False) -> dict[str, str]:
-    """Keep route-scoping data, never credential or per-request tracing headers."""
+def non_secret_routing_headers(
+    headers: Mapping[str, Any] | None,
+    *,
+    dynamic: bool = False,
+    tracked: Collection[str] = (),
+) -> dict[str, str]:
+    """Keep route-scoping data, watching only known or configured names in dynamic headers."""
+    allowed = _DYNAMIC_ROUTING_HEADERS.union(name.lower() for name in tracked) if dynamic else None
     return {
         name: value
         for name, (_, value) in _header_items(headers).items()
         if isinstance(value, str)
-        and (
-            name in _DYNAMIC_ROUTING_HEADERS
-            if dynamic
-            else name not in _EXCLUDED_ROUTING_HEADERS and not name.startswith("x-stainless-")
-        )
+        and name not in _EXCLUDED_ROUTING_HEADERS
+        and not name.startswith("x-stainless-")
+        and (allowed is None or name in allowed)
     }
 
 

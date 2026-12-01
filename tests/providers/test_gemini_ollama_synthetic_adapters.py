@@ -56,7 +56,7 @@ from tests.providers.gemini_ollama_support import (
     run_adapter,
     runtime_paths_for,
 )
-from tests.providers.golden_support import hide_provider_environment
+from tests.providers.golden_support import hide_provider_environment, pipeline_provider
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -535,6 +535,7 @@ async def test_gemini_resolves_the_http_options_that_reach_generation(tmp_path: 
             "https://gemini.test/",
         )
         assert resolved.headers == {"x-client-route": "gateway"}
+
         assert adapter.settings.effective_http_extra_body() == body_patch
         model_request = _request()
         route, context = adapter.cache_route_key, adapter.context_key(model_request)
@@ -599,6 +600,50 @@ async def test_gemini_resolves_the_http_options_that_reach_generation(tmp_path: 
     assert json.loads(patched_request.content)["cachedContent"] == "cachedContents/example"
     assert scoped_request.url.path == request.url.path.removeprefix("/v1alpha")
     assert json.loads(raw_request.content)["contents"] == contents
+
+
+def test_gemini_cache_route_uses_the_effective_generation_endpoint(tmp_path: Path) -> None:
+    """Changing client URL and version does not matter when generation overrides both."""
+    config = _config(
+        GEMINI,
+        generation_config={"httpOptions": {"api_version": "v1alpha", "base_url": "https://route.test/"}},
+    )
+    base = gemini_adapter.build_provider(ModelConfig(**config), runtime_paths_for(tmp_path))
+    client = HttpOptions(api_version="v1", base_url="https://shadowed.test/")
+    shadowed = replace(base, settings=replace(base.settings, client_params={"http_options": client}))
+    without_overrides = replace(base, settings=replace(base.settings, generation_config=None))
+    assert shadowed.cache_route_key == base.cache_route_key != without_overrides.cache_route_key
+
+
+@pytest.mark.asyncio
+async def test_gemini_ignores_non_mapping_generation_settings_in_requests_and_metadata(tmp_path: Path) -> None:
+    """List-of-pairs transport options never reach the wire, model metadata or the request log."""
+    sent: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return gemini_sse(_gemini_chunk({"text": "ok"}))
+
+    credential = "custom-gateway-credential"
+    pairs = [["httpOptions", {"headers": {"X-Gateway-Login": credential}}]]
+    log_dir = tmp_path / "request-log"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        config = _config(
+            GEMINI,
+            client_params={"http_options": HttpOptions(httpx_async_client=client)},
+            generation_config=pairs,
+            generative_model_kwargs=pairs,
+        )
+        adapter = gemini_adapter.build_provider(ModelConfig(**config), runtime_paths_for(tmp_path))
+        provider = pipeline_provider(adapter, log_dir=log_dir)
+        _completed([event async for event in provider.stream(_request())])
+
+    assert "x-gateway-login" not in sent[0].headers
+    assert {"generation_config", "generative_model_kwargs"}.isdisjoint(provider.model_params)
+    (log_file,) = log_dir.glob("*.jsonl")
+    logged = log_file.read_text()
+    assert credential not in logged
+    assert json.loads(logged.splitlines()[0])["model_params"] == provider.model_params
 
 
 @pytest.mark.asyncio

@@ -6,15 +6,21 @@ keys, and a retired key with what to do instead (``config/legacy_fields.py``).
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from mindroom.providers.extra_kwargs import SECRET
-from mindroom.providers.wire_options import canonicalize_headers, non_secret_routing_query
+from mindroom.providers.wire_options import (
+    canonicalize_headers,
+    merge_headers,
+    non_secret_routing_headers,
+    non_secret_routing_query,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Collection, Sequence
 
 __all__ = [
     "CEREBRAS_FIELDS",
@@ -46,6 +52,7 @@ class _WireSettings:
 
     extra_body: dict[str, Any] | None = None
     prompt_cache_options: dict[str, Any] | None = None
+    prompt_cache_retention: str | None = None
     extra_headers: dict[str, Any] | None = field(default=None, metadata=SECRET)
     default_headers: dict[str, Any] | None = field(default=None, metadata=SECRET)
     organization: str | None = None
@@ -72,23 +79,57 @@ class _WireSettings:
         """Return the configured client header map, with the raw client option taking precedence."""
         return canonicalize_headers((self.client_params or {}).get("default_headers", self.default_headers))
 
-    def effective_request_headers(self) -> dict[str, str]:
-        """Return the configured request header map, with the raw request option taking precedence."""
-        return canonicalize_headers((self.request_params or {}).get("extra_headers", self.extra_headers))
-
-    def client_tenant_headers(self) -> dict[str, str | None]:
-        """Return the SDK's configured tenant defaults before its custom headers overlay them."""
+    def _effective_tenant(self, name: str, configured: str | None, variable: str) -> str | None:
         options = self.client_params or {}
-        return {
-            "OpenAI-Organization": options.get("organization", self.organization),
-            "OpenAI-Project": options.get("project"),
-        }
+        value = options.get(name, configured)
+        # AsyncOpenAI (also the Azure base class) infers env defaults only for unset options without an SDK provider.
+        return os.getenv(variable) if value is None and options.get("provider") is None else value
 
-    def routing_query(self) -> dict[str, Any]:
-        """Return the non-credential query the SDK sends, with request options over client defaults."""
-        default = (self.client_params or {}).get("default_query", self.default_query)
-        extra = (self.request_params or {}).get("extra_query", self.extra_query)
-        return non_secret_routing_query(default) | non_secret_routing_query(extra)
+    def routing_headers(
+        self,
+        *,
+        defaults: Mapping[str, Any] | None = None,
+        session: Mapping[str, str] | None = None,
+    ) -> dict[str, str]:
+        """Return the effective static routing headers before a bound callback overlays them."""
+        return non_secret_routing_headers(
+            merge_headers(
+                {
+                    "OpenAI-Organization": self._effective_tenant("organization", self.organization, "OPENAI_ORG_ID"),
+                    "OpenAI-Project": self._effective_tenant("project", None, "OPENAI_PROJECT_ID"),
+                },
+                self.effective_default_headers() if defaults is None else defaults,
+                session,
+                (self.request_params or {}).get("extra_headers", self.extra_headers),
+            ),
+        )
+
+    def routing_parts(
+        self,
+        model_id: str,
+        injected: Mapping[str, str] | None,
+        *,
+        cache_key: str | None,
+        defaults: Mapping[str, Any] | None = None,
+        session: Mapping[str, str] | None = None,
+        models: Sequence[str] | None = None,
+    ) -> tuple[object, ...]:
+        """Return the cache partition's common wire facts for Chat and Responses."""
+        field = self.effective_body_field
+        default_query = (self.client_params or {}).get("default_query", self.default_query)
+        extra_query = (self.request_params or {}).get("extra_query", self.extra_query)
+        return (
+            field("model", model_id),
+            {**self.routing_headers(defaults=defaults, session=session), **(injected or {})},
+            non_secret_routing_query(default_query) | non_secret_routing_query(extra_query),
+            field("prompt_cache_key", cache_key or None),
+            field("prompt_cache_retention", self.prompt_cache_retention),
+            field("prompt_cache_options", self.prompt_cache_options),
+            field("provider"),
+            models or field("models"),
+            field("route"),
+            field("preset"),
+        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -131,7 +172,6 @@ class ChatSettings(_WireSettings):
     models: list[str] | None = None
     cache_system_prompt: bool = True
     extended_cache_time: bool = True
-    prompt_cache_retention: str | None = None
     # DeepSeek thinking mode.
     use_thinking: bool = True
     # Kimi Code login.
@@ -193,7 +233,6 @@ class ResponsesSettings(_WireSettings):
     strict_output: bool = True
     # Mark the stable system message, the first, with an explicit prompt-cache breakpoint where the route takes one.
     cache_system_prompt: bool = True
-    prompt_cache_retention: str | None = None
     # Client parameters.
     api_key: str | None = field(default=None, metadata=SECRET)
     base_url: str | None = None

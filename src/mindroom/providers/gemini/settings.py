@@ -121,7 +121,9 @@ class GeminiSettings:
         """Resolve the two authored generation layers; the last HTTP options object replaces the first wholesale."""
         config: dict[str, Any] = {}
         for layer in (self.generation_config, self.generative_model_kwargs):
-            authored = dict(layer or {})
+            if not isinstance(layer, Mapping):
+                continue
+            authored = dict(layer)
             if "httpOptions" in authored:
                 authored.setdefault("http_options", authored.pop("httpOptions"))
             config.update(authored)

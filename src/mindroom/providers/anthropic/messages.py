@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import anthropic
 from anthropic import NOT_GIVEN, AsyncAnthropic, AsyncAnthropicVertex
+from anthropic._constants import ANTHROPIC_API_VERSION
 from anthropic.lib.streaming import (
     ParsedBetaContentBlockStopEvent,
     ParsedBetaMessageStopEvent,
@@ -94,7 +95,13 @@ from mindroom.providers.anthropic.wire import (
     supports_structured_outputs,
     tool_call_from_block,
 )
-from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, stamp_finished_turn, turn_end
+from mindroom.providers.assistant_turn import (
+    ABNORMAL_STOP_REASONS,
+    TurnTimer,
+    cache_route_stamp,
+    stamp_finished_turn,
+    turn_end,
+)
 from mindroom.providers.claude_wire_blocks import SERVER_TOOL_USE_BLOCK_TYPE, as_dict
 from mindroom.providers.credentials import model_api_key
 from mindroom.providers.errors import (
@@ -278,6 +285,12 @@ class ClaudeProvider:
         """Fingerprint the static, non-secret routing and cache policy of this Messages endpoint."""
         return self._cache_route_key()
 
+    def _routing_headers(self, extra_headers: Mapping[str, Any] | None) -> dict[str, str]:
+        version = _BEDROCK_LEGACY_API_VERSION if self.keeps_legacy_api_version else ANTHROPIC_API_VERSION
+        return non_secret_routing_headers(
+            merge_headers({"anthropic-version": version}, self.settings.authored_default_headers(), extra_headers),
+        )
+
     def _cache_route_key(
         self,
         headers: Mapping[str, str] | None = None,
@@ -287,14 +300,7 @@ class ClaudeProvider:
         client_params = settings.client_params or {}
         extra_headers, authored_betas = settings.authored_beta_options()
         legacy_version = self.keeps_legacy_api_version
-        routing_headers = non_secret_routing_headers(
-            merge_headers(
-                {"anthropic-version": _BEDROCK_LEGACY_API_VERSION} if legacy_version else None,
-                settings.authored_default_headers(),
-                extra_headers,
-                headers,
-            ),
-        )
+        routing_headers = {**self._routing_headers(extra_headers), **(headers or {})}
         routing_headers.pop("anthropic-beta", None)
         query = non_secret_routing_query(
             merge_body_layers(client_params.get("default_query"), (settings.request_params or {}).get("extra_query")),
@@ -412,19 +418,19 @@ class ClaudeProvider:
         """Overlay the bound headers once and verify their effective routing before the request goes out."""
         effective, injected = apply_request_headers(static)
         effective = _with_injected_betas(effective)
-        if not (routing := non_secret_routing_headers(injected, dynamic=True)):
+        if not injected:
             return effective, None
-        # Read the final header values and beta list after the request's own betas have been merged in.
-        headers = non_secret_routing_headers(effective.get("extra_headers"), dynamic=True)
-        headers = {name: headers[name] for name in routing.keys() & headers.keys()}
+        headers = non_secret_routing_headers(
+            injected,
+            dynamic=True,
+            tracked=self._routing_headers(static.get("extra_headers")),
+        )
+        headers.pop("anthropic-beta", None)  # The final beta list already includes the bound header.
         added_betas = set(effective.get("betas") or ()).difference(static.get("betas") or ())
-        actual = self._cache_route_key(headers, added_betas) if headers or added_betas else None
-        if actual is None or actual == self.cache_route_key:
+        if not (headers or added_betas):
             return effective, None
-        if warm_cache_only:
-            reason = "routing_key_mismatch"
-            raise WarmCacheUnavailableError(reason)
-        return effective, actual
+        actual = self._cache_route_key(headers, added_betas)
+        return effective, cache_route_stamp(self.cache_route_key, actual, warm_only=warm_cache_only)
 
     def _finished_turn(
         self,
