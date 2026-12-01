@@ -7,7 +7,6 @@ Requests that never reach dispatch have no id, sink entry, or JSONL records.
 
 from __future__ import annotations
 
-import asyncio
 import json
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -15,6 +14,7 @@ from time import monotonic, time
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import llm_request_log_dir
 from mindroom.llm.errors import ProviderUnavailable
 from mindroom.llm.provider import ReasoningDelta, ReportedUsage, TextDelta, ToolCallReady, TurnCompleted, UsageReported
@@ -48,10 +48,7 @@ logger = get_logger(__name__)
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RequestLog:
-    """Where and how one model's requests are logged.
-
-    ``model_name`` is the config key and ``configured_provider`` the authored ``provider`` value.
-    """
+    """Log settings for a model config key and its authored provider."""
 
     model_name: str
     configured_provider: str
@@ -226,6 +223,12 @@ def _write_line(path: Path, payload: dict[str, Any]) -> None:
         handle.write(json.dumps(redacted) + "\n")
 
 
+def _release_log_path(path: Path) -> None:
+    from mindroom.providers.pipeline.request_log_retention import release_active_log_path  # noqa: PLC0415
+
+    release_active_log_path(path, today=datetime.now().astimezone().date())
+
+
 def _log_usage(
     inner: ModelProvider,
     log: RequestLog,
@@ -290,8 +293,7 @@ class _RequestAttempt:
     started_at: float = 0.0
     started_monotonic: float = 0.0
     time_to_first_token_ms: float | None = None
-    # Set only once the request record is written; a response record joins only a logged request.
-    logged_path: Path | None = None
+    active_log_path: Path | None = None
     reported: ReportedUsage = field(default_factory=ReportedUsage)
     served_provider: str | None = None
     stop_reason: StopReason | None = None
@@ -354,11 +356,12 @@ class _RequestAttempt:
         sink: ProviderCallSink | None,
         context: Mapping[str, Any],
     ) -> None:
-        received = self.reported.received
-        self.record(sink, inner.identity, log.model_name, received)
-        # Preserve the request log's historical no-usage marker for all-zero reports.
-        usage = received if received is not None and received.reported else None
+        active_log_path, self.active_log_path = self.active_log_path, None
         try:
+            received = self.reported.received
+            self.record(sink, inner.identity, log.model_name, received)
+            # Preserve the request log's historical no-usage marker for all-zero reports.
+            usage = received if received is not None and received.reported else None
             _log_usage(
                 inner,
                 log,
@@ -369,7 +372,7 @@ class _RequestAttempt:
                 context,
                 self.provider_attempt_id,
             )
-            if self.logged_path is not None and usage is not None:
+            if active_log_path is not None and usage is not None:
                 response: dict[str, Any] = {
                     "timestamp": datetime.now().astimezone().isoformat(),
                     "record": "response",
@@ -384,13 +387,19 @@ class _RequestAttempt:
                         "cache_write_tokens": usage.tokens.cache_write_tokens,
                     },
                 }
-                await asyncio.to_thread(_write_line, self.logged_path, response)
+                await run_blocking_until_complete(_write_line, active_log_path, response)
         except Exception:
             logger.exception(
                 "Failed to emit LLM response telemetry",
                 model_name=log.model_name,
                 model_id=inner.identity.id,
             )
+        finally:
+            if active_log_path is not None:
+                try:
+                    await run_blocking_until_complete(_release_log_path, active_log_path)
+                except RuntimeError:
+                    _release_log_path(active_log_path)  # The executor may have already shut down.
 
 
 async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: RequestLog) -> AsyncIterator[StreamEvent]:
@@ -410,24 +419,50 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
         attempt.started_monotonic = monotonic()
         if not log.debug.log_llm_requests:
             return
-        log_path = _daily_log_path(log.debug.llm_request_log_dir, log.storage_root, datetime.now().astimezone())
-        try:
-            await asyncio.to_thread(
-                _write_request_record,
-                log_path,
-                body,
-                log,
-                provider=inner.identity.provider,
-                model_id=inner.identity.id,
-                model_params=inner.model_params,
-                deferred_tool_names=sorted(request.deferred_tools.names),
-                request_log_id=request_log_id,
-                context=context,
+        current_attempt = attempt
+
+        def write() -> None:
+            # Keep Zstandard out of the provider import path until request logging is used.
+            from mindroom.providers.pipeline.request_log_retention import (  # noqa: PLC0415
+                acquire_active_log_path,
+                schedule_request_log_maintenance,
             )
+
+            now = datetime.now().astimezone()
+            log_path = _daily_log_path(log.debug.llm_request_log_dir, log.storage_root, now)
+            # A symlinked directory is fine, but a leaf symlink must not redirect writes or retention elsewhere.
+            if log_path.is_symlink():
+                logger.warning("Skipping symlinked LLM request log", path=str(log_path))
+                return
+            canonical_path = acquire_active_log_path(log_path.resolve())
+            try:
+                # Prune even if the append itself fails because the disk is full.
+                schedule_request_log_maintenance(
+                    canonical_path.parent,
+                    today=now.date(),
+                    retention_days=log.debug.llm_request_log_retention_days,
+                    policy_generation=log.debug.llm_request_log_policy_generation,
+                )
+                _write_request_record(
+                    canonical_path,
+                    body,
+                    log,
+                    provider=inner.identity.provider,
+                    model_id=inner.identity.id,
+                    model_params=inner.model_params,
+                    deferred_tool_names=sorted(request.deferred_tools.names),
+                    request_log_id=request_log_id,
+                    context=context,
+                )
+            except BaseException:
+                _release_log_path(canonical_path)
+                raise
+            current_attempt.active_log_path = canonical_path
+
+        try:
+            await run_blocking_until_complete(write)
         except Exception:
             logger.exception("Failed to persist LLM request log", model_name=log.model_name, model_id=inner.identity.id)
-        else:
-            attempt.logged_path = log_path
 
     try:
         events = inner.stream(replace(request, on_send=on_send))

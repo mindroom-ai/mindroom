@@ -16,6 +16,7 @@ from dotenv import dotenv_values
 
 from mindroom import runtime_env_policy
 from mindroom.atomic_file import atomic_write_bytes_at
+from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.providers.names import provider_route
 
 # Agent names
@@ -1243,7 +1244,9 @@ STREAM_VISIBLE_BODY_KEY = "io.mindroom.visible_body"
 STREAM_WARMUP_SUFFIX_KEY = "io.mindroom.warmup_suffix"
 TOOL_TRACE_CONTENT_KEY = "io.mindroom.tool_trace"
 # Rich payloads that belong to a Matrix edit's replacement, not its fallback.
-EDIT_REPLACEMENT_ONLY_CONTENT_KEYS = frozenset({INLINE_MEDIA_CONTENT_KEY, TOOL_TRACE_CONTENT_KEY})
+EDIT_REPLACEMENT_ONLY_CONTENT_KEYS = frozenset(
+    (INLINE_MEDIA_CONTENT_KEY, TOOL_TRACE_CONTENT_KEY, WORKFLOW_RUN_CONTENT_KEY),
+)
 # The identity of the outbox row a payload was frozen for; a write sent outside the outbox carries none.
 DURABLE_DELIVERY_ID_KEY = "io.mindroom.delivery_id"
 STREAM_STATUS_PENDING = "pending"

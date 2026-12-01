@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
+import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -11,21 +13,32 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from evals.memory_recall.turns import extract_turns
 from mindroom.llm.messages import Message
+
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
 
 if TYPE_CHECKING:
     from types import ModuleType
+    from typing import TextIO
 
 
-def _load_prompt_cache_review_module() -> ModuleType:
-    script_path = Path(__file__).resolve().parents[1] / "scripts" / "testing" / "prompt_cache_review.py"
-    spec = importlib.util.spec_from_file_location("prompt_cache_review_script", script_path)
+def _load_script(relative_path: str) -> ModuleType:
+    script_path = Path(__file__).resolve().parents[1] / relative_path
+    spec = importlib.util.spec_from_file_location(f"{script_path.stem}_script", script_path)
     assert spec is not None
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def _load_prompt_cache_review_module() -> ModuleType:
+    return _load_script("scripts/testing/prompt_cache_review.py")
 
 
 def test_load_request_rows_handles_concatenated_json_objects(tmp_path: Path) -> None:
@@ -44,6 +57,113 @@ def test_load_request_rows_handles_concatenated_json_objects(tmp_path: Path) -> 
     assert stats.document_count == 2
     assert stats.concatenated_document_count == 1
     assert stats.decode_error_count == 0
+
+
+def test_request_log_tools_read_live_and_zstd_logs(tmp_path: Path) -> None:
+    """Live-test, cache review, and recall extraction all read the same mixed-format request logs."""
+    log_dir = tmp_path / "logs" / "llm_requests"
+    log_dir.mkdir(parents=True)
+    paths = []
+    for day, name in [(2, "newest-archive"), (2, "live"), (1, "older-archive")]:
+        archive = name != "live"
+        path = log_dir / (f"llm-requests-2026-04-0{day}.jsonl" + (".zst" if archive else ""))
+        record = {
+            "timestamp": f"2026-04-0{day}T11:00:00Z",
+            "request_log_id": name,
+            "session_id": name,
+            "agent_id": "alpha",
+            "model_id": "model",
+            "body": {"messages": [{"role": "user", "content": "[Automatically extracted memory]\n- A fact"}]},
+        }
+        payload = json.dumps(record).encode() + b"\n"
+        if archive:
+            payload += json.dumps({**record, "agent_id": "beta", "session_id": "ignored"}).encode() + b"\n"
+        path.write_bytes(zstd.compress(payload) if archive else payload)
+        paths.append(path)
+    newest_archive, live, older_archive = paths
+    expected = ["older-archive", "newest-archive", "live"]
+
+    script = Path(__file__).resolve().parents[1] / ".claude/skills/live-test/scripts/llm_requests.py"
+    result = subprocess.run(
+        [sys.executable, str(script), "--log-dir", str(log_dir), "--agent", "alpha"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert [line.rsplit(" id=", 1)[1] for line in result.stdout.splitlines() if " id=" in line] == expected
+    assert [turn.session_id for turn in extract_turns([older_archive, newest_archive, live], {"alpha"})] == expected
+
+    cache_review = _load_prompt_cache_review_module()
+    assert cache_review.find_latest_jsonl(tmp_path) == live
+    rows, _ = cache_review.load_request_rows(live)
+    assert [row.request_log_id for row in rows] == ["live"]
+    live.unlink()
+    assert cache_review.find_latest_jsonl(tmp_path) == newest_archive
+    rows, _ = cache_review.load_request_rows(newest_archive, session_id_filter="newest-archive")
+    assert [row.request_log_id for row in rows] == ["newest-archive"]
+
+
+def test_live_request_reader_follows_rotation_and_skips_pruned_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A newly listed archive is read once even if its plain sibling disappears during the read."""
+    live_test = _load_script(".claude/skills/live-test/scripts/llm_requests.py")
+    plain_paths = {
+        name: tmp_path / f"llm-requests-2026-04-0{day}.jsonl"
+        for day, name in enumerate(("pruned", "rotated", "paired", "live"), start=1)
+    }
+    for day, (name, path) in enumerate(plain_paths.items(), start=1):
+        payload = {"request_log_id": name, "timestamp": f"2026-04-0{day}T11:00:00Z", "body": {}}
+        path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+    paired = plain_paths["paired"]
+    paired.with_suffix(".jsonl.zst").write_bytes(zstd.compress(paired.read_bytes()))
+    open_jsonl = live_test._open_jsonl
+
+    def change_before_open(path: Path) -> TextIO:
+        if path == plain_paths["rotated"]:
+            path.with_suffix(".jsonl.zst").write_bytes(zstd.compress(path.read_bytes()))
+            path.unlink()
+        elif path in (plain_paths["pruned"], paired):
+            path.unlink()
+        return open_jsonl(path)
+
+    monkeypatch.setattr(live_test, "_open_jsonl", change_before_open)
+    records = live_test.requests(tmp_path)
+    assert [record["request_log_id"] for _, record in records] == ["rotated", "paired", "live"]
+
+
+def test_live_request_reader_skips_unreadable_archives(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Bad magic and a truncated frame warn without hiding a newer request."""
+    live_test = _load_script(".claude/skills/live-test/scripts/llm_requests.py")
+    frame = zstd.compress(b"{}\n")
+    bad_magic = tmp_path / "llm-requests-2026-04-01.jsonl.zst"
+    truncated = tmp_path / "llm-requests-2026-04-02.jsonl.zst"
+    live = tmp_path / "llm-requests-2026-04-03.jsonl"
+    bad_magic.write_bytes(b"\x00" + frame[1:])
+    truncated.write_bytes(frame[:-1])
+    payload = {"request_log_id": "live", "timestamp": "2026-04-03T11:00:00Z", "body": {}}
+    live.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+    assert [record for _, record in live_test.requests(tmp_path)] == [payload]
+    stderr = capsys.readouterr().err
+    assert str(bad_magic) in stderr
+    assert str(truncated) in stderr
+
+
+def test_live_request_reader_only_needs_zstd_for_archives(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The standalone script reads plain logs without its version's Zstandard codec."""
+    if sys.version_info >= (3, 14):
+        codec, message = "compression.zstd", r"requires compression\.zstd"
+    else:
+        codec, message = "backports.zstd", r"requires Python 3\.14\+ or backports\.zstd"
+    monkeypatch.setitem(sys.modules, codec, None)
+    live_test = _load_script(".claude/skills/live-test/scripts/llm_requests.py")
+    (tmp_path / "requests.jsonl").write_text('{"timestamp":"2026-04-01T00:00:00Z","body":{}}\n', encoding="utf-8")
+    assert len(live_test.requests(tmp_path)) == 1
+    (tmp_path / "requests.jsonl.zst").write_bytes(zstd.compress(b"{}\n"))
+    with pytest.raises(RuntimeError, match=message):
+        live_test.requests(tmp_path)
 
 
 def _claude_row(second: int, messages: list[dict[str, object]]) -> dict[str, object]:

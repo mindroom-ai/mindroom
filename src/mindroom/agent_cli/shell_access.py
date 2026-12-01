@@ -36,12 +36,6 @@ __all__ = ["agent_cli_shell_env", "minimal_shell_problems"]
 
 _PRIMARY_URL_ENV = "MINDROOM_AGENT_CLI_PRIMARY_URL"
 _GATEWAY_URL_ENV = "MINDROOM_SCRIPT_GATEWAY_URL"
-# Run the CLI with this interpreter wherever the installer put console scripts; `-P` keeps a
-# `mindroom` directory in the shell's working directory from shadowing the installed package.
-_LAUNCHER = (
-    f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -P -c "
-    f'{shlex.quote("import sys; from mindroom.agent_cli.main import main; sys.exit(main())")} "$@"\n'
-)
 
 
 def _shell_runs_in_primary(config: Config, runtime_paths: RuntimePaths, agent_name: str) -> bool:
@@ -52,28 +46,43 @@ def _shell_runs_in_primary(config: Config, runtime_paths: RuntimePaths, agent_na
     )
 
 
+def _ensure_launcher(bin_dir: Path, name: str, script: str) -> None:
+    launcher = bin_dir / name
+    # -P keeps a checkout in the shell's working directory from shadowing the installed package.
+    contents = f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -P -c {shlex.quote(script)} "$@"\n'
+    if launcher.is_file() and launcher.read_text(encoding="utf-8") == contents and os.access(launcher, os.X_OK):
+        return
+
+    bin_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=bin_dir, delete=False) as temp:
+            staged = Path(temp.name)
+            temp.write(contents)
+        staged.chmod(0o700)
+        staged.replace(launcher)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
+
+
 def _local_bin_dir(runtime_paths: RuntimePaths) -> str:
-    """Return a private directory exposing only `mindroom-agent`, not MindRoom's interpreter and dependencies.
+    """Expose `mindroom-agent` and `apply_patch` without adding MindRoom's whole environment to PATH.
 
     It lives in MindRoom's own storage rather than shared temp, where another local user
     could recreate the name with their own programs after a temp cleaner removed it.
     """
     bin_dir = runtime_paths.storage_root / "agent_cli_bin"
-    launcher = bin_dir / "mindroom-agent"
-    # A launcher left by an earlier installation runs that installation's interpreter, and one
-    # that lost its exec bit (a crash before `chmod`, a restore without modes) fails every command.
-    if not launcher.is_file() or launcher.read_text() != _LAUNCHER or not os.access(launcher, os.X_OK):
-        bin_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        staged = None
-        try:
-            with tempfile.NamedTemporaryFile(mode="w", dir=bin_dir, delete=False) as temp:
-                staged = Path(temp.name)
-                temp.write(_LAUNCHER)
-            staged.chmod(0o700)
-            staged.replace(launcher)
-        finally:
-            if staged is not None:
-                staged.unlink(missing_ok=True)
+    _ensure_launcher(
+        bin_dir,
+        "mindroom-agent",
+        "import sys; from mindroom.agent_cli.main import main; sys.exit(main())",
+    )
+    _ensure_launcher(
+        bin_dir,
+        "apply_patch",
+        "import sys; from mindroom.agent_cli.apply_patch import main; sys.exit(main())",
+    )
     return str(bin_dir)
 
 

@@ -1029,4 +1029,5 @@ def workflow_call_prompt(child: DelegationChild) -> str | None:
 
 def original_prompt(child: DelegationChild) -> str:
     """Return what the child's turn was first sent: its task, or for the agent of a workflow run its call's prompt."""
-    return workflow_call_prompt(child) or child.task
+    prompt = workflow_call_prompt(child)
+    return child.task if prompt is None else prompt

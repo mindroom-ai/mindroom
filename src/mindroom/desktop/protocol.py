@@ -9,7 +9,13 @@ from dataclasses import asdict, dataclass, field
 from typing import Literal, cast
 from urllib.parse import urlsplit
 
-from mindroom.desktop.input import DESKTOP_SAFE_KEYS, DESKTOP_SCROLL_DIRECTIONS, normalize_key_chord
+from mindroom.desktop.input import (
+    DESKTOP_SAFE_KEYS,
+    DESKTOP_SCROLL_DIRECTIONS,
+    PASTE_FORMATS,
+    normalize_click_modifiers,
+    normalize_key_chord,
+)
 from mindroom.matrix.encrypted_file import (
     ENCRYPTED_FILE_KEY_ALGORITHM,
     ENCRYPTED_FILE_KEY_TYPE,
@@ -44,29 +50,35 @@ BATCH_STEP_ACTIONS = (
     "set_value",
     "scroll_element",
     "perform_action",
+    "select_text",
     "click",
     "double_click",
     "hover",
     "drag",
     "type_text",
+    "paste",
     "scroll",
     "keypress",
     "wait",
+    "wait_for",
 )
 _BATCH_STEP_ACTION_SET = frozenset(BATCH_STEP_ACTIONS)
 _BATCH_STEP_ALLOWED_KEYS: dict[str, frozenset[str]] = {
-    "click_element": frozenset({"action", "state_id", "element_ref", "element_index"}),
+    "click_element": frozenset({"action", "state_id", "element_ref", "element_index", "click_count", "modifiers"}),
     "set_value": frozenset({"action", "state_id", "element_ref", "element_index", "value"}),
     "scroll_element": frozenset({"action", "state_id", "element_ref", "element_index", "direction", "pages"}),
     "perform_action": frozenset({"action", "state_id", "element_ref", "element_index", "action_name"}),
-    "click": frozenset({"action", "state_id", "x", "y", "button"}),
+    "select_text": frozenset({"action", "state_id", "element_ref", "element_index", "text", "start", "end"}),
+    "click": frozenset({"action", "state_id", "x", "y", "button", "click_count", "modifiers"}),
     "double_click": frozenset({"action", "state_id", "x", "y", "button"}),
     "hover": frozenset({"action", "state_id", "x", "y"}),
     "drag": frozenset({"action", "state_id", "start_x", "start_y", "end_x", "end_y", "duration_ms"}),
     "type_text": frozenset({"action", "state_id", "text", "element_ref", "element_index"}),
-    "scroll": frozenset({"action", "state_id", "direction", "pages", "x", "y"}),
+    "paste": frozenset({"action", "state_id", "text", "format", "element_ref", "element_index"}),
+    "scroll": frozenset({"action", "state_id", "direction", "pages", "x", "y", "element_ref", "element_index"}),
     "keypress": frozenset({"action", "state_id", "keys", "element_ref", "element_index"}),
     "wait": frozenset({"action", "ms"}),
+    "wait_for": frozenset({"action", "text", "role", "state", "timeout_ms", "window_id"}),
 }
 _BATCH_BUTTONS = frozenset({"left", "middle", "right"})
 MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024
@@ -91,11 +103,13 @@ type DesktopAction = Literal[
     "set_value",
     "scroll_element",
     "perform_action",
+    "select_text",
     "click",
     "double_click",
     "hover",
     "drag",
     "type_text",
+    "paste",
     "scroll",
     "keypress",
     "batch",
@@ -116,11 +130,13 @@ DESKTOP_CONTROL_ACTIONS = frozenset(
         "set_value",
         "scroll_element",
         "perform_action",
+        "select_text",
         "click",
         "double_click",
         "hover",
         "drag",
         "type_text",
+        "paste",
         "scroll",
         "keypress",
         "batch",
@@ -325,13 +341,16 @@ def desktop_full_state(action: str, value: object = False, *, supplied: bool = F
 
 
 def batch_duration_ms(steps: list[dict[str, object]], *, settle_ms: int = 0) -> int:
-    """Return total explicit wait and drag duration in milliseconds plus settle_ms."""
-    step_ms = sum(
-        cast("int", step["ms"])
-        if step["action"] == "wait"
-        else (cast("int", step.get("duration_ms", 500)) if step["action"] == "drag" else 0)
-        for step in steps
-    )
+    """Return total explicit wait, wait_for, and drag duration in milliseconds plus settle_ms."""
+    step_ms = 0
+    for step in steps:
+        action = step["action"]
+        if action == "wait":
+            step_ms += cast("int", step["ms"])
+        elif action == "wait_for":
+            step_ms += cast("int", step.get("timeout_ms", MAX_BATCH_STEP_WAIT_MS))
+        elif action == "drag":
+            step_ms += cast("int", step.get("duration_ms", 500))
     return step_ms + settle_ms
 
 
@@ -358,6 +377,9 @@ def validate_batch_steps(steps: object, *, settle_ms: int = 0) -> list[dict[str,
             ms = _batch_int(step, "ms", index, minimum=1, maximum=MAX_BATCH_STEP_WAIT_MS)
             normalized_steps.append({"action": "wait", "ms": ms})
             continue
+        if action == "wait_for":
+            normalized_steps.append(_validate_batch_wait_for_step(step, index))
+            continue
         normalized_steps.append(_validate_batch_action_step(action, step, index))
     total_duration_ms = batch_duration_ms(normalized_steps, settle_ms=settle_ms)
     if total_duration_ms > MAX_BATCH_TOTAL_WAIT_MS:
@@ -369,11 +391,51 @@ def validate_batch_steps(steps: object, *, settle_ms: int = 0) -> list[dict[str,
     return normalized_steps
 
 
+def _validate_batch_wait_for_step(step: dict[str, object], index: int) -> dict[str, object]:
+    normalized: dict[str, object] = {"action": "wait_for"}
+    if "text" in step:
+        normalized["text"] = _batch_str(step, "text", index, max_length=2_000)
+    if "role" in step:
+        normalized["role"] = _batch_str(step, "role", index, max_length=256)
+    if "text" not in normalized and "role" not in normalized:
+        msg = f"Batch step {index} wait_for requires at least one of text or role."
+        raise DesktopProtocolError(msg)
+    normalized["state"] = desktop_wait_state(step.get("state", "present"))
+    normalized["timeout_ms"] = _batch_int(
+        step,
+        "timeout_ms",
+        index,
+        minimum=1,
+        maximum=MAX_BATCH_STEP_WAIT_MS,
+        default=MAX_BATCH_STEP_WAIT_MS,
+    )
+    if "window_id" in step:
+        normalized["window_id"] = _batch_int(step, "window_id", index, minimum=1, maximum=MAX_WINDOW_ID)
+    return normalized
+
+
+def _validate_batch_click_options(step: dict[str, object], index: int) -> dict[str, object]:
+    options: dict[str, object] = {}
+    if "click_count" in step:
+        options["click_count"] = _batch_int(step, "click_count", index, minimum=1, maximum=3)
+    if "modifiers" in step:
+        raw_modifiers = step["modifiers"]
+        if not isinstance(raw_modifiers, list) or any(not isinstance(item, str) for item in raw_modifiers):
+            msg = f"Batch step {index} modifiers must be a list of cmd, shift, alt, or ctrl."
+            raise DesktopProtocolError(msg)
+        try:
+            options["modifiers"] = list(normalize_click_modifiers(cast("list[str]", raw_modifiers)))
+        except ValueError as exc:
+            msg = f"Batch step {index}: {exc}"
+            raise DesktopProtocolError(msg) from exc
+    return options
+
+
 def _validate_batch_action_step(action: str, step: dict[str, object], index: int) -> dict[str, object]:
     base: dict[str, object] = {"action": action}
     if "state_id" in step:
         base["state_id"] = _batch_str(step, "state_id", index, max_length=256)
-    if action in {"click_element", "set_value", "scroll_element", "perform_action"}:
+    if action in {"click_element", "set_value", "scroll_element", "perform_action", "select_text"}:
         return {**base, **_validate_batch_semantic_step(action, step, index)}
     if action in {"click", "double_click", "hover", "drag"}:
         return {**base, **_validate_batch_pointer_step(action, step, index)}
@@ -382,13 +444,28 @@ def _validate_batch_action_step(action: str, step: dict[str, object], index: int
 
 def _validate_batch_semantic_step(action: str, step: dict[str, object], index: int) -> dict[str, object]:
     normalized = _batch_element_target(step, index, required=True)
-    if action == "set_value":
+    if action == "click_element":
+        normalized.update(_validate_batch_click_options(step, index))
+    elif action == "set_value":
         normalized["value"] = _batch_str(step, "value", index, max_length=2_000, allow_empty=True)
     elif action == "scroll_element":
         normalized["direction"] = _batch_direction(step, index)
         normalized["pages"] = _batch_int(step, "pages", index, minimum=1, maximum=10, default=1)
     elif action == "perform_action":
         normalized["action_name"] = _batch_str(step, "action_name", index, max_length=256)
+    elif action == "select_text":
+        has_text = "text" in step
+        has_range = "start" in step or "end" in step
+        if has_text == has_range:
+            msg = f"Batch step {index} select_text requires either text or both start and end."
+            raise DesktopProtocolError(msg)
+        if has_text:
+            normalized["text"] = _batch_str(step, "text", index, max_length=2_000)
+        else:
+            start = _batch_int(step, "start", index, minimum=0)
+            end = _batch_int(step, "end", index, minimum=start)
+            normalized["start"] = start
+            normalized["end"] = end
     return normalized
 
 
@@ -410,6 +487,48 @@ def _validate_batch_pointer_step(action: str, step: dict[str, object], index: in
             msg = f"Batch step {index} button must be left, middle, or right."
             raise DesktopProtocolError(msg)
         normalized["button"] = button
+    if action == "click":
+        normalized.update(_validate_batch_click_options(step, index))
+    return normalized
+
+
+def _validate_batch_paste_step(step: dict[str, object], index: int) -> dict[str, object]:
+    target = _batch_element_target(step, index, required=False)
+    text = _batch_str(step, "text", index, max_length=2_000)
+    if any(unicodedata.category(ch) == "Cc" and ch not in {"\n", "\r", "\t"} for ch in text):
+        msg = f"Batch step {index} paste text must not contain non-whitespace control characters."
+        raise DesktopProtocolError(msg)
+    fmt = step.get("format", "text")
+    if not isinstance(fmt, str) or fmt not in PASTE_FORMATS:
+        msg = f"Batch step {index} format must be text, md, or html."
+        raise DesktopProtocolError(msg)
+    return {**target, "text": text, "format": fmt}
+
+
+def _validate_batch_scroll_step(step: dict[str, object], index: int) -> dict[str, object]:
+    target = _batch_element_target(step, index, required=False)
+    if target:
+        if "x" in step or "y" in step:
+            msg = f"Batch step {index} scroll cannot combine element target with x or y coordinates."
+            raise DesktopProtocolError(msg)
+        normalized_target: dict[str, object] = {**target}
+        if "direction" in step:
+            normalized_target["direction"] = _batch_direction(step, index)
+            normalized_target["pages"] = _batch_int(step, "pages", index, minimum=1, maximum=10, default=1)
+        elif "pages" in step:
+            msg = f"Batch step {index} scroll pages requires direction."
+            raise DesktopProtocolError(msg)
+        return normalized_target
+    normalized: dict[str, object] = {
+        "direction": _batch_direction(step, index),
+        "pages": _batch_int(step, "pages", index, minimum=1, maximum=10, default=1),
+    }
+    if ("x" in step) != ("y" in step):
+        msg = f"Batch step {index} scroll x and y must be supplied together."
+        raise DesktopProtocolError(msg)
+    if "x" in step:
+        normalized["x"] = _batch_int(step, "x", index, minimum=0, maximum=1_000)
+        normalized["y"] = _batch_int(step, "y", index, minimum=0, maximum=1_000)
     return normalized
 
 
@@ -424,18 +543,10 @@ def _validate_batch_input_step(action: str, step: dict[str, object], index: int)
             )
             raise DesktopProtocolError(msg)
         return {**target, "text": text}
+    if action == "paste":
+        return _validate_batch_paste_step(step, index)
     if action == "scroll":
-        normalized: dict[str, object] = {
-            "direction": _batch_direction(step, index),
-            "pages": _batch_int(step, "pages", index, minimum=1, maximum=10, default=1),
-        }
-        if ("x" in step) != ("y" in step):
-            msg = f"Batch step {index} scroll x and y must be supplied together."
-            raise DesktopProtocolError(msg)
-        if "x" in step:
-            normalized["x"] = _batch_int(step, "x", index, minimum=0, maximum=1_000)
-            normalized["y"] = _batch_int(step, "y", index, minimum=0, maximum=1_000)
-        return normalized
+        return _validate_batch_scroll_step(step, index)
     target = _batch_element_target(step, index, required=False)
     raw_keys = step.get("keys")
     if not isinstance(raw_keys, list) or any(not isinstance(item, str) for item in raw_keys):

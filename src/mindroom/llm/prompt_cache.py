@@ -22,6 +22,7 @@ class PromptCachePolicy:
 
     warm_ttl_seconds: float
     cold_ttl_seconds: float
+    fixed_ttl: bool = False
 
     def __post_init__(self) -> None:
         """Reject policies without usable, ordered bounds."""
@@ -33,7 +34,11 @@ class PromptCachePolicy:
     def fixed(cls, nominal_ttl_seconds: float) -> PromptCachePolicy:
         """Bracket a fixed TTL by 20% on either side, up to five minutes."""
         margin = min(nominal_ttl_seconds * 0.2, 300.0)
-        return cls(warm_ttl_seconds=nominal_ttl_seconds - margin, cold_ttl_seconds=nominal_ttl_seconds + margin)
+        return cls(
+            warm_ttl_seconds=nominal_ttl_seconds - margin,
+            cold_ttl_seconds=nominal_ttl_seconds + margin,
+            fixed_ttl=True,
+        )
 
 
 FIXED_5M_PROMPT_CACHE = PromptCachePolicy.fixed(300.0)

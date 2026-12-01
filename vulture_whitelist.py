@@ -8,6 +8,7 @@ _.validate_memory_auto_flush_model  # Pydantic model validator (src/mindroom/con
 _.validate_vertex_ai_embedder_memory  # Pydantic model validator (src/mindroom/config/main.py)
 _.validate_knowledge_chunk_context_models  # Pydantic model validator (src/mindroom/config/main.py)
 _.validate_model_names  # Pydantic field validator (src/mindroom/config/main.py)
+_.model_post_init  # Pydantic post-init hook (src/mindroom/config/models.py)
 _._canonical_provider  # Pydantic field validator (src/mindroom/config/memory.py)
 _._reject_fields_the_provider_never_reads  # Pydantic model validator (src/mindroom/config/memory.py)
 _.validate_template  # Pydantic field validator (src/mindroom/config/personal_rooms.py, src/mindroom/config/egress_broker.py)

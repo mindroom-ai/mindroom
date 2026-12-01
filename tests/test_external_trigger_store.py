@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -21,6 +22,7 @@ from mindroom.config.personal_agents import (
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.delivery_replay import DeliveryEventClaim
+from mindroom.external_triggers import store as trigger_store
 from mindroom.external_triggers.auth import mint_trigger_capability
 from mindroom.external_triggers.store import (
     ExternalTriggerRecord,
@@ -154,10 +156,55 @@ def test_create_single_use_capability_stores_only_token_hash(tmp_path: Path) -> 
 
     assert record.auth == "capability"
     assert record.delivery_mode == "single_use"
+    assert record.expires_at == record.created_at + 86400
     assert record.key_id is None
     assert record.public_key is None
     assert record.capability_token_hash == hashlib.sha256(token.encode()).hexdigest()
     assert token not in store.store_path.read_text(encoding="utf-8")
+
+
+def test_expired_callbacks_are_absent_from_reads_delivery_and_owner_actions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The boundary is inclusive and does not depend on a cleanup pass."""
+    store = ExternalTriggerStore(_runtime_paths(tmp_path))
+    config = _config(callback_ttl_seconds=60)
+    record, _ = _create_capability(store, config)
+    trigger_id, expires_at = record.trigger_id, record.created_at + 60
+    snapshot = store.delivery_snapshot(trigger_id, config=config, config_generation=1)
+    assert snapshot is not None
+    assert store.get_record(trigger_id, now=expires_at - 1) == record
+    assert store.list_records(owner_user_id=_OWNER, now=expires_at - 1) == [record]
+
+    monkeypatch.setattr(trigger_store, "time", SimpleNamespace(time=lambda: expires_at))
+    assert store.get_record(trigger_id) is None
+    assert store.list_records(owner_user_id=_OWNER) == []
+    assert store.delivery_snapshot(trigger_id, config=config, config_generation=1) is None
+    assert not store.is_current_replay_scope(trigger_id, snapshot.replay_scope)
+    with pytest.raises(ExternalTriggerStoreError, match="not found"):
+        store.set_enabled(trigger_id, enabled=False, actor_user_id=_OWNER, config=config)
+    with pytest.raises(ExternalTriggerStoreError, match="not found"):
+        store.delete_record(trigger_id, actor_user_id=_OWNER, config=config)
+    assert store.get_record(trigger_id, now=expires_at - 1) == record
+    assert store.prune_expired_single_use_and_list(now=expires_at) == []
+    assert store.get_record(trigger_id, now=expires_at - 1) is None
+
+
+def test_insert_prunes_expired_callbacks_before_collision_and_quota_checks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Expired callbacks free both their ID and quota slot without a monitor tick."""
+    store = ExternalTriggerStore(_runtime_paths(tmp_path))
+    config = _config(max_triggers_per_owner=1, callback_ttl_seconds=60)
+    record, _ = _create_capability(store, config)
+    monkeypatch.setattr(trigger_store, "time", SimpleNamespace(time=lambda: record.created_at + 60))
+
+    replacement = _create(store, config, trigger_id=record.trigger_id)
+
+    assert store.list_records() == [replacement]
+    assert replacement.uid != record.uid
 
 
 def test_consume_single_use_deletes_only_matching_record(tmp_path: Path) -> None:
@@ -189,6 +236,9 @@ def test_consumed_single_use_trigger_keeps_its_delivered_event_record(tmp_path: 
     replay_store.mark_event_delivered(snapshot.replay_scope, record.uid, now=1_000, ttl_seconds=300)
     store.consume_single_use(record.trigger_id, expected_uid=record.uid)
 
+    inode = store.store_path.stat().st_ino
+    assert store.prune_expired_single_use_and_list() == []
+    assert store.store_path.stat().st_ino == inode
     duplicate_claim = replay_store.claim_event_id(snapshot.replay_scope, record.uid, now=1_001, ttl_seconds=300)
     assert duplicate_claim is DeliveryEventClaim.DELIVERED
 
@@ -875,13 +925,18 @@ def test_legacy_record_without_activity_fields_loads(tmp_path: Path) -> None:
     runtime_paths = _runtime_paths(tmp_path)
     store = ExternalTriggerStore(runtime_paths)
     record = _create(store, _config(), trigger_id="deploy")
+    callback, _ = _create_capability(store, _config())
     raw = json.loads(store.store_path.read_text(encoding="utf-8"))
+    del raw["triggers"][callback.trigger_id]["expires_at"]
     for field in ("last_fired_at", "heartbeat_interval_seconds", "last_heartbeat_at", "heartbeat_alerted_at"):
         raw["triggers"]["deploy"].pop(field)
     store.store_path.write_text(json.dumps(raw), encoding="utf-8")
 
     loaded = store.get_record("deploy")
     assert loaded is not None
+    legacy_callback = store.get_record(callback.trigger_id, now=callback.created_at + 86401)
+    assert legacy_callback is not None
+    assert legacy_callback.expires_at is None
     assert loaded.heartbeat_interval_seconds is None
     assert loaded.heartbeat_alerted_at is None
     assert last_heartbeat_or_delivery_at(loaded) is None

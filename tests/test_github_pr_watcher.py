@@ -34,6 +34,7 @@ from mindroom.reactive_triggers.models import (
     GitHubPRCheckpoint,
     GitHubPRSourceSpec,
     ReactiveTriggerRecord,
+    TriggerEvent,
     TriggerTargetSpec,
 )
 from mindroom.reactive_triggers.service import ReactiveTriggerService
@@ -338,11 +339,15 @@ def _deliver_gh(
     repo: str,
     delivery_id: str,
     now: float,
+    *,
+    action: str | None = None,
 ) -> tuple[list[str], int, bool]:
     payload: dict[str, Any] = {"repository": {"full_name": repo}}
     if gh_event == "pull_request":
         pr = {"number": 5, "title": "Fix", "head": {"ref": "f", "sha": "sha1"}, "base": {"ref": "main"}}
         payload |= {"action": "synchronize", "pull_request": pr}
+    if action is not None:
+        payload["action"] = action
     body = json.dumps(payload).encode("utf-8")
     sig = "sha256=" + hmac.new(_GH_HMAC_KEY.encode("utf-8"), body, hashlib.sha256).hexdigest()
     hdrs = {"X-GitHub-Delivery": delivery_id, "X-GitHub-Event": gh_event, "X-Hub-Signature-256": sig}
@@ -354,6 +359,9 @@ def _deliver_gh(
         runtime_paths=paths,
         now=now,
     )
+    assert isinstance(ev, TriggerEvent)
+    if action is not None:
+        assert ev.kind == f"{gh_event}.{action}"
     nudged = False
 
     def _on_nudged() -> None:
@@ -491,6 +499,7 @@ async def test_webhook_nudge_end_to_end_concurrent_nudge_and_revocation(
     http = _patch_github(monkeypatch, fake)
 
     src_cfg = _gh_source(["org/owned", "org/other"])
+    src_cfg.allowed_events.append("ping")
     cfg, paths = _config(tmp_path, event_sources={"gh": src_cfg})
     store = ReactiveTriggerStore(paths)
     with tool_runtime_context(_tool_ctx(cfg, paths)):
@@ -511,6 +520,11 @@ async def test_webhook_nudge_end_to_end_concurrent_nudge_and_revocation(
         store.create_trigger(rec, initial_github_pr_checkpoint=GitHubPRCheckpoint(seeded=True, updated_at=1000.0))
 
     assert _deliver_gh(src_cfg, cfg, paths, store, "ping", "org/owned", "d-ping", 2000.0) == ([], 0, False)
+    assert _deliver_gh(src_cfg, cfg, paths, store, "ping", "org/owned", "d-ping-action", 2000.0, action="created") == (
+        [],
+        0,
+        False,
+    )
     assert _deliver_gh(src_cfg, cfg, paths, store, "pull_request", "org/other", "d-other", 2001.0) == ([], 0, False)
 
     fake.set_json("/repos/org/owned/issues/5/timeline?per_page=100&page=1", [_cmt(50, "LGTM!")], etag='"w5t-2"')

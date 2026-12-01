@@ -7,14 +7,32 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 
+from mindroom.browser.browser_settle import (
+    DEFAULT_SETTLE_MAX_WAIT_MS,
+    browser_settle_scope,
+    normalize_settle_ms,
+    wait_for_browser_settle,
+)
+from mindroom.browser.page_act import evaluate_script, execute_act
+from mindroom.browser.page_act_schema import (
+    ACT_REQUEST_KINDS,
+    BATCH_STEP_KINDS,
+    MAX_BATCH_STEPS,
+    BrowserRefError,
+    capture_observation_snapshot,
+    normalize_observation,
+    validate_act_request,
+)
 from mindroom.browser.page_snapshot import (
     DEFAULT_AI_SNAPSHOT_MAX_CHARS,
+    DEFAULT_SCREENSHOT_MAX_WIDTH,
     DEFAULT_TIMEOUT_MS,
     MAX_STAGED_UPLOAD_BYTES,
     VIEWPORT_HEIGHT,
     VIEWPORT_WIDTH,
     BrowserTabState,
     PendingDialog,
+    ResolvedRef,
     attach_staged_upload,
     capture_pdf,
     capture_screenshot,
@@ -22,11 +40,13 @@ from mindroom.browser.page_snapshot import (
     clean_str,
     collect_console,
     copy_within_limit,
+    downscale_screenshot,
     friendly_playwright_browser_error_message,
     give_chromium_a_short_tmpdir,
     is_playwright_error,
     record_console,
     record_page_error,
+    resolve_ref,
     resolve_selector,
     resolve_snapshot_max_chars,
     stage_upload_files,
@@ -40,20 +60,6 @@ if TYPE_CHECKING:
 
 # A page whose script never yields cannot even give its title, so a tab listing waits only this long for each tab.
 TAB_TITLE_TIMEOUT_SECONDS = 2.0
-
-ACT_REQUEST_KINDS = (
-    "click",
-    "type",
-    "press",
-    "hover",
-    "drag",
-    "select",
-    "fill",
-    "resize",
-    "wait",
-    "evaluate",
-    "close",
-)
 
 _BACKGROUND_DIALOG_TASKS: set[asyncio.Task[None]] = set()
 
@@ -87,6 +93,7 @@ class BrowserTabRegistry:
         *,
         on_download: Callable[[Download], Awaitable[None]] | None = None,
         attach_dialog_handler: bool = True,
+        target_id: str | None = None,
     ) -> str:
         """Register one page with an immutable target ID, returning the existing ID if already tracked."""
         return register_tab(
@@ -96,6 +103,7 @@ class BrowserTabRegistry:
             fallback_active_on_close=self.fallback_active_on_close,
             attach_dialog_handler=attach_dialog_handler,
             retired_target_ids=self.retired_target_ids,
+            target_id=target_id,
         )
 
     def remove(self, target_id: str) -> None:
@@ -167,9 +175,12 @@ async def navigate_tab(
     target_url: str,
     *,
     timeout_ms: int = DEFAULT_TIMEOUT_MS,
+    settle_ms: int = DEFAULT_SETTLE_MAX_WAIT_MS,
 ) -> tuple[str, str]:
-    """Navigate one bound tab and return its ``(title, url)``."""
-    await goto_page(tab.page, target_url, timeout_ms=timeout_ms)
+    """Navigate one bound tab, settle post-navigation, and return its ``(title, url)``."""
+    resolved_settle = normalize_settle_ms(settle_ms)
+    async with browser_settle_scope(tab.page, max_wait_ms=resolved_settle):
+        await goto_page(tab.page, target_url, timeout_ms=timeout_ms)
     return await tab.page.title(), tab.page.url
 
 
@@ -201,6 +212,7 @@ def register_tab(
     fallback_active_on_close: bool = True,
     attach_dialog_handler: bool = True,
     retired_target_ids: set[str] | None = None,
+    target_id: str | None = None,
 ) -> str:
     """Register one page with an immutable collision-safe target ID, returning the existing ID if already tracked."""
     for tab in state.tabs.values():
@@ -208,7 +220,14 @@ def register_tab(
             if attach_dialog_handler and not tab.dialog_listener_attached:
                 attach_dialog_listener(tab)
             return tab.target_id
-    target_id = _next_target_id(state.tabs, retired_target_ids)
+    if target_id is None:
+        resolved_target_id = _next_target_id(state.tabs, retired_target_ids)
+    else:
+        if target_id in state.tabs or (retired_target_ids is not None and target_id in retired_target_ids):
+            msg = f"Target ID {target_id!r} is already in use or retired."
+            raise ValueError(msg)
+        resolved_target_id = target_id
+    target_id = resolved_target_id
     tab = BrowserTabState(target_id=target_id, page=page)
     state.tabs[target_id] = tab
     page.on("console", lambda message: record_console(tab, message))
@@ -347,227 +366,35 @@ def arm_dialog(
         tab.page.on("dialog", on_armed_dialog)
 
 
-async def evaluate_script(tab: BrowserTabState, fn: str, selector: str | None) -> Any:  # noqa: ANN401 - JS value
-    """Evaluate a JS expression or arrow function on the page or one selected element."""
-    try:
-        return await tab.page.evaluate(fn) if selector is None else await tab.page.eval_on_selector(selector, fn)
-    except Exception as exc:
-        if is_playwright_error(exc) and "Illegal return statement" in str(exc):
-            msg = (
-                "evaluate fn must be a JS expression (e.g. 'document.title') or arrow function "
-                "(e.g. '() => { return ... }'), not a bare return statement."
-            )
-            raise ValueError(msg) from exc
-        raise
-
-
-def validate_act_request(tab: BrowserTabState, request: Mapping[str, Any]) -> str:  # noqa: C901, PLR0912, PLR0915
-    """Validate an ``act`` request against a bound tab before dispatching any mutation."""
-    kind = clean_str(request.get("kind"))
-    if kind is None:
-        msg = "request.kind required"
-        raise ValueError(msg)
-    if kind == "click":
-        if resolve_selector(tab, clean_str(request.get("ref"))) is None:
-            msg = "click requires request.ref"
-            raise ValueError(msg)
-    elif kind == "type":
-        if resolve_selector(tab, clean_str(request.get("ref"))) is None:
-            msg = "type requires request.ref"
-            raise ValueError(msg)
-    elif kind == "press":
-        if clean_str(request.get("key")) is None:
-            msg = "press requires request.key"
-            raise ValueError(msg)
-    elif kind == "hover":
-        if resolve_selector(tab, clean_str(request.get("ref"))) is None:
-            msg = "hover requires request.ref"
-            raise ValueError(msg)
-    elif kind == "drag":
-        if (
-            resolve_selector(tab, clean_str(request.get("startRef"))) is None
-            or resolve_selector(tab, clean_str(request.get("endRef"))) is None
-        ):
-            msg = "drag requires request.startRef and request.endRef"
-            raise ValueError(msg)
-    elif kind == "select":
-        values = request.get("values")
-        if resolve_selector(tab, clean_str(request.get("ref"))) is None or not isinstance(values, list) or not values:
-            msg = "select requires request.ref and request.values"
-            raise ValueError(msg)
-    elif kind == "fill":
-        fields = request.get("fields")
-        if not isinstance(fields, list) or not fields:
-            msg = "fill requires request.fields"
-            raise ValueError(msg)
-        has_valid = any(
-            isinstance(item, dict)
-            and resolve_selector(tab, clean_str(item.get("ref")) or clean_str(item.get("selector"))) is not None
-            for item in fields
-        )
-        if not has_valid:
-            msg = "fill requires at least one field with a valid ref or selector"
-            raise ValueError(msg)
-    elif kind == "resize":
-        width = request.get("width")
-        height = request.get("height")
-        if (
-            isinstance(width, bool)
-            or isinstance(height, bool)
-            or not isinstance(width, int)
-            or not isinstance(height, int)
-            or width <= 0
-            or height <= 0
-        ):
-            msg = "resize requires positive integer request.width and request.height"
-            raise ValueError(msg)
-    elif kind == "evaluate":
-        if clean_str(request.get("fn")) is None:
-            msg = "evaluate requires request.fn"
-            raise ValueError(msg)
-    elif kind not in {"wait", "close"}:
-        msg = f"Unsupported act kind: {kind}"
-        raise ValueError(msg)
-    return kind
-
-
-async def execute_act(  # noqa: C901, PLR0911, PLR0912, PLR0915
-    tab: BrowserTabState,
-    request: Mapping[str, Any],
-    *,
-    on_close: Callable[[], None],
-) -> tuple[str, dict[str, Any]]:
-    """Execute one validated ``act`` request on a bound tab and return ``(kind, extra_fields)``."""
-    kind = validate_act_request(tab, request)
-
-    if kind == "click":
-        selector = resolve_selector(tab, clean_str(request.get("ref")))
-        assert selector is not None
-        click_kwargs: dict[str, Any] = {}
-        if request.get("doubleClick") is True:
-            click_kwargs["click_count"] = 2
-        button = clean_str(request.get("button"))
-        if button is not None:
-            click_kwargs["button"] = button
-        modifiers = request.get("modifiers")
-        if isinstance(modifiers, list):
-            click_kwargs["modifiers"] = [str(modifier) for modifier in modifiers]
-        await tab.page.locator(selector).first.click(**click_kwargs)
-        return kind, {}
-
-    if kind == "type":
-        selector = resolve_selector(tab, clean_str(request.get("ref")))
-        assert selector is not None
-        text = str(request.get("text", ""))
-        locator = tab.page.locator(selector).first
-        if request.get("slowly") is True:
-            await locator.type(text, delay=75)
-        else:
-            await locator.fill(text)
-        if request.get("submit") is True:
-            await locator.press("Enter")
-        return kind, {"text": text}
-
-    if kind == "press":
-        key = clean_str(request.get("key"))
-        assert key is not None
-        await tab.page.keyboard.press(key)
-        return kind, {"key": key}
-
-    if kind == "hover":
-        selector = resolve_selector(tab, clean_str(request.get("ref")))
-        assert selector is not None
-        await tab.page.locator(selector).first.hover()
-        return kind, {}
-
-    if kind == "drag":
-        start_selector = resolve_selector(tab, clean_str(request.get("startRef")))
-        end_selector = resolve_selector(tab, clean_str(request.get("endRef")))
-        assert start_selector is not None
-        assert end_selector is not None
-        await tab.page.drag_and_drop(start_selector, end_selector)
-        return kind, {}
-
-    if kind == "select":
-        selector = resolve_selector(tab, clean_str(request.get("ref")))
-        values = request.get("values")
-        assert selector is not None
-        assert isinstance(values, list)
-        await tab.page.select_option(selector, [str(value) for value in values])
-        return kind, {"values": values}
-
-    if kind == "fill":
-        fields = request.get("fields")
-        assert isinstance(fields, list)
-        updated: list[dict[str, str]] = []
-        for field_item in fields:
-            if not isinstance(field_item, dict):
-                continue
-            selector = resolve_selector(
-                tab,
-                clean_str(field_item.get("ref")) or clean_str(field_item.get("selector")),
-            )
-            if selector is None:
-                continue
-            value = str(field_item.get("value", ""))
-            await tab.page.locator(selector).first.fill(value)
-            updated.append({"selector": selector, "value": value})
-        return kind, {"fields": updated}
-
-    if kind == "resize":
-        width = request["width"]
-        height = request["height"]
-        await tab.page.set_viewport_size({"height": height, "width": width})
-        return kind, {"width": width, "height": height}
-
-    if kind == "wait":
-        time_ms = request.get("timeMs")
-        text = clean_str(request.get("text"))
-        text_gone = clean_str(request.get("textGone"))
-        if isinstance(time_ms, int) and not isinstance(time_ms, bool) and time_ms >= 0:
-            await tab.page.wait_for_timeout(time_ms)
-        elif text is not None:
-            await tab.page.wait_for_selector(f"text={text}", state="visible", timeout=DEFAULT_TIMEOUT_MS)
-        elif text_gone is not None:
-            await tab.page.wait_for_selector(f"text={text_gone}", state="detached", timeout=DEFAULT_TIMEOUT_MS)
-        else:
-            await tab.page.wait_for_timeout(500)
-        return kind, {}
-
-    if kind == "evaluate":
-        fn = clean_str(request.get("fn"))
-        assert fn is not None
-        selector = resolve_selector(tab, clean_str(request.get("ref")))
-        result = await evaluate_script(tab, fn, selector)
-        return kind, {"result": result}
-
-    assert kind == "close"
-    await tab.page.close()
-    on_close()
-    return kind, {}
-
-
 __all__ = [
     "ACT_REQUEST_KINDS",
+    "BATCH_STEP_KINDS",
     "DEFAULT_AI_SNAPSHOT_MAX_CHARS",
+    "DEFAULT_SCREENSHOT_MAX_WIDTH",
+    "DEFAULT_SETTLE_MAX_WAIT_MS",
     "DEFAULT_TIMEOUT_MS",
+    "MAX_BATCH_STEPS",
     "MAX_STAGED_UPLOAD_BYTES",
     "TAB_TITLE_TIMEOUT_SECONDS",
     "VIEWPORT_HEIGHT",
     "VIEWPORT_WIDTH",
+    "BrowserRefError",
     "BrowserTabRegistry",
     "BrowserTabState",
     "PendingDialog",
+    "ResolvedRef",
     "TabRegistryState",
     "arm_dialog",
     "attach_dialog_listener",
     "attach_staged_upload",
+    "capture_observation_snapshot",
     "capture_pdf",
     "capture_screenshot",
     "capture_snapshot",
     "clean_str",
     "collect_console",
     "copy_within_limit",
+    "downscale_screenshot",
     "evaluate_script",
     "execute_act",
     "find_existing_tab",
@@ -578,12 +405,16 @@ __all__ = [
     "is_playwright_error",
     "list_tabs",
     "navigate_tab",
+    "normalize_observation",
+    "normalize_settle_ms",
     "register_tab",
     "remove_tab",
+    "resolve_ref",
     "resolve_selector",
     "resolve_snapshot_max_chars",
     "stage_upload_files",
     "tab_title",
     "validate_act_request",
+    "wait_for_browser_settle",
     "within_seconds",
 ]

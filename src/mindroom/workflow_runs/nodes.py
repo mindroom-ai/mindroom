@@ -11,7 +11,7 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from typing import TYPE_CHECKING, Any, TypedDict, cast
+from typing import TYPE_CHECKING, Any, cast
 from uuid import NAMESPACE_OID, uuid5
 
 from mindroom.delegation.state import RUN_SUBAGENT, SubagentPersona
@@ -52,7 +52,7 @@ from mindroom.workflow_runs.agent_nodes import (
     write_turn_usage,
 )
 from mindroom.workflow_runs.faults import hold
-from mindroom.workflow_runs.graph import node_label
+from mindroom.workflow_runs.graph import FAN_OUT_OPS, is_shell_command, node_label
 from mindroom.workflow_runs.interactions import asked, close_card, validate_question_options, wait_inbox
 from mindroom.workflow_runs.limits import fits_ceiling
 from mindroom.workflow_runs.models import (
@@ -105,7 +105,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
 
     from mindroom.delegation.state import DelegationChild
-    from mindroom.script_runs.models import ScriptRunRecord
+    from mindroom.script_runs.models import ScriptCallRecord, ScriptRunRecord
     from mindroom.tool_system.runtime_context import ToolExecutionContext
     from mindroom.workers.models import ScriptResourceProfileName, WorkerSandboxConfig
     from mindroom.workflow_runs.agent_nodes import AgentRuntime
@@ -138,13 +138,8 @@ class _ShellExecutionPlan:
 
     arguments: dict[str, object]
     owner_id: str | None = None
-    run_scoped: bool = False
     prelocked: dict[str, LockedWorkerSpec] | None = None
-
-
-class _ReuseStamp(TypedDict, total=False):
-    phase: str | None
-    members: tuple[str, ...] | None
+    sandbox: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,6 +170,23 @@ def _tool_grant(request: dict[str, object]) -> tuple[ScriptToolGrant, dict[str, 
         msg = "A tool call needs a toolkit, a function and its arguments."
         raise WorkflowRunStoreError(msg)
     return ScriptToolGrant(str(request["toolkit"]), str(request["function"])), arguments
+
+
+def _request_label(kind: str, args: dict[str, object], label: object) -> str:
+    return node_label(kind, args, label or args.get("name"))
+
+
+def _attempt_label(saved: WorkflowNode, meta: Mapping[str, object]) -> str:
+    """Refresh attempt-owned labels even when absent; other calls require a nonblank authored label."""
+    label, op = meta.get("label"), saved.request.get("op")
+    if (
+        saved.kind == "agent"
+        or is_shell_command(saved.kind, saved.request)
+        or (saved.kind == "group" and isinstance(op, str) and op in FAN_OUT_OPS)
+        or (label.strip() if isinstance(label, str) else label)
+    ):
+        return _request_label(saved.kind, saved.request, label)
+    return saved.label
 
 
 def _timeout(meta: dict[str, object]) -> float | None:
@@ -341,6 +353,9 @@ async def _resolve_saved(
         return saved, None, receipt(await asked(engine, run, saved, epoch))
     live, handle = False, None
     if saved.state in LIVE_NODE_STATES:
+        # Reconciling a matching agent can start a schema-correction job before the node is restamped.
+        if saved.kind == "agent" and saved.digest == digest:
+            saved = replace(saved, label=_attempt_label(saved, request.meta))
         live, handle = await reconcile(engine, run, saved, epoch), saved.handle
         saved = cast("WorkflowNode", engine.store.get_node(run.run_id, request.key))
     cached = request.meta.get("cached") is not False
@@ -381,7 +396,14 @@ async def _reuse_saved(
     action: str,
 ) -> NodeReceipt:
     """Adopt a saved node for this attempt (`hit`, `attach`, or `raise_indeterminate`)."""
-    extra: _ReuseStamp = {}
+    extra: dict[str, object] = {}
+    can_relabel = action != "raise_indeterminate"
+    label = _attempt_label(saved, meta) if can_relabel else saved.label
+    if label != saved.label:
+        extra["label"] = label
+    name = meta.get("name")
+    if can_relabel and is_shell_command(saved.kind, saved.request) and name != saved.name:
+        extra["name"] = name
     if (phase := cast("str | None", meta.get("phase"))) != saved.phase:
         extra["phase"] = phase
     if regrouped := members != saved.members:
@@ -389,6 +411,7 @@ async def _reuse_saved(
     await engine.stamp(
         saved,
         epoch,
+        ignore=False,
         dirty_after=regrouped,
         attempt=run.attempt,
         stale=False,
@@ -400,11 +423,10 @@ async def _reuse_saved(
     if action == "attach":
         if saved.kind == "ask":
             await asked(engine, run, saved, epoch)
-        elif saved.kind == "sleep":
-            if _sleep_remaining(saved) <= 0:
-                return receipt(await _wake_sleep(engine, saved, epoch))
-        else:
-            wait_for_agent(engine, run, saved, epoch)
+        elif saved.kind != "sleep":
+            wait_for_agent(engine, run, replace(saved, label=label), epoch)
+        elif _sleep_remaining(saved) <= 0:
+            return receipt(await _wake_sleep(engine, saved, epoch))
         await engine.restate(run.run_id)
     return replace(receipt(saved), cached=action == "hit")
 
@@ -454,10 +476,8 @@ def _prepare_shell_worker(
     arguments: dict[str, object],
     *,
     commit: bool,
-) -> _ShellExecutionPlan | None:
+) -> _ShellExecutionPlan:
     """Validate and optionally lock one workflow shell call's worker/sandbox plan before broker dispatch."""
-    if not _has_shell_worker_options(arguments):
-        return None
     worker, resource_profile = arguments.get("worker"), arguments.get("resource_profile")
     runtime_paths, config = context.runtime_paths, context.current_config
     sandbox_config, sandbox_specified = parse_named_worker_sandbox(
@@ -489,6 +509,7 @@ def _prepare_shell_worker(
         return _ShellExecutionPlan(
             {**arguments, "worker": synthetic},
             f"workflow-call:{node.run_id}:{node.key}:{node.generation}",
+            sandbox=sandbox_config is not None,
         )
 
     storage_root = shared_storage_root(runtime_paths.storage_root)
@@ -526,8 +547,8 @@ def _prepare_shell_worker(
     return _ShellExecutionPlan(
         arguments,
         f"workflow:{node.run_id}",
-        True,
-        {worker_name: (locked_profile, locked_sandbox)},
+        prelocked={worker_name: (locked_profile, locked_sandbox)},
+        sandbox=locked_sandbox is not None,
     )
 
 
@@ -604,7 +625,7 @@ async def _dispatch_new(
         generation=generation,
         state=WorkflowNodeState.COMPLETED,
         attempt=run.attempt,
-        label=node_label(shown, asked_args, meta.get("label") or asked_args.get("name")),
+        label=_request_label(shown, asked_args, meta.get("label")),
         name=node_name,
         phase=cast("str | None", meta.get("phase")),
         members=members,
@@ -883,7 +904,11 @@ async def _ask_gate(
     queued = replace(node, state=WorkflowNodeState.QUEUED)
     node = await asyncio.to_thread(engine.store.put_node, queued, run.epoch, dirty_after=True)
     if not await engine.check_budget(run):
-        gate = partial(_broker_outcome, engine, attempt, node, run.epoch, tool_call, gate_only=True)
+
+        async def gate() -> Outcome:
+            outcome, _ = await _broker_outcome(engine, attempt, node, run.epoch, tool_call, gate_only=True)
+            return outcome
+
         engine.spawn(run.run_id, start_gated(engine, run, node, gate))
     return receipt(node)
 
@@ -959,12 +984,13 @@ async def _dispatch_tool(
                 await asyncio.to_thread(engine.store.put_node, refused, run.epoch, dirty_after=True)
             engine.drop_slot(run.run_id, node.key)
             return receipt(cast("WorkflowNode", engine.store.get_node(run.run_id, node.key)))
-        if shell_plan is not None and shell_plan.run_scoped:
+        if shell_plan is not None and shell_plan.prelocked is not None:
             run_resources = engine.worker_resources(node.run_id)
     call_id = _broker_call_id(node)
     # Saved before the dispatch, so a crash after the tool ran reads the broker's receipt for this call.
     handle = DispatchHandle("broker", f"{attempt.run_id}:{call_id}", dispatched=False, same_as=same_as)
-    node = replace(node, state=WorkflowNodeState.RUNNING, handle=handle)
+    links = {**node.links, "sandbox": "true"} if shell_plan is not None and shell_plan.sandbox else node.links
+    node = replace(node, state=WorkflowNodeState.RUNNING, handle=handle, links=links)
     saved = await asyncio.to_thread(engine.store.save_dispatched, node, run.epoch, dirty_after=same_as is None)
     if saved is None:
         # The node that waited for its place has an end by now: its run ended.
@@ -987,6 +1013,20 @@ async def _dispatch_tool(
     return receipt(node)
 
 
+type _BrokerOutcome = tuple[Outcome, dict[str, str] | None]
+
+
+def _broker_result(node: WorkflowNode, call: ScriptCallRecord) -> _BrokerOutcome:
+    metadata = call.metadata or {}
+    links: dict[str, str] = {}
+    if metadata.get("sandbox") is True:
+        links["sandbox"] = "true"
+    wait = metadata.get("worker_wait_ms")
+    if isinstance(wait, int) and not isinstance(wait, bool) and wait >= 1000:
+        links["worker_wait_ms"] = str(wait)
+    return call_outcome(node, call), links or None
+
+
 async def _broker_outcome(
     engine: WorkflowEngine,
     attempt: ScriptRunRecord,
@@ -997,7 +1037,7 @@ async def _broker_outcome(
     gate_only: bool = False,
     shell_plan: _ShellExecutionPlan | None = None,
     run_resources: ExecutionResources | None = None,
-) -> Outcome:
+) -> _BrokerOutcome:
     """Run one broker call for *node* within the rate limit and return its node outcome."""
     waits = partial(node_waits, engine, node, epoch, gate_only=gate_only)
     broker_arguments = shell_plan.arguments if shell_plan is not None else tool_call[1]
@@ -1011,18 +1051,18 @@ async def _broker_outcome(
         gate_only=gate_only,
     )
 
-    async def _run() -> Outcome:
+    async def _run() -> _BrokerOutcome:
         while True:
             try:
-                return call_outcome(node, await call())
+                return _broker_result(node, await call())
             except ScriptCallRateLimitError:
                 await asyncio.sleep(_RATE_WAIT_SECONDS)
             except (ScriptRunStoreError, ScriptRuntimeUnavailableError) as exc:
-                return WorkflowNodeState.FAILED, None, {"kind": "failed", "message": str(exc)}
+                return (WorkflowNodeState.FAILED, None, {"kind": "failed", "message": str(exc)}), None
 
     if shell_plan is None or shell_plan.owner_id is None:
         return await _run()
-    if shell_plan.run_scoped:
+    if shell_plan.prelocked is not None:
         assert run_resources is not None
         with (
             bind_execution_resources(run_resources, response=True, jobs_enabled=False),
@@ -1038,17 +1078,17 @@ async def _run_tool_node(
     engine: WorkflowEngine,
     node: WorkflowNode,
     epoch: int,
-    call: Callable[[], Awaitable[Outcome]],
+    call: Callable[[], Awaitable[_BrokerOutcome]],
 ) -> None:
     """Run one tool call and settle its node."""
     # A `workflow_write(action="start", ...)` this call makes starts a run inside this one, under this node.
     CALLING_NODE.set((node.run_id, node.key, node.generation))
     try:
-        outcome = await call()
+        resolution = await call()
         await hold("before_settle")
         # A run that moved on meanwhile reads the call's receipt itself.
         with suppress(SupersededAttemptError):
-            await asyncio.to_thread(_settle_broker, engine, node, epoch, outcome)
+            await asyncio.to_thread(_settle_broker, engine, node, epoch, resolution)
             engine.wake_node(node.run_id, f"n{node.seq}")
         await engine.release_slot(node.run_id, node.key)
     except BaseException:
@@ -1066,7 +1106,7 @@ def settle_from_handle(engine: WorkflowEngine, node: WorkflowNode, epoch: int) -
     assert node.handle is not None
     script_run_id, _, call_id = node.handle.ref.partition(":")
     try:
-        outcome = call_outcome(node, engine.scripts.store.get_call(script_run_id, call_id))
+        resolution = _broker_result(node, engine.scripts.store.get_call(script_run_id, call_id))
     except ScriptCallNotFoundError:
         # No claim proves the call never started only while the attempt's records are still there to hold one.
         try:
@@ -1074,11 +1114,17 @@ def settle_from_handle(engine: WorkflowEngine, node: WorkflowNode, epoch: int) -
             started: bool | None = False
         except ScriptRunNotFoundError:
             started = None
-        outcome = unless_proven(node, started, (WorkflowNodeState.FAILED, None, INTERRUPTED))
-    return _settle_broker(engine, node, epoch, outcome)
+        resolution = unless_proven(node, started, (WorkflowNodeState.FAILED, None, INTERRUPTED)), None
+    return _settle_broker(engine, node, epoch, resolution)
 
 
-def _settle_broker(engine: WorkflowEngine, node: WorkflowNode, epoch: int, outcome: Outcome) -> WorkflowNodeState:
+def _settle_broker(
+    engine: WorkflowEngine,
+    node: WorkflowNode,
+    epoch: int,
+    resolution: _BrokerOutcome,
+) -> WorkflowNodeState:
+    outcome, links = resolution
     if outcome[0] is WorkflowNodeState.COMPLETED and (interrupted := _nested_interrupted(engine, node)) is not None:
         outcome = interrupted
     state, result, error = outcome
@@ -1090,6 +1136,7 @@ def _settle_broker(engine: WorkflowEngine, node: WorkflowNode, epoch: int, outco
         state=state,
         result=result,
         error=error,
+        links=links,
         dirty_after=changed(node, outcome),
     )
     return state
