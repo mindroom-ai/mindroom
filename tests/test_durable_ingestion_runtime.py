@@ -33,7 +33,7 @@ from mindroom.hooks import EVENT_BOT_READY, HookRegistry, hook
 from mindroom.matrix._owned_session import MatrixCredentials, open_owned_matrix_session
 from mindroom.matrix.durable_ingestion import consume_one_ingestion_batch
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
-from mindroom.matrix.media import durable_session_closed
+from mindroom.matrix.media import transport_closed_for_shutdown
 from mindroom.matrix.personal_rooms import PersonalRoomService
 from mindroom.matrix.state import MatrixState
 from mindroom.orchestration import entity_fleet
@@ -298,7 +298,7 @@ async def test_closing_durable_session_fences_delivery_and_watchdog(tmp_path: Pa
         finally:
             assert session.closing
             assert not session.closed
-            assert durable_session_closed(session.client)
+            assert transport_closed_for_shutdown(session.client)
             assert bot.durable_ingestion_progress_generation() is None
 
     async with _owned_session(bot) as session, asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
@@ -336,12 +336,12 @@ async def test_real_poisoned_sync_recovers_on_the_same_store(tmp_path: Path, mon
             await asyncio.wait_for(sync_task, SETTLE_TIMEOUT_SECONDS)
             notified.assert_called_once_with(bot.agent_name)
             assert session.poisoned
-            assert not durable_session_closed(session.client)
+            assert not transport_closed_for_shutdown(session.client)
             assert bot.durable_ingestion_progress_generation() is None
             assert bot._ingestion_admission_progress.is_set()
         finally:
             await runtime.stop()
-        assert durable_session_closed(session.client)
+        assert transport_closed_for_shutdown(session.client)
 
     successor = _agent_bot(tmp_path)
     async with _owned_session(successor) as fresh:
@@ -353,7 +353,7 @@ async def test_real_poisoned_sync_recovers_on_the_same_store(tmp_path: Path, mon
             assert not successor.matrix_session_poisoned
         finally:
             await cast("ReadyRuntime", successor.orchestrator).stop()
-        assert durable_session_closed(fresh.client)
+        assert transport_closed_for_shutdown(fresh.client)
         assert successor.durable_ingestion_progress_generation() is None
 
 
