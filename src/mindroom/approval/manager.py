@@ -1183,35 +1183,28 @@ class ApprovalManager:
         outcome = await (await self._worker()).recover(self._worker)
         transport_failures = set(outcome.failed_deliveries)
         failed = outcome.failed - len(transport_failures)
-        transport_failures.update(await self._maintain_automatic_approvals())
-        unsettled_cards: set[str] = set()
+        # Grant revocations can remain due even when their outbox rows are retired.
+        grant_failures = await self._maintain_automatic_approvals()
         scanned = 0
         retired = 0
         for room_id in await self.cards.approvals.pending_approval_room_ids():
             async for card in self._pending_cards(self.cards, room_id):
                 scanned += 1
                 settled = await self._settle_startup_card(card)
-                had_transport_failure = any(
-                    delivery_id == card.delivery_id for delivery_id, _stage in transport_failures
-                )
+                matching_failures = {delivery for delivery in transport_failures if delivery[0] == card.delivery_id}
                 if settled is True:
-                    transport_failures = {
-                        delivery for delivery in transport_failures if delivery[0] != card.delivery_id
-                    }
+                    transport_failures -= matching_failures
                     retired += 1
                 elif settled is False:
-                    unsettled_cards.add(card.delivery_id)
-                    if not had_transport_failure:
-                        failed += 1
+                    transport_failures -= matching_failures
+                    failed += max(1, len(matching_failures))
         # A live flush may have retired a busy delivery before the pending-card scan saw it.
-        recheck_failures = {delivery for delivery in transport_failures if delivery[0] not in unsettled_cards}
-        if recheck_failures:
-            transport_failures.difference_update(recheck_failures)
-            transport_failures.update(await self._still_unacknowledged(recheck_failures))
+        if transport_failures:
+            transport_failures = await self._still_unacknowledged(transport_failures)
         self._ensure_deadline_sweep()
         return _ApprovalStartupSweep(
             discarded=retired,
-            failed=failed + len(transport_failures),
+            failed=failed + len(transport_failures | grant_failures),
             scanned=scanned,
         )
 
