@@ -144,6 +144,11 @@ class GeminiProvider:
         client = self._client_params()
         client_http = client["http_options"]
         gen_http = settings.resolved_generation_config()["http_options"]
+        client_url = settings.effective_client_base_url
+        # Vertex uses the client URL to decide whether to clear project/location or send a COLLECTION path.
+        url_kind = None
+        if client["vertexai"] and client_url:
+            url_kind = "googleapis" if client_url.endswith(".googleapis.com") else "custom"
         return v2_digest(
             (
                 identity.id,
@@ -152,10 +157,9 @@ class GeminiProvider:
                 client["vertexai"],
                 client.get("project"),
                 client.get("location"),
-                gen_http.get("api_version", client_http.get("api_version")),
-                # A custom client URL changes Vertex resource paths even if generation chooses a different host.
-                (settings.effective_client_base_url, gen_http.get("base_url")),
-                (client_http.get("base_url_resource_scope"), gen_http.get("base_url_resource_scope")),
+                gen_http.get("api_version", settings.effective_client_api_version),
+                (gen_http.get("base_url") or client_url, url_kind),
+                gen_http.get("base_url_resource_scope", client_http.get("base_url_resource_scope")),
                 settings.cached_content,
                 settings.cache_system_prompt,
                 non_secret_routing_headers(merge_headers(client_http.get("headers"), gen_http.get("headers"))),

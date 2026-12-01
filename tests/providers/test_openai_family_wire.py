@@ -4242,7 +4242,6 @@ async def test_openai_custom_project_pins_wire_and_cache_route(
         assert built.requests[0].headers.get_list("openai-project") == [pinned]
         assert built.requests[0].headers["x-marker"] == "a:b"
         assert history in built.body()
-        assert built.adapter.settings.effective_project() == pinned
         keys.append(built.adapter.cache_route_key)
 
     assert keys[0] == keys[1] != keys[2]
@@ -4312,30 +4311,30 @@ async def test_stored_responses_replay_the_transcript_after_a_project_change(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("config", "reply", "history"), _CACHE_WIRE_CASES)
+@pytest.mark.parametrize("mode", [None, "implicit"], ids=["default", "implicit"])
 async def test_prompt_cache_comparison_is_diagnostic_only(
     tmp_path_factory: pytest.TempPathFactory,
     config: dict[str, Any],
     reply: dict[str, Any],
     history: str,
+    mode: str | None,
 ) -> None:
     first = ModelRequest(messages=[_user()])
+    options = {"mode": mode} if mode else {}
     before, after = [
         _Built(
-            tmp_path_factory.mktemp(comparison),
-            {
-                **config,
-                "extra_kwargs": {"prompt_cache_options": {"mode": "implicit", "comparison_response_id": comparison}},
-            },
+            tmp_path_factory.mktemp(label),
+            {**config, "extra_kwargs": {"prompt_cache_options": authored} if authored else {}},
             reply,
         )
-        for comparison in ("resp_diagnostic_a", "resp_diagnostic_b")
+        for label, authored in (("before", options), ("after", {**options, "comparison_response_id": "resp_diag"}))
     ]
     assert before.adapter.cache_route_key == after.adapter.cache_route_key
     assert before.adapter.context_key(first) == after.adapter.context_key(first)
     answer = (await _adapter_turn(before, first)).message
     stamp_request_identity(answer, before.adapter, first)
     await _adapter_turn(after, replace(first, messages=(*first.messages, answer, _user("Anything else?"))))
-    assert after.body()["prompt_cache_options"]["comparison_response_id"] == "resp_diagnostic_b"
+    assert after.body()["prompt_cache_options"]["comparison_response_id"] == "resp_diag"
     if history == "input":
         assert after.body()["previous_response_id"] == answer.provider_data["response_id"]
 
@@ -4395,21 +4394,30 @@ async def test_responses_mcp_credentials_reach_the_wire_but_not_run_metadata_or_
     tool = {"type": "mcp", "server_label": "lookup", "server_url": "https://lookup.test/mcp"}
     top = {**tool, "headers": {"X-Company-Login": "top-header-value"}, "authorization": "top-auth-value"}
     extra = {**tool, "headers": {"X-Company-Login": "body-header-value"}, "authorization": "body-auth-value"}
+    item = {"type": "tool_search_output", "call_id": "call_lookup"}
+    inputs = [{**item, "tools": [extra]}]
+    options = {
+        "request_params": {"tools": [top], "input": ({**item, "tools": [top]},)},
+        "extra_body": {"tools": [extra], "input": inputs},
+    }
     built = _Built(
         tmp_path,
-        {**_OPENAI_RESPONSES, "extra_kwargs": {"request_params": {"tools": [top]}, "extra_body": {"tools": [extra]}}},
+        {**_OPENAI_RESPONSES, "extra_kwargs": options},
         _responses_reply(*_text_events("ok"), _completed()),
     )
     log_dir = tmp_path / "requests"
     await complete(pipeline_provider(built.adapter, log_dir=log_dir), ModelRequest(messages=[_user()]))
 
     assert built.body()["tools"] == [extra]
+    assert built.body()["input"] == inputs
     params = built.adapter.model_params
     assert params["request_params"]["tools"] == params["extra_body"]["tools"] == [tool]
+    assert params["request_params"]["input"] == params["extra_body"]["input"] == [{**item, "tools": [tool]}]
     (log_file,) = log_dir.glob("*.jsonl")
     logged = log_file.read_text()
     record = json.loads(logged.splitlines()[0])
     assert record["body"]["tools"] == [tool]
+    assert record["body"]["input"] == [{**item, "tools": [tool]}]
     assert record["model_params"] == params
     assert all(
         secret not in logged

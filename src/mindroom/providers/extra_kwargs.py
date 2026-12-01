@@ -123,6 +123,10 @@ def strip_sensitive_tool_maps(body: Mapping[str, Any]) -> dict[str, Any]:
     safe = dict(body)
     if isinstance(tools := safe.get("tools"), list | tuple):
         safe["tools"] = [_safe_tool(tool) for tool in tools]
+    if isinstance(items := safe.get("input"), list | tuple):
+        safe["input"] = [
+            strip_sensitive_tool_maps(item) if isinstance(item, Mapping) and "tools" in item else item for item in items
+        ]
     for key in ("extra_body", "extraBody", "config"):
         if isinstance(nested := safe.get(key), Mapping):
             safe[key] = strip_sensitive_tool_maps(nested)

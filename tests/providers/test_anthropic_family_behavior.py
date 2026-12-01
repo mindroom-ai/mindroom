@@ -1292,6 +1292,34 @@ async def test_claude_dispatch_tracks_routing_headers_and_implicit_version(
 
 
 @pytest.mark.asyncio
+async def test_claude_workspace_id_overrides_client_headers_for_cache_routing(tmp_path: Path) -> None:
+    """A bound workspace replaces the typed header, not the already shadowed environment default."""
+    with isolated_provider_environment(), pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "Anthropic-Workspace-Id: ws-A")
+        wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
+        provider = route_provider(
+            "anthropic",
+            tmp_path,
+            wire,
+            extra_kwargs={"request_params": {"workspace_id": "ws-B", "extra_body": {"workspace_id": "body-only"}}},
+        )
+        request = ModelRequest(messages=_user())
+        await complete(provider, request)
+        assert wire.requests[-1].headers.get_list("anthropic-workspace-id") == ["ws-B"]
+        assert wire.body()["workspace_id"] == "body-only"
+
+        with bind_request_headers(lambda: {"anthropic-workspace-id": "ws-A"}):
+            warm = replace(request, overrides=RequestOverrides(warm_cache_only=True))
+            with pytest.raises(WarmCacheUnavailableError, match="routing_key_mismatch"):
+                await complete(provider, warm)
+            assert len(wire.requests) == 1
+            changed = await complete(provider, request)
+        assert wire.requests[-1].headers.get_list("anthropic-workspace-id") == ["ws-A"]
+        base = route_provider("anthropic", tmp_path, wire)
+        assert changed.message.meta.cache_routing == base.cache_route_key != provider.cache_route_key
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("route", "bound"),
     [("anthropic", True), ("vertexai_claude", True), ("bedrock_claude", False)],

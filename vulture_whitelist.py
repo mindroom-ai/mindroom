@@ -541,4 +541,3 @@ _.prompt_cache_idle_estimate  # Planner context read by plugins (src/mindroom/ho
 _.is_regeneration  # Planner context read by plugins (src/mindroom/hooks/context.py)
 _.is_rerun  # Planner context read by plugins (src/mindroom/hooks/context.py)
 _.request_rerun  # Reaction context method called by plugins (src/mindroom/hooks/context.py)
-_.effective_project  # OpenAI settings accessor exercised by mock-wire routing tests (src/mindroom/providers/openai/settings.py)

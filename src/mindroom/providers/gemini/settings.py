@@ -56,9 +56,14 @@ class GeminiSettings:
     search: bool = False
     client_options: dict[str, Any] = field(init=False, repr=False, metadata=SECRET)
     effective_client_base_url: str | None = field(init=False, repr=False, metadata=SECRET)
+    effective_client_api_version: str = field(init=False, repr=False, metadata=SECRET)
 
     def __post_init__(self) -> None:
-        """Resolve client options and fingerprint the SDK URL fallback without setting it on the client."""
+        """Validate the generation layers and resolve client options and SDK routing defaults."""
+        for layer in (self.generation_config, self.generative_model_kwargs):
+            if layer is not None and not isinstance(layer, Mapping):
+                msg = "Gemini generation_config and generative_model_kwargs must be mappings"
+                raise TypeError(msg)
         authored = dict(self.client_params) if isinstance(self.client_params, Mapping) else {}
         # Match the route builder's precedence, sending the SDK just one explicit flag.
         flags = (authored.pop("enterprise", None), authored.pop("vertexai", None))
@@ -74,14 +79,16 @@ class GeminiSettings:
         url_env = "GOOGLE_VERTEX_BASE_URL" if vertexai else "GOOGLE_GEMINI_BASE_URL"
         base_url = http_options.get("base_url")
         object.__setattr__(self, "effective_client_base_url", base_url or os.getenv(url_env) or base_url)
+        env_version = os.getenv("GOOGLE_GENAI_API_VERSION")
+        vertex_version = "v1beta1" if not env_version or env_version == "beta" else env_version
+        object.__setattr__(self, "effective_client_api_version", http_options.get("api_version", vertex_version))
         object.__setattr__(self, "client_options", {**params, "vertexai": vertexai, "http_options": http_options})
 
     def resolved_generation_config(self) -> dict[str, Any]:
         """Resolve the two authored generation layers; the last HTTP options object replaces the first wholesale."""
         config: dict[str, Any] = {}
         for layer in (self.generation_config, self.generative_model_kwargs):
-            # Mapping unpacking rejects malformed config instead of silently dropping gateway settings.
-            authored = {**({} if layer is None else layer)}
+            authored = dict(layer or {})
             if "httpOptions" in authored:
                 authored.setdefault("http_options", authored.pop("httpOptions"))
             config.update(authored)

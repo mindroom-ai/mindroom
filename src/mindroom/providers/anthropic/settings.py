@@ -197,8 +197,11 @@ class ClaudeSettings:
         legacy = self.keeps_legacy_api_version(route, model_id)
         defaults = self.authored_default_headers(route, legacy_version=legacy)
         extra_headers, authored_betas = self.authored_beta_options(defaults)
+        # The SDK keeps client defaults for Omit; extra_body only patches the JSON body.
+        workspace_id = (self.request_params or {}).get("workspace_id")
+        workspace = {"anthropic-workspace-id": workspace_id} if isinstance(workspace_id, str) and workspace_id else None
         headers = non_secret_routing_headers(
-            merge_headers({"anthropic-version": _DEFAULT_API_VERSION}, defaults, extra_headers),
+            merge_headers({"anthropic-version": _DEFAULT_API_VERSION}, defaults, workspace, extra_headers),
         )
         if injected:
             headers |= non_secret_routing_headers(injected, dynamic=True, tracked=headers)

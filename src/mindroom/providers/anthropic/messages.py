@@ -161,7 +161,7 @@ _SAMPLING_CONTROL_NAMES = ("temperature", "top_p", "top_k")
 _SAMPLING_WARNED: set[tuple[str, str]] = set()
 # The SDK's ``messages.stream`` arguments that are request options or headers, not body fields. The SDK adds its own
 # ``stream`` flag to the body, and its Vertex AI and Bedrock clients rewrite the body for their platform.
-_SDK_OPTION_KEYS = ("extra_headers", "extra_query", "extra_body", "timeout", "betas")
+_SDK_OPTION_KEYS = ("extra_headers", "extra_query", "extra_body", "timeout", "betas", "workspace_id")
 _NON_CONTEXT_FIELDS = frozenset(
     {"messages", "stream", "max_tokens", "stop_sequences", "metadata", *_SAMPLING_CONTROL_NAMES},
 )

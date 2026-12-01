@@ -116,10 +116,6 @@ class _WireSettings:
         extra = (self.request_params or {}).get("extra_headers", self.extra_headers)
         return non_secret_routing_headers(merge_headers(defaults, session, extra))
 
-    def effective_project(self) -> str | None:
-        """Return the project that the request sends, after all static header overlays."""
-        return self.routing_headers().get("openai-project")
-
     def routing_parts(
         self,
         model_id: str,
@@ -134,7 +130,7 @@ class _WireSettings:
         extra_query = (self.request_params or {}).get("extra_query", self.extra_query)
         options = field("prompt_cache_options", self.prompt_cache_options)
         if isinstance(options, Mapping):
-            options = {key: value for key, value in options.items() if key != "comparison_response_id"}
+            options = {key: value for key, value in options.items() if key != "comparison_response_id"} or None
         return (
             field("model", model_id),
             headers,

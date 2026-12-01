@@ -455,19 +455,29 @@ def test_gemini_api_keeps_v1beta_unless_the_config_authors_a_version(
     assert sent.retry_options.attempts == 1
 
 
-def test_vertex_ai_keeps_its_sdk_default_api_version_with_a_null_version(tmp_path: Path) -> None:
-    """Vertex AI gets no v1beta default; a null or aliased version leaves it to the SDK or the config."""
-    null = gemini_adapter.build_provider(
-        ModelConfig(**_config(GEMINI_VERTEX, client_params={"http_options": {"api_version": None}})),
-        runtime_paths_for(tmp_path),
-    )
-    aliased = gemini_adapter.build_provider(
-        ModelConfig(**_config(GEMINI_VERTEX, client_params={"http_options": {"apiVersion": "v1"}})),
-        runtime_paths_for(tmp_path),
-    )
+def test_vertex_ai_keeps_its_sdk_default_api_version_with_a_null_version(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The key follows the SDK's Vertex version fallback without setting the client option."""
+    runtime = runtime_paths_for(tmp_path)
+    keys = []
+    for env_version, expected in ((None, "v1beta1"), ("beta", "v1beta1"), ("v1", "v1")):
+        if env_version is not None:
+            monkeypatch.setenv("GOOGLE_GENAI_API_VERSION", env_version)
+        config = _config(
+            GEMINI_VERTEX_CLIENT_PARAMS,
+            client_params={
+                **GEMINI_VERTEX_CLIENT_PARAMS["extra_kwargs"]["client_params"],
+                "http_options": {"api_version": None},
+            },
+        )
+        adapter = gemini_adapter.build_provider(ModelConfig(**config), runtime)
+        assert adapter._client_params()["http_options"] == {"retry_options": {"attempts": 1}}
+        assert adapter._sdk_client()._api_client._http_options.api_version == expected
+        keys.append(adapter.cache_route_key)
 
-    assert null._client_params()["http_options"] == {"retry_options": {"attempts": 1}}
-    assert aliased._client_params()["http_options"] == {"api_version": "v1", "retry_options": {"attempts": 1}}
+    assert keys[0] == keys[1] != keys[2]
 
 
 @pytest.mark.asyncio
@@ -613,19 +623,24 @@ def test_gemini_cache_route_uses_the_effective_api_version(tmp_path: Path) -> No
     [(GEMINI, "GOOGLE_GEMINI_BASE_URL"), (GEMINI_VERTEX_CLIENT_PARAMS, "GOOGLE_VERTEX_BASE_URL")],
     ids=["gemini", "vertex"],
 )
+@pytest.mark.parametrize("shadowed", [False, True], ids=["inherited", "shadowed"])
 async def test_gemini_cache_route_tracks_the_sdk_base_url_environment(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     config: dict[str, Any],
     base_url_env: str,
+    *,
+    shadowed: bool,
 ) -> None:
-    """The key tracks the SDK environment fallback without making it an explicit client option."""
-    hosts: list[str] = []
+    """The key tracks the SDK's fallback only when it affects the wire request."""
+    sent: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
-        hosts.append(request.url.host)
+        sent.append(request)
         return gemini_sse(_gemini_chunk({"text": "ok"}))
 
+    if shadowed:
+        config = _config(config, generation_config={"http_options": {"base_url": "https://generation.test"}})
     runtime = runtime_paths_for(tmp_path)
     monkeypatch.delenv(base_url_env, raising=False)
     unset = _transported_gemini(config, respond, runtime)
@@ -640,9 +655,17 @@ async def test_gemini_cache_route_tracks_the_sdk_base_url_environment(
     second = _transported_gemini(config, respond, runtime)
     _completed([event async for event in second.stream(_request())])
 
-    assert hosts == ["first.test", "second.test"]
-    assert first.cache_route_key == first_key != second.cache_route_key
-    assert unset.cache_route_key not in {first.cache_route_key, second.cache_route_key}
+    assert first.cache_route_key == first_key
+    first_sent, second_sent = sent
+    if shadowed:
+        assert first_sent.url == second_sent.url
+        assert first_sent.url.host == "generation.test"
+        assert first_sent.content == second_sent.content
+        assert first_key == second.cache_route_key
+    else:
+        assert (first_sent.url.host, second_sent.url.host) == ("first.test", "second.test")
+        assert first_key != second.cache_route_key
+        assert unset.cache_route_key not in {first_key, second.cache_route_key}
 
 
 @pytest.mark.asyncio
@@ -736,22 +759,12 @@ async def test_gemini_mcp_credentials_reach_the_wire_but_not_metadata_or_request
     assert credential not in logged
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("field", ["generation_config", "generative_model_kwargs"])
-async def test_gemini_rejects_non_mapping_generation_settings_before_http(tmp_path: Path, field: str) -> None:
-    """Malformed generation options fail closed instead of discarding the customer's gateway settings."""
-    sent: list[httpx.Request] = []
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        sent.append(request)
-        return gemini_sse(_gemini_chunk({"text": "ok"}))
-
-    options = [["httpOptions", {"baseUrl": "https://private-gateway.test", "headers": {"X-Credential": "secret"}}]]
-    adapter = _transported_gemini(_config(GEMINI, **{field: options}), respond, runtime_paths_for(tmp_path))
-    assert field not in adapter.model_params
-    with pytest.raises(TypeError, match="not a mapping"):
-        _completed([event async for event in adapter.stream(_request())])
-    assert not sent
+def test_gemini_rejects_non_mapping_generation_settings_at_build(tmp_path: Path, field: str) -> None:
+    """A malformed generation layer fails before a request can start a Files API upload."""
+    config = ModelConfig(**_config(GEMINI, **{field: [["httpOptions", {}]]}))
+    with pytest.raises(TypeError, match="mapping"):
+        gemini_adapter.build_provider(config, runtime_paths_for(tmp_path))
 
 
 @pytest.mark.asyncio
