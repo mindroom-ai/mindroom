@@ -18,7 +18,6 @@ from nio.exceptions import OlmTrustError
 from mindroom.constants import EDIT_REPLACEMENT_ONLY_CONTENT_KEYS
 from mindroom.llm.media import named_mime_type
 from mindroom.logging_config import get_logger
-from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.inline_media import attach_inline_media
 from mindroom.matrix.large_messages import (
@@ -29,10 +28,10 @@ from mindroom.matrix.large_messages import (
 )
 from mindroom.matrix.media import (
     cached_homeserver_max_upload_size,
-    durable_session_closed,
     format_byte_size,
     homeserver_max_upload_size,
     prepare_media_upload,
+    transport_closed_for_shutdown,
     upload_content_uri,
     upload_media_bytes,
 )
@@ -147,10 +146,7 @@ def _log_matrix_delivery_exception(
     cache_bypass: bool,
 ) -> None:
     """Log one local Matrix send/edit exception without exposing device details."""
-    shutdown_fenced = durable_session_closed(client) or (
-        isinstance(client, MindRoomAsyncClient) and client.process_shutdown_transport_fenced
-    )
-    log = logger.warning if shutdown_fenced else logger.error
+    log = logger.warning if transport_closed_for_shutdown(client) else logger.error
     log(
         "matrix_message_delivery_exception",
         room_id=room_id,

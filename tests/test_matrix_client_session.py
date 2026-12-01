@@ -42,7 +42,7 @@ from mindroom.matrix.client_session import (
     login_flows,
     matrix_client_config,
 )
-from mindroom.matrix.large_messages import MatrixSidecarUploadError, upload_json_sidecar
+from mindroom.matrix.large_messages import MatrixSidecarUploadError, prepare_large_message, upload_json_sidecar
 from tests.conftest import legacy_default_store_client
 
 if TYPE_CHECKING:
@@ -1304,8 +1304,7 @@ async def test_outbox_sidecar_attempts_http_only_once(monkeypatch: pytest.Monkey
             {"body": "sample"},
             room_encrypted=False,
             durable=False,
-            raise_on_local_error=True,
-            raise_on_transient_error=True,
+            raise_on_failure=True,
         ),
     )
     try:
@@ -1336,7 +1335,11 @@ async def test_outbox_sidecar_allows_slow_progress_past_request_timeout() -> Non
     body = b'{"content_uri":"mxc://localhost/slow-sidecar"}'
 
     async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        await reader.readuntil(b"\r\n\r\n")
+        request = await reader.readuntil(b"\r\n\r\n")
+        length = next(
+            line.split(b":", 1)[1] for line in request.splitlines() if line.lower().startswith(b"content-length:")
+        )
+        await reader.readexactly(int(length))
         headers = f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
         writer.write(headers.encode())
         await writer.drain()
@@ -1349,16 +1352,15 @@ async def test_outbox_sidecar_allows_slow_progress_past_request_timeout() -> Non
         _local_raw_http_server(handler) as base_url,
         _timeout_test_client(base_url, access_token="tok") as client,  # noqa: S106
     ):
-        uploaded, _info = await upload_json_sidecar(
+        prepared = await prepare_large_message(
             client,
             "!room:localhost",
-            {"body": "sample"},
+            {"msgtype": "m.text", "body": "sample " * 10_000},
             room_encrypted=False,
-            durable=False,
-            raise_on_local_error=True,
-            raise_on_transient_error=True,
+            prepare_for_encrypted_delivery=True,
+            wait_for_upload_outage=False,
         )
-    assert uploaded == uri
+    assert prepared["file"]["url"] == uri
 
 
 @pytest.mark.asyncio

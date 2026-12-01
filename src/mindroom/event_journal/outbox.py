@@ -239,11 +239,12 @@ def materialize_intent(
     delivery_id: str,
     stage: DeliveryStage,
     expected_response_intent: Mapping[str, object],
+    expected_result: Mapping[str, object] | None,
     payload: Mapping[str, object],
     result: Mapping[str, object] | None,
     edits_event_id: str | None = None,
 ) -> bool:
-    """Install a wire payload only if the exact intent prepared is still pending."""
+    """Install a wire payload only if the intent and result read before preparation are unchanged."""
     installed = transaction.fetchone(
         """
         UPDATE matrix_delivery_outbox
@@ -251,7 +252,7 @@ def materialize_intent(
             edits_event_id = COALESCE(?, edits_event_id), edit_target_pending = 0
         WHERE principal_id = ? AND delivery_id = ? AND stage = ?
           AND attempted = 0 AND retired = 0 AND acknowledged_event_id IS NULL AND permanent_failure_reason IS NULL
-          AND payload_json IS NULL AND response_intent_json = ?
+          AND payload_json IS NULL AND response_intent_json = ? AND result_json IS NOT DISTINCT FROM ?
           AND (edit_target_pending = 0 OR CAST(? AS TEXT) IS NOT NULL)
         RETURNING delivery_id
         """,
@@ -263,6 +264,7 @@ def materialize_intent(
             delivery_id,
             stage.value,
             _canonical_json(expected_response_intent),
+            None if expected_result is None else _canonical_json(expected_result),
             edits_event_id,
         ),
     )
@@ -440,16 +442,8 @@ def claim(  # noqa: C901, PLR0911
         """,
         (sending_device_id, principal_id, delivery_id, stage.value),
     )
-    row = transaction.fetchone(
-        f"""
-        SELECT {_OUTBOX_COLUMNS} FROM matrix_delivery_outbox
-        WHERE principal_id = ? AND delivery_id = ? AND stage = ?
-        """,  # noqa: S608 - a fixed column list, not interpolated input
-        (principal_id, delivery_id, stage.value),
-    )
-    if row is None:
-        return None
-    return replace(_delivery(row), attempted=marked is None)
+    delivery = load(transaction, principal_id, delivery_id=delivery_id, stage=stage)
+    return None if delivery is None else replace(delivery, attempted=marked is None)
 
 
 def record_matrix_delivery_device(
@@ -864,6 +858,28 @@ def load(
     return None if row is None else _delivery(row)
 
 
+def retire_unattempted_intent(
+    transaction: Transaction,
+    principal_id: str,
+    *,
+    delivery_id: str,
+    stage: DeliveryStage,
+    membership_epoch: int,
+) -> bool:
+    """Retire a stale intent only if it still cannot have produced a Matrix event."""
+    retired = transaction.fetchone(
+        """
+        UPDATE matrix_delivery_outbox SET retired = 1
+        WHERE principal_id = ? AND delivery_id = ? AND stage = ? AND membership_epoch = ?
+          AND attempted = 0 AND payload_json IS NULL AND retired = 0
+          AND acknowledged_event_id IS NULL AND permanent_failure_reason IS NULL
+        RETURNING delivery_id
+        """,
+        (principal_id, delivery_id, stage.value, membership_epoch),
+    )
+    return retired is not None
+
+
 def retire(
     transaction: Transaction,
     principal_id: str,
@@ -939,10 +955,7 @@ def _delivery(row: Row) -> MatrixDelivery:
 
 
 def _reply_row_json(facts: ReplyRowFacts) -> str:
-    stored: dict[str, object] = {"placeholder_only": facts.placeholder_only}
-    if facts.new_text is not None:
-        stored["new_text"] = facts.new_text
-    return json.dumps(stored, sort_keys=True, separators=(",", ":"))
+    return _canonical_json({"placeholder_only": facts.placeholder_only})
 
 
 def _reply_row(stored: str) -> ReplyRowFacts:

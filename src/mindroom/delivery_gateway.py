@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
 from html import escape as html_escape
-from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
 from uuid import NAMESPACE_URL, uuid5
 from weakref import WeakValueDictionary
 
@@ -185,11 +185,14 @@ class _ReplyStreamHooks:
     progress_delivered: ProgressDelivered
 
 
+type _FailedDeliveries = frozenset[tuple[str, DeliveryStage]]
+
+
 class _ResponseIntent(TypedDict):
     """Captured response content, before choosing its physical Matrix envelope."""
 
     content: dict[str, Any]
-    new_text: str | None
+    new_text: NotRequired[str]
     continuation_reply_to_event_id: str | None
 
 
@@ -481,7 +484,7 @@ class SendTextRequest:  # noqa: D101
     delivery_result: dict[str, object] | None = None
     # Set when this send is a durable write of an agent or team reply.
     reply_write: ReplyWrite | None = None
-    for_recovery: bool = False
+    failed_deliveries: _FailedDeliveries | None = None
 
 
 @dataclass(frozen=True)
@@ -494,7 +497,7 @@ class EditTextRequest:  # noqa: D101
     delivery_result: dict[str, object] | None = None
     # Set when this edit is a durable write of an agent or team reply.
     reply_write: ReplyWrite | None = None
-    for_recovery: bool = False
+    failed_deliveries: _FailedDeliveries | None = None
 
 
 @dataclass(frozen=True)
@@ -968,7 +971,7 @@ class DeliveryGateway:
         # Debt a crash or an earlier failure left: notes owed, events to redact.
         unsettled_debt = 0
         for reply in await self.deps.outbox.replies.with_pending_work():
-            if not await self.settle_reply_debt(reply.reply_id, for_recovery=True):
+            if not await self.settle_reply_debt(reply.reply_id, failed_deliveries=outcome.failed_deliveries):
                 unsettled_debt += 1
         return replace(outcome, failed=outcome.failed + unsettled_debt)
 
@@ -1012,7 +1015,7 @@ class DeliveryGateway:
                 content=content,
                 new_text=None,
                 result=request.delivery_result,
-                for_recovery=request.for_recovery,
+                failed_deliveries=request.failed_deliveries,
             )
         if request.delivery_turn_id is None:
             return await send_message_outcome(client, room_id, content, transaction_id=request.transaction_id)
@@ -1075,7 +1078,7 @@ class DeliveryGateway:
         intent = await self._capture_response_intent(
             target,
             content,
-            new_text=None if write.stage is DeliveryStage.INITIAL else new_text or str(content.get("body", "")),
+            new_text=None if write.stage is DeliveryStage.INITIAL else new_text,
         )
         return (
             intent
@@ -1091,7 +1094,7 @@ class DeliveryGateway:
         content: dict[str, Any],
         new_text: str | None,
         result: dict[str, object] | None,
-        for_recovery: bool = False,
+        failed_deliveries: _FailedDeliveries | None = None,
     ) -> MatrixSendOutcome | None:
         """Send one durable write of a reply as its next row, after the reply's earlier rows.
 
@@ -1131,7 +1134,7 @@ class DeliveryGateway:
                 prepared,
                 enqueue=write.enqueue,
                 on_enqueued=enqueued,
-                for_recovery=for_recovery,
+                failed_deliveries=failed_deliveries,
             )
         except _DeliveryRefusedError as exc:
             # Refused before or while sending: what was recorded still ran its transaction.
@@ -1257,7 +1260,7 @@ class DeliveryGateway:
         self,
         compose: Callable[[], Awaitable[_NoteRow | T]],
         *,
-        for_recovery: bool = False,
+        failed_deliveries: _FailedDeliveries | None = None,
     ) -> _SentNote | T:
         """Send the note row ``compose`` builds from its reply as it stands, building it again when the reply changed.
 
@@ -1273,7 +1276,7 @@ class DeliveryGateway:
                     model=row.model,
                     error_info=row.error_info,
                     provisional=row.provisional,
-                    for_recovery=for_recovery,
+                    failed_deliveries=failed_deliveries,
                 )
             except ReplyWriteRefusedError as refused:
                 if refused.transition.outcome is ReplyOutcome.RECOMPUTE:
@@ -1293,7 +1296,7 @@ class DeliveryGateway:
         model: Mapping[str, str] | None = None,
         error_info: Mapping[str, Any] | None = None,
         provisional: Mapping[str, Any] | None = None,
-        for_recovery: bool = False,
+        failed_deliveries: _FailedDeliveries | None = None,
     ) -> str | None:
         """Send one rendered reply row as an edit of the reply's event, or as its create.
 
@@ -1328,7 +1331,7 @@ class DeliveryGateway:
             tool_trace=list(rendered.tool_trace) or None,
             extra_content=extra_content,
             event_id=event_id,
-            for_recovery=for_recovery,
+            failed_deliveries=failed_deliveries,
         )
 
     async def _send_reply_write(
@@ -1342,7 +1345,7 @@ class DeliveryGateway:
         event_id: str | None,
         skip_mentions: bool = False,
         delivery_result: dict[str, object] | None = None,
-        for_recovery: bool = False,
+        failed_deliveries: _FailedDeliveries | None = None,
     ) -> str | None:
         """Send one reply row as an edit of ``event_id``, or as the reply's create; return the event it shows on.
 
@@ -1358,7 +1361,7 @@ class DeliveryGateway:
                     extra_content=extra_content,
                     delivery_result=delivery_result,
                     reply_write=write,
-                    for_recovery=for_recovery,
+                    failed_deliveries=failed_deliveries,
                 ),
             )
         edited = await self.edit_text(
@@ -1370,7 +1373,7 @@ class DeliveryGateway:
                 extra_content=extra_content,
                 delivery_result=delivery_result,
                 reply_write=write,
-                for_recovery=for_recovery,
+                failed_deliveries=failed_deliveries,
             ),
         )
         return event_id if edited else None
@@ -1612,18 +1615,19 @@ class DeliveryGateway:
         """Return whether a Stop reaction on this event reaches a running reply or a pending create."""
         return await self.deps.outbox.replies.accepts_stop(event_id, room_id)
 
-    async def settle_reply_debt(self, reply_id: str, *, for_recovery: bool = False) -> bool:
+    async def settle_reply_debt(self, reply_id: str, *, failed_deliveries: _FailedDeliveries | None = None) -> bool:
         """Redact what a reply owes removed and deliver its note; return whether both are settled.
 
         A span ending the reply and a background settlement, such as the one a row's acknowledgement starts, can
         overlap. One waits for the other, so nothing is redacted twice and neither returns while the other is still
-        delivering what the reply owes. Recovery skips a busy reply and does not wait out an upload outage.
+        delivering what the reply owes. Recovery supplies its set of failed deliveries (even if empty), skips
+        a busy reply, and does not wait out an upload outage.
         """
         lock = self._reply_debt_locks.get(reply_id)
         if lock is None:
             lock = asyncio.Lock()
             self._reply_debt_locks[reply_id] = lock
-        if for_recovery and lock.locked():
+        if failed_deliveries is not None and lock.locked():
             return False
         async with lock:
             reply = await self.deps.outbox.replies.load(reply_id)
@@ -1637,7 +1641,10 @@ class DeliveryGateway:
                     reply_id,
                     lambda current: rl.redactions_done(current, tuple(done), now_ns=time.time_ns()),
                 )
-            note_settled = reply.owed_write is None or await self._flush_owed_write(reply_id, for_recovery=for_recovery)
+            note_settled = reply.owed_write is None or await self._flush_owed_write(
+                reply_id,
+                failed_deliveries=failed_deliveries,
+            )
             return len(done) == len(reply.redaction_pending) and note_settled
 
     async def _redact_owed(self, room_id: str, event_id: str) -> bool:
@@ -1656,7 +1663,7 @@ class DeliveryGateway:
         # Gone already, with `M_NOT_FOUND`, is what the redaction was for.
         return True
 
-    async def _flush_owed_write(self, reply_id: str, *, for_recovery: bool = False) -> bool:
+    async def _flush_owed_write(self, reply_id: str, *, failed_deliveries: _FailedDeliveries | None = None) -> bool:
         """Send the owed note; return whether it was resolved or no longer needs sending."""
 
         async def compose() -> _NoteRow | None:
@@ -1682,7 +1689,7 @@ class DeliveryGateway:
                 error_info=with_error_fallback(owed.error_info, note.text),
             )
 
-        sent = await self._send_note(compose, for_recovery=for_recovery)
+        sent = await self._send_note(compose, failed_deliveries=failed_deliveries)
         if sent is None:
             return True
         current = await self.deps.outbox.replies.load(reply_id)
@@ -1796,7 +1803,7 @@ class DeliveryGateway:
                 content=content,
                 new_text=request.new_text,
                 result=request.delivery_result,
-                for_recovery=request.for_recovery,
+                failed_deliveries=request.failed_deliveries,
             )
         return await edit_message_outcome(
             client,
@@ -2496,11 +2503,13 @@ class DeliveryGateway:
         )
         if isinstance(encryption, MatrixDeliveryFailure):
             return encryption
-        return {
+        intent: _ResponseIntent = {
             "content": attach_inline_media(content, target.room_id, room_encrypted=encryption),
-            "new_text": new_text,
             "continuation_reply_to_event_id": target.reply_to_event_id,
         }
+        if new_text is not None:
+            intent["new_text"] = new_text
+        return intent
 
     async def _prepare_unattempted_delivery(
         self,
@@ -2526,7 +2535,7 @@ class DeliveryGateway:
             content = build_edit_event_content(
                 event_id=edits_event_id,
                 new_content=content,
-                new_text=intent["new_text"] or str(content.get("body", "")),
+                new_text=intent.get("new_text") or str(content.get("body", "")),
             )
         payload = attach_inline_media(
             matrix_delivery_payload(self.deps.outbox.principal_id, pending.delivery_id, pending.stage, content),
@@ -2586,6 +2595,7 @@ class DeliveryGateway:
             delivery_id=pending.delivery_id,
             stage=pending.stage,
             expected_response_intent=pending.response_intent,
+            expected_result=pending.result,
             payload=prepared,
             result=result,
             edits_event_id=edits_event_id,

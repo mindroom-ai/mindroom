@@ -108,7 +108,7 @@ from tests.test_turn_store import _in_room, _redact, _store
 from tests.tool_position_helpers import _SHELL, _marked
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
     from pathlib import Path
 
     from mindroom.event_journal import (
@@ -1970,13 +1970,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         gateway = _gateway(tmp_path, alice)
         poisoned = gateway.deps.runtime.client
         poisoned.upload.side_effect = nio.LocalProtocolError("local transport detail")
-        body = "Sample preparation.\n\n🔧 `shell` [1]\n\n| Item | Result |\n|---|---|\n| A | **ok** |"
-        tool_call = ToolTraceEntry(
-            type="tool_call_completed",
-            tool_name="shell",
-            result_preview="Sample detail. " * 3900,
-        )
-        request = replace(self._final_request(body), existing_event_id=existing_event_id, tool_trace=[tool_call])
+        request = replace(self._oversized_trace_request(), existing_event_id=existing_event_id)
 
         outcome = await final_in_span(gateway, alice, request, end_failed_span=True)
 
@@ -1990,8 +1984,10 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert pending.payload is None
         assert pending.response_intent is not None
         original = pending.response_intent["content"]
-        assert original["body"] == body
-        assert original[TOOL_TRACE_CONTENT_KEY]["events"][0]["result_preview"] == tool_call.result_preview
+        assert original["body"] == request.response_text
+        if existing_event_id is None:
+            assert "new_text" not in pending.response_intent
+        assert original[TOOL_TRACE_CONTENT_KEY]["events"][0]["result_preview"] == "Sample detail. " * 3900
         poisoned.upload.assert_awaited_once()
         poisoned.room_send.assert_not_awaited()
 
@@ -2027,6 +2023,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             delivery_id=frozen.delivery_id,
             stage=frozen.stage,
             expected_response_intent=pending.response_intent,
+            expected_result=pending.result,
             payload={"body": "must not replace"},
             result=None,
         )
@@ -2278,6 +2275,28 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             assert relation["m.in_reply_to"] == {"event_id": "$quoted"}
         client.upload.assert_not_awaited()
 
+    def _oversized_trace_request(self) -> FinalDeliveryRequest:
+        body = "Sample preparation.\n\n🔧 `shell` [1]\n\n| Item | Result |\n|---|---|\n| A | **ok** |"
+        tool_call = ToolTraceEntry(
+            type="tool_call_completed",
+            tool_name="shell",
+            result_preview="Sample detail. " * 3900,
+        )
+        return replace(self._final_request(body), tool_trace=[tool_call])
+
+    @staticmethod
+    async def _enqueue_ready_in_another_room(alice: PrincipalStore, client: AsyncMock) -> None:
+        room_id = "!other:localhost"
+        client.rooms[room_id] = client.rooms[_ROOM_ID]
+        await alice.enqueue_matrix_delivery(
+            delivery_id="$ready",
+            stage=DeliveryStage.FINAL,
+            room_id=room_id,
+            thread_id=None,
+            payload={"msgtype": "m.text", "body": "Ready answer"},
+        )
+        client.room_send.return_value = nio.RoomSendResponse("$ready-sent", room_id)
+
     @pytest.mark.parametrize("failure", ["rate-limited", "http-503", "connection-lost"])
     async def test_recovery_moves_on_to_ready_replies_when_a_sidecar_is_unavailable(
         self,
@@ -2289,29 +2308,14 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         gateway = _gateway(tmp_path, alice)
         client = gateway.deps.runtime.client
         client.upload.side_effect = nio.LocalProtocolError("local transport detail")
-        body = "Sample preparation.\n\n🔧 `shell` [1]\n\n| Item | Result |\n|---|---|\n| A | **ok** |"
-        trace = ToolTraceEntry(
-            type="tool_call_completed",
-            tool_name="shell",
-            result_preview="Sample detail. " * 3900,
-        )
-        request = replace(self._final_request(body), tool_trace=[trace])
+        request = self._oversized_trace_request()
         assert (await final_in_span(gateway, alice, request)).ending == Owed()
         pending = await _turn_row(alice, DeliveryStage.FINAL)
         assert pending.result is None
         assert pending.payload is None
         assert pending.response_intent is not None
 
-        other_room = "!other:localhost"
-        client.rooms[other_room] = client.rooms[_ROOM_ID]
-        await alice.enqueue_matrix_delivery(
-            delivery_id="$ready",
-            stage=DeliveryStage.FINAL,
-            room_id=other_room,
-            thread_id=None,
-            payload={"msgtype": "m.text", "body": "Ready answer"},
-        )
-        client.room_send.return_value = nio.RoomSendResponse("$ready-sent", other_room)
+        await self._enqueue_ready_in_another_room(alice, client)
         client.upload.reset_mock(side_effect=True)
         if failure == "connection-lost":
             client.upload.side_effect = aiohttp.ClientConnectionError("connection lost")
@@ -2379,16 +2383,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             assert busy.response_intent is not None
             assert not busy.attempted
 
-            other_room = "!other:localhost"
-            client.rooms[other_room] = client.rooms[_ROOM_ID]
-            await alice.enqueue_matrix_delivery(
-                delivery_id="$ready",
-                stage=DeliveryStage.FINAL,
-                room_id=other_room,
-                thread_id=None,
-                payload={"msgtype": "m.text", "body": "Ready answer"},
-            )
-            client.room_send.return_value = nio.RoomSendResponse("$ready-sent", other_room)
+            await self._enqueue_ready_in_another_room(alice, client)
             outcome = await asyncio.wait_for(gateway.recover_deliveries(), timeout=SETTLE_TIMEOUT_SECONDS)
             assert outcome == RecoveryOutcome(recovered=1, failed=1)
             assert outcome.failed_deliveries == {("$cause", DeliveryStage.FINAL)}
@@ -2514,11 +2509,23 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             first = initial_write(handle, Presentation(), placeholder_only=True)
             assert await gateway.send_text(SendTextRequest(request.target, "x" * 70_000, reply_write=first)) is None
             assert (await gateway.deliver_final(request)).ending == Owed()
+        final = await _turn_row(alice, DeliveryStage.FINAL)
+        assert final.reply_id is not None
+        assert final.span_id is not None
+        owed = rl.OwedWrite(final.span_id, NoteKind.RESTART)
+        await alice.replies.update(
+            final.reply_id,
+            lambda reply: rl.Transition(
+                outcome=rl.Outcome.APPLIED,
+                reply=replace(reply, owed_write=owed),
+            ),
+        )
         client.upload.reset_mock()
         outcome = await gateway.recover_deliveries()
         assert outcome.failed_deliveries == {("$cause", DeliveryStage.INITIAL), ("$cause", DeliveryStage.FINAL)}
         client.upload.assert_awaited_once()
         client.room_send.assert_not_awaited()
+        assert any(stage is DeliveryStage.EDIT for _, stage in await alice.unresolved_reply_rows(final.reply_id))
 
     async def test_deferred_reply_fits_the_edit_after_its_create_binds(
         self,
@@ -4156,6 +4163,20 @@ class TestGenericDeliveryDeviceChangePolicy:
         assert stored.permanent_failure_reason == "matrix event exceeds the hard size limit"
 
 
+def _hold_after_enqueue[**P, T](
+    enqueue: Callable[P, Awaitable[T]],
+    committed: asyncio.Event,
+    release: asyncio.Event,
+) -> Callable[P, Awaitable[T]]:
+    async def enqueue_then_wait(*args: P.args, **kwargs: P.kwargs) -> T:
+        result = await enqueue(*args, **kwargs)
+        committed.set()
+        await release.wait()
+        return result
+
+    return enqueue_then_wait
+
+
 class TestTurnDeliverySerialization:
     """The gateway shares one turn-scoped delivery order without leaking the lock."""
 
@@ -4486,44 +4507,15 @@ class TestTurnDeliverySerialization:
         outbox = FakeOutbox()
         enqueue_committed = asyncio.Event()
         return_from_enqueue = asyncio.Event()
-        original_enqueue = outbox.enqueue_matrix_delivery
         sent: list[DeliveryStage] = []
-
-        async def enqueue_then_wait(
-            *,
-            delivery_id: str,
-            stage: DeliveryStage,
-            event_type: str = "m.room.message",
-            room_id: str,
-            thread_id: str | None,
-            payload: Mapping[str, object] | None = None,
-            response_intent: Mapping[str, object] | None = None,
-            result: Mapping[str, object] | None = None,
-            edits_event_id: str | None = None,
-            permanent_failure_reason: str | None = None,
-        ) -> str | None:
-            transaction_id = await original_enqueue(
-                delivery_id=delivery_id,
-                stage=stage,
-                event_type=event_type,
-                room_id=room_id,
-                thread_id=thread_id,
-                payload=payload,
-                response_intent=response_intent,
-                result=result,
-                edits_event_id=edits_event_id,
-                permanent_failure_reason=permanent_failure_reason,
-            )
-            enqueue_committed.set()
-            await return_from_enqueue.wait()
-            return transaction_id
 
         async def send(delivery: MatrixDelivery) -> str:
             sent.append(delivery.stage)
             return "$final"
 
         delivery = MatrixDeliveryWorker(store=outbox, send=send, observe_delivered=ignore_delivered_projection)
-        with patch.object(outbox, "enqueue_matrix_delivery", side_effect=enqueue_then_wait):
+        held_enqueue = _hold_after_enqueue(outbox.enqueue_matrix_delivery, enqueue_committed, return_from_enqueue)
+        with patch.object(outbox, "enqueue_matrix_delivery", side_effect=held_enqueue):
             final = asyncio.create_task(
                 delivery.deliver(
                     delivery_id="turn-1",
@@ -4554,41 +4546,11 @@ class TestTurnDeliverySerialization:
         enqueue_committed = asyncio.Event()
         return_from_enqueue = asyncio.Event()
         first_cancellation_observed = asyncio.Event()
-        original_enqueue = outbox.enqueue_matrix_delivery
         sent: list[DeliveryStage] = []
 
         def process_shutdown_requested() -> bool:
             first_cancellation_observed.set()
             return current_task_is_process_shutdown()
-
-        async def enqueue_then_wait(
-            *,
-            delivery_id: str,
-            stage: DeliveryStage,
-            event_type: str = "m.room.message",
-            room_id: str,
-            thread_id: str | None,
-            payload: Mapping[str, object] | None = None,
-            response_intent: Mapping[str, object] | None = None,
-            result: Mapping[str, object] | None = None,
-            edits_event_id: str | None = None,
-            permanent_failure_reason: str | None = None,
-        ) -> str | None:
-            transaction_id = await original_enqueue(
-                delivery_id=delivery_id,
-                stage=stage,
-                event_type=event_type,
-                room_id=room_id,
-                thread_id=thread_id,
-                payload=payload,
-                response_intent=response_intent,
-                result=result,
-                edits_event_id=edits_event_id,
-                permanent_failure_reason=permanent_failure_reason,
-            )
-            enqueue_committed.set()
-            await return_from_enqueue.wait()
-            return transaction_id
 
         async def send(delivery: MatrixDelivery) -> str:
             sent.append(delivery.stage)
@@ -4600,7 +4562,8 @@ class TestTurnDeliverySerialization:
             observe_delivered=ignore_delivered_projection,
             process_shutdown_requested=process_shutdown_requested,
         )
-        with patch.object(outbox, "enqueue_matrix_delivery", side_effect=enqueue_then_wait):
+        held_enqueue = _hold_after_enqueue(outbox.enqueue_matrix_delivery, enqueue_committed, return_from_enqueue)
+        with patch.object(outbox, "enqueue_matrix_delivery", side_effect=held_enqueue):
             final = asyncio.create_task(
                 delivery.deliver(
                     delivery_id="turn-1",
@@ -4994,7 +4957,11 @@ async def test_superseding_the_replay_of_an_ended_reply_leaves_its_sources_to_th
 
 
 @pytest.mark.asyncio
-async def test_a_late_bound_reply_edit_is_found_by_what_it_sent(tmp_path: Path, alice: PrincipalStore) -> None:
+async def test_a_late_bound_reply_edit_is_found_by_what_it_sent(
+    tmp_path: Path,
+    alice: PrincipalStore,
+    journal_store: EventJournalStore,
+) -> None:
     """After a device change, recover a legacy plain-text edit by matching its historical HTML fallback."""
     async with reply_span(alice, source_event_id="$cause", room_id=_ROOM_ID) as handle:
         initial = initial_write(handle, Presentation(), placeholder_only=True)
@@ -5007,10 +4974,17 @@ async def test_a_late_bound_reply_edit_is_found_by_what_it_sent(tmp_path: Path, 
         final = terminal_write(handle, Presentation(), state=rl.ReplyState.COMPLETED)
         edited = await alice.enqueue_reply_row(
             ReplyRowRequest(handle.reply_id, handle.span_id, decide=final.decide, stage=DeliveryStage.FINAL),
-            PreparedReplyRow(payload={"msgtype": "m.text", "body": "answer"}, new_text="historical fallback"),
+            PreparedReplyRow(payload={"msgtype": "m.text", "body": "answer"}),
         )
         assert edited is not None
         assert (await _turn_row(alice, DeliveryStage.FINAL)).edit_target_pending
+    # Mimic the pre-intent format without using the removed write path.
+    await journal_store.backend.write(
+        lambda tx: tx.execute(
+            "UPDATE matrix_delivery_outbox SET reply_row_json = ? WHERE principal_id = ? AND delivery_id = ? AND stage = ?",
+            (json.dumps({"new_text": "historical fallback"}), alice.principal_id, "$cause", DeliveryStage.FINAL.value),
+        ),
+    )
     assert await alice.claim_matrix_delivery(delivery_id="$cause", stage=DeliveryStage.INITIAL)
     await alice.acknowledge_matrix_delivery(
         delivery_id="$cause",

@@ -423,7 +423,7 @@ class ReplyRowFacts:
 
     # Whether the row shows only the reply's placeholder.
     placeholder_only: bool
-    # The body an edit carries when its target was bound after the row was prepared.
+    # Legacy edits kept this body when their target was bound after preparation.
     new_text: str | None = None
 
 

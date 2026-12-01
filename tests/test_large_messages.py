@@ -1,6 +1,5 @@
 """Tests for large message handling."""
 
-import asyncio
 import copy
 import json
 from pathlib import Path
@@ -512,9 +511,12 @@ async def test_prepare_large_message_upload_failure_falls_back_to_text() -> None
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming_edit", [False, True])
-async def test_poisoned_client_aborts_durable_sidecar_preparation(streaming_edit: bool) -> None:
+@pytest.mark.parametrize(
+    "error",
+    [nio.LocalProtocolError("durable sync session is poisoned"), _MatrixTransportShutdownError()],
+)
+async def test_poisoned_client_aborts_durable_sidecar_preparation(streaming_edit: bool, error: Exception) -> None:
     """Neither a final message nor a progress edit freezes a preview after a local upload exception."""
-    error = nio.LocalProtocolError("durable sync session is poisoned")
     client = _UploadClient(error)
     message = _large_text_content("sample ")
     content = _oversized_edit_content("$reply", message["body"]) if streaming_edit else message
@@ -551,7 +553,6 @@ def _bare_upload_error(status: int) -> nio.UploadError:
         (_bare_upload_error(504), "HTTP 504", True),
         (_bare_upload_error(500), None, False),
         (_bare_upload_error(507), None, False),
-        (_MatrixTransportShutdownError(), None, False),
     ],
 )
 @pytest.mark.parametrize("durable", [True, False])
@@ -564,7 +565,7 @@ async def test_durable_preparation_waits_out_an_outage_instead_of_freezing_a_tru
 ) -> None:
     """A payload frozen for later delivery keeps its sidecar when uploads fail past nio's retry bound, then recover.
 
-    A non-retryable server error falls back to text; a shutdown fence aborts durable preparation at once.
+    A non-retryable server error falls back to text.
     """
     waits: list[float] = []
 
@@ -587,20 +588,6 @@ async def test_durable_preparation_waits_out_an_outage_instead_of_freezing_a_tru
 
     client.upload = upload  # type: ignore[method-assign]
     content = _large_text_content("durable ")
-    if durable and isinstance(outage, _MatrixTransportShutdownError):
-        with pytest.raises(MatrixSidecarUploadError) as raised:
-            await prepare_large_message(
-                client,
-                "!room:server",
-                content,
-                room_encrypted=False,
-                prepare_for_encrypted_delivery=True,
-            )
-        assert raised.value.__cause__ is outage
-        assert attempts == 1
-        assert waits == []
-        return
-
     with capture_logs() as logs:
         result = await prepare_large_message(
             client,
@@ -679,7 +666,7 @@ async def test_sidecar_upload_refused_by_a_stopped_owner_logs_at_warning(
                     {"body": "full"},
                     room_encrypted=False,
                     durable=True,
-                    raise_on_local_error=True,
+                    raise_on_failure=True,
                 )
     finally:
         if session is not None:
@@ -691,39 +678,15 @@ async def test_sidecar_upload_refused_by_a_stopped_owner_logs_at_warning(
 
 
 @pytest.mark.asyncio
-async def test_nonwaiting_sidecar_allows_a_healthy_upload_to_outlast_the_request_timeout(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The client's socket stall limits are not a total-transfer deadline for sidecars."""
-    response = nio.UploadResponse("mxc://server/slow-sidecar")
-    client = _UploadClient(response)
-
-    async def transfer(**_kwargs: object) -> tuple[nio.UploadResponse, None]:
-        await asyncio.sleep(0.015)
-        return response, None
-
-    monkeypatch.setattr(client, "config", MagicMock(request_timeout=0.001), raising=False)
-    monkeypatch.setattr(client, "upload", transfer)
-    result = await prepare_large_message(
-        client,
-        "!room:server",
-        _large_text_content("Sample "),
-        room_encrypted=False,
-        prepare_for_encrypted_delivery=True,
-        wait_for_upload_outage=False,
-    )
-    assert result["file"]["url"] == "mxc://server/slow-sidecar"
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure",
     [
         TimeoutError("socket read stalled"),
+        aiohttp.ClientConnectionError("connection reset"),
         nio.UploadError("rate-limited", http_status=429),
         nio.UploadError("unavailable", http_status=503),
     ],
-    ids=["socket-timeout", "http-429", "http-503"],
+    ids=["socket-timeout", "connection", "http-429", "http-503"],
 )
 async def test_nonwaiting_sidecar_reports_transient_upload_failure_without_waiting(
     monkeypatch: pytest.MonkeyPatch,
@@ -734,7 +697,11 @@ async def test_nonwaiting_sidecar_reports_transient_upload_failure_without_waiti
     upload = AsyncMock(wraps=client.upload)
     monkeypatch.setattr(client, "upload", upload)
     sleep = AsyncMock(side_effect=AssertionError("nonwaiting upload entered the outage sleep loop"))
-    with patch("mindroom.matrix.media.asyncio.sleep", sleep), pytest.raises(MatrixSidecarUploadError) as raised:
+    with (
+        capture_logs() as logs,
+        patch("mindroom.matrix.media.asyncio.sleep", sleep),
+        pytest.raises(MatrixSidecarUploadError) as raised,
+    ):
         await prepare_large_message(
             client,
             "!room:server",
@@ -746,6 +713,8 @@ async def test_nonwaiting_sidecar_reports_transient_upload_failure_without_waiti
     assert raised.value.__cause__ is (failure if isinstance(failure, Exception) else None)
     upload.assert_awaited_once()
     sleep.assert_not_awaited()
+    assert logs[-1]["log_level"] == "warning"
+    assert "exc_info" not in logs[-1]
 
 
 @pytest.mark.asyncio

@@ -1952,6 +1952,7 @@ class FakeOutbox:
         delivery_id: str,
         stage: DeliveryStage,
         expected_response_intent: Mapping[str, object],
+        expected_result: Mapping[str, object] | None,
         payload: Mapping[str, object],
         result: Mapping[str, object] | None,
         edits_event_id: str | None = None,
@@ -1965,6 +1966,7 @@ class FakeOutbox:
             or row.resolved
             or row.payload is not None
             or row.response_intent != expected_response_intent
+            or row.result != expected_result
             or (row.edit_target_pending and edits_event_id is None)
         ):
             return False
@@ -2000,6 +2002,15 @@ class FakeOutbox:
         ):
             self.rows[key] = replace(row, permanent_failure_reason=reason)
         return PermanentDeliveryFailure()
+
+    async def retire_unattempted_intent(self, delivery: MatrixDelivery) -> bool:
+        """Retire a stale intent that is still unmaterialized."""
+        key = (delivery.delivery_id, delivery.stage.value)
+        row = self.rows.get(key)
+        if row is None or row.resolved or row.payload is not None or row.membership_epoch != delivery.membership_epoch:
+            return False
+        self.rows[key] = replace(row, retired=True)
+        return True
 
     async def retire_matrix_delivery(
         self,
@@ -2279,6 +2290,7 @@ class DiesAfterAcknowledgement:
         delivery_id: str,
         stage: DeliveryStage,
         expected_response_intent: Mapping[str, object],
+        expected_result: Mapping[str, object] | None,
         payload: Mapping[str, object],
         result: Mapping[str, object] | None,
         edits_event_id: str | None = None,
@@ -2288,6 +2300,7 @@ class DiesAfterAcknowledgement:
             delivery_id=delivery_id,
             stage=stage,
             expected_response_intent=expected_response_intent,
+            expected_result=expected_result,
             payload=payload,
             result=result,
             edits_event_id=edits_event_id,
@@ -2308,6 +2321,10 @@ class DiesAfterAcknowledgement:
             reason=reason,
             expected_response_intent=expected_response_intent,
         )
+
+    async def retire_unattempted_intent(self, delivery: MatrixDelivery) -> bool:
+        """Retire a stale intent unless materialized by the wrapped store."""
+        return await self.inner.retire_unattempted_intent(delivery)
 
     async def retire_matrix_delivery(
         self,

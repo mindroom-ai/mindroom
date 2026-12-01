@@ -644,16 +644,18 @@ class MatrixDeliveryView(_MembershipEpochView):
         delivery_id: str,
         stage: DeliveryStage,
         expected_response_intent: Mapping[str, object],
+        expected_result: Mapping[str, object] | None,
         payload: Mapping[str, object],
         result: Mapping[str, object] | None,
         edits_event_id: str | None = None,
     ) -> bool:
-        """Install a wire payload only if the exact intent prepared is still pending."""
+        """Install a wire payload only if the intent and result read before preparation are unchanged."""
         return await self._write(
             outbox.materialize_intent,
             delivery_id=delivery_id,
             stage=stage,
             expected_response_intent=expected_response_intent,
+            expected_result=expected_result,
             payload=payload,
             result=result,
             edits_event_id=edits_event_id,
@@ -678,6 +680,15 @@ class MatrixDeliveryView(_MembershipEpochView):
             stage=stage,
             reason=reason,
             expected_response_intent=expected_response_intent,
+        )
+
+    async def retire_unattempted_intent(self, delivery: MatrixDelivery) -> bool:
+        """Retire a stale intent unless another worker materialized it."""
+        return await self._write(
+            outbox.retire_unattempted_intent,
+            delivery_id=delivery.delivery_id,
+            stage=delivery.stage,
+            membership_epoch=delivery.membership_epoch,
         )
 
     async def retire_matrix_delivery(
