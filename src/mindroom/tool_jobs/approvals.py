@@ -20,7 +20,7 @@ from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.event_journal import tool_job_run_id
 from mindroom.llm.runs import ToolExecution
 from mindroom.tool_jobs.control import job_checkpoint, job_stopped_by_shutdown
-from mindroom.tool_jobs.runtime import BackgroundOutcome
+from mindroom.tool_jobs.runtime import PRE_EXECUTION_APPROVAL_KEY, BackgroundOutcome
 from mindroom.tool_system.tool_function import (
     EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
     POLICY_CONFIRMATION_APPROVAL_TYPE,
@@ -121,6 +121,10 @@ async def ask_tool_call_approval(
         room_id=owner.room_id,
         thread_id=owner.resolved_thread_id,
     )
+    # Only a pending decision for this standalone call proves that it has not started on recovery.
+    gated = any(planned.decision is None for planned in plan.calls)
+    if gated:
+        await runtime.save_adapter(job_id, **{PRE_EXECUTION_APPROVAL_KEY: True})
     [decision] = await ask_job_approvals(
         runtime,
         job_id,
@@ -131,6 +135,10 @@ async def ask_tool_call_approval(
         runtime_paths=runtime_paths,
         response_event_id=response_event_id,
     )
+    if gated:
+        await runtime.save_adapter(job_id, **{PRE_EXECUTION_APPROVAL_KEY: None})
+        # A reply Stop can arrive while this save waits, after ask_job_approvals checked it.
+        job_checkpoint(approval=True)
     return decision
 
 
@@ -188,7 +196,11 @@ async def _end_wait(decisions: Sequence[asyncio.Future[tuple[bool, str | None]]]
 
 def end_tool_call_approval(job: BackgroundJob) -> BackgroundOutcome | None:
     """Leave a stopped tool call unrun when a shutdown or restart stopped the job while it waited for its approval."""
-    if job.status == "awaiting_approval" and job_stopped_by_shutdown():
+    if (
+        job.status == "awaiting_approval"
+        and job.adapter.get(PRE_EXECUTION_APPROVAL_KEY) is True
+        and job_stopped_by_shutdown()
+    ):
         # The approval is the job's first phase, so unlike other interrupted work its call has no effects to check.
         return BackgroundOutcome("interrupted", _INTERRUPTED_APPROVAL_REASON)
     return None

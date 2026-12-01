@@ -41,10 +41,22 @@ from mindroom.tool_approval_grants import ApprovalOperation, grant_operation
 from mindroom.tool_jobs import approvals as approvals_module
 from mindroom.tool_jobs.approvals import ask_job_approvals, end_tool_call_approval
 from mindroom.tool_jobs.client_cancel import cancel_stopped_reply_jobs
-from mindroom.tool_jobs.control import JobControl, job_checkpoint, job_control_context, pending_human_messages_context
+from mindroom.tool_jobs.control import (
+    JobControl,
+    current_job_id,
+    job_checkpoint,
+    job_control_context,
+    pending_human_messages_context,
+)
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.resources import execution_resources
-from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, ToolJobRuntime, register_background_runtime
+from mindroom.tool_jobs.runtime import (
+    PRE_EXECUTION_APPROVAL_KEY,
+    BackgroundJob,
+    BackgroundOutcome,
+    ToolJobRuntime,
+    register_background_runtime,
+)
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.construction import ToolConstruction
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -909,13 +921,13 @@ async def test_a_stop_whose_cancel_save_fails_still_runs_nothing(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("phase", ["taking-decision", "taking-denial", "starting-wait"])
+@pytest.mark.parametrize("phase", ["taking-decision", "taking-denial", "starting-wait", "clearing-marker"])
 async def test_stop_during_approval_state_save(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     phase: str,
 ) -> None:
-    """A Stop during either approval-state save prevents card posting and gated tool entry."""
+    """A Stop during an approval-state save prevents card posting or gated tool entry."""
     saving, release = asyncio.Event(), asyncio.Event()
     original_save = ToolJobStore.save
     target_status = "awaiting_approval" if phase == "starting-wait" else "running"
@@ -928,8 +940,14 @@ async def test_stop_during_approval_state_save(
         *,
         approval_end_reason: str | None,
     ) -> None:
-        status = json.loads(job_json)["status"]
-        if status == target_status and not saving.is_set():
+        snapshot = json.loads(job_json)
+        cleared = snapshot["adapter"].get(PRE_EXECUTION_APPROVAL_KEY) is None
+        if (
+            snapshot["status"] == target_status
+            and (phase == "starting-wait" or run.cards.posted.is_set())
+            and cleared == (phase == "clearing-marker")
+            and not saving.is_set()
+        ):
             saving.set()
             await release.wait()
         await original_save(store, job_id, job_json, result_payload_json, approval_end_reason=approval_end_reason)
@@ -1049,6 +1067,8 @@ async def test_shutdown_while_a_call_waits_for_approval_says_it_did_not_run(
             response = await run.turn()
             job_id = json.loads(_tool_result(response))["job_id"]
             await asyncio.wait_for(run.cards.posted.wait(), JOB_TEST_TIMEOUT)
+            # The same call can still reattach while the saved job carries runtime-owned approval metadata.
+            assert json.loads(_tool_result(await run.turn()))["job_id"] == job_id
     # Leaving the run shuts its runtime down while the call still waits for its approval.
     job = (await saved_jobs(tmp_path))[job_id]
     assert job.status == "interrupted"
@@ -1062,15 +1082,31 @@ async def test_shutdown_while_a_call_waits_for_approval_says_it_did_not_run(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("secret_wait", [False, True])
 async def test_a_call_stopped_after_its_approval_may_have_taken_effect(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    secret_wait: bool,
 ) -> None:
-    """An approved call's job no longer waits for approval, so a stop never tells the model a call that ran did not."""
+    """An approved call that ran may have taken effect even if it stopped while waiting on a secret card."""
+    waiting = asyncio.Event()
     async with (
         _GatedRun(tmp_path, monkeypatch, approval_wait_timeout=0, gate=asyncio.Event()) as run,
         execution_resources(),
     ):
+        if secret_wait:
+
+            async def write_report(self: _GatedTools, title: str) -> str:
+                self.effects.append(title)
+                job_id = current_job_id()
+                assert job_id is not None
+                async with run.runtime.human_decision_wait(job_id, kind="secret"):
+                    waiting.set()
+                    await asyncio.Event().wait()
+                return "wrote report"
+
+            monkeypatch.setattr(_GatedTools, "write_report", write_report)
         with tool_runtime_context(run.context):
             response = await run.turn()
             job_id = json.loads(_tool_result(response))["job_id"]
@@ -1078,7 +1114,9 @@ async def test_a_call_stopped_after_its_approval_may_have_taken_effect(
             run.decide("approved")
             while not run.effects:  # noqa: ASYNC110
                 await asyncio.sleep(0.01)
-            assert run.runtime._entries[job_id].job.status == "running"
+            if secret_wait:
+                await asyncio.wait_for(waiting.wait(), JOB_TEST_TIMEOUT)
+            assert run.runtime._entries[job_id].job.status == ("awaiting_approval" if secret_wait else "running")
     # Leaving the run shuts its runtime down while the approved call still runs.
     job = (await saved_jobs(tmp_path))[job_id]
     assert job.status == "interrupted"
@@ -1097,6 +1135,7 @@ async def test_a_restart_denies_the_card_a_crashed_call_waited_on(
         owner=job_owner(),
         tool_name="write_report",
         depth=0,
+        adapter={PRE_EXECUTION_APPROVAL_KEY: True},
         toolkit_name="reports",
         source_event_id="$turn",
         source_kind="message",

@@ -13,7 +13,6 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from operator import attrgetter
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 from weakref import WeakValueDictionary
@@ -92,8 +91,7 @@ _RUNNING_STATUSES = frozenset({"running", "awaiting_approval"})
 _UNAVAILABLE = "Tool job is not available in this conversation."
 _JOB_PREFIX_PATTERN = re.compile(r"[a-f0-9]{8,63}")
 _JOB_SUMMARY_MAX_CHARS = 500
-# A reattaching call must name exactly the operation its job was admitted for.
-_ADMITTED_OPERATION = attrgetter("tool_name", "toolkit_name", "kind", "source_event_id", "source_kind", "adapter")
+PRE_EXECUTION_APPROVAL_KEY = "pre_execution_approval"
 # Ended jobs, read or not, are deleted this long after their last change, once their originating turn has finished.
 _ENDED_JOB_RETENTION = timedelta(days=30)
 # A job whose own call returned its result inline is never listed or reported once it ended, so after its turn only a
@@ -207,6 +205,14 @@ class BackgroundJob:
     reply_stop_order: int | None = None
     # The latest progress its running tool reported, as of this snapshot; live state that is never saved.
     progress: str | None = None
+
+
+def _admitted_operation(job: BackgroundJob) -> tuple[object, ...]:
+    """A reattaching call must match the admitted operation, not its runtime-owned approval phase."""
+    adapter = job.adapter
+    if job.kind == "tool" and PRE_EXECUTION_APPROVAL_KEY in adapter:
+        adapter = {key: value for key, value in adapter.items() if key != PRE_EXECUTION_APPROVAL_KEY}
+    return (job.tool_name, job.toolkit_name, job.kind, job.source_event_id, job.source_kind, adapter)
 
 
 @dataclass(frozen=True)
@@ -437,8 +443,6 @@ class _Entry:
     # its calls wait for at once (`human_decision_wait`); the job is `awaiting_approval` while either is set.
     approval_cards_open: bool = False
     human_waits: Counter[HumanWaitKind] = field(default_factory=Counter)
-    # The reason reported for a live wait; a job restored from the journal has no live waits yet.
-    waiting_on: JobWaitingOn | None = None
     # How the restart that stopped the job would have ended it, set once this process kept the job running instead;
     # without a task the job waits to be continued, or to end this way.
     interruption: BackgroundOutcome | None = None
@@ -773,12 +777,17 @@ class ToolJobRuntime:
         """Return the jobs whose outcome a call holds the claim on, as the call that started one does until released."""
         return frozenset(self._claimed)
 
+    def waiting_on(self, job_id: str) -> JobWaitingOn | None:
+        """Return a job's live wait reason, if known; an entry restored from disk has no live waits yet."""
+        entry = self._live.get(job_id)
+        return _entry_waiting_on(entry) if entry is not None and entry.job.status == "awaiting_approval" else None
+
     def waiting_on_by_job(self) -> dict[str, JobWaitingOn]:
         """Return the known human wait reasons for live jobs."""
         return {
-            job_id: entry.waiting_on
+            job_id: reason
             for job_id, entry in self._live.items()
-            if entry.job.status == "awaiting_approval" and entry.waiting_on is not None
+            if entry.job.status == "awaiting_approval" and (reason := _entry_waiting_on(entry)) is not None
         }
 
     def _bump_candidate_revision(self, key: FollowUpKey) -> None:
@@ -1206,7 +1215,7 @@ class ToolJobRuntime:
         depth: int,
     ) -> tuple[_Entry, bool]:
         entry, readable = self._check_waited_entry(existing, owner, depth)
-        if _ADMITTED_OPERATION(entry.job) != _ADMITTED_OPERATION(job):
+        if _admitted_operation(entry.job) != _admitted_operation(job):
             raise JobAccessError(_UNAVAILABLE)
         return entry, readable
 
@@ -1381,50 +1390,60 @@ class ToolJobRuntime:
         """Publish whether a running job waits for human decisions on the approval cards it posted."""
         async with self._lock:
             entry = self._entries[job_id]
+            prev_waiting_on = _entry_waiting_on(entry)
             entry.approval_cards_open = awaiting
-            await self._publish_awaiting(entry)
+            await self._publish_awaiting(entry, prev_waiting_on)
 
     @asynccontextmanager
     async def human_decision_wait(self, job_id: str, *, kind: HumanWaitKind) -> AsyncIterator[None]:
         """Keep a running job `awaiting_approval` while one of its calls waits for a person, as approval cards do.
 
         Concurrent waits are counted, so the job is `running` again only when its last wait and its approval cards
-        are done, and a Stop of its reply cancels it while any wait remains. A wait that cancellation unwinds leaves
-        the job saved as waiting, as an approval-card wait does: its task is being stopped, and a restart must not
-        take a job that waited for a person for one that worked.
+        are done, and a Stop of its reply cancels it while any wait remains. If the whole job is being stopped,
+        keep its saved wait status so a restart does not take a job that waited for a person for one that worked.
         """
-        async with self._lock:
-            entry = self._entries[job_id]
-            entry.human_waits[kind] += 1
-            await self._publish_awaiting(entry)
+        entry = None
         cancelled = False
         try:
+            async with self._lock:
+                entry = self._entries[job_id]
+                prev_waiting_on = _entry_waiting_on(entry)
+                entry.human_waits[kind] += 1
+                await self._publish_awaiting(entry, prev_waiting_on)
             yield
         except asyncio.CancelledError:
             cancelled = True
             raise
         finally:
-            await run_coroutine_until_complete(self._end_human_wait(entry, kind=kind, publish=not cancelled))
+            if entry is not None:
+                await run_coroutine_until_complete(self._end_human_wait(entry, kind=kind, cancelled=cancelled))
 
-    async def _end_human_wait(self, entry: _Entry, *, kind: HumanWaitKind, publish: bool) -> None:
+    async def _end_human_wait(self, entry: _Entry, *, kind: HumanWaitKind, cancelled: bool) -> None:
         async with self._lock:
+            prev_waiting_on = _entry_waiting_on(entry)
             entry.human_waits[kind] -= 1
             if entry.human_waits[kind] <= 0:
                 del entry.human_waits[kind]
-            if publish:
-                await self._publish_awaiting(entry)
+            # Event-loop teardown also cancels the job task directly, without going through JobControl.
+            if cancelled and (
+                entry.control.cancelled
+                or self._closed
+                or self._shutdown_task is not None
+                or (entry.task is not None and entry.task.cancelling() > 0)
+            ):
+                return
+            await self._publish_awaiting(entry, prev_waiting_on)
 
-    async def _publish_awaiting(self, entry: _Entry) -> None:
+    async def _publish_awaiting(self, entry: _Entry, prev_waiting_on: JobWaitingOn | None) -> None:
         """Publish the status and reason for a running job's human wait; the caller holds the lock."""
         waiting_on = _entry_waiting_on(entry)
         status = "awaiting_approval" if waiting_on is not None else "running"
-        prev_waiting_on = entry.waiting_on
-        entry.waiting_on = waiting_on
         if entry.job.status not in _RUNNING_STATUSES:
             return
         if entry.job.status != status:
             await self._publish(entry, _updated(entry.job, status=status))
         elif prev_waiting_on != waiting_on:
+            entry.notify_changed()
             self.changed.set()
 
     async def save_adapter(self, job_id: str, **changes: object) -> None:
@@ -1610,13 +1629,15 @@ class ToolJobRuntime:
         claim: JobClaim | None = None,
         approval_timeout: float | None = None,
         work_timeout: float | None = None,
+        while_waiting_on: str | None = None,
         pause_on_human_wait: Callable[[], AbstractContextManager[None]] | None = None,
     ) -> _JobWait:
         """Wait without cancelling execution, keeping or taking the outcome's claim unless another waiter has.
 
         ``approval_timeout`` bounds how long the wait lasts once the job awaits approval, from when this wait sees it
         ask, however long the job ran before; ``work_timeout`` bounds the time the job spends not awaiting approval
-        during this wait; ``timeout`` bounds it all.
+        during this wait; ``timeout`` bounds it all. ``while_waiting_on`` returns early if the live reason for an
+        ongoing human wait does not match the supplied reason.
         """
         timeout = validate_wait_seconds(timeout, argument="wait_timeout")
         started = asyncio.get_running_loop().time()
@@ -1662,9 +1683,13 @@ class ToolJobRuntime:
                     work_deadline = None if work is None else work.deadline(entry.job, now)
                     ends = [end for end in (deadline, approval_deadline, work_deadline) if end is not None]
                     remaining = min(ends) - now if ends else None
-                    if released or (remaining is not None and remaining <= 0):
-                        return _JobWait(await self._snapshot(entry))
                     awaiting = entry.job.status == "awaiting_approval"
+                    if (
+                        released
+                        or (remaining is not None and remaining <= 0)
+                        or (while_waiting_on is not None and awaiting and _entry_waiting_on(entry) != while_waiting_on)
+                    ):
+                        return _JobWait(await self._snapshot(entry))
                     changed = entry.changed
                 human_wait_pause.update(awaiting=awaiting)
                 if message is None and human is not None:
