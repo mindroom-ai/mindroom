@@ -523,11 +523,15 @@ class _PreparationStoppedError(Exception):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("agent_mode", ["standard", "minimal"])
+@pytest.mark.parametrize(
+    ("agent_mode", "handoff_folded"),
+    [("standard", False), ("minimal", False), ("standard", True)],
+)
 async def test_only_a_standard_reply_opens_with_the_job_note(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     agent_mode: AgentMode,
+    handoff_folded: bool,
 ) -> None:
     """A minimal-mode reply cannot collect jobs, so it leaves them to the agent's next standard reply."""
     conversation = await _conversation(tmp_path)
@@ -561,8 +565,34 @@ async def test_only_a_standard_reply_opens_with_the_job_note(
                 runtime_paths=conversation.context.runtime_paths,
                 config=conversation.context.config,
                 scope_context=None,
-                turn_recorder=TurnRecorder(),
+                turn_recorder=TurnRecorder(handoff_folded=handoff_folded),
             )
         assert [msg.meta.runtime_event for msg in seen[0]] == (["handoff"] if agent_mode == "standard" else [])
+    finally:
+        await conversation.runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_new_notice_scope_reads_jobs_after_a_previous_handoff_folded(tmp_path: Path) -> None:
+    """A resumed reply skips only its own cached notes, not jobs that finished while approval waited."""
+    conversation = await _conversation(tmp_path)
+    try:
+        await conversation.start("job_a")
+        await conversation.start("job_b")
+        await conversation.end("job_a")
+        with tool_runtime_context(conversation.context):
+            with job_notice_context(JobNotices()):
+                [first] = await turn_start_job_context_messages()
+                assert "`job_a`" in first.get_content_string()
+                assert await turn_start_job_context_messages(skip_cached=True) == ()
+                [retry] = await turn_start_job_context_messages()
+                assert retry.content == first.content
+            waited = await conversation.runtime.wait("job_a", owner=conversation.owner, depth=0)
+            await conversation.runtime.acknowledge_wait("job_a", waited.claim)
+            await conversation.end("job_b")
+            with job_notice_context(JobNotices()):
+                [resumed] = await turn_start_job_context_messages(skip_cached=True)
+                assert "`job_b`" in resumed.get_content_string()
+                assert "`job_a`" not in resumed.get_content_string()
     finally:
         await conversation.runtime.shutdown()

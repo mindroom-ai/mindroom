@@ -1124,9 +1124,11 @@ def test_a_stop_between_continuation_attempts_records_the_turn_under_the_attempt
 
 
 @pytest.mark.parametrize("spent", ["continuation", "empty"])
+@pytest.mark.parametrize("wake", [None, "unfolded", "folded"])
 def test_a_stop_before_the_next_attempt_keeps_the_thread_messages_no_stored_turn_holds(
     persisted: list[tuple[str, InterruptedReplaySnapshot]],
     spent: str,
+    wake: str | None,
 ) -> None:
     """A stop before the next attempt prepares keeps the spent attempt's thread messages only when its run is no turn.
 
@@ -1143,7 +1145,10 @@ def test_a_stop_before_the_next_attempt_keeps_the_thread_messages_no_stored_turn
             # Stopped while the next attempt prepares, before it starts.
             raise asyncio.CancelledError
         run.run_metadata = {MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$reply", "$alice"]}
-        run.turn_input = TurnInput(context=(context,))
+        run.turn_input = replace(run.turn_input, context=(context,))
+        if wake == "folded":
+            run.record.record_folded_tool_calls((), prompt_folded=True)
+            run.turn_input = replace(run.turn_input, prompt_folded=True, prompt_runtime_event=None)
         run.attempt = _FixedAttempt()
         if spent == "empty":
             return CompletedAttempt(is_empty=True, attempt_run_id=continuation.active_run_id)
@@ -1153,10 +1158,16 @@ def test_a_stop_before_the_next_attempt_keeps_the_thread_messages_no_stored_turn
         )
 
     with pytest.raises(asyncio.CancelledError):
-        _run_turn(_streamed(_attempt), continuation=_continuation("original ask"))
+        _run_turn(
+            _streamed(_attempt),
+            ctx=_ctx(prompt_meta=MessageMeta(runtime_event="wake" if wake else None)),
+            continuation=_continuation("original ask"),
+        )
 
     [(_run_id, snapshot)] = persisted
     assert snapshot.turn_input.context == (() if spent == "continuation" else (context,))
+    assert snapshot.turn_input.prompt_runtime_event == ("wake" if wake == "unfolded" else None)
+    assert bool(snapshot.user_message) == (wake != "folded")
 
 
 def test_an_empty_run_s_retry_runs_under_a_run_id_of_its_own() -> None:

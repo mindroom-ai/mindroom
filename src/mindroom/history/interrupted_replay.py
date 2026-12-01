@@ -60,6 +60,7 @@ class TurnInput:
     """
 
     context: tuple[Message, ...] = ()
+    standing_before_summary: tuple[Message, ...] = ()
     summary: tuple[Message, ...] = ()
     scope_summary_follows: bool = False
     prompt_folded: bool = False
@@ -73,7 +74,7 @@ NO_TURN_INPUT = TurnInput()
 def stored_turn_input(messages: Sequence[Message]) -> TurnInput:
     """Return the turn input a run's stored ``messages`` hold around its prompt.
 
-    Standing context can sit before a run-local summary but is not part of the reconstructed conversation.
+    Standing context is reconstructed only when it is part of the scope summary's kept prefix.
     If the run has messages but no remaining prompt, do not rebuild its consumed runtime wake.
     """
     non_system = [message for message in messages if message.role != "system" and not message.from_history]
@@ -87,6 +88,7 @@ def stored_turn_input(messages: Sequence[Message]) -> TurnInput:
     summary = tuple(message for message in turn_input if is_compaction_summary(message))
     return TurnInput(
         context=tuple(before_summary[:-1]),
+        standing_before_summary=tuple(m for m in turn_input if is_standing_turn_context(m) and summary_follows(m)),
         summary=summary,
         scope_summary_follows=prompt is not None and summary_follows(prompt),
         prompt_folded=bool(non_system) and prompt is None,
@@ -345,6 +347,7 @@ def _build_interrupted_replay_run(
         if turn_input.scope_summary_follows:
             mark_summary_follows(prompt)
         messages.append(prompt)
+    messages.extend(turn_input.standing_before_summary)
     if not turn_input.summary_before_prompt:
         messages.extend(turn_input.summary)
     messages.append(Message(role="assistant", content=content))

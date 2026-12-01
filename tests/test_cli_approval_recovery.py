@@ -44,7 +44,7 @@ from mindroom.knowledge.read_protocol import SearchHit
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
 from mindroom.llm.events import ToolCallOrigin
 from mindroom.llm.media import Audio, Image
-from mindroom.llm.messages import Message, system_text
+from mindroom.llm.messages import Message, MessageMeta, system_text
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
@@ -493,13 +493,26 @@ DENIED_WITHOUT_A_REASON = (False, None, "Not approved by requester")
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("approved", "reason", "denial"), [APPROVED, DENIED, DENIED_WITHOUT_A_REASON])
-@pytest.mark.parametrize("control", [None, "after-toolcall", "next-turn", "invalid"])
+@pytest.mark.parametrize(
+    ("control", "wake"),
+    [
+        (None, None),
+        ("after-toolcall", None),
+        ("next-turn", None),
+        ("invalid", None),
+        (None, "unfolded"),
+        ("after-toolcall", "unfolded"),
+        (None, "folded-before-switch"),
+        ("after-toolcall", "folded-before-switch"),
+    ],
+)
 async def test_restart_resolves_hidden_call_and_never_replays_parent(
     tmp_path: Path,
     approved: bool,
     reason: str | None,
     denial: str | None,
     control: str | None,
+    wake: str | None,
 ) -> None:
     """Real prepared execution keeps arguments, while normal response gets an honest notice."""
     effects = []
@@ -527,6 +540,15 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
         _minimal_build(runtime),
         _actions(name, action, requires_confirmation=True, stop_after_tool_call=bool(control)),
     )
+    request_body = BACKGROUND_JOBS_FOLLOW_UP_PROMPT if wake == "unfolded" else "Hello"
+    prompt = Message(
+        role="user",
+        content=request_body,
+        meta=MessageMeta(runtime_event="wake" if wake == "unfolded" else None),
+    )
+    if wake == "folded-before-switch":
+        request_body = ""
+        prompt = Message(role="user", content="[SYSTEM NOTICE - MODEL SWITCH TOOL CALL COMPLETED]")
     store = create_agent_state_storage("helper", tmp_path)
     persisted, session = _saved(
         store,
@@ -538,6 +560,7 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
             status=RunStatus.cancelled,
             metadata={"source": "original"},
             messages=[
+                prompt,
                 Message(
                     role="assistant",
                     tool_calls=[
@@ -572,6 +595,7 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
         room_id=runtime.room_id,
         requester_id=runtime.requester_id,
         response_event_id="$response",
+        request_body=request_body,
         state="claimed",
         calls=(
             ApprovalCall(
@@ -625,16 +649,21 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
             progress=publish,
         )
     assert isinstance(follow_up, cli_approval_recovery.CliFollowUpTurn)
+    assert follow_up.ctx.prompt_meta.runtime_event == ("wake" if wake == "unfolded" else None)
     # The turn after the recovered call answers the event its tools answer, which a routed turn's source is not.
     assert follow_up.ctx.reply_to_event_id == runtime.reply_to_event_id != continuation.source_event_ids[0]
     if control == "after-toolcall" and approved:
         assert follow_up.reusable_build is None
         assert follow_up.ctx.active_model_name == "new-model"
         assert "SYSTEM NOTICE" in follow_up.prompt
+        assert (BACKGROUND_JOBS_FOLLOW_UP_PROMPT in follow_up.prompt) == (wake == "unfolded")
     else:
         # Any other call's result reaches the follow-up turn on its build through the recovery notice below.
         assert follow_up.reusable_build is build
-        assert follow_up.prompt == continuation.request_body
+        if wake == "folded-before-switch":
+            assert follow_up.prompt.startswith("[SYSTEM NOTICE - CLI APPROVAL RECOVERY]")
+        else:
+            assert follow_up.prompt == continuation.request_body
     trace = follow_up.presentation.tool_trace
     assert len(trace) == 1
     assert trace[0].type == "tool_call_completed"

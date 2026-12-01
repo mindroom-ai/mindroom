@@ -91,6 +91,7 @@ from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.store import persist_to, watch_session_row
 from mindroom.teams.leader import LeaderRun
 from mindroom.token_counting.counts import count, utf8_byte_bound
+from mindroom.tool_jobs.notices import JobNotices, job_notice_context
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.runtime_context import (
@@ -887,10 +888,10 @@ async def test_model_switch_and_empty_retry_keep_the_wake_and_handoff_not_replay
     install_model_providers(monkeypatch, {"default": original_model, "alternate": alternate})
     handoff = "Job 42 has ended."
 
-    async def start_notes() -> tuple[str, ...]:
-        return (handoff,)
+    async def unseen_notes(_notices: JobNotices) -> list[str]:
+        return [handoff]
 
-    monkeypatch.setattr("mindroom.tool_jobs.notices._turn_start_job_notes", start_notes)
+    monkeypatch.setattr("mindroom.tool_jobs.notices._unnoticed_notice", unseen_notes)
     runtime = _hook_runtime_context(
         config=config,
         runtime_paths=paths,
@@ -905,7 +906,7 @@ async def test_model_switch_and_empty_retry_keep_the_wake_and_handoff_not_replay
         prompt_meta=MessageMeta(runtime_event="wake"),
         scheduled_history_budget=None if scoped else ScheduledHistoryBudget(limit=0, source_event_id="$wake"),
     )
-    with tool_runtime_context(runtime):
+    with tool_runtime_context(runtime), job_notice_context(JobNotices()):
         result = await ai_response(ctx, paths, config, sinks=TurnSinks(turn_recorder=recorder))
 
     assert "Recovered reply." in result.text

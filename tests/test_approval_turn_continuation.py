@@ -26,6 +26,7 @@ from mindroom.approval.receipt_readers import approval_receipt_context
 from mindroom.approval.response import continuation_target
 from mindroom.approval.tool_owners import required_approval_tool_names
 from mindroom.config.main import Config
+from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.constants import (
     AI_RUN_METADATA_KEY,
     CONTINUED_RUNS_METADATA_KEY,
@@ -47,7 +48,7 @@ from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.hooks import EnrichmentItem
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolStarted
-from mindroom.llm.messages import system_text
+from mindroom.llm.messages import EMPTY_META, MessageMeta, system_text
 from mindroom.llm.provider import ToolCallReady
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution, provider_calls_from_dicts
 from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
@@ -89,6 +90,8 @@ from tests.conftest import (
 )
 from tests.delegation_helpers import turn_tool_context
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
+from tests.fakes.summary_model import summary_model
+from tests.history_helpers import SummaryCalls
 from tests.providers.golden_support import pipeline_provider
 from tests.reply_span_helpers import response_span
 from tests.response_runner_helpers import _bot
@@ -168,6 +171,8 @@ async def _paused_turn(
     prompt: str,
     *,
     show_tool_calls: bool = True,
+    prompt_meta: MessageMeta = EMPTY_META,
+    sinks: TurnSinks | None = None,
 ) -> PausedAttempt:
     """Run one reply of ``general`` as the response runner does and return the pause it suspended on, as it shows.
 
@@ -183,12 +188,13 @@ async def _paused_turn(
             requester_id=identity.requester_id,
         ),
         prompt=prompt,
+        prompt_meta=prompt_meta,
         execution_identity=identity,
         show_tool_calls=show_tool_calls,
         supports_native_tool_approval=True,
     )
     with pytest.raises(ResponsePausedForApproval) as raised:
-        await ai_response(ctx, paths, config)
+        await ai_response(ctx, paths, config, sinks=sinks)
     return _paused_with_committed_presentation(raised.value, show_tool_calls=show_tool_calls)
 
 
@@ -1403,19 +1409,22 @@ async def test_a_fresh_attempt_after_an_approved_run_sends_its_resume_s_system_e
     assert instruction.text in system_text(fresh.messages)
 
 
-async def _suspend_restarted_follow_up(
+async def _suspend_follow_up(
     tmp_path: Path,
     identity: ToolExecutionIdentity,
     paused: PausedAttempt,
-    prompt: str,
+    *,
+    restarted_prompt: str | None = None,
+    recorder: TurnRecorder | None = None,
 ) -> ApprovalContinuation:
-    """Journal the approval pause of a restarted job follow-up whose wake was already folded."""
+    """Journal the approval pause of a job follow-up under its original wake envelope."""
     runner = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
     request = runner._job_follow_up_request(
         ConversationKey("general", identity.room_id, identity.thread_id, identity.requester_id, silent=False),
         "$wake",
     )
-    request = replace(request, prompt=prompt, model_prompt=prompt, follow_up_prompt_folded=True)
+    if restarted_prompt is not None:
+        request = replace(request, prompt=restarted_prompt, model_prompt=restarted_prompt, follow_up_prompt_folded=True)
     async with response_span(runner, request, placeholder_event_id="$waiting", show_tool_calls=False):
         await runner.approvals.suspend_for_approval(
             paused,
@@ -1425,6 +1434,7 @@ async def _suspend_restarted_follow_up(
             entity_kind="agent",
             history_scope=runner.deps.state_writer.history_scope(),
             show_tool_calls=False,
+            recorder=recorder,
         )
     continuation = await runner.deps.approval_store.approval_continuation_for_source("$wake")
     assert continuation is not None
@@ -1449,7 +1459,7 @@ async def test_a_model_switch_after_approval_does_not_repeat_a_folded_wake(
     paused = await _paused_turn(config, paths, identity, prompt, show_tool_calls=False)
     continuation = None
     if restarted:
-        continuation = await _suspend_restarted_follow_up(tmp_path / "suspend", identity, paused, neutral)
+        continuation = await _suspend_follow_up(tmp_path / "suspend", identity, paused, restarted_prompt=neutral)
     else:
         store = create_session_storage("general", config, paths, identity)
         session = store.load_session(identity.session_id)
@@ -1485,6 +1495,66 @@ async def test_a_model_switch_after_approval_does_not_repeat_a_folded_wake(
         assert any(message.meta.compaction_summary == "run" for message in resumed.messages)
     for request in (resumed, fresh):
         assert all(BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in message.get_content_string() for message in request.messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fold_before_pause", [False, True], ids=["unfolded-wake", "live-fold-before-model-switch"])
+async def test_a_wake_across_a_model_switch_and_approval_is_folded_only_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fold_before_pause: bool,
+) -> None:
+    """A live fold spends the wake before approval; otherwise the fresh attempt can still fold it."""
+    paths, config = _usage_config(tmp_path)
+    config.agents["general"].tools = ["calculator", "thread_model", "compact_context"]
+    config.defaults.compaction = CompactionConfig(model="summary")
+    config.models["default"].context_window = 48_000
+    config.models["alternate"] = ModelConfig(provider="synthetic", id="alternate", context_window=48_000)
+    config.models["summary"] = ModelConfig(provider="synthetic", id="summary", context_window=48_000)
+    identity = _identity("wake-approval")
+    compact = _call("compact_context", "compact")
+    if fold_before_pause:
+        first = _CheckedModel([compact, _continue_call("switch", model_name="alternate"), answer("Done.")])
+        second = _CheckedModel([_add("approved", 10, 1), _continue_call("continue")])
+    else:
+        first = _CheckedModel([_add("approved", 10, 1), _continue_call("continue", model_name="alternate")])
+        second = _CheckedModel([compact, answer("Done.")])
+    install_model_providers(monkeypatch, {"default": first, "alternate": second, "summary": summary_model()})
+    summaries = SummaryCalls()
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", summaries)
+    recorder = TurnRecorder()
+    wake = BACKGROUND_JOBS_FOLLOW_UP_PROMPT
+    with tool_runtime_context(turn_tool_context(config, paths, identity)):
+        paused = await _paused_turn(
+            config,
+            paths,
+            identity,
+            wake,
+            show_tool_calls=False,
+            prompt_meta=MessageMeta(runtime_event="wake"),
+            sinks=TurnSinks(turn_recorder=recorder),
+        )
+
+    assert recorder.prompt_folded is fold_before_pause
+    continuation = await _suspend_follow_up(tmp_path / "suspend", identity, paused, recorder=recorder)
+    assert continuation.request_body == ("" if fold_before_pause else wake)
+    assert continuation.memory_prompt == wake
+    continuation = replace(
+        continuation,
+        state="claimed",
+        calls=tuple(replace(call, decision=ApprovalDecision.APPROVED) for call in continuation.calls),
+    )
+    result = await _approve_add(tmp_path, config, paths, identity, paused, "approved", continuation=continuation)
+
+    assert isinstance(result, CompletedApprovalRun)
+    assert result.response_text.endswith("Done.")
+    [summary] = summaries.inputs
+    assert wake in summary
+    if not fold_before_pause:
+        [prompt] = [m for m in second.requests[0].messages if "MODEL SWITCH" in m.get_content_string()]
+        assert prompt.meta.runtime_event == "wake"
+    final = (first if fold_before_pause else second).requests[-1]
+    assert all(wake not in message.get_content_string() for message in final.messages)
 
 
 @pytest.mark.asyncio

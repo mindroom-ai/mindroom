@@ -227,8 +227,8 @@ async def test_the_team_turn_frames_its_requests_with_the_leader_prompt_and_ever
         current_sender_id=None,
         handoff_folded=handoff_folded,
     )
-    assert start_notes.await_count == (0 if handoff_folded else 1)
-    assert prepared.turn.transient == (() if handoff_folded else handoffs)
+    start_notes.assert_awaited_once_with(skip_cached=handoff_folded)
+    assert prepared.turn.transient == handoffs
     events = start_team(
         built.spec,
         [Message(role="user", content="Current prompt")],

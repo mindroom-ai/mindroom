@@ -1016,19 +1016,23 @@ def _settle_empty_run(
     if run.empty_response_retried or continuation_count >= TURN_CONTINUATION_LIMIT:
         return False
     run.empty_response_retried = True
-    _drop_spent_attempt(run, resolution)
+    _drop_spent_attempt(ctx, run, resolution)
     return True
 
 
-def _drop_spent_attempt(run: TurnRunState, resolution: CompletedAttempt) -> None:
+def _initial_turn_input(ctx: ResponseTurnContext) -> TurnInput:
+    return TurnInput(prompt_runtime_event="wake") if ctx.prompt_meta.runtime_event == "wake" else NO_TURN_INPUT
+
+
+def _drop_spent_attempt(ctx: ResponseTurnContext, run: TurnRunState, resolution: CompletedAttempt) -> None:
     """Drop the attempt a retry or a continuation follows, keeping its finished calls and its usage for the turn.
 
     A continuation's spent run is stored as a turn with the input it read, so the turn no longer holds it for an
-    interrupted record; an empty run is no turn, so its retry still does.
+    interrupted record, except for the provenance of an unfolded wake. An empty run is no turn, so its retry still does.
     """
     run.prior_completed_tools = (*run.prior_completed_tools, *resolution.completed_tools)
     if not resolution.is_empty:
-        run.turn_input = NO_TURN_INPUT
+        run.turn_input = NO_TURN_INPUT if run.record.prompt_folded else _initial_turn_input(ctx)
     if resolution.usage is not None:
         run_id = resolution.attempt_run_id or resolution.run_id
         assert run_id is not None, "an attempt that reported usage ran a run"
@@ -1162,7 +1166,7 @@ def _settle_completed_attempt(
         continuation_count=continuation_count,
     )
     if decision.continuation is not None:
-        _drop_spent_attempt(run, resolution)
+        _drop_spent_attempt(ctx, run, resolution)
         return _CompletionSettle(
             keep_going=True,
             continuation=continuation.advance(
@@ -1261,7 +1265,7 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
     run = TurnRunState(
         record=sinks.turn_recorder or TurnRecorder(),
         prior_usage=prior_usage,
-        turn_input=TurnInput(prompt_runtime_event="wake") if ctx.prompt_meta.runtime_event == "wake" else NO_TURN_INPUT,
+        turn_input=_initial_turn_input(ctx),
     )
     run.record.start(
         user_message=adapter.user_message,

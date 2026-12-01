@@ -36,6 +36,7 @@ from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope
 from mindroom.llm.events import TextDelta, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.messages import EMPTY_META, MessageMeta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.reply_scope import current_reply_event_id, current_span, current_span_stopped
 from mindroom.response_turn import (
@@ -308,17 +309,20 @@ async def _continue_persisted_agent(
             prior_usage=tuple(spent.values()),
         ),
     )
-    prompt_folded = (
-        (turn_recorder is not None and turn_recorder.prompt_folded)
-        or stored_turn_input(persisted.messages).prompt_folded
-        or stored_turn_input(response.messages).prompt_folded
-    )
+    persisted_input = stored_turn_input(persisted.messages)
+    response_input = stored_turn_input(response.messages)
+    prompt_folded = turn_recorder is not None and turn_recorder.prompt_folded
+    prompt_folded |= persisted_input.prompt_folded or response_input.prompt_folded
     if prompt_folded and turn_recorder is not None:
         turn_recorder.prompt_folded = True
+    prompt = "" if prompt_folded else continuation.request_body
+    runtime_event = persisted_input.prompt_runtime_event or response_input.prompt_runtime_event
+    meta = MessageMeta(runtime_event=runtime_event) if prompt and runtime_event is not None else EMPTY_META
+    ctx = _continuation_turn_context(continuation, model_name=model_name, metadata=response.metadata, prompt_meta=meta)
     return await _stream_continuation_turn(
-        _continuation_turn_context(continuation, model_name=model_name, metadata=response.metadata),
+        ctx,
         presentation,
-        prompt="" if prompt_folded else continuation.request_body,
+        prompt=prompt,
         resume=TurnResume(attempt, continuation_count=continuation.continuation_count, prior_usage=spent),
         config=config,
         runtime_paths=runtime_paths,
@@ -339,6 +343,7 @@ def _continuation_turn_context(
     *,
     model_name: str | None,
     metadata: dict[str, Any] | None,
+    prompt_meta: MessageMeta = EMPTY_META,
 ) -> ResponseTurnContext:
     """Identify the resumed standard turn by the original response's sources."""
     return ResponseTurnContext(
@@ -353,6 +358,7 @@ def _continuation_turn_context(
         matrix_run_metadata=deepcopy(metadata),
         active_model_name=model_name,
         active_event_ids=frozenset(continuation.source_event_ids),
+        prompt_meta=prompt_meta,
     )
 
 

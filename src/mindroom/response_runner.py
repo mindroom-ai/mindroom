@@ -2226,7 +2226,7 @@ class ResponseRunner:
                 thread_summary_entity_name=self.deps.agent_name,
             )
 
-        async with self._turn_dispatch_scope(turn, progress=progress) as dispatched:
+        async with self._turn_dispatch_scope(turn, progress=progress, recorder=recorder) as dispatched:
 
             async def generate(_message_id: str | None) -> FinalDeliveryOutcome:
                 nonlocal generated
@@ -2269,6 +2269,7 @@ class ResponseRunner:
                     entity_kind="agent" if dispatched.response_kind == "ai" else "team",
                     history_scope=dispatched.history_scope,
                     show_tool_calls=dispatched.runtime.show_tool_calls,
+                    recorder=recorder,
                     team_member_names=dispatched.team_member_names,
                     team_mode=dispatched.team_mode,
                     budget_fallback_from=dispatched.runtime.budget_fallback_from,
@@ -2284,6 +2285,7 @@ class ResponseRunner:
         turn: _LockedTurn,
         *,
         progress: TurnProgress,
+        recorder: TurnRecorder,
     ) -> AsyncIterator[_LockedTurn]:
         """Bind an agent turn's CLI approval publication to its reply; a team turn's members ask through its leader."""
         if turn.response_kind != "ai":
@@ -2294,6 +2296,7 @@ class ResponseRunner:
             request=turn.request,
             progress=progress,
             history_scope=turn.history_scope,
+            recorder=recorder,
         ) as runtime:
             yield replace(turn, runtime=runtime)
 

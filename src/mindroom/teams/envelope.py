@@ -172,7 +172,7 @@ async def prepare_materialized_team_execution(
     """Prepare one built team's turn: its prompt and unseen context, the scope's history, and the run metadata."""
     spec = built.spec
     leader = spec.leader
-    if not handoff_folded and (job_messages := await turn_start_job_context_messages()):
+    if job_messages := await turn_start_job_context_messages(skip_cached=handoff_folded):
         ctx = replace(ctx, runtime_context_messages=(*ctx.runtime_context_messages, *job_messages))
     transient_turn_context = render_transient_context(
         (render_enrichment_block(list(ctx.transient_enrichment_items)),),

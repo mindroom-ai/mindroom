@@ -26,6 +26,7 @@ from mindroom.history.interrupted_replay import (
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.hooks import EnrichmentItem
 from mindroom.llm.events import ToolCallOrigin, ToolCompleted, ToolStarted
+from mindroom.llm.messages import EMPTY_META, MessageMeta
 from mindroom.media_inputs import MediaInputs
 from mindroom.response_turn import (
     CompletedApprovalRun,
@@ -339,9 +340,10 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             state=state,
         ),
     )
+    prompt_folded = turn_input.prompt_folded or not continuation.request_body
     decision = continuation_decision_from_tools(
         controls,
-        original_prompt="" if turn_input.prompt_folded else continuation.request_body,
+        original_prompt="" if prompt_folded else continuation.request_body,
         continuation_count=continuation.continuation_count,
     )
     # A config reload that refused a call of the command, in this recovery or before the restart as the saved run
@@ -355,7 +357,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         return CompletedApprovalRun(response_text=presentation.final_text(), metadata_content={})
     switch = decision.continuation
     follow_up_prompt = continuation.request_body
-    if follow_up_prompt and turn_input.prompt_folded:
+    if prompt_folded:
         follow_up_prompt = (
             "[SYSTEM NOTICE - CLI APPROVAL RECOVERY] Continue from the compacted history and saved tool outcome above."
         )
@@ -364,6 +366,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
     return CliFollowUpTurn(
         ctx=replace(
             turn,
+            prompt_meta=EMPTY_META if prompt_folded else MessageMeta(runtime_event=turn_input.prompt_runtime_event),
             matrix_run_metadata=deepcopy(persisted.metadata),
             active_model_name=continuation.runtime_model_name if switch is None else switch.model_name,
             transient_enrichment_items=(
