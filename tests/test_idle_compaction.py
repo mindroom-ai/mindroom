@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import dataclass, field
+import threading
+from dataclasses import dataclass, field, replace
 from functools import partial
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import nio
 import pytest
 from pydantic import ValidationError
@@ -29,11 +31,13 @@ from mindroom.config.models import (
 )
 from mindroom.constants import AI_RUN_METADATA_KEY, MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.event_journal import EventClass, EventKind, InboundEvent
+from mindroom.history import native_checkpoint
 from mindroom.history.idle_compaction import idle_compaction_window, resolve_idle_prompt_cache_policy
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
 from mindroom.history.session_context import create_scope_session_storage
 from mindroom.history.storage import latest_summary_row_id, read_scope_state, remove_history_of_redacted_events
 from mindroom.history.summary_fork import clear_fork_frames, remember_fork_frame, warm_frame_key
+from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.types import HistoryScope
 from mindroom.hooks import EVENT_COMPACTION_AFTER, CompactionHookContext, HookBindings, HookRegistry, hook
 from mindroom.llm.errors import QUOTA_EXHAUSTED, AuthenticationFailed, ProviderError
@@ -43,6 +47,12 @@ from mindroom.llm.provider import Capabilities, ModelRequest
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.message_target import MessageTarget
+from mindroom.native_compaction import (
+    AFTER_CHECKPOINT_KEY,
+    after_checkpoint_items,
+    after_checkpoint_state,
+    replay_basis,
+)
 from mindroom.orchestration import idle_compaction_runtime
 from mindroom.orchestration.idle_compaction_runtime import IdleCompactionService
 from mindroom.providers.identity import model_identity
@@ -65,7 +75,15 @@ from tests.conftest import (
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, usage
 from tests.fakes.summary_model import summary_model, summary_steps, summary_turn
-from tests.history_helpers import RecordingCompactionLifecycle, _plugin, seed_summary, stamp_request_identity
+from tests.history_helpers import (
+    RecordingCompactionLifecycle,
+    _plugin,
+    record_native_checkpoint,
+    seed_summary,
+    stamp_request_identity,
+)
+from tests.providers.anthropic_family_support import claude_message, native_settings, route_provider
+from tests.providers.golden_support import Wire
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -73,6 +91,7 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.store import EventJournalStore, PrincipalStore
+    from mindroom.llm.provider import ModelProvider
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -84,6 +103,7 @@ _REQUESTER = "@example:example.org"
 _TARGET = MessageTarget.resolve(_ROOM, _THREAD, None)
 _T0 = 1_760_000_000
 _LARGE = "Details about a fictional project. " * 290
+_SIGNED_CHECKPOINT = {"type": "compaction", "content": "Fictional project recap.", "signature": "signed"}
 
 
 @dataclass
@@ -260,6 +280,56 @@ def idle_compaction_env(
     clear_fork_frames()
     yield _Environment(config, paths, bot, model, xml)
     clear_fork_frames()
+
+
+type _WarmIdle = tuple[_Environment, ConversationStore, ModelProvider, str | None]
+
+
+@pytest.fixture
+def warm_idle(
+    idle_compaction_env: _Environment,
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> _WarmIdle:
+    """Seed a cache-warm answer on a text or native compaction route."""
+    case = idle_compaction_env
+    if request.param == "text":
+        return case, case.seed(), case.model, None
+
+    wire = Wire(httpx.Response(200, json=claude_message([_SIGNED_CHECKPOINT], stop_reason="compaction")))
+    model = route_provider("anthropic", tmp_path, wire, extra_kwargs={"extended_cache_time": False})
+    case.config.models["default"].id = model.identity.id
+    settings = case.config.defaults.compaction
+    assert settings is not None
+    settings.model = None
+    settings.threshold_tokens = 6_000
+    store = case.seed(frame=False)
+    session = _stored(store)
+    scope = HistoryScope("agent", "agent")
+    summary_message = None
+    if request.param == "native-after-text":
+        seed_summary(store, session, scope, "Earlier recap")
+        summary_message = compaction_summary_message("Earlier recap", run_local=False)
+    native = native_settings(
+        model,
+        threshold=settings.threshold_tokens,
+        history_generation=str(summary_message.content) if summary_message is not None else "",
+    )
+    assert native is not None
+    native = replace(native, basis=replay_basis(session.summary.text if session.summary is not None else None, []))
+    (run,) = session.runs
+    run.model, run.model_provider = model.identity.id, model.identity.provider
+    prompt, reply = run.messages
+    reply.provider_data = {"claude_blocks": [{"type": "text", "text": reply.content}]}
+    record_native_checkpoint(reply, [], native)
+    messages = (summary_message, prompt) if summary_message is not None else (prompt,)
+    frame = ModelRequest(messages=messages, native_compaction=native, portable_replay=True)
+    stamp_request_identity(reply, model, frame)
+    assert store.save_interrupted_record(session, run) == "written"
+    remember_fork_frame(warm_frame_key(store.path, scope, _SESSION), frame)
+    install_model_providers(monkeypatch, {"default": model, "summary": case.xml})
+    return case, store, model, native.route
 
 
 def _run(name: str, text: str = _LARGE, *, session: str = _SESSION, at: int = _T0 + 1) -> RunRecord:
@@ -533,11 +603,26 @@ async def test_idle_completion_logs_usage_and_attempt_attribution(idle_compactio
     assert pending.history_budget_tokens == 12_000 - 500 - (2_900 - 2_500)
 
 
+async def _redact_warm_run(store: ConversationStore, session: ConversationSession) -> None:
+    async def redactions(events: tuple[str, ...]) -> dict[str, str | None]:
+        return dict.fromkeys(event for event in events if event == "$event-warm")
+
+    assert await remove_history_of_redacted_events(store, session, redactions) == ["$event-warm"]
+
+
 @pytest.mark.asyncio
-async def test_idle_compaction_marker_survives_stopping_during_after_hook(idle_compaction_env: _Environment) -> None:
-    """Stopping the worker after the summary commits must not lose its reply entry."""
-    case = idle_compaction_env
-    store = case.seed()
+@pytest.mark.parametrize(
+    ("warm_idle", "redact"),
+    [("text", False), ("native", False), ("native", True)],
+    indirect=["warm_idle"],
+)
+async def test_idle_compaction_marker_survives_stopping_during_after_hook(
+    warm_idle: _WarmIdle,
+    *,
+    redact: bool,
+) -> None:
+    """Drain completion on shutdown, but don't persist a marker if the hook redacted its committed checkpoint."""
+    case, store, _, route = warm_idle
     entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     @hook(EVENT_COMPACTION_AFTER)
@@ -554,7 +639,13 @@ async def test_idle_compaction_marker_survives_stopping_during_after_hook(idle_c
     try:
         async with asyncio.timeout(5):
             await entered.wait()
-            assert _stored(store).summary is not None
+            committed = _stored(store)
+            if route is None:
+                assert committed.summary is not None
+            else:
+                assert after_checkpoint_items(committed.runs[-1].messages[-1], route)
+            if redact:
+                await _redact_warm_run(store, committed)
             stop = asyncio.create_task(case.service.stop())
             await asyncio.sleep(0)  # Let stop issue cancellation before releasing the hook.
             release.set()
@@ -565,28 +656,89 @@ async def test_idle_compaction_marker_survives_stopping_during_after_hook(idle_c
 
     session = _stored(store)
     assert finished.is_set()
-    assert session.summary is not None
     pending = read_scope_state(session).pending_idle_compaction
-    assert pending is not None
-    assert pending.summary_row_id == latest_summary_row_id(store, session)
+    if redact:
+        assert pending is None
+    else:
+        assert pending is not None
+        assert pending.summary_row_id == latest_summary_row_id(store, session)
+        assert pending.checkpoint_route == route
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", [None, "redacted", "replaced"])
-async def test_pending_idle_compaction_reaches_only_a_visible_reply_with_the_same_summary(
-    idle_compaction_env: _Environment,
+@pytest.mark.parametrize("warm_idle", ["native"], indirect=True)
+async def test_native_idle_reports_when_stopped_during_the_checkpoint_write(
+    warm_idle: _WarmIdle,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An admitted write drains on shutdown, then reports the commit outside the conversation lock."""
+    case, store, _, route = warm_idle
+    loop, writing, release = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
+    persist = native_checkpoint.persist_native_after_checkpoint
+    after_events: list[CompactionHookContext] = []
+
+    def held_write(opened: ConversationStore, **kwargs: Any) -> bool:  # noqa: ANN401
+        loop.call_soon_threadsafe(writing.set)
+        assert release.wait(timeout=10)
+        return persist(opened, **kwargs)
+
+    @hook(EVENT_COMPACTION_AFTER)
+    async def after(ctx: CompactionHookContext) -> None:
+        assert not case.bot.lifecycle.is_conversation_busy(_ROOM, _THREAD)
+        after_events.append(ctx)
+
+    monkeypatch.setattr(native_checkpoint, "persist_native_after_checkpoint", held_write)
+    case.bot.hooks = HookBindings(registry=HookRegistry.from_plugins([_plugin("idle-after", [after])]))
+    case.note()
+    case.now += 204
+    await case.service.sync(case.config)
+    try:
+        async with asyncio.timeout(5):
+            await writing.wait()
+            stop = asyncio.create_task(case.service.stop())
+            await asyncio.sleep(0)  # Issue cancellation while the write still holds the conversation lock.
+            release.set()
+            await stop
+    finally:
+        release.set()
+        await case.service.stop()
+
+    session = _stored(store)
+    answer = session.runs[-1].messages[-1]
+    assert after_checkpoint_items(answer, route) == [_SIGNED_CHECKPOINT]
+    (event,) = after_events
+    assert event.kind == "idle"
+    pending = read_scope_state(session).pending_idle_compaction
+    assert pending is not None
+    assert (pending.checkpoint_message_id, pending.checkpoint_route) == (answer.id, route)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("warm_idle", "change"),
+    [(kind, change) for kind in ("text", "native") for change in (None, "redacted", "replaced")]
+    + [("native", "checkpoint"), ("native-after-text", None)],
+    indirect=["warm_idle"],
+)
+async def test_pending_idle_compaction_reaches_only_a_visible_reply_with_the_same_boundary(
+    warm_idle: _WarmIdle,
     change: str | None,
 ) -> None:
-    """A fresh prep can attach the stored compaction, but not after its summary stops being current."""
-    case = idle_compaction_env
-    store = case.seed()
+    """A fresh prep attaches the stored compaction only while its summary or checkpoint is current."""
+    case, store, model, route = warm_idle
     case.note()
     case.now += 204
     await case.due()
     session = _stored(store)
     pending = read_scope_state(session).pending_idle_compaction
-    assert session.summary is not None
     assert pending is not None
+    assert pending.summary_row_id == latest_summary_row_id(store, session)
+    assert pending.checkpoint_route == route
+    if route is not None:
+        answer = session.runs[-1].messages[-1]
+        assert pending.checkpoint_message_id == answer.id
+        assert after_checkpoint_items(answer, route) == [_SIGNED_CHECKPOINT]
+        assert pending.history_budget_tokens == 12_000 - 500
 
     prepare = partial(
         prepare_history_for_run_for_test,
@@ -596,22 +748,24 @@ async def test_pending_idle_compaction_reaches_only_a_visible_reply_with_the_sam
         runtime_paths=case.paths,
         config=case.config,
         execution_identity=None,
-        model=case.model,
+        model=model,
         storage=store,
     )
     await prepare()  # Quiet turns have no lifecycle.
     assert read_scope_state(_stored(store)).pending_idle_compaction == pending
 
     if change == "redacted":
-
-        async def redactions(events: tuple[str, ...]) -> dict[str, str | None]:
-            return dict.fromkeys(event for event in events if event == "$event-warm")
-
-        assert await remove_history_of_redacted_events(store, session, redactions) == ["$event-warm"]
-        assert session.summary is None
+        await _redact_warm_run(store, session)
     elif change == "replaced":
-        # Even a new row with the same text is no longer the summary this idle attempt committed.
-        seed_summary(store, session, HistoryScope("agent", "agent"), session.summary.text)
+        # Change only the summary row, leaving the native anchor visible.
+        text = session.summary.text if session.summary is not None else "Recap"
+        seed_summary(store, session, HistoryScope("agent", "agent"), text)
+    elif change == "checkpoint":
+        assert route is not None
+        run = _run("newer", "A new question")
+        checkpoint = after_checkpoint_state(route, replay_basis(None, [*session.runs, run]), [_SIGNED_CHECKPOINT])
+        run.messages[-1].provider_data = {AFTER_CHECKPOINT_KEY: checkpoint}
+        assert store.save_run(session, run, record_usage=False) == "written"
 
     recorder, notice = ReplyCompactions(), RecordingCompactionLifecycle()
     await prepare(compaction_lifecycle=ReplyCompactionLifecycle(recorder, notice))
@@ -634,9 +788,11 @@ async def test_pending_idle_compaction_reaches_only_a_visible_reply_with_the_sam
                 "history_budget_tokens": pending.history_budget_tokens,
             },
         ]
+        assert read_scope_state(_stored(store)).pending_idle_compaction == pending
+        await recorder.mark_delivered(recorder.content())
     else:
         assert recorder.content() is None
-    assert read_scope_state(_stored(store)).pending_idle_compaction == (pending if change is None else None)
+    assert read_scope_state(_stored(store)).pending_idle_compaction is None
 
 
 @pytest.mark.asyncio

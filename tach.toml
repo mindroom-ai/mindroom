@@ -1452,6 +1452,7 @@ visibility = [
 path = "mindroom.history.run_visibility"
 depends_on = ["mindroom.llm"]
 visibility = [
+    "mindroom.session_storage.summary_rows",
     "mindroom.session_storage.schema",
     "mindroom.history.replay",
     "mindroom.history.storage",
@@ -4682,6 +4683,7 @@ visibility = [
     "mindroom.history.idle_compaction",
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.native",
+    "mindroom.history.native_checkpoint",
     "mindroom.history.request_messages",
     "mindroom.history.runtime",
     "mindroom.history.storage",
@@ -4712,6 +4714,7 @@ visibility = ["mindroom.session_storage.legacy_agno3_conversion"]
 path = "mindroom.history.summary_message"
 depends_on = ["mindroom.llm"]
 visibility = [
+    "mindroom.history.native_checkpoint",
     "mindroom.history.conversation_text",
     "mindroom.history.interrupted_replay",
     "mindroom.history.mid_turn_compaction",
@@ -4766,6 +4769,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.history.idle_compaction"
 depends_on = [
+    "mindroom.history.native_checkpoint",
     "mindroom.constants",
     "mindroom.history.compaction",
     "mindroom.history.replay",
@@ -4803,6 +4807,7 @@ visibility = [
 [[modules]]
 path = "mindroom.history.summary_fork"
 depends_on = [
+    "mindroom.native_compaction",
     "mindroom.history.policy",
     "mindroom.history.request_messages",
     "mindroom.history.summary_message",
@@ -4811,6 +4816,7 @@ depends_on = [
     "mindroom.llm",
 ]
 visibility = [
+    "mindroom.history.native_checkpoint",
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.runtime",
     "mindroom.history.summarizer",
@@ -4820,6 +4826,7 @@ visibility = [
 [[modules]]
 path = "mindroom.history.summary_call"
 depends_on = [
+    "mindroom.native_compaction",
     "mindroom.cancellation",
     "mindroom.history.types",
     "mindroom.llm",
@@ -4858,6 +4865,10 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.history.native_checkpoint",
+    "mindroom.history.summary_fork",
+    "mindroom.history.summary_call",
+    "mindroom.session_storage.summary_rows",
     "mindroom.history.idle_compaction",
     "mindroom.providers.anthropic.messages",
     "mindroom.providers.anthropic.native_compaction",
@@ -4871,6 +4882,27 @@ visibility = [
 ]
 
 [[modules]]
+path = "mindroom.history.native_checkpoint"
+depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.history.compaction",
+    "mindroom.history.native_compaction_hook",
+    "mindroom.history.tool_pruning",
+    "mindroom.history.replay",
+    "mindroom.history.storage",
+    "mindroom.history.summary_call",
+    "mindroom.history.summary_fork",
+    "mindroom.history.summary_message",
+    "mindroom.history.types",
+    "mindroom.hooks",
+    "mindroom.llm",
+    "mindroom.logging_config",
+    "mindroom.native_compaction",
+    "mindroom.session_storage.lanes",
+]
+visibility = ["mindroom.history.idle_compaction", "mindroom.history.runtime"]
+
+[[modules]]
 path = "mindroom.history.native_compaction_hook"
 depends_on = [
     "mindroom.history.compaction",
@@ -4880,7 +4912,7 @@ depends_on = [
     "mindroom.native_compaction",
     "mindroom.logging_config",
 ]
-visibility = ["mindroom.loop_hooks"]
+visibility = ["mindroom.history.native_checkpoint", "mindroom.loop_hooks"]
 
 [[modules]]
 path = "mindroom.providers.anthropic"
@@ -4992,6 +5024,10 @@ depends_on = [
 [[modules]]
 path = "mindroom.session_storage.summary_rows"
 depends_on = [
+    "mindroom.llm",
+    "mindroom.history.run_visibility",
+    "mindroom.history.types",
+    "mindroom.native_compaction",
     "mindroom.session_storage.schema",
     "mindroom.session_storage.store",
 ]
@@ -5070,6 +5106,7 @@ visibility = [
 [[modules]]
 path = "mindroom.history.runtime"
 depends_on = [
+    "mindroom.history.native_checkpoint",
     "mindroom.history.tool_pruning",
     "mindroom.llm",
     "mindroom.constants",
@@ -10419,6 +10456,7 @@ expose = [
     "generate_compaction_summary",
     "is_summary_timeout",
     "request_compaction_summary",
+    "request_native_compaction",
 ]
 from = ["mindroom.history.summary_call"]
 
@@ -12540,6 +12578,7 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.history.native_checkpoint",
     "mindroom.orchestration.idle_compaction_runtime",
     "mindroom.history.idle_compaction",
     "mindroom.ai",

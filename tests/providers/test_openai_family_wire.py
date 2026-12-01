@@ -61,8 +61,9 @@ from mindroom.llm.provider import (
     UsageReported,
     complete,
 )
+from mindroom.llm.request_identity import cache_routing_digest
 from mindroom.llm.usage import MessageMetrics, TokenCounts
-from mindroom.native_compaction import native_compaction_route
+from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, checkpoint_items, native_compaction_route
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers.openai import build as openai_build
 from mindroom.providers.openai.build import ProviderRuntime, accepted_extra_kwargs, build_provider
@@ -2689,6 +2690,51 @@ def _encrypted_history(native: NativeCompactionReplay) -> list[Message]:
 
 
 @pytest.mark.asyncio
+async def test_openrouter_responses_on_demand_appends_only_a_trigger_and_replays_or_strips_after_checkpoint(
+    tmp_path: Path,
+) -> None:
+    """The native idle call changes no warm prefix fields; sticky recovery still sends canonical history."""
+    item = {"type": "compaction", "id": "cmp_after", "encrypted_content": "opaque-content"}
+    finished = _responses_reply(*_text_events("Done"), _completed())
+    adapter, provider, native, sent = _openrouter_route(
+        tmp_path,
+        finished,
+        _responses_reply(_completed([{**item, "created_by": "server"}])),
+        _json_reply(_STICKY_400_BODY, status=400),
+        finished,
+    )
+    base = ModelRequest(
+        messages=[
+            Message(role="system", content="Keep the system instructions."),
+            _user(),
+            Message(role="assistant", content="Preserve the original answer."),
+        ],
+        tools=[ToolSpec(name="lookup", description="Lookup", parameters={"type": "object"}, strict=None)],
+        native_compaction=native,
+    )
+    compact = replace(base, compact_on_demand=True)
+    assert adapter.capabilities.native_compaction_on_demand
+    assert not adapter.capabilities.native_compaction_client_triggered
+    assert adapter.context_key(compact) == adapter.context_key(base)
+    await complete(provider, base)
+    turn = await complete(provider, compact)
+    first, second = (json.loads(request.content) for request in sent)
+    assert second == {**first, "input": [*first["input"], {"type": "compaction_trigger"}]}
+    assert checkpoint_items(turn.message, native.route) == [item]
+
+    anchor = replace(
+        base.messages[-1],
+        provider_data={AFTER_CHECKPOINT_KEY: {"route": native.route, "basis": "verified-basis", "items": [item]}},
+    )
+    await complete(provider, replace(base, messages=[*base.messages[:-1], anchor, _user("Follow-up")]))
+    replayed, recovered = (json.loads(request.content)["input"] for request in sent[2:])
+    assert item in replayed
+    assert "Preserve the original answer." not in json.dumps(replayed)
+    assert {"role": "assistant", "content": "Preserve the original answer."} in recovered
+    assert not any(entry.get("type") == "compaction" for entry in recovered)
+
+
+@pytest.mark.asyncio
 async def test_openrouter_responses_recovers_once_from_sticky_400_and_stores_new_checkpoint(tmp_path: Path) -> None:
     new_output = [
         {"id": "cmp_openai", "type": "compaction", "encrypted_content": "enc-compaction-openai"},
@@ -3954,6 +4000,49 @@ async def test_client_params_override_the_configured_client_options(
         "org-client_params",
     )
     assert built.provider.identity.endpoint == endpoint
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("layer", ["none", "default", "client", "extra", "request", "empty"])
+async def test_responses_cache_routing_follows_the_wire_organization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    layer: str,
+) -> None:
+    """Fingerprint the winning organization, without recording any other header."""
+    monkeypatch.delenv("OPENAI_ORG_ID", raising=False)
+    monkeypatch.delenv("OPENAI_CUSTOM_HEADERS", raising=False)
+
+    def headers(source: str) -> dict[str, str]:
+        return {"oPeNaI-OrGaNiZaTiOn": f"org-{source}", "X-Private": "not-for-metadata"}
+
+    layers = {
+        "default": {"organization": "org-config", "default_headers": headers("default")},
+        "client": {"client_params": {"organization": "org-client-option", "default_headers": headers("client")}},
+        "extra": {"extra_headers": headers("extra")},
+        "request": {"request_params": {"extra_headers": headers("request")}},
+        # The SDK overrides replace their header maps; they do not merge with the named settings.
+        "empty": {"request_params": {"extra_headers": {}}, "client_params": {"default_headers": {}}},
+    }
+    options: dict[str, Any] = {}
+    if layer != "none":
+        for key, layer_options in layers.items():
+            options.update(layer_options)
+            if key == layer:
+                break
+    built = _Built(
+        tmp_path,
+        {**_OPENAI_RESPONSES, "extra_kwargs": options},
+        _responses_reply(*_text_events("ok"), _completed()),
+    )
+
+    await _turn(built, ModelRequest(messages=[_user()]))
+
+    expected = {"none": None, "empty": "org-config"}.get(layer, f"org-{layer}")
+    assert built.requests[0].headers.get("openai-organization") == expected
+    params = built.provider.model_params
+    assert cache_routing_digest(params) == cache_routing_digest({"organization": expected})
+    assert "not-for-metadata" not in json.dumps(params)
 
 
 @pytest.mark.asyncio

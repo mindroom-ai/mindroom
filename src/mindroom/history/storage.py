@@ -399,6 +399,27 @@ def append_compaction_chunk(
     return row_id is not None
 
 
+def persist_native_after_checkpoint(
+    storage: ConversationStore,
+    *,
+    session: ConversationSession,
+    basis: ChunkBasis,
+    tail: AnyRunRecord,
+    runs: Sequence[AnyRunRecord],
+    checkpoint: dict[str, Any],
+) -> bool:
+    """Attach a post-answer checkpoint to the unchanged tail of the covered scope."""
+    assert basis.tail_seq is not None
+    return summary_rows.attach_native_after_checkpoint(
+        storage,
+        session=session,
+        based_on=basis.based_on,
+        tail=(basis.tail_seq, tail.run_id, tail.status.value),
+        runs=runs,
+        checkpoint=checkpoint,
+    )
+
+
 @dataclass(frozen=True)
 class FoldBasis:
     """What a mid-turn fold builds on: the scope's latest summary row and the stored runs after it, as read."""

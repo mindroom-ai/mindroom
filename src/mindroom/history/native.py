@@ -14,9 +14,9 @@ from mindroom.native_compaction import recorded_native_settings, request_replay_
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from mindroom.history.types import ResolvedHistoryExecutionPlan, ResolvedHistorySettings
+    from mindroom.history.types import HistoryPreparationInputs, ResolvedHistoryExecutionPlan, ResolvedHistorySettings
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import ModelProvider, ModelRequest
+    from mindroom.llm.provider import ModelProvider, ModelRequest, NativeCompactionReplay
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.types import ConversationSession
 
@@ -64,6 +64,7 @@ def configure_native_history(
 
 
 def _has_projected_tool_outputs(session: ConversationSession | None, runs: Sequence[AnyRunRecord]) -> bool:
+    """Return whether replay substitutes a placeholder for any covered tool result."""
     if session is None:
         return False
     pruned = history_scope_state_from_metadata(session.metadata).pruned_tool_output_map()
@@ -149,19 +150,54 @@ def native_history_route(native: NativeHistory | None) -> str | None:
     return native.native_compaction.route if native is not None and native.native_compaction is not None else None
 
 
-def latest_answer_used_native_compaction(runs: Sequence[AnyRunRecord]) -> bool:
-    """Return whether the newest stored assistant message in ``runs`` ran with native compaction active."""
+def latest_native_settings(runs: Sequence[AnyRunRecord]) -> NativeCompactionReplay | None:
+    """Read the newest replayed assistant answer's native policy, if it had one."""
     for run in reversed(runs):
         for message in reversed(run.messages):
-            if message.role == "assistant":
-                return recorded_native_settings(message) is not None
-    return False
+            if message.role == "assistant" and not message.from_history:
+                return recorded_native_settings(message)
+    return None
+
+
+def warm_native_basis(
+    model: ModelProvider,
+    frame: ModelRequest,
+    system_messages: Sequence[Message],
+    session: ConversationSession,
+    runs: Sequence[AnyRunRecord],
+    inputs: HistoryPreparationInputs,
+) -> str | None:
+    """Prove the warm frame still matches the current plan and replayed answer's managed native policy."""
+    native = frame.native_compaction
+    recorded = latest_native_settings(runs)
+    if native is None or native.threshold is None or recorded is None:
+        return None
+    current = configure_native_history(
+        model,
+        plan=inputs.execution_plan,
+        history_settings=inputs.history_settings,
+        session=session,
+        allowed=True,
+        runs=runs,
+        static_tokens=model.request_tokens(replace(frame, messages=tuple(system_messages))),
+    )
+    expected = replace(native, basis=None)
+    if (
+        current is None
+        or current.native_compaction is None
+        or replace(current.native_compaction, basis=None) != expected
+    ):
+        return None
+    if replace(recorded, basis=None) != expected:
+        return None
+    return request_replay_basis(current_summary_text(session), runs, native.route, require_known_basis=True) or None
 
 
 __all__ = [
     "configure_native_history",
-    "latest_answer_used_native_compaction",
+    "latest_native_settings",
     "native_history_route",
     "restore_native_history",
+    "warm_native_basis",
     "with_native_history",
 ]

@@ -10,6 +10,7 @@ a local file that is gone, has no identity from that message on: its content can
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -17,8 +18,6 @@ from typing import TYPE_CHECKING, Any
 from mindroom.llm.messages import EMPTY_META, is_queued_notice_message, media_items, stable_serialize
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from mindroom.llm.media import Audio, File, Image, Video
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest
@@ -30,12 +29,34 @@ _UNSENT_FIELDS = frozenset({"id", "created_at", "from_history", "metrics"})
 
 
 def cache_routing_digest(model_params: Mapping[str, Any]) -> str | None:
-    """Return the SHA-256 hex digest of ``(prompt_cache_key, session_id)`` when either is set, else ``None``."""
-    key = model_params.get("prompt_cache_key")
+    """Fingerprint authored cache routing, including the upstream selected at a gateway."""
+    params = model_params.get("request_params")
+    if not isinstance(params, Mapping):
+        params = {}
+    extra = params.get("extra_body", model_params.get("extra_body"))
+    if not isinstance(extra, Mapping):
+        extra = {}
+    sent = {**params, **extra}
+    key = sent.get("prompt_cache_key", model_params.get("prompt_cache_key"))
     session_id = model_params.get("session_id")
-    if key is None and session_id is None:
+    extended = False if model_params.get("extended_cache_time") is False else None
+    retention = sent.get("prompt_cache_retention", model_params.get("prompt_cache_retention"))
+    provider_routing = sent.get("provider")
+    client = model_params.get("client_params")
+    organization = model_params.get("organization")
+    if isinstance(client, Mapping):
+        organization = client.get("organization", organization)
+    if all(part is None for part in (key, session_id, extended, retention, provider_routing, organization)):
         return None
-    return hashlib.sha256(stable_serialize([key, session_id]).encode("utf-8", "surrogatepass")).hexdigest()
+    # Keep existing cache-key/session stamps interoperable when the route has no retention setting.
+    routing = [key, session_id]
+    if extended is not None or retention is not None:
+        routing += [extended, retention]
+    if provider_routing is not None:
+        routing.append(provider_routing)
+    if organization is not None:
+        routing.append(organization)
+    return hashlib.sha256(stable_serialize(routing).encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def request_prefixes(

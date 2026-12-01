@@ -80,7 +80,9 @@ class ReplyCompactions:
         if self._progress is not None and self._progress.has_progress():
             return False
         entry = asdict(pending)
-        del entry["summary_row_id"]  # Only the store needs to know which summary is current.
+        # Only the store needs to know which summary or checkpoint is current.
+        for field in ("summary_row_id", "checkpoint_message_id", "checkpoint_route"):
+            del entry[field]
         if pending.history_budget_tokens is None:
             del entry["history_budget_tokens"]
         entry.update(
