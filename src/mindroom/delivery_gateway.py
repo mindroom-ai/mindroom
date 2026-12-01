@@ -1091,7 +1091,7 @@ class DeliveryGateway:
             else PreparedReplyRow(response_intent=intent, result=result)
         )
 
-    async def _deliver_reply_write(
+    async def _deliver_reply_write(  # noqa: C901
         self,
         write: ReplyWrite,
         *,
