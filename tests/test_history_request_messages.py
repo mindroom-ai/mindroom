@@ -798,17 +798,27 @@ def test_a_row_without_turn_context_ends_its_input_at_its_model_s_first_answer()
     assert [message.id for message in stored_turn_input(stored).context] == [context.id]
 
 
-@pytest.mark.parametrize("case", ["compacted", "wake-folded", "uncompacted"])
+@pytest.mark.parametrize("case", ["compacted", "wake-folded", "wake-unread", "uncompacted"])
 def test_a_stopped_row_keeps_the_prefix_the_scope_summary_followed(case: str) -> None:
     summary = compaction_summary_message(_SUMMARY.text, run_local=False)
-    prompt = Message(role="user", content="multiply")
+    prompt = Message(
+        role="user",
+        content="Collect the completed job." if case == "wake-unread" else "multiply",
+        meta=MessageMeta(runtime_event="wake" if case == "wake-unread" else None),
+    )
     standing = Message(role="user", content="Standing context", is_turn_context=True)
-    stem = [standing] if case == "wake-folded" else [prompt, standing]
     if case != "uncompacted":
-        for message in stem:
-            mark_summary_follows(message)
+        mark_summary_follows(standing)
+    if case == "compacted":
+        mark_summary_follows(prompt)
+    prefix = {
+        "compacted": [prompt, standing, summary],
+        "wake-folded": [standing, summary],
+        "wake-unread": [standing, summary, prompt],
+        "uncompacted": [summary, prompt, standing],
+    }[case]
     answer = Message(role="assistant", content="Partial", meta=MessageMeta(model=ModelProvenance("m", "Synthetic")))
-    before_stop = [_system(), *stem, summary] if case != "uncompacted" else [_system(), summary, *stem]
+    before_stop = [_system(), *prefix]
     turn_input = stored_turn_input([*before_stop, answer])
     assert turn_input.standing_before_summary == (() if case == "uncompacted" else (standing,))
     snapshot = build_interrupted_replay_snapshot(
@@ -832,7 +842,9 @@ def test_a_stopped_row_keeps_the_prefix_the_scope_summary_followed(case: str) ->
     assert _shape([replace(message, from_history=False) for message in request[: len(expected)]]) == _shape(
         [replace(message, from_history=False) for message in expected],
     )
-    assert request[len(expected)].role == "assistant"
+    interruption = request[len(expected)]
+    assert interruption.role == "assistant"
+    assert "turn stopped before completion" in interruption.get_content_string()
 
 
 def test_a_run_s_turn_input_holds_its_own_fold_summary_in_place_of_the_context_the_fold_took() -> None:

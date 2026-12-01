@@ -1137,6 +1137,7 @@ async def _prepare_agent_run_context(
 ) -> _AgentRunContext:
     """Prepare one attempt of an agent response, as its ``continuation`` state asks, through metadata assembly."""
     continuation = continuation.after_wake_fold(prompt_folded=turn_recorder.prompt_folded)
+    model_name = continuation.active_model_name or ctx.active_model_name
     ctx = replace(
         ctx,
         prompt=continuation.active_prompt,
@@ -1144,7 +1145,8 @@ async def _prepare_agent_run_context(
         model_prompt=continuation.active_model_prompt,
         current_timestamp_ms=continuation.active_current_timestamp_ms,
         current_prompt_is_structured=continuation.active_current_prompt_is_structured,
-        active_model_name=continuation.active_model_name or ctx.active_model_name,
+        active_model_name=model_name,
+        reusable_build=ctx.reusable_build if model_name == ctx.active_model_name else None,
     )
     pipeline_timing = ctx.pipeline_timing
     if pipeline_timing is not None:
@@ -1153,7 +1155,7 @@ async def _prepare_agent_run_context(
     if (
         ctx.delegation_depth == 0
         and ctx.agent_mode != "minimal"
-        and (job_messages := await turn_start_job_context_messages(skip_cached=turn_recorder.handoff_folded))
+        and (job_messages := await turn_start_job_context_messages())
     ):
         ctx = replace(ctx, runtime_context_messages=(*ctx.runtime_context_messages, *job_messages))
     prepared_run = await _prepare_agent_and_prompt(

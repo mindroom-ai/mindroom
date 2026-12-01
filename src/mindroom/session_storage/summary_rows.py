@@ -277,19 +277,22 @@ def append_summary(
     return row_id
 
 
-def has_folded_wake(storage: ConversationStore, *, session_id: str, run_id: str) -> bool:
-    """Return whether a scoped fold took this run's wake, even if its replay view has no messages left."""
+def has_folded_wake(storage: ConversationStore, *, session_id: str, scope_key: str, event_ids: Collection[str]) -> bool:
+    """Return whether a scope's fold took a wake for these sources, possibly in an earlier attempt."""
+    if not event_ids:
+        return False
     names = storage.names
     with storage.transaction(write=False) as connection:
-        return (
-            connection.execute(
-                f"SELECT 1 FROM {quote_identifier(names.log_messages)} WHERE folded_by IS NOT NULL AND run_id = "  # noqa: S608
-                f"(SELECT run_id FROM {quote_identifier(names.log_runs)} WHERE session_id = ? AND run_id = ?) "
-                "AND json_extract(data, '$.provider_data.mindroom_runtime_event') = 'wake' LIMIT 1",
-                (session_id, run_id),
-            ).fetchone()
-            is not None
-        )
+        row = connection.execute(
+            f"SELECT 1 FROM {quote_identifier(names.log_summaries)} AS s "  # noqa: S608
+            f"JOIN {quote_identifier(names.log_messages)} AS m ON m.run_id = s.fold_run_id AND m.folded_by = s.id "
+            "WHERE s.session_id = ? AND s.scope_key = ? "
+            "AND json_extract(m.data, '$.provider_data.mindroom_runtime_event') = 'wake' "
+            "AND EXISTS (SELECT 1 FROM json_each(s.fold_event_ids) WHERE value IN (SELECT value FROM json_each(?))) "
+            "LIMIT 1",
+            (session_id, scope_key, json.dumps(sorted(event_ids))),
+        ).fetchone()
+    return row is not None
 
 
 def folded_tool_call_ids(storage: ConversationStore, *, session_id: str, run_id: str) -> set[str]:

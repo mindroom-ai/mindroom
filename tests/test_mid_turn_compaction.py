@@ -805,7 +805,6 @@ async def test_wake_fold_is_committed_before_interruption(
 
     assert len(summary_calls.inputs) == 1
     assert recorder.prompt_folded is scoped
-    assert recorder.handoff_folded is scoped
     if scoped:
         assert len(model.requests) == 1  # The persisted fold marks the turn before another request is sent.
         assert not recorder.interrupted_snapshot().user_message
@@ -911,7 +910,6 @@ async def test_model_switch_and_empty_retry_keep_the_wake_and_handoff_not_replay
 
     assert "Recovered reply." in result.text
     assert recorder.prompt_folded is scoped
-    assert recorder.handoff_folded is scoped
     [xml] = summary_calls.inputs
     assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT in xml
     assert handoff in xml

@@ -261,7 +261,7 @@ def recover_interrupted_turn(
     attempts: list[str] = []
     usage: list[Mapping[str, RunMetrics]] = []
     ran: dict[str, dict[str, Any] | None] = {}
-    prompt_folded = False
+    prompt_folded = has_folded_wake(store, session_id=session_id, scope_key=scope.key, event_ids=event_ids)
     # The loaded session leaves out the runs a summary covers, so the turn's attempts are read from every stored run.
     runs = store.list_runs(session_id)
     for run in runs:
@@ -275,16 +275,7 @@ def recover_interrupted_turn(
             store.save_interrupted_record(session, replace(run, status=RunStatus.error, error=_CRASH_LOOP_ERROR))
         if MATRIX_RESPONSE_EVENT_ID_METADATA_KEY not in (run.metadata or {}):
             attempts.append(run.run_id)
-            # A scoped fold can commit before the next checkpoint replaces the one that still has the wake.
-            prompt_folded = (
-                prompt_folded
-                or stored_turn_input(run.messages).prompt_folded
-                or has_folded_wake(store, session_id=session_id, run_id=run.run_id)
-                or (
-                    any(message.meta.runtime_event == "wake" for message in run.messages)
-                    and bool(folded_tool_call_ids(store, session_id=session_id, run_id=run.run_id))
-                )
-            )
+            prompt_folded = prompt_folded or stored_turn_input(run.messages).prompt_folded
             # A team run's stored member rows are the member runs its usage counts (``team_usage_runs``).
             members = [member for member in runs if member.parent_run_id == run.run_id]
             own = team_run_usage(run.metrics, (member.metrics for member in members))

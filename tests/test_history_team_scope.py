@@ -184,11 +184,9 @@ async def test_a_team_turn_prepares_its_scope_once_on_the_leader_model(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("handoff_folded", [False, True])
 async def test_the_team_turn_frames_its_requests_with_the_leader_prompt_and_every_tool_it_offers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    handoff_folded: bool,
 ) -> None:
     """Preparation frames the leader's prompt and the tools its requests offer, the delegation tool among them."""
     config, runtime_paths = _pair_config(tmp_path, teams={"pair": _PAIR})
@@ -225,9 +223,8 @@ async def test_the_team_turn_frames_its_requests_with_the_leader_prompt_and_ever
         runtime_model=turn_model(config, runtime_paths, "pair", "default"),
         response_sender_id=None,
         current_sender_id=None,
-        handoff_folded=handoff_folded,
     )
-    start_notes.assert_awaited_once_with(skip_cached=handoff_folded)
+    start_notes.assert_awaited_once_with()
     assert prepared.turn.transient == handoffs
     events = start_team(
         built.spec,

@@ -95,11 +95,14 @@ def _continued_jobs() -> list[BackgroundJob]:
     return [job for job in runtime.stopped_by_restart(key) if job.source_event_id == context.membership_turn_id]
 
 
-async def _turn_start_job_notes(*, skip_cached: bool = False) -> tuple[str, ...]:
-    """Describe the conversation's background work as the reply starts, once per reply.
+def clear_turn_start_job_notes() -> None:
+    """Drop only the current reply's cached handoffs once their scope fold commits."""
+    if (notices := _NOTICES.get()) is not None:
+        notices.start_notes = ()
 
-    A later attempt still needs the same notes unless compaction has folded them into history.
-    """
+
+async def turn_start_job_context_messages() -> tuple[Message, ...]:
+    """Return separate turn-start handoffs, kept across attempts until folded into history."""
     notices = _NOTICES.get()
     if notices is None:
         return ()
@@ -114,14 +117,8 @@ async def _turn_start_job_notes(*, skip_cached: bool = False) -> tuple[str, ...]
             notice = context.current_config.get_prompt("BACKGROUND_JOBS_CONTINUED_NOTICE")
             notes.append(_job_notice_text(continued, notice))
         notices.start_notes = tuple(notes)
-        return notices.start_notes
-    return () if skip_cached else notices.start_notes
-
-
-async def turn_start_job_context_messages(*, skip_cached: bool = False) -> tuple[Message, ...]:
-    """Return separate turn-start handoffs for background work the reply can pick up."""
     messages = []
-    for note in await _turn_start_job_notes(skip_cached=skip_cached):
+    for note in notices.start_notes:
         item = EnrichmentItem(key="background_jobs", text=note, cache_policy="volatile", persist=False)
         messages.append(
             Message(

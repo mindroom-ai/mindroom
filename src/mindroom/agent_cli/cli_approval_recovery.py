@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -24,6 +25,7 @@ from mindroom.history.interrupted_replay import (
     stored_turn_input,
 )
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
+from mindroom.history.types import owner_scope
 from mindroom.hooks import EnrichmentItem
 from mindroom.llm.events import ToolCallOrigin, ToolCompleted, ToolStarted
 from mindroom.llm.messages import EMPTY_META, MessageMeta
@@ -37,6 +39,7 @@ from mindroom.response_turn import (
     apply_exact_approval_decisions,
 )
 from mindroom.session_storage.store import write_with_session_state
+from mindroom.session_storage.summary_rows import has_folded_wake
 from mindroom.tool_system.agent_tool_calls import AgentToolCallMedia, AgentToolCallStep, execute_agent_tool_call
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
@@ -317,8 +320,16 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         if entry.tool_call_id not in known_ids:
             (completed_trace if entry.type == "tool_call_completed" else interrupted_trace).append(entry)
     turn_input = stored_turn_input(persisted.messages)
+    prompt_folded = turn_input.prompt_folded or await asyncio.to_thread(
+        has_folded_wake,
+        store,
+        session_id=continuation.session_id,
+        scope_key=owner_scope(session).key,
+        event_ids=continuation.source_event_ids,
+    )
+    prompt = "" if prompt_folded else continuation.request_body
     snapshot = build_interrupted_replay_snapshot(
-        user_message=continuation.request_body,
+        user_message=prompt,
         user_message_is_structured=False,
         partial_text=paused_answer.text,
         completed_tools=completed_trace,
@@ -340,12 +351,8 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             state=state,
         ),
     )
-    prompt_folded = turn_input.prompt_folded or not continuation.request_body
-    decision = continuation_decision_from_tools(
-        controls,
-        original_prompt="" if prompt_folded else continuation.request_body,
-        continuation_count=continuation.continuation_count,
-    )
+    count = continuation.continuation_count
+    decision = continuation_decision_from_tools(controls, original_prompt=prompt, continuation_count=count)
     # A config reload that refused a call of the command, in this recovery or before the restart as the saved run
     # records, ends the turn, as it ends a live minimal turn.
     stopped = next((call.result for call in controls if call.tool_name == CONFIG_RELOAD_CALL), None)
@@ -356,9 +363,8 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             tool_trace_collector.extend(presentation.tool_trace)
         return CompletedApprovalRun(response_text=presentation.final_text(), metadata_content={})
     switch = decision.continuation
-    follow_up_prompt = continuation.request_body
     if prompt_folded:
-        follow_up_prompt = (
+        prompt = (
             "[SYSTEM NOTICE - CLI APPROVAL RECOVERY] Continue from the compacted history and saved tool outcome above."
         )
     # Denied, outer-Bash and delegated outcomes changed the presentation without a live event.
@@ -378,9 +384,9 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             ),
         ),
         presentation=presentation,
-        prompt=follow_up_prompt if switch is None else switch.prompt,
+        prompt=prompt if switch is None else switch.prompt,
         reusable_build=build if switch is None else None,
-        initial_continuation_count=continuation.continuation_count + int(switch is not None),
+        initial_continuation_count=count + int(switch is not None),
         delegation_depth=payload.delegation_depth,
         media=MediaInputs(
             images=(

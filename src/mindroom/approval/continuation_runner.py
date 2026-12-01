@@ -322,7 +322,6 @@ class ApprovalContinuationRunner:
         entity_kind: Literal["agent", "team"],
         history_scope: HistoryScope,
         show_tool_calls: bool,
-        recorder: TurnRecorder | None = None,
         team_member_names: tuple[str, ...] = (),
         team_mode: str | None = None,
         budget_fallback_from: str | None = None,
@@ -392,7 +391,6 @@ class ApprovalContinuationRunner:
             continuation_state: Literal["waiting", "ready"] = (
                 "ready" if all(call.decision is not None for call in plan.calls) else "waiting"
             )
-            request_body = "" if recorder is not None and recorder.prompt_folded else request.response_envelope.body
             draft = ApprovalContinuation(
                 approval_id=approval_id,
                 cli_call=deepcopy(paused.cli_call),
@@ -418,7 +416,7 @@ class ApprovalContinuationRunner:
                 team_member_names=team_member_names,
                 team_member_model_names=paused.team_member_model_names,
                 team_mode=team_mode,
-                request_body=request.prompt if request.follow_up_prompt_folded else request_body,
+                request_body=request.response_envelope.body,
                 attachment_ids=tuple(request.attachment_ids or ()),
                 mentioned_agents=request.response_envelope.mentioned_agents,
                 hook_source=request.response_envelope.hook_source,
@@ -816,14 +814,12 @@ class ApprovalContinuationRunner:
         request: ResponseRequest,
         progress: TurnProgress,
         history_scope: HistoryScope,
-        recorder: TurnRecorder | None = None,
     ) -> AsyncIterator[PreparedResponseRuntime]:
         """Attach approval publication to this response's real source and placeholder."""
         async with self._cli_approval_handler_scope(
             request=request,
             progress=progress,
             history_scope=history_scope,
-            recorder=recorder,
             target=runtime.tool_context.target,
             execution_identity=runtime.tool_context.execution_identity,
             show_tool_calls=runtime.show_tool_calls,
@@ -845,7 +841,6 @@ class ApprovalContinuationRunner:
         settle_terminal: bool,
         budget_fallback_from: str | None,
         routing_metadata: dict[str, object] | None,
-        recorder: TurnRecorder | None = None,
     ) -> AbstractAsyncContextManager[Callable[[PausedAttempt], Awaitable[tuple[RunRequirement, ...]]]]:
         """Bind this request's approval publication and authorization to its CLI wait scope."""
         return self._cli_approval_waits.scope(
@@ -862,7 +857,6 @@ class ApprovalContinuationRunner:
                 routing_metadata=routing_metadata,
                 history_scope=history_scope,
                 show_tool_calls=show_tool_calls,
-                recorder=recorder,
             ),
             authorize=lambda: self.locked.request_remains_authorized(request),
             settle_terminal=settle_terminal,
@@ -902,7 +896,6 @@ class ApprovalContinuationRunner:
             settle_terminal=False,
             budget_fallback_from=claimed.budget_fallback_from,
             routing_metadata=claimed.routing_metadata,
-            recorder=recorder,
         ) as handler:
             outcome, current = await deliver(cli_approval_handler=handler)
             progress.ending = outcome.ending

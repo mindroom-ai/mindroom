@@ -45,7 +45,6 @@ class TurnRecorder:
     # The input around the prompt that an interrupted turn's run stores, which its record keeps.
     turn_input: TurnInput = NO_TURN_INPUT
     prompt_folded: bool = False
-    handoff_folded: bool = False
 
     telemetry: TurnTelemetry | None = field(default=None, repr=False)
 
@@ -55,17 +54,10 @@ class TurnRecorder:
         self.user_message_is_structured = user_message_is_structured
         self.run_metadata = dict(run_metadata)
 
-    def record_folded_tool_calls(
-        self,
-        tool_call_ids: Iterable[str],
-        *,
-        prompt_folded: bool = False,
-        handoff_folded: bool = False,
-    ) -> None:
-        """Remember which calls and runtime messages compaction already summarized."""
+    def record_folded_tool_calls(self, tool_call_ids: Iterable[str], *, prompt_folded: bool = False) -> None:
+        """Remember which calls and whether the wake prompt were already summarized."""
         self.folded_tool_call_ids.update(tool_call_ids)
         self.prompt_folded |= prompt_folded
-        self.handoff_folded |= handoff_folded
 
     def record_completed(
         self,

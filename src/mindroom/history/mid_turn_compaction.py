@@ -124,6 +124,7 @@ class _MidTurnCompaction:
     turn_recorder: TurnRecorder | None
     allow_tool_output_pruning: bool
     pruned_tool_output_version: int
+    on_handoff_folded: Callable[[], None] | None = None
     # Set when compaction failed or cannot bring the request under the limit; this run is not compacted again. An
     # approval resume builds a new hook, so it may try once more.
     stopped: bool = False
@@ -185,6 +186,7 @@ def mid_turn_compaction_hook(
     inputs: HistoryPreparationInputs | None = None,
     allow_tool_output_pruning: bool = True,
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION,
+    on_handoff_folded: Callable[[], None] | None = None,
 ) -> BeforeRequestHook:
     """Return the pre-request hook that compacts one run's long turn before a request that would exceed its window.
 
@@ -221,6 +223,7 @@ def mid_turn_compaction_hook(
         turn_recorder=turn_recorder,
         allow_tool_output_pruning=allow_tool_output_pruning,
         pruned_tool_output_version=pruned_tool_output_version,
+        on_handoff_folded=on_handoff_folded,
     )
 
     async def hook(state: LoopState) -> RequestDecision:
@@ -649,11 +652,9 @@ async def _compact_scope(
         summary_message, rewritten, to_mark = prepared
         committed_summary.append(summary_message)
         if compaction.turn_recorder is not None:
-            compaction.turn_recorder.record_folded_tool_calls(
-                folded_calls,
-                prompt_folded=layout.prompt_folded,
-                handoff_folded=layout.handoff_folded,
-            )
+            compaction.turn_recorder.record_folded_tool_calls(folded_calls, prompt_folded=layout.prompt_folded)
+        if layout.handoff_folded and compaction.on_handoff_folded is not None:
+            compaction.on_handoff_folded()
         _apply_rewrite(messages, rewritten, to_mark, layout, record)
 
     plan = inputs.execution_plan

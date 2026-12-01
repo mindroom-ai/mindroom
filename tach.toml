@@ -1604,6 +1604,7 @@ depends_on = [
     "mindroom.helper_usage",
     "mindroom.history.types",
     "mindroom.session_storage.agent_storage",
+    "mindroom.session_storage.summary_rows",
     "mindroom.agents",
     "mindroom.ai",
     "mindroom.ai_run_metadata",
@@ -5051,6 +5052,8 @@ depends_on = [
     "mindroom.session_storage.store",
 ]
 visibility = [
+    "mindroom.agent_cli.cli_approval_recovery",
+    "mindroom.approval.execution",
     "mindroom.history.storage",
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.run_checkpoint",
@@ -14204,6 +14207,8 @@ depends_on = [
     "mindroom.agent_loop.build",
     "mindroom.llm",
     "mindroom.session_storage.store",
+    "mindroom.session_storage.summary_rows",
+    "mindroom.history.types",
     "mindroom.media_inputs",
     "mindroom.history.tool_output_lookup",
 ]

@@ -324,6 +324,8 @@ def _build_interrupted_replay_run(
     content = _render_interrupted_replay_content(snapshot)
     turn_input = snapshot.turn_input
     messages = list(turn_input.context)
+    if not turn_input.scope_summary_follows:
+        messages.extend(turn_input.standing_before_summary)
     if turn_input.summary_before_prompt:
         messages.extend(turn_input.summary)
     if snapshot.user_message and not turn_input.prompt_folded:
@@ -347,7 +349,8 @@ def _build_interrupted_replay_run(
         if turn_input.scope_summary_follows:
             mark_summary_follows(prompt)
         messages.append(prompt)
-    messages.extend(turn_input.standing_before_summary)
+    if turn_input.scope_summary_follows:
+        messages.extend(turn_input.standing_before_summary)
     if not turn_input.summary_before_prompt:
         messages.extend(turn_input.summary)
     messages.append(Message(role="assistant", content=content))

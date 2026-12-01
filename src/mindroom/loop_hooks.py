@@ -47,7 +47,7 @@ from mindroom.participation_hook import participation_hook
 from mindroom.skill_learning.capture import capture_final_request
 from mindroom.tool_jobs.consumption import acknowledge_saved_run
 from mindroom.tool_jobs.execution import agent_tool_middleware, job_definitions_hook
-from mindroom.tool_jobs.notices import job_notice_hook
+from mindroom.tool_jobs.notices import clear_turn_start_job_notes, job_notice_hook
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -261,6 +261,7 @@ def _loop_hooks(
             inputs=turn.history_inputs,
             allow_tool_output_pruning=turn.allow_tool_output_pruning,
             pruned_tool_output_version=turn.pruned_tool_output_version,
+            on_handoff_folded=clear_turn_start_job_notes,
         ),
     )
     checkpoint = checkpoint_hooks(turn.storage, on_saved=acknowledge_saved_run) if turn.checkpoints else None

@@ -57,6 +57,7 @@ from mindroom.response_turn import (
 from mindroom.run_storage import TerminalRecord, scope_run_storage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.lanes import run_session_storage_operation
+from mindroom.session_storage.summary_rows import has_folded_wake
 from mindroom.tool_jobs.consumption import finalize_consumption, set_consumption_storage
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
@@ -311,8 +312,16 @@ async def _continue_persisted_agent(
     )
     persisted_input = stored_turn_input(persisted.messages)
     response_input = stored_turn_input(response.messages)
-    prompt_folded = turn_recorder is not None and turn_recorder.prompt_folded
-    prompt_folded |= persisted_input.prompt_folded or response_input.prompt_folded
+    prompt_folded = persisted_input.prompt_folded or response_input.prompt_folded
+    prompt_folded |= bool(turn_recorder and turn_recorder.prompt_folded)
+    if not prompt_folded and (store := storage.store) is not None and (scope := storage.scope) is not None:
+        prompt_folded = await asyncio.to_thread(
+            has_folded_wake,
+            store,
+            session_id=continuation.session_id,
+            scope_key=scope.key,
+            event_ids=continuation.source_event_ids,
+        )
     if prompt_folded and turn_recorder is not None:
         turn_recorder.prompt_folded = True
     prompt = "" if prompt_folded else continuation.request_body
