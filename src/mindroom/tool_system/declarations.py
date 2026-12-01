@@ -173,6 +173,7 @@ class ToolMetadata:
     ``requires_primary_runtime`` prevents worker routing even when an authored
     ``worker_tools`` override selects the tool. It is independent from the
     overridable ``default_execution_target``.
+    ``requires_native_run`` limits calls to native agent-run dispatch.
     """
 
     name: str
@@ -190,6 +191,7 @@ class ToolMetadata:
     executes_code: bool = False
     requires_room_context: bool = False
     requires_conversation: bool = False
+    requires_native_run: bool = False
     icon: str | None = None
     icon_color: str | None = None
     config_fields: list[ConfigField] | None = None
@@ -220,8 +222,8 @@ class ToolMetadata:
 
     @property
     def mcp_available(self) -> bool:
-        """Whether MCP gateway calls, which run without a Matrix room or an agent conversation, can use the tool."""
-        return not (self.requires_room_context or self.requires_conversation)
+        """Whether the MCP gateway can use the tool without a room, conversation, or native run."""
+        return not (self.requires_room_context or self.requires_conversation or self.requires_native_run)
 
 
 def unconfined_by_file_access(metadata: ToolMetadata, file_access: str) -> bool:

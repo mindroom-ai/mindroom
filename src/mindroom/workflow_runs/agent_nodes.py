@@ -531,9 +531,10 @@ async def await_child(  # noqa: C901
     """Wait for the job of *node* to end; return its outcome, usage, and claim.
 
     The wait is on the saved job ID and starts nothing. *on_waiting* is told when the job starts to wait for a
-    person's approval, and with None when it works again; that time is not the turn's. After the handle's working
-    time runs out the job is cancelled, and the wait goes on until it has ended. Without *on_waiting* nothing is
-    waited for: a job whose outcome is not this reader's to take now raises `ScriptRuntimeUnavailableError`.
+    person's decision or changes what it waits for, and with None when it works again; waiting time is not the turn's.
+    After the handle's working time runs out the job is cancelled, and the wait goes on until it has ended.
+    Without *on_waiting* nothing is waited for: a job whose outcome is not this reader's to take now raises
+    `ScriptRuntimeUnavailableError`.
     """
     assert node.handle is not None
     jobs, job_id = runtime.jobs, node.handle.ref
@@ -551,14 +552,21 @@ async def await_child(  # noqa: C901
         return ("interrupted", _INTERRUPTED), [], None
     # What the turn has left of its working time, as the node's handle says: an earlier wait may have used some.
     handle, loop, timed_out, claim = node.handle, asyncio.get_running_loop(), False, None
-    # Whether the node shows the wait for a person that an earlier wait saw begin, which this one must see end.
-    waiting = node.state is WorkflowNodeState.WAITING
-    left = handle.work_left if waiting or handle.work_until is None else handle.work_until - time.time()
+    # The reason an earlier waiter showed, which this one must see change or end.
+    waiting_reason = (node.waiting_on or "approval") if node.state is WorkflowNodeState.WAITING else None
+    left = handle.work_left
+    if waiting_reason is None and handle.work_until is not None:
+        left = handle.work_until - time.time()
     while True:
         since = loop.time()
+        waiting = waiting_reason is not None
         try:
             waited = (
-                await wait(approval_timeout=None if waiting else 0, work_timeout=0 if waiting else left)
+                await wait(
+                    approval_timeout=None if waiting else 0,
+                    work_timeout=0 if waiting else left,
+                    while_waiting_on=waiting_reason,
+                )
                 if on_waiting is not None
                 else await wait(timeout=0)
             )
@@ -575,16 +583,20 @@ async def await_child(  # noqa: C901
             break
         if on_waiting is None:
             raise ScriptRuntimeUnavailableError(_NOT_READABLE_YET)
-        if (job.status == "awaiting_approval") != waiting:
-            waiting = not waiting
-            reason = ("user" if job.adapter.get("wait") == "user" else "approval") if waiting else None
+        reason = (
+            jobs.waiting_on(job_id) or ("user" if job.adapter.get("wait") == "user" else "approval")
+            if job.status == "awaiting_approval"
+            else None
+        )
+        if reason != waiting_reason:
+            waiting_reason = reason
             await on_waiting(reason, left)
-        elif left is not None and left <= 0 and job.status not in TERMINAL_STATUSES:
+        elif not waiting and left is not None and left <= 0 and job.status not in TERMINAL_STATUSES:
             # Asked once; the job's end then says what the turn had done.
             timed_out, left = True, None
             await jobs.request_cancel(job_id)
         else:
-            # The job cannot be read while its requester's access resolves.
+            # The job cannot be read yet, or its live wait is not established at startup.
             await asyncio.sleep(RECHECK_SECONDS)
     outcome, usage, claim = await _read_claimed_job(job, claim, runtime, run, node)
     if timed_out and outcome[0] == "cancelled":

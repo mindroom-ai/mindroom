@@ -30,6 +30,7 @@ from mindroom.llm.request_context import REQUEST_ATTRIBUTION_FIELDS, current_llm
 from mindroom.llm.usage import ProviderCall
 from mindroom.logging_config import get_logger
 from mindroom.model_usage import metrics_context_tokens
+from mindroom.providers.extra_kwargs import strip_sensitive_tool_maps
 from mindroom.providers.names import ROUTE_PROVIDERS, is_openrouter_gemini_model
 from mindroom.redaction import redact_sensitive_data
 from mindroom.tool_system.context_bound_streams import closing_async_stream
@@ -194,7 +195,7 @@ def _write_request_record(
     Serializing the whole conversation and tool schemas takes long enough to stall the event loop, so the record is
     built in the writer thread; the adapter sends the body only after the write, so nothing edits it meanwhile.
     """
-    safe_body = json_safe(body)
+    safe_body = json_safe(strip_sensitive_tool_maps(body))
     wrapped_positions = (
         _unwrap_tool_results_for_redaction(safe_body) if _is_openrouter_gemini_request(provider, body, model_id) else []
     )

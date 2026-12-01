@@ -17,7 +17,7 @@ from mindroom.llm.errors import WarmCacheUnavailableError
 from mindroom.llm.messages import Message
 from mindroom.llm.prompt_cache import prompt_activity_window
 from mindroom.llm.provider import ModelRequest, answering_identity
-from mindroom.llm.request_identity import cache_routing_digest, message_digest
+from mindroom.llm.request_identity import is_v2_stamp, message_digest
 from mindroom.native_compaction import checkpoint_items
 
 if TYPE_CHECKING:
@@ -303,7 +303,7 @@ def pin_warm_dispatch(
     request: ModelRequest,
     clock: Callable[[], float],
 ) -> tuple[ModelRequest | None, str | None]:
-    """Recheck the proven cache's lifetime at the wire boundary and refuse gateway model lists."""
+    """Recheck the proven cache's lifetime and routing at send time; refuse gateway model lists."""
     model = fork.sizer.model
     answer = next(message for message in reversed(fork.request.messages) if message.role == "assistant")
     if answer.meta.fallback_model is not None or answering_identity(answer, model.identity) != model.identity:
@@ -327,6 +327,9 @@ def pin_warm_dispatch(
             raise WarmCacheUnavailableError(reason)
         if not latest <= clock() < expires:
             reason = "cache_cold"
+            raise WarmCacheUnavailableError(reason)
+        if answer.meta.cache_routing != model.cache_route_key:
+            reason = "routing_key_mismatch"
             raise WarmCacheUnavailableError(reason)
         # OpenRouter can select a different model independently of MindRoom's fallback chain.
         model_id = model.identity.id
@@ -353,11 +356,8 @@ def _cache_skip_reason(fork: SummaryFork, reason: PromptCacheReason) -> str:
     if reason == "routing_mismatch":
         return "routing_key_mismatch"
     if reason == "prefix_unverified":
-        # A legacy answer without a routing stamp cannot prove warmth on a keyed route.
         newest = next(message for message in reversed(fork.request.messages) if message.role == "assistant")
-        if newest.meta.request_identity is not None and newest.meta.cache_routing != cache_routing_digest(
-            fork.sizer.model.model_params,
-        ):
+        if is_v2_stamp(newest.meta.request_identity) and newest.meta.cache_routing != fork.sizer.model.cache_route_key:
             return "routing_key_mismatch"
     if reason in {"prefix_mismatch", "prefix_unverified", "route_mismatch"}:
         return "prefix_not_anchored"

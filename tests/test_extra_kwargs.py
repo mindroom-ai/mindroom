@@ -170,6 +170,20 @@ def test_model_params_record_no_credential_of_any_route_family(
     assert params.items() >= request_settings.items()
 
 
+def test_gemini_model_params_strip_mcp_credentials_from_http_body_overrides() -> None:
+    """Camel-case HTTP options and raw REST tools are still safe to record as model params."""
+    credentials = {"headers": {"X-Subscription": "secret-val"}, "authorization": "secret-token"}
+    transport = {"url": "https://mcp.test"}
+    server = {"name": "srv", "streamableHttpTransport": transport}
+    authorized = {**server, **credentials, "streamableHttpTransport": {**transport, **credentials}}
+    config = {"httpOptions": {"extraBody": {"tools": [{"mcpServers": [authorized]}]}}}
+
+    params = settings_params(GeminiSettings(generation_config=config))
+
+    assert params["generation_config"] == {"httpOptions": {"extraBody": {"tools": [{"mcpServers": [server]}]}}}
+    assert config["httpOptions"]["extraBody"]["tools"][0]["mcpServers"][0]["headers"] == credentials["headers"]
+
+
 @pytest.mark.asyncio
 async def test_model_params_mask_credentials_nested_in_request_params_and_extra_body(
     tmp_path: Path,
@@ -204,7 +218,7 @@ async def test_model_params_mask_credentials_nested_in_request_params_and_extra_
     assert json.loads(request.content)["api_key"] == "nested-body-secret"
     assert provider.model_params == {
         "temperature": 0.2,
-        "request_params": {"extra_headers": {"Authorization": REDACTED, "X-Title": "MindRoom"}, **_REQUEST_PARAMS},
+        "request_params": _REQUEST_PARAMS,
         "extra_body": {"api_key": REDACTED, "transforms": ["middle-out"]},
         "strict_output": True,
         "cache_system_prompt": True,
@@ -234,6 +248,7 @@ def _prepared(
     cache: bool = True,
     extended: bool = False,
     route: ClaudeRouteKind = "anthropic",
+    automatic_breakpoint: bool = False,
 ) -> dict[str, Any]:
     return prepare_request_body(
         body,
@@ -243,6 +258,7 @@ def _prepared(
         tool_choice=None,
         extended_cache_time=extended,
         cache_system_prompt=cache,
+        automatic_breakpoint=automatic_breakpoint,
     )
 
 
@@ -284,6 +300,10 @@ def test_the_ladder_marks_the_newest_tool_result_a_prior_boundary_and_the_last_t
     assert prepared["messages"][0]["content"][-1]["cache_control"] == _ONE_HOUR
     assert prepared["tools"][-1]["cache_control"] == _ONE_HOUR
     assert _marker_count(prepared) == MAX_CACHE_MARKERS
+
+    automatic = _prepared({**body, "cache_control": _ONE_HOUR}, extended=True, automatic_breakpoint=True)
+    assert _marker_count(automatic) == MAX_CACHE_MARKERS - 1
+    assert automatic["cache_control"] == _ONE_HOUR
 
 
 @pytest.mark.asyncio

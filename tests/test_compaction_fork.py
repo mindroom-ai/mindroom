@@ -58,6 +58,7 @@ from mindroom.llm.errors import (
     ModelSafeguardRefusal,
     ProviderError,
     ProviderUnavailable,
+    WarmCacheUnavailableError,
 )
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import Image
@@ -80,7 +81,6 @@ from mindroom.llm.provider import (
     UsageReported,
     complete,
 )
-from mindroom.llm.request_identity import cache_routing_digest
 from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
@@ -565,11 +565,19 @@ def test_prepare_fork_request_gates() -> None:
     assert _gate(alice_fork)[1] is None
     bob_against_alice = replace(alice_fork, sizer=RequestSizer(bob_routed, "openai"))
     unbound_against_alice = replace(alice_fork, sizer=RequestSizer(ScriptedModel([]), "openai"))
-    legacy_answer = replace(
+    missing_route = replace(
         alice_fork.request.messages[-1],
         meta=replace(alice_fork.request.messages[-1].meta, cache_routing=None),
     )
-    routed_against_legacy = replace(
+    routed_without_stamp = replace(
+        alice_fork,
+        request=replace(alice_fork.request, messages=(*alice_fork.request.messages[:-1], missing_route)),
+    )
+    legacy_answer = replace(
+        missing_route,
+        meta=replace(missing_route.meta, request_identity="a" * 64, cache_routing="b" * 64),
+    )
+    legacy_fork = replace(
         alice_fork,
         request=replace(alice_fork.request, messages=(*alice_fork.request.messages[:-1], legacy_answer)),
     )
@@ -586,7 +594,8 @@ def test_prepare_fork_request_gates() -> None:
         (replace(fork, request=replace(fork.request, messages=older_msgs)), "prefix_not_anchored"),
         (bob_against_alice, "routing_key_mismatch"),
         (unbound_against_alice, "routing_key_mismatch"),
-        (routed_against_legacy, "routing_key_mismatch"),
+        (routed_without_stamp, "routing_key_mismatch"),
+        (legacy_fork, "prefix_not_anchored"),
         (_warm_fork(reported=95_000, window=100_000)[1], "exceeds_context_window"),
     ]:
         assert _gate(bad_fork) == (None, expected)
@@ -602,6 +611,25 @@ def test_prepare_fork_request_gates() -> None:
     _, ext_fork = _warm_fork(ext_model)
     assert _gate(ext_fork, now=_TS + 3299.0)[1] is None
     assert _gate(ext_fork, now=_TS + 3300.0) == (None, "cache_cold")
+
+
+@pytest.mark.asyncio
+async def test_warm_only_fork_rechecks_routing_at_send() -> None:
+    model, fork = _warm_fork()
+    request, reason = prepare_fork_request(
+        fork,
+        summary_prompt="Summarize",
+        summary_model_identity=model.identity,
+        now=_TS + 50,
+        clock=lambda: _TS + 50,
+        fork_only=True,
+    )
+    assert request is not None
+    assert reason is None
+    model.model_params = {"prompt_cache_key": "changed after the fork was prepared"}
+
+    with pytest.raises(WarmCacheUnavailableError, match="routing_key_mismatch"):
+        await request.on_send({"model": model.identity.id})
 
 
 def test_summary_fork_can_reuse_warm_cache_even_with_aggregate_usage() -> None:
@@ -929,7 +957,7 @@ async def test_wire_openrouter_claude_prompt_hold_fork_is_read_only(tmp_path: Pa
     m2 = (_msg("system", "System v2."), u1, t1.message, u2)
     t2 = await complete(model, ModelRequest(messages=m2, tools=(_TOOL,), prompt_hold=hold_path))
     # The model loop, not the wire adapter, stamps cache routing on the completed answer.
-    t2.message.meta = replace(t2.message.meta, cache_routing=cache_routing_digest(model.model_params))
+    t2.message.meta = replace(t2.message.meta, cache_routing=model.cache_route_key)
     assert hold_path.exists()
     os.utime(hold_path, (time.time() - 10.0, time.time() - 10.0))
     before = (hold_path.read_bytes(), hold_path.stat().st_mtime_ns)
@@ -1001,7 +1029,7 @@ async def test_wire_codex_fork_preserves_prompt_cache_key_and_session_id(
     live = ModelRequest(messages=(*_SYS, _msg("user", "Explain caching.")))
     turn = await complete(active, live)
     stamp_request_identity(turn.message, active, live)
-    assert turn.message.meta.cache_routing == cache_routing_digest(active.model_params)
+    assert turn.message.meta.cache_routing == active.cache_route_key
 
     if cache_reload is not None:
         overrides = {"prompt_cache_key": "reloaded-key"}
@@ -1010,7 +1038,7 @@ async def test_wire_codex_fork_preserves_prompt_cache_key_and_session_id(
             update={"extra_kwargs": {**(model_cfg.extra_kwargs or {}), "request_params": params}},
         )
         reloaded = make_codex(exec_id, respond, config)
-        assert cache_routing_digest(active.model_params) != cache_routing_digest(reloaded.model_params)
+        assert active.cache_route_key != reloaded.cache_route_key
         live_prefix = replace(live, messages=(*live.messages, turn.message))
         runs = [_completed_run("r1", messages=[live.messages[1], turn.message])]
         queued = SummaryFork(RequestSizer(reloaded, "codex"), live_prefix, 200_000, 8_192, False)
@@ -1263,7 +1291,8 @@ async def test_pre_reply_auto_compaction_skips_fork_for_different_requester_rout
         system_messages=_SYS,
         toolkits=(AdaptedToolkit(name="search_kit", functions=(search_tool,), instructions=None),),
     )
-    turn = TurnMessages(prompt=_msg("user", "Alice prompt"))
+    # Bob cannot reuse Alice's usage anchor, so the replay estimate must itself reach the threshold.
+    turn = TurnMessages(prompt=_msg("user", "Alice prompt " * 4_000))
     req = build_request(summary=None, history=[], turn=turn, media=MediaInputs())
     events = run_agent(
         alice_spec,
@@ -1276,7 +1305,7 @@ async def test_pre_reply_auto_compaction_skips_fork_for_different_requester_rout
     assert isinstance(finished, RunFinished)
     assert isinstance(finished.record, RunRecord)
     alice_answer = finished.record.messages[-1]
-    assert alice_answer.meta.cache_routing == cache_routing_digest(alice_model.model_params)
+    assert alice_answer.meta.cache_routing == alice_model.cache_route_key
 
     stored_run = _completed_run("r-alice", messages=[turn.prompt, alice_answer])
     xml_calls = SummaryCalls(summary="xml-for-bob-pre-reply")

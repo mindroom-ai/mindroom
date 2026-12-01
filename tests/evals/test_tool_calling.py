@@ -32,6 +32,7 @@ from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.pipeline.fallback import fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
+from tests.fakes.request_sizing import PlainRequestSizing
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
@@ -61,7 +62,7 @@ def _sched(**kw: object) -> dict[str, Any]:
 
 
 @dataclass
-class _ScriptedProvider:
+class _ScriptedProvider(PlainRequestSizing):
     """Deterministic scripted ``ModelProvider`` for end-to-end agent-loop tests."""
 
     turns: Sequence[_Step]
@@ -70,29 +71,24 @@ class _ScriptedProvider:
     capabilities: Capabilities = field(default_factory=Capabilities)
     requests: list[ModelRequest] = field(default_factory=list)
     _idx: int = 0
+    identity: ModelIdentity = field(init=False)
+    token_counter: TokenCounter = field(init=False)
 
-    @property
-    def identity(self) -> ModelIdentity:
-        return ModelIdentity(id=self.model_id, provider=self.provider_name)
+    def __post_init__(self) -> None:
+        self.identity = ModelIdentity(id=self.model_id, provider=self.provider_name)
+        self.token_counter = TokenCounter(estimate=lambda text: max(1, len(text) // 4), pdf_page_tokens=None)
 
     @property
     def native_history_route(self) -> None:
         return None
 
     @property
-    def token_counter(self) -> TokenCounter:
-        return TokenCounter(estimate=lambda text: max(1, len(text) // 4), pdf_page_tokens=None)
-
-    @property
     def model_params(self) -> dict[str, Any]:
         return {}
 
-    def request_tokens(self, _request: ModelRequest, *, start: int = 0) -> int:
-        del start
+    def request_tokens(self, request: ModelRequest, *, start: int = 0) -> int:
+        del request, start
         return 100
-
-    def context_key(self, _request: ModelRequest) -> str:
-        return "scripted"
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         self.requests.append(request)

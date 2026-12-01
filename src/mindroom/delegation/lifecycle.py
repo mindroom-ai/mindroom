@@ -205,6 +205,12 @@ def child_tool_runtime_context(
     assert observation is not None, "A child's tool context is built inside the child's run"
     # A model switch can rebuild the context without starting a new child turn.
     previous = observation.tool_context
+    # A workflow self-copy keeps its caller's grant, but cannot regain team access once delegated.
+    is_workflow_self_copy = (
+        not context.is_delegated_child
+        and delegation_grant(child) == "workflow"
+        and child.child_agent_name == child.caller_agent_name
+    )
     observation.tool_context = replace(
         context,
         agent_name=child.child_agent_name,
@@ -214,6 +220,7 @@ def child_tool_runtime_context(
         persona=child.persona,
         turn_id=observation.turn_id,
         parent_turn_id=context.turn_id,
+        _delegated_child=not is_workflow_self_copy,
         tool_calls_shown=False,
         runtime_attachment_ids=(
             previous.runtime_attachment_ids
@@ -771,18 +778,6 @@ def workflow_runs_agent(caller_name: str, agent_name: str, config: Config, joine
 
 class DelegationPendingError(Exception):
     """Whether a workflow run may run an agent cannot be told yet: the question is to be asked again."""
-
-
-def accessed_entities(config: Config, recipient: str, actor: str) -> set[str]:
-    """Return the entities the requester must still reach: a configured team's access grants its exact members.
-
-    *recipient* is the bot that answers, and *actor* the agent that acts through it. An ordinary agent's bot is
-    no grant for another agent, so both are asked for.
-    """
-    team = config.teams.get(recipient)
-    if team is not None and actor in team.agents:
-        return {recipient}
-    return {recipient, actor}
 
 
 def bot_in_room(bot: AgentBot | None, room_id: str | None) -> bool | None:

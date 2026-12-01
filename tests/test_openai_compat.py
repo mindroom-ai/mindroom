@@ -351,6 +351,39 @@ def _offered_function_names(build: AgentBuild) -> set[str]:
     return {function.name for toolkit in build.spec.toolkits for function in toolkit.functions}
 
 
+@pytest.mark.parametrize("defer", [False, True], ids=["eager", "deferred"])
+def test_openai_compatible_native_request_does_not_offer_code_mode(
+    test_config: Config,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    defer: bool,
+) -> None:
+    """A detached OpenAI-compatible turn offers normal tools, not Code Mode."""
+    test_config.agents["code"].tools = [
+        ToolConfigEntry(name="calculator"),
+        ToolConfigEntry(name="code_mode", defer=defer),
+    ]
+    runtime_paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        process_env={"OPENAI_COMPAT_ALLOW_UNAUTHENTICATED": "true"},
+    )
+    model = ScriptedModel([answer("Done")])
+    install_model_providers(monkeypatch, {"default": model})
+    with _openai_client(test_config, runtime_paths) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={"model": "code", "messages": [{"role": "user", "content": "Hi"}]},
+        )
+
+    assert response.status_code == 200
+    (request,) = model.requests
+    names = {tool.name for tool in request.tools}
+    assert "calculate" in names
+    assert "code_mode" not in names
+    assert "code_mode" not in request.deferred_tools.names
+
+
 def test_openai_compatible_agent_hides_approval_gated_tools(
     test_config: Config,
     tmp_path: Path,

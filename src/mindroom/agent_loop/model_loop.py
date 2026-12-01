@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from itertools import chain
 from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_loop.tools import (
@@ -51,16 +52,16 @@ from mindroom.llm.provider import (
     UsageReported,
     answering_identity,
 )
-from mindroom.llm.request_identity import cache_routing_digest, request_prefixes
+from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RunRecord, RunRequirement, joined_texts
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 
     from mindroom.agent_loop.spec import RunContext
-    from mindroom.agent_loop.tools import PreparedTools, ToolBatch
+    from mindroom.agent_loop.tools import NestedToolHost, PreparedTools, ToolBatch
     from mindroom.llm.provider import ModelIdentity, ModelProvider, StopReason, ToolSpec
     from mindroom.llm.runs import AnyRunRecord, ToolExecution
     from mindroom.llm.usage import MessageMetrics, RunMetrics
@@ -194,7 +195,6 @@ class _Progress:
     """What one loop accumulates across its iterations."""
 
     text_parts: list[str] = field(default_factory=list)
-    calls_so_far: int = 0
     last_request: ModelRequest | None = None
     paused: bool = False
     stopped: bool = False
@@ -211,6 +211,7 @@ async def run_model_loop(  # noqa: C901
     max_tool_calls_per_turn: int | None,
     request_template: ModelRequest,
     resumed: Sequence[RunRequirement] | None = None,
+    nested_host: NestedToolHost | None = None,
 ) -> AsyncIterator[LoopEvent]:
     """Request, run the requested tools, and repeat until the run completes or pauses; ``LoopEnded`` comes last.
 
@@ -246,11 +247,9 @@ async def run_model_loop(  # noqa: C901
         ),
     )
     max_requests = None if max_tool_calls_per_turn is None else max_tool_calls_per_turn + _EXTRA_MODEL_REQUESTS
-    # A resume continues its run, so the calls that run already made count toward its limit; the refusals that never
-    # counted stay out.
-    progress = _Progress(calls_so_far=len(record.tools or ()) - record.uncounted_tool_calls)
+    progress = _Progress()
     if resumed is not None:
-        async for event in _answer_resumed(resumed, state, progress, hooks):
+        async for event in _answer_resumed(resumed, state, progress, hooks, nested_host):
             yield event
     while not (progress.stopped or progress.paused):
         if not await _before_request(hooks, state, max_requests=max_requests):
@@ -295,7 +294,7 @@ async def run_model_loop(  # noqa: C901
             if not any(hook(state, can_request) for hook in hooks.continue_after_text):
                 break
             continue
-        batch_events = _run_tool_batch(message, turn.stop_reason, state, progress, hooks, max_tool_calls_per_turn)
+        batch_events = _run_tool_batch(turn, state, progress, hooks, max_tool_calls_per_turn, nested_host)
         # A batch yields while some of its calls still run, so a consumer that closes the run closes the batch too,
         # which stops those calls before the run stores its record.
         async with closing_async_stream(batch_events):
@@ -423,12 +422,12 @@ def _accept_turn(
 
 
 async def _run_tool_batch(
-    message: Message,
-    stop_reason: StopReason | None,
+    turn: TurnCompleted,
     state: LoopState,
     progress: _Progress,
     hooks: LoopHooks,
     max_tool_calls_per_turn: int | None,
+    nested_host: NestedToolHost | None,
 ) -> AsyncIterator[ToolStarted | ToolProgress | ToolCompleted | TextDelta]:
     """Answer one assistant message's tool calls with what ``answer_tool_calls`` gives, else plan and run them.
 
@@ -437,8 +436,10 @@ async def _run_tool_batch(
     runs announces its completion as it finishes, so a stop that cuts the batch short finds each finished call
     finished.
     """
+    message = turn.message
     assert message.tool_calls
-    answers = None if hooks.answer_tool_calls is None else hooks.answer_tool_calls(state.messages, stop_reason)
+    record = state.record
+    answers = hooks.answer_tool_calls(state.messages, turn.stop_reason) if hooks.answer_tool_calls else None
     if answers is not None:
         batch = answered_tool_batch(answers)
     else:
@@ -447,12 +448,12 @@ async def _run_tool_batch(
         batch = plan_tool_batch(
             message.tool_calls,
             state.offered.functions,
-            calls_so_far=progress.calls_so_far,
+            calls_so_far=record.counted_tool_calls,
             max_tool_calls_per_turn=max_tool_calls_per_turn,
-            entity=_entity(state.record),
-            failing_tools=state.record.failing_tools,
+            entity=_entity(record),
+            failing_tools=record.failing_tools,
         )
-    _record_batch(state.record, batch)
+    _record_batch(record, batch)
     _notify_usage_updated(hooks, state)
     if hooks.before_dispatch is not None:
         await hooks.before_dispatch(state, batch.planned)
@@ -472,11 +473,9 @@ async def _run_tool_batch(
             executed.append(result)
             yield ToolCompleted(call.execution.call)
     # The calls that ran tell whether their tools work, in call order whatever order they finished in.
-    count_tool_failures(state.record.failing_tools, (call.execution for call in batch.planned))
-    count_tool_refusals(state.record.failing_tools, batch)
-    progress.calls_so_far += len(executed) + sum(isinstance(call, RefusedCall) and call.counts for call in batch.calls)
+    _count_batch_failures(record, (call.execution for call in batch.planned), nested_host, batch.refused_for_failures)
     # A call of this batch paused, or a tool left a decision on the record (a delegation whose member paused).
-    progress.paused = batch.paused or _waits_for_decision(state.record)
+    progress.paused = batch.paused or _waits_for_decision(record)
     async for event in _settle_batch(batch.answers(executed), state, progress, hooks.after_tool_batch):
         yield event
 
@@ -504,6 +503,7 @@ async def _answer_resumed(
     state: LoopState,
     progress: _Progress,
     hooks: LoopHooks,
+    nested_host: NestedToolHost | None,
 ) -> AsyncIterator[ToolStarted | ToolProgress | ToolCompleted | TextDelta]:
     """Answer the requirements a resume decided, in order, as the rest of the batch the run paused in.
 
@@ -554,10 +554,21 @@ async def _answer_resumed(
             results.append(tool_result_message(execution))
             execution.external_execution_required = False
             answered.append(execution)
-    count_tool_failures(state.record.failing_tools, answered)
+    _count_batch_failures(state.record, answered, nested_host)
     progress.paused = _waits_for_decision(state.record)
     async for event in _settle_batch(results, state, progress, hooks.on_resume_entry):
         yield event
+
+
+def _count_batch_failures(
+    record: AnyRunRecord,
+    calls: Iterable[ToolExecution],
+    nested_host: NestedToolHost | None,
+    refused: Iterable[str] = (),
+) -> None:
+    extra, extra_refused = ((), ()) if nested_host is None else nested_host.drain_failures()
+    count_tool_failures(record.failing_tools, chain(calls, extra))
+    count_tool_refusals(record.failing_tools, chain(refused, extra_refused))
 
 
 def _entity(record: AnyRunRecord) -> str | None:
@@ -618,17 +629,19 @@ def _stamp_answering_model(record: AnyRunRecord, identity: ModelIdentity, model_
 
 
 async def _stamp_request_identity(model: ModelProvider, request: ModelRequest, turn: TurnCompleted) -> None:
-    """Attach the request identity and cache-routing digests unless a stage rewrote the request."""
+    """Fill missing stamps only when the dispatched request matches the static route."""
     meta = turn.message.meta
     if meta.attempt_rewritten:
         return
+    static_routing = model.cache_route_key
+    cache_routing = meta.cache_routing if meta.cache_routing is not None else static_routing
     request_identity = meta.request_identity
-    if request_identity is None:
+    if cache_routing != static_routing:
+        # A wrapper may have stamped its projected request using the static route before seeing the answer.
+        request_identity = None
+    elif request_identity is None:
         # Digesting a long history would stall the replies sharing the event loop; the turn is still this stream's.
         request_identity = (await asyncio.to_thread(request_prefixes, model, request))[-1]
-    cache_routing = meta.cache_routing
-    if cache_routing is None:
-        cache_routing = cache_routing_digest(model.model_params)
     if request_identity != meta.request_identity or cache_routing != meta.cache_routing:
         turn.message.meta = replace(meta, request_identity=request_identity, cache_routing=cache_routing)
 
@@ -798,8 +811,8 @@ def _count_request(metrics: RunMetrics, usage: MessageMetrics, identity: ModelId
 def _record_batch(record: AnyRunRecord, batch: ToolBatch) -> None:
     """Add every call's execution to the record in call order, refused and paused ones included.
 
-    Each refusal that does not count toward the tool-call limit is counted in ``uncounted_tool_calls``, so a resume
-    charges the limit only for the calls that count.
+    Recording before dispatch reserves the whole native batch against the shared limit. A resume inherits those
+    charges. Refusals that do not count toward the limit are tallied separately in ``uncounted_tool_calls``.
     """
     if record.tools is None:
         record.tools = []

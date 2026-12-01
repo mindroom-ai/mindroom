@@ -587,7 +587,7 @@ async def test_capped_user_cannot_fail_over_from_unpriced_primary_to_priced_fall
         context=context,
         active_model_name="opus",
     )
-    reusable_build = cache._build(knowledge=None, refresh_scheduler=None)
+    reusable_build, _ = cache._build(knowledge=None, refresh_scheduler=None)
 
     # Alice crosses her cap before the next call turn reuses the cached build.
     set_month_spend(monitor, {_ALICE: 12.0})

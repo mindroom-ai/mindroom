@@ -15,12 +15,13 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
 from mindroom.agent_loop.model_loop import NO_HOOKS, LoopEnded, LoopHooks, run_model_loop
-from mindroom.agent_loop.tools import PreparedTools
+from mindroom.agent_loop.tools import NestedToolHost, PreparedTools
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.failure_text import failure_text
 from mindroom.llm.events import RunFinished
@@ -40,7 +41,7 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.llm.runs import AnyRunRecord, RunRequirement
-    from mindroom.tool_system.tool_function import ToolkitClose
+    from mindroom.tool_system.tool_function import ToolFunction, ToolkitClose, ToolRunBind
 
 logger = get_logger(__name__)
 
@@ -328,9 +329,7 @@ async def drive_run[R: AnyRunRecord](
     ``spec`` supplies the model, the tools (its ``functions``), and the tool-call limit; ``record`` is the agent
     or team run the loop fills; ``entry`` is work the run does before the loop (a team resume's paused members), and
     ``resumed`` holds a resume's decided requirements, which the loop answers before its first request. The spec's
-    toolkits that hold a connection for one run are connected before ``entry`` and closed after the run reports its
-    end, once the consumer reads past ``RunFinished`` (into the failure, for a run that failed) or closes the stream;
-    a cancelled run closes them once its record is stored.
+    toolkits connect and run-bound tools bind before ``entry``. Both close after ``RunFinished`` or cancellation.
     """
     # The clock reading the run's duration counts from: a resume continues the paused run's duration, and however this
     # leg ends, once or again after a terminal store fails, its duration is the time since then.
@@ -338,20 +337,29 @@ async def drive_run[R: AnyRunRecord](
     started = time.monotonic() - (carried or 0.0)
     paused = False
     closes: list[ToolkitClose] = []
+    run_closes = AsyncExitStack()
+    run_closes.push_async_callback(close_toolkits, closes)  # Toolkit connections close last.
+    functions, limit = spec.functions, spec.max_tool_calls_per_turn
+    nested_host = None
     try:
         await connect_toolkits(spec.toolkits, closes)
+        if binders := {name: fn.bind_run for name, fn in functions.items() if fn.bind_run is not None}:
+            nested_host = NestedToolHost(ctx, spec.toolkits, hooks.tool_middleware, record, limit)
+            run_closes.callback(nested_host.clear)
+            functions = _bind_run_tools(functions, binders, nested_host, run_closes)
         if entry is not None:
             await entry()
         loop = run_model_loop(
             spec.model,
             messages,
-            PreparedTools(functions=spec.functions),
+            PreparedTools(functions=functions),
             record=record,
             run=ctx,
             hooks=hooks,
-            max_tool_calls_per_turn=spec.max_tool_calls_per_turn,
+            max_tool_calls_per_turn=limit,
             request_template=template,
             resumed=resumed,
+            nested_host=nested_host,
         )
         async with closing_async_stream(loop):
             async for event in loop:
@@ -379,7 +387,22 @@ async def drive_run[R: AnyRunRecord](
         # through it.
         yield RunFinished(record)
     finally:
-        await close_toolkits(closes)
+        await run_closes.aclose()
+
+
+def _bind_run_tools(
+    functions: Mapping[str, ToolFunction],
+    binders: Mapping[str, ToolRunBind],
+    host: NestedToolHost,
+    run_closes: AsyncExitStack,
+) -> dict[str, ToolFunction]:
+    bound_functions = dict(functions)
+    for name, bind in binders.items():
+        function, bound = functions[name], bind(host)
+        if bound.close is not None:
+            run_closes.push_async_callback(bound.close)
+        bound_functions[name] = replace(function, middleware=(*function.middleware, bound.middleware))
+    return bound_functions
 
 
 async def _store_interrupted[R: AnyRunRecord](

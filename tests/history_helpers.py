@@ -67,7 +67,7 @@ from mindroom.llm.provider import (
     TurnCompleted,
     UsageReported,
 )
-from mindroom.llm.request_identity import cache_routing_digest, request_prefixes
+from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.message_target import MessageTarget
@@ -179,18 +179,14 @@ def checkpointed_answer(item: dict[str, object], basis: str) -> Message:
 
 
 def stamp_request_identity(answer: Message, model: ModelProvider, request: ModelRequest) -> None:
-    """Record on ``answer`` the identity of ``request`` and any cache-routing digest, as the model loop does.
-
-    A request without an identity, such as one holding media at a URL, leaves ``request_identity`` unstamped.
-    """
-    identity = request_prefixes(model, request)[-1]
-    routing = cache_routing_digest(model.model_params)
-    if identity is not None or routing is not None:
-        answer.meta = replace(
-            answer.meta,
-            request_identity=identity if identity is not None else answer.meta.request_identity,
-            cache_routing=routing if routing is not None else answer.meta.cache_routing,
-        )
+    """Fill missing request and routing stamps, preserving identity recorded at dispatch."""
+    if answer.meta.attempt_rewritten:
+        return
+    answer.meta = replace(
+        answer.meta,
+        request_identity=answer.meta.request_identity or request_prefixes(model, request)[-1],
+        cache_routing=answer.meta.cache_routing or model.cache_route_key,
+    )
 
 
 def record_native_checkpoint(

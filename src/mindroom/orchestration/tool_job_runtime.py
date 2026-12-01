@@ -11,7 +11,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NoReturn
 from uuid import uuid4
 
-from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
+from mindroom.authorization import ReplyMembershipPendingError, accessed_entities, is_sender_allowed_for_responder
 from mindroom.constants import CONVERSATION_CONTENT_KEY, EXACT_MENTIONS_KEY
 from mindroom.contacts.parties import remote_target
 from mindroom.contacts.turns import contact_room
@@ -23,7 +23,6 @@ from mindroom.delegation.background import delegation_child, reconcile_delegatio
 from mindroom.delegation.continuation import continued_subagent_job
 from mindroom.delegation.lifecycle import (
     DelegationPendingError,
-    accessed_entities,
     active_delegation_edges,
     bot_in_room,
     caller_grants_child,
@@ -541,6 +540,7 @@ class ToolJobRuntimeCoordinator:
                 live if enabled else (),
                 awaited=runtime.awaited_job_ids(),
                 ended_rooms=ended_rooms,
+                waiting_on=runtime.waiting_on_by_job(),
             )
 
     async def stop(self) -> None:
@@ -584,6 +584,7 @@ class ToolJobRuntimeCoordinator:
             runtime.live_jobs(),
             awaited=runtime.awaited_job_ids(),
             ended_rooms=runtime.ended_rooms(),
+            waiting_on=runtime.waiting_on_by_job(),
         )
         await self._admit_follow_ups(self.runtime)
 

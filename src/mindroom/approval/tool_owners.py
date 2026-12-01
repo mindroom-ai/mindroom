@@ -6,9 +6,12 @@ import asyncio
 import json
 from typing import TYPE_CHECKING, Any
 
-from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.approval.tool_approval import approval_policy_names, effective_tool_approval_policy
-from mindroom.authorization import is_sender_allowed_for_entity_replies_in_room, is_sender_allowed_for_responder
+from mindroom.authorization import (
+    accessed_entities,
+    is_sender_allowed_for_entity_replies_in_room,
+    is_sender_allowed_for_responder,
+)
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.desktop.credentials import has_ready_self_service_desktop
 from mindroom.mcp.toolkit import require_mcp_server_manager
@@ -273,16 +276,15 @@ def _call_approval_authority(
     config: Config,
     tools: ToolRegistry,
     key: ToolKey | str,
-    *,
-    agent_name: str,
+    catalog: PreparedAgentToolCatalog,
 ) -> tuple[Any, ...]:
     if isinstance(key, str):
         return (json.dumps(config.tool_approval.model_dump(), sort_keys=True, separators=(",", ":")),)
     registered_toolkit = None if key.toolkit == "agent" else key.toolkit
-    names = (SHELL_FUNCTION, *approval_policy_names(config, tools, registered_toolkit, key.function))
+    names = (catalog.enclosing_tool, *approval_policy_names(config, tools, registered_toolkit, key.function))
     return (
         config.tool_approval.model_dump(exclude={"rules"}),
-        *((name, effective_tool_approval_policy(config, name, agent_name=agent_name)) for name in names),
+        *((name, effective_tool_approval_policy(config, name, agent_name=catalog.agent_name)) for name in names),
     )
 
 
@@ -299,25 +301,15 @@ def check_prepared_catalog_authority(catalog: PreparedAgentToolCatalog, *, key: 
     current = context.current_config
     if current is context.config:
         return current
-    old_agent = context.config.agents.get(context.agent_name)
-    current_agent = current.agents.get(context.agent_name)
+    actor = context.agent_name
+    old_agent, current_agent = context.config.agents.get(actor), current.agents.get(actor)
     if (
         old_agent is None
         or current_agent is None
         or not set(old_agent.rooms) <= set(current_agent.rooms)
-        or _call_approval_authority(
-            current,
-            config_plugins(current, context.runtime_paths).tools,
-            key,
-            agent_name=context.agent_name,
-        )
-        != _call_approval_authority(
-            context.config,
-            context.plugins.tools,
-            key,
-            agent_name=context.agent_name,
-        )
-        or _catalog_authority(current, context.agent_name) != _catalog_authority(context.config, context.agent_name)
+        or _call_approval_authority(current, config_plugins(current, context.runtime_paths).tools, key, catalog)
+        != _call_approval_authority(context.config, context.plugins.tools, key, catalog)
+        or _catalog_authority(current, actor) != _catalog_authority(context.config, actor)
     ):
         msg = "Current configuration no longer permits this prepared CLI call"
         raise PermissionError(msg)
@@ -327,9 +319,27 @@ def check_prepared_catalog_authority(catalog: PreparedAgentToolCatalog, *, key: 
 def _prepared_requester_allowed(catalog: PreparedAgentToolCatalog, config: Config) -> bool:
     context = catalog.runtime_context
     if context is not None:
+        actor = context.agent_name
+        responders = {actor}
+        if catalog.allow_team_member and not context.is_delegated_child:
+            recipient = context.recipient
+            original_team = context.config.teams.get(recipient)
+            if original_team is not None:
+                # A configured team grants its actual members. A removed team or lost room invalidates
+                # the prepared authority; never fall back to the member's independent access.
+                team = config.teams.get(recipient)
+                if (
+                    team is None
+                    or actor not in original_team.agents
+                    or actor not in team.agents
+                    or not set(original_team.rooms) <= set(team.rooms)
+                ):
+                    return False
+            # Use the original relationship: a newly configured team cannot grant access to a prepared call.
+            responders = accessed_entities(context.config, recipient, actor)
         return is_sender_allowed_for_entity_replies_in_room(
             context.requester_id,
-            (context.agent_name,),
+            responders,
             config,
             context.room_id,
             context.runtime_paths,
@@ -353,7 +363,10 @@ async def authorize_prepared_tool_call(
     *,
     expected_worker_target: ResolvedWorkerTarget,
 ) -> None:
-    """Recheck live or recovered CLI dispatch against its original prepared authority.
+    """Recheck a prepared dispatch against its original authority.
+
+    Native catalogs may opt into the configured team's requester policy for non-delegated members or, for an ad hoc
+    team, recheck both the transport and member. CLI catalogs default to the member's own access and shell approval.
 
     Its toolkits must still be what the current config would give the agent (`check_prepared_catalog_authority`), so
     only live membership, worker routing, and function filters change. Recovery restores configured toolkits through

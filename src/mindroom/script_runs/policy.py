@@ -29,30 +29,24 @@ __all__ = [
 ]
 
 
-_SCRIPT_RESTRICTED_TOOLKITS = frozenset(
+# These act on the calling turn's context, loaded tools, or tool ceiling. Slack's write guard reads the turn's
+# hook source, which the rebuilt tool context does not carry.
+_WORKFLOW_RESTRICTED_TOOLKITS = frozenset({"compact_context", "dynamic_tools", "script", "slack"})
+
+_SCRIPT_RESTRICTED_TOOLKITS = _WORKFLOW_RESTRICTED_TOOLKITS | frozenset(
     {
         "browser",
-        "script",
         "agent_manager",
         "claude_agent",
-        "compact_context",
         "contacts",
         "delegate",
-        "dynamic_tools",
         "memory",
         "self_config",
         "skill_manage",
-        # A script's calls rebuild the tool context without the turn's hook source, which Slack's write guard reads.
-        "slack",
         # A run is started by a turn, whose tool ceiling it keeps, or inside a run: a plain script is neither.
         "workflow",
     },
 )
-
-
-# A workflow's calls may use the owner's other tools; these act on the calling turn (its context, its loaded tools, its
-# hook source, or its tool ceiling when launching a plain script), and a script has none.
-_WORKFLOW_RESTRICTED_TOOLKITS = frozenset({"compact_context", "dynamic_tools", "script", "slack"})
 
 _SCRIPT_CHECK_RESTRICTED_TOOLKITS = _SCRIPT_RESTRICTED_TOOLKITS | frozenset(
     {
@@ -148,7 +142,10 @@ def _resolve_script_tools(
     entries = tuple(
         entry
         for entry in agent_tools.candidates(room_tools=turn_keeps_room_tools(context.execution_identity))
-        if entry.name in tools and entry.name not in restricted and (allowed_set is None or entry.name in allowed_set)
+        if (metadata := tools.get(entry.name)) is not None
+        and not metadata.requires_native_run
+        and entry.name not in restricted
+        and (allowed_set is None or entry.name in allowed_set)
     )
     return agent_tools, entries
 
@@ -216,16 +213,14 @@ def _visible_function_names(
 
 
 def _grantable(context: ToolExecutionContext, function: ToolFunction) -> bool:
-    """Whether a script may call ``function``: the run's filter keeps it, and it cannot stop the run.
-
-    A script's call answers the script, never a run, so it cannot make one that stops the run.
-    """
+    """Whether the run's filter keeps the function and its call can answer a script instead of the run."""
     run_filter = context.tool_function_filter
     return (
         (
             turn_keeps_room_tools(context.execution_identity)
             or offered_without_room(function.registered_toolkit or "", function.name)
         )
+        and not function.requires_native_run
         and not (function.controls_run or function.require_explicit_approval)
         and (run_filter is None or run_filter(function))
     )

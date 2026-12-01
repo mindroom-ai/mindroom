@@ -179,18 +179,18 @@ def test_minimal_mode_attaches_initial_required_or_eager_deferred_toolkits_and_d
     assert " ".join(toolkit.name for toolkit in build.surface.deferred) == deferred
 
 
-@pytest.mark.parametrize("identity", ["room", "roomless", "none"])
-def test_the_minimal_roster_names_every_surface_toolkit_whatever_the_turn(tmp_path: Path, identity: str) -> None:
-    """The minimal roster lists lookup and all authored tools, even room tools hidden for the turn."""
+@pytest.mark.parametrize(
+    ("identity", "roster"),
+    [
+        ("room", "attachments matrix_message matrix_room read_tool_output shell"),
+        ("roomless", "attachments read_tool_output shell"),
+        ("none", "attachments matrix_message matrix_room read_tool_output shell"),
+    ],
+)
+def test_the_minimal_roster_names_only_surface_toolkits(tmp_path: Path, identity: str, roster: str) -> None:
+    """The minimal prompt lists lookup and built or deferred tools, not room tools hidden for the turn."""
     build = _build(tmp_path, {"tools": _MESSAGE_TOOLS}, identity, agent_mode="minimal")
-    # today: deferred toolkits appear twice in toolkit_names; the rendered roster deduplicates them.
-    assert sorted(set(build.surface.toolkit_names)) == [
-        "attachments",
-        "matrix_message",
-        "matrix_room",
-        "read_tool_output",
-        "shell",
-    ]
+    assert sorted(build.surface.toolkit_names) == roster.split()
 
 
 @pytest.mark.parametrize(

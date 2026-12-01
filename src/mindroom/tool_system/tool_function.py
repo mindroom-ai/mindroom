@@ -13,6 +13,7 @@ from mindroom.llm.provider import ToolSpec
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 
+    from mindroom.agent_loop.tools import NestedToolHost
     from mindroom.llm.media import Audio, Image, Video
     from mindroom.llm.provider import MediaKind
     from mindroom.llm.runs import ToolExecution
@@ -20,6 +21,7 @@ if TYPE_CHECKING:
 
 type ToolkitClose = Callable[[], Awaitable[None]]
 type ToolkitConnect = Callable[[], Awaitable[ToolkitClose | None]]
+type ToolRunBind = Callable[[NestedToolHost], BoundToolRun]
 
 OUTPUT_PATH_ARGUMENT = "mindroom_output_path"
 
@@ -51,6 +53,14 @@ CONFIRMATION_GATES = frozenset({ToolGate.CONFIRM, ToolGate.POLICY})
 POLICY_CONFIRMATION_APPROVAL_TYPE = "mindroom_policy"
 
 
+@dataclass(frozen=True, slots=True)
+class BoundToolRun:
+    """A tool's innermost middleware for one native run and its optional cleanup."""
+
+    middleware: ToolMiddleware
+    close: ToolkitClose | None = None
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ToolFunction:
     """One callable tool with its model-facing definition and the flags the loop reads.
@@ -72,8 +82,8 @@ class ToolFunction:
     ``background_after`` and ``mindroom_output_path`` parameters; runtime job execution and large-result auto-save stay
     active even when a function opts out of advertising them. ``allow_output_files`` controls whether the framework
     may write a result to the workspace at all, including CLI result projection.
-    ``middleware`` is the function's own policy, which every call of it runs innermost, inside whatever policy the
-    caller runs, such as the computer announcement of the browser that gives an agent its worker computer.
+    ``middleware`` is the function's own policy, which every call of it runs inside whatever policy the caller runs.
+    ``bind_run``, if set, adds innermost middleware for the duration of a native run.
     ``toolkit`` is the authored toolkit an agent is offered the function from, which approvals, scheduled calls, and
     tool jobs name it by; for an implied or preset tool that is the tool that brings it in.
     ``registered_toolkit`` is the registered tool the function comes from, which the agent CLI reaches it under,
@@ -106,6 +116,12 @@ class ToolFunction:
     read_only: bool = False
     entrypoint: Callable[..., Any]
     middleware: tuple[ToolMiddleware, ...] = ()
+    bind_run: ToolRunBind | None = None
+
+    @property
+    def requires_native_run(self) -> bool:
+        """Whether this function needs the agent loop to bind it to its run."""
+        return self.bind_run is not None
 
     @property
     def controls_run(self) -> bool:

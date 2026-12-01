@@ -158,6 +158,18 @@ def administrators_pass_access(config: Config, entity_name: str) -> bool:
     return all(config.generated_agent(member) is None for member in members)
 
 
+def accessed_entities(config: Config, recipient: str, actor: str) -> set[str]:
+    """Return the entities the requester must still reach: a configured team's access grants its exact members.
+
+    *recipient* is the bot that answers, and *actor* the agent that acts through it. An ordinary agent's bot is
+    no grant for another agent, so both are asked for.
+    """
+    team = config.teams.get(recipient)
+    if team is not None and actor in team.agents:
+        return {recipient}
+    return {recipient, actor}
+
+
 def is_sender_allowed_for_agent_reply_in_room(
     sender_id: str,
     agent_name: str,

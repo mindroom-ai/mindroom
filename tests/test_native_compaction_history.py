@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import hashlib
 import json
 import random
 import threading
@@ -51,9 +50,8 @@ from mindroom.history.types import (
 )
 from mindroom.hooks import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE, CompactionHookContext, HookRegistry, hook
 from mindroom.llm.errors import ModelSafeguardRefusal
-from mindroom.llm.messages import EMPTY_META, Message, MessageMeta, stable_serialize
+from mindroom.llm.messages import EMPTY_META, Message, MessageMeta
 from mindroom.llm.provider import ModelRequest, NativeCompactionReplay, complete
-from mindroom.llm.request_identity import cache_routing_digest
 from mindroom.llm.runs import RunStatus
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.native_compaction import (
@@ -1955,28 +1953,11 @@ async def test_queued_claude_native_compaction_refuses_cache_policy_drift(
     sizing = request_sizer(model, config, "default").size(request, now=_WARM_AT + age)
     assert not sizing.cache.is_warm
     if age == 3_000:
-        assert cache_routing_digest(original.model_params) is not None
-        assert cache_routing_digest(model.model_params) is None
+        assert original.cache_route_key != model.cache_route_key
         assert sizing.cache.is_cold
 
     assert await _idle(model, config, context, age=age) is None
     assert not wire.requests
-
-
-def test_cache_routing_digest_preserves_stamps_without_an_upstream_constraint() -> None:
-    """New provider binding does not change pre-existing digest bytes or use the top-level provider label."""
-    params = {"prompt_cache_key": "agent", "session_id": "session", "provider": "openrouter"}
-    assert cache_routing_digest(params) == hashlib.sha256(stable_serialize(["agent", "session"]).encode()).hexdigest()
-    retained = {**params, "extended_cache_time": False, "prompt_cache_retention": "24h"}
-    assert (
-        cache_routing_digest(retained)
-        == hashlib.sha256(
-            stable_serialize(["agent", "session", False, "24h"]).encode(),
-        ).hexdigest()
-    )
-    assert cache_routing_digest({"provider": "openrouter"}) is None
-    client_override = {**retained, "organization": "org-other", "client_params": {"organization": "org-active"}}
-    assert cache_routing_digest(client_override) == cache_routing_digest({**retained, "organization": "org-active"})
 
 
 @pytest.mark.asyncio
@@ -2024,12 +2005,8 @@ async def test_idle_responses_native_does_not_dispatch_after_cache_routing_reloa
     config, context, warm = _native_scope_fixture(tmp_path, original, native)
     assert context.session is not None
     prefix = replace(warm, messages=tuple(message for run in context.session.runs for message in run.messages))
-    if changed in {"effort", "text-format"}:
-        assert original.context_key(prefix) != reloaded.context_key(prefix)
-        assert cache_routing_digest(original.model_params) == cache_routing_digest(reloaded.model_params)
-    else:
-        assert original.context_key(prefix) == reloaded.context_key(prefix)
-        assert cache_routing_digest(original.model_params) != cache_routing_digest(reloaded.model_params)
+    assert original.context_key(prefix) != reloaded.context_key(prefix)
+    assert (original.cache_route_key == reloaded.cache_route_key) is (changed in {"effort", "text-format"})
     assert original.request_tokens(prefix) == reloaded.request_tokens(prefix)
     assert request_sizer(original, config, "default").size(prefix, now=_WARM_AT + 10).cache.is_warm
     assert not request_sizer(reloaded, config, "default").size(prefix, now=_WARM_AT + 10).cache.is_warm

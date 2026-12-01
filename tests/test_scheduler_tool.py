@@ -29,6 +29,7 @@ from mindroom.tool_system.runtime_context import (
     ToolRuntimeContext,
     tool_runtime_context,
 )
+from mindroom.tool_system.tool_function import ToolGate
 from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
@@ -624,29 +625,34 @@ async def test_scheduler_tool_rejects_booleans_for_integer_parameters(
     backend.assert_not_awaited()
 
 
-def test_scheduled_call_helpers_hidden_without_gated_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("gated_tool", ["thread_model", "code_mode"])
+def test_scheduled_call_helpers_hidden_without_schedulable_gated_tools(
+    monkeypatch: pytest.MonkeyPatch,
+    gated_tool: str,
+) -> None:
     """Agents with no schedulable approval-gated tools hide schedule_tool_call and run_scheduled_call."""
     config = _bind_runtime_paths(
         Config(
             agents={
                 "general": AgentConfig(
                     display_name="General Agent",
-                    tools=["scheduler", "calculator", "thread_model"],
+                    tools=["scheduler", "calculator", gated_tool],
                     delegate_to=["helper"],
                     include_default_tools=False,
                 ),
                 "helper": AgentConfig(display_name="Helper Agent"),
             },
             models={"default": ModelConfig(provider="openai", id="test-model")},
-            # Even an approval rule on a controls_run function or delegation does not enable scheduled-call helpers.
+            # The only policy-gated tool cannot run through the scheduler.
             tool_approval=ToolApprovalConfig(
-                rules=[ApprovalRuleConfig(match="thread_model", action="require_approval")],
+                rules=[ApprovalRuleConfig(match=gated_tool, action="require_approval")],
             ),
         ),
     )
 
     build = _build_agent(config, monkeypatch)
 
+    assert build.spec.functions[gated_tool].gate is ToolGate.POLICY
     assert "scheduler" in build.spec.functions
     assert "schedule_tool_call" not in build.spec.functions
     assert "run_scheduled_call" not in build.spec.functions

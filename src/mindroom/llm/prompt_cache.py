@@ -8,6 +8,7 @@ from math import isfinite
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.llm.message_meta import ModelProvenance
+from mindroom.llm.request_context import has_bound_request_headers
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -170,12 +171,27 @@ def _assess_unanchored(
     messages: Sequence[Message],
     *,
     now: float,
-    routing: str | None,
+    routing: str,
     reason: PromptCacheReason,
 ) -> PromptCacheState:
     """An unverified prefix can't prove warmth, but a recent touch on this route can rule out coldness."""
+    from mindroom.llm.request_identity import is_v2_stamp  # noqa: PLC0415 - keep llm.provider slim
+
     same_route = [msg for msg in messages if msg.role == "assistant" and _could_match_route(msg, model.identity)]
-    candidates = [msg for msg in same_route if msg.meta.cache_routing is None or msg.meta.cache_routing == routing]
+    # LEGACY_COMPAT: Cache stamps from before wire-derived request identity.
+    # Legacy format: unversioned digests (or no stamps) on stored assistant messages.
+    # Last legacy release: v2026.12.13 on main at this change; the replacement writes v2-prefixed digests.
+    # Handling: a legacy touch can establish idle expiry but cannot prove warmth or a routing mismatch.
+    # Consumers: history/request_size.py (protect possible hits), history/summary_fork.py (require proven warmth).
+    # Coverage: tests/test_prompt_cache.py::test_legacy_stamps_never_prove_warmth_or_early_expiry[policy0]
+    #           tests/test_prompt_cache.py::test_legacy_stamps_never_prove_warmth_or_early_expiry[policy1]
+    #           tests/test_compaction_fork.py::test_prepare_fork_request_gates
+    # A bound callback may reach the same dynamic route again. Only dispatch can evaluate it.
+    candidates = (
+        same_route
+        if has_bound_request_headers()
+        else [msg for msg in same_route if not is_v2_stamp(msg.meta.cache_routing) or msg.meta.cache_routing == routing]
+    )
     if not candidates:
         return PromptCacheState(
             status=PromptCacheStatus.COLD,
@@ -211,17 +227,18 @@ def assess_request_prompt_cache(
     if newest_index is None:
         return PromptCacheState(status=PromptCacheStatus.UNKNOWN, reason="no_history", policy=policy)
     # Importing the provider protocol must not load message serialization in slim entry points.
-    from mindroom.llm.request_identity import cache_routing_digest, request_prefixes  # noqa: PLC0415
+    from mindroom.llm.request_identity import is_v2_stamp, request_prefixes  # noqa: PLC0415
 
-    routing = cache_routing_digest(model.model_params)
+    routing = model.cache_route_key
     prefixes = request_prefixes(model, request) if prefixes is None else prefixes
     prefix = prefixes[newest_index]
     newest = messages[newest_index]
     meta = newest.meta
     answered_audio = "audio" not in model.capabilities.omitted_media and carried_answered_audio(messages, newest_index)
     if (
-        meta.request_identity is not None
+        is_v2_stamp(meta.request_identity)
         and prefix == meta.request_identity
+        and is_v2_stamp(meta.cache_routing)
         and meta.cache_routing == routing
         and not meta.attempt_rewritten
         and not answered_audio
@@ -231,9 +248,10 @@ def assess_request_prompt_cache(
     reason: PromptCacheReason = (
         "prefix_mismatch"
         if not answered_audio
-        and meta.request_identity is not None
+        and is_v2_stamp(meta.request_identity)
         and prefix is not None
         and prefix != meta.request_identity
+        and (not is_v2_stamp(meta.cache_routing) or meta.cache_routing == routing)
         else "prefix_unverified"
     )
     return _assess_unanchored(model, policy, messages[boundary + 1 :], now=now, routing=routing, reason=reason)

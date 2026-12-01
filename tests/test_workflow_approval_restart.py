@@ -217,6 +217,36 @@ async def test_crash_on_either_side_of_an_approval_decision_does_not_repeat_a_wr
 
 
 @pytest.mark.asyncio
+async def test_relaunch_with_a_relaxed_policy_resumes_the_childs_work_timeout(gated: WorkflowStack) -> None:
+    """A recovered approval wait ends even when the new policy permits the tool without a new card."""
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    meta = {"timeout": 10.0}
+    gated.child_script(calls(tool_call("append", "c1", line="a")))
+    await gated.submit("@0", "agent", _PROMPT, meta)
+    await gated.until(lambda: cards.asked == ["c1"] and _node(gated).waiting_on == "approval")
+    before = gated.node_job("@0")
+    assert (before.status, before.adapter.get("wait")) == ("awaiting_approval", "approval")
+    finish = asyncio.Event()
+    gated.counting_tool.after_effect = finish.wait
+    gated.owner_options["require_approval"] = ()
+
+    await _stopped(gated, "graceful")
+    gated.child_script(answer("sent"))
+    receipt = await gated.submit("@0", "agent", _PROMPT, meta)
+    await gated.until(lambda: gated.counting_tool.lines == ["a"])
+    job = gated.node_job("@0")
+    assert (job.job_id, job.status, job.adapter.get("wait"), cards.asked) == (before.job_id, "running", None, ["c1"])
+    await gated.until(lambda: _node(gated).state is WorkflowNodeState.RUNNING)
+    node = _node(gated)
+    assert node.waiting_on is None
+    assert node.handle is not None
+    assert node.handle.work_until is not None
+    assert node.handle.work_left is None
+    finish.set()
+    assert (await gated.settled(receipt)).result == "sent"
+
+
+@pytest.mark.asyncio
 async def test_agent_that_waits_through_two_stops_is_resumed_once_and_its_usage_is_counted_once(
     gated: WorkflowStack,
 ) -> None:

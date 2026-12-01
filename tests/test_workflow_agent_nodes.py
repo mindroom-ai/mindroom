@@ -39,6 +39,7 @@ from mindroom.tool_jobs.publication import _jobs_state_content
 from mindroom.workflow_runs import agent_nodes, peers
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
+from mindroom.workflow_runs.graph import graph_rows
 from mindroom.workflow_runs.models import DispatchHandle, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.store import SupersededAttemptError
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, install_model_providers
@@ -142,6 +143,30 @@ async def _replayed(stack: WorkflowStack) -> None:
 
 def _node_jobs(stack: WorkflowStack) -> list[BackgroundJob]:
     return [job for job in stack.jobs.retained_jobs() if job.kind == "delegation"]
+
+
+@pytest.mark.asyncio
+async def test_agent_node_updates_why_it_is_waiting_for_a_person(stack: WorkflowStack) -> None:
+    """Closing the tool approval still leaves a secret request, which the graph shows instead."""
+    finish = _hanging(stack, "done")
+    await stack.submit("@0", "agent", _PROMPT)
+    await stack.until(lambda: bool(_node_jobs(stack)))
+    job_id = stack.node_job("@0").job_id
+
+    def waiting_for(reason: str) -> bool:
+        node = _node(stack)
+        return (node.state, node.waiting_on) == (WorkflowNodeState.WAITING, reason)
+
+    await stack.jobs.set_awaiting_approval(job_id, awaiting=True)
+    await stack.until(lambda: waiting_for("approval"))
+    async with stack.jobs.human_decision_wait(job_id, kind="secret"):
+        await stack.jobs.set_awaiting_approval(job_id, awaiting=False)
+        await stack.until(lambda: waiting_for("secret"))
+        assert stack.node_job("@0").status == "awaiting_approval"
+        [row] = graph_rows([_node(stack)], {}, (), ()).nodes
+        assert (row["status"], row["waiting_on"]) == ("waiting", "secret")
+    finish.set()
+    assert await stack.result("@0", "agent", _PROMPT) == "done"
 
 
 @pytest.mark.asyncio
