@@ -545,10 +545,14 @@ async def test_randomized_stream_matches_oracle_byte_for_byte(
             assert Api.to_json(harness.sent[-1]) == Api.to_json(oracle.sent[-1])
         normalize = streaming_module._normalize_stream_accumulated_text
         identity = streaming_module._tool_trace_identity
+        ack = streaming._acknowledged_progress
+        delivered_text, delivered_trace, delivered_state = (
+            (ack.accumulated_text, ack.tool_trace, ack.presentation_state) if ack is not None else ("", [], None)
+        )
         expected_uncommitted = (
-            normalize(streaming.accumulated_text) != normalize(streaming._last_delivered_text)
-            or tuple(map(identity, streaming.tool_trace)) != tuple(map(identity, streaming._last_delivered_tool_trace))
-            or streaming.presentation_state != streaming._last_delivered_presentation_state
+            normalize(streaming.accumulated_text) != normalize(delivered_text)
+            or tuple(map(identity, streaming.tool_trace)) != tuple(map(identity, delivered_trace))
+            or streaming.presentation_state != delivered_state
         )
         assert streaming.has_uncommitted_presentation() is expected_uncommitted
     assert len(harness.sent) > 40
@@ -715,7 +719,9 @@ def test_uncommitted_presentation_fast_path_and_mutations(tmp_path: Path, monkey
         mutate()
         assert streaming.has_uncommitted_presentation()
         streaming.restore_last_delivered_state()
+        match_calls[0] = 0
         assert not streaming.has_uncommitted_presentation()
+        assert match_calls[0] == 0
 
 
 def test_tool_trace_snapshot_copies_only_changed_entries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
