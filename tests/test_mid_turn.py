@@ -1823,7 +1823,7 @@ async def test_pending_mid_turn_snapshot_tracks_admission_verdict_and_consumptio
     queue.bind_active_requester(_REQUESTER)
     snapshot = lifecycle.pending_mid_turn_callback(target)
     assert snapshot is not None  # Explicit Queue and Steer do not need a configured judge.
-    queue.add_waiting_human_message("$queue", requester_id=_REQUESTER, mode=MidTurnMode.QUEUE)
+    queue.add_waiting_human_message("$queue", requester_id=_OTHER, mentions_nobody=True, mode=MidTurnMode.QUEUE)
     queue.add_waiting_human_message("$remark", requester_id=_OTHER, mentions_nobody=True)
     queue.add_waiting_human_message("$auto", text="Wrong file", requester_id=_REQUESTER)
     queue.add_waiting_human_message("$steer", requester_id=_REQUESTER, mode=MidTurnMode.STEER)

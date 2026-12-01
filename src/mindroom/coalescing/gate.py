@@ -17,6 +17,7 @@ from mindroom.constants import MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import VOICE_SOURCE_KIND, source_kind_bypasses_coalescing
 from mindroom.logging_config import get_logger
+from mindroom.mid_turn import MidTurnMode, mid_turn_mode
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.runtime_shutdown import (
@@ -375,16 +376,25 @@ class CoalescingGate:
         room_id: str,
         thread_id: str | None,
         requester_id: str | None,
+        visible_event_ids: Collection[str] = (),
     ) -> tuple[str, ...]:
-        """Read waiting follow-ups for this agent, including ones whose notices were released by a requester split."""
+        """Read admitted follow-ups in FIFO order, keeping those already visible in the live reply."""
         ids: list[str] = []
         key = active_follow_up_coalescing_key(room_id, thread_id)
         for pending in self.queued_pending_events(key):
-            addressing = pending.event.for_another_participant
-            if pending.notice is None or addressing is True:
+            # The notice, not raw addressing, establishes that ingress admitted this event for the agent.
+            if (notice := pending.notice) is None:
                 continue
-            if addressing is False or requester_id in (None, pending.facts.origin.requester_id):
-                ids.append(pending.event.event_id)
+            event = pending.event
+            if (
+                event.event_id not in visible_event_ids
+                and not notice.stopped_reply
+                and requester_id not in (None, pending.facts.origin.requester_id)
+                and event.for_another_participant is None
+                and mid_turn_mode(event.source.get("content")) is MidTurnMode.AUTO
+            ):
+                continue
+            ids.append(event.event_id)
         return tuple(ids)
 
     def queues_other_run(self, key: CoalescingKey, run_identity: RunIdentity) -> bool:

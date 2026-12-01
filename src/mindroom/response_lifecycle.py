@@ -60,7 +60,7 @@ from mindroom.streaming import strip_matching_visible_tool_markers
 from mindroom.tool_jobs.control import ReplyToolCalls, pending_human_messages_context
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine, Iterator, Sequence
 
     from structlog.stdlib import BoundLogger
 
@@ -248,7 +248,7 @@ class _Conversation:
         return tuple(self._pending_messages.values())
 
     def pending_mid_turn_snapshot(self) -> tuple[dict[str, str], ...]:
-        """Return pending indicators in admission order, excluding remarks between people unless they steer."""
+        """Return pending indicators in admission order, excluding ordinary Auto remarks between people."""
         gate = self.mid_turn_gate
         entries: list[dict[str, str]] = []
         for message in self._pending_messages.values():
@@ -259,6 +259,7 @@ class _Conversation:
             )
             if (
                 not steering
+                and message.mode is MidTurnMode.AUTO
                 and self.active_requester_id is not None
                 and message.mentions_nobody
                 and message.requester_id != self.active_requester_id
@@ -487,9 +488,11 @@ class ResponseLifecycleCoordinator:
     # this instance, so it never tells the turn it waits behind, such as a job follow-up, that a newer message arrived.
     continued_sources: frozenset[str] = frozenset()
     on_response_finished: Callable[[MessageTarget, str | None], None] | None = field(default=None, repr=False)
-    queued_follow_up_event_ids: Callable[[str, str | None, str | None], tuple[str, ...]] | None = field(
-        default=None,
-        repr=False,
+    queued_follow_up_event_ids: Callable[[str, str | None, str | None, Collection[str]], tuple[str, ...]] | None = (
+        field(
+            default=None,
+            repr=False,
+        )
     )
 
     def follow_approval_holds(self, signals: ApprovalSignals, principal_id: str, freed: Callable[[str], None]) -> None:
@@ -700,10 +703,8 @@ class ResponseLifecycleCoordinator:
         def snapshot() -> tuple[dict[str, str], ...]:
             pending = {entry["event_id"]: entry for entry in conversation.pending_mid_turn_snapshot()}
             # Keep the coalescer's admission order and the statuses of any matching lifecycle notices.
-            queued = [
-                pending.pop(event_id, {"event_id": event_id, "state": "queued"})
-                for event_id in queued_follow_ups(key.room_id, key.thread_id, conversation.active_requester_id)
-            ]
+            event_ids = queued_follow_ups(key.room_id, key.thread_id, conversation.active_requester_id, pending.keys())
+            queued = [pending.pop(event_id, {"event_id": event_id, "state": "queued"}) for event_id in event_ids]
             return (*queued, *pending.values())
 
         return snapshot

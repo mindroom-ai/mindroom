@@ -9714,6 +9714,7 @@ depends_on = [
     "mindroom.coalescing.policy",
     "mindroom.constants",
     "mindroom.dispatch_recovery_context",
+    "mindroom.mid_turn",
     "mindroom.model_selection",
     "mindroom.response_admission",
     "mindroom.dispatch_source",
@@ -14756,6 +14757,7 @@ visibility = [
     "mindroom.turns.ingress",
     "mindroom.voice.ingress",
     "mindroom.coalescing.batch",
+    "mindroom.coalescing.gate",
 ]
 
 [[modules]]
