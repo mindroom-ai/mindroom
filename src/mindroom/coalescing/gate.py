@@ -387,7 +387,8 @@ class CoalescingGate:
                 continue
             event = pending.event
             display_ids = pending.display_event_ids
-            if not notice.stopped_reply and is_ambient_auto_message(
+            keeps_visibility = notice.stopped_reply or (not notice.active and notice.admitted_for_active_requester)
+            if not keeps_visibility and is_ambient_auto_message(
                 requester_id,
                 pending.facts.run_requester_id,
                 mentions_nobody=event.for_another_participant is None,

@@ -338,12 +338,12 @@ class _Conversation:
         requester_id: str | None = None,
         mentions_nobody: bool = False,
         mode: MidTurnMode = MidTurnMode.AUTO,
-        routed_event_ids: tuple[str, ...] = (),
+        display_event_ids: tuple[str, ...] = (),
     ) -> bool:
         if source_event_id in self._pending_messages:
             return False
         progress = self.mid_turn_gate.visible_response_text if self.mid_turn_gate is not None else ""
-        message = QueuedMessage(source_event_id, text, progress, requester_id, mentions_nobody, mode, routed_event_ids)
+        message = QueuedMessage(source_event_id, text, progress, requester_id, mentions_nobody, mode, display_event_ids)
         self._pending_messages[source_event_id] = message
         if self._steers_directly(message):
             self.requester_steer_event_ids.add(source_event_id)
@@ -452,6 +452,8 @@ class QueuedHumanNoticeReservation:
     _active: bool = True
     _stopped_reply: bool = False
     _explicit_steer: bool = False
+    # The reply clears its active requester before a requester split releases the waiting notices.
+    admitted_for_active_requester: bool = field(default=False, kw_only=True)
 
     @property
     def active(self) -> bool:
@@ -640,9 +642,15 @@ class ResponseLifecycleCoordinator:
     async def reserve_response_lifecycle(
         self,
         response_envelope: MessageEnvelope,
+        *,
+        display_event_ids: tuple[str, ...] = (),
     ) -> _ResponseLifecycleReservation:
         """Reserve FIFO admission on one canonical lifecycle before response preparation."""
-        reservation = self._begin_response_turn(response_envelope, signal_queued_message=True)
+        reservation = self._begin_response_turn(
+            response_envelope,
+            signal_queued_message=True,
+            display_event_ids=display_event_ids,
+        )
         try:
             await reservation._wait_until_reserved()
         except BaseException:
@@ -656,6 +664,7 @@ class ResponseLifecycleCoordinator:
         *,
         signal_queued_message: bool,
         mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
+        display_event_ids: tuple[str, ...] = (),
     ) -> _ResponseLifecycleReservation:
         """Begin one reply's turn on its conversation; a newer human message tells the running reply it waits."""
         conversation = self._conversation_for(response_envelope.target)
@@ -668,6 +677,7 @@ class ResponseLifecycleCoordinator:
                 response_envelope=response_envelope,
                 signal_queued_message=signal_queued_message,
                 mid_turn_mode=mid_turn_mode,
+                display_event_ids=display_event_ids,
             ),
         )
 
@@ -748,6 +758,7 @@ class ResponseLifecycleCoordinator:
         mentions_nobody: bool = False,
         transcript: str | None = None,
         mode: MidTurnMode = MidTurnMode.AUTO,
+        display_event_ids: tuple[str, ...] = (),
     ) -> QueuedHumanNoticeReservation | None:
         """Reserve an active-turn notice before queued dispatch owns the follow-up; a voice transcript is judged as text."""
         self._assert_target_matches_envelope(target, response_envelope)
@@ -762,10 +773,14 @@ class ResponseLifecycleCoordinator:
             requester_id=response_envelope.requester_id,
             mentions_nobody=mentions_nobody,
             mode=mode,
-            routed_event_ids=response_envelope.routed_event_ids,
+            display_event_ids=display_event_ids,
         ):
             return None
-        return QueuedHumanNoticeReservation(conversation, response_envelope.source_event_id)
+        return QueuedHumanNoticeReservation(
+            conversation,
+            response_envelope.source_event_id,
+            admitted_for_active_requester=conversation.active_requester_id == response_envelope.requester_id,
+        )
 
     def _begin_response_turn_notice(
         self,
@@ -774,6 +789,7 @@ class ResponseLifecycleCoordinator:
         response_envelope: MessageEnvelope,
         signal_queued_message: bool,
         mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
+        display_event_ids: tuple[str, ...] = (),
     ) -> str | None:
         existing_turn = conversation.begin_response_turn()
         if not (signal_queued_message and existing_turn):
@@ -785,7 +801,7 @@ class ResponseLifecycleCoordinator:
             text=message_text_for_judgment(response_envelope),
             requester_id=response_envelope.requester_id,
             mode=mid_turn_mode,
-            routed_event_ids=response_envelope.routed_event_ids,
+            display_event_ids=display_event_ids,
         ):
             return None
         return response_envelope.source_event_id
@@ -829,6 +845,7 @@ class ResponseLifecycleCoordinator:
         mid_turn_gate: MidTurnGate | None = None,
         notices: Sequence[QueuedHumanNoticeReservation] = (),
         mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
+        display_event_ids: tuple[str, ...] = (),
         notify_response_finished: bool = True,
     ) -> _LockedResponseResult:
         """Run one locked response operation with shared queued-message bookkeeping.
@@ -847,6 +864,7 @@ class ResponseLifecycleCoordinator:
                     response_envelope,
                     signal_queued_message=signal_queued_message,
                     mid_turn_mode=mid_turn_mode,
+                    display_event_ids=display_event_ids,
                 )
             else:
                 inherited._consume(self, target)

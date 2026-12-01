@@ -331,7 +331,6 @@ class ConversationResolver:
             message_received_depth=facts.message_received_depth,
             dispatch_policy_source_kind=ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND if active_follow_up else None,
             origin=facts.origin,
-            routed_event_ids=facts.routed_event_ids,
         )
 
     async def coalescing_thread_id(

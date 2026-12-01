@@ -248,7 +248,12 @@ class _RecordingConversations:
     def note_edited_source(self, source_event_id: str) -> None:
         self.edited_sources.append(source_event_id)
 
-    async def reserve_response_lifecycle(self, response_envelope: MessageEnvelope) -> _ImmediateLifecycleReservation:  # noqa: ARG002
+    async def reserve_response_lifecycle(
+        self,
+        response_envelope: MessageEnvelope,  # noqa: ARG002
+        *,
+        display_event_ids: tuple[str, ...] = (),  # noqa: ARG002
+    ) -> _ImmediateLifecycleReservation:
         return _ImmediateLifecycleReservation()
 
     def reserve_waiting_human_message(
@@ -259,6 +264,7 @@ class _RecordingConversations:
         mentions_nobody: bool = False,  # noqa: ARG002
         transcript: str | None = None,  # noqa: ARG002
         mode: MidTurnMode = MidTurnMode.AUTO,  # noqa: ARG002
+        display_event_ids: tuple[str, ...] = (),  # noqa: ARG002
     ) -> QueuedHumanNoticeReservation | None:
         """Reserve nothing, as a conversation with no running reply does, for a call the coordinator would accept."""
         assert target.lifecycle_key == response_envelope.target.lifecycle_key

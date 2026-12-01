@@ -2463,17 +2463,20 @@ async def test_active_follow_up_turn_carries_the_notices_of_follow_ups_still_que
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("mode", "addressing"),
+    ("mode", "addressing", "requester_is_active"),
     [
-        pytest.param(MidTurnMode.QUEUE, None, id="unmentioned-queue"),
-        pytest.param(MidTurnMode.STEER, None, id="explicit-steer"),
-        pytest.param(MidTurnMode.AUTO, None, id="judged-correction"),
-        pytest.param(MidTurnMode.AUTO, True, id="admitted-team-request"),
+        pytest.param(MidTurnMode.QUEUE, None, False, id="unmentioned-queue"),
+        pytest.param(MidTurnMode.STEER, None, True, id="explicit-steer"),
+        pytest.param(MidTurnMode.AUTO, None, False, id="judged-correction"),
+        pytest.param(MidTurnMode.AUTO, True, False, id="admitted-team-request"),
+        pytest.param(MidTurnMode.AUTO, None, True, id="active-requesters-auto"),
     ],
 )
 async def test_held_follow_ups_keep_their_indicators_and_fifo_order_across_requesters(
     mode: MidTurnMode,
     addressing: bool | None,
+    *,
+    requester_is_active: bool,
 ) -> None:
     """A handoff releases interruption notices, not the live indicators for the still-queued follow-ups."""
     room = nio.MatrixRoom("!room:localhost", "@mindroom:localhost")
@@ -2482,17 +2485,17 @@ async def test_held_follow_ups_keep_their_indicators_and_fifo_order_across_reque
     alice, bob = "@alice:localhost", "@bob:localhost"
     lifecycle = ResponseLifecycleCoordinator()
     conversation = lifecycle._conversation_for(target)
-    conversation.bind_active_requester(bob if mode is MidTurnMode.STEER else alice)
+    conversation.bind_active_requester(alice if requester_is_active else bob)
     conversation.begin_response_turn()
-    during_alice: list[tuple[dict[str, str], ...]] = []
+    during_bob: list[tuple[dict[str, str], ...]] = []
 
     async def dispatch_batch(batch: PreparedTurn) -> None:
         for notice in (*batch.queued_follow_up_notices, *batch.notices):
             notice.release()
-        if batch.handled_turn.source_event_ids == ("$alice",):
-            conversation.bind_active_requester(alice)
+        if batch.handled_turn.source_event_ids == ("$bob",):
+            conversation.bind_active_requester(bob)
             assert conversation.pending_message_snapshot() == ()
-            during_alice.append(snapshot())
+            during_bob.append(snapshot())
 
     gate = CoalescingGate(
         dispatch_turn=dispatch_batch,
@@ -2504,9 +2507,9 @@ async def test_held_follow_ups_keep_their_indicators_and_fifo_order_across_reque
     snapshot = lifecycle.pending_mid_turn_callback(target)
     assert snapshot is not None
     for event_id, requester, send_mode, mentions in (
-        ("$alice", alice, MidTurnMode.QUEUE, False),
-        ("$bob", bob, mode, addressing),
-        ("$later", bob, MidTurnMode.QUEUE, None),
+        ("$bob", bob, MidTurnMode.QUEUE, False),
+        ("$alice", alice, mode, addressing),
+        ("$later", alice, MidTurnMode.QUEUE, None),
     ):
         event = _text_event(event_id, "Update the report for May", 1_000_000)
         event.source["content"][MID_TURN_MODE_KEY] = send_mode.value
@@ -2529,7 +2532,7 @@ async def test_held_follow_ups_keep_their_indicators_and_fifo_order_across_reque
         await _admit_ready(gate, key, pending)
 
     judge = None
-    if mode is MidTurnMode.AUTO and addressing is None:
+    if mode is MidTurnMode.AUTO and addressing is None and not requester_is_active:
         judge = MidTurnGate(
             active_text="Update the report for April",
             evaluate=AsyncMock(return_value=False),
@@ -2542,15 +2545,16 @@ async def test_held_follow_ups_keep_their_indicators_and_fifo_order_across_reque
     if judge is not None:
         judge.report_stop()
     conversation.mid_turn_gate = None
+    conversation.bind_active_requester(None)  # The active reply clears this before the coalescer releases notices.
     conversation.finish_response_turn()
     await gate.drain_all()
 
-    bob_queued = {"event_id": "$bob", "state": "queued"}
+    alice_queued = {"event_id": "$alice", "state": "queued"}
     later_queued = {"event_id": "$later", "state": "queued"}
-    assert during_alice == [(bob_queued, later_queued)]
+    assert during_bob == [(alice_queued, later_queued)]
     assert before_handoff == (
-        {"event_id": "$alice", "state": "queued"},
-        {**bob_queued, "state": "steering" if judge is not None or mode is MidTurnMode.STEER else "queued"},
+        {"event_id": "$bob", "state": "queued"},
+        {**alice_queued, "state": "steering" if judge is not None or mode is MidTurnMode.STEER else "queued"},
         later_queued,
     )
     assert snapshot() == ()

@@ -245,6 +245,7 @@ class TurnIngress:
                 response_envelope=envelope,
                 mentions_nobody=self._mentions_another_participant(room, event.source) is None,
                 mode=mid_turn_mode(event.source.get("content")),
+                display_event_ids=facts.routed_event_ids,
             )
         await self._enqueue_for_dispatch(
             event,
@@ -435,9 +436,11 @@ class TurnIngress:
         pending_event.for_this_agent = for_this_agent
         if not for_this_agent:
             # A notice a split-off turn already released stays, so no later edit asks the next requester's turn to wrap up.
-            if pending_event.notice is not None and pending_event.notice.active:
-                pending_event.notice.release()
-                pending_event.notice = None
+            if (notice := pending_event.notice) is not None:
+                notice.admitted_for_active_requester = False
+                if notice.active:
+                    notice.release()
+                    pending_event.notice = None
             return
         mentions_nobody = event.for_another_participant is None
         # A replay its sender edits again carries something new.
@@ -450,6 +453,7 @@ class TurnIngress:
                 mentions_nobody=mentions_nobody,
                 # The gate kept the mode the message was sent with on its edited content.
                 mode=mid_turn_mode(event.source.get("content")),
+                display_event_ids=pending_event.facts.routed_event_ids,
             )
         else:
             pending_event.notice.update(envelope, mentions_nobody=mentions_nobody)
