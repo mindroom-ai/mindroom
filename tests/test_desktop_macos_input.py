@@ -19,6 +19,7 @@ from mindroom.desktop.macos_input import (
     scroll_background,
     type_text_background,
 )
+from mindroom.desktop.os_safety import MINDROOM_SYNTHETIC_EVENT_USER_DATA
 
 WINDOW_RECT = DesktopRect(100, 200, 800, 600)
 
@@ -368,4 +369,7 @@ def test_keypress_background_maps_keycodes_clears_command_on_up_and_falls_back(
     skylight.post_returns = False
     keypress_background(42, None, ("enter",))
     assert [(pid, ev["keycode"], ev["down"]) for pid, ev in quartz.pid_posted] == [(42, 36, True), (42, 36, False)]
-    assert all("sl_fields" not in ev and "fields" not in ev for _, ev in quartz.pid_posted)
+    assert all(
+        "sl_fields" not in ev and ev["fields"] == {42: MINDROOM_SYNTHETIC_EVENT_USER_DATA}
+        for _, ev in quartz.pid_posted
+    )

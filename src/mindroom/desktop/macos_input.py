@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from mindroom.desktop import macos_skylight
+from mindroom.desktop.os_safety import tag_macos_synthetic_event
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -209,6 +210,7 @@ def _post_pid_key(
         api.CGEventKeyboardSetUnicodeString(key_down, utf16_length, unicode_chunk)
         api.CGEventKeyboardSetUnicodeString(key_up, utf16_length, unicode_chunk)
     for index, event in enumerate((key_down, key_up)):
+        tag_macos_synthetic_event(api, event)
         if window_id is not None:
             _stamp_window_fields(api, event, pid, window_id)
         if index:

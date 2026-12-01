@@ -661,7 +661,8 @@ Matrix sync callback
 | `desktop/shell.py` | Runs locally approved desktop shell commands through MindRoom's shell engine |
 | `desktop/login_environment.py` | Captures the account's login-shell environment once for locally approved desktop commands |
 | `desktop/shell_prompt.py` | Local terminal approval for shell commands requested through a terminal-owned Desktop bridge |
-| `desktop/observations.py` | Bounds observation references by requester, agent, session, application, and age |
+| `desktop/observations.py` | Bounds observation references by requester, agent, session, application, and age, and scrubs credentials from AX snapshots |
+| `desktop/os_safety.py` | Hard-blocked macOS security apps, lock-screen detection, IOKit display-sleep guard, credential redaction, passive physical Esc kill-switch, and per-app hints |
 | `desktop/displays.py` | Maps verified logical display bounds to capture pixel scale |
 | `desktop/input.py` | Defines the allowed application-local keyboard and scroll inputs |
 | `desktop/macos_input.py` | Sends bounded Quartz pointer input in global logical coordinates |

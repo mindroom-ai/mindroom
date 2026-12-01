@@ -16,7 +16,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 from uuid import uuid4
 
-from mindroom.desktop import macos_skylight
+from mindroom.desktop import macos_skylight, os_safety
 from mindroom.desktop.input import DESKTOP_SCROLL_DIRECTIONS, MINDROOM_APP_IDS
 from mindroom.desktop.macos_ax_activation import (
     CHROMIUM_APP_IDS,
@@ -32,6 +32,7 @@ from mindroom.desktop.macos_ax_helpers import (
     rect_coords_from_ax_values,
     resolve_title_ui_element_text,
 )
+from mindroom.desktop.os_safety import is_protected_system_app, protected_security_app_error
 from mindroom.desktop.state_diff import AccessibilityStateDiff, diff_accessibility_states, diff_result_fields
 
 if TYPE_CHECKING:
@@ -468,7 +469,9 @@ class DesktopApp:
 
 
 def app_targetable(app_id: str, allowed_app_ids: frozenset[str], *, all_apps: bool) -> bool:
-    """Return whether an app may be targeted: a saved one, or with ``all_apps`` any but MindRoom's own."""
+    """Return whether an app may be targeted: saved or ``all_apps``, never MindRoom or protected security apps."""
+    if is_protected_system_app(app_id):
+        return False
     return app_id in allowed_app_ids or (all_apps and app_id not in MINDROOM_APP_IDS)
 
 
@@ -707,10 +710,14 @@ class MacAccessibilityBackend:
             str(app.bundleIdentifier()): str(app.localizedName() or app.bundleIdentifier()) for app in applications
         }
         apps: list[DesktopApp] = []
-        listed = self._allowed_app_ids
+        listed = {app_id for app_id in self._allowed_app_ids if not is_protected_system_app(app_id)}
         if self.all_apps:
             # Only apps with a Dock presence; background agents and XPC services stay reachable by bundle id.
-            regular = {str(app.bundleIdentifier()) for app in applications if app.activationPolicy() == 0}
+            regular = {
+                str(app.bundleIdentifier())
+                for app in applications
+                if app.activationPolicy() == 0 and not is_protected_system_app(str(app.bundleIdentifier()))
+            }
             listed = listed | (regular - MINDROOM_APP_IDS) | {PRIMARY_SCREEN_APP_ID}
         for app_id in sorted(listed):
             if app_id == PRIMARY_SCREEN_APP_ID:
@@ -1078,6 +1085,8 @@ class MacAccessibilityBackend:
         """Revalidate exact state without activating and return the process/window target."""
         revalidate = self._current_window_state if allow_window_fallback else self._fresh_state
         stored = revalidate(app_id, state_id)
+        if stored.application is None:
+            _require_no_visible_protected_security_app()
         process_id = None if stored.application is None else int(stored.application.processIdentifier())
         return AccessibilityCapture(
             stored.public,
@@ -1099,6 +1108,7 @@ class MacAccessibilityBackend:
         stored = revalidate(app_id, state_id)
         application = stored.application
         if application is None:
+            _require_no_visible_protected_security_app()
             return KeyboardTarget(_primary_screen_keyboard_guard)
         if stored.window_reference is None:
             msg = "Accessibility target window is missing; request get_app_state again before typing."
@@ -1167,6 +1177,8 @@ class MacAccessibilityBackend:
     def prepare_capture(self, app_id: str, state_id: str) -> AccessibilityCapture:
         """Revalidate app identity and window geometry without raising the app."""
         current = self._current_capture_state(app_id, state_id)
+        if current.application is None:
+            _require_no_visible_protected_security_app()
         process_id = None if current.application is None else int(current.application.processIdentifier())
         attached_sheets = (
             tuple(
@@ -1422,11 +1434,23 @@ class MacAccessibilityBackend:
             utf16_location = len(raw_value[:location].encode("utf-16-le")) // 2
             utf16_length = len(text.encode("utf-16-le")) // 2
             return utf16_location, utf16_length
+        return self._resolve_numeric_selection_range(reference, start=start, end=end)
+
+    def _resolve_numeric_selection_range(
+        self,
+        reference: object,
+        *,
+        start: int | None,
+        end: int | None,
+    ) -> tuple[int, int]:
         if type(start) is not int or type(end) is not int or start < 0 or end < start:
             msg = "select_text start and end must be non-negative integers with start <= end."
             raise AccessibilityError(msg)
         raw_value = self._copy_attribute(reference, self._services.kAXValueAttribute)
         if isinstance(raw_value, str):
+            if _contains_redacted_sensitive_text(raw_value):
+                msg = "select_text numeric offsets cannot be applied to a field containing redacted sensitive content."
+                raise AccessibilityError(msg)
             if end > len(raw_value):
                 msg = "select_text range exceeds the target element's text length."
                 raise AccessibilityError(msg)
@@ -2943,6 +2967,7 @@ class ScreenshotOnlyAccessibilityBackend:
     def prepare_capture(self, app_id: str, state_id: str) -> AccessibilityCapture:
         """Validate that capture still targets the latest screen geometry."""
         self._require_primary(app_id)
+        _require_no_visible_protected_security_app()
         if self._state is None or self._state.state_id != state_id:
             msg = "Desktop state is stale; request get_app_state again before acting."
             raise AccessibilityError(msg)
@@ -3056,8 +3081,14 @@ class ScreenshotOnlyAccessibilityBackend:
             raise AccessibilityError(msg)
 
 
+def _require_no_visible_protected_security_app() -> None:
+    if (blocked := os_safety.find_visible_protected_security_app()) is not None:
+        raise AccessibilityError(protected_security_app_error(blocked, via_primary_screen=True))
+
+
 def _primary_screen_keyboard_guard() -> None:
-    """Accept any focused app: the primary-screen target already covers the whole screen."""
+    """Fail closed before any primary-screen keyboard input if a protected security app is visible."""
+    _require_no_visible_protected_security_app()
 
 
 def _application_name(application: _RunningApplication, app_id: str) -> str:
@@ -3436,6 +3467,15 @@ def _bounded_value(value: object) -> str | int | float | bool | None:
     if isinstance(value, float) and math.isfinite(value):
         return value
     return None
+
+
+def _contains_redacted_sensitive_text(raw_value: str) -> bool:
+    if os_safety.redact_sensitive_text(raw_value) != raw_value:
+        return True
+    if len(raw_value) <= _MAX_TEXT_LENGTH:
+        return False
+    bounded_value = raw_value[:_MAX_TEXT_LENGTH]
+    return os_safety.redact_sensitive_text(bounded_value) != bounded_value
 
 
 def _is_secure_role(role: str, subrole: str | None) -> bool:
