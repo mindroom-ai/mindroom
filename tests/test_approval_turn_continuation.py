@@ -254,7 +254,7 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
         paths,
     )
     has_folded_wake = Mock(return_value=True)
-    monkeypatch.setattr(approval_execution_module, "has_folded_wake", has_folded_wake)
+    monkeypatch.setattr("mindroom.history.run_checkpoint.has_folded_wake", has_folded_wake)
     identity = _identity("named-worker-approval")
     args = {"args": ["printf", "approved"], "worker": "build"}
     model = _CheckedModel([_call("run_shell_command", "approved", **args), answer("Done.")])
@@ -1629,9 +1629,9 @@ async def test_a_model_switch_after_an_approval_fold_keeps_the_new_blocker_on_em
     assert store.save_run(session, record, record_usage=False) == "written"
     unread = [second]
 
-    async def read_and_acknowledge_blocker(notices: JobNotices) -> list[str]:
+    async def read_and_acknowledge_blocker(notices: JobNotices, *, split_blockers: bool = False) -> list[str]:
         # A parent-channel read consumes B once, when the new model opens a fresh notices scope.
-        return [unread.pop(0)] if notices.started and unread else []
+        return [unread.pop(0)] if split_blockers and notices.started and unread else []
 
     monkeypatch.setattr("mindroom.tool_jobs.notices._unnoticed_notice", read_and_acknowledge_blocker)
     config.background_tool_jobs.enabled = True

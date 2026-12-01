@@ -9,9 +9,7 @@ from itertools import groupby
 from typing import TYPE_CHECKING
 
 from mindroom.delegation.parent_updates import render_parent_handoff, undelivered_updates
-from mindroom.hooks.enrichment import render_enrichment_block, render_transient_context
-from mindroom.hooks.types import EnrichmentItem
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.tool_jobs.conversation import current_conversation, current_ended_jobs
 from mindroom.tool_jobs.runtime import describe_job, parent_channel
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
@@ -20,6 +18,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
     from mindroom.agent_loop.model_loop import AfterToolBatchHook
+    from mindroom.llm.messages import Message
     from mindroom.tool_jobs.runtime import BackgroundJob
 
 
@@ -56,7 +55,7 @@ def _job_notice_text(jobs: Sequence[BackgroundJob], notice: str) -> str:
     return "\n".join([*lines, notice])
 
 
-async def _unnoticed_notice(notices: JobNotices) -> list[str]:
+async def _unnoticed_notice(notices: JobNotices, *, split_blockers: bool = False) -> list[str]:
     """Describe newly ended jobs and unread child updates, and count both as told."""
     context = get_tool_runtime_context()
     if context is None:
@@ -73,8 +72,11 @@ async def _unnoticed_notice(notices: JobNotices) -> list[str]:
                 await runtime.acknowledge_parent_updates(job.job_id, updates[-1].seq)
                 subagent_id = job.adapter["child"]["subagent_id"]
                 heading = f"Running subagent `{subagent_id}`, job {describe_job(job)}:"
-                # Keep routine updates together, but give each blocker its own summary unit.
-                for _, group in groupby(updates, key=lambda note: note.seq if note.kind == "blocker" else None):
+                # Give each blocker its own summary unit only for turn-start handoffs.
+                for _, group in groupby(
+                    updates,
+                    key=lambda note: note.seq if split_blockers and note.kind == "blocker" else None,
+                ):
                     chunk = tuple(group)
                     attachment_ids = [aid for note in chunk for aid in note.attachment_ids]
                     notes.append(render_parent_handoff(chunk, attachment_ids, heading=heading))
@@ -110,25 +112,14 @@ async def turn_start_job_context_messages() -> tuple[Message, ...]:
         notices.started = True
         # Read before the ended jobs, so a job that ends between the two reads is in one of them.
         continued = _continued_jobs()
-        notes = await _unnoticed_notice(notices)
+        notes = await _unnoticed_notice(notices, split_blockers=True)
         continued = [job for job in continued if job.job_id not in notices.noticed]
         context = get_tool_runtime_context()
         if continued and context is not None:
             notice = context.current_config.get_prompt("BACKGROUND_JOBS_CONTINUED_NOTICE")
             notes.append(_job_notice_text(continued, notice))
         notices.start_notes = tuple(notes)
-    messages = []
-    for note in notices.start_notes:
-        item = EnrichmentItem(key="background_jobs", text=note, cache_policy="volatile", persist=False)
-        messages.append(
-            Message(
-                role="user",
-                content=render_transient_context((render_enrichment_block([item]),)),
-                is_turn_context=True,
-                meta=MessageMeta(runtime_event="handoff"),
-            ),
-        )
-    return tuple(messages)
+    return tuple(runtime_enrichment_message("background_jobs", note, event="handoff") for note in notices.start_notes)
 
 
 def job_notice_hook(entity_name: str) -> AfterToolBatchHook:

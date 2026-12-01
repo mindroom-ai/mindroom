@@ -34,7 +34,7 @@ from mindroom.history.request_messages import build_request, replayed_history
 from mindroom.history.runtime import note_prepared_history_timing
 from mindroom.history.session_context import load_bound_scope_session
 from mindroom.hooks import render_enrichment_block, render_system_enrichment_block, render_transient_context
-from mindroom.llm.messages import EMPTY_META, Message
+from mindroom.llm.messages import EMPTY_META, Message, wake_prompt_event
 from mindroom.llm.provider import ModelRequest, RequestOverrides
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
 from mindroom.llm.runs import RunStatus, run_tool_executions
@@ -433,7 +433,6 @@ class _TeamTurn:
         live_ai_run: ReplyAiRunProgress | None = None,
     ) -> tuple[TeamAttempt, AsyncIterator[TeamRunEvent]]:
         """Build the attempt's team and prepared input, and return its state with the run's event stream."""
-        continuation_state = continuation_state.after_wake_fold(prompt_folded=run.record.prompt_folded)
         members = self.members_for_attempt(continuation_state)
         config = self.config
         # Resolve the runtime model once here and hand it down so the team spec and the run metadata cannot disagree.
@@ -489,10 +488,8 @@ class _TeamTurn:
                 prior_usage=tuple(run.prior_usage.values()),
             )
         run.run_metadata = prepared.run_metadata
-        run.turn_input = TurnInput(
-            context=prepared.turn.context,
-            prompt_runtime_event="wake" if prepared.turn.prompt.meta.runtime_event == "wake" else None,
-        )
+        turn = prepared.turn
+        run.turn_input = TurnInput(context=turn.context, prompt_runtime_event=wake_prompt_event(turn.prompt.meta))
         presentation = TeamStreamPresentation.new(
             members.requested_agent_names,
             members.display_names,

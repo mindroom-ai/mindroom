@@ -116,10 +116,9 @@ class TurnRecorder:
 
     def interrupted_snapshot(self, *, response_event_id: str | None = None) -> InterruptedReplaySnapshot:
         """Build one canonical interrupted snapshot from the recorded facts and the event the reply shows."""
-        saved_prompt = self.turn_input.prompt_text if self.prompt_folded else None
         return build_interrupted_replay_snapshot(
-            user_message=saved_prompt if self.prompt_folded else self.user_message,
-            user_message_is_structured=saved_prompt is not None or self.user_message_is_structured,
+            user_message=self.user_message,
+            user_message_is_structured=self.user_message_is_structured,
             partial_text=self.assistant_text,
             completed_tools=self.completed_tools,
             interrupted_tools=self.interrupted_tools,
@@ -128,4 +127,5 @@ class TurnRecorder:
             original_status=self.original_status or RunStatus.cancelled,
             folded_tool_call_ids=self.folded_tool_call_ids,
             turn_input=self.turn_input,
+            prompt_folded=self.prompt_folded,
         )

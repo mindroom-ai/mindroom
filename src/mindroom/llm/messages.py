@@ -77,6 +77,11 @@ def is_consumable_runtime_event(message: Message) -> bool:
     return message.meta.runtime_event is not None or is_parent_steering_message(message)
 
 
+def wake_prompt_event(meta: MessageMeta | None) -> Literal["wake"] | None:
+    """Preserve provenance only for a runtime wake used as the prompt."""
+    return "wake" if meta is not None and meta.runtime_event == "wake" else None
+
+
 def is_standing_turn_context(message: Message) -> bool:
     """Return whether the context should stay verbatim for the whole turn."""
     return message.is_turn_context and not is_consumable_runtime_event(message)
@@ -427,5 +432,6 @@ __all__ = [
     "system_text",
     "system_texts",
     "tool_result_view",
+    "wake_prompt_event",
     "with_joined_system",
 ]

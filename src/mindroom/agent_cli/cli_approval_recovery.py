@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -37,9 +36,9 @@ from mindroom.response_turn import (
     ResponsePausedForApproval,
     ResponseTurnContext,
     apply_exact_approval_decisions,
+    wake_was_folded,
 )
 from mindroom.session_storage.store import write_with_session_state
-from mindroom.session_storage.summary_rows import has_folded_wake
 from mindroom.tool_system.agent_tool_calls import AgentToolCallMedia, AgentToolCallStep, execute_agent_tool_call
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
@@ -323,26 +322,19 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
     turn_input = stored_turn_input(persisted.messages)
     wake_folded = continuation.origin.intent is TurnIntent.JOB_FOLLOW_UP and (
         turn_input.prompt_folded
-        or await asyncio.to_thread(
-            has_folded_wake,
-            store,
-            session_id=session.session_id,
-            scope_key=owner_scope(session).key,
-            event_ids=continuation.source_event_ids,
-        )
+        or await wake_was_folded(store, session.session_id, owner_scope(session), continuation.source_event_ids)
     )
     prompt = "" if wake_folded else continuation.request_body
-    saved_prompt = turn_input.prompt_text if wake_folded else None
     snapshot = build_interrupted_replay_snapshot(
-        user_message=saved_prompt if wake_folded else prompt,
-        user_message_is_structured=saved_prompt is not None,
+        user_message=continuation.request_body,
         partial_text=paused_answer.text,
         completed_tools=completed_trace,
         interrupted_tools=interrupted_trace,
         run_metadata=persisted.metadata,
         response_event_id=continuation.response_event_id,
         # The paused run's metadata marks the thread messages its turn read seen, so the replay run keeps its input.
-        turn_input=replace(turn_input, prompt_folded=True) if wake_folded and saved_prompt is None else turn_input,
+        turn_input=turn_input,
+        prompt_folded=wake_folded,
     )
     # The replay run and the state the recovered call left commit together.
     await write_with_session_state(

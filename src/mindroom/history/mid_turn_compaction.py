@@ -38,7 +38,6 @@ from mindroom.history.summary_message import (
     compaction_summary_message,
     compaction_summary_text,
     is_compaction_summary,
-    is_scope_summary,
     mark_summary_follows,
 )
 from mindroom.history.tool_pruning import (
@@ -515,7 +514,7 @@ async def _summarize(
                 model=compaction.model,
             )
             summary_message = compaction_summary_message(summary, run_local=True)
-            rewritten, to_mark = _rewritten_messages(messages, layout, summary_message)
+            rewritten = _rewritten_messages(messages, layout, summary_message)
             # Sizing can tokenize the whole request, so it stays off the event loop that serves every room.
             rewritten_tokens = await asyncio.to_thread(size_request, rewritten)
             compacted_run_count = 1 if (layout.folded and not layout.history) else None
@@ -542,7 +541,7 @@ async def _summarize(
                     mode=hook_mode,
                     compacted_run_count=compacted_run_count,
                 )
-                _apply_rewrite(messages, rewritten, to_mark, layout, record)
+                _apply_rewrite(messages, rewritten, layout, record, mark_stem=False)
                 await emit_compaction_hook(
                     event_name=EVENT_COMPACTION_AFTER,
                     scope=compaction.scope,
@@ -635,27 +634,26 @@ async def _compact_scope(
         )
     fold = _fold(record, layout)
     folded_calls = _folded_calls(fold)
-    prepared: tuple[Message, list[Message], tuple[Message, ...]] | None = None
+    prepared: tuple[Message, list[Message]] | None = None
     committed_summary: list[Message] = []
 
     def size_rewritten(summary: str) -> int:
         nonlocal prepared
         summary_message = compaction_summary_message(summary, run_local=False)
-        rewritten, to_mark = _rewritten_messages(messages, layout, summary_message)
-        after_tokens = size_request(rewritten)
-        prepared = (summary_message, rewritten, to_mark)
-        return after_tokens
+        rewritten = _rewritten_messages(messages, layout, summary_message)
+        prepared = (summary_message, rewritten)
+        return size_request(rewritten)
 
     def on_commit(_summary: str) -> None:
         # Runs together with the row's commit, so a stopped or failed reply's record leaves the folded calls out.
         assert prepared is not None
-        summary_message, rewritten, to_mark = prepared
+        summary_message, rewritten = prepared
         committed_summary.append(summary_message)
         if compaction.turn_recorder is not None:
             compaction.turn_recorder.record_folded_tool_calls(folded_calls, prompt_folded=layout.prompt_folded)
         if layout.handoff_folded and compaction.on_handoff_folded is not None:
             compaction.on_handoff_folded()
-        _apply_rewrite(messages, rewritten, to_mark, layout, record)
+        _apply_rewrite(messages, rewritten, layout, record, mark_stem=True)
 
     plan = inputs.execution_plan
     snapshots = _snapshots(record, layout, inputs)
@@ -914,27 +912,23 @@ def _summary_usage_recorder(
     )
 
 
-def _rewritten_messages(
-    messages: Sequence[Message],
-    layout: _Layout,
-    summary_message: Message,
-) -> tuple[list[Message], tuple[Message, ...]]:
-    """Build the rewritten request and the kept stem to mark on commit, without mutating any messages."""
-    to_mark = layout.before_summary if is_scope_summary(summary_message) else ()
-    rewritten = [*messages[: layout.leading], *layout.before_summary, summary_message, *layout.after_summary]
-    return rewritten, to_mark
+def _rewritten_messages(messages: Sequence[Message], layout: _Layout, summary_message: Message) -> list[Message]:
+    """Build the rewritten request without mutating any messages."""
+    return [*messages[: layout.leading], *layout.before_summary, summary_message, *layout.after_summary]
 
 
 def _apply_rewrite(
     messages: list[Message],
     rewritten: list[Message],
-    to_mark: tuple[Message, ...],
     layout: _Layout,
     record: AnyRunRecord,
+    *,
+    mark_stem: bool,
 ) -> None:
     """Apply a prepared rewrite to live ``messages`` and ``record`` after validation/commit succeeds."""
-    for message in to_mark:
-        mark_summary_follows(message)
+    if mark_stem:
+        for message in layout.before_summary:
+            mark_summary_follows(message)
     messages[:] = rewritten
     carry_request_usage(record, layout.folded)
 

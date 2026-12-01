@@ -397,6 +397,7 @@ async def test_run_local_tool_loop_compacts_and_finishes(
     assert len(summaries) == 1
     assert summaries[0].from_history is False
     assert _ends_with_prompt_then_summary(compacted)
+    assert not any(summary_follows(message) for message in compacted.messages)
     assert "tool" not in compacted.roles
     assert all(message.role != "assistant" for message in compacted.messages)
     stored_roles = [message.role for message in output.messages]
@@ -887,7 +888,7 @@ async def test_model_switch_and_empty_retry_keep_the_wake_and_handoff_not_replay
     install_model_providers(monkeypatch, {"default": original_model, "alternate": alternate})
     handoff = "Job 42 has ended."
 
-    async def unseen_notes(_notices: JobNotices) -> list[str]:
+    async def unseen_notes(_notices: JobNotices, *, split_blockers: bool = False) -> list[str]:  # noqa: ARG001
         return [handoff]
 
     monkeypatch.setattr("mindroom.tool_jobs.notices._unnoticed_notice", unseen_notes)

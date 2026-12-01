@@ -10,6 +10,7 @@ tool, since its replay sends the prompt again; a run its user stopped, once a re
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -234,6 +235,11 @@ class InterruptedTurn(NamedTuple):
     prompt_folded: bool = False
 
 
+async def wake_was_folded(store: ConversationStore, session_id: str, scope: HistoryScope, ids: Collection[str]) -> bool:
+    """Check the stored scope off the event loop before resuming a wake turn."""
+    return await asyncio.to_thread(has_folded_wake, store, session_id=session_id, scope_key=scope.key, event_ids=ids)
+
+
 def recover_interrupted_turn(
     store: ConversationStore,
     session_id: str,
@@ -310,4 +316,5 @@ __all__ = [
     "recover_interrupted_turn",
     "recover_stopped_run",
     "save_run_checkpoint",
+    "wake_was_folded",
 ]

@@ -1170,10 +1170,25 @@ def test_a_stop_before_the_next_attempt_keeps_the_thread_messages_no_stored_turn
     assert bool(snapshot.user_message) == (wake != "folded")
 
 
+def test_an_interrupted_retry_keeps_its_stored_prompt_verbatim_after_the_wake_folded() -> None:
+    """The retry's saved prompt is structured and keeps the exact bytes of the request prefix."""
+    saved_prompt = "  <context>Continue the reply.</context>\n  "
+    recorder = TurnRecorder(
+        user_message=BACKGROUND_JOBS_FOLLOW_UP_PROMPT,
+        prompt_folded=True,
+        turn_input=TurnInput(prompt_text=saved_prompt),
+    )
+
+    snapshot = recorder.interrupted_snapshot()
+
+    assert snapshot.user_message == saved_prompt
+    assert snapshot.user_message_is_structured
+
+
 def test_an_empty_run_s_retry_runs_under_a_run_id_of_its_own() -> None:
     """The retry never reuses the empty attempt's run id, whose usage the retry's save would replace.
 
-    A scoped fold does not change the retry's prompt identity. The turn records the retry's run, the run that answered.
+    A scoped fold changes the retry's prompt, but not its history boundary. The turn records the run that answered.
     """
     recorder = _FakeTurnRecorder()
     attempts: list[TurnContinuationRunState] = []
@@ -1203,7 +1218,8 @@ def test_an_empty_run_s_retry_runs_under_a_run_id_of_its_own() -> None:
     first, retry = attempts
     assert first.active_run_id == "run-1"
     assert retry.active_run_id not in (None, "run-1")
-    assert replace(retry, active_run_id=first.active_run_id) == first
+    assert retry.active_prompt.startswith("[SYSTEM NOTICE - EMPTY RESPONSE RETRY]")
+    assert replace(retry, active_run_id=first.active_run_id, active_prompt=first.active_prompt) == first
     assert recorder.run_id == retry.active_run_id
 
 

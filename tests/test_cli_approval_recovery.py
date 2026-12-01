@@ -565,7 +565,7 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
         _actions(name, action, requires_confirmation=True, stop_after_tool_call=bool(control)),
     )
     has_folded_wake = Mock(return_value=True)
-    monkeypatch.setattr(cli_approval_recovery, "has_folded_wake", has_folded_wake)
+    monkeypatch.setattr("mindroom.history.run_checkpoint.has_folded_wake", has_folded_wake)
     store = create_agent_state_storage("helper", tmp_path)
     persisted, session = _saved(
         store,

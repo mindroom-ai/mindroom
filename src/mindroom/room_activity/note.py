@@ -12,9 +12,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.config.resolution import room_activity
 from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY
-from mindroom.hooks.enrichment import render_enrichment_block, render_transient_context
-from mindroom.hooks.types import EnrichmentItem
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_visible_messages import message_preview, trusted_visible_sender_ids
 from mindroom.matrix.conversation_reads import projected_visible_message
@@ -29,12 +27,12 @@ if TYPE_CHECKING:
     from mindroom.config.room_activity import RoomActivityConfig
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.reads import ThreadActivity
+    from mindroom.llm.messages import Message
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.response_turn import ResponseTurnContext
 
 logger = get_logger(__name__)
-_ROOM_ACTIVITY_ENRICHMENT_KEY = "room_activity"
 _MINUTE_MS = 60_000
 # The newest messages of the window one note counts; a busier window leaves its oldest uncounted.
 _ROW_LIMIT = 1_000
@@ -100,15 +98,7 @@ async def room_activity_context_message(
     except Exception as error:
         logger.warning("Room activity note unavailable", room_id=ctx.room_id, error_type=type(error).__name__)
         return None
-    if note is None:
-        return None
-    item = EnrichmentItem(key=_ROOM_ACTIVITY_ENRICHMENT_KEY, text=note, cache_policy="volatile", persist=False)
-    return Message(
-        role="user",
-        content=render_transient_context((render_enrichment_block([item]),)),
-        is_turn_context=True,
-        meta=MessageMeta(runtime_event="notice"),
-    )
+    return None if note is None else runtime_enrichment_message("room_activity", note, event="notice")
 
 
 async def _room_activity_note(

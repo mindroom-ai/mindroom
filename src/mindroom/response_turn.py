@@ -50,11 +50,11 @@ from mindroom.delegation.state import DelegationState
 from mindroom.error_handling import describe_reply_error, model_error_labels
 from mindroom.helper_usage import helper_usage_context
 from mindroom.history.interrupted_replay import NO_TURN_INPUT, TurnInput, persist_interrupted_replay_snapshot
-from mindroom.history.run_checkpoint import recover_stopped_run
+from mindroom.history.run_checkpoint import recover_stopped_run, wake_was_folded
 from mindroom.history.session_context import load_scrubbed_scope_session
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
-from mindroom.llm.messages import EMPTY_META, MessageMeta
+from mindroom.llm.messages import EMPTY_META, MessageMeta, wake_prompt_event
 from mindroom.llm.request_context import bind_llm_request_log_context
 from mindroom.llm.runs import RunRequirement, RunStatus, ToolExecution
 from mindroom.logging_config import get_logger
@@ -130,6 +130,7 @@ __all__ = [
     "skip_unapproved_attempt",
     "stream_response_turn",
     "stream_with_llm_request_log_context",
+    "wake_was_folded",
 ]
 
 
@@ -1020,10 +1021,6 @@ def _settle_empty_run(
     return True
 
 
-def _initial_turn_input(ctx: ResponseTurnContext) -> TurnInput:
-    return TurnInput(prompt_runtime_event="wake") if ctx.prompt_meta.runtime_event == "wake" else NO_TURN_INPUT
-
-
 def _drop_spent_attempt(ctx: ResponseTurnContext, run: TurnRunState, resolution: CompletedAttempt) -> None:
     """Drop the attempt a retry or a continuation follows, keeping its finished calls and its usage for the turn.
 
@@ -1032,7 +1029,8 @@ def _drop_spent_attempt(ctx: ResponseTurnContext, run: TurnRunState, resolution:
     """
     run.prior_completed_tools = (*run.prior_completed_tools, *resolution.completed_tools)
     if not resolution.is_empty:
-        run.turn_input = NO_TURN_INPUT if run.record.prompt_folded else _initial_turn_input(ctx)
+        event = None if run.record.prompt_folded else wake_prompt_event(ctx.prompt_meta)
+        run.turn_input = TurnInput(prompt_runtime_event=event)
     if resolution.usage is not None:
         run_id = resolution.attempt_run_id or resolution.run_id
         assert run_id is not None, "an attempt that reported usage ran a run"
@@ -1265,7 +1263,7 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
     run = TurnRunState(
         record=sinks.turn_recorder or TurnRecorder(),
         prior_usage=prior_usage,
-        turn_input=_initial_turn_input(ctx),
+        turn_input=TurnInput(prompt_runtime_event=wake_prompt_event(ctx.prompt_meta)),
     )
     run.record.start(
         user_message=adapter.user_message,
@@ -1284,9 +1282,10 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
                     resolution = resumed_attempt
                     resumed_attempt = None
                 else:
+                    active = continuation.after_wake_fold(prompt_folded=run.record.prompt_folded)
                     attempt_stream = context_bound_async_stream(
                         context_factory=lambda: helper_usage_context(scope_context),
-                        stream_factory=partial(adapter.run_attempt, run, continuation),
+                        stream_factory=partial(adapter.run_attempt, run, active),
                     )
                     async with closing_async_stream(attempt_stream):
                         async for item in attempt_stream:

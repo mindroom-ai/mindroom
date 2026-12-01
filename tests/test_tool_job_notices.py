@@ -23,6 +23,7 @@ from mindroom.delegation.parent_updates import (
 )
 from mindroom.history.summary_input import build_summary_input
 from mindroom.history.turn_recorder import TurnRecorder
+from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord
 from mindroom.prompts import BACKGROUND_JOBS_ENDED_NOTICE
 from mindroom.response_turn import TurnContinuationRunState
@@ -37,6 +38,7 @@ from mindroom.tool_jobs.notices import (
     _job_notice_text,
     clear_turn_start_job_notes,
     job_notice_context,
+    job_notice_hook,
     turn_start_job_context_messages,
 )
 from mindroom.tool_jobs.runtime import BackgroundOutcome, register_background_runtime
@@ -62,7 +64,6 @@ if TYPE_CHECKING:
     from typing import Literal
 
     from mindroom.agent_modes import AgentMode
-    from mindroom.llm.messages import Message
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_jobs.runtime import ToolJobRuntime
@@ -148,6 +149,14 @@ async def _run(
 
 def _tool_results(record: RunRecord) -> list[str]:
     return [str(message.content) for message in record.messages or [] if message.role == "tool"]
+
+
+async def _after_tool_batch_notice(context: ToolRuntimeContext) -> str:
+    """Return the notice appended to a tool result in a fresh notice scope."""
+    result = Message(role="tool", content="tool output")
+    with tool_runtime_context(context), job_notice_context(JobNotices()):
+        await job_notice_hook(context.recipient)([result], [result])
+    return result.get_content_string()
 
 
 @pytest.mark.asyncio
@@ -398,6 +407,14 @@ async def test_background_job_handoffs_survive_an_oversized_summary_input_in_ord
         assert [i for i, text in enumerate(handoff_texts) if report.attachment_id in text] == [2]
         assert context.runtime_attachment_ids == [report.attachment_id]
         assert runtime.acknowledge_parent_updates.await_args_list == [call("job_1", 6), call("job_2", 2)]
+
+        # When the same unread updates arrive mid-turn, each subagent instead has one heading on the tool result.
+        text = await _after_tool_batch_notice(context)
+        assert [line for line in text.splitlines() if line.startswith("Running subagent")] == [
+            "Running subagent `child_1`, job `job_1` (tool_finished):",
+            "Running subagent `child_2`, job `job_2` (tool_finished):",
+        ]
+
         # Mid-turn compaction snapshots each folded message in a separate run and sizes as many as fit at a time.
         pending = [RunRecord(run_id=f"folded-{i}", messages=[handoff]) for i, handoff in enumerate(handoffs)]
         history_settings = context.config.resolve_scope("leader").history_settings

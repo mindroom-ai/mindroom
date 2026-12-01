@@ -66,7 +66,7 @@ from mindroom.hooks import (
 )
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import ReasoningDelta, RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
-from mindroom.llm.messages import EMPTY_META, Message
+from mindroom.llm.messages import EMPTY_META, Message, wake_prompt_event
 from mindroom.llm.prompt_cache import PromptCachePolicy
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -519,10 +519,8 @@ def _begin_attempt(
     """Record one prepared attempt on the turn's run state, and return where it is stored and its request."""
     prepared_run = run_context.prepared_run
     run.run_metadata = run_context.metadata
-    run.turn_input = TurnInput(
-        context=prepared_run.turn.context,
-        prompt_runtime_event="wake" if prepared_run.turn.prompt.meta.runtime_event == "wake" else None,
-    )
+    turn = prepared_run.turn
+    run.turn_input = TurnInput(context=turn.context, prompt_runtime_event=wake_prompt_event(turn.prompt.meta))
     storage = bind_turn_session(
         run,
         replays=lambda record: replays_as_turn(
@@ -1136,7 +1134,6 @@ async def _prepare_agent_run_context(
     on_model_resolved: Callable[[str], None] | None = None,
 ) -> _AgentRunContext:
     """Prepare one attempt of an agent response, as its ``continuation`` state asks, through metadata assembly."""
-    continuation = continuation.after_wake_fold(prompt_folded=turn_recorder.prompt_folded)
     model_name = continuation.active_model_name or ctx.active_model_name
     ctx = replace(
         ctx,
