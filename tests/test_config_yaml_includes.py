@@ -590,6 +590,7 @@ class TestPartialSourceFiles:
         assert isinstance(attempt.error, ConfigIncludeError)
         assert attempt.source_files == files
         assert attempt.uses_includes is uses_includes
+        assert attempt.failure_receipt_fingerprint is None
 
     def test_parse_time_failure_carries_files_read_so_far(self, tmp_path: Path) -> None:
         """A syntax error mid-tree records every file read up to and including the broken one."""
@@ -603,6 +604,7 @@ class TestPartialSourceFiles:
         assert partial_source_files(exc_info.value) == frozenset(
             {config_path.resolve(), good.resolve(), bad.resolve()},
         )
+        assert partial_source_uses_includes(exc_info.value) is True
 
     def test_validation_time_failure_carries_the_full_file_set(self, tmp_path: Path) -> None:
         """A parsed-but-invalid config exposes the complete source set on the exception."""
@@ -617,6 +619,7 @@ class TestPartialSourceFiles:
         assert files is not None
         assert split_path.resolve() in files
         assert len(files) == 6
+        assert partial_source_uses_includes(exc_info.value) is True
 
 
 class TestRoundTripEquivalence:

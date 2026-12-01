@@ -33,6 +33,11 @@ logger = get_logger(__name__)
 class ConfigLoad:
     """Everything one read of the config files produced, whether or not it validated.
 
+    ``source_fingerprint`` is the API publication identity: the root-byte digest
+    once read, the full source-tree fingerprint once parsed, or the persisted
+    fingerprint after migration. ``failure_receipt_fingerprint`` attributes a
+    user load error only to a fully parsed source tree, never to partial reads
+    or unexpected exceptions.
     ``uses_includes`` is None when the load failed before it could tell.
     ``error`` is the exception that failed the load, kept so the reload owner
     reports a failure exactly as a raising loader would. ``superseded`` marks a
@@ -45,6 +50,7 @@ class ConfigLoad:
     uses_includes: bool | None
     error: Exception | None = None
     superseded: bool = False
+    failure_receipt_fingerprint: str | None = None
 
     @property
     def loaded(self) -> bool:
@@ -75,6 +81,8 @@ def raw_source_fingerprint(source: bytes | str) -> str:
 def load_config_attempt(runtime_paths: RuntimePaths) -> ConfigLoad:
     """Load and validate the config files once, reporting a failure instead of raising it."""
     source_fingerprint: str | None = None
+    parsed_fingerprint: str | None = None
+    failure_receipt_fingerprint: str | None = None
     source_files: frozenset[Path] | None = None
     uses_includes: bool | None = None
     config: Config | None = None
@@ -89,7 +97,8 @@ def load_config_attempt(runtime_paths: RuntimePaths) -> ConfigLoad:
             source=source_bytes,
         )
         source_files = frozenset(source_digests)
-        source_fingerprint = source_files_fingerprint(runtime_paths.config_path, source_digests)
+        parsed_fingerprint = source_files_fingerprint(runtime_paths.config_path, source_digests)
+        source_fingerprint = parsed_fingerprint
         runtime_config = validate_loaded_config_source(
             data,
             source_digests,
@@ -113,6 +122,7 @@ def load_config_attempt(runtime_paths: RuntimePaths) -> ConfigLoad:
         if uses_includes is None:
             uses_includes = partial_source_uses_includes(exc)
         error = exc
+        failure_receipt_fingerprint = parsed_fingerprint
     except Exception as exc:
         logger.exception("Failed to load config", config_path=str(runtime_paths.config_path))
         error = exc
@@ -130,4 +140,5 @@ def load_config_attempt(runtime_paths: RuntimePaths) -> ConfigLoad:
         source_files=source_files,
         uses_includes=uses_includes,
         error=error,
+        failure_receipt_fingerprint=failure_receipt_fingerprint,
     )

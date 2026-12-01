@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import shutil
+from functools import partial
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
 import pytest
 
+from mindroom.api.config_lifecycle import load_config_into_app
+from mindroom.config.reload_status import ConfigReloadStatus
 from mindroom.config.runtime import load_config
+from mindroom.config.yaml_includes import source_files_fingerprint
 from mindroom.constants import resolve_runtime_paths
+from tests.api.conftest import api_snapshot, make_api_app
 from tests.conftest import make_config_reload_lifecycle
 
 if TYPE_CHECKING:
@@ -91,36 +97,62 @@ async def test_comment_only_edit_is_acknowledged(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["validation", "apply"])
-async def test_failure_reports_the_attempted_source(tmp_path: Path, failure: str) -> None:
-    """Rejected config and failed runtime application cannot produce a success receipt."""
+@pytest.mark.parametrize(
+    ("failure", "child_source"),
+    [
+        ("parse", "enable_streaming: [unclosed\n"),
+        ("validation", "enable_streaming: invalid\n"),
+        ("apply", "enable_streaming: false\n"),
+    ],
+)
+async def test_failure_keeps_publication_identity_separate_from_runtime_receipt(
+    tmp_path: Path,
+    failure: str,
+    child_source: str,
+) -> None:
+    """An incomplete tree still publishes a revision but cannot authorize a bundle rollback."""
     path = tmp_path / "config.yaml"
     path.write_text("{}\n")
-    lifecycle = make_config_reload_lifecycle(_paths(tmp_path))
-    current = load_config(lifecycle.runtime_paths)
-    lifecycle.current_config = lambda: current
+    paths = _paths(tmp_path)
+    api_app = make_api_app(paths)
+    load = partial(load_config_into_app, paths, api_app)
+    current = load().loaded_config()
+    before = api_snapshot(api_app)
+    lifecycle = make_config_reload_lifecycle(paths, current_config=current, load_config=load)
     lifecycle._record_applied(current)
-    path.write_text(
-        "defaults: {enable_streaming: invalid}\n"
-        if failure == "validation"
-        else "defaults: {enable_streaming: false}\n",
-    )
+    child = tmp_path / "defaults.yaml"
+    path.write_text("defaults: !include defaults.yaml\n")
+    child.write_text(child_source)
+    digests = {file.resolve(): hashlib.sha256(file.read_bytes()).hexdigest() for file in (path, child)}
+    fingerprint = digests[path.resolve()] if failure == "parse" else source_files_fingerprint(path, digests)
     lifecycle.apply_update_plan = AsyncMock(side_effect=RuntimeError("private error payload"))
+
     await lifecycle._apply_queued_config_reload()
-    assert lifecycle.status.status == "failed"
-    assert lifecycle.status.fingerprint is not None
-    assert lifecycle.status.fingerprint != current.source_fingerprint
+
+    after = api_snapshot(api_app)
+    assert after.generation == before.generation + 1
+    assert after.revision == before.revision + 1
+    assert after.source_fingerprint == fingerprint
+    assert after.uses_includes is True
+    assert lifecycle.watched_source_files == frozenset(digests)
+    assert lifecycle.fully_applied_config is current
+    assert lifecycle.status == ConfigReloadStatus(
+        status="failed", fingerprint=None if failure == "parse" else fingerprint
+    )
     assert "private error payload" not in lifecycle.status.model_dump_json()
-
-
-@pytest.mark.asyncio
-async def test_malformed_include_failure_has_no_unproven_fingerprint(tmp_path: Path) -> None:
-    """An incomplete parse cannot attribute its failure to a complete source tree."""
-    (tmp_path / "config.yaml").write_text("defaults: !include missing.yaml\n")
-    lifecycle = make_config_reload_lifecycle(_paths(tmp_path))
-    await lifecycle._apply_queued_config_reload()
-    assert lifecycle.status.status == "failed"
-    assert lifecycle.status.fingerprint is None
+    if failure == "apply":
+        assert after.load_error is None
+        assert after.runtime_config is not None
+        assert after.runtime_config.defaults.enable_streaming is False
+    else:
+        assert after.load_error is not None
+        assert after.runtime_config is current
+        # A repeat read does not change the consumer generation, but invalidates stale writes.
+        attempt = load()
+        assert attempt.failure_receipt_fingerprint == lifecycle.status.fingerprint
+        repeated = api_snapshot(api_app)
+        assert repeated.generation == after.generation
+        assert repeated.revision == after.revision + 1
 
 
 @pytest.mark.asyncio

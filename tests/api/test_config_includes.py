@@ -210,7 +210,12 @@ class TestEmptyDirectoryIncludes:
     ) -> None:
         """The dashboard receives the include warning when only the root was read."""
         main.initialize_api_app(main.app, empty_include_runtime_paths)
-        assert config_lifecycle.load_config_into_app(empty_include_runtime_paths, main.app).loaded
+        attempt = config_lifecycle.load_config_into_app(empty_include_runtime_paths, main.app)
+        assert attempt.loaded
+        path = empty_include_runtime_paths.config_path
+        assert attempt.source_fingerprint == hashlib.sha256(path.read_bytes()).hexdigest()
+        assert attempt.failure_receipt_fingerprint is None
+        assert attempt.source_files == frozenset({path.resolve()})
         client = TestClient(main.app, base_url="http://localhost")
 
         response = client.post("/api/config/load")
@@ -732,6 +737,7 @@ class TestIncludeAwareSnapshots:
         after = api_snapshot(split_app)
         assert after.source_fingerprint != snapshot.source_fingerprint
         assert after.generation == snapshot.generation + 1
+        assert after.revision == snapshot.revision + 1
         assert after.runtime_config.agents["test_agent"].role == "An edited agent"
 
     def test_successful_load_logs_the_source_file_count(

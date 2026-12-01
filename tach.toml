@@ -5354,7 +5354,6 @@ depends_on = [
     "mindroom.api.config_lifecycle",
     "mindroom.api.main",
     "mindroom.config.load_attempt",
-    "mindroom.config.main",
     "mindroom.config.yaml_includes",
     "mindroom.config.reload_status",
     "mindroom.event_journal.opening",

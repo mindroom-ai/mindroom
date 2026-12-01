@@ -28,6 +28,7 @@ includes.
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
 from typing import Any, Never, cast
@@ -395,6 +396,20 @@ _IncludeLoader.add_constructor("!include_dir_merge_list", _construct_include_dir
 _IncludeLoader.add_constructor("!include_dir_merge_named", _construct_include_dir_merge_named)
 
 
+@dataclass(frozen=True)
+class _PartialSourceEvidence:
+    """The file set and include topology observed before a failed load."""
+
+    files: frozenset[Path]
+    uses_includes: bool | None
+
+
+def _partial_source_evidence(exc: BaseException) -> _PartialSourceEvidence | None:
+    """Read the loader's optional metadata from an exception of any type."""
+    evidence = getattr(exc, "_config_partial_source_evidence", None)
+    return evidence if isinstance(evidence, _PartialSourceEvidence) else None
+
+
 def attach_partial_source_files(
     exc: BaseException,
     files: frozenset[Path],
@@ -406,21 +421,21 @@ def attach_partial_source_files(
     Reload watchers use this set to keep covering include files that a broken
     edit referenced, so fixing them still triggers a retry reload.
     """
-    exc.partial_source_files = files  # ty: ignore[missing-attribute]
-    if uses_includes is not None:
-        exc.config_uses_includes = uses_includes  # ty: ignore[missing-attribute]
+    if uses_includes is None:
+        uses_includes = partial_source_uses_includes(exc)
+    exc._config_partial_source_evidence = _PartialSourceEvidence(files, uses_includes)  # ty: ignore[missing-attribute]
 
 
 def partial_source_files(exc: BaseException) -> frozenset[Path] | None:
     """Return the config files a failed load read before raising ``exc``, if recorded."""
-    files = getattr(exc, "partial_source_files", None)
-    return files if isinstance(files, frozenset) else None
+    evidence = _partial_source_evidence(exc)
+    return evidence.files if evidence is not None else None
 
 
 def partial_source_uses_includes(exc: BaseException) -> bool | None:
     """Return include usage observed before a failed parse, if recorded."""
-    uses_includes = getattr(exc, "config_uses_includes", None)
-    return uses_includes if isinstance(uses_includes, bool) else None
+    evidence = _partial_source_evidence(exc)
+    return evidence.uses_includes if evidence is not None else None
 
 
 def load_yaml_config_source_with_digests(
