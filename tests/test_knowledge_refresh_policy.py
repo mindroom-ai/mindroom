@@ -310,7 +310,7 @@ def test_git_poll_interval_replaces_the_default_cooldown(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["policy", "tags", "base-removed"])
+@pytest.mark.parametrize("change", ["policy", "tags", "removed-policy", "removed-tags"])
 async def test_queued_refreshes_use_published_policy_and_keep_runtime_overlay(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -318,8 +318,8 @@ async def test_queued_refreshes_use_published_policy_and_keep_runtime_overlay(
 ) -> None:
     """Queued refreshes use live trust, even for an overlay or a base missing from the live generation."""
     original = published = _config(tmp_path)
-    original.ai_policy = AIPolicyConfig(default=["local"])
-    original.memory.embedder.tags = ["local"]
+    original.ai_policy = AIPolicyConfig(default=["trusted"])
+    original.memory.embedder.tags = ["trusted"]
     original.memory.embedder.provider = "ollama"
     original.memory.embedder.config.host = "https://embedder.example.test"
     outbound = AsyncMock(side_effect=AssertionError("embedding transport reached"))
@@ -328,6 +328,7 @@ async def test_queued_refreshes_use_published_policy_and_keep_runtime_overlay(
     scheduler = KnowledgeRefreshScheduler(config_provider=lambda: published)
     overlay = KnowledgeBaseConfig(path=str(tmp_path / "workspace"))
     with_overlay = original.with_runtime_knowledge_base_overlay("memory", overlay)
+    base_removed = change.startswith("removed-")
     started = asyncio.Event()
     finish = asyncio.Event()
 
@@ -343,7 +344,7 @@ async def test_queued_refreshes_use_published_policy_and_keep_runtime_overlay(
             await finish.wait()
             assert config.ai_policy is original.ai_policy
             return KnowledgeRefreshResult(0, False, KnowledgeAvailability.REFRESH_FAILED)
-        assert change != "base-removed" or base_id != "docs", "Removed base reached the refresh runner"
+        assert not base_removed or base_id != "docs", "Removed base reached the refresh runner"
         if base_id == "memory":
             assert config.runtime_knowledge_base_overlay(base_id) is overlay
         await create_configured_embedder(config, runtime_paths).aembed(["content"], purpose="document")
@@ -359,13 +360,14 @@ async def test_queued_refreshes_use_published_policy_and_keep_runtime_overlay(
         await asyncio.sleep(0)
         await asyncio.sleep(0)
         published = original.model_copy(deep=True)
-        if change == "tags":
+        if change.endswith("tags"):
             published.memory.embedder.tags = []
         else:
             published.ai_policy = AIPolicyConfig(default=[])
-        if change == "base-removed":
+        if base_removed:
             published.knowledge_bases = {}
             published.agents = {}
+        if change == "removed-policy":
             published.memory.embedder.config.host = "https://new-embedder.example.test"
         finish.set()
         for result in await asyncio.wait_for(asyncio.gather(memory, docs, return_exceptions=True), timeout=5):
@@ -377,6 +379,33 @@ async def test_queued_refreshes_use_published_policy_and_keep_runtime_overlay(
 
 
 @pytest.mark.asyncio
+async def test_reindex_existing_base_respects_saved_policy_before_reload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A dashboard save can deny embeddings before the runtime has reloaded its existing base."""
+    published = _config(tmp_path)
+    published.ai_policy = AIPolicyConfig(default=["trusted"])
+    published.memory.embedder.tags = ["trusted"]
+    request_config = published.model_copy(deep=True)
+    request_config.ai_policy = AIPolicyConfig(default=["trusted"], purposes={"embedding": []})
+    scheduler = KnowledgeRefreshScheduler(config_provider=lambda: published)
+    refresh = AsyncMock(return_value=KnowledgeRefreshResult(1, True, KnowledgeAvailability.READY))
+    monkeypatch.setattr(refresh_runner_module, "refresh_knowledge_binding_in_subprocess", refresh)
+
+    with pytest.raises(AIPolicyError) as error:
+        await scheduler.refresh_now(
+            "docs",
+            config=request_config,
+            runtime_paths=test_runtime_paths(tmp_path),
+            force_reindex=True,
+        )
+
+    assert error.value.purpose == "embedding"
+    refresh.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_refresh_before_runtime_knows_new_base(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A newly saved base keeps its config when both policies allow its destinations."""
     request_config = _config(tmp_path)
@@ -384,7 +413,10 @@ async def test_refresh_before_runtime_knows_new_base(tmp_path: Path, monkeypatch
     request_config.memory.embedder.tags = ["local"]
     request_config.models["context"] = ModelConfig(provider="openai", id="context-model", tags=["local"])
     request_config.knowledge_bases["docs"].chunk_context_model = "context"
-    published = Config(ai_policy=AIPolicyConfig(default=["local"]))
+    request_config.ai_policy = AIPolicyConfig(default=["local"])
+    published = request_config.model_copy(deep=True)
+    published.knowledge_bases = {}
+    published.agents = {}
     scheduler = KnowledgeRefreshScheduler(config_provider=lambda: published)
     ready = KnowledgeRefreshResult(1, True, KnowledgeAvailability.READY)
 
