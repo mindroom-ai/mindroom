@@ -602,6 +602,34 @@ class TestMentionParsing:
         assert "https://matrix.to/#/@alice:example.org" not in content["formatted_body"]
         assert content["formatted_body"].count("https://matrix.to/#/@actual_code:localhost") == 1
 
+    def test_format_message_keeps_matrix_ids_in_inline_code_literal(self) -> None:
+        """Matrix IDs and agent aliases inside a longer inline code span stay literal and do not mention."""
+        config = _make_config(_default_runtime_paths())
+        text = 'Set `users: {"@alice:example.org": 100}` and ``ask `@calculator` `` then ping @bob:example.org.'
+
+        content = _format_message_with_mentions(config, text)
+
+        assert content["body"] == text
+        assert content["m.mentions"]["user_ids"] == ["@bob:example.org"]
+        assert "https://matrix.to/#/@alice:example.org" not in content["formatted_body"]
+        assert "actual_calculator" not in content["formatted_body"]
+        assert '<code>users: {"@alice:example.org": 100}</code>' in content["formatted_body"].replace("&quot;", '"')
+
+    def test_format_message_mentions_after_unclosed_or_escaped_backticks(self) -> None:
+        """An unmatched or escaped backtick opens no code span, so later IDs still mention."""
+        config = _make_config(_default_runtime_paths())
+
+        for text in ("Use ` then ask @alice:example.org", "Literal \\`, ask @alice:example.org and `x`"):
+            content = _format_message_with_mentions(config, text)
+            assert content["m.mentions"]["user_ids"] == ["@alice:example.org"], text
+
+    def test_inline_code_scan_stays_within_a_cpu_budget(self) -> None:
+        """Many unmatched backtick runs cost a linear scan."""
+        text = " ".join("`" * length for length in range(1, 2_000)) + " @alice:example.org"
+        with cpu_budget(0.5):
+            tokens = mentions_module._scan_mention_tokens(text)
+        assert [token.explicit_user_id for token in tokens] == ["@alice:example.org"]
+
     def test_format_message_rejects_invalid_backtick_fence_opener(self) -> None:
         """Backticks in a backtick fence info string should leave later prose outside code."""
         config = _make_config(_default_runtime_paths())

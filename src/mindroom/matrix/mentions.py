@@ -23,6 +23,9 @@ if TYPE_CHECKING:
 
 _ENTITY_MENTION_PATTERN = re.compile(r"(?<![\w])@(?P<localpart>\w+)(?::[^\s]+)?", flags=re.IGNORECASE)
 _FULL_MATRIX_ID_CANDIDATE_PATTERN = re.compile(r"(?<![-A-Za-z0-9._=/+])@\S+")
+_BACKTICK_RUN_PATTERN = re.compile(r"(\\*)`+")
+# Code spans never cross a blank line, which ends the paragraph.
+_BLANK_LINE_PATTERN = re.compile(r"\n[ \t]*\n")
 # Matrix user IDs are at most 255 bytes, so no longer prefix of a token can be one.
 _MAX_MATRIX_USER_ID_LENGTH = 255
 # The longest token prefix shaped like a current-grammar user ID, so each token is validated once.
@@ -155,19 +158,80 @@ def _scan_mention_tokens(text: str) -> list[_MentionToken]:
     if "@" not in text:
         return []
 
-    fenced_code_ranges = markdown_fenced_code_ranges(text)
-    tokens = [
-        token
-        for token in _scan_explicit_matrix_id_tokens(text)
-        if not _range_overlaps_existing(token.start, token.end, fenced_code_ranges)
-    ]
+    code_ranges = _markdown_code_ranges(text)
+    tokens = [token for token in _scan_explicit_matrix_id_tokens(text) if not _is_in_code(token, code_ranges)]
     tokens.extend(
-        _scan_entity_alias_tokens(
-            text,
-            occupied_ranges=sorted([*fenced_code_ranges, *((token.start, token.end) for token in tokens)]),
-        ),
+        token
+        for token in _scan_entity_alias_tokens(text, occupied_ranges=[(token.start, token.end) for token in tokens])
+        if not _is_in_code(token, code_ranges)
     )
     return sorted(tokens, key=lambda token: token.start)
+
+
+def _is_in_code(token: _MentionToken, code_ranges: list[tuple[int, int]]) -> bool:
+    """Return whether a token sits in code, except a mention that is a whole single-backtick span."""
+    index = bisect_left(code_ranges, (token.end,)) - 1
+    if index < 0 or token.start >= code_ranges[index][1]:
+        return False
+    return code_ranges[index] != (token.start - 1, token.end + 1)
+
+
+def _markdown_code_ranges(text: str) -> list[tuple[int, int]]:
+    """Return sorted source ranges of fenced code blocks and inline code spans."""
+    ranges: list[tuple[int, int]] = []
+    cursor = 0
+    for fence_start, fence_end in markdown_fenced_code_ranges(text):
+        ranges.extend(_inline_code_ranges(text, cursor, fence_start))
+        ranges.append((fence_start, fence_end))
+        cursor = fence_end
+    ranges.extend(_inline_code_ranges(text, cursor, len(text)))
+    return ranges
+
+
+def _inline_code_ranges(text: str, start: int, end: int) -> list[tuple[int, int]]:
+    """Return CommonMark code span ranges in ``text[start:end]``, never pairing backticks across blank lines."""
+    ranges: list[tuple[int, int]] = []
+    blank_lines = list(_BLANK_LINE_PATTERN.finditer(text, start, end))
+    paragraph_starts = [start, *(blank.end() for blank in blank_lines)]
+    paragraph_ends = [*(blank.start() for blank in blank_lines), end]
+    for paragraph_start, paragraph_end in zip(paragraph_starts, paragraph_ends, strict=True):
+        runs = [
+            (run.start(), run.end(), len(run.group(1)))
+            for run in _BACKTICK_RUN_PATTERN.finditer(text, paragraph_start, paragraph_end)
+        ]
+        run_indexes_by_length: dict[int, list[int]] = {}
+        for index, (run_start, run_end, backslashes) in enumerate(runs):
+            run_indexes_by_length.setdefault(run_end - run_start - backslashes, []).append(index)
+        next_by_length = dict.fromkeys(run_indexes_by_length, 0)
+        index = 0
+        while index < len(runs):
+            run_start, run_end, backslashes = runs[index]
+            # An escaped backtick is literal, so the opener starts one backtick later.
+            opener_start = run_start + backslashes + backslashes % 2
+            closer_index = _next_run_index(run_indexes_by_length, next_by_length, run_end - opener_start, index)
+            if opener_start == run_end or closer_index is None:
+                index += 1
+                continue
+            ranges.append((opener_start, runs[closer_index][1]))
+            index = closer_index + 1
+    return ranges
+
+
+def _next_run_index(
+    run_indexes_by_length: dict[int, list[int]],
+    next_by_length: dict[int, int],
+    length: int,
+    after: int,
+) -> int | None:
+    """Return the first backtick run after ``after`` with exactly ``length`` backticks; pointers only move forward."""
+    indexes = run_indexes_by_length.get(length)
+    if indexes is None:
+        return None
+    position = next_by_length[length]
+    while position < len(indexes) and indexes[position] <= after:
+        position += 1
+    next_by_length[length] = position
+    return indexes[position] if position < len(indexes) else None
 
 
 def _scan_explicit_matrix_id_tokens(text: str) -> list[_MentionToken]:
