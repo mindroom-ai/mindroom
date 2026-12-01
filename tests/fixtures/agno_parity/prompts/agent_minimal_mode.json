@@ -70,7 +70,7 @@
       "tools": [
         {
           "name": "bash",
-          "description": "Run Bash and return its output. Waits up to 120s; if still running with `timeout` omitted or >120s, backgrounds with a PID, live log path, and wait/stop commands. The command stops at `timeout` (if set) or turn end. No new `mindroom-agent` CLI calls after handoff. Omit `timeout` (null) unless the command may hang; setting it hard-kills the command. For work that must outlive the turn, use `nohup cmd > out.log 2>&1 &`. Wait inside one command, not via repeated `sleep` calls.",
+          "description": "Run Bash and return its output. Waits up to 120s; if still running with `kill_after` omitted or >120s, backgrounds with a PID, live log path, and wait/stop commands. The command stops at `kill_after` (if set) or turn end. No new `mindroom-agent` CLI calls after handoff. Omit `kill_after` (null) unless the command may hang; setting it hard-kills the command. For work that must outlive the turn, use `nohup cmd > out.log 2>&1 &`. Wait inside one command, not via repeated `sleep` calls.",
           "parameters": {
             "type": "object",
             "properties": {
@@ -78,7 +78,7 @@
                 "type": "string",
                 "description": "The Bash command to run."
               },
-              "timeout": {
+              "kill_after": {
                 "type": "integer",
                 "description": "Hard-kill the command and its process group after this many seconds."
               },

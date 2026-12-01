@@ -28,6 +28,7 @@ from mindroom.approval.tool_owners import required_approval_tool_names
 from mindroom.config.main import Config
 from mindroom.constants import (
     AI_RUN_METADATA_KEY,
+    CONTINUED_RUNS_METADATA_KEY,
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
     PRIOR_USAGE_RUN_METADATA_KEY,
     SUBAGENT_COST_RUN_METADATA_KEY,
@@ -1473,13 +1474,37 @@ async def test_an_approved_reply_publishes_the_usage_of_the_attempt_its_turn_spe
         paused = await _paused_turn(config, paths, identity, "Add them.", show_tool_calls=False)
     storage = create_session_storage("general", config, paths, execution_identity=identity)
     persisted = storage.get_run(paused.run_id)
-    assert persisted is not None
+    assert isinstance(persisted, RunRecord)
     [pre_pause] = persisted.provider_calls
     [spent_id] = prior_usage_by_run(persisted.metadata)
     [snapshot] = usage_rows(storage, spent_id)
     [earlier] = provider_calls_from_dicts(snapshot["provider_calls"]) or ()
+    predecessors = [earlier.provider_attempt_id]
     if before == "empty_retry":
         assert storage.get_run(spent_id) is None  # The empty run survives only in the ledger.
+        # A recovered interruption with no usage is linked by the continued IDs, not the billed-usage map.
+        session = storage.load_session(paused.session_id)
+        assert session is not None
+        interrupted = replace(
+            earlier,
+            provider_attempt_id="interrupted",
+            run_id="stopped",
+            started_at=earlier.started_at - 1,
+            tokens=None,
+            outcome="interrupted",
+        )
+        storage.save_run(
+            session,
+            RunRecord(
+                run_id="stopped",
+                session_id=paused.session_id,
+                status=RunStatus.cancelled,
+                provider_calls=[interrupted],
+            ),
+            record_usage=True,
+        )
+        assert storage.patch_run_metadata(paused.session_id, paused.run_id, {CONTINUED_RUNS_METADATA_KEY: ["stopped"]})
+        predecessors.insert(0, interrupted.provider_attempt_id)
 
     telemetry = TurnTelemetry(config, "default", None)
     result = await _approve_add(
@@ -1496,8 +1521,8 @@ async def test_an_approved_reply_publishes_the_usage_of_the_attempt_its_turn_spe
     assert _published_tokens(result) == counted_total(storage, identity.session_id)
     assert telemetry.run is not None
     attempt_ids = [call.provider_attempt_id for call in telemetry.run.provider_calls]
-    assert attempt_ids[:2] == [earlier.provider_attempt_id, pre_pause.provider_attempt_id]
-    assert len(attempt_ids) == len(set(attempt_ids)) == 2 + len(resumed)
+    assert attempt_ids[: len(predecessors) + 1] == [*predecessors, pre_pause.provider_attempt_id]
+    assert len(attempt_ids) == len(set(attempt_ids)) == len(predecessors) + 1 + len(resumed)
     for record in storage.list_runs(identity.session_id):
         assert all(call.run_id == record.run_id for call in record.provider_calls)
 

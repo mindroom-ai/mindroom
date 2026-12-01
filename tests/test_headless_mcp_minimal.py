@@ -257,7 +257,7 @@ async def test_minimal_prompt_and_cli_exclude_room_only_toolkits(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The prompt and live catalog omit scheduler but keep room-independent attachment lookup."""
-    model = ScriptedProvider(steps=[[("bash", {"command": "mindroom-agent tools list", "timeout": 15})], "done"])
+    model = ScriptedProvider(steps=[[("bash", {"command": "mindroom-agent tools list", "kill_after": 15})], "done"])
     model.install(monkeypatch)
     result = await run_turn(
         _config("shell", "scheduler", "attachments"),
@@ -304,7 +304,7 @@ async def test_minimal_bash_calls_file_and_mcp_tools(
             _cli("mcp_echo.echo_echo", text="hello"),
         ),
     )
-    wire = _model_server(monkeypatch, "chat", ("bash", {"command": command, "timeout": 20}), "done")
+    wire = _model_server(monkeypatch, "chat", ("bash", {"command": command, "kill_after": 20}), "done")
 
     result = await run_turn(
         config,
@@ -347,7 +347,7 @@ async def test_headless_delegates_to_minimal_child(
     command_dir.mkdir(parents=True)
     arguments = {"agent_name": "helper", "task": "write a note", "title": "Write note", "minimal": True}
     delegate = (
-        ("bash", {"command": _cli("delegate.run_subagent", **arguments), "timeout": 25})
+        ("bash", {"command": _cli("delegate.run_subagent", **arguments), "kill_after": 25})
         if minimal_lead
         else ("run_subagent", arguments)
     )
@@ -359,7 +359,7 @@ async def test_headless_delegates_to_minimal_child(
             "bash",
             {
                 "command": _cli("file.write_file", path="child.txt", content="from child") + " && pwd -P",
-                "timeout": 15,
+                "kill_after": 15,
                 "workdir": command_dir.name,
             },
         ),
@@ -475,7 +475,7 @@ async def test_concurrent_minimal_turns_share_storage_but_not_grants(
 
         return ScriptedModel(
             [
-                calls(tool_call("bash", "bash", command=command, timeout=20)),
+                calls(tool_call("bash", "bash", command=command, kill_after=20)),
                 [Await(wait), *answer(name)],
             ],
         )

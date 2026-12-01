@@ -580,7 +580,7 @@ def test_streamed_shell_command_sets_is_error_and_breaker_flag(runner: TestClien
     for cmd, kwargs, err, prefix in (
         (["bash", "-c", "echo hi"], {}, False, "Streamed "),
         (["bash", "-c", "echo err >&2; exit 6"], {}, True, "Exit code 6\n"),
-        (["bash", "-c", "sleep 30"], {"timeout": 1}, True, "Stopped after 1s.\n"),
+        (["bash", "-c", "sleep 30"], {"kill_after": 1}, True, "Stopped after 1s.\n"),
     ):
         frames = _stream(
             runner,

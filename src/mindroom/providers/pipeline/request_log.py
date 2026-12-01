@@ -16,7 +16,16 @@ from uuid import uuid4
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import llm_request_log_dir
-from mindroom.llm.provider import ReasoningDelta, ReportedUsage, TextDelta, ToolCallReady, TurnCompleted, UsageReported
+from mindroom.llm.errors import MALFORMED_TOOL_CALL, ProviderError, ProviderUnavailable
+from mindroom.llm.provider import (
+    ReasoningDelta,
+    ReportedUsage,
+    StreamProgress,
+    TextDelta,
+    ToolCallReady,
+    TurnCompleted,
+    UsageReported,
+)
 from mindroom.llm.request_context import REQUEST_ATTRIBUTION_FIELDS, current_llm_request_log_context, json_safe
 from mindroom.llm.usage import ProviderCall
 from mindroom.logging_config import get_logger
@@ -297,23 +306,38 @@ class _RequestAttempt:
     served_provider: str | None = None
     stop_reason: StopReason | None = None
     raw_stop_reason: str | None = None
+    saw_response: bool = False
+    unmetered_work: bool = False
     outcome: ProviderCallOutcome = "interrupted"
 
     def observe(self, event: StreamEvent) -> None:
         """Snapshot mutable usage before yielding its event; its token counts are already immutable."""
+        self.saw_response = True
         if isinstance(event, UsageReported):
             self.reported.observe(replace(event, usage=replace(event.usage)))
+            self.unmetered_work = False
         elif isinstance(event, TurnCompleted):
             self.outcome = "completed"
             self.served_provider = _served_provider(event.message.provider_data)
             self.stop_reason = event.stop_reason
             self.raw_stop_reason = event.raw_stop_reason
-        elif (
-            self.provider_attempt_id is not None
-            and self.time_to_first_token_ms is None
-            and isinstance(event, TextDelta | ReasoningDelta | ToolCallReady)
-        ):
-            self.time_to_first_token_ms = (monotonic() - self.started_monotonic) * 1000
+        else:
+            output = isinstance(event, TextDelta | ReasoningDelta | ToolCallReady)
+            if output or (isinstance(event, StreamProgress) and (event.commits or event.produced_work)):
+                self.unmetered_work = True
+            if output and self.provider_attempt_id is not None and self.time_to_first_token_ms is None:
+                self.time_to_first_token_ms = (monotonic() - self.started_monotonic) * 1000
+
+    def fail(self, error: Exception) -> None:
+        """Separate a transport interruption from an explicit failure that may still have incurred spend."""
+        disconnected = isinstance(error, ConnectionError | TimeoutError) or (
+            isinstance(error, ProviderUnavailable) and error.status_code is None and not error.explicit_rejection
+        )
+        if self.saw_response and disconnected:
+            return
+        self.outcome = "failed"
+        if isinstance(error, ProviderError) and error.code == MALFORMED_TOOL_CALL and self.reported.received is None:
+            self.unmetered_work = True
 
     def record(
         self,
@@ -340,6 +364,8 @@ class _RequestAttempt:
                     time_to_first_token_ms=self.time_to_first_token_ms,
                     outcome=self.outcome,
                     tokens=usage.tokens if usage is not None else None,
+                    cost_unknown=self.unmetered_work
+                    or (self.outcome == "completed" and self.reported.pending is not None),
                 ),
             )
         except Exception:
@@ -467,8 +493,8 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
             async for event in events:
                 attempt.observe(event)
                 yield event
-    except Exception:
-        attempt.outcome = "failed"
+    except Exception as error:
+        attempt.fail(error)
         raise
     finally:
         await attempt.finish(inner=inner, log=log, sink=request.provider_call_sink, context=context)

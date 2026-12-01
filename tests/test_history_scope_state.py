@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -26,10 +26,13 @@ from mindroom.history.storage import (
     read_scope_state,
     remove_runs_answering,
     set_force_compaction,
+    set_pending_idle_compaction,
     with_force_compaction,
 )
 from mindroom.history.types import (
     HistoryScope,
+    PendingIdleCompaction,
+    history_scope_state_from_metadata,
 )
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.session_storage.agent_storage import create_agent_state_storage, create_state_storage
@@ -90,6 +93,46 @@ def test_clearing_the_force_flag_through_a_stale_session_lands_on_the_freshest_r
     assert persisted_session.metadata == {"other": "kept"}
     assert stale_session.metadata == persisted_session.metadata
     assert [run.run_id for run in persisted_session.runs] == ["run-1", "run-2"]
+
+
+def test_pending_idle_compaction_preserves_other_history_metadata(storage: ConversationStore) -> None:
+    metadata = {
+        "unrelated": "kept",
+        MINDROOM_HISTORY_METADATA_KEY: {
+            "force_compact_before_next_run": True,
+            "pruned_tool_outputs": {"tool-call": 1},
+            "seen_event_ids": ["$kept"],
+        },
+    }
+    session = seed_session(storage, _session("session-1", metadata=metadata))
+    pending = PendingIdleCompaction("idle-1", 123, 0, "summary-model", 800, 80, 2, 2, summary_row_id=1)
+    set_pending_idle_compaction(storage, session=session, pending=pending)
+    reloaded = storage.load_session(session.session_id)
+    assert reloaded is not None
+    assert read_scope_state(reloaded).pending_idle_compaction == pending
+    replacement = replace(pending, id="idle-2")
+    set_pending_idle_compaction(storage, session=reloaded, pending=replacement)
+    set_pending_idle_compaction(storage, session=session, pending=None, expected_id=pending.id)
+    assert read_scope_state(session).pending_idle_compaction == replacement
+    set_pending_idle_compaction(storage, session=session, pending=None, expected_id=replacement.id)
+    assert storage.read_session_metadata(session.session_id) == metadata
+
+
+@pytest.mark.parametrize("invalid", [{"duration_ms": -1}, {"runs_before": True}, {"summary_row_id": "1"}, {}])
+def test_malformed_pending_idle_metadata_is_ignored(invalid: dict[str, object]) -> None:
+    pending = asdict(PendingIdleCompaction("idle-1", 123, 0, "summary-model", 800, 80, 2, 2, summary_row_id=1))
+    if not invalid:
+        del pending["summary_row_id"]
+    state = history_scope_state_from_metadata(
+        {
+            MINDROOM_HISTORY_METADATA_KEY: {
+                "pending_idle_compaction": {**pending, **invalid},
+                "force_compact_before_next_run": True,
+            },
+        },
+    )
+    assert state.pending_idle_compaction is None
+    assert state.force_compact_before_next_run
 
 
 @pytest.mark.parametrize("forced", [True, False], ids=["already-forced", "never-forced"])

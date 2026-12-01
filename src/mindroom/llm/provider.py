@@ -291,9 +291,11 @@ class StreamProgress:
     It shows that the provider is still sending: idle limits count it as activity, and output consumers skip it.
     ``commits`` marks the start of a hosted tool whose rerun would repeat work or cost (``hosted_tool_started``):
     once an attempt yields it, a retry could run the tool twice, so any later failure of the attempt is final.
+    ``produced_work`` marks model output still buffered by the adapter; it can incur spend but does not block retries.
     """
 
     commits: bool = False
+    produced_work: bool = False
 
 
 # Hosted tools whose rerun repeats no work: a tool search only looks up deferred tool definitions, and a compaction

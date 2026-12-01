@@ -314,7 +314,7 @@ async def test_minimal_subagent_requests_only_bash_and_follow_ups_keep_its_mode(
     live = _live_context(config, paths)
     listings: list[set[str]] = []
 
-    async def run_shell_command(args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ARG001, ASYNC109
+    async def run_shell_command(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
         assert args == "mindroom-agent tools list"
         listing = await shell_cli_owner(live.orchestrator.agent_cli_registry).operation(
             window=cli_window(),
@@ -409,7 +409,7 @@ async def test_a_minimal_subagent_started_after_a_reload_runs_its_bash(
     live = replace(_live_context(snapshot, paths), config_provider=lambda: config)
     listings: list[str] = []
 
-    async def run_shell_command(args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ARG001, ASYNC109
+    async def run_shell_command(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
         assert args == "mindroom-agent tools list"
         listing = await shell_cli_owner(live.orchestrator.agent_cli_registry).operation(
             window=cli_window(),
@@ -565,7 +565,7 @@ async def _run_minimal_turn_through_a_reload(
 
     monkeypatch.setattr(PreparedAgentToolCatalog, "bind", bind_through_a_reload)
 
-    async def run_shell_command(args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ARG001, ASYNC109
+    async def run_shell_command(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
         owner = shell_cli_owner(live.orchestrator.agent_cli_registry)
         ran_under.append(owner.catalog.runtime_context.config)
         reload_once("before_cli_call")
@@ -920,7 +920,7 @@ async def test_minimal_delegation_through_cli_records_parents_and_stops_at_depth
     live = _live_context(config, paths)
     receipts = {}
 
-    async def run_shell_command(args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ARG001, ASYNC109
+    async def run_shell_command(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
         owner = shell_cli_owner(live.orchestrator.agent_cli_registry)
         name = owner.owner.execution_identity.agent_name
         call_id = uuid4()

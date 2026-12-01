@@ -164,7 +164,7 @@ def test_shell_reads_the_exit_status_from_the_receipt_and_sends_the_command_unch
     assert gateway.nodes[0]["args"] == {
         "toolkit": "shell",
         "function": "run_shell_command",
-        "arguments": {"args": "pytest -x  # a trailing comment", "timeout": 3600, "tail": 2000},
+        "arguments": {"args": "pytest -x  # a trailing comment", "kill_after": 3600, "tail": 2000},
     }
 
     assert gateway.nodes[0]["meta"] == {"cached": False}
@@ -190,7 +190,7 @@ def test_inline_shell_ignores_display_label(monkeypatch: pytest.MonkeyPatch) -> 
 
     def receive(toolkit: str, function: str, arguments: dict[str, object]) -> dict[str, object]:
         assert (toolkit, function) == ("shell", "run_shell_command")
-        assert arguments == {"args": "echo ok", "timeout": 3600, "tail": 2000}
+        assert arguments == {"args": "echo ok", "kill_after": 3600, "tail": 2000}
         return {"exit_code": 0, "output": "ok"}
 
     monkeypatch.setattr(workflow_sdk, "_inline_backend", lambda: SimpleNamespace(tool=receive))

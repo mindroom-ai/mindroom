@@ -1628,7 +1628,7 @@ async def test_real_shell_nonzero_exits_never_trip_breaker_while_refusals_do(tmp
         True,
     )
 
-    for allow, extra in ((True, {"timeout": 0}), (False, {})):
+    for allow, extra in ((True, {"kill_after": 0}), (False, {})):
         ref_turns = [
             *[calls(tool_call("run_shell_command", f"r-{i}", args="echo hi", **extra)) for i in range(n)],
             calls(tool_call("run_shell_command", "x", args="echo blocked")),
