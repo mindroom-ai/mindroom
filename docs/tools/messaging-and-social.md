@@ -49,7 +49,7 @@ Its functions are grouped by risk boundary:
 - `gmail_send(action, ...)`: `send` and `reply` to external recipients immediately.
 - `gmail_send_to_self(subject, body)`: always sends to the connected account's own address, so an approval rule can allow it while still requiring approval for `gmail_send`; see [Tool Approval](../tool-approval.md).
 - `gmail_manage(action, ...)`: `mark_read`, `mark_unread`, `star`, `unstar`, `apply_label`, `remove_label`, and `delete_custom_label`.
-- `gmail_filters(action, ...)`: `create` and `delete` filters, which act on all future incoming mail, so a human confirms each call whatever the approval rules say.
+- `gmail_filters(action, ...)`: `create` and `delete` filters, which act on all future incoming mail, so each call asks for confirmation even when the approval rules would allow it.
   A filter matches sender, recipient, subject, a Gmail search query, or attachments, and can add a label (creating it if needed), skip the inbox, mark as read, star, or set importance; it cannot forward.
   Filter changes need the `gmail.settings.basic` scope: a Gmail connection made before MindRoom requested it must reconnect once, and a service account offers no `gmail_filters`; see [Scope Rationale](../deployment/google-services-oauth.md#scope-rationale).
 

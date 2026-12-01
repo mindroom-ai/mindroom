@@ -1051,16 +1051,15 @@ class GmailTools(GoogleApiToolkit):
         return label["id"]
 
     @staticmethod
-    def _label_names(service: Any) -> dict[str, str]:  # noqa: ANN401
-        """Return the account's label names by label ID."""
-        labels = service.users().labels().list(userId="me").execute().get("labels", [])
-        return {label["id"]: label["name"] for label in labels}
+    def _labels(service: Any) -> list[dict[str, Any]]:  # noqa: ANN401
+        """Return the account's system and user labels."""
+        return service.users().labels().list(userId="me").execute().get("labels", [])
 
     def _list_filters(self) -> str:
         service = self._google_api_service()
         try:
             filters = service.users().settings().filters().list(userId="me").execute().get("filter", [])
-            label_names = self._label_names(service) if filters else {}
+            label_names = {label["id"]: label["name"] for label in self._labels(service)} if filters else {}
         except HttpError as exc:
             return google_http_error_result("Gmail", "list_filters", exc)
         return json.dumps({"filters": [_filter_view(gmail_filter, label_names) for gmail_filter in filters]})
@@ -1070,9 +1069,15 @@ class GmailTools(GoogleApiToolkit):
         label_names: dict[str, str] = {}
         if label_name:
             try:
-                label_names = self._label_names(service)
+                labels = self._labels(service)
+                label_names = {label["id"]: label["name"] for label in labels}
+                # Only user labels: a system label such as TRASH or SPAM would let a filter do more than it says.
                 label_id = next(
-                    (label_id for label_id, name in label_names.items() if name.lower() == label_name.lower()),
+                    (
+                        label["id"]
+                        for label in labels
+                        if label.get("type") == "user" and label["name"].lower() == label_name.lower()
+                    ),
                     None,
                 )
                 if label_id is None:

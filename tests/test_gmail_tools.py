@@ -1582,6 +1582,23 @@ def test_create_filter_creates_a_missing_label(runtime_paths: RuntimePaths) -> N
     )
 
 
+def test_create_filter_never_adds_a_system_label_by_name(runtime_paths: RuntimePaths) -> None:
+    """A label name matching a system label such as TRASH asks Gmail for a user label, never the system one."""
+    gmail_tools, service = _filter_tools(runtime_paths)
+    labels = service.users.return_value.labels.return_value
+    labels.list.return_value.execute.return_value["labels"].append({"id": "TRASH", "name": "TRASH", "type": "system"})
+    labels.create.return_value.execute.side_effect = HttpError(
+        SimpleNamespace(status=400, reason="Bad Request"),
+        b'{"error": {"code": 400, "message": "Invalid label name"}}',
+    )
+
+    result = json.loads(gmail_tools.gmail_filters(action="create", query="x", label_name="trash"))
+
+    assert "label" in result["error"]
+    labels.create.assert_called_once()
+    _filters_resource(service).create.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("action", "kwargs", "error"),
     [
