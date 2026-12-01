@@ -1404,17 +1404,7 @@ async def test_a_later_provider_batch_must_get_its_own_delegation_approval(
     )
     assert isinstance(paused, PausedAttempt)
     [first_card] = paused.tools
-    state = DelegationState.from_metadata(_parent_record(config, paths, identity, "parent-run").metadata)
-    result = await resume(
-        approval_executor(config, paths),
-        paused,
-        _saved_approval_calls(state),
-        agent_name="leader",
-        identity=identity,
-        config=config,
-        runtime_paths=paths,
-        decisions={"same-id": True},
-    )
+    result = await _approve_the_child_s_pending_call(config, paths, paused, "approval")
 
     assert isinstance(result, PausedAttempt)
     [second_card] = result.tools
@@ -1781,19 +1771,14 @@ def test_a_reused_child_call_id_does_not_inherit_the_previous_tool_owner() -> No
         original,
         child,
         execution._ChildOutcome(response, {(child.child_agent_name, tool.tool_name): "report"}),
-        None,
+        DelegationState(),
     )
     [card_id] = original.pending_tool_sources
     assert original.pending_tool_sources[card_id].toolkit_name == "report"
-    previous = execution._PendingDelegationSnapshot(
-        original.pending_child_id,
-        tuple(original.pending_tools),
-        original.pending_tool_sources,
-    )
 
     response.tools = [replace(tool, tool_name="different_tool")]
     reprojected = DelegationState()
-    execution._pending_child(reprojected, child, execution._ChildOutcome(response, {}), previous)
+    execution._pending_child(reprojected, child, execution._ChildOutcome(response, {}), original)
 
     assert reprojected.pending_tool_sources[card_id].toolkit_name is None
 
@@ -1815,7 +1800,7 @@ def test_reprojecting_a_nested_pause_matches_the_grandchild_attempt(same_attempt
         nested,
         grandchild,
         execution._ChildOutcome(grandchild_run, {("writer", "write_report"): "report"}),
-        None,
+        DelegationState(),
     )
     child_run = RunRecord(
         run_id=child.run_id,
@@ -1824,14 +1809,9 @@ def test_reprojecting_a_nested_pause_matches_the_grandchild_attempt(same_attempt
         metadata={DELEGATION_STATE_KEY: nested.to_dict()},
     )
     original = DelegationState()
-    execution._pending_child(original, child, execution._ChildOutcome(child_run, {}), None)
+    execution._pending_child(original, child, execution._ChildOutcome(child_run, {}), DelegationState())
     [card_id] = original.pending_tool_sources
     assert original.pending_tool_sources[card_id].toolkit_name == "report"
-    previous = execution._PendingDelegationSnapshot(
-        original.pending_child_id,
-        tuple(original.pending_tools),
-        original.pending_tool_sources,
-    )
 
     stored = nested.to_dict()
     [source] = stored["pending_tool_sources"].values()
@@ -1840,7 +1820,7 @@ def test_reprojecting_a_nested_pause_matches_the_grandchild_attempt(same_attempt
         source["child"]["run_id"] = "new-grandchild-run"
     child_run.metadata = {DELEGATION_STATE_KEY: stored}
     reprojected = DelegationState()
-    execution._pending_child(reprojected, child, execution._ChildOutcome(child_run, {}), previous)
+    execution._pending_child(reprojected, child, execution._ChildOutcome(child_run, {}), original)
 
     assert reprojected.pending_tool_sources[card_id].toolkit_name == ("report" if same_attempt else None)
 

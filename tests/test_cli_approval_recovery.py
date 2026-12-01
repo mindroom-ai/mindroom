@@ -506,7 +506,12 @@ async def test_a_recovered_call_s_follow_up_publishes_the_usage_its_turn_spent_b
 
 
 @pytest.mark.asyncio
-async def test_a_reusable_build_only_serves_its_own_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("named_build", [True, False], ids=["named", "unnamed"])
+async def test_a_reusable_build_only_serves_its_own_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    named_build: bool,
+) -> None:
     """The first attempt uses the supplied build, but a later model switch builds and invokes the new provider."""
     runtime = _helper_runtime(tmp_path, tools=["thread_model"])
     config, paths = runtime.config, runtime.runtime_paths
@@ -524,6 +529,8 @@ async def test_a_reusable_build_only_serves_its_own_model(tmp_path: Path, monkey
         plugins=config_plugins(config, paths),
         knowledge=None,
     )
+    if not named_build:
+        build = replace(build, model_name=None)
     built_models: list[str] = []
 
     def create_agent(*args, **kwargs):

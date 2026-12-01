@@ -1146,6 +1146,7 @@ async def _prepare_agent_run_context(
     on_model_resolved: Callable[[str], None] | None = None,
 ) -> _AgentRunContext:
     """Prepare one attempt of an agent response, as its ``continuation`` state asks, through metadata assembly."""
+    model_name = continuation.active_model_name or ctx.active_model_name
     ctx = replace(
         ctx,
         prompt=continuation.active_prompt,
@@ -1153,7 +1154,8 @@ async def _prepare_agent_run_context(
         model_prompt=continuation.active_model_prompt,
         current_timestamp_ms=continuation.active_current_timestamp_ms,
         current_prompt_is_structured=continuation.active_current_prompt_is_structured,
-        active_model_name=continuation.active_model_name or ctx.active_model_name,
+        active_model_name=model_name,
+        reusable_build=ctx.reusable_build if model_name == ctx.active_model_name else None,
     )
     pipeline_timing = ctx.pipeline_timing
     if pipeline_timing is not None:

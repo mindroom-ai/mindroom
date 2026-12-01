@@ -257,17 +257,6 @@ async def reserve_child_turn(
     """Claim a turn and adopt an exact retained attempt if its parent snapshot is stale."""
     retained = await reserve_subagent_turn(child, owner=owner, runtime_paths=runtime_paths)
     if retained is not None:
-        if (
-            retained.dedicated_worker,
-            retained.worker_resource_profile,
-            retained.worker_sandbox,
-        ) != (
-            child.dedicated_worker,
-            child.worker_resource_profile,
-            child.worker_sandbox,
-        ):
-            msg = "Delegation worker placement no longer matches its retained session"
-            raise RuntimeError(msg)
         child.adopt_retained_attempt(retained)
 
 
