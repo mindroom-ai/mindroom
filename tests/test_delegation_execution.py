@@ -1510,16 +1510,16 @@ async def test_member_delegation_gate_and_card_keep_the_member_call_id(tmp_path:
         "on_event": events.append,
     }
     with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=identity)):
-        state, previous, _own = execution.prepare_delegation_state(
+        state, previous, _own = execution._prepare_delegation_state(
             response,
             agent_name="leader",
             config=config,
             approval_calls=None,
         )
-        asked = await execution.advance_delegation_call(
+        asked = await execution._advance_delegation_call(
             requirement,
             state=state,
-            previous_state=previous,
+            previous=previous,
             approval_calls=None,
             **options,
         )
@@ -1531,17 +1531,17 @@ async def test_member_delegation_gate_and_card_keep_the_member_call_id(tmp_path:
         # The answer to that card is kept as the gate of the same key, which settles the call without a child.
         response.metadata = {DELEGATION_STATE_KEY: state.to_dict()}
         card = answered_calls(["code:call"], approved=False, reason="No")
-        state, previous, _own = execution.prepare_delegation_state(
+        state, previous, _own = execution._prepare_delegation_state(
             response,
             agent_name="leader",
             config=config,
             approval_calls=card,
         )
         assert state.gates == {"code:call": False}
-        denied = await execution.advance_delegation_call(
+        denied = await execution._advance_delegation_call(
             requirement,
             state=state,
-            previous_state=previous,
+            previous=previous,
             approval_calls=card,
             **options,
         )
@@ -1637,6 +1637,8 @@ async def test_a_child_paused_for_approval_waits_when_its_parent_is_driven_witho
                 execution_identity=identity,
             )
             assert driven.status is RunStatus.paused
+            [source] = DelegationState.from_metadata(driven.metadata).pending_tool_sources.values()
+            assert source.toolkit_name == "report"
 
     [child] = DelegationState.from_metadata(_parent_record(config, paths, identity, "parent-run").metadata).children
     assert child.status == "paused"
@@ -1696,7 +1698,7 @@ async def test_the_driver_saves_the_parent_as_it_was_handed_over(tmp_path: Path)
     holder = asyncio.create_task(run_session_storage_operation(lambda: store, hold_the_lane))
     assert await asyncio.to_thread(lane_held.wait, 30)
     saving = asyncio.create_task(
-        execution.persist_delegation_state(store, session, parent, DelegationState()),
+        execution._persist_delegation_state(store, session, parent, DelegationState()),
     )
     await asyncio.sleep(0)
     parent.content = "changed while the lane was busy"
@@ -1729,7 +1731,7 @@ async def test_a_parent_that_gets_only_its_delegation_key_keeps_what_its_subagen
     await persist_to(store, session)(checkpoint)
 
     with receiving_subagent_cost(SubagentCost({"child": 0.0022})):
-        await execution.persist_delegation_state(store, session, checkpoint, DelegationState())
+        await execution._persist_delegation_state(store, session, checkpoint, DelegationState())
 
     stored = store.get_run("parent-run")
     assert stored is not None
@@ -1754,7 +1756,7 @@ async def test_a_paused_parent_s_save_keeps_what_its_record_its_row_and_its_turn
     paused = replace(checkpoint, status=RunStatus.paused, metadata=receipts_metadata({"first": 0.5, "second": 0.75}))
 
     with receiving_subagent_cost(SubagentCost({"third": 0.25})):
-        await execution.persist_delegation_state(store, session, paused, DelegationState())
+        await execution._persist_delegation_state(store, session, paused, DelegationState())
 
     stored = store.get_run("parent-run")
     assert stored is not None
@@ -1779,7 +1781,7 @@ async def test_the_driver_rewrites_the_parent_without_touching_its_recorded_usag
     await persist_to(store, session)(recorded)
 
     rewritten = replace(recorded, metrics=RunMetrics(tokens=TokenCounts(input_tokens=50, output_tokens=20)))
-    await execution.persist_delegation_state(store, session, rewritten, DelegationState())
+    await execution._persist_delegation_state(store, session, rewritten, DelegationState())
 
     with store.transaction(write=False) as connection:
         rows = connection.execute(
@@ -1819,7 +1821,7 @@ async def test_the_driver_saves_a_paused_team_s_member_whose_delegation_it_answe
     requirement.set_external_execution_result("Helper says 42")
     delegation.pause_id = "pause-1"
 
-    await execution.persist_delegation_state(store, session, team, DelegationState())
+    await execution._persist_delegation_state(store, session, team, DelegationState())
 
     stored_member = store.get_run("member-run")
     assert stored_member is not None
