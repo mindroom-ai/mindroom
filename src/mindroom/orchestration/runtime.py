@@ -651,7 +651,7 @@ def _handle_poisoned_session(
     retry_count: int,
     on_session_poisoned: Callable[[AgentBot], None] | None,
 ) -> bool:
-    """Leave an irrecoverable session to the owner that can replace the whole bot."""
+    """Ask the runtime owner to shut down instead of retrying an irrecoverable session."""
     if getattr(bot, "matrix_session_poisoned", False) is not True:
         return False
     # A cancellation during iteration cleanup can arrive while joining a cancelled child.
@@ -664,7 +664,7 @@ def _handle_poisoned_session(
         agent=bot.agent_name,
         active_response_count=bot.in_flight_response_count,
         restart_reason_category="session_poisoned",
-        resulting_action="replace_entity",
+        resulting_action="stop_runtime",
         retry_count=retry_count,
         will_retry=False,
     )

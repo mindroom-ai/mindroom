@@ -55,7 +55,6 @@ Matrix sync callback
 | `orchestration/rooms.py` | Managed room setup through the owner account: room creation, policy, invitations, root Space, server emoji room, and bot memberships |
 | `orchestration/accounts.py` | Managed Matrix accounts: the internal user's and each configured entity's, localpart collisions checked before any is created, then the identity registry validated |
 | `orchestration/storage_preparation.py` | Every startup migration, in the one order they depend on, before anything reads the storage root |
-| `orchestration/poisoned_recovery.py` | Serialized fleet replacement and post-replacement room reconciliation for poisoned Matrix clients |
 | `orchestration/turn_recovery.py` | When each bot replays the turn-journal work it left pending: once the bots its turns need completed their first sync |
 | `config/bundle.py` | Native staged bundle validation, drift protection, directory publication, and recovery journals |
 | `cli/config_bundle.py` | Bundle install, change-classification, and runtime-confirmed apply/rollback command adapters, plus initialize-only runtime bootstrap |

@@ -179,9 +179,8 @@ async def test_paused_startup_maintenance_reports_interruption_during_orphaned_b
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("deferred", [False, True])
-async def test_startup_maintenance_waits_for_first_syncs_before_cleanup_and_replays_on_pause(deferred: bool) -> None:
-    """Both immediate and deferred replay keep the original first-sync deadline."""
+async def test_startup_maintenance_waits_for_first_syncs_before_cleanup_and_replays_on_pause() -> None:
+    """First-sync gating forwards a shared deadline, runs before cleanup, and replays with a fresh deadline."""
     call_order: list[str] = []
     seen_deadlines: list[float | None] = []
     wait_started = asyncio.Event()
@@ -212,17 +211,11 @@ async def test_startup_maintenance_waits_for_first_syncs_before_cleanup_and_repl
 
     async with controller.paused(
         config_provider=MagicMock,
-        running_bots=lambda: [] if deferred else [MagicMock()],
+        running_bots=lambda: [MagicMock()],
     ) as interrupted:
         assert interrupted is True
+        release_wait.set()
 
-    if deferred:
-        assert controller.task is None
-        async with controller.paused(config_provider=MagicMock, running_bots=list) as interrupted:
-            assert interrupted is True
-        assert controller.resume_if_deferred([MagicMock()], MagicMock())
-    release_wait.set()
     await _wait_for_controller(controller)
     assert call_order == ["wait_for_first_syncs", "wait_for_first_syncs", "orphaned_bots", "setup"]
-    assert seen_deadlines == [123.0, 123.0]
-    assert controller._first_sync_deadline is None
+    assert seen_deadlines == [123.0, None]

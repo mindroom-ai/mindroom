@@ -92,7 +92,7 @@ RestartReasonCategory = Literal[
 RuntimeLifecycleAction = Literal[
     "cancel_receive_loop",
     "restart_receive_loop",
-    "replace_entity",
+    "stop_runtime",
     "preserve_response_runtime",
     "drain_then_cancel_response_runtime",
 ]

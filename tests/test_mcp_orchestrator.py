@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextvars
 from contextlib import nullcontext
-from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -553,20 +552,19 @@ async def test_restart_unbinds_external_trigger_runtime_before_stop_and_leaves_i
     new_bot = MagicMock(spec=AgentBot, agent_name=entity_name, running=False)
     new_bot.start = AsyncMock(side_effect=start_error)
 
-    async def create(entity_names: set[str]) -> dict[str, AgentBot]:
+    async def create(entity_names: set[str]) -> None:
         order.append("create")
-        assert orchestrator.agent_bots[entity_name] is old_bot
-        return dict.fromkeys(entity_names, new_bot)
+        install_bots(orchestrator, dict.fromkeys(entity_names, new_bot))
 
     with (
         patch.object(orchestrator._external_trigger_runtime, "unbind", side_effect=lambda: order.append("unbind")),
-        patch.object(orchestrator.fleet, "_hooks", replace(orchestrator.fleet._hooks, create_bots=create)),
+        patch.object(orchestrator.fleet, "create", side_effect=create),
         patch.object(orchestrator._external_trigger_runtime, "bind_if_ready") as mock_bind_runtime,
     ):
         results = await orchestrator.fleet.replace({entity_name})
         await orchestrator.fleet.cancel_retries()
 
-    assert order == ["create", "unbind", "stop"]
+    assert order == ["unbind", "stop", "create"]
     assert results.retryable_entities == ([entity_name] if start_error else [])
     assert results.started_bots == ([] if start_error else [new_bot])
     mock_bind_runtime.assert_not_called()

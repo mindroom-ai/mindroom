@@ -100,7 +100,7 @@ from mindroom.runtime_state import (
     set_api_server_address,
     set_runtime_ready,
 )
-from mindroom.startup_errors import EventJournalLostError, PermanentStartupError
+from mindroom.startup_errors import EventJournalLostError, MatrixSessionPoisonedError, PermanentStartupError
 from mindroom.tailnet_ssh.links import GatewayStatus
 from mindroom.tool_jobs.runtime import ToolJobRuntime, get_background_runtime
 from mindroom.tool_system import plugins as plugins_module
@@ -485,6 +485,29 @@ async def test_a_runtime_that_loses_its_journal_stops() -> None:
     assert orchestrator.event_journal_still_usable.await_count == 2
 
 
+def test_orchestrator_ignores_poison_from_a_stale_bot_or_after_stopping(tmp_path: Path) -> None:
+    """Only the current bot of a running orchestrator can request poison shutdown."""
+    notified = MagicMock()
+    orchestrator = _MultiAgentOrchestrator(
+        runtime_paths=orchestrator_runtime_paths(tmp_path),
+        config=Config(),
+        on_session_poisoned=notified,
+    )
+    current = MagicMock(spec=AgentBot, agent_name="code")
+    stale = MagicMock(spec=AgentBot, agent_name="code")
+    install_bots(orchestrator, {"code": current})
+
+    orchestrator.running = True
+    orchestrator._handle_session_poisoned(stale)
+    orchestrator.running = False
+    orchestrator._handle_session_poisoned(current)
+    notified.assert_not_called()
+
+    orchestrator.running = True
+    orchestrator._handle_session_poisoned(current)
+    notified.assert_called_once_with("code")
+
+
 @pytest.mark.asyncio
 async def test_mindroom_run_publishes_its_first_config_load_before_the_api_serves_and_the_homeserver_answers(
     tmp_path: Path,
@@ -752,6 +775,51 @@ class TestAgentBot(AgentBotTestBase):
             )
 
         mock_orchestrator.stop.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("shutdown_first", [False, True], ids=["poison-first", "shutdown-first"])
+    async def test_orchestrator_main_stops_after_a_poisoned_session(self, tmp_path: Path, shutdown_first: bool) -> None:
+        """The first poison causes a failure after cleanup, unless shutdown was already requested."""
+
+        def start_auxiliary_tasks(
+            _orchestrator: _MultiAgentOrchestrator,
+            _runtime_paths: RuntimePaths,
+            shutdown_requested: asyncio.Event,
+            _journal_lost: asyncio.Event,
+        ) -> list[asyncio.Task]:
+            if shutdown_first:
+                shutdown_requested.set()
+            return []
+
+        async def start(orchestrator: _MultiAgentOrchestrator) -> None:
+            report_poison = orchestrator.on_session_poisoned
+            assert report_poison is not None
+            report_poison("code")
+            report_poison("other")
+            await asyncio.Event().wait()
+
+        expected_exit = (
+            nullcontext()
+            if shutdown_first
+            else pytest.raises(
+                MatrixSessionPoisonedError,
+                match="MindRoom stopped because code's Matrix durable sync session was poisoned",
+            )
+        )
+        with (
+            patch("mindroom.orchestrator.setup_logging"),
+            _startup_config_loaded(),
+            patch.object(_MultiAgentOrchestrator, "start", new=start),
+            patch.object(_MultiAgentOrchestrator, "stop", new_callable=AsyncMock) as stop,
+            patch("mindroom.orchestrator._start_auxiliary_tasks", new=start_auxiliary_tasks),
+            expected_exit,
+        ):
+            await asyncio.wait_for(
+                main(log_level="INFO", runtime_paths=self._runtime_paths(tmp_path), api=False),
+                timeout=10,
+            )
+
+        stop.assert_awaited_once_with()
 
     @pytest.mark.asyncio
     async def test_orchestrator_main_reraises_permanent_startup_error(self, tmp_path: Path) -> None:
@@ -4718,8 +4786,6 @@ class TestMultiAgentOrchestrator:
         """Recovered background starts should not retry permanent room setup failures forever."""
         orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=MagicMock())
 
-        orchestrator.running = True
-        orchestrator._runtime_ready_event.set()
         bot = MagicMock()
         bot.agent_name = "general"
         bot.start = AsyncMock()
@@ -5983,24 +6049,16 @@ async def test_owner_login_failure_does_not_block_agents(tmp_path: Path) -> None
     general = _startable_bot("general")
     install_bots(orchestrator, {ROUTER_AGENT_NAME: owner, "general": general})
 
-    ready = asyncio.Event()
     with (
         _matrix_free_startup(orchestrator) as setup,
         patch.object(orchestrator.fleet, "schedule_retries") as retries,
         patch("mindroom.orchestrator.cleanup_all_orphaned_bots", new=AsyncMock()) as cleanup_orphans,
-        patch("mindroom.orchestrator.set_runtime_ready", side_effect=ready.set),
     ):
-        runtime = asyncio.create_task(orchestrator.start())
-        try:
-            await asyncio.wait_for(ready.wait(), SETTLE_TIMEOUT_SECONDS)
-            await asyncio.wait_for(orchestrator._startup_maintenance.task, SETTLE_TIMEOUT_SECONDS)
-            setup.assert_awaited_once_with([general])
-            cleanup_orphans.assert_not_awaited()
-            owner.running = True
-            await orchestrator._setup_rooms_after_retry(ROUTER_AGENT_NAME)
-        finally:
-            await orchestrator.stop()
-            await asyncio.wait_for(runtime, SETTLE_TIMEOUT_SECONDS)
+        await _run_orchestrator_start_until_ready(orchestrator, wait_for_startup_maintenance=True)
+        setup.assert_awaited_once_with([general])
+        cleanup_orphans.assert_not_awaited()
+        owner.running = general.running = True
+        await orchestrator._setup_rooms_after_retry(ROUTER_AGENT_NAME)
 
     retries.assert_called_once_with([ROUTER_AGENT_NAME])
     assert setup.await_args_list[-1].args == ([owner, general],)
@@ -6014,19 +6072,17 @@ async def test_owner_retry_runs_orphaned_bot_cleanup_even_when_room_setup_fails(
         runtime_paths=TestAgentBot._runtime_paths(tmp_path),
         config=MagicMock(source_fingerprint=None),
     )
-    orchestrator.running = True
-    orchestrator._runtime_ready_event.set()
     owner = _startable_bot(ROUTER_AGENT_NAME)
     install_bots(orchestrator, {ROUTER_AGENT_NAME: owner})
 
     with (
         patch.object(
-            orchestrator._rooms,
-            "setup",
-            new=AsyncMock(side_effect=PermanentStartupError("room setup failed")),
+            orchestrator,
+            "_set_up_rooms_then_bind",
+            new=AsyncMock(side_effect=RuntimeError("room setup failed")),
         ),
         patch("mindroom.orchestrator.cleanup_all_orphaned_bots", new=AsyncMock()) as cleanup_orphans,
-        pytest.raises(PermanentStartupError, match="room setup failed"),
+        pytest.raises(RuntimeError, match="room setup failed"),
     ):
         await orchestrator._setup_rooms_after_retry(ROUTER_AGENT_NAME)
 

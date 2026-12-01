@@ -31,7 +31,6 @@ from .runtime import (
     STARTUP_RETRY_MAX_DELAY_SECONDS,
     cancel_task,
     create_logged_task,
-    request_task_cancel,
     run_shutdown_step,
     sync_forever_with_restart,
 )
@@ -76,7 +75,6 @@ class EntityFleetHooks:
     reconcile_removed: Callable[[set[str]], Awaitable[set[str]]]
     # End the journal replies of entities that no bot will ever finish.
     end_replies: Callable[[set[str]], Awaitable[None]]
-    # Report an irrecoverable sync session to the runtime that serializes replacements.
     on_session_poisoned: Callable[[AgentBot], None] | None = None
 
 
@@ -119,7 +117,6 @@ class EntityFleet:
     def __init__(self, hooks: EntityFleetHooks) -> None:
         self._hooks = hooks
         self._slots: dict[str, _EntitySlot] = {}
-        self._shutting_down = False
         self.bots: Mapping[str, AgentBot] = _BotsView(self._slots)
 
     @property
@@ -178,12 +175,10 @@ class EntityFleet:
         return results
 
     async def replace(self, entity_names: Iterable[str]) -> EntityStartResults:
-        """Build replacements on the published config, stop the old generations, then start the replacements."""
+        """Stop entities, then rebuild and start them on the published config."""
         names = set(entity_names)
-        replacements = await self._hooks.create_bots(names) if names else {}
         await self.stop(names)
-        for entity_name, bot in replacements.items():
-            self.add(entity_name, bot)
+        await self.create(names)
         return await self.start(names)
 
     def start_sync(self, bots: Iterable[AgentBot]) -> None:
@@ -198,8 +193,6 @@ class EntityFleet:
 
     def schedule_retries(self, entity_names: Iterable[str]) -> None:
         """Retry each entity's start in the background unless a retry already runs."""
-        if self._shutting_down:
-            return
         for entity_name in entity_names:
             slot = self._slots.get(entity_name)
             if slot is None or (slot.retry_task is not None and not slot.retry_task.done()):
@@ -228,11 +221,7 @@ class EntityFleet:
                     retry_in_seconds=retry_in_seconds,
                 )
                 await asyncio.sleep(retry_in_seconds)
-                if self._shutting_down:
-                    return
                 results = await self.try_start([entity_name])
-                if self._shutting_down:
-                    return
                 if results.retryable_entities:
                     continue
                 if results.started_bots:
@@ -334,11 +323,8 @@ class EntityFleet:
         return unresolved
 
     def begin_process_shutdown(self) -> None:
-        """Fence retries and close every bot's response and callback admission before shutdown yields."""
-        self._shutting_down = True
+        """Close response and callback admission on every bot before shutdown teardown yields."""
         for slot in self._slots.values():
-            if slot.retry_task is not None and not slot.retry_task.done():
-                request_task_cancel(slot.retry_task, cancel_source=ORDERLY_SHUTDOWN.cancel_source)
             slot.bot.begin_process_shutdown()
 
     async def cancel_retries(self) -> None:

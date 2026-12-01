@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
-from contextlib import AsyncExitStack, asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -315,69 +315,48 @@ async def test_closing_durable_session_fences_delivery_and_watchdog(tmp_path: Pa
 @pytest.mark.asyncio
 @pytest.mark.skipif(not hasattr(DurableSync, "poisoned"), reason="requires mindroom-nio's durable session status API")
 async def test_real_poisoned_sync_recovers_on_the_same_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A failed SQLite commit causes a fleet replacement, whose new nio client resumes on the same store."""
+    """A failed SQLite commit reports poison; a fresh runtime resumes from the same store after shutdown."""
     bot = _agent_bot(tmp_path)
     runtime = cast("ReadyRuntime", bot.orchestrator)
-    successor = _agent_bot(tmp_path, orchestrator=runtime)
+    notified = Mock()
+    runtime.on_session_poisoned = notified
     bot.running = True
-    fresh: DurableSync | None = None
-    frames = iter([b'{"next_batch":"recovered"}'])
 
     def disk_full() -> None:
         msg = "disk full"
         raise sqlite3.OperationalError(msg)
 
-    async def receive(*_args: object, **_kwargs: object) -> bytes:
-        if frame := next(frames, None):
-            return frame
-        await asyncio.Event().wait()
-        raise AssertionError
-
-    async def start_successor() -> None:
-        nonlocal fresh
-        fresh = await sessions.enter_async_context(_owned_session(successor))
-        assert fresh.cursor is None  # A failed commit must not advance the cursor.
-        skip_crypto_maintenance(fresh)
-        fresh._transport.request = receive
-        successor.running = True
-
-    def observe_poison(poisoned: AgentBot) -> None:
-        assert session.poisoned
-        assert not durable_session_closed(session.client)
-        assert bot.durable_ingestion_progress_generation() is None
-        runtime._poisoned_recovery.notify(poisoned)
-
-    async with AsyncExitStack() as sessions:
-        session = await sessions.enter_async_context(_owned_session(bot))
+    async with _owned_session(bot) as session:
+        stream_id = session.stream_id
         skip_crypto_maintenance(session)
         session._transport.request = AsyncMock(return_value=b'{"next_batch":"retry-me"}')
         monkeypatch.setattr(session._store.database, "commit", disk_full)
-        monkeypatch.setattr(successor, "start", start_successor)
-        monkeypatch.setattr(successor, "_on_ingestion_frame_completion", AsyncMock())
-        monkeypatch.setattr(runtime._rooms, "setup", AsyncMock())
-        monkeypatch.setattr(
-            runtime.fleet,
-            "_hooks",
-            replace(
-                runtime.fleet._hooks,
-                create_bots=AsyncMock(return_value={bot.agent_name: successor}),
-                on_session_poisoned=observe_poison,
-            ),
-        )
         try:
             runtime.fleet.start_sync([bot])
-            await asyncio.wait_for(successor._ingestion_admission_progress.wait(), SETTLE_TIMEOUT_SECONDS)
-            assert runtime.agent_bots[bot.agent_name] is successor
+            sync_task = runtime.fleet._slots[bot.agent_name].sync_task
+            assert sync_task is not None
+            await asyncio.wait_for(sync_task, SETTLE_TIMEOUT_SECONDS)
+            notified.assert_called_once_with(bot.agent_name)
             assert session.poisoned
-            assert durable_session_closed(session.client)
-            assert fresh is not None
-            assert fresh.stream_id == session.stream_id
-            assert fresh.cursor == "recovered"
+            assert not durable_session_closed(session.client)
+            assert bot.durable_ingestion_progress_generation() is None
+            assert bot._ingestion_admission_progress.is_set()
         finally:
             await runtime.stop()
-    assert durable_session_closed(fresh.client)
-    assert not successor.matrix_session_poisoned
-    assert successor.durable_ingestion_progress_generation() is None
+        assert durable_session_closed(session.client)
+
+    successor = _agent_bot(tmp_path)
+    async with _owned_session(successor) as fresh:
+        try:
+            assert fresh.stream_id == stream_id
+            assert fresh.cursor is None  # A failed commit must not advance the cursor.
+            await _consume_frame(successor, fresh, b'{"next_batch":"recovered"}')
+            assert fresh.cursor == "recovered"
+            assert not successor.matrix_session_poisoned
+        finally:
+            await cast("ReadyRuntime", successor.orchestrator).stop()
+        assert durable_session_closed(fresh.client)
+        assert successor.durable_ingestion_progress_generation() is None
 
 
 def _joined_frame(events: list[dict[str, object]]) -> bytes:

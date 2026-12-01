@@ -94,7 +94,7 @@ from mindroom.runtime_state import (
 )
 from mindroom.scheduling.runtime import ScheduledTaskRuntime
 from mindroom.skill_learning.runner import SkillReviewRunner
-from mindroom.startup_errors import EventJournalLostError, PermanentStartupError
+from mindroom.startup_errors import EventJournalLostError, MatrixSessionPoisonedError, PermanentStartupError
 from mindroom.startup_maintenance import StartupMaintenanceController
 from mindroom.token_counting.families import start_loading_o200k
 from mindroom.tool_system.plugin_imports import PluginValidationError
@@ -136,7 +136,6 @@ from .orchestration.external_trigger_runtime import ExternalTriggerRuntimeCoordi
 from .orchestration.idle_compaction_runtime import IdleCompactionService
 from .orchestration.plugin_http_runtime import bind_room_members, unbind_room_members
 from .orchestration.plugin_watch import PluginWatchState, watch_plugins_task
-from .orchestration.poisoned_recovery import PoisonedEntityRecovery
 from .orchestration.rooms import RoomSetup
 from .orchestration.runtime import (
     is_permanent_startup_error,
@@ -290,6 +289,7 @@ class _MultiAgentOrchestrator:
     # The config startup loaded, then each one a reload publishes; every bot reads it here.
     config: Config
     api_enabled: bool = True
+    on_session_poisoned: Callable[[str], None] | None = None
     fleet: EntityFleet = field(init=False)
     scheduled_tasks: ScheduledTaskRuntime = field(init=False)
     thread_snooze: ThreadSnoozeRuntimeCoordinator = field(init=False)
@@ -319,7 +319,6 @@ class _MultiAgentOrchestrator:
     response_admission_gate: ResponseAdmissionGate = field(default_factory=ResponseAdmissionGate, init=False)
     _mcp_catalog_change_task_owner: object = field(default_factory=object, init=False, repr=False)
     _pending_mcp_catalog_restarts: dict[str, asyncio.Task[None]] = field(default_factory=dict, init=False, repr=False)
-    _poisoned_recovery: PoisonedEntityRecovery = field(init=False, repr=False)
     plugin_watch: PluginWatchState = field(init=False)
     _plugin_lifespans: PluginLifespans = field(init=False, repr=False)
     agent_cli_registry: TurnToolRegistry = field(default_factory=TurnToolRegistry, init=False)
@@ -365,7 +364,7 @@ class _MultiAgentOrchestrator:
                 setup_rooms_after_retry=self._setup_rooms_after_retry,
                 reconcile_removed=self._reconcile_removed_entities,
                 end_replies=self._end_entity_replies,
-                on_session_poisoned=lambda bot: self._poisoned_recovery.notify(bot),
+                on_session_poisoned=self._handle_session_poisoned,
             ),
         )
         self.scheduled_tasks = ScheduledTaskRuntime(
@@ -543,15 +542,6 @@ class _MultiAgentOrchestrator:
             finish_reload=self._script_runtime.finish_reload,
             after_reload=self._rooms.publish_room_state,
             config_update_lock=self._config_update_lock,
-        )
-        self._poisoned_recovery = PoisonedEntityRecovery(
-            fleet=self.fleet,
-            config_reload=self.config_reload,
-            is_running=lambda: self.running,
-            is_ready=self._runtime_ready_event.is_set,
-            pause_maintenance=self._paused_startup_maintenance,
-            setup_rooms_after_retry=self._setup_rooms_after_retry,
-            bind_trigger_runtimes=lambda: self._bind_trigger_runtimes(),
         )
         self._approval_transport = ApprovalMatrixTransport(
             bots=lambda: self.agent_bots,
@@ -891,9 +881,15 @@ class _MultiAgentOrchestrator:
         """Let thread exports know that a bot admitted a conversation event in one room."""
         self._thread_export_runner.mark_room_activity(room_id)
 
+    def _handle_session_poisoned(self, bot: AgentBot) -> None:
+        """Report poisoning only for a bot still owned by the live runtime."""
+        if not self.running or self.fleet.bots.get(bot.agent_name) is not bot:
+            return
+        if self.on_session_poisoned is not None:
+            self.on_session_poisoned(bot.agent_name)
+
     async def _entities_changing(self, entity_names: set[str]) -> None:
         """Withdraw capabilities bound to these entities before any of them stops."""
-        self._poisoned_recovery.cancel_room_setup(entity_names)
         self._external_trigger_runtime.unbind()
         self._computer_runtime.unbind()
         self._call_transcripts_runtime.unbind()
@@ -922,26 +918,14 @@ class _MultiAgentOrchestrator:
 
     async def _setup_rooms_after_retry(self, entity_name: str) -> None:
         """Reconcile rooms after a background retry started one entity, and every bot's rooms after the owner started."""
-        if not self.running or not self._runtime_ready_event.is_set():
-            return
-        if self._startup_maintenance.resume_if_deferred(
-            self._running_bots_for_entities(self.agent_bots),
-            self.config,
-        ):
-            return
         if entity_name == ROUTER_AGENT_NAME:
             await self._cleanup_orphaned_bots(self.config)
-
-        async def setup_current_bots() -> None:
-            if self.running:
-                names = self.agent_bots if entity_name == ROUTER_AGENT_NAME else (entity_name,)
-                await self._set_up_rooms_then_bind(self._running_bots_for_entities(names))
-
-        await run_with_retry(
-            f"Updating Matrix room memberships for {entity_name}",
-            setup_current_bots,
-            permanent_error_check=is_permanent_startup_error,
-            update_runtime_state=False,
+        bots_to_setup = self._running_bots_for_entities(
+            self.agent_bots if entity_name == ROUTER_AGENT_NAME else (entity_name,),
+        )
+        await self._set_up_rooms_then_bind(
+            bots_to_setup,
+            retry_step=f"Updating Matrix room memberships for {entity_name}",
         )
 
     def _bind_trigger_runtimes(self) -> None:
@@ -1624,7 +1608,6 @@ class _MultiAgentOrchestrator:
         """Stop all agent bots."""
         self.running = False
         self._runtime_ready_event.clear()
-        self._poisoned_recovery.cancel()
         # First, so integration events that arrive from now on are refused instead of reaching stopping bots.
         integration_runtimes = self._unbind_integrations()
         self.fleet.begin_process_shutdown()
@@ -1656,14 +1639,6 @@ class _MultiAgentOrchestrator:
         await run_shutdown_step(
             "mcp_catalog_background",
             wait_for_background_tasks(5.0, owner=owner, shutdown_intent=ORDERLY_SHUTDOWN),
-        )
-        await run_shutdown_step(
-            "poisoned_entity_recovery_background",
-            wait_for_background_tasks(
-                5.0,
-                owner=self._poisoned_recovery,
-                shutdown_intent=ORDERLY_SHUTDOWN,
-            ),
         )
         await run_shutdown_step(
             "dispatch_recovery_background",
@@ -2135,7 +2110,7 @@ async def main(
         release_file_lock(runtime_lock)
 
 
-async def _run_runtime(  # noqa: PLR0915
+async def _run_runtime(  # noqa: C901, PLR0915
     log_level: str,
     runtime_paths: RuntimePaths,
     *,
@@ -2148,6 +2123,7 @@ async def _run_runtime(  # noqa: PLR0915
     auxiliary_tasks: list[asyncio.Task] = []
     shutdown_requested = asyncio.Event()
     journal_lost = asyncio.Event()
+    poisoned_session_agent: str | None = None
     api_server = _EmbeddedApiServerContext(host=api_host, port=api_port)
     orchestrator_task: asyncio.Task[None] | None = None
     shutdown_wait_task: asyncio.Task[bool] | None = None
@@ -2155,6 +2131,13 @@ async def _run_runtime(  # noqa: PLR0915
     stall_detector: EventLoopStallDetector | None = None
     # Holds the binding of the applied config as the one source dedicated workers launch from.
     worker_launch_binding = ExitStack()
+
+    def request_poisoned_session_shutdown(agent_name: str) -> None:
+        nonlocal poisoned_session_agent
+        if poisoned_session_agent is None and not shutdown_requested.is_set():
+            logger.error("matrix_session_poisoned", agent=agent_name)
+            poisoned_session_agent = agent_name
+            shutdown_requested.set()
 
     try:
         # Drop any stale worker manager before startup work builds the active runtime.
@@ -2189,7 +2172,12 @@ async def _run_runtime(  # noqa: PLR0915
             await migrate_team_memory(runtime_paths, startup_config)
 
         logger.info("Starting orchestrator...")
-        orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths, config=startup_config, api_enabled=api)
+        orchestrator = _MultiAgentOrchestrator(
+            runtime_paths=runtime_paths,
+            config=startup_config,
+            api_enabled=api,
+            on_session_poisoned=request_poisoned_session_shutdown,
+        )
         # Before the config watcher starts, so it covers every included file while startup waits.
         orchestrator.config_reload.record_load_sources(startup_config.source_files, loaded=True)
         config_reload = orchestrator.config_reload
@@ -2267,3 +2255,7 @@ async def _run_runtime(  # noqa: PLR0915
         # Exiting with a failure lets a supervisor that restarts only on failure bring the runtime back.
         msg = "MindRoom stopped because it lost its event journal's lock session or one of its database connections"
         raise EventJournalLostError(msg)
+    if poisoned_session_agent is not None:
+        # A failure exit lets a supervisor restart the runtime with a fresh Matrix session.
+        msg = f"MindRoom stopped because {poisoned_session_agent}'s Matrix durable sync session was poisoned"
+        raise MatrixSessionPoisonedError(msg)

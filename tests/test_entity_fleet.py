@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
 
 import pytest
 
@@ -436,74 +434,6 @@ async def test_background_retry_waits_before_its_first_attempt_and_stops_on_canc
 
 
 @pytest.mark.asyncio
-async def test_process_shutdown_fences_a_waking_start_retry(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A scheduled retry must not start a bot before the later cancel_retries shutdown phase."""
-    fleet = _Harness().fleet
-    waiting, release = asyncio.Event(), asyncio.Event()
-    fleet.add("agent", _Bot("agent", []))
-
-    async def backoff(_delay: float) -> None:
-        waiting.set()
-        await release.wait()
-
-    try_start = AsyncMock(wraps=fleet.try_start)
-    monkeypatch.setattr(fleet, "try_start", try_start)
-    monkeypatch.setattr(entity_fleet.asyncio, "sleep", backoff)
-    fleet.schedule_retries(["agent"])
-    retry = fleet._slots["agent"].retry_task
-    assert retry is not None
-    try:
-        await asyncio.wait_for(waiting.wait(), timeout=2.0)
-        fleet.begin_process_shutdown()
-    finally:
-        release.set()
-        with suppress(asyncio.CancelledError):
-            await asyncio.wait_for(retry, timeout=2.0)
-
-    try_start.assert_not_awaited()
-    fleet.schedule_retries(["agent"])
-    assert fleet._slots["agent"].retry_task is None
-    assert not fleet.bots["agent"].running
-
-
-@pytest.mark.asyncio
-async def test_process_shutdown_cancels_an_in_progress_start_retry(
-    fake_sync: list[str],
-    no_retry_delay: None,
-) -> None:
-    """Shutdown cancels a retry blocked in login before reaching cancel_retries()."""
-    del no_retry_delay
-    harness = _Harness()
-    bot = harness.add("agent")
-    starting, release = asyncio.Event(), asyncio.Event()
-
-    async def start() -> None:
-        starting.set()
-        await release.wait()
-        bot.running = True
-
-    bot.start = start
-    harness.fleet.schedule_retries(["agent"])
-    retry = harness.fleet._slots["agent"].retry_task
-    assert retry is not None
-    try:
-        await asyncio.wait_for(starting.wait(), timeout=2.0)
-        harness.fleet.begin_process_shutdown()
-        assert retry.cancelling()
-        assert harness.fleet._slots["agent"].retry_task is retry
-    finally:
-        release.set()
-        with suppress(asyncio.CancelledError):
-            await asyncio.wait_for(retry, timeout=2.0)
-
-    assert retry.cancelled()
-    assert not bot.running
-    assert not fake_sync
-    assert not harness.started
-    assert "rooms:agent" not in harness.order
-
-
-@pytest.mark.asyncio
 async def test_a_start_of_no_entities_still_publishes_its_outcome(fake_sync: list[str]) -> None:
     """A reload that only removes entities publishes an empty start, which reconsiders parked turns."""
     del fake_sync
@@ -538,7 +468,7 @@ async def test_cancelling_retries_survives_an_entity_added_while_one_retry_stops
 
 @pytest.mark.asyncio
 async def test_replace_rebuilds_and_starts_entities(fake_sync: list[str]) -> None:
-    """Replacement builds a new bot, stops the old generation, then starts the new one."""
+    """Replacement stops the old generation, builds a new bot, and starts it."""
     del fake_sync
     harness = _Harness()
     old = harness.add("agent")

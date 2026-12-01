@@ -419,7 +419,7 @@ async def test_poisoned_sync_stops_retrying(failure: str, monkeypatch: pytest.Mo
     restart = next(log for log in logs if log.get("restart_reason_category") == "session_poisoned")
     assert (restart["event"], restart["resulting_action"], restart["will_retry"], restart["retry_count"]) == (
         "matrix_sync_transport_restart",
-        "replace_entity",
+        "stop_runtime",
         False,
         int(during_backoff),
     )
@@ -428,7 +428,7 @@ async def test_poisoned_sync_stops_retrying(failure: str, monkeypatch: pytest.Mo
 @pytest.mark.asyncio
 @pytest.mark.parametrize("shutdown", ["stop", "quiesce", "cancel"])
 async def test_shutdown_wins_over_poisoned_sync(shutdown: str) -> None:
-    """A simultaneous poisoned session cannot request a replacement during intentional shutdown."""
+    """A simultaneous poisoned session cannot request a runtime failure during intentional shutdown."""
     bot = _FakeBot()
     notified = MagicMock()
 
@@ -3244,18 +3244,13 @@ async def test_orchestrator_stop_cancels_all_tasks(tmp_path: Path, fleet_sync: _
                 ),
                 call(
                     5.0,
-                    owner=orchestrator._poisoned_recovery,
-                    shutdown_intent=ORDERLY_SHUTDOWN,
-                ),
-                call(
-                    5.0,
                     owner=orchestrator.turn_recovery.task_owner,
                     shutdown_intent=ORDERLY_SHUTDOWN,
                 ),
                 call(5.0, owner=slack_runtime, shutdown_intent=ORDERLY_SHUTDOWN),
             ],
         )
-        assert mock_wait.await_count == 4
+        assert mock_wait.await_count == 3
         # Slack events are refused before bots begin shutting down and before their deliveries drain,
         # and the drain finishes before any bot stops.
         assert slack_bound_at_bot_shutdown == [False, False]

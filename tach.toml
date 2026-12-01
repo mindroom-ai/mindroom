@@ -5483,7 +5483,6 @@ depends_on = [
     "mindroom.orchestration.config_warnings",
     "mindroom.orchestration.entity_fleet",
     "mindroom.orchestration.plugin_watch",
-    "mindroom.orchestration.poisoned_recovery",
     "mindroom.orchestration.turn_recovery",
     "mindroom.budgets.monitor",
     "mindroom.token_counting.families",
@@ -18087,16 +18086,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.orchestration.plugin_watch"
 depends_on = ["mindroom.tool_system.plugins", "mindroom.file_watcher", "mindroom.logging_config"]
-
-[[modules]]
-path = "mindroom.orchestration.poisoned_recovery"
-depends_on = [
-    "mindroom.background_tasks",
-    "mindroom.constants",
-    "mindroom.logging_config",
-    "mindroom.orchestration.runtime",
-]
-visibility = ["mindroom.orchestrator"]
 
 [[modules]]
 path = "mindroom.orchestration.services"

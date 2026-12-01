@@ -129,7 +129,7 @@ class ConfigReloadLifecycle:
     The orchestrator stays the owner of applying a plan (restarting bots,
     reconciling accounts and rooms). This collaborator owns when a config
     reload runs, how it is diffed into a plan, and the global admission window
-    shared by config reloads and background entity replacements.
+    shared by config reloads and asynchronous MCP catalog replacements.
     """
 
     runtime_paths: RuntimePaths
@@ -492,24 +492,20 @@ class ConfigReloadLifecycle:
         *,
         operation_name: str,
         request_is_current: Callable[[], bool],
-        wait_for_idle: bool = True,
     ) -> None:
-        """Run one global serialized replacement, normally after a bounded response drain.
+        """Run one global serialized replacement after a bounded response drain.
 
         Config reloads acquire the same serialization lock from their debounced
         task and use the same drain helper. MCP catalog changes call this from
         an orchestrator-owned background task so an admitted tool call cannot
         wait on its own slot. The drain defers for at most 600 seconds before
-        closing admission over a forced apply. Poisoned clients skip that drain:
-        waiting for unrelated responses cannot make a dead client usable.
+        closing admission over a forced apply.
         """
         async with self._response_admission_apply_lock:
             await self._apply_after_response_drain(
                 operation,
                 operation_name=operation_name,
                 request_is_current=request_is_current,
-                wait_for_idle=wait_for_idle,
-                replaces_runtime=True,
             )
 
     async def _apply_after_response_drain(
@@ -519,10 +515,12 @@ class ConfigReloadLifecycle:
         operation_name: str,
         request_is_current: Callable[[], bool],
         wait_for_idle: bool = True,
-        replaces_runtime: bool | None = None,
     ) -> bool:
-        """Optionally drain responses, and report whether the serialized operation was applied."""
-        replaces = wait_for_idle if replaces_runtime is None else replaces_runtime
+        """Drain responses, and report whether the serialized operation was applied.
+
+        ``wait_for_idle=False`` is only for an operation that replaces no runtime,
+        so it neither waits for responses nor runs the replacement hook.
+        """
         loop = asyncio.get_running_loop()
         drain_state = _ReplacementDrainState()
         while request_is_current():
@@ -545,7 +543,7 @@ class ConfigReloadLifecycle:
         else:
             return False
 
-        await self._apply_with_closed_admission(operation, replaces_runtime=replaces)
+        await self._apply_with_closed_admission(operation, replaces_runtime=wait_for_idle)
         return True
 
     async def _apply_queued_config_reload(self) -> None:
