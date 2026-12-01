@@ -12611,6 +12611,7 @@ Each `code_mode(code, timeout=None)` call runs in a fresh Monty worker with no d
 Discover callable tools with `list_tools()`, `search_tools(query)`, or `describe_tool(toolkit, function)`.
 Approval-gated tools, jobs, run controls, delegation, and recursive Code Mode calls are not available inside the script.
 The guest catalog excludes shell and filesystem tools, sandbox execution tools (but not inspection tools), and tools that wait for human input.
+Tools may return structured dicts or lists, or JSON strings you can parse with `json.loads(...)` when needed.
 
 ```python
 import json

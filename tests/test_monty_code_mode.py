@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from functools import wraps
+from typing import TYPE_CHECKING, Annotated
 from unittest.mock import AsyncMock
 
 import nio
 import pytest
+from pydantic import AliasChoices, Field
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS, LoopHooks
 from mindroom.agent_loop.run import run_agent
@@ -32,7 +34,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.session_storage.types import ConversationSession
 from mindroom.teams.members import _as_member
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
-from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.declarations import ToolCategory, ToolExecutionTarget, ToolFileAccess, ToolStatus
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -48,6 +50,7 @@ from mindroom.tool_system.runtime_context import (
 )
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
+from mindroom.tool_system.tool_schema import validated_entrypoint
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, serialize_tool_execution_identity
 from mindroom.workers.models import WorkerSandboxConfig
@@ -451,7 +454,9 @@ for qualified in {keys!r}:
     )
     assert "Result: filtered" in result
     assert f"{len(keys) + 2} attempted" in result
-    assert f"unresolved failed x{len(keys)}" in result
+    footer = result.splitlines()[-1]
+    assert f"unavailable failed x{len(keys)}" in footer
+    assert not any(key in footer for key in keys)
 
 
 @pytest.mark.asyncio
@@ -522,7 +527,7 @@ assert 'save their result to a file' in refusal(
     lambda: tool('data.total', scores=[1], mindroom_output_path='unused'), 'output path accepted',
 )
 assert 'run in the background' in refusal(
-    lambda: tool('data.total', scores=[1], background_after=0), 'backgrounding accepted',
+    lambda: tool('data.total', scores=[1], background_after=None), 'backgrounding accepted',
 )
 'projected'
 """,
@@ -568,6 +573,7 @@ print(rows[3]['error'])
     assert "Result: (2, False, False, False)" in result
     assert "data.fetch failed" in result
     assert "data.opaque returned data Code Mode cannot use" in result
+    assert "invalid failed x1" in result.splitlines()[-1]
     assert "private arguments" not in result
 
 
@@ -594,6 +600,84 @@ print(refusal(lambda: tool('data.fail'), 'invalid arguments did not raise'))
     assert "hunter" not in result
     assert "Invalid tool arguments" in result
     assert len(result) < 700
+
+
+@pytest.mark.asyncio
+async def test_guest_keyword_typos_use_runtime_validation(authority: DetachedRequesterContext) -> None:
+    """Only rejected keywords get hints; native aliases and legacy plugin translations still reach the body."""
+
+    class EntriesTools(Toolkit):
+        @tool
+        def room_info(self, room_id: str = "") -> str:
+            pytest.fail(f"room_info ran with {room_id=}")
+
+        @tool
+        def list_entries(self, query: Annotated[str, Field(validation_alias=AliasChoices("query", "q"))] = "") -> str:
+            return json.dumps({"query": query})
+
+    @validated_entrypoint
+    def lookup(query: str = "") -> str:
+        return query
+
+    @passthrough_tool(parameters={"type": "object", "properties": {"query": {"type": "string"}}})
+    @wraps(lookup)
+    def legacy_lookup(**kwargs: str) -> str:
+        if "q" in kwargs:
+            kwargs["query"] = kwargs.pop("q")
+        return lookup(**kwargs)
+
+    entries = adapt_toolkit(EntriesTools(), key="entries")
+    room_info, *other = entries.functions
+    properties = {**room_info.parameters["properties"], "mindroom_output_path": {}, "background_after": {}}
+    room_info = replace(room_info, parameters={**room_info.parameters, "properties": properties})
+
+    result = await _script_result(
+        f"""{_REFUSAL}
+import json
+print(refusal(lambda: tool('entries.room_info', roomd='room'), 'typo accepted'))
+for typo in ('background_aftr', 'mindroom_output_pat'):
+    error = refusal(lambda: tool('entries.room_info', **{{typo: 'unused'}}), 'typo accepted')
+    assert error == f'Invalid tool arguments: Unexpected property "{{typo}}" at $', error
+print(refusal(lambda: tool('entries.list_entries', quey='private-value'), 'typo accepted'))
+assert tool('plugin.lookup', q='legacy') == 'legacy'
+json.loads(tool('entries.list_entries', q='works'))['query']
+""",
+        authority,
+        replace(entries, functions=(room_info, *other)),
+        adapt_toolkit(Toolkit(tools=[legacy_lookup]), key="plugin"),
+    )
+    assert 'Invalid tool arguments: Unexpected property "roomd" at $; did you mean "room_id"?' in result
+    assert 'Invalid tool arguments: Unexpected property "quey" at $; did you mean "query"?' in result
+    assert "private-value" not in result
+    assert "Result: works" in result
+
+
+@pytest.mark.asyncio
+async def test_guest_admission_uses_projected_schema(authority: DetachedRequesterContext) -> None:
+    """Closed schemas only suggest guest arguments and still accept explicit null for derived optionals."""
+
+    def snapshot(filename: str | None = None) -> str:
+        return f"filename={filename!r}"
+
+    browser = adapt_toolkit(Toolkit(tools=[snapshot]), key="browser")
+    (function,) = browser.functions
+    parameters = {
+        **function.parameters,
+        "properties": {**function.parameters["properties"], "mindroom_output_path": {"type": "string"}},
+        "additionalProperties": False,
+    }
+    result = await _script_result(
+        f"""{_REFUSAL}
+print(refusal(lambda: tool('browser.snapshot', output_path='page.txt'), 'output_path accepted'))
+print(refusal(lambda: tool('browser.snapshot', filenam='page.txt'), 'filenam accepted'))
+tool('browser.snapshot', filename=None)
+""",
+        authority,
+        replace(browser, functions=(replace(function, parameters=parameters),)),
+    )
+    assert 'Invalid tool arguments: Unexpected property "output_path" at $' in result.splitlines()
+    assert 'Invalid tool arguments: Unexpected property "filenam" at $; did you mean "filename"?' in result
+    assert "Result: filename=None" in result
 
 
 @pytest.mark.asyncio
@@ -628,6 +712,8 @@ refusal(lambda: tool('data.should_not_run'), 'dispatch used stale authority')
             data,
         )
     assert "Result: revoked" in result
+    assert "unavailable failed x1" in result.splitlines()[-1]
+    assert "data.should_not_run" not in result
 
 
 @pytest.mark.asyncio

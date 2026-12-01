@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
+from pydantic import ValidationError as PydanticValidationError
 from referencing import Registry
 
 if TYPE_CHECKING:
@@ -35,6 +36,30 @@ class InvalidToolArgumentsError(ValueError):
         if len(message) > _VALIDATION_MESSAGE_LIMIT:
             message = f"{message[: _VALIDATION_MESSAGE_LIMIT - 3]}..."
         super().__init__(message)
+
+    @classmethod
+    def from_unexpected_keyword(
+        cls,
+        parameters: Mapping[str, Any],
+        arguments: Mapping[str, object],
+        error: BaseException,
+    ) -> InvalidToolArgumentsError | None:
+        """Format a top-level keyword the runtime rejected, using only offered properties for hints."""
+        if not isinstance(error, PydanticValidationError):
+            return None
+        for item in error.errors(include_url=False, include_context=False, include_input=False):
+            loc = item.get("loc", ())
+            if (
+                item.get("type") == "unexpected_keyword_argument"
+                and len(loc) == 1
+                and isinstance(key := loc[0], str)
+                and key in arguments
+            ):
+                if not isinstance(properties := parameters.get("properties"), Mapping):
+                    return cls(f"Unexpected property {_property_label(key)} at $")
+                if key not in properties:
+                    return cls(_unexpected_property_detail({"properties": properties}, {key: None}, "$"))
+        return None
 
 
 class UnknownToolError(ValueError):
