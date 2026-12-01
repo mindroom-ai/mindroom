@@ -7,6 +7,7 @@ from math import inf, nan
 from typing import Literal, cast
 
 import pytest
+from pydantic import BaseModel
 
 from mindroom.config.models import ModelConfig
 from mindroom.history.request_size import RequestSizer
@@ -22,12 +23,27 @@ from mindroom.llm.prompt_cache import (
     assess_request_prompt_cache,
     prompt_activity_window,
 )
-from mindroom.llm.provider import ModelRequest, RequestOverrides
-from mindroom.llm.request_identity import v2_digest
+from mindroom.llm.provider import ModelRequest, RequestOverrides, ToolSpec
+from mindroom.llm.request_identity import plain_context_key, v2_digest
 from mindroom.llm.usage import MessageMetrics
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from tests.fakes.scripted_model import ScriptedModel
 from tests.history_helpers import stamp_request_identity
+
+
+class _AnswerSchema(BaseModel):
+    answer: str
+
+
+def test_plain_context_uses_typed_tools_and_schema_with_only_explicit_flags() -> None:
+    """The shared plain renderer fingerprints schemas, not implicit route policy."""
+    tool = ToolSpec(name="sample", description=None, parameters={"type": "object"}, strict=None)
+    request = ModelRequest(messages=(), tools=(tool,))
+    key = plain_context_key("route", request)
+    assert plain_context_key("route", replace(request, tool_choice="none")) == key
+    assert plain_context_key("route", request, flags=("none",)) != key
+    assert plain_context_key("route", replace(request, tools=(replace(tool, strict=True),))) != key
+    assert plain_context_key("route", replace(request, output_schema=_AnswerSchema)) != key
 
 
 @pytest.mark.parametrize("nominal", [0.0, -1.0, nan, inf])
@@ -304,9 +320,15 @@ def test_configured_model_family_cache_policy(config: ModelConfig, expected: Pro
         ("openai", "chat_completions", {"prompt_cache_options": {"ttl": "12h"}}, ELASTIC_PROMPT_CACHE),
         (
             "openai",
+            "chat_completions",
+            {"prompt_cache_retention": "24h", "prompt_cache_options": {"ttl": "12h"}},
+            PromptCachePolicy(warm_ttl_seconds=240, cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds),
+        ),
+        (
+            "openai",
             "responses",
-            {"prompt_cache_retention": "24h", "prompt_cache_options": {"ttl": "30m"}},
-            PromptCachePolicy(warm_ttl_seconds=1800, cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds),
+            {"prompt_cache_retention": "24h", "prompt_cache_options": {"ttl": "5m"}},
+            PromptCachePolicy(warm_ttl_seconds=240, cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds),
         ),
         (
             "openai",
@@ -326,3 +348,19 @@ def test_cache_policy_uses_effective_wire_overrides(
     model = "anthropic/claude-sonnet-5.5" if provider == "openrouter" else "test-model"
     config = ModelConfig(provider=provider, id=model, api=api, extra_kwargs=extra)
     assert configured_prompt_cache_policy(config) == expected
+
+
+def test_responses_implicit_cache_defaults_to_a_thirty_minute_minimum() -> None:
+    """A 24h retention ceiling does not turn the default cache lifetime into a fixed 24h TTL."""
+    config = ModelConfig(
+        provider="openai",
+        id="test-model",
+        api="responses",
+        extra_kwargs={"prompt_cache_retention": "24h", "prompt_cache_options": {"mode": "implicit"}},
+    )
+    explicit_ttl = config.model_copy(
+        update={"extra_kwargs": {"prompt_cache_retention": "24h", "prompt_cache_options": {"ttl": "30m"}}},
+    )
+    implicit = configured_prompt_cache_policy(config)
+    assert implicit == configured_prompt_cache_policy(explicit_ttl)
+    assert implicit == PromptCachePolicy(warm_ttl_seconds=1800, cold_ttl_seconds=86_700, fixed_ttl=False)

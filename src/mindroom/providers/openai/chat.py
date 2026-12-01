@@ -62,6 +62,7 @@ _NON_CONTEXT_FIELDS = frozenset(
     {
         "messages",
         "stream",
+        "prompt_cache_options",  # The cache route already identifies these, excluding diagnostic comparisons.
         "stream_options",
         "max_tokens",
         "max_completion_tokens",
@@ -180,7 +181,7 @@ class ChatAdapter:
                 azure_routing,
                 *settings.routing_parts(
                     self.identity.id,
-                    injected,
+                    {**settings.routing_headers(), **(injected or {})},
                     cache_key=cache_key,
                     # OpenRouter puts a configured nonempty model list over even an authored extra body.
                     models=settings.models if openrouter else None,

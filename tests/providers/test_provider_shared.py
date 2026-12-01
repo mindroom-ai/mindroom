@@ -41,13 +41,10 @@ from mindroom.providers.gemini.settings import GeminiSettings
 from mindroom.providers.ollama.settings import OllamaSettings
 from mindroom.providers.openai.settings import ChatSettings, ResponsesSettings
 from mindroom.providers.wire_options import (
-    canonicalize_headers,
-    extract_header,
     merge_body_layers,
     merge_headers,
     non_secret_routing_headers,
     non_secret_routing_query,
-    split_comma_header,
 )
 
 # OpenAI's 429 for a request larger than the account's tokens-per-minute limit.
@@ -608,18 +605,9 @@ def test_a_finished_turn_reports_usage_only_when_a_counter_is_not_zero(
 def test_header_layers_are_last_wins_without_rewriting_header_values() -> None:
     """Known names get SDK casing; empty strings and whitespace still reach the SDK unchanged."""
     defaults = {"openai-organization": "first", "X-Route": "default", "X-Absent": None}
-    assert canonicalize_headers(defaults) == {"OpenAI-Organization": "first", "X-Route": "default"}
+    assert merge_headers(defaults) == {"OpenAI-Organization": "first", "X-Route": "default"}
     headers = merge_headers(defaults, {"OPENAI-ORGANIZATION": "", "x-route": " alt "})
     assert headers == {"OpenAI-Organization": "", "x-route": " alt "}
-    assert extract_header({**headers, "openai-organization": "last"}, "OpenAI-Organization") == "last"
-    assert extract_header(headers, "openai-organization") == ""
-
-
-def test_comma_header_split_uses_only_the_winning_value() -> None:
-    """A repeated header is not a second source of beta flags, but the winner's token order is significant."""
-    headers = {"Anthropic-Beta": "old", "ANTHROPIC-BETA": " next , , beta,next ", "X-Route": "alt"}
-    assert split_comma_header(headers, "anthropic-beta") == ({"X-Route": "alt"}, ["next", "beta", "next"])
-    assert split_comma_header(None, "missing") == ({}, [])
 
 
 def test_routing_filters_discard_transport_secrets_and_dynamic_nonrouting_headers() -> None:
@@ -628,21 +616,30 @@ def test_routing_filters_discard_transport_secrets_and_dynamic_nonrouting_header
         "X-Route": "route",
         "OPENAI-PROJECT": "old",
         "openai-project": "project",
+        "Anthropic-Workspace-ID": "workspace",
         "Session_ID": "thread",
         "AUTHORIZATION": "placeholder",
         "X-Goog-API-Key": "placeholder",
         "Proxy-Authorization": "placeholder",
         "COOKIE": "placeholder",
         "X-Request-ID": "volatile",
+        "X-Run": "volatile",
+        "X-Run-ID": "volatile",
+        "X-Trace": "volatile",
+        "X-Portkey-Trace-ID": "volatile",
+        "X-Title": "client label",
+        "X-OpenRouter-Title": "client label",
+        "HTTP-Referer": "https://client.test/",
         "TraceParent": "volatile",
         "X-Stainless-Test": "volatile",
     }
-    assert non_secret_routing_headers(headers) == {
-        "x-route": "route",
+    known = {
         "openai-project": "project",
+        "anthropic-workspace-id": "workspace",
         "session_id": "thread",
     }
-    assert non_secret_routing_headers(headers, dynamic=True) == {"openai-project": "project", "session_id": "thread"}
+    assert non_secret_routing_headers(headers) == known | {"x-route": "route"}
+    assert non_secret_routing_headers(headers, dynamic=True, tracked={"x-run", "x-title"}) == known
     assert non_secret_routing_query({"KEY": "placeholder", "Access_Token": "placeholder", "version": [1, 2]}) == {
         "version": [1, 2],
     }

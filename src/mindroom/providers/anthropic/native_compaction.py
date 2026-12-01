@@ -81,7 +81,7 @@ def managed_native_compaction_protocol(
     task_budget = (settings.effective_output_config() or {}).get("task_budget") or {}
     if (
         task_budget.get("remaining") is not None
-        or COMPACTION_BETA in settings.authored_beta_options()[1]
+        or COMPACTION_BETA in settings.authored_beta_options(settings.authored_default_headers(route))[1]
         or settings.has_body_overrides(("messages", "thread"))
     ):
         return None

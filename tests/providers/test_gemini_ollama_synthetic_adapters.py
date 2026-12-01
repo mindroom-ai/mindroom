@@ -528,13 +528,9 @@ async def test_gemini_resolves_the_http_options_that_reach_generation(tmp_path: 
             top_p=0.9,
         )
         adapter = gemini_adapter.build_provider(ModelConfig(**config), runtime_paths_for(tmp_path))
-        resolved = adapter.settings.resolved_client_options()
-        assert (resolved.vertexai, resolved.api_version, resolved.base_url) == (
-            False,
-            "v1alpha",
-            "https://gemini.test/",
-        )
-        assert resolved.headers == {"x-client-route": "gateway"}
+        resolved = adapter._client_params()
+        assert resolved["vertexai"] is False
+        assert resolved["http_options"]["headers"] == {"x-client-route": "gateway"}
 
         assert adapter.settings.effective_http_extra_body() == body_patch
         model_request = _request()
@@ -602,48 +598,160 @@ async def test_gemini_resolves_the_http_options_that_reach_generation(tmp_path: 
     assert json.loads(raw_request.content)["contents"] == contents
 
 
-def test_gemini_cache_route_uses_the_effective_generation_endpoint(tmp_path: Path) -> None:
-    """Changing client URL and version does not matter when generation overrides both."""
-    config = _config(
-        GEMINI,
-        generation_config={"httpOptions": {"api_version": "v1alpha", "base_url": "https://route.test/"}},
-    )
+def test_gemini_cache_route_uses_the_effective_api_version(tmp_path: Path) -> None:
+    """A generation version overrides the client version."""
+    config = _config(GEMINI, generation_config={"httpOptions": {"api_version": "v1alpha"}})
     base = gemini_adapter.build_provider(ModelConfig(**config), runtime_paths_for(tmp_path))
-    client = HttpOptions(api_version="v1", base_url="https://shadowed.test/")
-    shadowed = replace(base, settings=replace(base.settings, client_params={"http_options": client}))
+    shadowed = replace(base, settings=replace(base.settings, client_params={"http_options": {"api_version": "v1"}}))
     without_overrides = replace(base, settings=replace(base.settings, generation_config=None))
     assert shadowed.cache_route_key == base.cache_route_key != without_overrides.cache_route_key
 
 
 @pytest.mark.asyncio
-async def test_gemini_ignores_non_mapping_generation_settings_in_requests_and_metadata(tmp_path: Path) -> None:
-    """List-of-pairs transport options never reach the wire, model metadata or the request log."""
+@pytest.mark.parametrize(
+    ("config", "base_url_env"),
+    [(GEMINI, "GOOGLE_GEMINI_BASE_URL"), (GEMINI_VERTEX_CLIENT_PARAMS, "GOOGLE_VERTEX_BASE_URL")],
+    ids=["gemini", "vertex"],
+)
+async def test_gemini_cache_route_tracks_the_sdk_base_url_environment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    config: dict[str, Any],
+    base_url_env: str,
+) -> None:
+    """The key tracks the SDK environment fallback without making it an explicit client option."""
+    hosts: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        return gemini_sse(_gemini_chunk({"text": "ok"}))
+
+    runtime = runtime_paths_for(tmp_path)
+    monkeypatch.delenv(base_url_env, raising=False)
+    unset = _transported_gemini(config, respond, runtime)
+    assert "base_url" not in unset._client_params()["http_options"]
+
+    monkeypatch.setenv(base_url_env, "https://first.test")
+    first = _transported_gemini(config, respond, runtime)
+    first_key = first.cache_route_key
+    assert "base_url" not in first._client_params()["http_options"]
+    _completed([event async for event in first.stream(_request())])
+    monkeypatch.setenv(base_url_env, "https://second.test")
+    second = _transported_gemini(config, respond, runtime)
+    _completed([event async for event in second.stream(_request())])
+
+    assert hosts == ["first.test", "second.test"]
+    assert first.cache_route_key == first_key != second.cache_route_key
+    assert unset.cache_route_key not in {first.cache_route_key, second.cache_route_key}
+
+
+@pytest.mark.asyncio
+async def test_gemini_cache_route_distinguishes_empty_generation_api_version(tmp_path: Path) -> None:
+    """An empty API version removes the version segment instead of inheriting the client version."""
+    paths: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return gemini_sse(_gemini_chunk({"text": "ok"}))
+
+    inherited = _transported_gemini(GEMINI, respond, runtime_paths_for(tmp_path))
+    empty = replace(
+        inherited,
+        settings=replace(inherited.settings, generation_config={"httpOptions": {"apiVersion": ""}}),
+    )
+    for adapter in (inherited, empty):
+        _completed([event async for event in adapter.stream(_request())])
+
+    versioned, unversioned = paths
+    assert versioned.startswith("/v1beta/")
+    assert unversioned == versioned.removeprefix("/v1beta")
+    assert empty.cache_route_key != inherited.cache_route_key
+
+
+@pytest.mark.asyncio
+async def test_gemini_cache_route_tracks_the_vertex_collection_path(tmp_path: Path) -> None:
+    """A client URL changes the Vertex resource path even when generation chooses the host."""
+    urls: list[httpx.URL] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        urls.append(request.url)
+        return gemini_sse(_gemini_chunk({"text": "ok"}))
+
+    gen_http = {"baseUrl": "https://generation.test/proxy", "baseUrlResourceScope": "COLLECTION"}
+    config = _config(GEMINI_VERTEX_CLIENT_PARAMS, generation_config={"httpOptions": gen_http})
+    runtime = runtime_paths_for(tmp_path)
+    default = _transported_gemini(config, respond, runtime)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        client_params = {
+            **(default.settings.client_params or {}),
+            "http_options": HttpOptions(base_url="https://client.test", httpx_async_client=client),
+        }
+        custom = replace(default, settings=replace(default.settings, client_params=client_params))
+        for adapter in (default, custom):
+            _completed([event async for event in adapter.stream(_request())])
+
+    qualified, collection = urls
+    assert qualified.host == collection.host == "generation.test"
+    assert qualified.path.startswith("/proxy/projects/test-project/locations/us-central1/")
+    assert qualified.path == collection.path.replace("/proxy/", "/proxy/projects/test-project/locations/us-central1/")
+    assert default.cache_route_key != custom.cache_route_key
+    canonical = {"http_options": {"base_url": gen_http["baseUrl"], "base_url_resource_scope": ResourceScope.COLLECTION}}
+    assert replace(custom, settings=replace(custom.settings, generation_config=canonical)).cache_route_key == (
+        custom.cache_route_key
+    )
+
+
+@pytest.mark.asyncio
+async def test_gemini_mcp_credentials_reach_the_wire_but_not_metadata_or_request_log(tmp_path: Path) -> None:
+    """The SDK gets its MCP authorization headers, but neither persisted view of the request does."""
     sent: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
         sent.append(request)
         return gemini_sse(_gemini_chunk({"text": "ok"}))
 
-    credential = "custom-gateway-credential"
-    pairs = [["httpOptions", {"headers": {"X-Gateway-Login": credential}}]]
+    server = {"name": "srv", "streamable_http_transport": {"url": "https://mcp.test"}}
+    credential = "secret-val"
+    authorized = {
+        **server,
+        "streamable_http_transport": {**server["streamable_http_transport"], "headers": {"X-Subscription": credential}},
+    }
+    sdk_config = GenerateContentConfig.model_validate({"tools": [{"mcp_servers": [authorized]}]})
+    config = _config(GEMINI, generation_config={"tools": sdk_config.tools})
     log_dir = tmp_path / "request-log"
-    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        config = _config(
-            GEMINI,
-            client_params={"http_options": HttpOptions(httpx_async_client=client)},
-            generation_config=pairs,
-            generative_model_kwargs=pairs,
-        )
-        adapter = gemini_adapter.build_provider(ModelConfig(**config), runtime_paths_for(tmp_path))
-        provider = pipeline_provider(adapter, log_dir=log_dir)
-        _completed([event async for event in provider.stream(_request())])
+    adapter = _transported_gemini(config, respond, runtime_paths_for(tmp_path))
+    provider = pipeline_provider(adapter, log_dir=log_dir)
+    _completed([event async for event in provider.stream(_request())])
 
-    assert "x-gateway-login" not in sent[0].headers
-    assert {"generation_config", "generative_model_kwargs"}.isdisjoint(provider.model_params)
+    [request] = sent
+    wire_tools = json.loads(request.content)["tools"]
+    assert GenerateContentConfig.model_validate({"tools": wire_tools}).tools == sdk_config.tools
+    safe_config = {"tools": [{"mcp_servers": [server]}]}
+    assert adapter.model_params["generation_config"] == safe_config
     (log_file,) = log_dir.glob("*.jsonl")
     logged = log_file.read_text()
+    record = json.loads(logged.splitlines()[0])
+    assert record["body"]["config"]["tools"] == safe_config["tools"]
+    assert record["model_params"] == adapter.model_params
     assert credential not in logged
-    assert json.loads(logged.splitlines()[0])["model_params"] == provider.model_params
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["generation_config", "generative_model_kwargs"])
+async def test_gemini_rejects_non_mapping_generation_settings_before_http(tmp_path: Path, field: str) -> None:
+    """Malformed generation options fail closed instead of discarding the customer's gateway settings."""
+    sent: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return gemini_sse(_gemini_chunk({"text": "ok"}))
+
+    options = [["httpOptions", {"baseUrl": "https://private-gateway.test", "headers": {"X-Credential": "secret"}}]]
+    adapter = _transported_gemini(_config(GEMINI, **{field: options}), respond, runtime_paths_for(tmp_path))
+    assert field not in adapter.model_params
+    with pytest.raises(TypeError, match="not a mapping"):
+        _completed([event async for event in adapter.stream(_request())])
+    assert not sent
 
 
 @pytest.mark.asyncio

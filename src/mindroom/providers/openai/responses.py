@@ -11,18 +11,13 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.llm.errors import ENCRYPTED_REPLAY_REJECTED, InvalidRequest, ProviderError, RateLimited
 from mindroom.llm.provider import NativeCompactionReplay
-from mindroom.llm.request_context import apply_request_headers
+from mindroom.llm.request_context import apply_request_headers, has_bound_request_headers
 from mindroom.llm.request_identity import v2_digest, wire_context_key
 from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
 from mindroom.native_compaction import native_compaction_route
 from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, cache_route_stamp, finished_turn
 from mindroom.providers.extra_kwargs import sdk_request_body, settings_params
-from mindroom.providers.openai.adapter_common import (
-    SDKClients,
-    dynamic_routing_headers,
-    request_settings,
-    with_large_fields_untyped,
-)
+from mindroom.providers.openai.adapter_common import SDKClients, request_settings, with_large_fields_untyped
 from mindroom.providers.openai.chat_wire import SDK_OPTION_KEYS
 from mindroom.providers.openai.codex_auth import codex_account_id, codex_session_headers
 from mindroom.providers.openai.errors import provider_error, rejected_media, sdk_failures
@@ -41,7 +36,7 @@ from mindroom.providers.openai.responses_wire import (
     responses_stop_reason,
     usage_report,
 )
-from mindroom.providers.wire_options import extract_header, merge_headers
+from mindroom.providers.wire_options import merge_headers, non_secret_routing_headers
 from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import route_request_tokens
 from mindroom.tool_system.context_bound_streams import closing_async_stream
@@ -60,6 +55,7 @@ if TYPE_CHECKING:
         StreamEvent,
         TokenCounter,
     )
+    from mindroom.providers.openai.responses_wire import ResponsesReplay
     from mindroom.providers.openai.settings import ResponsesSettings
     from mindroom.token_counting.requests import RequestParts
 
@@ -67,12 +63,12 @@ __all__ = ["ResponsesAdapter", "recover_sticky_replay"]
 
 # OpenRouter's rejection of encrypted replay items that its routing keeps from the upstream that created them.
 _STICKY_PROVIDER_ERROR = "can only be processed by the provider that created it"
-_CODEX_ACCOUNT_HEADER = "ChatGPT-Account-ID"
 
 _NON_CONTEXT_FIELDS = frozenset(
     {
         "input",
         "stream",
+        "prompt_cache_options",  # The cache route already identifies these, excluding diagnostic comparisons.
         "previous_response_id",
         "max_output_tokens",
         "max_tool_calls",
@@ -129,42 +125,33 @@ class ResponsesAdapter:
     @property
     def cache_route_key(self) -> str:
         """Fingerprint the configured Responses route and its effective cache partition."""
-        return self._cache_route_key()
+        return self._cache_route_key(self._routing_headers())
 
-    def _cache_route_key(
-        self,
-        injected: Mapping[str, str] | None = None,
-        *,
-        client_headers: Mapping[str, Any] | None = None,
-    ) -> str:
+    def _routing_headers(self, defaults: Mapping[str, Any] | None = None) -> dict[str, str]:
         settings = self.settings
-        defaults, session = None, None
-        codex = self.wire.route == "codex"
-        if codex:
-            defaults = settings.effective_default_headers()
-            if client_headers is not None:
-                # Only the borrowed account can replace a configured default here, not unrelated SDK defaults.
-                defaults.pop(_CODEX_ACCOUNT_HEADER, None)
-                account = extract_header(client_headers, _CODEX_ACCOUNT_HEADER)
-            elif "default_headers" not in (settings.client_params or {}):
-                account = codex_account_id(codex_home=settings.codex_home)
-            else:
-                account = None
-            defaults = merge_headers(defaults, {_CODEX_ACCOUNT_HEADER: account})
+        session = {}
+        if self.wire.route == "codex":
             if settings.session_id:
                 session = codex_session_headers(settings.session_id)
+            if (
+                defaults is None
+                and "default_headers" not in (settings.client_params or {})
+                and (account := codex_account_id(codex_home=settings.codex_home)) is not None
+            ):
+                session["ChatGPT-Account-ID"] = account
+        return settings.routing_headers(defaults=defaults, session=session)
+
+    def _cache_route_key(self, headers: Mapping[str, str]) -> str:
         return v2_digest(
             (
                 self.identity.id,
                 self.identity.provider,
                 self.identity.endpoint,
                 self.wire.route,
-                *settings.routing_parts(
+                *self.settings.routing_parts(
                     self.identity.id,
-                    injected,
-                    cache_key=settings.prompt_cache_key if codex else None,
-                    defaults=defaults,
-                    session=session,
+                    headers,
+                    cache_key=self.settings.prompt_cache_key if self.wire.route == "codex" else None,
                 ),
             ),
         )
@@ -225,12 +212,13 @@ class ResponsesAdapter:
         if self.settings.effective_body_field("conversation") is not None:
             # The server prepends hidden conversation history even during portable replay.
             return None
+        cache_route_key = self.cache_route_key
         if (
             not request.portable_replay
             and self.settings.has_body_overrides(("previous_response_id",))
             and (
                 self.settings.effective_body_field("previous_response_id")
-                or request_replay(self.wire, request).previous_response_id is not None
+                or self._possible_replay(request).previous_response_id
             )
         ):
             # An authored continuation can point outside the typed history or detach a typed history suffix.
@@ -244,7 +232,7 @@ class ResponsesAdapter:
             else:
                 body.pop("context_management", None)
         return wire_context_key(
-            cache_route_key=self.cache_route_key,
+            cache_route_key=cache_route_key,
             body={key: value for key, value in body.items() if key not in _NON_CONTEXT_FIELDS},
             request=request,
             flags=(
@@ -257,19 +245,24 @@ class ResponsesAdapter:
     def _parts(self, request: ModelRequest, start: int, parts: RequestParts) -> None:
         # Each message replays as its own items, so the answer at ``start`` and what follows it render alone, and only
         # a whole request counts the instructions, tools, and settings (``static``).
-        chained = request_replay(self.wire, request).previous_response_id is not None
+        original = self._possible_replay(request)
         rendered = replace(request, portable_replay=True, compact_on_demand=False)
         if start:
             rendered = replace(rendered, messages=request.messages[start:])
-        body = sdk_request_body(self._request_kwargs(rendered), SDK_OPTION_KEYS)
+        kwargs, replay = self._request_args(rendered)
         responses_body_parts(
-            body,
-            request_replay(self.wire, rendered).history,
+            sdk_request_body(kwargs, SDK_OPTION_KEYS),
+            replay.history,
             parts,
             model_id=self.identity.id,
-            chained=chained,
+            chained=original.previous_response_id is not None,
             static=not start,
         )
+
+    def _possible_replay(self, request: ModelRequest) -> ResponsesReplay:
+        # A bound route may still chain and carry server-side reasoning into the context. Only dispatch reads it.
+        route = None if has_bound_request_headers() else self.cache_route_key
+        return request_replay(self.wire, request, cache_route_key=route)
 
     def _marked(self, failure: ProviderError) -> ProviderError:
         """Mark OpenRouter's rejection of encrypted replay items, as an HTTP 400 or as a failed response's error."""
@@ -282,35 +275,19 @@ class ResponsesAdapter:
             failure.code = ENCRYPTED_REPLAY_REJECTED
         return failure
 
-    def _request_kwargs(self, request: ModelRequest) -> dict[str, Any]:
+    def _request_args(self, request: ModelRequest, route: str | None = None) -> tuple[dict[str, Any], ResponsesReplay]:
+        replay = request_replay(self.wire, request, cache_route_key=route)
+        return self._request_kwargs(request, replay), replay
+
+    def _request_kwargs(self, request: ModelRequest, replay: ResponsesReplay | None = None) -> dict[str, Any]:
         return responses_request_kwargs(
             model_id=self.identity.id,
             request=request,
             settings=request_settings(self.settings, request.overrides, self.capabilities),
             wire=self.wire,
             provider=self.identity.provider,
+            replay=replay,
         )
-
-    async def _dispatch_client(
-        self,
-        dynamic: Mapping[str, str],
-        *,
-        warm_only: bool,
-    ) -> tuple[AsyncOpenAI, str | None]:
-        if self.wire.route == "codex":
-            # Check the on-disk account before borrowing: the borrow may refresh or race a new login.
-            static = await asyncio.to_thread(self._cache_route_key)
-            client = await self.clients.client()
-            dispatched = self._cache_route_key(dynamic, client_headers=client.default_headers)
-            cache_route_stamp(static, dispatched, warm_only=warm_only)
-            # Keep the dispatched route even if it matched: auth.json can change again while receiving the stream.
-            return client, dispatched
-        routing = (
-            cache_route_stamp(self.cache_route_key, self._cache_route_key(dynamic), warm_only=warm_only)
-            if dynamic
-            else None
-        )
-        return await self.clients.client(), routing
 
     async def _streamed(
         self,
@@ -340,19 +317,36 @@ class ResponsesAdapter:
             msg = "This Responses route does not support on-demand compaction."
             raise ValueError(msg)
         timer = TurnTimer()
-        kwargs, injected = apply_request_headers(await asyncio.to_thread(self._request_kwargs, request))
-        dynamic = dynamic_routing_headers(kwargs, injected, tracked=self.settings.routing_headers()) if injected else {}
-        accumulator = ResponsesStream(
-            provider=self.identity.provider,
-            store=request_store(self.wire, request),
-            portable_replay=request.portable_replay,
-            native_compaction=request.native_compaction,
-            compact_on_demand=request.compact_on_demand,
-            conversation_digest=await asyncio.to_thread(conversation_digest, request.messages),
-            encrypted_replay_reset=self.wire.reset_scope if request.strip_encrypted_replay else None,
-        )
+        _, injected = apply_request_headers({})
+        codex = self.wire.route == "codex"
+        # Read the on-disk account before borrowing: the borrow may refresh or pick up a new login.
+        static = await asyncio.to_thread(self._routing_headers) if codex else self._routing_headers()
+        replay, kwargs = None, {}
         try:
-            client, cache_routing = await self._dispatch_client(dynamic, warm_only=request.overrides.warm_cache_only)
+            client = await self.clients.client()
+            headers = self._routing_headers(client.default_headers)
+            headers |= non_secret_routing_headers(injected, dynamic=True, tracked=headers)
+            dispatched = self._cache_route_key(headers)
+            cache_routing = cache_route_stamp(
+                self._cache_route_key(static),
+                dispatched,
+                warm_only=request.overrides.warm_cache_only,
+            )
+            # The Codex login can change during a stream, so keep its actual route even if unchanged.
+            if codex:
+                cache_routing = dispatched
+            kwargs, replay = await asyncio.to_thread(self._request_args, request, dispatched)
+            if injected:
+                kwargs["extra_headers"] = merge_headers(kwargs.get("extra_headers"), injected)
+            accumulator = ResponsesStream(
+                provider=self.identity.provider,
+                store=request_store(self.wire, request),
+                portable_replay=request.portable_replay,
+                native_compaction=request.native_compaction,
+                compact_on_demand=request.compact_on_demand,
+                conversation_digest=await asyncio.to_thread(conversation_digest, request.messages),
+                encrypted_replay_reset=self.wire.reset_scope if request.strip_encrypted_replay else None,
+            )
             await request.on_send(sdk_request_body(kwargs, SDK_OPTION_KEYS))
             events = self._streamed(client, kwargs, accumulator, timer)
             async with closing_async_stream(events):
@@ -362,16 +356,15 @@ class ResponsesAdapter:
             failure = self._marked(
                 provider_error(error, provider=self.identity.provider, endpoint=self.identity.endpoint),
             )
-            # A request that continues a stored response sends only the messages after it.
-            replay = request_replay(self.wire, request)
-            failure.rejected_media = rejected_media(
-                error,
-                kwargs,
-                replay.history[replay.sent_from :],
-                chat=False,
-                provider=self.identity.provider,
-                endpoint=self.identity.endpoint,
-            )
+            if replay is not None:
+                failure.rejected_media = rejected_media(
+                    error,
+                    kwargs,
+                    replay.history[replay.sent_from :],
+                    chat=False,
+                    provider=self.identity.provider,
+                    endpoint=self.identity.endpoint,
+                )
             raise failure from error
         except ProviderError as failure:
             # A response that failed in its stream raises its own error (``ResponsesStream.add``).

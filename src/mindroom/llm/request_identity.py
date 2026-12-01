@@ -23,7 +23,15 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest
 
-__all__ = ["STAMP_VERSION", "is_v2_stamp", "message_digest", "request_prefixes", "v2_digest", "wire_context_key"]
+__all__ = [
+    "STAMP_VERSION",
+    "is_v2_stamp",
+    "message_digest",
+    "plain_context_key",
+    "request_prefixes",
+    "v2_digest",
+    "wire_context_key",
+]
 
 STAMP_VERSION = "v2:"
 
@@ -55,6 +63,19 @@ def wire_context_key(
         if tool.name in request.deferred_tools.names
     ]
     return v2_digest([cache_route_key, body, list(flags), deferred, request.deferred_tools.portable])
+
+
+def plain_context_key(cache_route_key: str, request: ModelRequest, *, flags: Sequence[object] = ()) -> str:
+    """Fingerprint typed tools and the output schema for routes without a wire body."""
+    body = {
+        "tools": [
+            (tool.name, tool.description, dict(tool.parameters), tool.strict)
+            for tool in request.tools
+            if tool.name not in request.deferred_tools.names
+        ],
+        "output_schema": request.output_schema.model_json_schema() if request.output_schema else None,
+    }
+    return wire_context_key(cache_route_key=cache_route_key, body=body, request=request, flags=flags)
 
 
 def request_prefixes(

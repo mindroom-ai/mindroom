@@ -700,7 +700,8 @@ Set `extra_kwargs.cache_system_prompt: false` to turn off MindRoom's Claude cach
 The `openai` and `openrouter` Responses routes and `codex` rely on provider-managed caching; on the public OpenAI API, GPT-5.6 and later also get an explicit cache breakpoint after the stable part of the system prompt.
 See [OpenAI's prompt caching guide](https://developers.openai.com/api/docs/guides/prompt-caching) for eligibility and accounting.
 Set `extra_kwargs.prompt_cache_retention: "24h"` on a supported OpenAI or Codex model to request up to 24 hours of retention.
-On OpenAI models that support it, `extra_kwargs.prompt_cache_options` can set a minimum lifetime for each breakpoint: `ttl: "30m"` on Chat Completions, or `ttl: "30m"` or `ttl: "12h"` on Responses.
+On OpenAI models that support it, `extra_kwargs.prompt_cache_options` defaults to `ttl: "30m"` when set. Responses also accepts `ttl: "12h"`.
+These TTLs are minimum lifetimes; `prompt_cache_retention: "24h"` does not extend that minimum to 24 hours.
 Set `extra_kwargs.cache_system_prompt: false` to stop MindRoom from relying on that route's prompt cache; on Responses it also turns off the explicit breakpoint, but does not disable implicit provider caching.
 Chat Completions providers other than OpenRouter Claude routes keep their usual request format.
 

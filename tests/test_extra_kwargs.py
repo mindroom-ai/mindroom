@@ -170,6 +170,20 @@ def test_model_params_record_no_credential_of_any_route_family(
     assert params.items() >= request_settings.items()
 
 
+def test_gemini_model_params_strip_mcp_credentials_from_http_body_overrides() -> None:
+    """Camel-case HTTP options and raw REST tools are still safe to record as model params."""
+    credentials = {"headers": {"X-Subscription": "secret-val"}, "authorization": "secret-token"}
+    transport = {"url": "https://mcp.test"}
+    server = {"name": "srv", "streamableHttpTransport": transport}
+    authorized = {**server, **credentials, "streamableHttpTransport": {**transport, **credentials}}
+    config = {"httpOptions": {"extraBody": {"tools": [{"mcpServers": [authorized]}]}}}
+
+    params = settings_params(GeminiSettings(generation_config=config))
+
+    assert params["generation_config"] == {"httpOptions": {"extraBody": {"tools": [{"mcpServers": [server]}]}}}
+    assert config["httpOptions"]["extraBody"]["tools"][0]["mcpServers"][0]["headers"] == credentials["headers"]
+
+
 @pytest.mark.asyncio
 async def test_model_params_mask_credentials_nested_in_request_params_and_extra_body(
     tmp_path: Path,

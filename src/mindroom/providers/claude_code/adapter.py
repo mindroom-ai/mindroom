@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from mindroom.llm.messages import stable_serialize
 from mindroom.llm.provider import ModelIdentity, TurnCompleted
-from mindroom.llm.request_identity import request_prefixes, v2_digest, wire_context_key
+from mindroom.llm.request_identity import plain_context_key, request_prefixes, v2_digest
 from mindroom.providers.assistant_turn import TurnTimer
 from mindroom.providers.claude_code.prompt import plan_continuation, rebuild_input
 from mindroom.providers.claude_code.session import SESSIONS
@@ -85,13 +85,10 @@ class ClaudeCodeProvider:
 
     def context_key(self, request: ModelRequest) -> str:
         """Identify the tools and thinking policy a Claude Code process starts with."""
-        tools = () if disables_tools(request.tool_choice) else request.tools
-        return wire_context_key(
-            cache_route_key=self.cache_route_key,
-            body={"tools": [(tool.name, tool.description or "", dict(tool.parameters)) for tool in tools]},
-            request=request,
-            flags=(request.tool_choice, request.overrides.omit_thinking_setting, request.overrides.prompt_cache),
-        )
+        flags = (request.tool_choice, request.overrides.omit_thinking_setting, request.overrides.prompt_cache)
+        if disables_tools(request.tool_choice):
+            request = replace(request, tools=())
+        return plain_context_key(self.cache_route_key, request, flags=flags)
 
     @property
     def _launch_options(self) -> dict[str, Any]:

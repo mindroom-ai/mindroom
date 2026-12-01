@@ -144,15 +144,16 @@ def test_cache_control_is_read_from_the_effective_top_level_body() -> None:
         assert replace(settings, request_params=params).effective_cache_control() == value
 
 
-def test_empty_default_headers_replace_client_params_defaults() -> None:
+def test_empty_default_headers_replace_client_params_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     """An explicit empty header map also suppresses betas from the client defaults."""
+    monkeypatch.delenv("ANTHROPIC_CUSTOM_HEADERS", raising=False)
     settings = parse_claude_settings(
         "anthropic",
         "claude-sonnet-5-5",
         {"default_headers": {}, "client_params": {"default_headers": {"Anthropic-Beta": "mcp-client-2025-04-04"}}},
     )
-    assert settings.authored_default_headers() == {}
-    assert settings.authored_beta_options() == ({}, [])
+    assert settings.authored_default_headers("anthropic") == {}
+    assert settings.authored_beta_options(settings.authored_default_headers("anthropic")) == ({}, [])
 
 
 @pytest.mark.parametrize(
@@ -676,17 +677,26 @@ async def test_only_an_older_claude_on_bedrock_keeps_the_old_api_version_and_sam
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", sorted(ROUTE_CONFIGS))
 async def test_env_custom_headers_reach_only_the_direct_api(tmp_path: Path, route: str) -> None:
-    """``ANTHROPIC_CUSTOM_HEADERS`` stays off Vertex and Bedrock requests, where a header the model configures goes."""
+    """Only the direct API sends and fingerprints environment headers and their beta flags."""
     wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
     provider = route_provider(route, tmp_path, wire, extra_kwargs={"default_headers": {"X-Shared": "configured"}})
+    direct = route == "anthropic"
+    beta = "files-api-2025-04-14"
     with isolated_provider_environment(), pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "X-Env-Marker: from-env\nX-Shared: from-env")
+        baseline = provider.cache_route_key
+        headers = "X-Env-Marker: from-env\nx-shared: from-env"
+        monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", headers)
+        with_marker = provider.cache_route_key
+        assert (with_marker != baseline) is direct
+        monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", f"{headers}\nAnthropic-Beta: {beta}")
+        assert (provider.cache_route_key != with_marker) is direct
         assert [event async for event in provider.stream(ModelRequest(messages=_user()))]
-    headers = wire.requests[0].headers
-    assert (headers.get("x-env-marker"), headers["x-shared"]) == (
-        "from-env" if route == "anthropic" else None,
-        "configured",
-    )
+    sent = wire.requests[0].headers
+    assert sent.get("x-env-marker") == ("from-env" if direct else None)
+    assert sent.get_list("x-shared") == ["configured"]
+    assert (beta in sent.get("anthropic-beta", "").split(",")) is direct
+    if direct:
+        assert sent.get_list("anthropic-beta") == [f"{beta},{_THINKING_BINDING_BETA}"]
 
 
 @pytest.mark.asyncio
@@ -1097,6 +1107,34 @@ async def test_injected_beta_headers_extend_the_requests_betas(
 
 
 @pytest.mark.asyncio
+async def test_bound_beta_replaces_authored_headers_but_preserves_configured_and_required_betas(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replace the winning header layer without dropping the beta a binding needs."""
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "Anthropic-Beta: from-env")
+    wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
+    provider = route_provider(
+        "anthropic",
+        tmp_path,
+        wire,
+        extra_kwargs={"betas": ["configured"], "request_params": {"extra_headers": {"anthropic-beta": "from-request"}}},
+    )
+    headers = {"Anthropic-Beta": "shadowed", "ANTHROPIC-BETA": " callback , , callback "}
+    with bind_request_headers(lambda: headers):
+        result = await claude_turn(provider, ModelRequest(messages=_user()))
+    assert wire.requests[0].headers.get_list("anthropic-beta") == [f"configured,{_THINKING_BINDING_BETA},callback"]
+    settings = replace(
+        provider.settings,
+        default_headers={"anthropic-beta": ""},
+        request_params=None,
+        betas=("configured", "callback"),
+    )
+    assert result.message.meta.cache_routing == replace(provider, settings=settings).cache_route_key
+    assert result.message.meta.cache_routing != provider.cache_route_key
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("changed", ["system", "version", "query"])
 async def test_claude_cache_keys_follow_effective_body_and_routing(tmp_path: Path, changed: str) -> None:
     """Raw body overrides change the context, and effective header/query overrides change the cache route too."""
@@ -1226,8 +1264,13 @@ async def test_injected_claude_betas_stamp_routing_and_reject_warm_only_dispatch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["anthropic", "bedrock_claude"])
-async def test_claude_dispatch_tracks_routing_headers_and_implicit_version(tmp_path: Path, route: str) -> None:
-    """A configured tenant partitions the cache; repeating the SDK version or adding a trace does not."""
+@pytest.mark.parametrize("name", ["x-tenant-id", "x-portkey-config", "anthropic-workspace-id"])
+async def test_claude_dispatch_tracks_routing_headers_and_implicit_version(
+    tmp_path: Path,
+    route: str,
+    name: str,
+) -> None:
+    """Configured tenants and known callback-only selectors partition the cache, but traces do not."""
     wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
     provider = route_provider(route, tmp_path, wire, extra_kwargs={"default_headers": {"X-Tenant-ID": "A"}})
     warm = ModelRequest(messages=_user(), overrides=RequestOverrides(warm_cache_only=True))
@@ -1238,12 +1281,12 @@ async def test_claude_dispatch_tracks_routing_headers_and_implicit_version(tmp_p
     assert unchanged.message.meta.cache_routing is None
     assert wire.requests[-1].headers["x-trace"] == "trace-1"
 
-    with bind_request_headers(lambda: {"x-tenant-id": "B"}):
+    with bind_request_headers(lambda: {name: "backend-a"}):
         with pytest.raises(WarmCacheUnavailableError, match="routing_key_mismatch"):
             await claude_turn(provider, warm)
         assert len(wire.requests) == 2
         changed = await claude_turn(provider, replace(warm, overrides=RequestOverrides()))
-    assert wire.requests[-1].headers.get_list("x-tenant-id") == ["B"]
+    assert wire.requests[-1].headers.get_list(name) == ["backend-a"]
     assert is_v2_stamp(changed.message.meta.cache_routing)
     assert changed.message.meta.cache_routing != provider.cache_route_key
 

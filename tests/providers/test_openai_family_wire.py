@@ -1978,7 +1978,7 @@ async def test_codex_cache_routing_checks_the_account_at_assessment_and_borrow(
     login("account-a")
     built = _Built(
         tmp_path,
-        {"provider": "codex", "id": "gpt-6.2-sol", "extra_kwargs": {"codex_home": str(home)}},
+        {"provider": "codex", "id": "gpt-6.2-sol", "extra_kwargs": {"codex_home": str(home), "store": True}},
         _responses_reply(*_text_events("ok"), _completed()),
     )
     request = ModelRequest(messages=[_user()])
@@ -2016,9 +2016,8 @@ async def test_codex_cache_routing_checks_the_account_at_assessment_and_borrow(
 
     monkeypatch.setattr(openai_build, "borrow_codex_key", switch_login)
     login("account-a")
-    warm = replace(followup, overrides=RequestOverrides(warm_cache_only=True))
     with pytest.raises(WarmCacheUnavailableError, match=r"^routing_key_mismatch$"):
-        await _adapter_turn(built, warm)
+        await _adapter_turn(built, replace(followup, overrides=RequestOverrides(warm_cache_only=True)))
     assert len(built.requests) == 1
 
     login("account-a")
@@ -2027,6 +2026,7 @@ async def test_codex_cache_routing_checks_the_account_at_assessment_and_borrow(
     assert built.requests[0].headers["openai-organization"] == "ambient-org"
     assert built.requests[0].headers["openai-project"] == "ambient-project"
     assert changed.message.meta.cache_routing == built.adapter.cache_route_key != answer.meta.cache_routing
+    assert "previous_response_id" not in built.body(1)
     assert "account-" not in json.dumps(built.adapter.model_params)
 
 
@@ -4097,7 +4097,7 @@ async def test_openai_default_tenant_header_omission_wins_across_casing(
     reply: dict[str, Any],
 ) -> None:
     """The last spelling wins before the SDK overlays headers onto its canonical tenant defaults."""
-    monkeypatch.delenv("OPENAI_CUSTOM_HEADERS", raising=False)
+    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "openai-organization: org-custom\nopenai-project: project-custom")
     monkeypatch.setenv("OPENAI_ORG_ID", "org-env")
     monkeypatch.setenv("OPENAI_PROJECT_ID", "project-env")
     options = {
@@ -4129,6 +4129,7 @@ async def test_openai_default_tenant_header_omission_wins_across_casing(
     assert "openai-organization" not in requests[0].headers
     assert "openai-project" not in requests[0].headers
     assert json.loads(requests[0].content)["prompt_cache_options"] == {"ttl": "30m"}
+    monkeypatch.delenv("OPENAI_CUSTOM_HEADERS")
     monkeypatch.delenv("OPENAI_ORG_ID")
     monkeypatch.delenv("OPENAI_PROJECT_ID")
     unscoped = build_provider(
@@ -4219,6 +4220,124 @@ _CACHE_WIRE_CASES = [
     pytest.param(_OPENAI_CHAT, _chat_reply(_chunk({"content": "ok"}, finish_reason="stop")), "messages", id="chat"),
     pytest.param(_OPENAI_RESPONSES, _responses_reply(*_text_events("ok"), _completed()), "input", id="responses"),
 ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("config", "reply", "history"), _CACHE_WIRE_CASES)
+async def test_openai_custom_project_pins_wire_and_cache_route(
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    config: dict[str, Any],
+    reply: dict[str, Any],
+    history: str,
+) -> None:
+    """Changing the masked env project does nothing; changing the custom project affects the key and wire."""
+    keys = []
+    for ambient, pinned in (("ambient-A", "proj-A"), ("ambient-B", "proj-A"), ("ambient-B", "proj-B")):
+        monkeypatch.setenv("OPENAI_PROJECT_ID", ambient)
+        monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", f"ignored line\n oPeNaI-PrOjEcT : {pinned} \n X-Marker : a:b ")
+        built = _Built(tmp_path_factory.mktemp("project"), config, reply)
+        assert isinstance(built.adapter, (ChatAdapter, ResponsesAdapter))
+        await _adapter_turn(built, ModelRequest(messages=[_user()]))
+        assert built.requests[0].headers.get_list("openai-project") == [pinned]
+        assert built.requests[0].headers["x-marker"] == "a:b"
+        assert history in built.body()
+        assert built.adapter.settings.effective_project() == pinned
+        keys.append(built.adapter.cache_route_key)
+
+    assert keys[0] == keys[1] != keys[2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bound", [False, True], ids=["static", "bound"])
+async def test_stored_responses_replay_the_transcript_after_a_project_change(
+    tmp_path_factory: pytest.TempPathFactory,
+    *,
+    bound: bool,
+) -> None:
+    """Only the project that stored a response may chain to it, even if the conversation is unchanged."""
+
+    def build(project: str) -> _Built:
+        config = {**_OPENAI_RESPONSES, "extra_kwargs": {"default_headers": {"OpenAI-Project": project}}}
+        completed = _completed()
+        completed["response"]["id"] = f"resp_{project}"
+        reply = _responses_reply(*_text_events("Pack a coat."), completed)
+        return _Built(tmp_path_factory.mktemp("project"), config, reply)
+
+    first = ModelRequest(messages=[_user()])
+    project_a = build("proj-A")
+    answer = (await _adapter_turn(project_a, first)).message
+    stamp_request_identity(answer, project_a.adapter, first)
+    history = replace(first, messages=(*first.messages, answer, _user("Anything else?")))
+    await _adapter_turn(project_a, history)
+    assert project_a.body(1)["previous_response_id"] == "resp_proj-A"
+    assert project_a.body(1)["input"] == [{"role": "user", "content": "Anything else?"}]
+
+    configured_b = build("proj-B")
+    dispatched_b = project_a if bound else configured_b
+    index = len(dispatched_b.requests)
+    loop_thread = threading.get_ident()
+    calls = 0
+
+    def headers() -> dict[str, str]:
+        nonlocal calls
+        assert threading.get_ident() == loop_thread
+        calls += 1
+        return {"openai-project": "proj-B"}
+
+    with bind_request_headers(headers if bound else None):
+        assert dispatched_b.adapter.request_tokens(history) > 0
+        assess_request_prompt_cache(dispatched_b.adapter, history, now=time.time())
+        assert calls == 0
+        next_answer = (await _adapter_turn(dispatched_b, history)).message
+        stamp_request_identity(next_answer, dispatched_b.adapter, history)
+        assert next_answer.meta.cache_routing == configured_b.adapter.cache_route_key
+        assert calls == int(bound)
+        next_answer.metrics.tokens = replace(next_answer.metrics.tokens, reasoning_tokens=271)
+        later = replace(history, messages=(*history.messages, next_answer, _user("Thanks!")))
+        estimated = dispatched_b.adapter.request_tokens(later)
+        assert calls == int(bound)
+        await _adapter_turn(dispatched_b, later)
+
+    assert estimated == dispatched_b.adapter.request_tokens(later) + (271 if bound else 0)
+    assert calls == (2 if bound else 0)
+    assert [sent.headers.get_list("openai-project") for sent in dispatched_b.requests[index:]] == [["proj-B"]] * 2
+    body = dispatched_b.body(index)
+    assert "previous_response_id" not in body
+    assert [item["role"] for item in body["input"]] == ["user", "assistant", "user"]
+    assert "Pack a coat." in json.dumps(body["input"])
+    assert dispatched_b.body(index + 1)["previous_response_id"] == next_answer.provider_data["response_id"]
+    assert dispatched_b.body(index + 1)["input"] == [{"role": "user", "content": "Thanks!"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("config", "reply", "history"), _CACHE_WIRE_CASES)
+async def test_prompt_cache_comparison_is_diagnostic_only(
+    tmp_path_factory: pytest.TempPathFactory,
+    config: dict[str, Any],
+    reply: dict[str, Any],
+    history: str,
+) -> None:
+    first = ModelRequest(messages=[_user()])
+    before, after = [
+        _Built(
+            tmp_path_factory.mktemp(comparison),
+            {
+                **config,
+                "extra_kwargs": {"prompt_cache_options": {"mode": "implicit", "comparison_response_id": comparison}},
+            },
+            reply,
+        )
+        for comparison in ("resp_diagnostic_a", "resp_diagnostic_b")
+    ]
+    assert before.adapter.cache_route_key == after.adapter.cache_route_key
+    assert before.adapter.context_key(first) == after.adapter.context_key(first)
+    answer = (await _adapter_turn(before, first)).message
+    stamp_request_identity(answer, before.adapter, first)
+    await _adapter_turn(after, replace(first, messages=(*first.messages, answer, _user("Anything else?"))))
+    assert after.body()["prompt_cache_options"]["comparison_response_id"] == "resp_diagnostic_b"
+    if history == "input":
+        assert after.body()["previous_response_id"] == answer.provider_data["response_id"]
 
 
 @pytest.mark.asyncio
@@ -4406,7 +4525,7 @@ async def test_responses_authored_conversation_has_no_identity_even_when_portabl
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("config", "reply", "history"), _CACHE_WIRE_CASES)
-@pytest.mark.parametrize("name", ["OpenAI-Organization", "X-Tenant-ID"])
+@pytest.mark.parametrize("name", ["OpenAI-Organization", "X-Tenant-ID", "x-portkey-config"])
 async def test_dynamic_cache_route_rejects_warm_changes_and_ignores_run_headers(
     tmp_path: Path,
     config: dict[str, Any],
@@ -4415,7 +4534,10 @@ async def test_dynamic_cache_route_rejects_warm_changes_and_ignores_run_headers(
     name: str,
 ) -> None:
     """A bound routing override preserves the next turn's prefix without proving a hit."""
-    built = _Built(tmp_path, {**config, "extra_kwargs": {"default_headers": {name: "tenant-static"}}}, reply)
+    portkey = name == "x-portkey-config"
+    defaults = {} if portkey else {name: "tenant-static"}
+    bound_value = "backend-a" if portkey else "tenant-live"
+    built = _Built(tmp_path, {**config, "extra_kwargs": {"default_headers": defaults}}, reply)
     request = ModelRequest(messages=[_user()])
     warm = replace(request, overrides=RequestOverrides(warm_cache_only=True))
     injected = {"x-run": "run-42"}
@@ -4432,7 +4554,7 @@ async def test_dynamic_cache_route_rejects_warm_changes_and_ignores_run_headers(
         assert calls == 0
         unchanged = await _adapter_turn(built, warm)
         assert unchanged.message.meta.cache_routing is None
-        injected[name.lower()] = "tenant-live"
+        injected[name.lower()] = bound_value
         with pytest.raises(WarmCacheUnavailableError, match=r"^routing_key_mismatch$"):
             await _adapter_turn(built, warm)
         assert len(built.requests) == 1
@@ -4458,9 +4580,9 @@ async def test_dynamic_cache_route_rejects_warm_changes_and_ignores_run_headers(
     assert calls == 4
     assert all(sent.headers["x-run"] == "run-42" for sent in built.requests)
     assert [sent.headers.get_list(name) for sent in built.requests] == [
-        ["tenant-static"],
-        ["tenant-live"],
-        ["tenant-live"],
+        [] if portkey else ["tenant-static"],
+        [bound_value],
+        [bound_value],
     ]
     assert history in built.body(1)
 

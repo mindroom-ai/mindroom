@@ -37,7 +37,7 @@ from mindroom.providers.openai.media import chat_audio_part, chat_file_part, cha
 from mindroom.providers.openai.schema import strict_response_schema
 from mindroom.providers.openai.tool_ids import chat_call_id, reformat_tool_call_ids
 from mindroom.providers.tool_policy import disable_tool_selection, disables_tools
-from mindroom.providers.wire_options import canonicalize_headers, merge_body_layers
+from mindroom.providers.wire_options import merge_body_layers, merge_headers
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -511,7 +511,7 @@ def sdk_call_kwargs(params: Mapping[str, Any], endpoint: _SDKEndpoint) -> dict[s
     if body := {**unnamed, **(kwargs.pop("extra_body", None) or {})}:
         kwargs["extra_body"] = body
     if isinstance(headers := kwargs.get("extra_headers"), Mapping):
-        kwargs["extra_headers"] = canonicalize_headers(headers)
+        kwargs["extra_headers"] = merge_headers(headers)
     return kwargs
 
 

@@ -16,7 +16,7 @@ from copilot.tools import tool_result_to_external_tool_text_result_for_llm
 from mindroom.llm.errors import AuthenticationFailed, ProviderUnavailable
 from mindroom.llm.messages import stable_serialize
 from mindroom.llm.provider import TurnCompleted
-from mindroom.llm.request_identity import request_prefixes, v2_digest, wire_context_key
+from mindroom.llm.request_identity import plain_context_key, request_prefixes, v2_digest
 from mindroom.providers.assistant_turn import TurnTimer
 from mindroom.providers.extra_kwargs import settings_params
 from mindroom.providers.github_copilot.errors import classify_copilot_error
@@ -90,13 +90,10 @@ class GitHubCopilotProvider:
 
     def context_key(self, request: ModelRequest) -> str:
         """Identify the tools and reasoning policy the session was started with."""
-        tools = () if disables_tools(request.tool_choice) else request.tools
-        return wire_context_key(
-            cache_route_key=self.cache_route_key,
-            body={"tools": [(tool.name, tool.description or "", dict(tool.parameters)) for tool in tools]},
-            request=request,
-            flags=(request.tool_choice, request.overrides.omit_thinking_setting, request.overrides.prompt_cache),
-        )
+        flags = (request.tool_choice, request.overrides.omit_thinking_setting, request.overrides.prompt_cache)
+        if disables_tools(request.tool_choice):
+            request = replace(request, tools=())
+        return plain_context_key(self.cache_route_key, request, flags=flags)
 
     def _token_parts(self, request: ModelRequest, start: int, parts: RequestParts) -> None:
         if request.messages[start:] or not start:

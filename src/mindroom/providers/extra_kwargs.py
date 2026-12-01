@@ -15,6 +15,8 @@ from dataclasses import fields
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 
+from pydantic import BaseModel
+
 from mindroom.config.legacy_fields import retired_model_setting
 from mindroom.redaction import redact_sensitive_data
 
@@ -43,8 +45,8 @@ def _copied(value: Any) -> Any:  # noqa: ANN401 - arbitrary authored value
 
 
 def settings_keys(settings_type: type[DataclassInstance], accepted: Iterable[str] | None = None) -> frozenset[str]:
-    """Return the keys ``settings_type`` declares, narrowed to ``accepted`` for a type that several routes share."""
-    declared = frozenset(field.name for field in fields(settings_type))
+    """Return constructor keys, narrowed to ``accepted`` for a type that several routes share."""
+    declared = frozenset(field.name for field in fields(settings_type) if field.init)
     return declared if accepted is None else declared & frozenset(accepted)
 
 
@@ -88,18 +90,42 @@ def settings_from_extra_kwargs[T: DataclassInstance](
     return settings_type(**{key: _copied(value) for key, value in values.items()})
 
 
+def _without_mcp_credentials(server: object) -> object:
+    if isinstance(server, BaseModel):
+        server = server.model_dump(exclude_none=True)
+    if not isinstance(server, Mapping):
+        return server
+    return {
+        key: _without_mcp_credentials(value)
+        if key in {"streamable_http_transport", "streamableHttpTransport"}
+        else value
+        for key, value in server.items()
+        if key not in {"headers", "authorization"}
+    }
+
+
+def _safe_tool(tool: object) -> object:
+    if isinstance(tool, BaseModel):
+        tool = tool.model_dump(exclude_none=True)
+    if not isinstance(tool, Mapping):
+        return tool
+    if tool.get("type") == "mcp":
+        return _without_mcp_credentials(tool)
+    safe = dict(tool)
+    for key in ("mcp_servers", "mcpServers"):
+        if isinstance(servers := safe.get(key), list | tuple):
+            safe[key] = [_without_mcp_credentials(server) for server in servers]
+    return safe
+
+
 def strip_sensitive_tool_maps(body: Mapping[str, Any]) -> dict[str, Any]:
-    """Copy the body without credentials for hosted MCP tools, including tools authored in an extra body."""
+    """Copy the body without hosted MCP credentials, including tools in SDK configs and body overrides."""
     safe = dict(body)
     if isinstance(tools := safe.get("tools"), list | tuple):
-        safe["tools"] = [
-            {key: value for key, value in tool.items() if key not in {"headers", "authorization"}}
-            if isinstance(tool, Mapping) and tool.get("type") == "mcp"
-            else tool
-            for tool in tools
-        ]
-    if isinstance(extra := safe.get("extra_body"), Mapping):
-        safe["extra_body"] = strip_sensitive_tool_maps(extra)
+        safe["tools"] = [_safe_tool(tool) for tool in tools]
+    for key in ("extra_body", "extraBody", "config"):
+        if isinstance(nested := safe.get(key), Mapping):
+            safe[key] = strip_sensitive_tool_maps(nested)
     return safe
 
 
@@ -114,7 +140,9 @@ def _without_transport(name: str, value: Mapping[str, Any]) -> dict[str, Any]:
         if key not in {"http_options", "httpOptions"}:
             kept[key] = options
         elif isinstance(options, Mapping):
-            kept[key] = {option: item for option, item in options.items() if option not in _GEMINI_HTTP_TRANSPORT}
+            kept[key] = strip_sensitive_tool_maps(
+                {option: item for option, item in options.items() if option not in _GEMINI_HTTP_TRANSPORT},
+            )
         # Opaque or iterable SDK options can contain credentials, too. Do not include them in the report.
     return strip_sensitive_tool_maps(kept)
 

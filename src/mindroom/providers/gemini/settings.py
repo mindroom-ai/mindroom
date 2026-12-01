@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.providers.extra_kwargs import SECRET
-from mindroom.providers.wire_options import canonicalize_headers
+from mindroom.providers.wire_options import merge_headers
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -20,53 +21,6 @@ _SDK_HEADER_CASING = {
     "content-type": "Content-Type",
     "x-server-timeout": "X-Server-Timeout",
 }
-
-
-@dataclass(frozen=True, slots=True)
-class _GeminiClientOptions:
-    """One resolved Google client configuration, before SDK-only defaults such as application credentials."""
-
-    kwargs: dict[str, Any] = field(repr=False)
-
-    @property
-    def vertexai(self) -> bool:
-        """Whether the client sends to Vertex AI rather than the Gemini API."""
-        return self.kwargs["vertexai"]
-
-    @property
-    def project(self) -> str | None:
-        """The explicit Vertex AI project, if any."""
-        return self.kwargs.get("project")
-
-    @property
-    def location(self) -> str | None:
-        """The explicit Vertex AI location, if any."""
-        return self.kwargs.get("location")
-
-    @property
-    def http_options(self) -> dict[str, Any]:
-        """The SDK client HTTP options with MindRoom's version and retry policy applied."""
-        return self.kwargs["http_options"]
-
-    @property
-    def api_version(self) -> str | None:
-        """The API version sent to the SDK, or None for the SDK's Vertex AI default."""
-        return self.http_options.get("api_version")
-
-    @property
-    def base_url(self) -> str | None:
-        """The client-level base URL override."""
-        return self.http_options.get("base_url")
-
-    @property
-    def headers(self) -> dict[str, str]:
-        """The canonical client headers sent to the SDK."""
-        return self.http_options.get("headers") or {}
-
-    @property
-    def extra_body(self) -> Mapping[str, Any]:
-        """The client-level body overrides."""
-        return self.http_options.get("extra_body") or {}
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -100,10 +54,12 @@ class GeminiSettings:
     # Google Search grounding, beside the function tools for a Gemini 3 or later model name on the Gemini API and in
     # place of them for every other model and on Vertex AI.
     search: bool = False
+    client_options: dict[str, Any] = field(init=False, repr=False, metadata=SECRET)
+    effective_client_base_url: str | None = field(init=False, repr=False, metadata=SECRET)
 
-    def resolved_client_options(self) -> _GeminiClientOptions:
-        """Resolve client routing and normalize HTTP options without loading the SDK or credentials."""
-        authored = dict(self.client_params or {})
+    def __post_init__(self) -> None:
+        """Resolve client options and fingerprint the SDK URL fallback without setting it on the client."""
+        authored = dict(self.client_params) if isinstance(self.client_params, Mapping) else {}
         # Match the route builder's precedence, sending the SDK just one explicit flag.
         flags = (authored.pop("enterprise", None), authored.pop("vertexai", None))
         vertexai = next((bool(flag) for flag in flags if flag is not None), self.vertexai)
@@ -115,15 +71,17 @@ class GeminiSettings:
         http_options = _normalized_http_options(params.get("http_options"))
         if not vertexai:
             http_options.setdefault("api_version", _GEMINI_API_VERSION)
-        return _GeminiClientOptions({**params, "vertexai": vertexai, "http_options": http_options})
+        url_env = "GOOGLE_VERTEX_BASE_URL" if vertexai else "GOOGLE_GEMINI_BASE_URL"
+        base_url = http_options.get("base_url")
+        object.__setattr__(self, "effective_client_base_url", base_url or os.getenv(url_env) or base_url)
+        object.__setattr__(self, "client_options", {**params, "vertexai": vertexai, "http_options": http_options})
 
     def resolved_generation_config(self) -> dict[str, Any]:
         """Resolve the two authored generation layers; the last HTTP options object replaces the first wholesale."""
         config: dict[str, Any] = {}
         for layer in (self.generation_config, self.generative_model_kwargs):
-            if not isinstance(layer, Mapping):
-                continue
-            authored = dict(layer)
+            # Mapping unpacking rejects malformed config instead of silently dropping gateway settings.
+            authored = {**({} if layer is None else layer)}
             if "httpOptions" in authored:
                 authored.setdefault("http_options", authored.pop("httpOptions"))
             config.update(authored)
@@ -135,7 +93,7 @@ class GeminiSettings:
         request_body = self.resolved_generation_config()["http_options"].get("extra_body")
         if request_body is not None:
             return request_body
-        return self.resolved_client_options().extra_body
+        return self.client_options["http_options"].get("extra_body") or {}
 
 
 def _normalized_http_options(value: Mapping[str, Any] | Iterable[tuple[str, Any]] | None) -> dict[str, Any]:
@@ -145,10 +103,14 @@ def _normalized_http_options(value: Mapping[str, Any] | Iterable[tuple[str, Any]
     if isinstance(headers := options.get("headers"), Mapping):
         # Use the same spelling for both layers: the SDK patches client defaults with a case-sensitive dict merge.
         options["headers"] = {
-            _SDK_HEADER_CASING.get(key.lower(), key.lower()): item
-            for key, item in canonicalize_headers(headers).items()
+            _SDK_HEADER_CASING.get(key.lower(), key.lower()): item for key, item in merge_headers(headers).items()
         }
-    for name, alias in (("api_version", "apiVersion"), ("base_url", "baseUrl"), ("extra_body", "extraBody")):
+    for name, alias in (
+        ("api_version", "apiVersion"),
+        ("base_url", "baseUrl"),
+        ("base_url_resource_scope", "baseUrlResourceScope"),
+        ("extra_body", "extraBody"),
+    ):
         aliased = options.pop(alias, None)
         canonical = options.pop(name, None)
         if canonical is not None or aliased is not None:

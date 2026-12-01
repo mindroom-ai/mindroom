@@ -139,30 +139,26 @@ class GeminiProvider:
 
     @property
     def cache_route_key(self) -> str:
-        """Identify the authored Gemini route without constructing a client or reading credentials."""
+        """Identify the Gemini route without constructing a client or reading credentials."""
         identity, settings = self.identity, self.settings
-        client = settings.resolved_client_options()
+        client = self._client_params()
+        client_http = client["http_options"]
         gen_http = settings.resolved_generation_config()["http_options"]
-        scope = (
-            gen_http.get("base_url_resource_scope")
-            or gen_http.get("baseUrlResourceScope")
-            or client.http_options.get("base_url_resource_scope")
-            or client.http_options.get("baseUrlResourceScope")
-        )
         return v2_digest(
             (
                 identity.id,
                 identity.provider,
                 identity.endpoint,
-                client.vertexai,
-                client.project,
-                client.location,
-                gen_http.get("api_version") or client.api_version,
-                gen_http.get("base_url") or client.base_url,
-                scope,
+                client["vertexai"],
+                client.get("project"),
+                client.get("location"),
+                gen_http.get("api_version", client_http.get("api_version")),
+                # A custom client URL changes Vertex resource paths even if generation chooses a different host.
+                (settings.effective_client_base_url, gen_http.get("base_url")),
+                (client_http.get("base_url_resource_scope"), gen_http.get("base_url_resource_scope")),
                 settings.cached_content,
                 settings.cache_system_prompt,
-                non_secret_routing_headers(merge_headers(client.headers, gen_http.get("headers"))),
+                non_secret_routing_headers(merge_headers(client_http.get("headers"), gen_http.get("headers"))),
             ),
         )
 
@@ -332,7 +328,7 @@ class GeminiProvider:
         (https://docs.cloud.google.com/vertex-ai/generative-ai/docs/grounding/grounding-with-google-search), so there
         search replaces the function tools too.
         """
-        if not self.settings.search or not request.tools or self.settings.resolved_client_options().vertexai:
+        if not self.settings.search or not request.tools or self._client_params()["vertexai"]:
             return False
         generation = _GEMINI_GENERATION.match(self.identity.id.rsplit("/", 1)[-1].casefold())
         return generation is not None and int(generation[1]) >= 3
@@ -365,9 +361,7 @@ class GeminiProvider:
         if settings.effective_http_extra_body():
             msg = "Participation decisions cannot safely apply Gemini body overrides"
             raise ValueError(msg)
-        return (
-            without_tool_selection(config, vertexai=settings.resolved_client_options().vertexai) if config else config
-        )
+        return without_tool_selection(config, vertexai=self._client_params()["vertexai"]) if config else config
 
     def _sdk_client(self) -> Client:
         if self._client is None:
@@ -375,7 +369,7 @@ class GeminiProvider:
         return self._client
 
     def _client_params(self) -> dict[str, Any]:
-        return self.settings.resolved_client_options().kwargs
+        return self.settings.client_options
 
 
 def _provider_error(error: Exception, *, provider: str) -> ProviderError:

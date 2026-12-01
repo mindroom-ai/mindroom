@@ -13,10 +13,10 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.providers.extra_kwargs import SECRET
 from mindroom.providers.wire_options import (
-    canonicalize_headers,
     merge_headers,
     non_secret_routing_headers,
     non_secret_routing_query,
+    parse_custom_headers_env,
 )
 
 if TYPE_CHECKING:
@@ -60,6 +60,25 @@ class _WireSettings:
     client_params: dict[str, Any] | None = field(default=None, metadata=SECRET)
     extra_query: dict[str, Any] | None = field(default=None, metadata=SECRET)
     default_query: dict[str, Any] | None = field(default=None, metadata=SECRET)
+    metadata: dict[str, Any] | None = None
+    temperature: float | None = None
+    top_p: float | None = None
+    user: str | None = None
+    service_tier: str | None = None
+
+    def _shared_request_fields(self) -> dict[str, Any]:
+        return {
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "user": self.user,
+            "metadata": self.metadata,
+            "service_tier": self.service_tier,
+            "extra_headers": self.extra_headers,
+            "extra_query": self.extra_query,
+            "extra_body": self.extra_body,
+            "prompt_cache_retention": self.prompt_cache_retention,
+            "prompt_cache_options": self.prompt_cache_options,
+        }
 
     def effective_extra_body(self) -> Mapping[str, Any]:
         """Return the one extra body the SDK merges, even if the raw option clears the configured one."""
@@ -75,56 +94,54 @@ class _WireSettings:
         body, params = self.effective_extra_body(), self.request_params or {}
         return any(name in body or name in params for name in names)
 
-    def effective_default_headers(self) -> dict[str, str]:
-        """Return the configured client header map, with the raw client option taking precedence."""
-        return canonicalize_headers((self.client_params or {}).get("default_headers", self.default_headers))
-
-    def _effective_tenant(self, name: str, configured: str | None, variable: str) -> str | None:
-        options = self.client_params or {}
-        value = options.get(name, configured)
-        # AsyncOpenAI (also the Azure base class) infers env defaults only for unset options without an SDK provider.
-        return os.getenv(variable) if value is None and options.get("provider") is None else value
-
     def routing_headers(
         self,
         *,
         defaults: Mapping[str, Any] | None = None,
         session: Mapping[str, str] | None = None,
     ) -> dict[str, str]:
-        """Return the effective static routing headers before a bound callback overlays them."""
-        return non_secret_routing_headers(
-            merge_headers(
+        """Return routing headers before callback overlays, using the SDK client's defaults if already built."""
+        if defaults is None:
+            options = self.client_params or {}
+            org, project = options.get("organization", self.organization), options.get("project")
+            use_env = options.get("provider") is None
+            defaults = merge_headers(
                 {
-                    "OpenAI-Organization": self._effective_tenant("organization", self.organization, "OPENAI_ORG_ID"),
-                    "OpenAI-Project": self._effective_tenant("project", None, "OPENAI_PROJECT_ID"),
+                    "OpenAI-Organization": os.getenv("OPENAI_ORG_ID") if use_env and org is None else org,
+                    "OpenAI-Project": os.getenv("OPENAI_PROJECT_ID") if use_env and project is None else project,
                 },
-                self.effective_default_headers() if defaults is None else defaults,
-                session,
-                (self.request_params or {}).get("extra_headers", self.extra_headers),
-            ),
-        )
+                parse_custom_headers_env("OPENAI_CUSTOM_HEADERS") if use_env else None,
+                options.get("default_headers", self.default_headers),
+            )
+        extra = (self.request_params or {}).get("extra_headers", self.extra_headers)
+        return non_secret_routing_headers(merge_headers(defaults, session, extra))
+
+    def effective_project(self) -> str | None:
+        """Return the project that the request sends, after all static header overlays."""
+        return self.routing_headers().get("openai-project")
 
     def routing_parts(
         self,
         model_id: str,
-        injected: Mapping[str, str] | None,
+        headers: Mapping[str, str],
         *,
         cache_key: str | None,
-        defaults: Mapping[str, Any] | None = None,
-        session: Mapping[str, str] | None = None,
         models: Sequence[str] | None = None,
     ) -> tuple[object, ...]:
         """Return the cache partition's common wire facts for Chat and Responses."""
         field = self.effective_body_field
         default_query = (self.client_params or {}).get("default_query", self.default_query)
         extra_query = (self.request_params or {}).get("extra_query", self.extra_query)
+        options = field("prompt_cache_options", self.prompt_cache_options)
+        if isinstance(options, Mapping):
+            options = {key: value for key, value in options.items() if key != "comparison_response_id"}
         return (
             field("model", model_id),
-            {**self.routing_headers(defaults=defaults, session=session), **(injected or {})},
-            non_secret_routing_query(default_query) | non_secret_routing_query(extra_query),
+            headers,
+            non_secret_routing_query(default_query, extra_query),
             field("prompt_cache_key", cache_key or None),
             field("prompt_cache_retention", self.prompt_cache_retention),
-            field("prompt_cache_options", self.prompt_cache_options),
+            options,
             field("provider"),
             models or field("models"),
             field("route"),
@@ -139,7 +156,6 @@ class ChatSettings(_WireSettings):
     store: bool | None = None
     reasoning_effort: str | None = None
     verbosity: str | None = None
-    metadata: dict[str, Any] | None = None
     frequency_penalty: float | None = None
     logit_bias: Any = None
     logprobs: bool | None = None
@@ -149,10 +165,6 @@ class ChatSettings(_WireSettings):
     presence_penalty: float | None = None
     seed: int | None = None
     stop: str | list[str] | None = None
-    temperature: float | None = None
-    user: str | None = None
-    top_p: float | None = None
-    service_tier: str | None = None
     strict_output: bool = True
     # Client parameters.
     api_key: str | None = field(default=None, metadata=SECRET)
@@ -184,6 +196,7 @@ class ChatSettings(_WireSettings):
         Each route accepts only the settings its API takes, so the others stay unset.
         """
         return {
+            **self._shared_request_fields(),
             "store": self.store,
             "reasoning_effort": self.reasoning_effort,
             "verbosity": self.verbosity,
@@ -196,18 +209,8 @@ class ChatSettings(_WireSettings):
             "presence_penalty": self.presence_penalty,
             "seed": self.seed,
             "stop": self.stop,
-            "temperature": self.temperature,
-            "user": self.user,
-            "top_p": self.top_p,
-            "extra_headers": self.extra_headers,
-            "extra_query": self.extra_query,
-            "extra_body": self.extra_body,
-            "metadata": self.metadata,
-            "service_tier": self.service_tier,
             "repetition_penalty": self.repetition_penalty,
             "top_k": self.top_k,
-            "prompt_cache_retention": self.prompt_cache_retention,
-            "prompt_cache_options": self.prompt_cache_options,
         }
 
 
@@ -218,18 +221,13 @@ class ResponsesSettings(_WireSettings):
     include: list[str] | None = None
     max_output_tokens: int | None = None
     max_tool_calls: int | None = None
-    metadata: dict[str, Any] | None = None
     parallel_tool_calls: bool | None = None
     reasoning: dict[str, Any] | None = None
     verbosity: str | None = None
     reasoning_effort: str | None = None
     reasoning_summary: str | None = None
     store: bool | None = None
-    temperature: float | None = None
-    top_p: float | None = None
     truncation: str | None = None
-    user: str | None = None
-    service_tier: str | None = None
     strict_output: bool = True
     # Mark the stable system message, the first, with an explicit prompt-cache breakpoint where the route takes one.
     cache_system_prompt: bool = True
@@ -249,21 +247,12 @@ class ResponsesSettings(_WireSettings):
         ``store``, ``reasoning``, and the text settings are combined into the request by the wire itself.
         """
         return {
+            **self._shared_request_fields(),
             "include": self.include,
             "max_output_tokens": self.max_output_tokens,
-            "prompt_cache_retention": self.prompt_cache_retention,
-            "prompt_cache_options": self.prompt_cache_options,
             "max_tool_calls": self.max_tool_calls,
-            "metadata": self.metadata,
             "parallel_tool_calls": self.parallel_tool_calls,
-            "temperature": self.temperature,
-            "top_p": self.top_p,
             "truncation": self.truncation,
-            "user": self.user,
-            "service_tier": self.service_tier,
-            "extra_headers": self.extra_headers,
-            "extra_query": self.extra_query,
-            "extra_body": self.extra_body,
         }
 
 

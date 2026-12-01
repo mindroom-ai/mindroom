@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from mindroom.llm.messages import stored_tool_call
 from mindroom.llm.provider import Capabilities, ModelIdentity, TextDelta, ToolCallReady
-from mindroom.llm.request_identity import v2_digest, wire_context_key
+from mindroom.llm.request_identity import plain_context_key, v2_digest
 from mindroom.providers.assistant_turn import TurnTimer, finished_turn
 from mindroom.providers.extra_kwargs import SECRET, settings_from_extra_kwargs, settings_params
 from mindroom.providers.identity import model_identity
@@ -141,17 +141,8 @@ class SyntheticProvider:
 
     def context_key(self, request: ModelRequest) -> str:
         """Identify the tool definitions and selection policy of ``request``."""
-        tools = [
-            (tool.name, tool.description, dict(tool.parameters), tool.strict)
-            for tool in request.tools
-            if tool.name not in request.deferred_tools.names
-        ]
-        return wire_context_key(
-            cache_route_key=self.cache_route_key,
-            body={"tools": tools},
-            request=request,
-            flags=(request.tool_choice, request.overrides.prompt_cache),
-        )
+        flags = (request.tool_choice, request.overrides.prompt_cache)
+        return plain_context_key(self.cache_route_key, request, flags=flags)
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Stream the planned text at the configured rate, then the shell call if this turn makes one.

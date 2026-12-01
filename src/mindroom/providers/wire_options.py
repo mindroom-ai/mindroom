@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -10,13 +11,11 @@ if TYPE_CHECKING:
     from collections.abc import Collection
 
 __all__ = [
-    "canonicalize_headers",
-    "extract_header",
     "merge_body_layers",
     "merge_headers",
     "non_secret_routing_headers",
     "non_secret_routing_query",
-    "split_comma_header",
+    "parse_custom_headers_env",
 ]
 
 _CANONICAL_HEADER_NAMES = MappingProxyType(
@@ -38,8 +37,15 @@ _EXCLUDED_ROUTING_HEADERS = frozenset(
         "cookie",
         "x-request-id",
         "x-correlation-id",
+        "x-run",
+        "x-run-id",
+        "x-trace",
+        "x-portkey-trace-id",
         "traceparent",
         "tracestate",
+        "x-title",
+        "x-openrouter-title",
+        "http-referer",
         "user-agent",
         "accept",
         "content-type",
@@ -48,8 +54,11 @@ _EXCLUDED_ROUTING_HEADERS = frozenset(
 _DYNAMIC_ROUTING_HEADERS = frozenset(
     {
         *_CANONICAL_HEADER_NAMES,
+        "anthropic-workspace-id",
         "session_id",
         "x-codex-window-id",
+        "x-portkey-config",
+        "x-portkey-provider",
     },
 )
 _CREDENTIAL_QUERY_KEYS = frozenset({"key", "api_key", "token", "access_token", "auth", "secret"})
@@ -63,41 +72,22 @@ def _header_items(headers: Mapping[str, Any] | None) -> dict[str, tuple[str, Any
     )
 
 
-def canonicalize_headers(
-    headers: Mapping[str, Any] | None,
-    *,
-    canonical_names: Mapping[str, str] = _CANONICAL_HEADER_NAMES,
-) -> dict[str, str]:
-    """Deduplicate case-insensitively, using the last value and its casing unless the name is canonical.
-
-    Nulls are absent. Leave actual values untouched: some SDKs accept bytes and/or a header-omission sentinel.
-    """
-    return merge_headers(headers, canonical_names=canonical_names)
+def parse_custom_headers_env(var_name: str) -> dict[str, str]:
+    """Parse the newline-delimited header syntax used by the OpenAI and Anthropic SDKs."""
+    headers = {}
+    for line in os.getenv(var_name, "").split("\n"):
+        colon = line.find(":")
+        if colon != -1:
+            headers[line[:colon].strip()] = line[colon + 1 :].strip()
+    return headers
 
 
-def merge_headers(
-    *maps: Mapping[str, Any] | None,
-    canonical_names: Mapping[str, str] = _CANONICAL_HEADER_NAMES,
-) -> dict[str, str]:
-    """Overlay header maps in order, giving later maps precedence regardless of spelling."""
+def merge_headers(*maps: Mapping[str, Any] | None) -> dict[str, str]:
+    """Overlay header maps case-insensitively, skipping nulls and keeping SDK omission sentinels."""
     merged: dict[str, tuple[str, Any]] = {}
     for headers in maps:
         merged.update(_header_items(headers))
-    return {canonical_names.get(lower, name): value for lower, (name, value) in merged.items()}
-
-
-def extract_header(headers: Mapping[str, Any] | None, name: str) -> str | None:
-    """Return the last string value for this header, ignoring the header's spelling."""
-    value = _header_items(headers).get(name.lower(), (name, None))[1]
-    return value if isinstance(value, str) else None
-
-
-def split_comma_header(headers: Mapping[str, Any] | None, name: str) -> tuple[dict[str, str], list[str]]:
-    """Remove a header case-insensitively and return its non-empty comma-delimited tokens in order."""
-    items = _header_items(headers)
-    value = items.pop(name.lower(), (name, None))[1]
-    remaining = {_CANONICAL_HEADER_NAMES.get(lower, key): item for lower, (key, item) in items.items()}
-    return remaining, [token for part in value.split(",") if (token := part.strip())] if isinstance(value, str) else []
+    return {_CANONICAL_HEADER_NAMES.get(lower, name): value for lower, (name, value) in merged.items()}
 
 
 def merge_body_layers(*layers: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -127,6 +117,8 @@ def non_secret_routing_headers(
     }
 
 
-def non_secret_routing_query(query: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Keep non-credential query fields without changing their spelling or values."""
-    return {key: value for key, value in (query or {}).items() if key.lower() not in _CREDENTIAL_QUERY_KEYS}
+def non_secret_routing_query(*layers: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Merge non-credential query fields without changing their spelling or values."""
+    return {
+        key: value for key, value in merge_body_layers(*layers).items() if key.lower() not in _CREDENTIAL_QUERY_KEYS
+    }

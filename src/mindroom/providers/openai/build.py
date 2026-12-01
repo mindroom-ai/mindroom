@@ -59,7 +59,7 @@ from mindroom.providers.openai.settings import (
 from mindroom.providers.openai.tool_search import openai_native_tool_search_supported
 from mindroom.providers.prompt_cache_key import derive_agent_prompt_cache_key, derive_session_routing_key
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
-from mindroom.providers.wire_options import canonicalize_headers, merge_headers
+from mindroom.providers.wire_options import merge_headers
 from mindroom.runtime_env_policy import AZURE_OPENAI_ENV_BY_KEY
 
 if TYPE_CHECKING:
@@ -238,8 +238,15 @@ def _sdk_client_kwargs(
     options = configured_values | authored | {"http_client": http_client, "max_retries": 0}
     if isinstance(headers := options.get("default_headers"), Mapping):
         # The SDK overlays these defaults by exact key on its organization and project headers (which can be Omit).
-        options["default_headers"] = canonicalize_headers(headers)
+        options["default_headers"] = merge_headers(headers)
     return options
+
+
+def _with_effective_headers(client: AsyncOpenAI, options: Mapping[str, Any]) -> AsyncOpenAI:
+    """Make custom defaults win case-insensitively over ambient headers and the SDK's built-in tenant names."""
+    # Let the SDK process ambient authorization (including its mTLS rules) before normalizing its custom defaults.
+    client._custom_headers = merge_headers(client._custom_headers, options.get("default_headers"))
+    return client
 
 
 def _cli_login_error(error: CliLoginError, *, provider: str) -> ProviderError:
@@ -265,7 +272,8 @@ def _openai_client(
 ) -> AsyncOpenAI:
     from mindroom.providers.openai import sdk_client  # noqa: PLC0415 - keep the SDK out of module import time
 
-    return sdk_client.AsyncOpenAI(**_sdk_client_kwargs({"api_key": api_key, **options}, settings, http_client))
+    kwargs = _sdk_client_kwargs({"api_key": api_key, **options}, settings, http_client)
+    return _with_effective_headers(sdk_client.AsyncOpenAI(**kwargs), kwargs)
 
 
 def _route_base_url(
@@ -362,7 +370,8 @@ def _chat_client_factory(
                 "azure_ad_token": settings.azure_ad_token,
                 "azure_ad_token_provider": settings.azure_ad_token_provider,
             }
-            return AsyncAzureOpenAI(**_sdk_client_kwargs(azure, settings, http_client))
+            kwargs = _sdk_client_kwargs(azure, settings, http_client)
+            return _with_effective_headers(AsyncAzureOpenAI(**kwargs), kwargs)
 
         return azure_client
     return _keyed_client_factory(

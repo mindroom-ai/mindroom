@@ -6,12 +6,18 @@ list at config load and again when the model is built.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.providers.extra_kwargs import SECRET, reject_unsupported_extra_kwargs, settings_from_extra_kwargs
-from mindroom.providers.wire_options import split_comma_header
+from mindroom.providers.wire_options import (
+    merge_headers,
+    non_secret_routing_headers,
+    non_secret_routing_query,
+    parse_custom_headers_env,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
@@ -50,7 +56,20 @@ _MAX_OUTPUT_TOKENS: dict[str, int] = {
     "claude-haiku-4-5": 64_000,
 }
 
+_DEFAULT_API_VERSION = "2026-10-21"
+# Bedrock serves 2026-10-21 for Claude 4.7 and later only
+# (https://platform.claude.com/docs/en/api/migration-2026-10-21#upgrade), so an older model there keeps 2023-06-01,
+# which takes sampling controls. A model id's first one or two short numbers after ``claude-`` are its version.
+_BEDROCK_LEGACY_API_VERSION = "2023-06-01"
+_FIRST_API_2026_BEDROCK_VERSION = (4, 7)
+_CLAUDE_VERSION_NUMBERS = re.compile(r"(?<![0-9])[0-9]{1,2}(?![0-9])")
+
 _UNSET = object()
+
+
+def _header_betas(value: str | None) -> list[str]:
+    return [beta for part in (value or "").split(",") if (beta := part.strip())]
+
 
 _COMMON_KEYS = frozenset(
     {
@@ -120,26 +139,100 @@ class ClaudeSettings:
     aws_region: str | None = None
     session: Session | None = field(default=None, metadata=SECRET)
 
-    def authored_default_headers(self) -> Mapping[str, str] | None:
-        """Return the client's authored default headers: ``default_headers``, else the ones in ``client_params``."""
-        if self.default_headers is not None:
-            return self.default_headers
-        return (self.client_params or {}).get("default_headers")
+    def authored_default_headers(self, route: ClaudeRouteKind, *, legacy_version: bool = False) -> dict[str, str]:
+        """Resolve client headers; only direct API defaults include environment headers."""
+        return merge_headers(
+            {"anthropic-version": _BEDROCK_LEGACY_API_VERSION} if legacy_version else None,
+            parse_custom_headers_env("ANTHROPIC_CUSTOM_HEADERS") if route == "anthropic" else None,
+            self.default_headers
+            if self.default_headers is not None
+            else (self.client_params or {}).get("default_headers"),
+        )
 
-    def authored_beta_options(self) -> tuple[dict[str, str], list[str]]:
+    def authored_beta_options(self, defaults: Mapping[str, str]) -> tuple[dict[str, str], list[str]]:
         """Return the request headers without their beta header and all effective authored betas.
 
         The SDK sends ``betas`` as one ``anthropic-beta`` header, which ``extra_headers`` can replace and which
         replaces the client's default one, so both authored headers join ``betas`` instead.
         """
-        params = self.request_params or {}
-        headers, header_betas = split_comma_header(params.get("extra_headers"), "anthropic-beta")
-        return headers, [
-            *(params.get("betas") or ()),
-            *(self.betas or ()),
-            *header_betas,
-            *split_comma_header(self.authored_default_headers(), "anthropic-beta")[1],
-        ]
+        headers = merge_headers((self.request_params or {}).get("extra_headers"))
+        authored = _header_betas(headers.pop("anthropic-beta", None))
+        return headers, [*self._configured_betas(), *authored, *_header_betas(defaults.get("anthropic-beta"))]
+
+    def _configured_betas(self) -> list[str]:
+        return [*((self.request_params or {}).get("betas") or ()), *(self.betas or ())]
+
+    def dispatch_headers(
+        self,
+        route: ClaudeRouteKind,
+        static: dict[str, Any],
+        injected: Mapping[str, str],
+    ) -> tuple[dict[str, Any], set[str] | None]:
+        """Overlay callback headers, replacing header-authored betas but keeping configured and required flags."""
+        headers, authored = self.authored_beta_options(self.authored_default_headers(route))
+        required = static.get("betas") or ()
+        bound = merge_headers(injected)
+        value = bound.pop("anthropic-beta", None)
+        kwargs = {**static, "extra_headers": merge_headers(headers, bound)}
+        if value is None:
+            if authored or required:
+                kwargs["betas"] = list(dict.fromkeys([*authored, *required]))
+            return kwargs, None
+        betas = list(dict.fromkeys([*self._configured_betas(), *required, *_header_betas(value)]))
+        # An empty replacement clears any beta header still on the SDK client.
+        kwargs["betas"] = betas
+        # Ignore request-local requirements that were never part of the static route key.
+        return kwargs, set(betas) - (set(required) - set(authored))
+
+    def routing_parts(
+        self,
+        route: ClaudeRouteKind,
+        model_id: str,
+        endpoint: str | None,
+        injected: Mapping[str, str] | None,
+        dispatched_betas: Collection[str] | None,
+    ) -> tuple[object, ...]:
+        """Return the effective route and cache settings of the Messages request."""
+        client = self.client_params or {}
+        legacy = self.keeps_legacy_api_version(route, model_id)
+        defaults = self.authored_default_headers(route, legacy_version=legacy)
+        extra_headers, authored_betas = self.authored_beta_options(defaults)
+        headers = non_secret_routing_headers(
+            merge_headers({"anthropic-version": _DEFAULT_API_VERSION}, defaults, extra_headers),
+        )
+        if injected:
+            headers |= non_secret_routing_headers(injected, dynamic=True, tracked=headers)
+        headers.pop("anthropic-beta", None)  # Betas are fingerprinted as flags, not a raw header.
+        query = non_secret_routing_query(client.get("default_query"), (self.request_params or {}).get("extra_query"))
+        region = None
+        if route == "bedrock_claude":
+            region = client["aws_region"] if "aws_region" in client else self.bedrock_region()
+            # Bedrock has no native-history endpoint identity, but the SDK can send to a configured gateway.
+            if (base_url := client.get("base_url")) is not None:
+                endpoint = str(base_url).rstrip("/")
+        return (
+            endpoint,
+            route,
+            self.sent_model_id(model_id),
+            region,
+            self.cache_system_prompt,
+            self.effective_cache_ttl(),
+            self.effective_cache_control(),
+            legacy,
+            headers,
+            sorted(set(authored_betas if dispatched_betas is None else dispatched_betas)),
+            query,
+            # OpenRouter can change the upstream behind the same Messages URL based on these fields.
+            tuple(self.effective_body_field(name) for name in ("provider", "models", "fallbacks")),
+        )
+
+    def bedrock_region(self) -> str | None:
+        """Return the region the Bedrock client gets before any client-parameter override."""
+        return self.aws_region if self.session is None else self.aws_region or self.session.region_name
+
+    def keeps_legacy_api_version(self, route: ClaudeRouteKind, model_id: str) -> bool:
+        """Return whether the request goes to an older Bedrock model that needs API version 2023-06-01."""
+        return route == "bedrock_claude" and predates_bedrock_api_2026(self.sent_model_id(model_id))
 
     def effective_body_field(self, name: str, authored: Any = None) -> Any:  # noqa: ANN401 - raw request body values
         """Return one body field as the SDK merges the body: ``extra_body`` over ``request_params`` over the field."""
@@ -198,6 +291,17 @@ class ClaudeSettings:
         return self.effective_body_field("output_config", self.output_config)
 
 
+def predates_bedrock_api_2026(model_id: str) -> bool:
+    """Return whether a Claude model id names a model older than 4.7, which Bedrock serves on API version 2023-06-01.
+
+    The version is the first one or two short numbers after ``claude-``, as in ``anthropic.claude-haiku-4-5`` or
+    ``claude-3-5-sonnet-20240620``; a date, an ARN, or an id without a version counts as current.
+    """
+    _, found, name = model_id.casefold().partition("claude-")
+    numbers = [int(number) for number in _CLAUDE_VERSION_NUMBERS.findall(name.split(":")[0])[:2]] if found else []
+    return bool(numbers) and (numbers[0], numbers[1] if len(numbers) > 1 else 0) < _FIRST_API_2026_BEDROCK_VERSION
+
+
 def _default_max_tokens(route: ClaudeRouteKind, model_id: str) -> int:
     """Return the output cap of a reply whose model config sets no ``max_tokens``."""
     if route == "anthropic":
@@ -228,4 +332,5 @@ __all__ = [
     "ClaudeRouteKind",
     "ClaudeSettings",
     "parse_claude_settings",
+    "predates_bedrock_api_2026",
 ]

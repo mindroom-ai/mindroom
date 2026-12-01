@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.providers.extra_kwargs import SECRET
-from mindroom.providers.wire_options import canonicalize_headers
+from mindroom.providers.wire_options import merge_headers
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -41,7 +41,7 @@ class OllamaSettings:
         """Return the headers passed to Ollama; authored client headers replace the configured bearer header."""
         authored = (self.client_params or {}).get("headers", _bearer_headers(self.api_key))
         # Ollama skips null header values before collapsing names case-insensitively, then adds its own defaults.
-        return canonicalize_headers(authored) or None
+        return merge_headers(authored) or None
 
 
 def ollama_client_options(host: str | None, api_key: str | None) -> dict[str, Any]:

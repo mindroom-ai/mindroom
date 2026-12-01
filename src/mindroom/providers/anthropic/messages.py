@@ -12,13 +12,11 @@ from __future__ import annotations
 import asyncio
 import functools
 import os
-import re
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast
 
 import anthropic
 from anthropic import NOT_GIVEN, AsyncAnthropic, AsyncAnthropicVertex
-from anthropic._constants import ANTHROPIC_API_VERSION
 from anthropic.lib.streaming import (
     ParsedBetaContentBlockStopEvent,
     ParsedBetaMessageStopEvent,
@@ -81,6 +79,7 @@ from mindroom.providers.anthropic.settings import (
     ClaudeRouteKind,
     ClaudeSettings,
     parse_claude_settings,
+    predates_bedrock_api_2026,
 )
 from mindroom.providers.anthropic.wire import (
     assistant_message_from_response,
@@ -118,13 +117,6 @@ from mindroom.providers.identity import model_identity
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.names import provider_route
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
-from mindroom.providers.wire_options import (
-    merge_body_layers,
-    merge_headers,
-    non_secret_routing_headers,
-    non_secret_routing_query,
-    split_comma_header,
-)
 from mindroom.runtime_env_policy import AWS_ENV_BY_KEY, VERTEXAI_CLAUDE_ENV_BY_KEY
 from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import route_request_tokens
@@ -165,12 +157,6 @@ _VERTEX_ENDPOINTS = {
 }
 # API version 2026-10-21, which every route of the SDK sends, rejects these on every model, even at their defaults.
 _SAMPLING_CONTROL_NAMES = ("temperature", "top_p", "top_k")
-# Bedrock serves 2026-10-21 for Claude 4.7 and later only
-# (https://platform.claude.com/docs/en/api/migration-2026-10-21#upgrade), so an older model there keeps 2023-06-01,
-# which takes sampling controls. A model id's first one or two short numbers after ``claude-`` are its version.
-_BEDROCK_LEGACY_API_VERSION = "2023-06-01"
-_FIRST_API_2026_BEDROCK_VERSION = (4, 7)
-_CLAUDE_VERSION_NUMBERS = re.compile(r"(?<![0-9])[0-9]{1,2}(?![0-9])")
 # The models whose dropped sampling controls were already logged, once each.
 _SAMPLING_WARNED: set[tuple[str, str]] = set()
 # The SDK's ``messages.stream`` arguments that are request options or headers, not body fields. The SDK adds its own
@@ -273,7 +259,7 @@ class ClaudeProvider:
     @property
     def keeps_legacy_api_version(self) -> bool:
         """Return whether the model is a Claude older than 4.7 on Bedrock, which sends API version 2023-06-01."""
-        return _keeps_legacy_api_version(self.route, self.identity.id, self.settings)
+        return self.settings.keeps_legacy_api_version(self.route, self.identity.id)
 
     @property
     def model_params(self) -> dict[str, Any]:
@@ -285,51 +271,14 @@ class ClaudeProvider:
         """Fingerprint the static, non-secret routing and cache policy of this Messages endpoint."""
         return self._cache_route_key()
 
-    def _routing_headers(self, extra_headers: Mapping[str, Any] | None) -> dict[str, str]:
-        version = _BEDROCK_LEGACY_API_VERSION if self.keeps_legacy_api_version else ANTHROPIC_API_VERSION
-        return non_secret_routing_headers(
-            merge_headers({"anthropic-version": version}, self.settings.authored_default_headers(), extra_headers),
-        )
-
     def _cache_route_key(
         self,
-        headers: Mapping[str, str] | None = None,
-        added_betas: Collection[str] = (),
+        injected: Mapping[str, str] | None = None,
+        dispatched_betas: Collection[str] | None = None,
     ) -> str:
-        settings = self.settings
-        client_params = settings.client_params or {}
-        extra_headers, authored_betas = settings.authored_beta_options()
-        legacy_version = self.keeps_legacy_api_version
-        routing_headers = {**self._routing_headers(extra_headers), **(headers or {})}
-        routing_headers.pop("anthropic-beta", None)
-        query = non_secret_routing_query(
-            merge_body_layers(client_params.get("default_query"), (settings.request_params or {}).get("extra_query")),
-        )
-        endpoint, region = self.identity.endpoint, None
-        if self.route == "bedrock_claude":
-            region = client_params["aws_region"] if "aws_region" in client_params else _bedrock_region(settings)
-            # Bedrock has no native-history endpoint identity, but the SDK can send to a configured gateway.
-            if (base_url := client_params.get("base_url")) is not None:
-                endpoint = str(base_url).rstrip("/")
-        return v2_digest(
-            (
-                self.identity.id,
-                self.identity.provider,
-                endpoint,
-                self.route,
-                settings.sent_model_id(self.identity.id),
-                region,
-                settings.cache_system_prompt,
-                settings.effective_cache_ttl(),
-                settings.effective_cache_control(),
-                legacy_version,
-                routing_headers,
-                sorted(set(authored_betas).union(added_betas)),
-                query,
-                # OpenRouter can change the upstream behind the same Messages URL based on these fields.
-                tuple(settings.effective_body_field(name) for name in ("provider", "models", "fallbacks")),
-            ),
-        )
+        identity = self.identity
+        parts = self.settings.routing_parts(self.route, identity.id, identity.endpoint, injected, dispatched_betas)
+        return v2_digest((identity.id, identity.provider, *parts))
 
     @property
     def token_counter(self) -> TokenCounter:
@@ -388,7 +337,7 @@ class ClaudeProvider:
                 for ending in self._finished_turn(response, request, body, timer, cache_routing=routing):
                     yield ending
                 return
-            beta = body.beta or bool(kwargs.get("betas"))
+            beta = body.beta or "betas" in kwargs
             manager = client.beta.messages.stream(**kwargs) if beta else client.messages.stream(**kwargs)
             async with manager as events:
                 async for event in events:
@@ -416,21 +365,12 @@ class ClaudeProvider:
         warm_cache_only: bool,
     ) -> tuple[dict[str, Any], str | None]:
         """Overlay the bound headers once and verify their effective routing before the request goes out."""
-        effective, injected = apply_request_headers(static)
-        effective = _with_injected_betas(effective)
+        _, injected = apply_request_headers({})
+        kwargs, betas = self.settings.dispatch_headers(self.route, static, injected)
         if not injected:
-            return effective, None
-        headers = non_secret_routing_headers(
-            injected,
-            dynamic=True,
-            tracked=self._routing_headers(static.get("extra_headers")),
-        )
-        headers.pop("anthropic-beta", None)  # The final beta list already includes the bound header.
-        added_betas = set(effective.get("betas") or ()).difference(static.get("betas") or ())
-        if not (headers or added_betas):
-            return effective, None
-        actual = self._cache_route_key(headers, added_betas)
-        return effective, cache_route_stamp(self.cache_route_key, actual, warm_only=warm_cache_only)
+            return kwargs, None
+        actual = self._cache_route_key(injected, betas)
+        return kwargs, cache_route_stamp(self.cache_route_key, actual, warm_only=warm_cache_only)
 
     def _finished_turn(
         self,
@@ -583,10 +523,8 @@ class ClaudeProvider:
         params = self._with_thinking_binding(params, request)
         extra_body = params.get("extra_body") or {}
         compaction_edit = uses_compaction_edit(extra_body.get("context_management", params.get("context_management")))
-        extra_headers, betas = self.settings.authored_beta_options()
-        params.pop("extra_headers", None)
-        if extra_headers:
-            params["extra_headers"] = extra_headers
+        params.pop("betas", None)  # Configured and header-authored betas join the required ones at dispatch.
+        betas = []
         if output_format is not None or (strict_tools and self.route == "anthropic"):
             betas.append(_STRUCTURED_OUTPUTS_BETA)
         if request.compact_on_demand or (
@@ -599,7 +537,7 @@ class ClaudeProvider:
         if _sends_thinking_binding(params):
             betas.append(_THINKING_BINDING_BETA)
         if betas:
-            params["betas"] = list(dict.fromkeys(betas))
+            params["betas"] = betas
         if output_format is not None:
             params["output_config"] = {**(params.get("output_config") or {}), "format": output_format}
         return params
@@ -717,7 +655,7 @@ class ClaudeProvider:
             messages=projected,
             # A strict tool uses the SDK's beta method, whose params take ``strict``; on the wire, Bedrock sends no beta
             # marker for it.
-            beta=bool(body.get("betas")) or "context_management" in body or strict_tools,
+            beta="context_management" in body or strict_tools,
             checkpoint_prefix=replays_checkpoint,
             flags=(route, manual_thinking, trailing_user, earlier_thinking),
         )
@@ -738,14 +676,12 @@ class ClaudeProvider:
         kwargs = _route_client_kwargs(self.route, settings)
         if settings.timeout is not None:
             kwargs["timeout"] = settings.timeout
-        kwargs.update(settings.client_params or {})
-        # The winning map replaces the one in ``client_params``, an explicit empty one included.
-        default_headers = dict(settings.authored_default_headers() or {})
-        if self.keeps_legacy_api_version:
-            default_headers = {"anthropic-version": _BEDROCK_LEGACY_API_VERSION, **default_headers}
-        kwargs["default_headers"] = default_headers
-        kwargs["http_client"] = self.http_client
-        kwargs["max_retries"] = 0
+        kwargs.update(
+            settings.client_params or {},
+            default_headers=settings.authored_default_headers(self.route, legacy_version=self.keeps_legacy_api_version),
+            http_client=self.http_client,
+            max_retries=0,
+        )
         if self.route == "anthropic":
             return _with_key_header(kwargs)
         if self.route == "vertexai_claude":
@@ -754,8 +690,8 @@ class ClaudeProvider:
             from anthropic.lib.bedrock import AsyncAnthropicBedrockMantle  # noqa: PLC0415 - optional aws_bedrock extra
 
             client = AsyncAnthropicBedrockMantle(**kwargs)
-        # SDK 2.7 adds ANTHROPIC_CUSTOM_HEADERS, meant for the direct API, to the platform clients, with no opt-out.
-        client._custom_headers = dict(default_headers)
+        # SDK 2.7 also imports direct API environment headers on the platform clients.
+        client._custom_headers = kwargs["default_headers"]
         return client
 
     def _vertex_client(self, kwargs: dict[str, Any]) -> AsyncAnthropicVertex:
@@ -928,6 +864,8 @@ def _with_key_header(kwargs: dict[str, Any]) -> AsyncAnthropic:
     elif key is not None and token is None:
         kwargs["api_key"] = ""
     client = AsyncAnthropic(**kwargs)
+    # Keep our case-insensitive defaults before layering in the API-key header.
+    client._custom_headers = kwargs["default_headers"]
     if provider and token is not None:
         _warn_token_shadows_provider()
         client.auth_token = token
@@ -954,33 +892,6 @@ def send_key_as_x_api_key[ClientT: anthropic.Anthropic | AsyncAnthropic](client:
     if key:
         client._custom_headers = {"X-Api-Key": key, **client._custom_headers}
     return client
-
-
-def predates_bedrock_api_2026(model_id: str) -> bool:
-    """Return whether a Claude model id names a model older than 4.7, which Bedrock serves on API version 2023-06-01.
-
-    The version is the first one or two short numbers after ``claude-``, as in ``anthropic.claude-haiku-4-5`` or
-    ``claude-3-5-sonnet-20240620``; a date, an ARN, or an id without a version counts as current.
-    """
-    _, found, name = model_id.casefold().partition("claude-")
-    numbers = [int(number) for number in _CLAUDE_VERSION_NUMBERS.findall(name.split(":")[0])[:2]] if found else []
-    return bool(numbers) and (numbers[0], numbers[1] if len(numbers) > 1 else 0) < _FIRST_API_2026_BEDROCK_VERSION
-
-
-def _with_injected_betas(kwargs: dict[str, Any]) -> dict[str, Any]:
-    """Append injected beta flags; a raw header would replace the betas required by the request."""
-    if "extra_headers" not in kwargs:
-        return kwargs
-    headers, betas = split_comma_header(kwargs["extra_headers"], "anthropic-beta")
-    result = {**kwargs, "extra_headers": headers}
-    if betas:
-        result["betas"] = list(dict.fromkeys([*(kwargs.get("betas") or ()), *betas]))
-    return result
-
-
-def _keeps_legacy_api_version(route: ClaudeRouteKind, model_id: str, settings: ClaudeSettings) -> bool:
-    """Return whether the request goes to a Claude older than 4.7 on Bedrock, which sends API version 2023-06-01."""
-    return route == "bedrock_claude" and predates_bedrock_api_2026(settings.sent_model_id(model_id))
 
 
 def _sampling_in_extra_body(params: dict[str, Any], *, keep: bool) -> dict[str, Any]:
@@ -1011,33 +922,24 @@ def _raw_request_params(settings: ClaudeSettings, *, omit_thinking_setting: bool
     return request_params
 
 
-def _bedrock_region(settings: ClaudeSettings) -> str | None:
-    """Return the region the Bedrock client gets before any client-parameter override."""
-    return settings.aws_region if settings.session is None else settings.aws_region or settings.session.region_name
-
-
 def _bedrock_credentials(settings: ClaudeSettings) -> dict[str, Any]:
     """Return this request's AWS credentials; a boto3 session resolves rotating credentials every time."""
     if settings.session is None:
-        return {
-            "aws_access_key": settings.aws_access_key,
-            "aws_secret_key": settings.aws_secret_key,
-            "aws_session_token": settings.aws_session_token,
-            "aws_region": settings.aws_region,
-        }
-    resolved = settings.session.get_credentials()
-    if resolved is None:
-        msg = (
-            "boto3 session has no credentials. Check your AWS configuration "
-            "(environment variables, config files, IAM role, etc.)."
-        )
-        raise ValueError(msg)
-    credentials = resolved.get_frozen_credentials()
+        key, secret, token = settings.aws_access_key, settings.aws_secret_key, settings.aws_session_token
+    else:
+        if (resolved := settings.session.get_credentials()) is None:
+            msg = (
+                "boto3 session has no credentials. Check your AWS configuration "
+                "(environment variables, config files, IAM role, etc.)."
+            )
+            raise ValueError(msg)
+        credentials = resolved.get_frozen_credentials()
+        key, secret, token = credentials.access_key, credentials.secret_key, credentials.token
     return {
-        "aws_access_key": credentials.access_key,
-        "aws_secret_key": credentials.secret_key,
-        "aws_session_token": credentials.token,
-        "aws_region": _bedrock_region(settings),
+        "aws_access_key": key,
+        "aws_secret_key": secret,
+        "aws_session_token": token,
+        "aws_region": settings.bedrock_region(),
     }
 
 
@@ -1099,7 +1001,7 @@ def _claude_capabilities(
         native_compaction_on_demand=on_demand,
         native_compaction_client_triggered=on_demand,
         # Only a model that keeps API version 2023-06-01 sends sampling controls (``_SAMPLING_CONTROL_NAMES``).
-        provider_default_sampling=not _keeps_legacy_api_version(route, model_id, settings),
+        provider_default_sampling=not settings.keeps_legacy_api_version(route, model_id),
         prompt_cache=configured_prompt_cache_policy(model_config),
     )
 

@@ -182,7 +182,10 @@ def _assess_unanchored(
     # Legacy format: unversioned digests (or no stamps) on stored assistant messages.
     # Last legacy release: v2026.12.13 on main at this change; the replacement writes v2-prefixed digests.
     # Handling: a legacy touch can establish idle expiry but cannot prove warmth or a routing mismatch.
-    # Coverage: tests/test_prompt_cache.py.
+    # Consumers: history/request_size.py (protect possible hits), history/summary_fork.py (require proven warmth).
+    # Coverage: tests/test_prompt_cache.py::test_legacy_stamps_never_prove_warmth_or_early_expiry[policy0]
+    #           tests/test_prompt_cache.py::test_legacy_stamps_never_prove_warmth_or_early_expiry[policy1]
+    #           tests/test_compaction_fork.py::test_prepare_fork_request_gates
     # A bound callback may reach the same dynamic route again. Only dispatch can evaluate it.
     candidates = (
         same_route

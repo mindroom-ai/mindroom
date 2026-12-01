@@ -53,31 +53,25 @@ def _ollama_prompt_cache(keep_alive: object) -> PromptCachePolicy | None:
 def _openai_prompt_cache(settings: ChatSettings | ResponsesSettings, *, auto_api: bool) -> PromptCachePolicy | None:
     retention = settings.effective_body_field("prompt_cache_retention", settings.prompt_cache_retention)
     options = settings.effective_body_field("prompt_cache_options", settings.prompt_cache_options)
-    if isinstance(options, Mapping) and options.get("mode") == "explicit":
+    if not isinstance(options, Mapping):
+        return FIXED_24H_PROMPT_CACHE if retention == "24h" else ELASTIC_PROMPT_CACHE
+    if options.get("mode") == "explicit":
         # Chat has no authored breakpoints; Responses marks only the first system block, not the conversation.
         return None
-    ttl = options.get("ttl") if isinstance(options, Mapping) else None
-    # OpenAI 3.57's TTL is a minimum, independent of the older retention maximum. Only Responses accepts 12h.
-    responses_api = isinstance(settings, ResponsesSettings)
-    long_ttl = ttl == "12h" and (responses_api or auto_api)
-    has_minimum = ttl == "30m" or long_ttl
-    if not has_minimum:
-        return FIXED_24H_PROMPT_CACHE if retention == "24h" else ELASTIC_PROMPT_CACHE
-    warm = ELASTIC_PROMPT_CACHE.warm_ttl_seconds
-    # An auto-selected API might not support the 12h request.
-    if retention != "in_memory":
-        if ttl == "30m":
-            warm = 30 * 60
-        elif long_ttl and responses_api:
-            warm = 12 * 3600
-    cold = (
-        FIXED_24H_PROMPT_CACHE.cold_ttl_seconds
-        if retention == "24h" or (has_minimum and retention != "in_memory")
-        else ELASTIC_PROMPT_CACHE.cold_ttl_seconds
-    )
-    if warm == ELASTIC_PROMPT_CACHE.warm_ttl_seconds and cold == ELASTIC_PROMPT_CACHE.cold_ttl_seconds:
+    if retention == "in_memory":
         return ELASTIC_PROMPT_CACHE
-    return PromptCachePolicy(warm_ttl_seconds=warm, cold_ttl_seconds=cold)
+
+    # SDK 3.57 defaults to a 30m minimum; only an explicit Responses API can guarantee the 12h minimum.
+    ttl = options.get("ttl") or "30m"
+    if ttl == "30m":
+        warm = 30 * 60
+    elif ttl == "12h" and not auto_api and isinstance(settings, ResponsesSettings):
+        warm = 12 * 3600
+    elif retention == "24h" or (ttl == "12h" and auto_api):
+        warm = ELASTIC_PROMPT_CACHE.warm_ttl_seconds
+    else:
+        return ELASTIC_PROMPT_CACHE
+    return PromptCachePolicy(warm_ttl_seconds=warm, cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds)
 
 
 def configured_prompt_cache_policy(model_config: ModelConfig) -> PromptCachePolicy | None:
