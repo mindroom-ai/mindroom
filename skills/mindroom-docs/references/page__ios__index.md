@@ -27,6 +27,7 @@ An Access session revoked before it expires shows as a lost connection until the
 Calls need `/.well-known/matrix/client`, which these steps leave behind Access, so calls do not work on iOS for such a homeserver.
 Push notifications for such a homeserver carry no message content and read "New message".
 The public push gateway still receives the event and room IDs, the unread count and the device's push token, and each push tells it that the homeserver is active; the advert can turn push off instead.
+See the [Privacy Policy](https://docs.mindroom.chat/privacy/#push-notifications) for what the gateway receives, logs, and retains.
 
 Set up the homeserver (examples use `chat.example.com`):
 
@@ -67,7 +68,8 @@ Set up the homeserver (examples use `chat.example.com`):
 5. Run a homeserver that allows the `cf-access-token` header in CORS, such as the MindRoom fork of Tuwunel (`v1.9.4-mindroom.18` or later).
 
 Before moving an existing homeserver behind Access, delete its pushers for the app (app ID `chat.mindroom.app`) that point at the public push gateway, for example with Tuwunel's `!admin query pusher get-pushers <user>` and `!admin query pusher remove-pusher <user> <pushkey>`.
-Those pushers send full message content, and an account signed in before the move cannot remove them, because its sign-out cannot pass Access.
+Those pushers use the `full` format, which sends message content for unencrypted rooms.
+An account signed in before the move cannot remove them, because its sign-out cannot pass Access.
 Such accounts need to sign out and in again.
 To take a homeserver off Access later, keep answering the advert path with a 404 and `Access-Control-Allow-Origin: *`, and have iOS accounts sign out and in again; until then the app keeps waiting for an Access sign-in that can no longer finish.
 

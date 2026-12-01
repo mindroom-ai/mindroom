@@ -1,6 +1,6 @@
 # Privacy Policy
 
-Last updated: 2026-10-11
+Last updated: 2026-12-01
 
 This Privacy Policy explains how MindRoom and related MindRoom clients/services handle information.
 
@@ -10,7 +10,7 @@ This policy applies to:
 
 - MindRoom software running in local, self-hosted, or hosted installations
 - MindRoom services and documentation operated by MindRoom
-- MindRoom client applications (including the iOS app)
+- MindRoom client applications (including the iOS and Android apps)
 
 ## Who Can Access Your Information
 
@@ -55,6 +55,39 @@ MindRoom is built on Matrix.
 - Message content, media, and account data are primarily stored and processed by the Matrix homeserver you choose so chats can work.
 - If you use a third-party or self-hosted homeserver, that server's privacy policy also applies.
 - This is protocol-level message delivery/storage behavior, not hidden background monitoring.
+
+## Push Notifications
+
+Mobile clients use MindRoom's push gateway at `https://push.mindroom.chat/_matrix/push/v1/notify` unless push is disabled or configured to use a self-hosted gateway.
+The gateway runs open-source [Sygnal](https://github.com/element-hq/sygnal) `v0.17.0` with [`mindroom-sygnal`](https://github.com/mindroom-ai/mindroom-sygnal).
+
+What the homeserver sends to the gateway depends on the push format:
+
+- **`event_id_only`**: The app requests this format for homeservers behind Cloudflare Access.
+  The homeserver sends only the event ID, room ID, unread count, and device push token, not message content, sender display names, or room names.
+- **`full` (default)**: The homeserver sends room and event IDs and available sender and room metadata, such as the sender user ID and display name and the room name or alias.
+  For end-to-end encrypted rooms, it sends the encrypted event payload, not the message plaintext, and includes a cleartext ring hint for incoming calls.
+  For unencrypted rooms, it sends the message event body so the gateway can format and truncate a notification preview before forwarding it.
+
+The gateway uses no database and temporarily buffers HTTP requests in RAM-backed storage (`/tmp` on `tmpfs`), so payloads are processed in memory and not stored on disk.
+It sends the device push token and a delivery payload to Apple Push Notification service (APNs) for iOS or Google Firebase Cloud Messaging (FCM) for Android.
+Depending on the format, the delivery payload can include room and event IDs, unread counts, sender and room names, and alert text such as a preview for an unencrypted message or a ring alert for an incoming call.
+It does not include the encrypted event payload.
+Apple and Google process these notifications under their own privacy policies.
+
+- **Logging and retention**: For pushes processed since the 2026-12-01 logging cutover, the gateway retains no push payloads, device push tokens, or Matrix identifiers on disk.
+  HTTP access logging is disabled at both the reverse proxy and the gateway, and `X-Forwarded-For` request logging is off.
+  Per-push delivery logging is disabled, including routine APNs per-notification failures from `aioapns`.
+  Unexpected service exceptions and permanent upstream FCM dispatch errors may still be logged at `ERROR` level through an automated identifier-scrubbing filter.
+  For permanent FCM dispatch errors, the log includes status and error codes but no device push tokens or raw response bodies.
+  The filter uses regular expressions as an additional safeguard to remove device push tokens, Matrix room, event, user, and alias IDs, bearer tokens, and IP addresses from error output.
+  Pre-cutover logs in archived systemd journals and host ZFS backups age out automatically on their normal rotation schedules; the cutover did not delete those historical copies.
+- **Aggregate activity and operational metrics**: OpenTracing and Sentry are disabled.
+  The gateway exposes localhost-only Prometheus metrics to the operator without device tokens or user identifiers.
+  These include push dispatch counts by platform and kind, counts by HTTP, APNs, and FCM status code, standard process and timing metrics, and rolling 24-hour and 7-day counts of distinct active devices.
+  The device counts use a random HMAC key held only in RAM and discarded on restart.
+
+The [public gateway page](https://push.mindroom.chat/) and the source linked above are available for independent review.
 
 ## Open Source Transparency
 
@@ -134,6 +167,8 @@ The MindRoom software's use and transfer of information received from Google API
 Retention depends on the system component:
 
 - data stored on Matrix homeservers is retained according to the homeserver operator's policies
+- for pushes processed since the 2026-12-01 logging cutover, the MindRoom push notification gateway (push.mindroom.chat) retains no HTTP access logs, per-push delivery logs, push payloads, device push tokens, or Matrix identifiers on disk; aggregate active-device counts use an in-memory key and reset on restart
+- pre-cutover push gateway logs in archived systemd journals and host ZFS backups age out automatically on their normal rotation schedules
 - local app data remains on your device until you remove it or delete the app
 - runtime sessions, credentials, workspaces, files, and persistent volumes are retained until the installation operator removes them or applies its own retention policy, except where component-specific cleanup applies
 - attachment metadata and eligible managed `incoming_media/` files older than 30 days are pruned opportunistically during new attachment registration
