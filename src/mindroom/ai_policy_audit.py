@@ -13,9 +13,9 @@ from mindroom.config.ai_policy import AI_PURPOSES
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.knowledge import KnowledgeRerankerConfig
 from mindroom.config.models import fallback_references
-from mindroom.config.resolution import memory_backend, team_memory_backend
+from mindroom.config.resolution import memory_backend, memory_search, team_memory_backend
 from mindroom.embeddings.embedder_health import semantic_embedder_configured
-from mindroom.matrix_identifiers import authored_rooms_match
+from mindroom.matrix_identifiers import authored_rooms_match, is_managed_room_key
 from mindroom.providers.names import provider_route
 from mindroom.reactive_triggers.store import active_triage_judgments
 from mindroom.tool_system.declarations import SetupType, ToolCategory, ToolFileAccess, is_ai_service_tool
@@ -46,6 +46,10 @@ class _Site(NamedTuple):
     purpose: AIPurpose
     target: str | _Target | None
     fallback_model: str | None = None
+
+
+class _Warning(NamedTuple):
+    message: str
 
 
 type AIPolicyAuditReport = dict[str, Any]  # JSON, shared directly by the CLI and startup warnings.
@@ -149,11 +153,33 @@ def _network_or_code(tool: ToolMetadata) -> bool:
     return tool.executes_code or (not tool.requires_room_context and (data or connects))
 
 
-def _agent_sites(config: Config) -> Iterator[_Site | tuple[str, str]]:
+def _skill_review_sites(config: Config, agent: AgentConfig, site: str, cheap: str | None) -> Iterator[_Site | _Warning]:
+    learning = agent.skill_learning
+    if not learning.enabled:
+        return
+    review = f"{site}.skill_learning"
+    yield _Site(f"{review}.model", "memory", learning.model or agent.model)
+    if learning.model is not None:
+        return
+    yield _Site(f"{review}.cheap_model", "memory", cheap)
+    yield _Site(f"{review}.budgets.fallback_model", "memory", config.budgets.fallback_model if config.budgets else None)
+    unresolved_room_id = False
+    for room, ref in config.room_models.items():
+        if any(authored_rooms_match(room, own) for own in agent.rooms):
+            yield _Site(f"{review}.room_models.{room}", "memory", ref)
+        elif room.startswith("!"):
+            unresolved_room_id = True
+    if unresolved_room_id and any(is_managed_room_key(room) for room in agent.rooms):
+        yield _Warning(
+            f"{review}: offline audit cannot resolve opaque room IDs in room_models against this agent's "
+            "managed room names for inherited skill-review destinations.",
+        )
+
+
+def _agent_sites(config: Config) -> Iterator[_Site | _Warning | tuple[str, str]]:
     tools = builtin_tool_registry()
     tool_tags = config.ai_policy.tool_tags if config.ai_policy else {}
     auto_flush = config.memory.auto_flush
-    budget_fallback = config.budgets.fallback_model if config.budgets else None
     for name, agent in config.agents.items():
         site = name if name.startswith("personal_agents.") else f"agents.{name}"
         resolved = config.resolve_agent(name)
@@ -164,17 +190,7 @@ def _agent_sites(config: Config) -> Iterator[_Site | tuple[str, str]]:
         yield _Site(f"{site}.listen.model", "chat", agent.listen.model if agent.listen else None)
         for automation in resolved.automations:
             yield _Site(f"{site}.automations.{automation.name}.model", "chat", automation.model)
-        if (learning := agent.skill_learning).enabled:
-            review = f"{site}.skill_learning"
-            yield _Site(f"{review}.model", "memory", learning.model or agent.model)
-            if learning.model is None:
-                yield _Site(f"{review}.cheap_model", "memory", cheap)
-                yield _Site(f"{review}.budgets.fallback_model", "memory", budget_fallback)
-                yield from (
-                    _Site(f"{review}.room_models.{room}", "memory", ref)
-                    for room, ref in config.room_models.items()
-                    if any(authored_rooms_match(room, own) for own in agent.rooms)
-                )
+        yield from _skill_review_sites(config, agent, site, cheap)
         if auto_flush.enabled and auto_flush.extractor.model is None and resolved.memory_backend == "file":
             yield _Site(f"{site}.memory.auto_flush", "memory", agent.model)
         yield _Site(f"{site}.cheap_model", "chat", cheap)
@@ -232,7 +248,7 @@ def _room_sites(config: Config) -> Iterator[_Site]:
         yield _judgment("router.judgment", judge) if judge else _Site("router.judgment", "judgment", inherited_model)
 
 
-def _active_sites(config: Config, triage: dict[str, str | None]) -> Iterator[_Site | tuple[str, str]]:
+def _active_sites(config: Config, triage: dict[str, str | None]) -> Iterator[_Site | _Warning | tuple[str, str]]:
     # Ad hoc teams need two real agents, not two projections of a personal-agent template.
     if len(config.agents) >= 2 and (defaults := config.defaults.compaction) is not None:
         yield _compaction("defaults", defaults, "default")
@@ -292,8 +308,11 @@ def _memory_sites(config: Config) -> Iterator[_Site]:
         if base.mode == "semantic":
             yield _Site(f"knowledge_bases.{name}.chunk_context_model", "memory", base.chunk_context_model)
     if (rerank := config.reranker) and (
-        semantic
-        or config.knowledge_bases
+        any(
+            memory_backend(config, name) == "file" and memory_search(config, name).uses_reranker(rerank.provider)
+            for name in config.agents
+        )
+        or any(base.mode == "semantic" for base in config.knowledge_bases.values())
         or any(
             agent.private and agent.private.knowledge and agent.private.knowledge.enabled
             for agent in config.agents.values()
@@ -366,6 +385,13 @@ def _with_templates(config: Config) -> Config:
     return config.model_copy(update={"agents": agents})
 
 
+def _tag_findings(configured: set[str], referenced: set[str], *, active: bool) -> Iterator[tuple[str, str]]:
+    if unused := referenced - configured:
+        yield "warning", f"ai_policy tags matching no configured destination: {', '.join(sorted(unused))}"
+    if active and (unused := configured - referenced):
+        yield "warning", f"Destination tags not referenced by ai_policy: {', '.join(sorted(unused))}"
+
+
 def audit_ai_policy(
     config: Config,
     *,
@@ -388,11 +414,11 @@ def audit_ai_policy(
     entries, egress, findings = [], {}, []
     if triage is None:
         findings.append(("warning", "Could not read reactive trigger state; triage judgments were not audited."))
-    if unused := referenced - configured:
-        findings.append(("warning", f"ai_policy tags matching no configured destination: {', '.join(sorted(unused))}"))
-    if policy and (unused := configured - referenced):
-        findings.append(("warning", f"Destination tags not referenced by ai_policy: {', '.join(sorted(unused))}"))
+    findings.extend(_tag_findings(configured, referenced, active=policy is not None))
     for use in _active_sites(config, triage or {}):
+        if isinstance(use, _Warning):
+            findings.append(("warning", use.message))
+            continue
         if not isinstance(use, _Site):
             site, kind = use
             egress[site] = kind

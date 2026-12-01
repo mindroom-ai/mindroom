@@ -3375,6 +3375,26 @@ async def test_replacing_an_agent_unreadies_only_rooms_it_observes() -> None:
 
 
 @pytest.mark.asyncio
+async def test_config_risk_warning_failure_does_not_abort_reload() -> None:
+    """The new config finishes applying even if an advisory check fails after the old bot stops."""
+    new_config = _owner_reload_config(["lobby"], display_name="Generalist")
+    with (
+        patch("mindroom.orchestrator.warn_about_config_risks", side_effect=OSError("state unavailable")),
+        capture_logs() as logs,
+    ):
+        orchestrator, bots, _ = await _reload_with_bots(
+            _owner_reload_config(["lobby"]),
+            new_config,
+            (ROUTER_AGENT_NAME, "general", "other"),
+        )
+
+    bots["general"].stop.assert_awaited_once()
+    assert orchestrator.config is new_config
+    assert any(log["event"] == "config_risk_warning_failed" and log["exc_info"] is True for log in logs)
+    assert any(log["event"] == "configuration_update_complete" for log in logs)
+
+
+@pytest.mark.asyncio
 async def test_approval_argument_bool_to_int_edit_publishes_reload_and_restarts_active_call(tmp_path: Path) -> None:
     """Changing ``True`` to ``1`` reloads and restarts active calls, while reordering keys does neither."""
     old_config = _runtime_bound_config(

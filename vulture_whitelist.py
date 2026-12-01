@@ -542,3 +542,5 @@ _.prompt_cache_idle_estimate  # Planner context read by plugins (src/mindroom/ho
 _.is_regeneration  # Planner context read by plugins (src/mindroom/hooks/context.py)
 _.is_rerun  # Planner context read by plugins (src/mindroom/hooks/context.py)
 _.request_rerun  # Reaction context method called by plugins (src/mindroom/hooks/context.py)
+config_ai_policy  # Typer command (src/mindroom/cli/config.py)
+_Mem0NoLLM  # Loaded by string path (src/mindroom/memory/config.py)

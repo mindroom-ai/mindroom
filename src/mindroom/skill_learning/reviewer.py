@@ -402,7 +402,7 @@ def _replay_model_name(
     """Return the review model, which defaults to the model the reviewed response used in its room and thread."""
     if (model_name := config.agents[agent_name].skill_learning.model) is not None:
         return model_name
-    if captured is not None:
+    if captured is not None and captured.model_name in config.models:
         return captured.model_name
     return resolve_turn_model(
         config,

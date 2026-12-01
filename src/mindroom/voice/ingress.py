@@ -24,6 +24,7 @@ from mindroom.turns.queued_notice import mark_waiting_for_approval
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from contextlib import AbstractContextManager
 
     import nio
     import structlog
@@ -64,6 +65,7 @@ class VoiceIngressDeps:
     delivery_gateway: DeliveryGateway
     readiness: VoiceReadiness
     turn_policy: TurnPolicy
+    room_send_guard: Callable[[str], AbstractContextManager[None]]
     active_runs: ActiveRunPublisher | None = None
     can_publish_active_run: Callable[[str], bool] = _allow_active_run
 
@@ -197,7 +199,9 @@ class VoiceIngress:
                 if lease is not None and may_be_for_me:
                     lease.release_delay_seconds = _VOICE_HANDOFF_GRACE_SECONDS
         except AIPolicyError:
-            await self._notice_policy_block(room, event, facts, voice_target)
+            # Unlike the approval-wait reaction, this notice must not go straight to a contact room.
+            with self.deps.room_send_guard(room.room_id):
+                await self._notice_policy_block(room, event, facts, voice_target)
             return None
         except IngressRetryError:
             raise

@@ -17,7 +17,7 @@ import httpx
 import typer
 
 from mindroom import constants
-from mindroom.ai_policy import check_tags_allowed, is_model_allowed
+from mindroom.ai_policy import check_tags_allowed
 from mindroom.config.resolution import memory_backend
 from mindroom.constants import RuntimePaths, env_key_for_provider
 from mindroom.credentials.environment import get_secret_from_env
@@ -595,20 +595,10 @@ def _check_single_provider(
     config: Config,
     runtime_paths: RuntimePaths,
     *,
-    models: Mapping[str, ModelConfig] | None = None,
-    permitted_names: Collection[str] | None = None,
+    models: Mapping[str, ModelConfig],
+    permitted_names: Collection[str],
 ) -> tuple[int, int, int]:
     """Validate permitted models on one canonical route. Returns (passed, failed, warnings)."""
-    if permitted_names is None:
-        permitted_names = {
-            name for name in config.models if is_model_allowed(config.ai_policy, config.models, name, purpose="chat")
-        }
-    if models is None:
-        models = {
-            name: model
-            for name, model in config.models.items()
-            if name in permitted_names and provider_route(model.provider) == provider
-        }
     if provider == "vertexai_claude":
         passed = failed = warnings = 0
         for model_config in models.values():

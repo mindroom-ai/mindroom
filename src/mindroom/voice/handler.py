@@ -559,7 +559,7 @@ def _transcription_usage(
 
 
 @dataclass(frozen=True, slots=True)
-class SpeechTranscript:
+class _SpeechTranscript:
     """What speech-to-text heard in one recording, and the provider's token usage for it, if it reported any."""
 
     text: str
@@ -587,7 +587,7 @@ async def _transcribe_audio(
     return transcript.text
 
 
-def require_stt_allowed(config: Config) -> None:
+def _require_stt_allowed(config: Config) -> None:
     """Refuse speech-to-text when the configured destination is blocked."""
     require_tags_allowed(config.ai_policy, purpose="speech", destination="voice.stt", tags=config.voice.stt.tags)
 
@@ -595,25 +595,17 @@ def require_stt_allowed(config: Config) -> None:
 def require_voice_message_stt_allowed(config: Config) -> None:
     """Refuse voice message processing only when voice STT is enabled and blocked."""
     if config.voice.enabled:
-        require_stt_allowed(config)
+        _require_stt_allowed(config)
 
 
-def _resolve_stt_connection_or_raise(config: Config, runtime_paths: RuntimePaths) -> tuple[str, str] | None:
+def resolve_stt_connection(config: Config, runtime_paths: RuntimePaths) -> tuple[str, str] | None:
     """Resolve the STT endpoint and key, refusing policy-blocked destinations before reading credentials."""
-    require_stt_allowed(config)
+    _require_stt_allowed(config)
     stt_base_url = normalize_speech_base_url(config.voice.stt.host)
     api_key = resolve_speech_api_key(config.voice.stt, runtime_paths)
     if not api_key:
         return None
     return f"{stt_base_url or OPENAI_BASE_URL_DEFAULT}/audio/transcriptions", api_key
-
-
-def resolve_stt_connection(config: Config, runtime_paths: RuntimePaths) -> tuple[str, str] | None:
-    """Return the configured STT endpoint and bearer key, or None if blocked or missing credentials."""
-    try:
-        return _resolve_stt_connection_or_raise(config, runtime_paths)
-    except AIPolicyError:
-        return None
 
 
 def _apply_stt_prompt(form_data: dict[str, object], prompt: str | None) -> None:
@@ -654,7 +646,7 @@ async def transcribe_speech(
     prompt: str | None = None,
     timeout_seconds: float | None = None,
     http_client: httpx.AsyncClient | None = None,
-) -> SpeechTranscript | None:
+) -> _SpeechTranscript | None:
     """Transcribe audio with the ``voice.stt`` speech service, through its OpenAI-compatible API.
 
     Records no usage: the caller records ``usage`` under its own kind.
@@ -675,7 +667,7 @@ async def transcribe_speech(
     """
     effective_timeout = _STT_TOTAL_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
     try:
-        connection = _resolve_stt_connection_or_raise(config, runtime_paths)
+        connection = resolve_stt_connection(config, runtime_paths)
         if connection is None:
             logger.error("No OpenAI-compatible STT API key configured for speech-to-text")
             return None
@@ -720,7 +712,7 @@ async def transcribe_speech(
                 provider="openai" if config.voice.stt.provider == "openai" and stt_base_url is None else None,
                 created_at=request_started_at,
             )
-        return SpeechTranscript(text=result.get("text", "").strip(), usage=usage)
+        return _SpeechTranscript(text=result.get("text", "").strip(), usage=usage)
 
     except AIPolicyError:
         raise

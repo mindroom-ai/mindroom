@@ -1253,7 +1253,7 @@ def split_model_reference(reference: str) -> tuple[str, str | None]:
     return name, level if separator else None
 
 
-def fallback_order(models: Mapping[str, ModelConfig], name: str) -> list[str]:
+def _fallback_order(models: Mapping[str, ModelConfig], name: str) -> list[str]:
     """Return the models ``name`` falls back to, in order: each fallback followed by its own chain, once each."""
     order: list[str] = []
 
@@ -1270,7 +1270,7 @@ def fallback_order(models: Mapping[str, ModelConfig], name: str) -> list[str]:
 def fallback_references(models: Mapping[str, ModelConfig], reference: str) -> list[str]:
     """Use the primary's reasoning level on each fallback that offers it."""
     name, level = split_model_reference(reference)
-    fallbacks = fallback_order(models, name)
+    fallbacks = _fallback_order(models, name)
     if level is None:
         return fallbacks
     return [ref if (ref := f"{fallback}@{level}") in models else fallback for fallback in fallbacks]

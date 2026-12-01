@@ -20,6 +20,9 @@ from mindroom.providers.names import normalized_provider_name
 MemoryBackend = Literal["mem0", "file", "none"]
 _MemorySearchMode = Literal["keyword", "semantic"]
 
+# Rerankers that passed the file-memory recall benchmark and are used when ``memory.search.rerank`` is unset.
+_RERANK_BY_DEFAULT_PROVIDERS = frozenset({"openai_decisions", "typesafe"})
+
 # The memory.embedder.config fields each provider other than openai, which reads them all, may set.
 _EMBEDDER_FIELDS_BY_PROVIDER = {
     "ollama": frozenset({"model", "host"}),
@@ -82,6 +85,12 @@ class MemorySearchConfig(BaseModel):
             "only hits that score at least its threshold; unset reranks with an openai_decisions or typesafe reranker"
         ),
     )
+
+    def uses_reranker(self, provider: str) -> bool:
+        """Return whether semantic file-memory search uses the configured reranker."""
+        return self.mode == "semantic" and (
+            self.rerank if self.rerank is not None else provider in _RERANK_BY_DEFAULT_PROVIDERS
+        )
 
 
 class AgentMemorySearchConfig(BaseModel):

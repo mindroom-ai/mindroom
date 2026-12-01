@@ -832,6 +832,7 @@ def _build_harness(
             delivery_gateway=cast("DeliveryGateway", gateway),
             readiness=VoiceReadiness(normalizer=normalizer, turn_store=turn_store, logger=logger),
             turn_policy=cast("TurnPolicy", policy),
+            room_send_guard=ingress_validator.room_send_guard,
         ),
     )
     dispatcher = TurnDispatcher(

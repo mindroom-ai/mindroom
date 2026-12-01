@@ -793,6 +793,7 @@ class AgentBot:
                     logger=self.logger,
                 ),
                 turn_policy=self._turn_policy,
+                room_send_guard=self._ingress_validator.room_send_guard,
                 active_runs=active_runs,
                 can_publish_active_run=can_publish_active_run,
             ),

@@ -1712,7 +1712,11 @@ class CallManager:
             del self._live_transcripts[room_id]
         duration_seconds = transcript.elapsed_seconds()
         with call_helper_usage(agent.execution_identity, config=self._config, runtime_paths=self._runtime_paths):
-            await transcript.finalize(config=self._config, runtime_paths=self._runtime_paths)
+            await transcript.finalize(
+                config=self._config,
+                runtime_paths=self._runtime_paths,
+                store_memory=not self._shutting_down,
+            )
         if origin_context is None or self._shutting_down:
             return
         task = asyncio.create_task(

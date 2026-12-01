@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import socket
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -544,10 +545,78 @@ def test_strict_ignores_dormant_reranker(tmp_path: Path) -> None:
     assert all(row["site"] != "reranker" for row in report["entries"])
     assert not any("reranker-only" in text for _, text in report["findings"])
 
-    source["knowledge_bases"] = {"docs": {"mode": "files"}}
+    source["knowledge_bases"] = {"docs": {"mode": "semantic"}}
     path = _write_config(tmp_path, source)
     primary = _primary_by_site(_strict_report(path, exit_code=1))
     assert primary["reranker"]["verdict"] == "BLOCK"
+
+
+@pytest.mark.parametrize(
+    ("overrides", "active"),
+    [
+        pytest.param({"memory": {"backend": "mem0"}}, False, id="mem0-only"),
+        pytest.param({"knowledge_bases": {"docs": {"mode": "files"}}}, False, id="files-only"),
+        pytest.param({"memory": {"backend": "file", "search": {"mode": "semantic"}}}, False, id="cohere-opt-in"),
+        pytest.param(
+            {"memory": {"backend": "file", "search": {"mode": "semantic", "rerank": True}}},
+            True,
+            id="file-memory-rerank",
+        ),
+        pytest.param(
+            {"memory": {"backend": "file", "search": {"mode": "semantic"}}, "reranker": {"provider": "typesafe"}},
+            True,
+            id="file-memory-default-rerank",
+        ),
+        pytest.param(
+            {
+                "memory": {"backend": "file", "search": {"mode": "semantic", "rerank": False}},
+                "reranker": {"provider": "typesafe"},
+            },
+            False,
+            id="file-memory-opt-out",
+        ),
+    ],
+)
+def test_strict_counts_only_active_reranker_consumers(
+    tmp_path: Path,
+    overrides: dict[str, Any],
+    active: bool,
+) -> None:
+    """Embedding or file-listing alone does not activate reranking."""
+    source = _audit_source() | {"reranker": {"provider": "cohere", "model": "test"}} | overrides
+    source["ai_policy"]["purposes"] = {"memory": "any", "embedding": "any", "rerank": []}
+    report = _strict_report(_write_config(tmp_path, source), exit_code=int(active))
+    rows = [row["verdict"] for row in report["entries"] if row["site"] == "reranker"]
+    assert rows == (["BLOCK"] if active else [])
+
+
+@pytest.mark.parametrize(
+    ("rooms", "learning", "warns"),
+    [
+        (["lobby"], {"enabled": True}, True),
+        (["lobby", "!opaque:example.org"], {"enabled": True}, False),
+        (["#lobby:example.org"], {"enabled": True}, False),
+        (["lobby"], {"enabled": True, "model": "default"}, False),
+        (["lobby"], {"enabled": False}, False),
+    ],
+)
+def test_audit_warns_about_opaque_room_overrides_for_inherited_skill_reviews(
+    rooms: list[str],
+    learning: dict[str, object],
+    warns: bool,
+) -> None:
+    """An offline audit cannot match an opaque runtime room ID to a managed room name."""
+    source = _audit_source() | {"room_models": {"!opaque:example.org": "cloud"}}
+    source["agents"]["mind"].update(rooms=rooms, skill_learning=learning)
+    report = audit_ai_policy(Config.model_validate(source))
+    warnings = [(level, message) for level, message in report["findings"] if "opaque room IDs" in message]
+    if warns:
+        assert len(warnings) == 1
+        [(level, message)] = warnings
+        assert level == "warning"
+        assert message.startswith("agents.mind.skill_learning:")
+    else:
+        assert warnings == []
 
 
 @pytest.mark.parametrize("primary_blocked", [False, True])
@@ -965,3 +1034,45 @@ def test_strict_only_counts_judgments_used_by_persisted_active_triage(
     assert [(e["site"], e["purpose"], e["provider"]) for e in blocked] == [
         ("reactive_triggers.watch.triage", "judgment", "typesafe"),
     ]
+
+
+def test_offline_audit_warns_about_dotenv_path_and_accepts_explicit_state_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The audit does not read .env but can inspect state at a config-relative CLI override."""
+    monkeypatch.delenv("MINDROOM_CONTROL_STATE_PATH", raising=False)
+    monkeypatch.delenv("MINDROOM_STORAGE_PATH", raising=False)
+    (tmp_path / ".env").write_text("MINDROOM_CONTROL_STATE_PATH=custom-state\n", encoding="utf-8")
+    state_path = tmp_path / "custom-state"
+    paths = replace(test_runtime_paths(tmp_path), control_state_root=state_path)
+    room = "!test:example.org"
+    ReactiveTriggerStore(paths).create_trigger(
+        ReactiveTriggerRecord(
+            trigger_id="watch",
+            owner_user_id="@test:example.org",
+            created_at=1,
+            updated_at=1,
+            source=RoomMessageSourceSpec(room_id=room),
+            target=TriggerTargetSpec(agent="mind", room_id=room, prompt="Check the watch"),
+            triage=TriageSpec(instructions="Check the condition", judgment="cheap"),
+        ),
+    )
+    source = _audit_source() | {"judgments": {"cheap": {"provider": "typesafe", "tags": ["local"]}}}
+    path = _write_config(tmp_path, source)
+    runner = CliRunner()
+    args = ["config", "ai-policy", "-p", str(path), "--json"]
+
+    implicit = runner.invoke(app, args)
+    explicit = runner.invoke(app, [*args, "--control-state-path", "custom-state"])
+
+    assert implicit.exit_code == explicit.exit_code == 0
+    implicit_report, explicit_report = (json.loads(result.stdout) for result in (implicit, explicit))
+    finding = next(
+        message for level, message in implicit_report["findings"] if level == "warning" and ".env" in message
+    )
+    assert "--control-state-path" in finding
+    assert not any(".env" in message for _, message in explicit_report["findings"])
+    site = "reactive_triggers.watch.triage"
+    assert site not in _primary_by_site(implicit_report)
+    assert _primary_by_site(explicit_report)[site]["verdict"] == "ALLOW"

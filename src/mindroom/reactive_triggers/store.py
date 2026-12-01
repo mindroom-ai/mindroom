@@ -194,7 +194,7 @@ class ReactiveTriggerStore:
         if control_root is None:
             msg = "Reactive trigger store requires primary control state"
             raise ReactiveTriggerStoreError(msg)
-        self._db_path = control_root / _DB_FILENAME
+        self._db_path = reactive_trigger_db_path(control_root)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize_database()
 
@@ -1445,9 +1445,14 @@ class ReactiveTriggerStore:
             yield conn
 
 
+def reactive_trigger_db_path(control_state_root: Path) -> Path:
+    """Return the reactive trigger database path without opening it."""
+    return control_state_root / _DB_FILENAME
+
+
 def active_triage_judgments(control_state_root: Path) -> dict[str, str | None] | None:
     """Read active triage aliases without creating or migrating a database; None means unreadable."""
-    path = control_state_root / _DB_FILENAME
+    path = reactive_trigger_db_path(control_state_root)
     try:
         if not path.is_file():
             return {}

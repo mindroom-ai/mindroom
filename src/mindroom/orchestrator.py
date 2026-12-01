@@ -1471,7 +1471,10 @@ class _MultiAgentOrchestrator:
                     "updating_config_authorization",
                     platform_administrator_ids=new_config.administrators,
                 )
-                warn_about_config_risks(new_config, self.runtime_paths)
+                try:
+                    warn_about_config_risks(new_config, self.runtime_paths)
+                except Exception:
+                    logger.warning("config_risk_warning_failed", exc_info=True)
                 self._computer_runtime.unbind()
                 catalog_restarts, deferred_catalog_servers = catalog_refresh_restarts(
                     plan,

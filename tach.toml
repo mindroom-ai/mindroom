@@ -3263,10 +3263,12 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.provider_setup"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.api.config_lifecycle",
     "mindroom.api.credentials",
     "mindroom.providers.credentials",
     "mindroom.providers.key_checks",
+    "mindroom.providers.names",
     "mindroom.logging_config",
 ]
 
@@ -7921,6 +7923,7 @@ depends_on = [
     "mindroom.path_confinement",
     "mindroom.providers.names",
     "mindroom.providers.credentials",
+    "mindroom.reactive_triggers.store",
     "mindroom.tool_system.worker_routing",
     "mindroom.workers.backend_kinds",
     "mindroom.logging_config",

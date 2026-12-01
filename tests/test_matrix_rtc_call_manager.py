@@ -4076,16 +4076,20 @@ async def test_call_transcript_memory_is_charged_to_the_callers_call(
 
 
 @pytest.mark.asyncio
-async def test_call_ended_by_shutdown_posts_nothing(
+async def test_mem0_call_ended_by_shutdown_only_flushes_local_transcript(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """A call that ends because MindRoom shuts down posts no transcript."""
+    """Shutdown saves the transcript locally without starting memory extraction or posting to the origin."""
     post, _ = _patch_call_writeback(monkeypatch)
+    add_memory = AsyncMock()
+    monkeypatch.setattr("mindroom.matrix_rtc.transcript.add_agent_memory", add_memory)
+    config = _config()
+    config.agents["helper"].memory_backend = "mem0"
     client = _client()
     client.room_get_state.return_value = _state_response(_remote_member_event(), _agent_call_state_event())
     bridge = FakeBridge()
-    manager = _manager(client, bridge, tmp_path, tool_support=_origin_tool_support())
+    manager = _manager(client, bridge, tmp_path, config=config, tool_support=_origin_tool_support())
     await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
     _record_two_minute_exchange(bridge)
 
@@ -4094,6 +4098,11 @@ async def test_call_ended_by_shutdown_posts_nothing(
 
     assert bridge.closed is True
     post.assert_not_awaited()
+    add_memory.assert_not_called()
+    [transcript] = (test_runtime_paths(tmp_path).storage_root / "calls" / "helper").glob("*.md")
+    text = transcript.read_text(encoding="utf-8")
+    assert "Book the train\n" in text
+    assert text.endswith("Booked\n")
 
 
 @pytest.mark.asyncio

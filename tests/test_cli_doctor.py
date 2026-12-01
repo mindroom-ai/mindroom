@@ -21,7 +21,6 @@ from mindroom.cli.doctor import (
     _check_memory_llm,
     _check_pairing,
     _check_providers,
-    _check_single_provider,
     _classify_vertexai_claude_error,
     _endpoint_settings,
     _endpoint_variables,
@@ -1094,7 +1093,7 @@ def test_doctor_keeps_the_shared_key_from_an_endpoint_that_gets_the_model_s_clie
         router=RouterConfig(model="default"),
     )
 
-    assert _check_single_provider("openai", config, runtime_paths) == (1, 0, 0)
+    assert _check_providers(config, runtime_paths) == (1, 0, 0)
     assert sent == [("https://api.openai.com/v1/models", {"Authorization": "Bearer shared"})]
 
 

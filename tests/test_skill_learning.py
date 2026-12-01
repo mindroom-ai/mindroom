@@ -1811,6 +1811,29 @@ async def test_post_reply_review_uses_reloaded_models_and_learning_setting(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_review_replays_on_the_live_model_when_the_captured_alias_was_removed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With policy off, an in-flight reply can finish after its model alias was renamed."""
+    config, paths = _learning_agent_with_a_skill(tmp_path)
+    primary = _model()
+    capture = SkillReviewCapture()
+    await _answer(config, primary, capture, _agent_tools(config, paths, []))
+    assert capture.latest is not None
+
+    reloaded = config.model_copy(deep=True)
+    reloaded.models["renamed"] = reloaded.models.pop("default")
+    reloaded.agents["mind"].model = "renamed"
+    replay = _model()
+    install_model_providers(monkeypatch, {"renamed": replay})
+    await _review(reloaded, paths, captured=capture.latest)
+
+    assert len(primary.requests) == len(replay.requests) == 1
+    assert "<conversation>" in replay.requests[0][-1]
+
+
+@pytest.mark.asyncio
 async def test_forked_review_reuses_prefix_when_skill_manage_is_portable_deferred(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

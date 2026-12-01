@@ -1,6 +1,7 @@
 """Tests for the first-run AI provider setup API."""
 
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -10,9 +11,10 @@ from fastapi.testclient import TestClient
 from mindroom import constants
 from mindroom.api import main, provider_setup
 from mindroom.api.main import app, initialize_api_app
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.credentials.manager import CredentialsManager, get_runtime_credentials_manager
-from tests.api.conftest import publish_api_config
+from tests.api.conftest import api_snapshot, publish_api_config
 
 _OPENROUTER_KEY = "sk-or-v1-secret-test-key"
 
@@ -64,6 +66,21 @@ def _mock_provider(
 
 def test_status_reports_provider_used_by_agents_without_key(client: TestClient) -> None:
     """The router and the Mind agent share the OpenRouter default model, which has no key yet."""
+    response = client.get("/api/provider-setup/status")
+
+    assert response.status_code == 200
+    assert response.json() == {"missing": [{"provider": "openrouter", "models": ["default"]}]}
+
+
+@pytest.mark.parametrize("agent_model", ["default", "sonnet"])
+def test_status_filters_models_by_their_entity_purposes(client: TestClient, agent_model: str) -> None:
+    """A model permitted for routing counts only if the router actually uses it."""
+    config = _hosted_config()
+    config.agents["mind"].model = agent_model
+    config.models["default"].tags = config.models["sonnet"].tags = ["route"]
+    config.ai_policy = AIPolicyConfig(default=[], purposes={"routing": ["route"]})
+    publish_api_config(app, config)
+
     response = client.get("/api/provider-setup/status")
 
     assert response.status_code == 200
@@ -169,11 +186,18 @@ def test_status_ignores_unused_and_keyless_models(client: TestClient) -> None:
     assert client.get("/api/provider-setup/status").json() == {"missing": []}
 
 
+@pytest.mark.parametrize("policy_enabled", [False, True])
 def test_connect_verifies_key_and_saves_canonical_service(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
+    policy_enabled: bool,
 ) -> None:
     """A key the provider accepts is saved under ``openrouter`` as a UI credential."""
+    if policy_enabled:
+        config = _hosted_config()
+        config.models["default"].tags = ["route"]
+        config.ai_policy = AIPolicyConfig(default=[], purposes={"routing": ["route"]})
+        publish_api_config(app, config)
     requests: list[httpx.Request] = []
 
     def openrouter(request: httpx.Request) -> httpx.Response:
@@ -195,6 +219,47 @@ def test_connect_verifies_key_and_saves_canonical_service(
     ]
     assert requests[0].headers["Authorization"] == f"Bearer {_OPENROUTER_KEY}"
     assert _credentials(client).load_credentials("openrouter") == {"api_key": _OPENROUTER_KEY, "_source": "ui"}
+
+
+@pytest.mark.parametrize("blocked_by", ["policy", "host", "base_url", "client_params", "runtime_endpoint"])
+def test_connect_refuses_without_an_allowed_default_endpoint(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    blocked_by: str,
+) -> None:
+    """The public key verifier is never contacted for blocked models or redirected allowed models."""
+    config = _hosted_config()
+    provider = "openai" if blocked_by == "runtime_endpoint" else "openrouter"
+    model = config.models["default"]
+    model.provider = provider
+    model.tags = ["cloud"]
+    config.ai_policy = AIPolicyConfig(default=[], purposes={"chat": ["cloud"]} if blocked_by != "policy" else {})
+    endpoint = "https://private.example/v1"
+    if blocked_by == "host":
+        model.host = endpoint
+    elif blocked_by == "base_url":
+        model.extra_kwargs = {"base_url": endpoint}
+    elif blocked_by == "client_params":
+        model.extra_kwargs = {"client_params": {"base_url": endpoint}}
+    elif blocked_by == "runtime_endpoint":
+        snapshot = api_snapshot(app)
+        paths = snapshot.runtime_paths
+        snapshot.runtime_paths = replace(paths, env_file_values={**paths.env_file_values, "OPENAI_BASE_URL": endpoint})
+    publish_api_config(app, config)
+    requests: list[httpx.Request] = []
+
+    def verify(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200)
+
+    _mock_provider(monkeypatch, verify)
+
+    response = client.post("/api/provider-setup/connect", json={"provider": provider, "api_key": _OPENROUTER_KEY})
+
+    assert response.status_code == 403
+    assert "default endpoint" in response.json()["detail"]
+    assert requests == []
+    assert _credentials(client).load_credentials(provider) is None
 
 
 def test_connect_anthropic_uses_models_endpoint_and_reports_remaining_openrouter_models(

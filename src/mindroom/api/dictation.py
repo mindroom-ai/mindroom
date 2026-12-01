@@ -27,7 +27,7 @@ from mindroom.helper_usage import record_system_usage
 from mindroom.logging_config import get_logger
 from mindroom.plugin_http import require_client_user
 from mindroom.requester_identity import is_access_checked_requester_id, resolve_human_requester_alias
-from mindroom.voice.handler import _resolve_stt_connection_or_raise, transcribe_speech
+from mindroom.voice.handler import resolve_stt_connection, transcribe_speech
 from mindroom.voice.wav import WavError, wav_seconds
 
 if TYPE_CHECKING:
@@ -241,7 +241,7 @@ def _dictation_availability(request: Request) -> tuple[ApiSnapshot, Config, bool
     if config is None or not config.voice.dictation_enabled:
         raise _DictationRefusedError(code="not-found", message=_DICTATION_OFF)
     try:
-        connection = _resolve_stt_connection_or_raise(config, snapshot.runtime_paths)
+        connection = resolve_stt_connection(config, snapshot.runtime_paths)
     except AIPolicyError:
         return snapshot, config, False
     if connection is None:

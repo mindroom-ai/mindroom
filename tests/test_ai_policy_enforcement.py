@@ -20,6 +20,7 @@ import mindroom.providers.claude_code.builder as claude_builder
 import mindroom.providers.github_copilot.builder as copilot_builder
 from mindroom.ai_policy import AIPolicyError
 from mindroom.avatar_generation import _generate_missing_avatars
+from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.budgets.monitor import budget_model
 from mindroom.call_transcripts.transcriber import SpeechTranscriber
 from mindroom.cli.doctor import _check_memory_config, _check_providers
@@ -415,7 +416,8 @@ async def test_stt_and_call_transcripts_refuse_before_credentials_or_audio(
     )
     lookup = Mock(wraps=credential_keys.get_api_key_for_service)
     monkeypatch.setattr(credential_keys, "get_api_key_for_service", lookup)
-    assert voice_handler.resolve_stt_connection(config, runtime_paths) is None
+    with pytest.raises(AIPolicyError):
+        voice_handler.resolve_stt_connection(config, runtime_paths)
     with pytest.raises(AIPolicyError, match=r"voice\.stt.*speech"):
         await voice_handler.transcribe_speech(b"audio", config, runtime_paths)
     transcriber = SpeechTranscriber(lambda: config, runtime_paths)
@@ -588,6 +590,40 @@ async def test_voice_policy_notice_skips_unaddressed_and_contact_room_ingress(
     bot.client.room_send.assert_not_awaited()
     journal = bot.orchestrator.event_journal_store()
     assert await journal.room_event_owner(room.room_id, addressed.event_id, "voice_policy_blocked") is None
+
+
+@pytest.mark.asyncio
+async def test_voice_message_waiting_for_approval_in_contact_room_gets_an_hourglass(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With policy off, the voice readiness task can still send its fixed waiting reaction to a contact."""
+    config, paths = _setup_contacts(tmp_path)
+    _contact(paths, _record(requester=DAVE_PERSON))
+    bot = _bot(config, paths)
+    assert bot.client is not None
+    bot_id = bot.client.user_id
+    room = nio.MatrixRoom(CONTACT_ROOM, bot_id)
+    room.add_member(DAVE, DAVE, None)
+    room.add_member(bot_id, bot_id, None)
+    event = _voice_event(room, sender=DAVE, mention=bot_id)
+    monkeypatch.setattr(bot._response_runner.lifecycle_coordinator, "approval_holds", lambda *_: True)
+    monkeypatch.setattr(
+        voice_handler,
+        "_download_audio",
+        AsyncMock(return_value=Audio(content=b"audio", mime_type="audio/ogg")),
+    )
+
+    assert await bot._turn_ingress.handle_media_event(room, event) is TurnDispatchOutcome.DEFERRED
+    await bot._coalescing_gate.drain_all()
+    assert await wait_for_background_tasks(10, owner=bot._turn_ingress.deps.runtime)
+
+    [reaction] = [
+        call.kwargs["content"]
+        for call in bot.client.room_send.await_args_list
+        if call.kwargs.get("message_type") == "m.reaction"
+    ]
+    assert reaction["m.relates_to"] == {"rel_type": "m.annotation", "event_id": event.event_id, "key": "⏳"}
 
 
 @pytest.mark.parametrize("blocked", ["realtime", "live", "stt", "tts"])

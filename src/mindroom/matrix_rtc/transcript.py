@@ -247,8 +247,8 @@ class CallTranscript:
         del self._pending[: len(lines)]
         self._header_written = True
 
-    async def finalize(self, *, config: Config, runtime_paths: RuntimePaths) -> None:
-        """Flush remaining turns and store a memory reference for the call."""
+    async def finalize(self, *, config: Config, runtime_paths: RuntimePaths, store_memory: bool = True) -> None:
+        """Flush remaining turns and optionally store a memory reference for the call."""
         duration_minutes = max(1, round(self.elapsed_seconds() / 60))
         self._end_open_line()
         try:
@@ -261,7 +261,7 @@ class CallTranscript:
                 error=str(error),
             )
             return
-        if not self._spoken:
+        if not store_memory or not self._spoken:
             return
         memory_backend = agent_memory_backend(config, self.agent_name)
         if memory_backend == "none":

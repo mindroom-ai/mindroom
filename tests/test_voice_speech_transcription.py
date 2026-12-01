@@ -96,7 +96,8 @@ async def test_transcribe_speech_has_no_usage_when_the_provider_reports_none(
 
     transcript = await voice_handler.transcribe_speech(b"audio", _config(), test_runtime_paths(tmp_path))
 
-    assert transcript == voice_handler.SpeechTranscript(text="hello", usage=None)
+    assert transcript is not None
+    assert (transcript.text, transcript.usage) == ("hello", None)
 
 
 @pytest.mark.asyncio
@@ -280,7 +281,8 @@ async def test_transcribe_speech_reuses_http_client_without_closing_it(
         )
         assert not pooled.is_closed
 
-    assert transcript == voice_handler.SpeechTranscript(text="pooled", usage=None)
+    assert transcript is not None
+    assert (transcript.text, transcript.usage) == ("pooled", None)
     assert len(requests) == 1
     assert requests[0].extensions["timeout"] == {"connect": 5.0, "read": 25.0, "write": 10.0, "pool": 5.0}
 

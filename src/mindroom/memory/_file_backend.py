@@ -733,9 +733,6 @@ _RECALL_TOKEN_BUDGET = 800
 _RECALL_SELECTION = Selection(limit=5, token_budget=_RECALL_TOKEN_BUDGET, hybrid_score_gap=0.05)
 #: Seconds the per-turn recall waits for its reranker before keeping the hybrid selection.
 _RECALL_RERANK_DEADLINE_SECONDS = 2.0
-#: Reranker providers that passed the recall benchmark: with ``memory.search.rerank`` unset, memory search reranks
-#: with them and with no other.
-_RERANK_BY_DEFAULT_PROVIDERS = frozenset({"openai_decisions", "typesafe"})
 
 
 def _add_within_recall_budget(selected: Sequence[MemoryResult], extra: Sequence[MemoryResult]) -> list[MemoryResult]:
@@ -832,8 +829,7 @@ class FileMemoryBackend:
         semantic hits left. Keyword matches, a fallback's included, rank as
         in any search.
 
-        With ``memory.search.rerank`` (unset: on for the providers in
-        ``_RERANK_BY_DEFAULT_PROVIDERS``) and a configured reranker, semantic
+        With reranking enabled and a configured reranker, semantic
         hits are reranked from a wider search; recall then keeps those at or
         above the reranker's threshold, and keeps the hybrid selection if
         reranking fails or takes over two seconds.
@@ -851,12 +847,11 @@ class FileMemoryBackend:
         search_config = memory_search(config, agent_name)
         # Semantic matches are read-only locators, so an editable search matches by keyword.
         semantic_search = search_config.mode == "semantic" and not editable
-        reranks = (
-            search_config.rerank
-            if search_config.rerank is not None
-            else config.reranker is not None and config.reranker.provider in _RERANK_BY_DEFAULT_PROVIDERS
+        reranker = (
+            configured_reranker(config, self.runtime_paths)
+            if not editable and config.reranker is not None and search_config.uses_reranker(config.reranker.provider)
+            else None
         )
-        reranker = configured_reranker(config, self.runtime_paths) if semantic_search and reranks else None
         # Recall chooses from a fixed 20; a reranked tool search reorders at least 20 and still returns its whole limit.
         candidate_limit = limit
         if recall:
