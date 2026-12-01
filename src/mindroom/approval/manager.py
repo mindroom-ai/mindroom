@@ -16,6 +16,7 @@ from weakref import WeakValueDictionary
 from yaml import YAMLError
 
 from mindroom.approval.events import card_approvable
+from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.contacts.parties import party_name, resolve_target
 from mindroom.entity_resolution import owner_matrix_id
@@ -256,8 +257,9 @@ class ApprovalManager:
     config_getter: Callable[[], Config] | None = None
     _resolving_card_event_ids: set[str] = field(default_factory=set, init=False, repr=False)
     _live_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
+    _closed: bool = field(default=False, init=False, repr=False)
     _deadline_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
-    _deadline_wakeup: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
+    _stop_decided_cards: Callable[[], None] | None = field(default=None, init=False, repr=False)
     # Shared by every worker this manager builds, so the deadline sweep and another pass never send one delivery at once.
     _delivery_locks: WeakValueDictionary[str, asyncio.Lock] = field(
         default_factory=WeakValueDictionary,
@@ -712,7 +714,7 @@ class ApprovalManager:
                     delivery_id=delivery_id,
                     exc_info=True,
                 )
-        self._ensure_deadline_sweep()
+        self.ensure_deadline_sweep()
 
     async def _worker(self, delivery_id: str | None = None) -> MatrixDeliveryWorker:
         """Return the worker pinned to the client of one card's sender; without a card, one that only walks the outbox."""
@@ -780,7 +782,8 @@ class ApprovalManager:
         if card.decided:
             if before_consume is not None:
                 await before_consume()
-            self._ensure_deadline_sweep()
+            await self._flush_card_delivery(card.delivery_id, card_event_id, room_id=room_id)
+            self.ensure_deadline_sweep()
             return ApprovalActionResult(consumed=True, card_event_id=card_event_id)
         if (
             not self._sender_ready(card)
@@ -868,7 +871,7 @@ class ApprovalManager:
         for decision in decisions:
             if decision.delivery_id is not None:
                 await self._flush_card_delivery(decision.delivery_id, decision.card_event_id, room_id=card.room_id)
-        self._ensure_deadline_sweep()
+        self.ensure_deadline_sweep()
         return ApprovalActionResult(
             consumed=True,
             thread_id=card.thread_id,
@@ -909,7 +912,7 @@ class ApprovalManager:
             return ApprovalActionResult(consumed=True)
         await self._flush_card_delivery(revocation.original_delivery_id, card_event_id, room_id=room_id)
         await self._maintain_automatic_approvals(grant_id=grant_id)
-        self._ensure_deadline_sweep()
+        self.ensure_deadline_sweep()
         return ApprovalActionResult(
             consumed=True,
             card_event_id=card_event_id,
@@ -1163,52 +1166,48 @@ class ApprovalManager:
                 failed.add((delivery_id, DeliveryStage.FINAL))
         return failed
 
-    async def _still_unacknowledged(self, deliveries: set[tuple[str, DeliveryStage]]) -> set[tuple[str, DeliveryStage]]:
-        """Return the reported delivery failures that still have unacknowledged outbox rows."""
+    async def _owed_deliveries(self) -> set[tuple[str, DeliveryStage]]:
+        """Read the durable delivery debt left after the sweep."""
         assert self.cards is not None
-        remaining: set[tuple[str, DeliveryStage]] = set()
+        owed: set[tuple[str, DeliveryStage]] = set()
         cursor: tuple[int, str, str] | None = None
-        while len(remaining) < len(deliveries):
-            batch = await self.cards.unacknowledged_matrix_deliveries(event_type=_EVENT_TYPE, after=cursor)
-            if not batch:
-                break
-            remaining.update(deliveries.intersection((row.delivery_id, row.stage) for row in batch))
+        while batch := await self.cards.unacknowledged_matrix_deliveries(event_type=_EVENT_TYPE, after=cursor):
+            owed.update((row.delivery_id, row.stage) for row in batch)
             cursor = (batch[-1].created_at_ns, batch[-1].delivery_id, batch[-1].stage.value)
-        return remaining
+        return owed
 
     async def recover_cards_on_startup(self) -> _ApprovalStartupSweep:
         """Run generic delivery recovery, deadline decisions, and domain retirement."""
         if self.cards is None:
             return _ApprovalStartupSweep(discarded=0, failed=1)
-        outcome = await (await self._worker()).recover(self._worker)
-        transport_failures = set(outcome.failed_deliveries)
-        failed = outcome.failed - len(transport_failures)
+        await (await self._worker()).recover(self._worker)
         # Grant revocations can remain due even when their outbox rows are retired.
-        grant_failures = await self._maintain_automatic_approvals()
+        owed = await self._maintain_automatic_approvals()
         scanned = 0
         retired = 0
+        unsettled_cards: set[str] = set()
         for room_id in await self.cards.approvals.pending_approval_room_ids():
             async for card in self._pending_cards(self.cards, room_id):
                 scanned += 1
                 settled = await self._settle_startup_card(card)
-                matching_failures = {delivery for delivery in transport_failures if delivery[0] == card.delivery_id}
                 if settled is True:
-                    transport_failures -= matching_failures
                     retired += 1
                 elif settled is False:
-                    transport_failures -= matching_failures
-                    failed += max(1, len(matching_failures))
-        # A live flush may have retired a busy delivery before the pending-card scan saw it.
-        if transport_failures:
-            transport_failures = await self._still_unacknowledged(transport_failures)
-        self._ensure_deadline_sweep()
+                    unsettled_cards.add(card.delivery_id)
+        owed |= await self._owed_deliveries()
+        owed_ids = {delivery_id for delivery_id, _stage in owed}
         return _ApprovalStartupSweep(
             discarded=retired,
-            failed=failed + len(transport_failures | grant_failures),
+            failed=len(owed) + len(unsettled_cards - owed_ids),
             scanned=scanned,
         )
 
-    def _ensure_deadline_sweep(self) -> None:
+    def ensure_deadline_sweep(self) -> None:
+        """Start periodic recovery and follow decisions until shutdown, without waking a running sweep."""
+        if self._closed or self.cards is None:
+            return
+        if self._stop_decided_cards is None:
+            self._stop_decided_cards = self.cards.approvals.signals.follow_decided_cards(self._card_decided)
         if self._deadline_task is None or self._deadline_task.done():
             # A turn's approval request can start the never-ending sweep, which must not keep that turn's Agent.
             self._deadline_task = asyncio.create_task(
@@ -1216,24 +1215,14 @@ class ApprovalManager:
                 name="approval_deadline_sweep",
                 context=Context(),
             )
-        self._deadline_wakeup.set()
 
     async def _run_deadline_sweep(self) -> None:
-        # While the sweep runs, a decision written outside the manager, such as a job's end or a departure, reaches
-        # Matrix as it commits instead of at the next sweep; one the manager writes itself is sent once all the same.
-        assert self.cards is not None, "only a manager with a card store sweeps deadlines"
-        stop_following = self.cards.approvals.signals.follow_decided_cards(self._card_decided)
-        try:
-            while True:
-                self._deadline_wakeup.clear()
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(self._deadline_wakeup.wait(), timeout=_DEADLINE_SWEEP_SECONDS)
-                try:
-                    await self.recover_cards_on_startup()
-                except Exception:
-                    logger.warning("approval_deadline_sweep_failed", exc_info=True)
-        finally:
-            stop_following()
+        while True:
+            await asyncio.sleep(_DEADLINE_SWEEP_SECONDS)
+            try:
+                await self.recover_cards_on_startup()
+            except Exception:
+                logger.warning("approval_deadline_sweep_failed", exc_info=True)
 
     def _card_decided(self, card: DecidedCard) -> None:
         """Send the terminal edit of a card whose call was just decided."""
@@ -1247,16 +1236,21 @@ class ApprovalManager:
 
     async def shutdown(self) -> None:
         """Stop the domain deadline scanner and decided-card sends; durable delivery debt remains in the outbox."""
-        if self.recovery is not None:
-            await self.recovery.close()
+        self._closed = True
+        stop_decided_cards, self._stop_decided_cards = self._stop_decided_cards, None
+        if stop_decided_cards is not None:
+            stop_decided_cards()
         task = self._deadline_task
         self._deadline_task = None
         if task is not None:
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
         flushes = tuple(self._decided_flushes)
         for flush in flushes:
             flush.cancel()
+        if self.recovery is not None:
+            await self.recovery.close()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
         await asyncio.gather(*flushes, return_exceptions=True)
 
     def _has_live_work(self) -> bool:
@@ -1381,5 +1375,7 @@ async def shutdown_approval_manager() -> None:
     global _MANAGER
     manager = _MANAGER
     if manager is not None:
-        await manager.shutdown()
-        _MANAGER = None
+        try:
+            await run_coroutine_until_complete(manager.shutdown())
+        finally:
+            _MANAGER = None

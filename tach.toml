@@ -1549,6 +1549,7 @@ depends_on = ["mindroom.tool_system.worker_routing"]
 path = "mindroom.approval.manager"
 depends_on = [
     "mindroom.approval.events",
+    "mindroom.background_tasks",
     "mindroom.entity_resolution",
     "mindroom.constants",
     "mindroom.contacts.parties",
