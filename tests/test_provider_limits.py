@@ -575,6 +575,8 @@ async def test_codex_openrouter_and_payg_probes_and_gateway_guard(
         ("https://openrouter.ai:4\t43/api/v1", False),
         ("https://www.openrouter.ai/api/v1", False),
         ("https://OpenRouter.ai:443/api/v1", True),
+        ("https://openrouter.ai/api/v1#label", True),
+        ("https://openrouter.ai/api/v1?option=value", True),
     ],
 )
 async def test_openrouter_limits_only_probe_the_default_authority(
@@ -600,6 +602,55 @@ async def test_openrouter_limits_only_probe_the_default_authority(
     )
 
     assert requests == ([provider_probes.OPENROUTER_KEY_URL] if should_probe else [])
+
+
+@pytest.mark.parametrize(
+    ("headers", "authored", "expected"),
+    [
+        ("Authorization: Bearer env-token", {}, "Bearer env-token"),
+        ("Authorization: Bearer env-token", {"default_headers": {"authorization": "Bearer default"}}, "Bearer default"),
+        (
+            "Authorization: Bearer env-token",
+            {
+                "default_headers": {"authorization": "Bearer default"},
+                "request_params": {"extra_headers": {"Authorization": "Bearer request"}},
+            },
+            "Bearer request",
+        ),
+        ("Authorization: ${UNREADABLE}", {}, None),
+        ("${UNREADABLE}", {}, None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_openai_on_openrouter_probes_with_effective_header_auth(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    headers: str,
+    authored: dict[str, object],
+    expected: str | None,
+) -> None:
+    """Use the key the model actually sends; unreadable headers must never fall through to the shared key."""
+    sent: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == provider_probes.OPENROUTER_KEY_URL
+        sent.append(request.headers["Authorization"])
+        return httpx.Response(200, json={"data": {"limit": None}})
+
+    _mock_httpx(monkeypatch, handle)
+    monkeypatch.setattr(provider_limits, "collect_admin_daily_usage_with_entities", lambda **_kw: _empty_daily_usage())
+    paths = resolve_primary_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "storage",
+        process_env={"OPENAI_API_KEY": "never-send", "OPENAI_CUSTOM_HEADERS": headers},
+    )
+    model = ModelConfig(
+        provider="openai",
+        id="test",
+        extra_kwargs={"base_url": "https://openrouter.ai/api/v1", **authored},
+    )
+    await get_provider_usage_snapshot(config=Config(models={"default": model}), runtime_paths=paths, now=FIXED_NOW)
+    assert sent == ([expected] if expected else [])
 
 
 @pytest.mark.parametrize("client_params", [{"profile": "company"}, {"base_url": None}])

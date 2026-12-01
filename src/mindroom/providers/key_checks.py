@@ -1,6 +1,6 @@
-"""Resolve model endpoints and match them against provider API key probes.
+"""Resolve model endpoints and bind them to provider API key probes.
 
-Each is one cheap, non-billable authenticated read the provider rejects for a key that is not valid.
+Each probe is a cheap, non-billable authenticated read that the provider rejects for an invalid key.
 """
 
 from __future__ import annotations
@@ -29,21 +29,11 @@ __all__ = [
     "PROVIDER_KEY_CHECKS",
     "ProviderKeyCheck",
     "authored_model_endpoint",
-    "effective_model_endpoint",
     "model_uses_probe_endpoint",
     "model_uses_probe_origin",
     "provider_endpoint_variables",
 ]
 
-_DEFAULT_PROBE_BASE_URLS: dict[str, str] = {
-    "anthropic": ANTHROPIC_BASE_URL_DEFAULT,
-    "openai": OPENAI_BASE_URL_DEFAULT,
-    "google": "https://generativelanguage.googleapis.com",
-    "openrouter": OPENROUTER_BASE_URL_DEFAULT,
-    "deepseek": DEEPSEEK_BASE_URL_DEFAULT,
-    "cerebras": CEREBRAS_HOST_DEFAULT,
-    "groq": GROQ_HOST_DEFAULT,
-}
 _RUNTIME_ENDPOINT_VARIABLES: dict[str, str] = {
     "anthropic": "ANTHROPIC_BASE_URL",
     "openai": "OPENAI_BASE_URL",
@@ -51,46 +41,69 @@ _RUNTIME_ENDPOINT_VARIABLES: dict[str, str] = {
     "groq": "GROQ_BASE_URL",
     "cerebras": "CEREBRAS_BASE_URL",
 }
+_GEMINI_REQUEST_LAYERS = ("generative_model_kwargs", "generation_config")  # Higher precedence first.
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ProviderKeyCheck:
     """One provider's key check: where it is sent and the header that carries the key after ``header_prefix``."""
 
-    url: str
+    base_url: str
+    path: str
     header_name: str
     header_prefix: str = ""
     extra_headers: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def url(self) -> str:
+        """Return the full URL of the probe."""
+        return f"{self.base_url}{self.path}"
 
     def request(self, api_key: str) -> tuple[str, dict[str, str]]:
         """Return the URL and headers that send ``api_key`` to the check's URL."""
         return self.url, {self.header_name: f"{self.header_prefix}{api_key}", **dict(self.extra_headers)}
 
 
-def _bearer(url: str) -> ProviderKeyCheck:
-    return ProviderKeyCheck(url=url, header_name="Authorization", header_prefix="Bearer ")
+def _bearer(base_url: str, path: str) -> ProviderKeyCheck:
+    return ProviderKeyCheck(base_url=base_url, path=path, header_name="Authorization", header_prefix="Bearer ")
 
 
 # By route, as ``provider_route`` names it. No ``zai`` entry: Z.ai's paas/v4 API exposes no read a key check could
 # use, so a probe would misreport valid keys as broken.
 PROVIDER_KEY_CHECKS: dict[str, ProviderKeyCheck] = {
     "anthropic": ProviderKeyCheck(
-        url=f"{_DEFAULT_PROBE_BASE_URLS['anthropic']}/v1/models",
+        base_url=ANTHROPIC_BASE_URL_DEFAULT,
+        path="/v1/models",
         header_name="x-api-key",
         extra_headers=(("anthropic-version", "2023-06-01"),),
     ),
-    "openai": _bearer(f"{_DEFAULT_PROBE_BASE_URLS['openai']}/models"),
+    "openai": _bearer(OPENAI_BASE_URL_DEFAULT, "/models"),
     # The key goes in the header the Gemini SDK uses, so proxy and HTTP logs never record it in the URL.
     "google": ProviderKeyCheck(
-        url=f"{_DEFAULT_PROBE_BASE_URLS['google']}/v1beta/models",
+        base_url="https://generativelanguage.googleapis.com",
+        path="/v1beta/models",
         header_name="x-goog-api-key",
     ),
     # OpenRouter's key endpoint describes the key it is sent, so only a valid key reads it.
-    "openrouter": _bearer(f"{_DEFAULT_PROBE_BASE_URLS['openrouter']}/key"),
-    "deepseek": _bearer(f"{_DEFAULT_PROBE_BASE_URLS['deepseek']}/v1/models"),
-    "cerebras": _bearer(f"{_DEFAULT_PROBE_BASE_URLS['cerebras']}/v1/models"),
-    "groq": _bearer(f"{_DEFAULT_PROBE_BASE_URLS['groq']}/openai/v1/models"),
+    "openrouter": _bearer(OPENROUTER_BASE_URL_DEFAULT, "/key"),
+    "deepseek": _bearer(DEEPSEEK_BASE_URL_DEFAULT, "/v1/models"),
+    "cerebras": _bearer(CEREBRAS_HOST_DEFAULT, "/v1/models"),
+    "groq": _bearer(GROQ_HOST_DEFAULT, "/openai/v1/models"),
 }
+
+
+def _http_base_url(options: object) -> object:
+    if isinstance(options, Mapping):
+        return base_url if (base_url := options.get("base_url")) is not None else options.get("baseUrl")
+    return None
+
+
+def _gemini_request_options(settings: Mapping[str, object]) -> object:
+    # The first HTTP options object replaces the lower-precedence one, even when empty or null.
+    for name in _GEMINI_REQUEST_LAYERS:
+        if isinstance(layer := settings.get(name), Mapping) and ("http_options" in layer or "httpOptions" in layer):
+            return layer.get("http_options", layer.get("httpOptions"))
+    return None
 
 
 def authored_model_endpoint(model: ModelConfig) -> object:
@@ -100,8 +113,8 @@ def authored_model_endpoint(model: ModelConfig) -> object:
     client = raw_client if isinstance(raw_client, Mapping) else {}
     route = provider_route(model.provider)
     if route == "google":
-        options = client.get("http_options")
-        return (options.get("base_url") or options.get("baseUrl")) if isinstance(options, Mapping) else None
+        url = _http_base_url(_gemini_request_options(settings))
+        return url if url is not None else _http_base_url(client.get("http_options"))
     if route == "ollama":
         return client.get("host") or model.host
     if route in {"claude_code", "github_copilot", "synthetic"}:
@@ -115,49 +128,47 @@ def authored_model_endpoint(model: ModelConfig) -> object:
     return client.get("base_url") or settings.get("base_url")
 
 
-def effective_model_endpoint(
-    model: ModelConfig,
-    runtime_paths: RuntimePaths | None = None,
-    *,
-    default_base_url: str | None = None,
-) -> object:
+def _effective_model_endpoint(model: ModelConfig, runtime_paths: RuntimePaths | None, default: str | None) -> object:
     """Resolve the authored endpoint, then its runtime variable, then the probe default."""
     if (authored := authored_model_endpoint(model)) is not None:
         return authored
-    route = provider_route(model.provider)
-    var = _RUNTIME_ENDPOINT_VARIABLES.get(route)
+    var = _RUNTIME_ENDPOINT_VARIABLES.get(provider_route(model.provider))
     if runtime_paths is not None and var and (env_val := runtime_paths.first_env_value((var,))):
         return env_val[0]
-    return default_base_url if default_base_url is not None else _DEFAULT_PROBE_BASE_URLS.get(route)
+    return default
 
 
 def _probe_client_params(model: ModelConfig) -> Mapping[str, object] | None:
     """Fail closed when client options prevent determining which endpoint the model uses."""
-    raw_client = (model.extra_kwargs or {}).get("client_params")
+    settings = model.extra_kwargs or {}
+    raw_client = settings.get("client_params")
     if raw_client is not None and not isinstance(raw_client, Mapping):
         return None
     client = raw_client if raw_client is not None else {}
     route = provider_route(model.provider)
     if route == "anthropic" and ("profile" in client or "config" in client):
         return None
-    if route == "google" and (raw_http := client.get("http_options")) is not None and not isinstance(raw_http, Mapping):
-        return None
+    if route == "google":
+        for layer in (client, *(settings.get(name) for name in _GEMINI_REQUEST_LAYERS)):
+            if layer is None:
+                continue
+            if not isinstance(layer, Mapping) or any(
+                (options := layer.get(key)) is not None and not isinstance(options, Mapping)
+                for key in ("http_options", "httpOptions")
+            ):
+                return None
     return client
 
 
-def _normalized_probe_endpoint(url: object) -> tuple[str, str] | None:
-    if not isinstance(url, str):
-        return None
-    endpoint = url.strip()
-    # Reject query/fragment delimiters and controls the parser could silently discard.
-    if "?" in endpoint or "#" in endpoint or not endpoint.isprintable():
-        return None
-    origin = normalized_origin(endpoint)
-    return (origin, urlsplit(endpoint).path.rstrip("/")) if origin is not None else None
-
-
 def _normalized_probe_origin(url: object) -> str | None:
-    return normalized[0] if (normalized := _normalized_probe_endpoint(url)) is not None else None
+    # Reject controls the parser could silently discard, including inside a port.
+    return normalized_origin(endpoint) if isinstance(url, str) and (endpoint := url.strip()).isprintable() else None
+
+
+def _normalized_probe_endpoint(url: object) -> tuple[str, str] | None:
+    if isinstance(url, str) and "?" not in url and "#" not in url and (origin := _normalized_probe_origin(url)):
+        return origin, urlsplit(url.strip()).path.rstrip("/")
+    return None
 
 
 def model_uses_probe_endpoint(
@@ -170,18 +181,19 @@ def model_uses_probe_endpoint(
     if (client := _probe_client_params(model)) is None:
         return False
     route = provider_route(model.provider)
-    expected_default = default_base_url if default_base_url is not None else _DEFAULT_PROBE_BASE_URLS.get(route)
-    expected = _normalized_probe_endpoint(expected_default)
-    if expected is None:
+    if default_base_url is None and (probe := PROVIDER_KEY_CHECKS.get(route)) is not None:
+        default_base_url = probe.base_url
+    if (expected := _normalized_probe_endpoint(default_base_url)) is None:
         return False
-    endpoint = effective_model_endpoint(model, runtime_paths=runtime_paths, default_base_url=expected_default)
+    client_url = _http_base_url(client.get("http_options")) if route == "google" else None
     return all(
         _normalized_probe_endpoint(url) == expected
         for url in (
-            endpoint,
-            model.host or expected_default,
-            (model.extra_kwargs or {}).get("host") or expected_default,
-            client.get("host") or expected_default,
+            _effective_model_endpoint(model, runtime_paths, default_base_url),
+            client_url if client_url is not None else default_base_url,
+            model.host or default_base_url,
+            (model.extra_kwargs or {}).get("host") or default_base_url,
+            client.get("host") or default_base_url,
         )
     )
 
@@ -193,11 +205,12 @@ def model_uses_probe_origin(
     runtime_paths: RuntimePaths | None = None,
 ) -> bool:
     """Match a probe's origin even when a compatible model uses a different base path."""
-    if _probe_client_params(model) is None:
+    if (target := PROVIDER_KEY_CHECKS.get(target_route)) is None or _probe_client_params(model) is None:
         return False
-    expected = _normalized_probe_origin(_DEFAULT_PROBE_BASE_URLS.get(target_route))
-    endpoint = effective_model_endpoint(model, runtime_paths=runtime_paths)
-    return expected is not None and _normalized_probe_origin(endpoint) == expected
+    source = PROVIDER_KEY_CHECKS.get(provider_route(model.provider))
+    endpoint = _effective_model_endpoint(model, runtime_paths, source.base_url if source else None)
+    target_origin = _normalized_probe_origin(target.base_url)
+    return target_origin is not None and _normalized_probe_origin(endpoint) == target_origin
 
 
 def provider_endpoint_variables(env_key: str, runtime_paths: RuntimePaths) -> list[str]:

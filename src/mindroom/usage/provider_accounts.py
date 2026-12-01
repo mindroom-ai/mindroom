@@ -92,8 +92,11 @@ def _find_header(layers: tuple[object, ...], header_name: str) -> object:
     return _Sentinel.MISSING
 
 
-def _anthropic_env_headers(runtime_paths: RuntimePaths) -> list[tuple[str, str]] | Literal[_Sentinel.UNREADABLE]:
-    raw = runtime_paths.process_env.get("ANTHROPIC_CUSTOM_HEADERS")
+def _process_env_headers(
+    var_name: str,
+    runtime_paths: RuntimePaths,
+) -> list[tuple[str, str]] | Literal[_Sentinel.UNREADABLE]:
+    raw = runtime_paths.process_env.get(var_name)
     if not isinstance(raw, str) or not (stripped := raw.strip()):
         return []
     if ENV_PLACEHOLDER_PATTERN.fullmatch(stripped):
@@ -118,10 +121,10 @@ def _auth_header_token(
         default_headers = (
             extra.get("default_headers") if extra.get("default_headers") is not None else cp.get("default_headers")
         )
-        env_headers: list[tuple[str, str]] | Literal[_Sentinel.UNREADABLE] = _anthropic_env_headers(runtime_paths)
+        env_headers = _process_env_headers("ANTHROPIC_CUSTOM_HEADERS", runtime_paths)
     else:
         default_headers = cp["default_headers"] if "default_headers" in cp else extra.get("default_headers")
-        env_headers = []
+        env_headers = _process_env_headers("OPENAI_CUSTOM_HEADERS", runtime_paths) if cp.get("provider") is None else []
     if env_headers is _Sentinel.UNREADABLE:
         return _Sentinel.UNREADABLE
     layers: tuple[object, ...] = (req_headers, default_headers, env_headers)

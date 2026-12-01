@@ -38,7 +38,8 @@ from mindroom.credentials.sync import get_api_key_for_provider, get_embedder_api
 from mindroom.llm.errors import ProviderError, ProviderUnavailable
 from mindroom.providers import credentials as provider_credentials
 from mindroom.providers.anthropic import messages as claude_messages
-from mindroom.providers.key_checks import PROVIDER_KEY_CHECKS, model_uses_probe_endpoint
+from mindroom.providers.key_checks import _RUNTIME_ENDPOINT_VARIABLES, PROVIDER_KEY_CHECKS, model_uses_probe_endpoint
+from mindroom.providers.openai.build import ENDPOINT_VARIABLES
 from tests.providers.anthropic_family_support import ROUTE_CONFIGS, provider_for
 from tests.providers.golden_support import Wire
 
@@ -1134,6 +1135,82 @@ def test_google_probe_endpoint_reads_sdk_options_and_runtime_url(
     paths = _runtime_with_env(tmp_path, {}, {"GOOGLE_GEMINI_BASE_URL": runtime_url} if runtime_url else {})
     model = ModelConfig(provider="google", id="test", extra_kwargs={"client_params": {"http_options": http_options}})
     assert model_uses_probe_endpoint(model, runtime_paths=paths) is matches
+
+
+def test_probe_endpoint_variables_match_provider_builders() -> None:
+    """The probe's runtime endpoint inputs track the builders that use those variables."""
+    assert _RUNTIME_ENDPOINT_VARIABLES == ENDPOINT_VARIABLES | {
+        "anthropic": "ANTHROPIC_BASE_URL",
+        "google": "GOOGLE_GEMINI_BASE_URL",
+    }
+
+
+@pytest.mark.parametrize(
+    ("settings", "matches"),
+    [
+        ({"generation_config": {"httpOptions": {"baseUrl": _GATEWAY}}}, False),
+        (
+            {
+                "generation_config": {"httpOptions": {"baseUrl": _GATEWAY}},
+                "generative_model_kwargs": {"http_options": {}},
+            },
+            True,
+        ),
+        (
+            {
+                "generation_config": {"httpOptions": {"baseUrl": _GATEWAY}},
+                "generative_model_kwargs": {"http_options": None},
+            },
+            True,
+        ),
+        (
+            {
+                "generation_config": {"http_options": {"base_url": "https://generativelanguage.googleapis.com"}},
+                "client_params": {"http_options": {"base_url": _GATEWAY}},
+            },
+            False,
+        ),
+        ({"generation_config": []}, False),
+        ({"generative_model_kwargs": "invalid"}, False),
+        ({"generation_config": {"httpOptions": []}}, False),
+        ({"generative_model_kwargs": {"http_options": "invalid"}}, False),
+    ],
+)
+def test_google_probe_checks_request_endpoint_and_fails_closed_on_opaque_options(
+    settings: dict[str, object],
+    matches: bool,
+) -> None:
+    """Any used URL must match the probe, and opaque settings cannot establish a binding."""
+    model = ModelConfig(provider="google", id="test", extra_kwargs=settings)
+    assert model_uses_probe_endpoint(model) is matches
+
+
+@pytest.mark.parametrize("check", ["policy-off", "policy-on", "memory"])
+def test_doctor_skips_openai_key_with_process_authorization_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    check: str,
+) -> None:
+    """Do not probe a shared OpenAI key replaced by process-level SDK authorization."""
+    paths = _runtime_with_env(
+        tmp_path,
+        {"OPENAI_API_KEY": "shared"},
+        {"OPENAI_CUSTOM_HEADERS": "aUThorization: Bearer override"},
+    )
+    sent = _record_key_checks(monkeypatch)
+    config = Config(
+        ai_policy=AIPolicyConfig(default=["trusted"]) if check == "policy-on" else None,
+        models={"default": ModelConfig(provider="openai", id="test", tags=["trusted"])},
+        memory={"backend": "mem0", "llm": {"provider": "openai", "config": {"model": "test"}}},
+    )
+    if check == "memory":
+        assert _check_memory_llm(config, paths) == (0, 0, 1)
+    else:
+        assert _check_providers(config, paths) == (0, 0, int(check == "policy-off"))
+    assert not sent
+    output = " ".join(capsys.readouterr().out.split())
+    assert ("no permitted destination" if check == "policy-on" else "OPENAI_CUSTOM_HEADERS") in output
 
 
 def test_doctor_warns_once_per_model_when_no_model_reading_the_shared_key_is_checked(

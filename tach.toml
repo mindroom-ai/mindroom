@@ -10702,9 +10702,9 @@ from = ["mindroom.ai"]
 
 [[interfaces]]
 expose = [
-    "anthropic_auth_header_overrides_key",
     "api_key_env_reference",
     "dashboard_api_key",
+    "env_auth_header_override",
     "gemini_uses_vertexai",
     "missing_model_api_key_provider",
     "model_api_key",

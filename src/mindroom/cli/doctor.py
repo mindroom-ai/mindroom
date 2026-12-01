@@ -43,7 +43,7 @@ from mindroom.matrix.provisioning_env import (
     registration_token_from_env,
 )
 from mindroom.providers.credentials import (
-    anthropic_auth_header_overrides_key,
+    env_auth_header_override,
     model_uses_own_credential,
     unset_api_key_variable,
 )
@@ -734,8 +734,11 @@ def _check_shared_key(
         # `_check_providers` already warned about the missing variable.
         return 0, 0, 0
     variables = _endpoint_variables(env_key, runtime_paths)
-    if provider == "anthropic" and anthropic_auth_header_overrides_key(runtime_paths):
-        variables.append("ANTHROPIC_CUSTOM_HEADERS")
+    for model in models.values():
+        client_params = (model.extra_kwargs or {}).get("client_params")
+        if variable := env_auth_header_override(provider, runtime_paths, client_params):
+            variables.append(variable)
+            break
     consumers = _models_reading_shared_key(models, runtime_paths, policy_enabled=policy_enabled)
     consumer_settings = [
         _endpoint_settings({"host": model.host, "extra_kwargs": model.extra_kwargs}, f"models.{name}")
@@ -820,8 +823,8 @@ def _check_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tuple[int,
         print_literal("[yellow]![/yellow] ", f"{subject}: API key not checked (Vertex AI uses ADC)")
         return 0, 0, 1
     route = provider_route(llm.provider)
-    if route == "anthropic" and anthropic_auth_header_overrides_key(runtime_paths):
-        print_literal("[yellow]![/yellow] ", f"{subject}: API key not checked (auth set by ANTHROPIC_CUSTOM_HEADERS)")
+    if variable := env_auth_header_override(route, runtime_paths):
+        print_literal("[yellow]![/yellow] ", f"{subject}: API key not checked (auth set by {variable})")
         return 0, 0, 1
     env_key = env_key_for_provider(llm.provider)
     configured_key = llm.config.get("api_key")
