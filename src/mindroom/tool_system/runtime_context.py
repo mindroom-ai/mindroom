@@ -40,13 +40,12 @@ from mindroom.tool_system.worker_routing import (
 from mindroom.workers.placements import placement_for_session
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
     from contextlib import AbstractContextManager
     from pathlib import Path
 
     import nio
 
-    from mindroom.agent_loop.spec import RunContext
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.bot_runtime_view import BotRuntimeView
     from mindroom.budgets.monitor import BudgetMonitor
@@ -56,7 +55,7 @@ if TYPE_CHECKING:
     from mindroom.delegation.state import SubagentPersona
     from mindroom.event_journal import PrincipalStore
     from mindroom.history.types import HistoryScope
-    from mindroom.llm.runs import AnyRunRecord, RunRequirement, ToolFailureOutcome
+    from mindroom.llm.runs import RunRequirement
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.matrix.identity import MatrixID
     from mindroom.matrix.relation_lookup import RelationLookup
@@ -64,70 +63,13 @@ if TYPE_CHECKING:
     from mindroom.message_target import MessageTarget
     from mindroom.response_turn import PausedAttempt
     from mindroom.runtime_protocols import OrchestratorRuntime
-    from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
-    from mindroom.tool_system.invocation import ToolCall, ToolMiddleware, ToolNext
     from mindroom.tool_system.plugins import ConfigPlugins
-    from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction
+    from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
     from mindroom.workers.models import WorkerReadyProgress
 
 logger = get_logger(__name__)
 _StreamChunk = TypeVar("_StreamChunk")
-
-
-@dataclass(slots=True, kw_only=True)
-class CodeModeRun:
-    """The native run's tools, shared call budget, and lazily prepared catalog."""
-
-    run: RunContext
-    record: AnyRunRecord
-    toolkits: tuple[AdaptedToolkit, ...]
-    middleware: Sequence[ToolMiddleware]
-    max_tool_calls_per_turn: int | None
-    prepared: tuple[PreparedAgentToolCatalog, ResolvedWorkerTarget] | None = None
-    prepare_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    failure_outcomes: list[ToolFailureOutcome] = field(default_factory=list, init=False, repr=False)
-    failure_refusals: set[str] = field(default_factory=set, init=False, repr=False)
-
-    async def bind(self, call: ToolCall, call_next: ToolNext) -> object:
-        """Expose this run to the native Code Mode entrypoint."""
-        with code_mode_dispatch_scope(self):
-            return await call_next(call.arguments)
-
-    def drain_tool_failures(self) -> tuple[list[ToolFailureOutcome], set[str]]:
-        """Take this batch's guest outcomes and distinct breaker refusals."""
-        drained = self.failure_outcomes, self.failure_refusals
-        self.failure_outcomes, self.failure_refusals = [], set()
-        return drained
-
-    def reserve(self, count: int) -> bool:
-        """Charge a guest batch against the native calls already recorded and past guest reservations."""
-        if count == 0:
-            return True
-        record = self.record
-        limit = self.max_tool_calls_per_turn
-        if limit is not None and record.counted_tool_calls + count > limit:
-            return False
-        record.code_mode_tool_calls += count
-        return True
-
-
-_CODE_MODE_RUN: ContextVar[CodeModeRun | None] = ContextVar("code_mode_run", default=None)
-
-
-def current_code_mode_run() -> CodeModeRun | None:
-    """Return the native run dispatching this code_mode tool call, if any."""
-    return _CODE_MODE_RUN.get()
-
-
-@contextmanager
-def code_mode_dispatch_scope(run: CodeModeRun | None) -> Iterator[None]:
-    """Set the run for its native Code Mode entrypoint, or mask it during a guest call."""
-    token = _CODE_MODE_RUN.set(run)
-    try:
-        yield
-    finally:
-        _CODE_MODE_RUN.reset(token)
 
 
 @dataclass(frozen=True)
@@ -188,6 +130,7 @@ class ToolRuntimeContext:
     # The agent turn the calls run in, and in a delegated child's turn the turn that delegated it; None outside a turn.
     turn_id: str | None = None
     parent_turn_id: str | None = None
+    _delegated_child: bool = field(default=False, kw_only=True, repr=False, compare=False)
     # Vetted fork parent ``(room_id, thread_id)`` scopes loaded into this turn's history.
     fork_parent_scopes: frozenset[tuple[str, str]] = frozenset()
     automation_origin: str | None = None
@@ -199,6 +142,11 @@ class ToolRuntimeContext:
     def current_config(self) -> Config:
         """Return the managed runtime's current config or this detached snapshot."""
         return self.config_provider() if self.config_provider is not None else self.config
+
+    @property
+    def is_delegated_child(self) -> bool:
+        """Whether this is a delegated child's turn, even if its parent turn ID was not restored."""
+        return self._delegated_child or self.parent_turn_id is not None
 
     def judgment_observation(
         self,

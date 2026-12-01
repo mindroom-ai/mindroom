@@ -73,6 +73,7 @@ from mindroom.tool_system.tool_function import (
     AdaptedToolkit,
     ToolFunction,
     ToolGate,
+    ToolOutcome,
     close_toolkits,
     connect_toolkits,
 )
@@ -447,7 +448,7 @@ class _CallResponseTracker:
 
 @dataclass
 class _CallAgentCache:
-    """Own one serially reused agent build for the lifetime of a call."""
+    """Own one serially reused agent build and its nested-tool refusals for the lifetime of a call."""
 
     agent_name: str
     config: Config
@@ -456,7 +457,7 @@ class _CallAgentCache:
     active_model_name: str | None
     instructions_room_id: str | None = None
     extra_toolkits: tuple[AdaptedToolkit, ...] = ()
-    build: AgentBuild | None = None
+    build: tuple[AgentBuild, frozenset[str]] | None = None
     knowledge_identity: tuple[int, ...] = ()
     refresh_scheduler: KnowledgeRefreshScheduler | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -483,7 +484,7 @@ class _CallAgentCache:
         )
         room_enrichment = render_system_enrichment_block((instructions_item,)) if instructions_item is not None else ""
 
-        async def render(build: AgentBuild) -> str:
+        async def render(build: AgentBuild, _refused: frozenset[str]) -> str:
             return _call_instructions(build, room_enrichment)
 
         return await self.run(
@@ -499,7 +500,7 @@ class _CallAgentCache:
         knowledge: AgentKnowledge | None,
         refresh_scheduler: KnowledgeRefreshScheduler | None,
         active_model_name: str | None,
-        operation: Callable[[AgentBuild], Awaitable[T]],
+        operation: Callable[[AgentBuild, frozenset[str]], Awaitable[T]],
     ) -> T:
         """Run one turn, rebuilding only when call dependencies or the turn's model change."""
         knowledge_identity = knowledge_runtime_identity(knowledge)
@@ -522,14 +523,14 @@ class _CallAgentCache:
                 self.build = build
                 self.knowledge_identity = knowledge_identity
                 self.refresh_scheduler = refresh_scheduler
-            return await operation(build)
+            return await operation(*build)
 
     def _build(
         self,
         *,
         knowledge: AgentKnowledge | None,
         refresh_scheduler: KnowledgeRefreshScheduler | None,
-    ) -> AgentBuild:
+    ) -> tuple[AgentBuild, frozenset[str]]:
         """Build the call's agent."""
         from mindroom.ai import run_delegated_child_response  # noqa: PLC0415 - heavy optional call path
 
@@ -623,11 +624,7 @@ async def build_call_tools(
     context = replace(
         context,
         active_model_name=active_model_name,
-        tool_function_filter=functools.partial(
-            _function_available_during_call,
-            config=config,
-            agent_name=agent_name,
-        ),
+        tool_function_filter=functools.partial(_function_available_during_call, config=config, agent_name=agent_name),
     )
     execution_identity = context.execution_identity
     resolved_instructions_room_id = instructions_room_id or room_id
@@ -758,8 +755,8 @@ async def build_call_tools(
     middleware = agent_tool_middleware(build)
     tools: list[RawFunctionTool] = []
     for toolkit in build.spec.toolkits:
-        # Realtime provider tools dispatch directly, outside the native run Code Mode needs.
-        for function in (fn for fn in toolkit.functions if fn.registered_toolkit != "code_mode"):
+        # Realtime provider tools dispatch directly, outside the native agent run.
+        for function in (fn for fn in toolkit.functions if not fn.requires_native_run):
             # The build applied the call's function filter to the functions it built, not to ones added beside them.
             if _function_requires_text_chat(function, config, agent_name=agent_name):
                 logger.info("call_tool_hidden_needs_text_chat", tool=function.name, agent=agent_name)
@@ -948,24 +945,27 @@ async def _run_authorized_call_agent(
             eager_deferred_tools=True,
         )
 
-        async def _respond(build: AgentBuild) -> TurnResult:
-            return await ai_response(
-                replace(turn, reusable_build=build),
-                runtime_paths,
-                config,
-                # The call stores what it spoke of an interrupted reply itself.
-                sinks=TurnSinks(turn_recorder=recorder, persist_interrupted=False),
+        async def _respond(build: AgentBuild, refused: frozenset[str]) -> TurnResult:
+            # Nested calls still exclude the tools whose gates were cleared for direct voice refusals.
+            available = context.tool_function_filter
+            runtime = replace(
+                context,
+                tool_function_filter=lambda fn: fn.name not in refused and (available is None or available(fn)),
             )
-
-        async def _run_with_build(build: AgentBuild) -> TurnResult:
-            with tool_runtime_context(context):
-                return await _respond(build)
+            with tool_runtime_context(runtime):
+                return await ai_response(
+                    replace(turn, reusable_build=build),
+                    runtime_paths,
+                    config,
+                    # The call stores what it spoke of an interrupted reply itself.
+                    sinks=TurnSinks(turn_recorder=recorder, persist_interrupted=False),
+                )
 
         result = await agent_cache.run(
             knowledge=knowledge_resolution.knowledge,
             refresh_scheduler=refresh_scheduler,
             active_model_name=active_model_name,
-            operation=_run_with_build,
+            operation=_respond,
         )
     except asyncio.CancelledError:
         # A turn that raises returns no result, so its row has no run metadata of an attempt that ended the turn.
@@ -1106,10 +1106,10 @@ def _refuse_text_chat_functions(
     build: AgentBuild,
     config: Config,
     *,
-    agent_name: str | None = None,
-    tools: ToolRegistry | None = None,
-) -> AgentBuild:
-    """Keep functions that need text chat visible, as chat offers them, but refuse them when called."""
+    agent_name: str,
+    tools: ToolRegistry,
+) -> tuple[AgentBuild, frozenset[str]]:
+    """Keep text-chat placeholders in the build and return the names they always refuse."""
     refused: set[str] = set()
     passthrough_aliases: dict[str, ApprovalAlias] = {}
 
@@ -1120,8 +1120,7 @@ def _refuse_text_chat_functions(
         if not _function_requires_text_chat(function, config, agent_name=agent_name):
             return function
         if (
-            tools is not None
-            and function.gate in {ToolGate.POLICY, ToolGate.JOB}
+            function.gate in {ToolGate.POLICY, ToolGate.JOB}
             and function.name not in _CALL_UNAVAILABLE_COMPOSITE_FUNCTIONS
             and not tool_may_require_approval(config, function.name, agent_name=agent_name)
             and (
@@ -1155,7 +1154,7 @@ def _refuse_text_chat_functions(
             is not None
         ):
             logger.info("call_tool_blocked_needs_text_chat", tool=call.function.name)
-            return _TEXT_CHAT_REQUIRED_MESSAGE
+            return ToolOutcome(content=_TEXT_CHAT_REQUIRED_MESSAGE, is_error=True, counts_as_tool_failure=False)
         return await call_next(call.arguments)
 
     toolkits = tuple(
@@ -1164,7 +1163,8 @@ def _refuse_text_chat_functions(
     )
     # A call's turns run their tools inline, so job admission runs every call in place; the refusal answers before
     # the rest of the policy sees the call.
-    return replace(build, spec=replace(build.spec, toolkits=toolkits), tool_policy=(refuse, *build.tool_policy))
+    build = replace(build, spec=replace(build.spec, toolkits=toolkits), tool_policy=(refuse, *build.tool_policy))
+    return build, frozenset(refused)
 
 
 def matrix_message_available_during_call(config: Config, agent_name: str) -> bool:

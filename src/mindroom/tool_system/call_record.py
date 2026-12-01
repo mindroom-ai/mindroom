@@ -16,14 +16,14 @@ if TYPE_CHECKING:
 class _ToolCallRecorder(Protocol):
     """Records tool calls where the work that made them keeps its durable state."""
 
-    async def started(self, tool_name: str, args: Mapping[str, object]) -> str | None:
+    async def started(self, tool_name: str, args: Mapping[str, object], /) -> str | None:
         """Record a call before the tool runs; return its id, or ``None`` when nothing records it.
 
         Raises ``asyncio.CancelledError`` when the work the call belongs to was stopped or ended, so the tool never runs.
         """
         ...
 
-    async def finished(self, call_id: str, tool_name: str, args: Mapping[str, object], result: object) -> None:
+    async def finished(self, call_id: str, tool_name: str, args: Mapping[str, object], result: object, /) -> None:
         """Record how a call ended; never raises, since the call already ran.
 
         ``result`` is what the call returned, a failed ``ToolOutcome`` when it answered its own failure, or the
@@ -45,25 +45,27 @@ def recording_tool_calls(recorder: _ToolCallRecorder | None) -> Iterator[None]:
         _recorder.reset(token)
 
 
-def tool_call_summary(*, failed: bool) -> str:
+def tool_call_summary(*, failed: bool, label: str | None = None) -> str:
     """Return summary-only text shared by reply and operator records."""
-    return "Code Mode tool call failed." if failed else "Code Mode tool call completed."
+    if label is None:
+        recorder = _recorder.get()
+        label = recorder.label if isinstance(recorder, _SummaryRecorder) else "Nested"
+    return f"{label} tool call {'failed' if failed else 'completed'}."
 
 
 @dataclass(frozen=True, slots=True)
 class _SummaryRecorder:
     recorder: _ToolCallRecorder | None
+    label: str = "Nested"
 
-    async def started(self, tool_name: str, args: Mapping[str, object]) -> str | None:
-        del args
+    async def started(self, tool_name: str, _args: Mapping[str, object]) -> str | None:
         # Keep the real recorder's Stop check before the call enters its body.
         return None if self.recorder is None else await self.recorder.started(tool_name, {})
 
-    async def finished(self, call_id: str, tool_name: str, args: Mapping[str, object], result: object) -> None:
-        del args
+    async def finished(self, call_id: str, tool_name: str, _args: Mapping[str, object], result: object) -> None:
         assert self.recorder is not None  # Only a recorder that returned a call ID is finished.
         failed = isinstance(result, BaseException) or (isinstance(result, ToolOutcome) and result.is_error)
-        summary = ToolOutcome(content=tool_call_summary(failed=failed), is_error=failed)
+        summary = ToolOutcome(content=tool_call_summary(failed=failed, label=self.label), is_error=failed)
         await self.recorder.finished(call_id, tool_name, {}, summary)
 
 
@@ -73,9 +75,9 @@ def tool_call_summary_only() -> bool:
 
 
 @contextmanager
-def recording_tool_call_summaries() -> Iterator[None]:
-    """Keep names, Stop checks, and outcome status, without retaining the guest's arguments or results."""
-    with recording_tool_calls(_SummaryRecorder(_recorder.get())):
+def recording_tool_call_summaries(label: str = "Nested") -> Iterator[None]:
+    """Keep names, Stop checks, and outcome status, without retaining arguments or results."""
+    with recording_tool_calls(_SummaryRecorder(_recorder.get(), label)):
         yield
 
 

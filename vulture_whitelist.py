@@ -541,3 +541,4 @@ _.prompt_cache_idle_estimate  # Planner context read by plugins (src/mindroom/ho
 _.is_regeneration  # Planner context read by plugins (src/mindroom/hooks/context.py)
 _.is_rerun  # Planner context read by plugins (src/mindroom/hooks/context.py)
 _.request_rerun  # Reaction context method called by plugins (src/mindroom/hooks/context.py)
+_.code_mode  # Toolkit discovers @tool methods at construction (src/mindroom/custom_tools/code_mode.py)

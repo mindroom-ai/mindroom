@@ -1246,8 +1246,8 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     hook_middleware = build_tool_hook_middleware(HookBindings(registry=plugins.hooks), config, runtime_paths)
     room_tools = turn_keeps_room_tools(execution_identity)
     if minimal_mode or (execution_identity is not None and execution_identity.channel == "openai_compat"):
-        # Neither minimal CLI calls nor detached OpenAI-compatible turns have Code Mode's native dispatch authority.
-        disabled_tool_names |= {"code_mode"}
+        # Neither minimal CLI calls nor detached OpenAI-compatible turns have native dispatch authority.
+        disabled_tool_names |= {name for name, tool in agent_tools.tools.entries.items() if tool.requires_native_run}
     placement = tool_placement(runtime_paths, agent_tools.tools)
     if sandboxed:
         allowed = frozenset({"shell"}) if minimal_mode else SANDBOX_ALLOWED_TOOLKITS

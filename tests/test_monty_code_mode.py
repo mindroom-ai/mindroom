@@ -19,16 +19,18 @@ from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
+from mindroom.custom_tools.code_mode import _SESSION
 from mindroom.custom_tools.job import JobTools
 from mindroom.delegation.lifecycle import child_run_context, child_tool_runtime_context, start_child_turn
 from mindroom.delegation.state import DelegationChild
 from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, hook
 from mindroom.llm.events import ToolProgress
 from mindroom.llm.messages import Message
-from mindroom.llm.runs import RunRecord, RunStatus, ToolFailureOutcome
+from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.message_target import MessageTarget
 from mindroom.session_storage.types import ConversationSession
 from mindroom.teams.members import _as_member
+from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.declarations import ToolCategory, ToolExecutionTarget, ToolFileAccess, ToolStatus
@@ -36,10 +38,8 @@ from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.progress import report_tool_progress, structured_result_requested
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import (
-    CodeModeRun,
     DetachedRequesterContext,
     ToolRuntimeContext,
-    current_code_mode_run,
     current_execution_identity,
     detached_authority_scope,
     member_tool_scope,
@@ -142,6 +142,7 @@ def _registered(authority: DetachedRequesterContext | ToolRuntimeContext) -> Ada
     )
     adapted = adapt_toolkit(registered, key="code_mode")
     (function,) = adapted.functions
+    assert function.requires_native_run
     assert not function.offer_background_after
     assert not function.offer_output_path
     assert not function.allow_output_files
@@ -184,7 +185,7 @@ async def _run(
             persist=None,
             request_template=EMPTY_REQUEST,
         ):
-            assert current_code_mode_run() is None
+            assert _SESSION.get() is None
             yield event
 
     events, record = await collect(outside_dispatch())
@@ -281,22 +282,21 @@ async def test_guest_recorder_keeps_status_and_stop_without_payloads(
     started: dict[str, dict[str, object]] = {}
     finished: dict[str, tuple[dict[str, object], object]] = {}
     ran: list[str] = []
-    scopes: list[CodeModeRun] = []
-    original_bind = CodeModeRun.bind
+    closed: list[PreparedAgentToolCatalog] = []
+    original_close = PreparedAgentToolCatalog.close
 
-    async def capture(scope: CodeModeRun, call: ToolCall, call_next: ToolNext) -> object:
-        scopes.append(scope)
-        return await original_bind(scope, call, call_next)
+    async def close(catalog: PreparedAgentToolCatalog) -> None:
+        await original_close(catalog)
+        closed.append(catalog)
 
-    monkeypatch.setattr(CodeModeRun, "bind", capture)
+    monkeypatch.setattr(PreparedAgentToolCatalog, "close", close)
 
     class Recorder:
         async def started(self, tool_name: str, args: Mapping[str, object]) -> str:
             started[tool_name] = dict(args)
+            if tool_name != "code_mode":
+                assert _SESSION.get() is None
             if stopped and tool_name == "reject":
-                assert scopes[0].failure_outcomes == [
-                    ToolFailureOutcome(tool_name="read", is_error=False, counts_as_tool_failure=True, result=None),
-                ]
                 raise asyncio.CancelledError
             return tool_name
 
@@ -328,8 +328,7 @@ except RuntimeError:
         else:
             _, record = await _run(_script(source), authority, data, hooks=LoopHooks(tool_middleware=(policy,)))
             assert "data.reject failed" in _result(record)
-    assert len(scopes) == 1
-    assert scopes[0].failure_outcomes == []
+    assert len(closed) == 1
     assert started["code_mode"]["code"] == source
     assert started["read"] == started["reject"] == {}
     assert finished["read"] == ({}, ToolOutcome(content="Code Mode tool call completed.", is_error=False))
@@ -386,7 +385,7 @@ assert all(not row['ok'] for row in results)
 
 @pytest.mark.asyncio
 async def test_discovery_and_dispatch_share_the_filtered_surface(authority: DetachedRequesterContext) -> None:
-    """Gate, delegation, job, run control, dynamic proxy, shell, filesystem, and recursion are excluded everywhere."""
+    """Gate, delegation, job, run control, unsafe dispatch, and native-only tools are excluded everywhere."""
 
     def abort() -> str:
         pytest.fail("a filtered host tool ran")
@@ -402,6 +401,7 @@ async def test_discovery_and_dispatch_share_the_filtered_surface(authority: Deta
                 ("gated", {"registered_toolkit": "gated", "gate": ToolGate.CONFIRM}),
                 ("steer_subagent", {"registered_toolkit": "delegate"}),
                 ("control", {"registered_toolkit": "control", "may_stop_run": True}),
+                ("native_only", {"bind_run": _registered(authority).functions[0].bind_run}),
                 ("call_tool", {"registered_toolkit": "dynamic_tools"}),
                 ("run_shell_command", {"registered_toolkit": "shell"}),
                 ("filesystem", {"registered_toolkit": "filesystem"}),
@@ -412,7 +412,7 @@ async def test_discovery_and_dispatch_share_the_filtered_surface(authority: Deta
         ),
     )
     keys = [
-        *(f"{item.registered_toolkit}.{item.name}" for item in blocked.functions),
+        *(f"{item.registered_toolkit or 'agent'}.{item.name}" for item in blocked.functions),
         "agent.job",
         "code_mode.code_mode",
     ]
@@ -886,6 +886,22 @@ Path({str(path)!r}).write_text('should not reach the host')
 
 
 @pytest.mark.asyncio
+async def test_unsupported_suspension_is_not_a_worker_failure(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unsupported snapshot gives a script error without blaming a healthy worker."""
+    monty = pytest.importorskip("pydantic_monty")
+    # Treat a real host-call snapshot as unknown so the production driver rejects the snapshot itself.
+    monkeypatch.setattr(monty, "AsyncFunctionSnapshot", type(None))
+    _, record = await _run(_script("print('before suspension')\nlist_tools()"), authority)
+    result = _result(record, error=True)
+    assert "Code Mode cannot handle this script suspension." in result
+    assert "before suspension" in result
+    assert record.failing_tools == {}
+
+
+@pytest.mark.asyncio
 async def test_timeout_cancels_running_tool_and_keeps_partial_output(authority: DetachedRequesterContext) -> None:
     """Timeout includes asynchronous host work and joins it, retaining prints emitted before suspension."""
     cancelled = asyncio.Event()
@@ -956,9 +972,9 @@ async def test_native_batch_and_later_scripts_share_one_turn_limit(authority: De
 
     # The tally has no individual tool message and survives storing a record without using its metadata.
     stored = record.to_dict()
-    assert stored["code_mode_tool_calls"] == 1
+    assert stored["nested_tool_calls"] == 1
     assert "metadata" not in stored
-    assert RunRecord.from_dict(stored).code_mode_tool_calls == 1
+    assert RunRecord.from_dict(stored).nested_tool_calls == 1
 
 
 @pytest.mark.asyncio

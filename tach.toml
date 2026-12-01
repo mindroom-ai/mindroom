@@ -568,7 +568,6 @@ visibility = [
     "mindroom.tailnet_ssh.links",
     "mindroom.terminal.client",
     "mindroom.approval.tool_approval",
-    "mindroom.approval.tool_owners",
     "mindroom.tool_system.agent_tool_calls",
     "mindroom.tool_system.tool_environment",
     "mindroom.shell.output_capture",
@@ -1674,7 +1673,6 @@ visibility = [
 [[modules]]
 path = "mindroom.approval.tool_owners"
 depends_on = [
-    "mindroom.agent_cli.shell_contract",
     "mindroom.approval.tool_approval",
     "mindroom.credentials.manager",
     "mindroom.desktop.credentials",
@@ -10082,7 +10080,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.agent_loop"
 depends_on = [
-    "mindroom.tool_system.runtime_context",
     "mindroom.llm",
     "mindroom.tool_system.context_bound_streams",
     "mindroom.tool_system.invocation",
@@ -11138,11 +11135,6 @@ expose = [
     "worker_progress_pump_scope",
 ]
 from = ["mindroom.tool_system.runtime_context"]
-
-[[interfaces]]
-from = ["mindroom.tool_system.runtime_context"]
-expose = ["CodeModeRun", "code_mode_dispatch_scope", "current_code_mode_run"]
-visibility = ["mindroom.agent_loop", "mindroom.custom_tools.code_mode"]
 
 [[interfaces]]
 from = ["mindroom.tool_system.runtime_context"]
@@ -13038,7 +13030,6 @@ depends_on = [
     "mindroom.requester_identity",
 ]
 visibility = [
-    "mindroom.custom_tools.code_mode",
     "mindroom.custom_tools.matrix_message",
     "mindroom.agents",
     "mindroom.custom_tools.subagent_parent",
@@ -17871,11 +17862,9 @@ depends_on = [
     "mindroom.agent_cli.shell_contract",
     "mindroom.agent_loop",
     "mindroom.approval.tool_owners",
+    "mindroom.background_tasks",
     "mindroom.custom_tools.job",
-    "mindroom.custom_tools.python_sandbox",
-    "mindroom.delegation.lifecycle",
     "mindroom.delegation.state",
-    "mindroom.llm",
     "mindroom.monty_runtime",
     "mindroom.redaction",
     "mindroom.tool_system.agent_tool_calls",

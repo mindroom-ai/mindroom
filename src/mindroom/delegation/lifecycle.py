@@ -15,7 +15,6 @@ from mindroom.agent_cli.session import CONFIG_RELOAD_CALL
 from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.ai_run_metadata import model_payload, prior_usage_by_run, prompt_input_tokens, turn_usage
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
-from mindroom.authorization import accessed_entities as accessed_entities  # noqa: PLC0414
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.budgets.pricing import model_prices, price_run_usage
 from mindroom.config.models import unsupported_level_message
@@ -215,6 +214,7 @@ def child_tool_runtime_context(
         persona=child.persona,
         turn_id=observation.turn_id,
         parent_turn_id=context.turn_id,
+        _delegated_child=True,
         tool_calls_shown=False,
         runtime_attachment_ids=(
             previous.runtime_attachment_ids

@@ -26,9 +26,9 @@ import structlog
 
 from mindroom import authorization
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.authorization import accessed_entities
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.credentials.manager import get_runtime_credentials_manager
-from mindroom.delegation.lifecycle import accessed_entities
 from mindroom.orchestration import tool_job_runtime as coordinator_module
 from mindroom.orchestration import workflow_runtime
 from mindroom.orchestration.script_runtime import _LiveScriptRuntimeResolver

@@ -61,9 +61,9 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 
     from mindroom.agent_loop.spec import RunContext
-    from mindroom.agent_loop.tools import PreparedTools, ToolBatch
+    from mindroom.agent_loop.tools import NestedToolHost, PreparedTools, ToolBatch
     from mindroom.llm.provider import ModelIdentity, ModelProvider, StopReason, ToolSpec
-    from mindroom.llm.runs import AnyRunRecord, ToolExecution, ToolFailureOutcome
+    from mindroom.llm.runs import AnyRunRecord, ToolExecution
     from mindroom.llm.usage import MessageMetrics, RunMetrics
     from mindroom.tool_system.invocation import ToolMiddleware
     from mindroom.tool_system.tool_function import ToolFunction
@@ -148,7 +148,6 @@ class LoopHooks:
       whose record holds the batch's executions, and the planned calls before any call of the batch runs (minimal
       mode's checkpoint of the batch); a resume awaits it with each approved call before that call runs.
     - ``tool_middleware``: wraps every tool call the loop executes, outermost first (job admission, the hook bridge).
-    - ``drain_tool_failures``: takes additional completed calls and breaker refusals for the batch, also on resume.
     - ``after_tool_batch``: awaited in order with the live messages and the batch's result messages after the
       results and any media follow-up are appended, before the loop continues; a batch that stops the run, by a
       result or by calling again a tool refused for failing, runs none (queued-message and job notices). A hook that
@@ -172,7 +171,6 @@ class LoopHooks:
     rewrite_tool_calls: RewriteToolCalls | None = None
     before_dispatch: BeforeDispatchHook | None = None
     tool_middleware: tuple[ToolMiddleware, ...] = ()
-    drain_tool_failures: Callable[[], tuple[Sequence[ToolFailureOutcome], set[str]]] | None = None
     after_tool_batch: tuple[AfterToolBatchHook, ...] = ()
     on_resume_entry: tuple[AfterToolBatchHook, ...] = ()
     on_usage_updated: TurnProgressHook | None = None
@@ -213,6 +211,7 @@ async def run_model_loop(  # noqa: C901
     max_tool_calls_per_turn: int | None,
     request_template: ModelRequest,
     resumed: Sequence[RunRequirement] | None = None,
+    nested_host: NestedToolHost | None = None,
 ) -> AsyncIterator[LoopEvent]:
     """Request, run the requested tools, and repeat until the run completes or pauses; ``LoopEnded`` comes last.
 
@@ -250,7 +249,7 @@ async def run_model_loop(  # noqa: C901
     max_requests = None if max_tool_calls_per_turn is None else max_tool_calls_per_turn + _EXTRA_MODEL_REQUESTS
     progress = _Progress()
     if resumed is not None:
-        async for event in _answer_resumed(resumed, state, progress, hooks):
+        async for event in _answer_resumed(resumed, state, progress, hooks, nested_host):
             yield event
     while not (progress.stopped or progress.paused):
         if not await _before_request(hooks, state, max_requests=max_requests):
@@ -295,7 +294,7 @@ async def run_model_loop(  # noqa: C901
             if not any(hook(state, can_request) for hook in hooks.continue_after_text):
                 break
             continue
-        batch_events = _run_tool_batch(message, turn.stop_reason, state, progress, hooks, max_tool_calls_per_turn)
+        batch_events = _run_tool_batch(turn, state, progress, hooks, max_tool_calls_per_turn, nested_host)
         # A batch yields while some of its calls still run, so a consumer that closes the run closes the batch too,
         # which stops those calls before the run stores its record.
         async with closing_async_stream(batch_events):
@@ -423,12 +422,12 @@ def _accept_turn(
 
 
 async def _run_tool_batch(
-    message: Message,
-    stop_reason: StopReason | None,
+    turn: TurnCompleted,
     state: LoopState,
     progress: _Progress,
     hooks: LoopHooks,
     max_tool_calls_per_turn: int | None,
+    nested_host: NestedToolHost | None,
 ) -> AsyncIterator[ToolStarted | ToolProgress | ToolCompleted | TextDelta]:
     """Answer one assistant message's tool calls with what ``answer_tool_calls`` gives, else plan and run them.
 
@@ -437,10 +436,10 @@ async def _run_tool_batch(
     runs announces its completion as it finishes, so a stop that cuts the batch short finds each finished call
     finished.
     """
+    message = turn.message
     assert message.tool_calls
     record = state.record
-    calls_so_far = record.counted_tool_calls
-    answers = None if hooks.answer_tool_calls is None else hooks.answer_tool_calls(state.messages, stop_reason)
+    answers = hooks.answer_tool_calls(state.messages, turn.stop_reason) if hooks.answer_tool_calls else None
     if answers is not None:
         batch = answered_tool_batch(answers)
     else:
@@ -449,7 +448,7 @@ async def _run_tool_batch(
         batch = plan_tool_batch(
             message.tool_calls,
             state.offered.functions,
-            calls_so_far=calls_so_far,
+            calls_so_far=record.counted_tool_calls,
             max_tool_calls_per_turn=max_tool_calls_per_turn,
             entity=_entity(record),
             failing_tools=record.failing_tools,
@@ -474,12 +473,7 @@ async def _run_tool_batch(
             executed.append(result)
             yield ToolCompleted(call.execution.call)
     # The calls that ran tell whether their tools work, in call order whatever order they finished in.
-    _count_batch_failures(
-        record,
-        (call.execution for call in batch.planned),
-        hooks,
-        refused=batch.refused_for_failures,
-    )
+    _count_batch_failures(record, (call.execution for call in batch.planned), nested_host, batch.refused_for_failures)
     # A call of this batch paused, or a tool left a decision on the record (a delegation whose member paused).
     progress.paused = batch.paused or _waits_for_decision(record)
     async for event in _settle_batch(batch.answers(executed), state, progress, hooks.after_tool_batch):
@@ -509,6 +503,7 @@ async def _answer_resumed(
     state: LoopState,
     progress: _Progress,
     hooks: LoopHooks,
+    nested_host: NestedToolHost | None,
 ) -> AsyncIterator[ToolStarted | ToolProgress | ToolCompleted | TextDelta]:
     """Answer the requirements a resume decided, in order, as the rest of the batch the run paused in.
 
@@ -559,7 +554,7 @@ async def _answer_resumed(
             results.append(tool_result_message(execution))
             execution.external_execution_required = False
             answered.append(execution)
-    _count_batch_failures(state.record, answered, hooks)
+    _count_batch_failures(state.record, answered, nested_host)
     progress.paused = _waits_for_decision(state.record)
     async for event in _settle_batch(results, state, progress, hooks.on_resume_entry):
         yield event
@@ -568,11 +563,10 @@ async def _answer_resumed(
 def _count_batch_failures(
     record: AnyRunRecord,
     calls: Iterable[ToolExecution],
-    hooks: LoopHooks,
-    *,
+    nested_host: NestedToolHost | None,
     refused: Iterable[str] = (),
 ) -> None:
-    extra, extra_refused = ((), ()) if hooks.drain_tool_failures is None else hooks.drain_tool_failures()
+    extra, extra_refused = ((), ()) if nested_host is None else nested_host.drain_failures()
     count_tool_failures(record.failing_tools, chain(calls, extra))
     count_tool_refusals(record.failing_tools, chain(refused, extra_refused))
 

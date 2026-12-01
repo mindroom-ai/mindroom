@@ -29,12 +29,11 @@ def _cli_callable(function: ToolFunction) -> bool:
 
     Approval-gated functions were removed already where approvals cannot pause. The job controls stay with the reply:
     a job read through the CLI is never saved as the reply's own call, so it would be reported again. A subagent call
-    runs its child as the reply's own call or job, never inside a shell command. Code Mode needs the native call's
-    run-scoped dispatch.
+    runs its child as the reply's own call or job, never inside a shell command. Native-only tools need run dispatch.
     """
     return not (
         function.gate is not None
-        or function.registered_toolkit == "code_mode"
+        or function.requires_native_run
         or is_job_function(function)
         or function.controls_run
         or is_delegate_toolkit_function(function)

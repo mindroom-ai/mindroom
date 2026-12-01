@@ -154,7 +154,7 @@ def unschedulable_reason(
         return f"`{tool_name}` is not one of this agent's tools in this conversation"
     if stored_toolkit is not None and function.toolkit != stored_toolkit:
         return f"`{tool_name}` now comes from another toolkit than the one the call was stored for"
-    if function.registered_toolkit == "code_mode" or is_delegate_toolkit_function(function) or function.controls_run:
+    if function.requires_native_run or is_delegate_toolkit_function(function) or function.controls_run:
         return f"`{tool_name}` needs live input or conversation control, so it cannot run as a scheduled call"
     if function.require_explicit_approval:
         return f"`{tool_name}` requires explicit in-turn approval, so it cannot run as a scheduled call"

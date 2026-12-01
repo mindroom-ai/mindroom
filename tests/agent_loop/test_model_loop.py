@@ -50,8 +50,7 @@ from mindroom.tool_system.events import build_tool_trace_content, format_tool_co
 from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT, ToolCall, ToolNext
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.runtime_context import current_code_mode_run
-from mindroom.tool_system.tool_function import ToolGate, ToolValue
+from mindroom.tool_system.tool_function import BoundToolRun, ToolGate, ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit
 from tests.agent_loop.helpers import (
     add,
@@ -73,7 +72,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.model_loop import LoopEvent
-    from mindroom.agent_loop.tools import PlannedCall
+    from mindroom.agent_loop.tools import NestedToolHost, PlannedCall
+    from mindroom.tool_system.tool_function import ToolkitClose
 
 pytestmark = pytest.mark.asyncio
 
@@ -462,25 +462,30 @@ async def test_the_tool_call_limit_refuses_counted_calls_and_caps_the_requests()
 
 
 @pytest.mark.parametrize("gate", [None, ToolGate.POLICY], ids=["immediate", "approved"])
-async def test_guest_calls_share_the_native_budget_through_an_approval_resume(gate: ToolGate | None) -> None:
-    async def code_mode() -> str:
-        """Request one guest call."""
-        await asyncio.sleep(0)
-        scope = current_code_mode_run()
-        assert scope is not None
-        return "reserved" if scope.reserve(1) else "refused"
+async def test_nested_calls_share_the_native_budget_through_an_approval_resume(gate: ToolGate | None) -> None:
+    def probe() -> str:
+        """Run the probe after the nested budget is reserved."""
+        return "reserved"
 
-    async def wrap_script(call: ToolCall, call_next: ToolNext) -> object:
-        assert current_code_mode_run() is None
-        result = await call_next(call.arguments)
-        assert current_code_mode_run() is None
-        return f"wrapped: {result}"
+    def bind(host: NestedToolHost) -> BoundToolRun:
+        async def reserve(call: ToolCall, call_next: ToolNext) -> object:
+            assert host.reserve_calls(0)
+            assert not host.reserve_calls(2)  # A refused batch must not spend the slot that remains.
+            if not host.reserve_calls(1):
+                return "refused"
+            host.record_outcome("nested_call", is_error=True, error="nested failure")
+            return await call_next(call.arguments)
+
+        return BoundToolRun(reserve)
+
+    async def wrap_probe(call: ToolCall, call_next: ToolNext) -> object:
+        return f"wrapped: {await call_next(call.arguments)}"
 
     model = ScriptedModel(
         [
             calls(
-                tool_call("code_mode", "guest-1"),
-                tool_call("code_mode", "guest-2"),
+                tool_call("probe", "probe-1"),
+                tool_call("probe", "probe-2"),
                 tool_call("echo", "gated", text="approved"),
                 tool_call("missing", "uncounted"),
             ),
@@ -488,21 +493,27 @@ async def test_guest_calls_share_the_native_budget_through_an_approval_resume(ga
             answer("done"),
         ],
     )
-    scripts = toolkit(code_mode, registered_toolkit="code_mode", gate=gate, middleware=(wrap_script,))
-    agent = spec(model, scripts, gated(echo), max_tool_calls_per_turn=4)
+    agent = spec(
+        model,
+        toolkit(probe, gate=gate, middleware=(wrap_probe,), bind_run=bind),
+        gated(echo),
+        max_tool_calls_per_turn=4,
+    )
     _, paused = await collect(run_agent(agent, _prompt(), ctx=context(), persist=None, request_template=EMPTY_REQUEST))
     assert paused.status is RunStatus.paused
-    assert paused.code_mode_tool_calls == (1 if gate is None else 0)
+    assert paused.nested_tool_calls == (1 if gate is None else 0)
 
-    stored = RunRecord.from_dict(paused.to_dict())
+    fields = paused.to_dict()
+    assert ("nested_tool_calls" in fields) is (gate is None)
+    stored = RunRecord.from_dict(fields)
     waiting = [requirement.tool_execution for requirement in stored.requirements]
-    assert [call.tool_call_id for call in waiting] == (["gated"] if gate is None else ["guest-1", "guest-2", "gated"])
+    assert [call.tool_call_id for call in waiting] == (["gated"] if gate is None else ["probe-1", "probe-2", "gated"])
     approved = [
         ApprovalCall(
             tool_call_id=call.tool_call_id,
             tool_name=call.tool_name,
             invoking_agent=agent.id,
-            toolkit_name="code_mode" if call.tool_name == "code_mode" else "gated",
+            toolkit_name="probes" if call.tool_name == "probe" else "gated",
             arguments_digest=approval_arguments_digest(call.tool_args),
             expires_at_ns=0,
         )
@@ -523,15 +534,113 @@ async def test_guest_calls_share_the_native_budget_through_an_approval_resume(ga
         ),
     )
     assert finished.status is RunStatus.completed
-    assert finished.code_mode_tool_calls == 1
-    # Two native script calls and the gated echo leave one guest slot; the unknown call costs nothing.
-    assert {tool.result for tool in finished.tools or () if tool.tool_name == "code_mode"} == {
+    assert finished.nested_tool_calls == 1
+    assert finished.failing_tools == {"nested_call": FailingTool(failures=1, last_error="nested failure")}
+    # Two native probes and the gated echo leave one nested slot; the unknown call costs nothing.
+    assert {tool.result for tool in finished.tools or () if tool.tool_name == "probe"} == {
         "wrapped: reserved",
         "wrapped: refused",
     }
     answers = {message.tool_call_id: str(message.content) for message in model.requests[-1].messages}
     assert answers["gated"] == "approved"
     assert "limit" in answers["over-limit"]
+
+
+async def test_nested_outcomes_and_refusals_use_the_native_breaker() -> None:
+    limit = MAX_CONSECUTIVE_TOOL_FAILURES
+
+    def bind(host: NestedToolHost) -> BoundToolRun:
+        async def nested(call: ToolCall, call_next: ToolNext) -> object:
+            if (streak := host.failing_tools.get("boom")) is not None and streak.failures >= limit:
+                host.record_refusal("boom")
+                return "refused"
+            assert host.reserve_calls(1)
+            host.record_outcome(
+                "boom",
+                is_error=True,
+                counts_as_tool_failure=call.arguments["text"] != "reset",
+                error="nested failure",
+            )
+            return await call_next(call.arguments)
+
+        return BoundToolRun(nested)
+
+    model = ScriptedModel(
+        [
+            calls(tool_call("boom", "before-reset", reason="native failure")),
+            calls(tool_call("echo", "reset", text="reset")),
+            calls(tool_call("boom", "after-reset", reason="native failure")),
+            *(calls(tool_call("echo", f"nested-{i}", text="fail")) for i in range(limit - 1)),
+            calls(
+                tool_call("boom", "native-refusal", reason="not run"),
+                tool_call("echo", "nested-refusal", text="fail"),
+            ),
+            calls(tool_call("echo", "nested-retry", text="fail")),
+            answer("never sent"),
+        ],
+    )
+    agent = spec(model, toolkit(boom), toolkit(echo, bind_run=bind))
+
+    _, finished = await collect(
+        run_agent(agent, _prompt(), ctx=context(), persist=None, request_template=EMPTY_REQUEST),
+    )
+
+    assert len(model.turns) == 1
+    assert finished.nested_tool_calls == limit  # Includes the reset; neither nested refusal ran.
+    assert finished.failing_tools == {"boom": FailingTool(failures=limit, refusals=2, last_error="nested failure")}
+    assert finished.content == (
+        f"Stopped: tool boom failed in {limit} requests with no success in between. Its last error: nested failure"
+    )
+
+
+@pytest.mark.parametrize("bind_fails", [True, False], ids=["partial-binding", "close-error"])
+async def test_bound_run_cleanup_precedes_toolkit_cleanup(bind_fails: bool) -> None:
+    hosts: list[NestedToolHost] = []
+    closed: list[str] = []
+
+    async def forward(call: ToolCall, call_next: ToolNext) -> object:
+        return await call_next(call.arguments)
+
+    def bind_first(host: NestedToolHost) -> BoundToolRun:
+        hosts.append(host)
+
+        async def close() -> None:
+            host.record_outcome("nested_call", is_error=False)
+            host.record_refusal("nested_call")
+            closed.append("first")
+            if not bind_fails:
+                msg = "first close failed"
+                raise RuntimeError(msg)
+
+        return BoundToolRun(forward, close)
+
+    def bind_second(host: NestedToolHost) -> BoundToolRun:
+        assert host is hosts[0]
+        if bind_fails:
+            msg = "binding failed"
+            raise RuntimeError(msg)
+
+        async def close() -> None:
+            closed.append("second")
+            msg = "second close failed"
+            raise RuntimeError(msg)
+
+        return BoundToolRun(forward, close)
+
+    async def connect() -> ToolkitClose:
+        async def close() -> None:
+            assert hosts[0].drain_failures() == ([], set())
+            closed.append("toolkit")
+
+        return close
+
+    first = replace(toolkit(add, bind_run=bind_first), connect=connect)
+    agent = spec(ScriptedModel([answer("done")]), first, toolkit(echo, bind_run=bind_second))
+
+    with pytest.raises(RuntimeError, match="binding failed" if bind_fails else "first close failed"):
+        await collect(run_agent(agent, _prompt(), ctx=context(), persist=None, request_template=EMPTY_REQUEST))
+
+    assert closed == (["first", "toolkit"] if bind_fails else ["second", "first", "toolkit"])
 
 
 def flaky(ok: bool) -> str:

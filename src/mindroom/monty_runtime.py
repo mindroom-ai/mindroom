@@ -1,22 +1,155 @@
-"""Locate Monty and run disposable workers for the sandbox toolkits."""
+"""Run disposable Monty workers and bound sandbox toolkits' guest input and output."""
 
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import site
 import sys
 import sysconfig
 from contextlib import asynccontextmanager
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
 from importlib import metadata as importlib_metadata
 from pathlib import Path
 from typing import TYPE_CHECKING
 from weakref import ReferenceType, WeakKeyDictionary, ref
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
 
     import pydantic_monty as monty
+
+
+_MAX_SOURCE_BYTES = 65_536
+MAX_SANDBOX_REPR_BYTES = 65_536
+_MAX_REPR_DEPTH = 12
+_MAX_INT_BITS = int(sys.int_info.default_max_str_digits * math.log2(10))
+_CONTAINER_DELIMITERS: dict[type[object], tuple[str, str]] = {
+    list: ("[", "]"),
+    tuple: ("(", ")"),
+    set: ("{", "}"),
+    frozenset: ("frozenset({", "})"),
+}
+_TRUNCATED = "... (truncated)"
+
+
+def bounded_sandbox_text(parts: Iterable[str], limit: int) -> str:
+    """Join text up to a UTF-8 byte budget, marking any truncation."""
+    body = bytearray()
+    for part in parts:
+        remaining = limit - len(body)
+        encoded = part[: remaining + 1].encode("utf-8", errors="replace")
+        body.extend(encoded[:remaining])
+        if len(encoded) > remaining:
+            return body[: limit - len(_TRUNCATED)].decode("utf-8", errors="ignore") + _TRUNCATED
+    return body.decode("utf-8")
+
+
+def _int_repr(value: int) -> str:
+    bits = value.bit_length()
+    if bits <= _MAX_INT_BITS:
+        try:
+            return str(value)
+        except ValueError:
+            pass  # The host may set a lower integer-to-string limit.
+    digits = int((bits - 1) * math.log10(2)) + 1
+    return f"<integer with about {digits} digits>"
+
+
+def _atom_repr(value: object) -> str | None:
+    if type(value) is int:
+        return _int_repr(value)
+    if type(value) is Decimal:
+        if value.is_nan():
+            return "NaN"  # The NaN payload may be arbitrarily long.
+        shown = format(value, ".64g")
+        return shown if value.same_quantum(Decimal(shown)) else f"{shown} (rounded)"
+    if type(value) is date:
+        return value.isoformat()
+    if (type(value) is datetime or type(value) is time) and (value.tzinfo is None or type(value.tzinfo) is timezone):
+        return value.isoformat()
+    if type(value) is str or type(value) is bytes:
+        value = value[: MAX_SANDBOX_REPR_BYTES + 1]
+    atoms = (str, bytes, bool, float, complex, timedelta, type(None))
+    return repr(value) if any(type(value) is atom for atom in atoms) else None
+
+
+def _leaf_repr_parts(value: object, depth: int) -> Iterator[str]:
+    if (atom := _atom_repr(value)) is not None:
+        yield atom
+        return
+
+    from pydantic_monty import MontyClassProxy, MontyNamedTuple  # noqa: PLC0415 - optional extra
+
+    fields: Iterable[tuple[str, object]]
+    if type(value) is MontyNamedTuple:
+        yield value._type_name
+        fields = zip(value._fields, value, strict=True)
+    elif type(value) is MontyClassProxy and value.is_dataclass:
+        yield value.name
+        fields = value.attributes.items()  # Monty's public accessor returns a shallow copy.
+    else:
+        yield "<unsupported sandbox value>"
+        return
+
+    yield "("
+    for index, (name, item) in enumerate(fields):
+        if index:
+            yield ", "
+        yield name
+        yield "="
+        yield from sandbox_repr_parts(item, depth + 1)
+    yield ")"
+
+
+def sandbox_repr_parts(value: object, depth: int = 0) -> Iterator[str]:
+    """Yield the safe display representation of a Monty guest value in bounded pieces."""
+    # Do not invoke repr on containers or Monty proxies. A byte budget bounds traversal of wide containers
+    # and repeated references; the depth limit handles cycles.
+    if depth >= _MAX_REPR_DEPTH:
+        yield "<nested value>"
+    elif type(value) is dict:
+        yield "{"
+        for index, (key, item) in enumerate(value.items()):
+            if index:
+                yield ", "
+            yield from sandbox_repr_parts(key, depth + 1)
+            yield ": "
+            yield from sandbox_repr_parts(item, depth + 1)
+        yield "}"
+    elif type(value) is list or type(value) is tuple or type(value) is set or type(value) is frozenset:
+        if not value and (type(value) is set or type(value) is frozenset):
+            yield "set()" if type(value) is set else "frozenset()"
+            return
+        opening, closing = _CONTAINER_DELIMITERS[type(value)]
+        yield opening
+        for index, item in enumerate(value):
+            if index:
+                yield ", "
+            yield from sandbox_repr_parts(item, depth + 1)
+        if type(value) is tuple and len(value) == 1:
+            yield ","
+        yield closing
+    else:
+        yield from _leaf_repr_parts(value, depth)
+
+
+def sandbox_input_error(code: str, timeout: float | None, *, label: str) -> str | None:
+    """Validate guest source and an optional timeout before starting a Monty worker."""
+    try:
+        if len(code) > _MAX_SOURCE_BYTES or len(code.encode("utf-8")) > _MAX_SOURCE_BYTES:
+            return f"{label} code must be at most {_MAX_SOURCE_BYTES} UTF-8 bytes."
+    except UnicodeEncodeError:
+        return f"{label} code must be valid UTF-8."
+    if not code.strip():
+        return f"{label} code must not be empty."
+    if "\x00" in code:
+        return f"{label} code must not contain NUL characters."
+    if timeout is not None and (isinstance(timeout, bool) or not 0 < timeout < math.inf):
+        return f"{label} timeout must be a positive, finite number of seconds."
+    return None
 
 
 def _monty_binary_candidates(name: str) -> Iterator[Path]:
