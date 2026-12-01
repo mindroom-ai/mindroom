@@ -22,7 +22,6 @@ from mindroom.delegation.steering import (
     MAX_PENDING_STEERS,
     MAX_STEERING_CHARS,
     MAX_TOTAL_STEERS_PER_TURN,
-    STEERING_ID_PATTERN,
     STEERING_UNAVAILABLE,
     SteeringReceipt,
     find_owned_steering_channel,
@@ -370,7 +369,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         if len(message) > MAX_STEERING_CHARS:
             return f"Cannot steer: message exceeds {MAX_STEERING_CHARS} characters."
         owner = self._caller_identity()
-        if not owner.session_id or not STEERING_ID_PATTERN.fullmatch(subagent_id):
+        if not owner.session_id:
             return STEERING_UNAVAILABLE
         root = self._runtime_paths.storage_root
         match = find_owned_steering_channel(root, subagent_id, owner=owner, caller_depth=self._delegation_depth)
@@ -434,6 +433,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
                 owner=owner,
                 runtime_paths=self._runtime_paths,
                 depth=self._delegation_depth,
+                exclude_workflow=True,
             )
             child = await load_subagent(
                 resolved_id,
@@ -441,11 +441,10 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
                 config=self._config,
                 runtime_paths=self._runtime_paths,
                 depth=self._delegation_depth,
+                exclude_workflow=True,
             )
         except SubagentSessionError as error:
-            return STEERING_UNAVAILABLE if error.unavailable else str(error)
-        if child.workflow_run_id is not None:
-            return STEERING_UNAVAILABLE
+            return str(error) if error.hint or not error.unavailable else STEERING_UNAVAILABLE
         if not finishing and child.status in ("running", "paused"):
             return (
                 f"Subagent {resolved_id} is {child.status} without an active steering channel. "
