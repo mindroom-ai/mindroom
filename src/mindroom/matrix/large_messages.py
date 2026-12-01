@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import nullcontext
 from functools import partial
 from html import unescape as html_unescape
 from time import monotonic
@@ -45,6 +46,7 @@ from mindroom.constants import (
 )
 from mindroom.live_frames.frames import utf16_length
 from mindroom.logging_config import get_logger
+from mindroom.matrix.client_session import single_attempt_transport
 from mindroom.matrix.encrypted_event_metadata import encryption_visible_metadata
 from mindroom.matrix.inline_media import copy_referenced_inline_media
 from mindroom.matrix.media import durable_session_closed, prepare_media_upload, upload_content_uri, upload_media_bytes
@@ -748,7 +750,7 @@ async def upload_json_sidecar(
 
     ``room_encrypted`` is the authoritative room encryption state and decides whether the upload is encrypted.
     ``durable`` waits out transient homeserver failures. With ``durable=False``, the caller can use
-    ``raise_on_transient_error`` to keep a transient refusal retryable without waiting out the outage. With
+    ``raise_on_transient_error`` to try once and keep a transient refusal retryable. With
     ``raise_on_local_error``, local exceptions also raise ``MatrixSidecarUploadError``; otherwise failures
     return ``(None, None)``.
     """
@@ -765,16 +767,18 @@ async def upload_json_sidecar(
         logger.exception("Failed to encrypt attachment")
         return None, None
 
-    # The client bounds connect/read stalls without cutting off a transfer still making progress.
+    # nio's inner retry loop would delay unrelated rooms in an outbox recovery pass.
+    scope = single_attempt_transport() if raise_on_transient_error and not durable else nullcontext()
     try:
-        upload_result, _encryption_dict = await upload_media_bytes(
-            client,
-            prepared.data,
-            content_type=prepared.content_type,
-            filename=prepared.filename,
-            durable=durable,
-            room_id=room_id,
-        )
+        with scope:
+            upload_result, _encryption_dict = await upload_media_bytes(
+                client,
+                prepared.data,
+                content_type=prepared.content_type,
+                filename=prepared.filename,
+                durable=durable,
+                room_id=room_id,
+            )
     except Exception as error:
         shutdown_fenced = (
             durable_session_closed(client) or getattr(client, "process_shutdown_transport_fenced", False) is True

@@ -6788,6 +6788,7 @@ depends_on = [
 visibility = [
     "mindroom.bot",
     "mindroom.matrix.client_delivery",
+    "mindroom.matrix.large_messages",
     "mindroom.cli.doctor",
     "mindroom.desktop.session",
     "mindroom.matrix.appservice",
@@ -10619,6 +10620,11 @@ visibility = [
     "mindroom.orchestration.runtime",
     "mindroom.matrix.user_masquerade",
 ]
+
+[[interfaces]]
+expose = ["single_attempt_transport"]
+from = ["mindroom.matrix.client_session"]
+visibility = ["mindroom.matrix.large_messages"]
 
 [[interfaces]]
 expose = [
@@ -17855,6 +17861,7 @@ depends_on = []
 path = "mindroom.matrix.large_messages"
 depends_on = [
     "mindroom.constants",
+    "mindroom.matrix.client_session",
     "mindroom.matrix.encrypted_event_metadata",
     "mindroom.matrix.inline_media",
     "mindroom.matrix.media",

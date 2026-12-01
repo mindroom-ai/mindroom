@@ -42,6 +42,7 @@ from mindroom.matrix.client_session import (
     login_flows,
     matrix_client_config,
 )
+from mindroom.matrix.large_messages import MatrixSidecarUploadError, upload_json_sidecar
 from tests.conftest import legacy_default_store_client
 
 if TYPE_CHECKING:
@@ -1267,6 +1268,97 @@ async def test_send_timeout_zero_allows_slow_trickle_past_request_timeout() -> N
             assert await response.read() == b"aaabbbcccddd"
         finally:
             response.release()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rate_limited", [True, False], ids=["http-429", "socket-timeout"])
+async def test_outbox_sidecar_attempts_http_only_once(monkeypatch: pytest.MonkeyPatch, rate_limited: bool) -> None:
+    """Retryable failures return the upload debt to recovery without sleeping in nio."""
+    config = matrix_client_config(http_headers={"X-Test": "sidecar"})
+    client = MindRoomAsyncClient("https://matrix.example.org", "@agent:localhost", config=config)
+    client.access_token = "test-token"  # noqa: S105
+    response = Mock(spec=aiohttp.ClientResponse, status=429, content_type="application/json", content_disposition=None)
+    response.json = AsyncMock(
+        return_value={"errcode": "M_LIMIT_EXCEEDED", "error": "Too many requests", "retry_after_ms": 60_000},
+    )
+    stalled = TimeoutError("socket read stalled")
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def request(*_args: object, **_kwargs: object) -> aiohttp.ClientResponse:
+        entered.set()
+        await release.wait()
+        if not rate_limited:
+            raise stalled
+        return response
+
+    transport = AsyncMock(side_effect=request)
+    client.client_session = Mock(spec=aiohttp.ClientSession, request=transport)
+    sleep = AsyncMock(side_effect=AssertionError("single-attempt upload retried"))
+    monkeypatch.setattr("nio.client.async_client.asyncio.sleep", sleep)
+
+    upload = asyncio.create_task(
+        upload_json_sidecar(
+            client,
+            "!room:localhost",
+            {"body": "sample"},
+            room_encrypted=False,
+            durable=False,
+            raise_on_local_error=True,
+            raise_on_transient_error=True,
+        ),
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        # A concurrent task using the same client still sees the original retry policy.
+        assert client.config is config
+        assert (client.config.max_limit_exceeded, client.config.max_timeouts) == (20, 10)
+    finally:
+        release.set()
+    with pytest.raises(MatrixSidecarUploadError) as raised:
+        await upload
+    assert raised.value.__cause__ is (None if rate_limited else stalled)
+    transport.assert_awaited_once()
+    sleep.assert_not_awaited()
+    assert transport.await_args.kwargs["headers"]["X-Test"] == "sidecar"
+    assert transport.await_args.kwargs["timeout"] == aiohttp.ClientTimeout(
+        total=None,
+        connect=config.request_timeout,
+        sock_connect=config.request_timeout,
+        sock_read=config.request_timeout,
+    )
+
+
+@pytest.mark.asyncio
+async def test_outbox_sidecar_allows_slow_progress_past_request_timeout() -> None:
+    """A sidecar upload's steadily progressing HTTP response may outlast the socket stall bound in total."""
+    uri = "mxc://localhost/slow-sidecar"
+    body = b'{"content_uri":"mxc://localhost/slow-sidecar"}'
+
+    async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.readuntil(b"\r\n\r\n")
+        headers = f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+        writer.write(headers.encode())
+        await writer.drain()
+        for index in range(0, len(body), 6):
+            await asyncio.sleep(0.045)
+            writer.write(body[index : index + 6])
+            await writer.drain()
+
+    async with (
+        _local_raw_http_server(handler) as base_url,
+        _timeout_test_client(base_url, access_token="tok") as client,  # noqa: S106
+    ):
+        uploaded, _info = await upload_json_sidecar(
+            client,
+            "!room:localhost",
+            {"body": "sample"},
+            room_encrypted=False,
+            durable=False,
+            raise_on_local_error=True,
+            raise_on_transient_error=True,
+        )
+    assert uploaded == uri
 
 
 @pytest.mark.asyncio
