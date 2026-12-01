@@ -718,6 +718,7 @@ visibility = [
 [[modules]]
 path = "mindroom.matrix.journal_ingress"
 depends_on = [
+    "mindroom.router.route_event",
     "mindroom.constants",
     "mindroom.event_journal",
     "mindroom.matrix.agent_authored",
@@ -769,7 +770,7 @@ visibility = ["mindroom.journal_dispatch"]
 [[modules]]
 path = "mindroom.journal_dispatch"
 depends_on = [
-    "mindroom.matrix.identity",
+    "mindroom.router.route_event",
     "mindroom.constants",
     "mindroom.dispatch_callback_outcome",
     "mindroom.dispatch_recovery_context",
@@ -19095,6 +19096,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.router.relay"
 depends_on = [
+    "mindroom.router.route_event",
     "mindroom.routing_judgment",
     "mindroom.teams.formation",
     "mindroom.thread_utils",
@@ -19114,6 +19116,11 @@ depends_on = [
     "mindroom.turn_origin",
     "mindroom.turn_record",
 ]
+
+[[modules]]
+path = "mindroom.router.route_event"
+depends_on = ["mindroom.constants", "mindroom.matrix.identity"]
+visibility = ["mindroom.router.relay", "mindroom.journal_dispatch", "mindroom.matrix.journal_ingress"]
 
 [[modules]]
 path = "mindroom.runtime_env_policy"
