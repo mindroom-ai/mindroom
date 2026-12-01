@@ -77,7 +77,13 @@ class _SenderReplyPolicy(Protocol):
         """Return whether this agent may reply to one requester in a room."""
         ...
 
-    def routes_for_sender_in_room(self, sender_id: str, room_id: str) -> bool:
+    def routes_for_sender_in_room(
+        self,
+        sender_id: str,
+        room_id: str,
+        *,
+        observed_room: nio.MatrixRoom | None = None,
+    ) -> bool:
         """Return whether this agent routes one requester's messages in a room, as its steward."""
         ...
 
@@ -331,10 +337,7 @@ class IngressValidator:
 
         # The first gate is where a newcomer's first message meets an observer that has not seen the join yet.
         # A steward takes a message it may not answer itself, to route it.
-        if not (
-            await self._can_reply_once_membership_resolves(facts.run_requester_id, room)
-            or self.deps.turn_policy.routes_for_sender_in_room(facts.run_requester_id, room.room_id)
-        ):
+        if not await self._admits_once_membership_resolves(facts.run_requester_id, room):
             await self.deps.turn_store.record_turn(TurnRecord.create([event.event_id]), room_id=room.room_id)
             return False
 
@@ -377,8 +380,8 @@ class IngressValidator:
             await self.deps.settle_ignored_sources(unanswered)
             yield False
 
-    async def _can_reply_once_membership_resolves(self, sender_id: str, room: nio.MatrixRoom) -> bool:
-        """Decide reply access, deciding again on each membership publication while it stays unresolved.
+    async def _admits_once_membership_resolves(self, sender_id: str, room: nio.MatrixRoom) -> bool:
+        """Decide reply then routing access, retrying on publication while either decision stays unresolved.
 
         Only the room observer's published membership grants. The message itself proves only that its sender was joined
         when sending it, not that they still are, so waiting changes when the decision settles, never what it allows.
@@ -389,6 +392,10 @@ class IngressValidator:
                 while True:
                     try:
                         return self.deps.turn_policy.can_reply_to_sender_in_room(
+                            sender_id,
+                            room.room_id,
+                            observed_room=room,
+                        ) or self.deps.turn_policy.routes_for_sender_in_room(
                             sender_id,
                             room.room_id,
                             observed_room=room,

@@ -295,9 +295,13 @@ class TurnIngress:
             and message_text.isdigit()
             and len(message_text) == 1
         ):
-            selection = await self.deps.interactive_questions.claim_interactive_text(
-                source_event_id=prepared_event.event_id,
-            )
+            selection = None
+            async with self.deps.runtime.admission_fence():
+                # A steward that may only route this sender's digit must leave the prompt and source alone.
+                if self.deps.turn_policy.can_reply_to_sender_in_room(facts.run_requester_id, room.room_id):
+                    selection = await self.deps.interactive_questions.claim_interactive_text(
+                        source_event_id=prepared_event.event_id,
+                    )
             if selection is not None:
                 # As a reaction's answer does, the response runs on a runner-owned task behind this conversation's
                 # earlier messages, so neither its run nor an approval it waits for holds the room's event lane. The
@@ -487,7 +491,7 @@ class TurnIngress:
         command = command_for(facts, dispatch_prompt_for_event(event))
         if command is None:
             return False
-        requester_user_id = facts.lane_requester_id
+        requester_user_id = facts.run_requester_id
         self.deps.logger.warning(
             "command_target_not_ready",
             event_id=event.event_id,

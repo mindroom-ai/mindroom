@@ -161,7 +161,7 @@ class TurnPolicy:
         The owner account answers nobody, so `router.access` alone decides whose messages it works on.
         """
         if self.deps.agent_name == ROUTER_AGENT_NAME:
-            return self._routing_admits(sender_id, room_id)
+            return self._routing_admits(sender_id, room_id, observed_room=observed_room)
         return is_sender_allowed_for_agent_reply_in_room(
             sender_id,
             self.deps.agent_name,
@@ -551,6 +551,7 @@ class TurnPolicy:
             if command.type is CommandType.DESKTOP
             else None
         )
+        is_untargeted = False
         if names_me:
             aimed_at = [me]
         elif command.type is CommandType.DESKTOP and desktop_agent is not None:
@@ -560,14 +561,15 @@ class TurnPolicy:
         else:
             in_thread = get_agents_in_thread(thread_history, config, self.deps.runtime_paths, room_id=room.room_id)
             aimed_at = [candidate for candidate in candidates if candidate in in_thread]
-            if len(aimed_at) != 1:
+            is_untargeted = len(aimed_at) != 1
+            if is_untargeted:
                 aimed_at = candidates if self._routing_admits(requester_user_id, room.room_id) else []
         owner = self._select_response_owner(aimed_at)
         journal = self.deps.runtime.orchestrator.event_journal_store()
         if owner is None:
             saved = await journal.room_event_owner(room.room_id, source_event_id, "command") or ""
         else:
-            claim = owner.full_id + (_UNTARGETED if aimed_at is candidates else "")
+            claim = owner.full_id + (_UNTARGETED if is_untargeted else "")
             saved = await journal.claim_room_event(room.room_id, source_event_id, "command", claim)
         if saved.removesuffix(_UNTARGETED) != me.full_id or me not in (owner, *candidates):
             return False
@@ -578,14 +580,26 @@ class TurnPolicy:
         steward = self.deps.runtime.orchestrator.room_steward(room_id)
         return steward is not None and steward.agent_name == self.deps.agent_name
 
-    def routes_for_sender_in_room(self, sender_id: str, room_id: str) -> bool:
+    def routes_for_sender_in_room(
+        self,
+        sender_id: str,
+        room_id: str,
+        *,
+        observed_room: nio.MatrixRoom | None = None,
+    ) -> bool:
         """Return whether this bot routes this sender's messages here, which takes no permission to reply to them.
 
         The room's steward routes for everyone `router.access` admits, and each responder applies its own access.
         """
-        return self.is_room_steward(room_id) and self._routing_admits(sender_id, room_id)
+        return self.is_room_steward(room_id) and self._routing_admits(sender_id, room_id, observed_room=observed_room)
 
-    def _routing_admits(self, requester_user_id: str, room_id: str) -> bool:
+    def _routing_admits(
+        self,
+        requester_user_id: str,
+        room_id: str,
+        *,
+        observed_room: nio.MatrixRoom | None = None,
+    ) -> bool:
         """Return whether this requester's message may be routed: `router.access`, when set, restricts routing.
 
         Unset, it restricts nothing: only a responder whose own access admits the requester is a candidate.
@@ -598,6 +612,7 @@ class TurnPolicy:
             self.deps.runtime_paths,
             self.deps.agent_reply_memberships,
             require_resolved_membership=True,
+            observed_room=observed_room,
         )
 
     async def _plan_routing(
@@ -617,7 +632,7 @@ class TurnPolicy:
         if context.planning_thread_history_unavailable:
             self.deps.logger.info("Skipping routing: thread policy history unavailable")
             return ignore
-        if not self._routing_admits(requester_user_id, room.room_id):
+        if not self._routing_admits(requester_user_id, room.room_id, observed_room=room):
             return ignore
         available_responders = await self.responder_candidates_for_room(room, requester_user_id)
         if context.is_thread and thread_requires_explicit_agent_targeting(

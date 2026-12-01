@@ -50,7 +50,7 @@ from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.main import Config
-from mindroom.config.models import DefaultsConfig, ModelConfig
+from mindroom.config.models import DefaultsConfig, ModelConfig, RouterConfig
 from mindroom.config.participation import ParticipationConfig
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import DURABLE_DELIVERY_ID_KEY, ROUTER_AGENT_NAME, WAKE_MENTIONED_KEY
@@ -486,8 +486,14 @@ class _SpyTurnPolicy:
     def adaptive_participation(self, **kwargs: Any) -> Any:  # noqa: ANN401
         return self.inner.adaptive_participation(**kwargs)
 
-    def routes_for_sender_in_room(self, sender_id: str, room_id: str) -> bool:
-        return self.inner.routes_for_sender_in_room(sender_id, room_id)
+    def routes_for_sender_in_room(
+        self,
+        sender_id: str,
+        room_id: str,
+        *,
+        observed_room: nio.MatrixRoom | None = None,
+    ) -> bool:
+        return self.inner.routes_for_sender_in_room(sender_id, room_id, observed_room=observed_room)
 
     def is_room_steward(self, room_id: str) -> bool:
         return self.inner.is_room_steward(room_id)
@@ -2469,26 +2475,56 @@ async def test_two_bots_with_split_room_snapshots_answer_a_command_once(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
 @pytest.mark.parametrize("first", ["general", "research"])
+@pytest.mark.parametrize("managed_speaker", [False, True], ids=["human", "managed-speaker"])
 async def test_not_ready_notice_and_the_running_bot_give_a_command_one_outcome(
-    config: Config,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     journal_store: EventJournalStore,
     first: str,
+    *,
+    managed_speaker: bool,
 ) -> None:
-    """One bot cannot place a thread command and another runs it in its thread: the saved owner alone acts."""
+    """Only the saved owner acts, with the same requester even when it cannot place the thread."""
+    access = ResponderAccessConfig(users=[_SENDER], current_room_members=False)
+    config = bind_runtime_paths(
+        Config(
+            agents={
+                "general": AgentConfig(display_name="General", access=access),
+                "research": AgentConfig(display_name="Research", access=access),
+                "speaker": AgentConfig(display_name="Speaker", access=ResponderAccessConfig(users=[_OWNER])),
+            },
+            router=RouterConfig(access=access),
+        ),
+        test_runtime_paths(tmp_path / "runtime"),
+    )
+    thread = "$thread:localhost"
     history = thread_history_result(
         [
-            make_visible_message(sender=_SENDER, body="please help", event_id="$thread:localhost"),
+            make_visible_message(sender=_SENDER, body="please help", event_id=thread),
             make_visible_message(sender=_entity_user_id(config, "research"), body="sure", event_id="$a:localhost"),
         ],
         is_full_history=True,
     )
-    room = _room_with_members(config, "general", "research")
-    sent = 0
+    event = _text_event(
+        "!help",
+        thread_id=thread,
+        sender=_entity_user_id(config, "speaker") if managed_speaker else _SENDER,
+    )
+    if managed_speaker:
+        event.source["content"][constants.ACTING_REQUESTER_KEY] = _SENDER
+        event.source["content"]["m.mentions"] = {
+            "user_ids": [_entity_user_id(config, name) for name in ("general", "research")],
+        }
+
+    outcomes: list[tuple[str, str]] = []
     for agent_name in sorted(("general", "research"), key=lambda name: name != first):
+        # The running bot's sync has not seen general join, so each bot would elect itself without the saved claim.
+        peers = ("general", "research") if agent_name == "general" or not managed_speaker else ("research",)
+        room = _joined_room(config, *peers, "speaker", requester=_SENDER)
         harness = _build_harness(config, tmp_path / agent_name, agent_name=agent_name, thread_history=history)
+        assert isinstance(harness.runtime.orchestrator, ReadyRuntime)
         harness.runtime.orchestrator.journal_store = journal_store
         if agent_name == "general":
 
@@ -2496,10 +2532,22 @@ async def test_not_ready_notice_and_the_running_bot_give_a_command_one_outcome(
                 raise ThreadMembershipLookupError
 
             monkeypatch.setattr(harness.ingress.deps.resolver, "coalescing_thread_id", unresolved)
-        await harness.ingress.handle_text_event(room, _text_event("!help", thread_id="$thread:localhost"))
-        sent += len(harness.gateway.sent)
+        await harness.deliver(room, event)
+        await harness.deliver(room, event)
+        outcomes.extend((agent_name, send.response_text) for send in harness.gateway.sent)
+        if agent_name == first:
+            record = await harness.turn_store.get_turn_record(event.event_id)
+            assert record is not None
+            assert record.requester_id == _SENDER
 
-    assert sent == 1
+    [(owner, text)] = outcomes
+    assert owner == first
+    assert ("could not run that command" in text) == (first == "general")
+    suffix = " untargeted" if first == "general" and not managed_speaker else ""
+    assert (
+        await journal_store.room_event_owner(room.room_id, event.event_id, "command")
+        == _entity_user_id(config, first) + suffix
+    )
 
 
 @pytest.mark.asyncio
@@ -4508,7 +4556,7 @@ async def test_a_steward_runs_no_command_of_a_person_it_only_routes_for(
     room = _room_with_members(config, ROUTER_AGENT_NAME, "general")
     event = _text_event("!help", event_id="$routed-only-command:localhost")
     monkeypatch.setattr(harness.policy, "can_reply_to_sender_in_room", lambda *_args, **_kwargs: may_answer)
-    monkeypatch.setattr(harness.policy, "routes_for_sender_in_room", lambda *_args: True)
+    monkeypatch.setattr(harness.policy, "routes_for_sender_in_room", lambda *_args, **_kwargs: True)
 
     await harness.deliver(room, event)
 
@@ -4528,7 +4576,7 @@ async def test_a_steward_runs_none_of_its_hooks_on_a_message_it_only_routes(
     harness = _build_harness(config, tmp_path, agent_name=ROUTER_AGENT_NAME)
     room = _room_with_members(config, ROUTER_AGENT_NAME, "general", "research")
     monkeypatch.setattr(harness.policy, "can_reply_to_sender_in_room", lambda *_args, **_kwargs: may_answer)
-    monkeypatch.setattr(harness.policy, "routes_for_sender_in_room", lambda *_args: True)
+    monkeypatch.setattr(harness.policy, "routes_for_sender_in_room", lambda *_args, **_kwargs: True)
     hooks = AsyncMock(return_value=False)
     monkeypatch.setattr(harness.dispatcher.deps.ingress_hook_runner, "emit_message_received_hooks", hooks)
     monkeypatch.setattr(
@@ -5034,11 +5082,25 @@ async def test_membership_uncertainty_does_not_complete_ingress(tmp_path: Path, 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-async def test_first_message_after_joining_waits_for_the_router_to_apply_the_join(tmp_path: Path) -> None:
-    """A newcomer's first message must not be dropped because the router's sync is behind this agent's."""
+@pytest.mark.parametrize("steward", [None, ROUTER_AGENT_NAME, "general"], ids=["answerer", "owner", "candidate"])
+@pytest.mark.parametrize("joined", [True, False], ids=["join-published", "proven-denial"])
+async def test_first_message_after_joining_waits_for_the_router_to_apply_the_join(
+    tmp_path: Path,
+    steward: str | None,
+    *,
+    joined: bool,
+) -> None:
+    """An answering bot or routing steward cannot settle a denial before the observing bot catches up."""
     config = _membership_single_agent_config(tmp_path)
-    harness = _build_harness(config, tmp_path)
-    room = _room_with_members(config, "general")  # this agent's sync already shows the join
+    if steward is not None:
+        router_access = config.agents["general"].access
+        config.router = RouterConfig(access=router_access)
+        config.agents["general"].access = ResponderAccessConfig(users=[_OWNER])
+    agent_name = steward or "general"
+    harness = _build_harness(config, tmp_path, agent_name=agent_name)
+    assert isinstance(harness.runtime.orchestrator, ReadyRuntime)
+    harness.runtime.orchestrator.steward = steward
+    room = _room_with_members(config, agent_name)  # this bot's sync already shows the join
     event = _text_event("hello", event_id="$first")
     memberships = harness.runtime.agent_reply_memberships
     client = make_matrix_client_mock(user_id=_entity_user_id(config, "general"))
@@ -5071,9 +5133,14 @@ async def test_first_message_after_joining_waits_for_the_router_to_apply_the_joi
     await asyncio.sleep(0)
     assert not precheck.done()
     assert await harness.turn_store.get_turn_record(event.event_id) is None
-    router_applies_join(_SENDER)
+    if joined:
+        router_applies_join(_SENDER)
+    else:
+        room.remove_member(_SENDER)
+        router_applies_join("@second-bystander:localhost")
 
-    assert await asyncio.wait_for(precheck, timeout=5) is True
+    assert await asyncio.wait_for(precheck, timeout=5) is joined
+    assert await harness.turn_store.is_handled(room.room_id, event.event_id) is not joined
 
 
 @pytest.mark.asyncio
@@ -7045,6 +7112,160 @@ async def test_steward_does_not_route_another_bots_numeric_selection(
     assert steward.runner.requests == []
     if not already_answered:
         await answer_on_owner()
+
+
+async def _project_text_prompt(
+    room: nio.MatrixRoom,
+    principal: PrincipalStore,
+    owner_id: str,
+) -> None:
+    """Project the same visible root and prompt from which the journal snapshots text selections."""
+    root = _text_event("Help me choose", event_id=_THREAD_ROOT)
+    question = _text_event("Which option?", sender=owner_id, event_id="$question", thread_id=_THREAD_ROOT)
+    prompt = InteractivePrompt("general", question.body, {"1": "one"}, {"1": "One"}, root.event_id)
+    question.source["content"].update(interactive_prompt_content(prompt))
+    for event in (root, question):
+        await principal.admit(
+            _inbound_event(room.room_id, event, EventKind.MESSAGE, EventClass.CONTEXT_ONLY),
+            _projected_event(room.room_id, event, EventKind.MESSAGE, self_sender=owner_id),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("capacity", ["own", "route-only", "denied"])
+@pytest.mark.parametrize("action", ["answer", "command", "hook", "route", "queued-edit", "numeric", "not-ready"])
+async def test_candidate_steward_authority_grid(  # noqa: C901, PLR0915 - one real ingress seam, seven input paths
+    capacity: str,
+    action: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    journal_store: EventJournalStore,
+) -> None:
+    """A steward routes and revises with routing access, but needs its own access for reply side effects."""
+    own, routable = capacity == "own", capacity != "denied"
+    config = bind_runtime_paths(
+        Config(
+            agents={
+                name: AgentConfig(
+                    display_name=name.title(),
+                    access=ResponderAccessConfig(users=[_OWNER, _SENDER] if name != "general" or own else [_OWNER]),
+                )
+                for name in ("general", "research", "writer")
+            },
+            router=RouterConfig(
+                access=ResponderAccessConfig(
+                    current_room_members=False,
+                    users=[_OWNER, _SENDER] if routable else [_OWNER],
+                ),
+            ),
+        ),
+        test_runtime_paths(tmp_path / "runtime"),
+    )
+    owner_id = _entity_user_id(config, "general")
+    room = _joined_room(config, "general", "research", "writer")
+    event = _text_event(
+        {"command": "!help", "not-ready": "!help", "numeric": "1"}.get(action, "who can help?"),
+        thread_id=_THREAD_ROOT if action == "numeric" else None,
+        origin_server_ts=1_000_002,
+    )
+    if action in {"answer", "command", "not-ready"}:
+        event.source["content"]["m.mentions"] = {"user_ids": [owner_id]}
+    harness = _build_harness(config, tmp_path / "incumbent")
+    assert isinstance(harness.runtime.orchestrator, ReadyRuntime)
+    harness.runtime.orchestrator.steward = "general"
+    harness.runtime.orchestrator.journal_store = journal_store
+    principal_id = journal_principal_id("general", owner_id)
+    principal = journal_store.principal(principal_id)
+    _replace_harness_deps(harness, interactive_questions=principal)
+    hooks = AsyncMock(return_value=False)
+    monkeypatch.setattr(harness.dispatcher.deps.ingress_hook_runner, "emit_message_received_hooks", hooks)
+    monkeypatch.setattr(
+        "mindroom.router.relay.suggest_responder_for_message",
+        AsyncMock(return_value=ResponderSelection("research")),
+    )
+
+    if action == "not-ready":
+        monkeypatch.setattr(
+            harness.ingress.deps.resolver,
+            "coalescing_thread_id",
+            AsyncMock(side_effect=ThreadMembershipLookupError),
+        )
+    if action == "numeric":
+        await _project_text_prompt(room, principal, owner_id)
+        await principal.admit(_inbound_event(room.room_id, event, EventKind.MESSAGE, EventClass.ACTIONABLE))
+    if action == "queued-edit":
+        monkeypatch.setattr(harness.ingress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0))
+        await harness.ingress.handle_text_event(room, event)
+        if routable:
+            key = CoalescingKey(_ROOM_ID, None, RequesterCoalescingOwner(_SENDER))
+            async with asyncio.timeout(5):
+                while not harness.gate.queued_pending_events(key):  # noqa: ASYNC110
+                    await asyncio.sleep(0.001)
+        edit = _text_event("* revised", event_id="$edit", origin_server_ts=1_000_003)
+        edit.source["content"] |= {
+            "m.new_content": {"msgtype": "m.text", "body": "revised"},
+            "m.relates_to": {"rel_type": "m.replace", "event_id": event.event_id},
+        }
+        await harness.deliver(room, edit)
+    else:
+        await harness.deliver(room, event)
+
+    assert len(harness.runner.requests) == int(own and action in {"answer", "numeric"})
+    assert len(harness.gateway.sent) == int(own and action in {"command", "not-ready", "numeric"})
+    if action == "hook":
+        assert hooks.await_count == int(own)
+    expect_route = (routable and action in {"route", "hook", "queued-edit"}) or (
+        capacity == "route-only" and action == "numeric"
+    )
+    assert len(harness.gateway.routes) == int(expect_route)
+    if capacity == "denied":
+        assert await harness.turn_store.is_handled(room.room_id, event.event_id)
+    if action == "queued-edit" and routable:
+        assert harness.gateway.routes[0]["body"] == "revised"
+    if action != "numeric":
+        return
+
+    async def prompt_open() -> bool:
+        return await journal_store.has_open_interactive_text_prompt(
+            room_id=room.room_id,
+            thread_id=_THREAD_ROOT,
+            selection_key="1",
+            source_event_id="$next-answer",
+            eligible_principal_ids=(principal_id,),
+        )
+
+    assert await prompt_open() is not own
+    if capacity != "route-only":
+        return
+
+    answer = _text_event(
+        "1",
+        sender=_OWNER,
+        event_id="$eligible-answer",
+        thread_id=_THREAD_ROOT,
+        origin_server_ts=1_000_003,
+    )
+    await principal.admit(_inbound_event(room.room_id, answer, EventKind.MESSAGE, EventClass.ACTIONABLE))
+    await harness.deliver(room, answer)
+    [request] = harness.runner.requests
+    assert request.response_envelope.target.reply_to_event_id == "$question"
+    assert not await prompt_open()
+
+    # Restart without the local turn record, and revoke only reply access. The durable consumption still bars routing.
+    config.agents["general"].access = ResponderAccessConfig(users=[])
+    replay = _build_harness(config, tmp_path / "replay")
+    assert isinstance(replay.runtime.orchestrator, ReadyRuntime)
+    replay.runtime.orchestrator.steward = "general"
+    replay.runtime.orchestrator.journal_store = journal_store
+    _replace_harness_deps(replay, interactive_questions=principal)
+    assert not replay.policy.can_reply_to_sender_in_room(_OWNER, room.room_id)
+    assert replay.policy.routes_for_sender_in_room(_OWNER, room.room_id)
+    await replay.deliver(room, answer)
+    assert replay.ignored_dispatch_sources == [(answer.event_id,)]
+    assert not replay.gateway.routes
+    assert not replay.gateway.sent
+    assert not replay.runner.requests
 
 
 @pytest.mark.asyncio
