@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+__all__ = ["MAX_LONG_POLL_SECONDS", "AgentCliClient", "AgentCliRefusedError", "AgentCliUnavailableError"]
+
 import base64
 import os
 from contextlib import contextmanager, suppress
