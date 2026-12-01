@@ -341,7 +341,9 @@ async def test_idle_entries_are_idempotent_but_cannot_be_added_after_progress() 
     recorder.bind(reply)
     pending = PendingIdleCompaction("idle-1", 123, 456, "m" * 400, 800, 80, 2, 2, summary_row_id=1)
     clear = AsyncMock()
+    assert not recorder.has_pending_acknowledgments()
     assert recorder.record_idle(pending, clear)
+    assert recorder.has_pending_acknowledgments()
     assert recorder.version == 1
     reply.progressed = True
     assert recorder.record_idle(pending, clear)
@@ -357,6 +359,7 @@ async def test_idle_entries_are_idempotent_but_cannot_be_added_after_progress() 
     await recorder.mark_delivered(content)
     await recorder.mark_delivered(content)
     clear.assert_awaited_once()
+    assert not recorder.has_pending_acknowledgments()
 
 
 def test_unbound_recorder_anchors_at_zero() -> None:

@@ -95,6 +95,10 @@ class ReplyCompactions:
         self.version += 1
         return True
 
+    def has_pending_acknowledgments(self) -> bool:
+        """Return whether an idle entry still awaits delivery acknowledgment."""
+        return bool(self._on_idle_delivered)
+
     async def mark_delivered(self, entries: object) -> None:
         """Acknowledge entries in the payload accepted by Matrix or owed by the durable outbox."""
         if not self._on_idle_delivered or not isinstance(entries, list):

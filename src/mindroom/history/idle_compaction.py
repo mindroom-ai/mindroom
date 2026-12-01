@@ -306,7 +306,7 @@ async def compact_idle_scope(  # noqa: C901
         clock=clock,
     )
 
-    async def complete(outcome: CompactionOutcome) -> CompactionOutcome:
+    async def persist_pending_marker(outcome: CompactionOutcome) -> CompactionOutcome:
         if (summary := session.summary) is None or (row_id := summary.row_id) is None:
             logger.warning("Idle compaction summary row not loaded", session_id=session.session_id)
             return outcome
@@ -363,7 +363,7 @@ async def compact_idle_scope(  # noqa: C901
         replay_window_tokens=plan.replay_window_tokens,
         threshold_tokens=idle_threshold,
         progress=None,
-        complete=complete,
+        complete=persist_pending_marker,
         model=fork.sizer.model,
         fork=fork,
         require_unmodified_tail=True,

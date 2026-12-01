@@ -64,13 +64,8 @@ from mindroom.final_delivery import (
     TurnProgress,
     outcome_label,
 )
-from mindroom.history.storage import (
-    latest_summary_row_id,
-    read_scope_state,
-    set_pending_idle_compaction,
-    with_force_compaction,
-)
-from mindroom.history.types import CompactionLifecycleStart, CompactionOutcome, HistoryScope, PendingIdleCompaction
+from mindroom.history.storage import read_scope_state, with_force_compaction
+from mindroom.history.types import CompactionLifecycleStart, CompactionOutcome, HistoryScope
 from mindroom.hooks import (
     EVENT_MESSAGE_AFTER_RESPONSE,
     EVENT_MESSAGE_BEFORE_RESPONSE,
@@ -146,7 +141,7 @@ from tests.conftest import (
     unwrap_extracted_collaborator,
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call
-from tests.history_helpers import seed_summary
+from tests.history_helpers import seed_pending_idle_compaction
 from tests.journal_membership_helpers import admit_room_membership
 from tests.judgment_helpers import install_judgment_post
 from tests.response_attempt_helpers import install_direct_response_admission
@@ -167,6 +162,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
+    from mindroom.history.types import PendingIdleCompaction
     from mindroom.judgment.client import JudgmentClient
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.users import AgentMatrixUser
@@ -199,12 +195,7 @@ def _seed_pending_idle(bot: AgentBot, session_id: str) -> tuple[ConversationStor
     scope = HistoryScope("agent", bot.agent_name)
     storage = bot._conversation_state_writer.create_storage(None, scope=scope)
     session = ConversationSession(session_id=session_id, kind="agent", owner_id=bot.agent_name)
-    seed_summary(storage, session, scope, "Earlier work summarized")
-    row_id = latest_summary_row_id(storage, session)
-    assert row_id is not None
-    pending = PendingIdleCompaction("idle-entry", 123, 45, "default", 1800, 80, 2, 2, summary_row_id=row_id)
-    set_pending_idle_compaction(storage, session=session, pending=pending)
-    return storage, pending
+    return storage, seed_pending_idle_compaction(storage, session)
 
 
 def _consuming_send(

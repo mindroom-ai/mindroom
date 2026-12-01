@@ -1163,7 +1163,7 @@ class DeliveryGateway:
             if (
                 write.handle is not None
                 and not write.placeholder_only
-                and content.get(constants.COMPACTIONS_CONTENT_KEY)
+                and write.handle.compactions.has_pending_acknowledgments()
                 and recorded
             ):
                 await self._acknowledge_reply_compactions(write.handle.compactions, recorded[0])
