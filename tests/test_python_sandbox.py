@@ -359,7 +359,18 @@ async def test_sleep_does_not_consume_wall_time() -> None:
 
 @pytest.mark.parametrize(
     ("code", "source", "exception", "printed"),
-    [("x = 1\nx =", "x =", "SyntaxError", False), ("print('before')\n1 / 0", "1 / 0", "ZeroDivisionError", True)],
+    [
+        ("x = 1\nx =", "x =", "SyntaxError", False),
+        ("print('before')\n1 / 0", "1 / 0", "ZeroDivisionError", True),
+        (
+            'print("before")\nraise TimeoutError("retry budget exhausted")',
+            'raise TimeoutError("retry budget exhausted")',
+            "TimeoutError: retry budget exhausted",
+            True,
+        ),
+        ('x = 1\nraise MemoryError("custom")', 'raise MemoryError("custom")', "MemoryError: custom", False),
+    ],
+    ids=["syntax", "runtime", "guest-timeout", "guest-memory-error"],
 )
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("monty")

@@ -1180,8 +1180,14 @@ Path({str(path)!r}).write_text('should not reach the host')
     [
         ("x = 1\nx =", [(2, "x =")], "SyntaxError"),
         ("def fail():\n    return 1 / 0\nfail()", [(3, "fail()"), (2, "return 1 / 0")], "ZeroDivisionError"),
+        (
+            'raise TimeoutError("retry budget exhausted")',
+            [(1, 'raise TimeoutError("retry budget exhausted")')],
+            "TimeoutError: retry budget exhausted",
+        ),
+        ('raise MemoryError("custom")', [(1, 'raise MemoryError("custom")')], "MemoryError: custom"),
     ],
-    ids=["syntax", "runtime"],
+    ids=["syntax", "runtime", "guest-timeout", "guest-memory-error"],
 )
 @pytest.mark.asyncio
 async def test_guest_traceback_shows_only_guest_frames(
@@ -1199,6 +1205,58 @@ async def test_guest_traceback_shows_only_guest_frames(
         assert f"\n    {statement}\n" in result
     assert exception in result
     assert str(monty_runtime.resolve_monty_binary()) not in result
+
+
+@pytest.mark.parametrize(
+    ("source", "line", "summary"),
+    [
+        (
+            f"import json\njson.loads({('[' + '0, ' * 1100 + ']')!r})",
+            2,
+            "JSONDecodeError: Illegal trailing comma before end of array: line 1 column 3300 (char 3299)",
+        ),
+        (
+            "def f():\n    return g()\ndef g():\n    return f()\nf()",
+            5,
+            "RecursionError: maximum recursion depth exceeded",
+        ),
+    ],
+    ids=["long-source-line", "deep-traceback"],
+)
+@pytest.mark.asyncio
+async def test_long_traceback_keeps_exception_summary(
+    authority: DetachedRequesterContext,
+    source: str,
+    line: int,
+    summary: str,
+) -> None:
+    """Keep the traceback location and final exception even when source or frames exhaust the cap."""
+    result = await _script_result(source, authority, error=True)
+    error, _, footer = result.partition("\n\n")
+    assert error.startswith(f'Traceback (most recent call last):\n  File "main.py", line {line},')
+    assert error.splitlines()[-1].endswith(summary)
+    assert "... (truncated)\n" in error
+    assert len(error.encode("utf-8")) <= 2048
+    assert footer.startswith("Tool calls:")
+
+
+@pytest.mark.asyncio
+async def test_long_exception_message_keeps_traceback_location(authority: DetachedRequesterContext) -> None:
+    """An oversized Unicode message leaves room for the traceback and stays within the byte cap."""
+    result = await _script_result("raise ValueError('🙂' * 1200)", authority, error=True)
+    error = result.partition("\n\n")[0]
+    assert 'File "main.py", line 1' in error
+    summary = error.splitlines()[-1]
+    assert summary.startswith("ValueError: 🙂")
+    assert summary.endswith("... (truncated)")
+    assert len(error.encode("utf-8")) <= 2048
+
+
+@pytest.mark.asyncio
+async def test_cpu_deadline_stays_a_one_line_error(authority: DetachedRequesterContext) -> None:
+    """A real deadline is reported without a guest traceback."""
+    result = await _script_result("while True:\n    pass", authority, script_timeout=0.5, error=True)
+    assert result.partition("\n\n")[0] == "TimeoutError: Code Mode reached its time limit."
 
 
 @pytest.mark.asyncio

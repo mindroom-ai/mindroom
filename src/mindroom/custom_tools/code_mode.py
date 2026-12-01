@@ -510,7 +510,7 @@ class CodeModeTools(Toolkit):
                 is_error=True,
             )
         except monty_runtime.MontyExecutionError as exc:
-            error, worker_failed = monty_runtime.bounded_sandbox_text((str(exc),), 2048), exc.worker_failed
+            error, worker_failed = exc.bounded_message(2048), exc.worker_failed
         summary = monty_runtime.bounded_sandbox_text((calls.summary(),), 4096)
         budget = DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES - len(summary.encode("utf-8")) - 2
         if error:

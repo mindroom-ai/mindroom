@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import re
 import site
 import sys
 import sysconfig
@@ -245,9 +246,21 @@ def _sandbox_slots() -> asyncio.Semaphore:
 class MontyExecutionError(Exception):
     """A model-safe display message and whether the worker itself failed."""
 
-    def __init__(self, message: str, *, worker_failed: bool = False) -> None:
+    def __init__(self, message: str, *, summary: str | None = None, worker_failed: bool = False) -> None:
         super().__init__(message)
+        self._summary = summary
         self.worker_failed = worker_failed
+
+    def bounded_message(self, limit: int) -> str:
+        """Keep the exception summary alongside the first frames when a traceback is cut."""
+        message = str(self)
+        bounded = bounded_sandbox_text((message,), limit)
+        if self._summary is None or message in (self._summary, bounded):
+            return bounded
+        trace = message.removesuffix(self._summary).removesuffix("\n")
+        summary = bounded_sandbox_text((self._summary,), limit // 2)
+        head = bounded_sandbox_text((trace,), limit - len(summary.encode("utf-8")) - 1)
+        return "\n".join(part for part in (head, summary) if part)
 
 
 @asynccontextmanager
@@ -301,17 +314,22 @@ async def monty_checkout(
             yield session
     except (monty.MontySyntaxError, monty.MontyRuntimeError) as exc:
         detail = exc.exception()
-        if isinstance(detail, TimeoutError):
-            message = timeout
-        elif show_traceback and not isinstance(detail, MemoryError):
-            # Monty labels the single script feed as REPL input regardless of the checkout's script name.
-            message = exc.display(format="traceback").replace(
-                '\n  File "<python-input-0>", line ',
-                '\n  File "main.py", line ',
-            )
-        else:
+        if isinstance(detail, TimeoutError) and not exc.traceback():
+            raise MontyExecutionError(timeout) from None
+        # Monty 1.7 attaches frames to heap-limit failures too and exposes no separate resource flag.
+        memory_limit = isinstance(detail, MemoryError) and re.fullmatch(
+            r"memory limit exceeded: [0-9]+ bytes > [0-9]+ bytes",
+            str(detail),
+        )
+        if not show_traceback or memory_limit:
             message = f"{type(detail).__name__}: {detail}"
-        raise MontyExecutionError(message) from None
+            raise MontyExecutionError(message) from None
+        # Monty labels the single script feed as REPL input regardless of the checkout's script name.
+        message = exc.display(format="traceback").replace(
+            '\n  File "<python-input-0>", line ',
+            '\n  File "main.py", line ',
+        )
+        raise MontyExecutionError(message, summary=exc.display(format="type-msg")) from None
     except monty.MontyCrashedError as exc:
         raise MontyExecutionError(timeout if exc.timed_out else worker_error, worker_failed=not exc.timed_out) from None
     except TimeoutError:
