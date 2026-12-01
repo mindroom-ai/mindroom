@@ -103,22 +103,6 @@ def single_attempt_transport() -> Iterator[None]:
         _SINGLE_ATTEMPT_TRANSPORT.reset(token)
 
 
-class _SingleAttemptClientConfig:
-    """Read through to the real config except for nio's two retry budgets."""
-
-    __slots__ = ("_config",)
-
-    max_limit_exceeded = 0
-    max_timeouts = 0
-
-    def __init__(self, config: nio.AsyncClientConfig) -> None:
-        self._config = config
-
-    def __getattr__(self, name: str) -> object:
-        """Read any other option, including dynamic headers, from the base config."""
-        return getattr(self._config, name)
-
-
 class MindRoomAsyncClient(nio.AsyncClient):
     """Matrix client for MindRoom-specific encrypted event behavior."""
 
@@ -129,7 +113,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
     def config(self) -> nio.AsyncClientConfig:
         """Return nio's config with task-local retry limits during single-attempt requests."""
         if _SINGLE_ATTEMPT_TRANSPORT.get():
-            return cast("nio.AsyncClientConfig", _SingleAttemptClientConfig(self._config))
+            return replace(self._config, max_limit_exceeded=0, max_timeouts=0)
         return self._config
 
     @config.setter

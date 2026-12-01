@@ -71,6 +71,7 @@ from mindroom.final_delivery import (
 from mindroom.history.types import CompactionLifecycleFailure, CompactionLifecycleStart, CompactionOutcome
 from mindroom.hooks.context import ResponseDraft
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, MatrixDeliveryFailure, MatrixDeliveryFailureKind
+from mindroom.matrix.client_session import MindRoomAsyncClient, matrix_client_config
 from mindroom.matrix.large_messages import (
     _MATRIX_EVENT_HARD_LIMIT,
     _calculate_delivery_event_size,
@@ -1422,6 +1423,73 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             "question_text": "Pick",
             "source_event_id": "$cause",
         }
+
+    @pytest.mark.parametrize("for_recovery", [False, True], ids=["live", "recovery"])
+    async def test_sidecar_rate_limit_retries_only_live(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+        for_recovery: bool,
+    ) -> None:
+        """A short outage must not turn a live interactive answer into a recovered message without buttons."""
+        gateway = _gateway(tmp_path, alice)
+        client = MindRoomAsyncClient(
+            "https://matrix.example.org",
+            _AGENT_USER_ID,
+            "CURRENT-DEVICE",
+            config=matrix_client_config(),
+        )
+        client.user_id = _AGENT_USER_ID
+        client.access_token = "test-token"  # noqa: S105
+        client.rooms[_ROOM_ID] = nio.MatrixRoom(_ROOM_ID, _AGENT_USER_ID)
+        client.room_get_event = AsyncMock(side_effect=_delivered_event_response)
+        client.room_send = AsyncMock(return_value=nio.RoomSendResponse("$sent", _ROOM_ID))
+        gateway.deps.runtime.client = client
+
+        def http_response(status: int, body: dict[str, object]) -> SimpleNamespace:
+            return SimpleNamespace(
+                status=status,
+                content_type="application/json",
+                content_disposition=None,
+                json=AsyncMock(return_value=body),
+            )
+
+        transport = AsyncMock(
+            side_effect=[
+                http_response(429, {"errcode": "M_LIMIT_EXCEEDED", "error": "Try later", "retry_after_ms": 60_000}),
+                http_response(200, {"content_uri": "mxc://example.org/sidecar"}),
+            ],
+        )
+        client.client_session = MagicMock(spec=aiohttp.ClientSession, request=transport)
+        body = "x" * 70_000
+        sleep = AsyncMock()
+        with patch("nio.client.async_client.asyncio.sleep", sleep):
+            if for_recovery:
+                target = MessageTarget.resolve(_ROOM_ID, None, "$cause")
+                intent = await gateway._capture_response_intent(target, {"msgtype": "m.text", "body": body})
+                assert isinstance(intent, dict)
+                assert await alice.enqueue_matrix_delivery(
+                    delivery_id="$cause",
+                    stage=DeliveryStage.FINAL,
+                    room_id=_ROOM_ID,
+                    thread_id=None,
+                    response_intent=intent,
+                )
+                assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=0, failed=1)
+                assert (await _turn_row(alice, DeliveryStage.FINAL)).response_intent == intent
+                transport.assert_awaited_once()
+                sleep.assert_not_awaited()
+                client.room_send.assert_not_awaited()
+            else:
+                question = '\n\n```interactive\n{"question":"Pick","options":[{"emoji":"✅","label":"Yes","value":"yes"}]}\n```'
+                outcome = await final_in_span(gateway, alice, self._final_request(body + question))
+                assert outcome.ending == Completed()
+                assert outcome.event_id == "$sent"
+                assert outcome.interactive_metadata is not None
+                assert outcome.interactive_metadata.option_map["✅"] == "yes"
+                assert transport.await_count == 2
+                sleep.assert_awaited_once_with(60.0)
+                client.room_send.assert_awaited_once()
 
     async def test_adopted_event_projection_uses_the_content_matrix_returned(self, tmp_path: Path) -> None:
         """Recovery must not project one frozen candidate onto a different adopted event."""

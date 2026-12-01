@@ -827,9 +827,11 @@ async def test_prepare_large_message_missing_sidecar_file_metadata_falls_back_to
         *,
         room_encrypted: bool,
         durable: bool,
+        single_attempt: bool,
     ) -> tuple[str, dict[str, object] | None]:
         assert room_encrypted is False
         assert durable is False
+        assert not single_attempt
         return "mxc://server/missing-metadata", file_info
 
     monkeypatch.setattr("mindroom.matrix.large_messages.upload_json_sidecar", missing_file_metadata)
@@ -854,9 +856,11 @@ async def test_prepare_large_message_encrypted_incomplete_file_metadata_falls_ba
         *,
         room_encrypted: bool,
         durable: bool,
+        single_attempt: bool,
     ) -> tuple[str, dict[str, object]]:
         assert room_encrypted is True
         assert durable is False
+        assert not single_attempt
         return "mxc://server/incomplete-encrypted-metadata", {
             "size": 123,
             "mimetype": "application/json",
@@ -897,9 +901,11 @@ async def test_prepare_large_message_encrypted_valid_sidecar_keeps_file_preview(
         *,
         room_encrypted: bool,
         durable: bool,
+        single_attempt: bool,
     ) -> tuple[str, dict[str, object]]:
         assert room_encrypted is True
         assert durable is False
+        assert not single_attempt
         return mxc_uri, file_info
 
     client = _UploadClient(nio.UploadResponse("mxc://server/unused"))
@@ -927,9 +933,11 @@ async def test_prepare_streaming_edit_encrypted_incomplete_file_metadata_omits_s
         *,
         room_encrypted: bool,
         durable: bool,
+        single_attempt: bool,
     ) -> tuple[str, dict[str, object]]:
         assert room_encrypted is True
         assert durable is False
+        assert not single_attempt
         return "mxc://server/incomplete-streaming-sidecar", {
             "size": 123,
             "mimetype": "application/json",

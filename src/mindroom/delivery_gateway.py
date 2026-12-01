@@ -2480,6 +2480,7 @@ class DeliveryGateway:
         pending: MatrixDelivery,
         *,
         resolved_edits_event_id: str | None,
+        for_recovery: bool,
         on_failure: Callable[[MatrixDeliveryFailure], None] | None = None,
     ) -> bool:
         """Materialize the actual event and any continuations before the first claim."""
@@ -2544,6 +2545,7 @@ class DeliveryGateway:
                     room_encrypted=encryption,
                     prepare_for_encrypted_delivery=True,
                     wait_for_upload_outage=False,
+                    single_attempt=for_recovery,
                 )
             except MatrixSidecarUploadError as error:
                 if on_failure is not None:
