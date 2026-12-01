@@ -164,7 +164,7 @@ def test_background_tool_ignores_cached_keyword_but_accepts_it_in_payload_mappin
     assert [json.loads(body)["arguments"] for _, _, _, _, body in seen] == [
         {"path": "a"},
         {"cached": "payload", "path": "b"},
-        {"args": "true", "timeout": 3600, "tail": 2000},
+        {"args": "true", "kill_after": 3600, "tail": 2000},
     ]
 
 

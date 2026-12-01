@@ -543,7 +543,7 @@ def test_inline_cache_control_is_ignored_but_mapping_can_pass_cached(cli_client:
         {"cached": "payload"},
     )
     assert second["arguments"] == {}
-    assert shell["arguments"] == {"args": "true", "timeout": 3600, "tail": 2000}
+    assert shell["arguments"] == {"args": "true", "kill_after": 3600, "tail": 2000}
 
 
 @pytest.mark.parametrize(
