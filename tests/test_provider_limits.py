@@ -566,6 +566,42 @@ async def test_codex_openrouter_and_payg_probes_and_gateway_guard(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("base_url", "should_probe"),
+    [
+        ("https://openrouter.ai:8443/api/v1", False),
+        ("https://openrouter.ai:bad/api/v1", False),
+        ("https://openrouter.ai:4\t43/api/v1", False),
+        ("https://www.openrouter.ai/api/v1", False),
+        ("https://OpenRouter.ai:443/api/v1", True),
+    ],
+)
+async def test_openrouter_limits_only_probe_the_default_authority(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    base_url: str,
+    should_probe: bool,
+) -> None:
+    """A key configured for a different authority is never sent to OpenRouter's default key endpoint."""
+    requests: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return httpx.Response(200, json={"data": {"limit": None}})
+
+    _mock_httpx(monkeypatch, handle)
+    monkeypatch.setattr(provider_limits, "collect_admin_daily_usage_with_entities", lambda **_kw: _empty_daily_usage())
+    model = ModelConfig(provider="openrouter", id="test-model", api_key="test-key", extra_kwargs={"base_url": base_url})
+    await get_provider_usage_snapshot(
+        config=Config(models={"default": model}),
+        runtime_paths=test_runtime_paths(tmp_path),
+        now=FIXED_NOW,
+    )
+
+    assert requests == ([provider_probes.OPENROUTER_KEY_URL] if should_probe else [])
+
+
+@pytest.mark.asyncio
 async def test_ai_policy_reload_blocks_provider_limit_probes_but_keeps_attributed_usage(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -615,6 +651,11 @@ async def test_ai_policy_reload_blocks_provider_limit_probes_but_keeps_attribute
         ({"base_url": "http://127.0.0.1:4000"}, False),
         ({"client_params": {"base_url": "http://127.0.0.1:4000"}}, False),
         ({"base_url": "https://chatgpt.com/backend-api/codex/"}, True),
+        ({"base_url": "https://ChatGPT.com:443/backend-api/codex/"}, True),
+        ({"base_url": "https://chatgpt.com:8443/backend-api/codex"}, False),
+        ({"base_url": "https://chatgpt.com:bad/backend-api/codex"}, False),
+        ({"base_url": "https://chatgpt.com:443/backend-api/other"}, False),
+        ({"base_url": "https://chatgpt.com:443/backend-api/codex?"}, False),
     ],
 )
 async def test_policy_checks_the_codex_endpoint_before_probing_limits(

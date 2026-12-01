@@ -2,14 +2,17 @@
 
 - **Date:** 2026-11-30
 - **Branch:** `feat/ai-trust-gate`
-**Target size:** ~670–830 net production LOC (~34–36 Python files + `tach.toml`), ~600–750 test LOC
+- **Original size estimate:** ~670–830 net production LOC (~34–36 Python files + `tach.toml`), ~600–750 test LOC
+- **Landed PR 1 scope:** Roughly 1,900 net lines across 100 backend source files and 4,000 net test lines, plus dashboard tag editing and schema updates, operator docs, and Tach changes.
+  In addition to the original gates and audit, PR 1 covers provider setup and credential probes, worker protocol v16 with per-call policy rather than startup projection, and the retained-handle and reload paths in §5.3.
+  Per-agent trust zones remain out of scope.
 
 ## 1. Goal, Threat Model & Scope
 
 Give MindRoom operators explicit, declarative, fail-closed control over which configured AI endpoints MindRoom may send data to, plus an offline audit view showing every outbound AI call site in a deployment.
 
 ### Honest boundary (read first)
-- **`ai_policy` is a misconfiguration guard for MindRoom's AI call sites — not a data-exfiltration firewall.** It guarantees MindRoom's own LLM, embedding, rerank, judgment, speech, call, and AI-service toolkit paths never send data to unapproved configured AI destinations.
+- **`ai_policy` is a misconfiguration guard for MindRoom's AI call sites — not a data-exfiltration firewall.** It refuses unapproved configured destinations at MindRoom's LLM, embedding, rerank, judgment, speech, call, and AI-service toolkit gates, subject to the reload boundary in §5.3.
 - **How it relates to `egress_broker`:** `egress_broker` is a credential-injecting TLS proxy for isolated worker shells (it keeps API secrets out of worker code and tunnels unmatched hosts blind). `ai_policy` governs MindRoom's in-process AI destinations and AI-service toolkits. Hard air-gapped or multi-room exfiltration guarantees against `shell`, `browser`, MCP servers, or custom plugins require an OS/network egress allowlist and/or a dedicated MindRoom instance.
 
 ### Design principles
@@ -210,12 +213,20 @@ Two subtle call sites handled explicitly:
   2. **Active AI destinations table:** `Site | Purpose | Destination | Provider / Host | Tags | Accepted | Verdict` (with explicit rows for `agents.*`, `teams.*`, `room_models.*`, `room_thread_summary_models.*`, `budgets.fallback_model`, `router.model`, active judgments, `defaults.thread_summary_model`, `defaults/agents.*.compaction.{model,fallback_model}`, `calls.transcripts.notes_model`, `memory.embedder`, `memory.llm` including implicit Ollama, `memory.auto_flush`, `knowledge_graph.model`, `knowledge_bases.*.chunk_context_model`, `skill_learning.model`, `reranker`, `voice.stt`, `voice.intelligence.model`, active `calls.agents` profiles, fallback chains, and pre-filter enabled `ai_service_tool`s).
   3. **Ungoverned egress section:** informational list of configured `mcp_servers`, enabled non-AI network/code tools (`shell`, `browser`, `website`, `serper`, `duckduckgo`, etc.), and loaded plugins, with a 1-line note clarifying that `ai_policy` covers MindRoom AI destinations while `egress_broker` / OS firewalls govern general shell/network egress.
 
-### 5.3 Reload boundary (stated honestly)
-- New turns and voice/call sessions use the published config; provider, embedder, and judgment checks occur at build or bind time, not on every request through a retained client.
-- `embedder_client_signature` makes subsequent runtime acquisitions replace cached clients when embedding policy or destination tags change, without invalidating the stored vector index.
-- The tool bridge checks live policy on invocation where a live runtime is available, including for tools constructed before the reload.
-- Queued knowledge refreshes use the latest config for bases the runtime knows about, and a memory auto-flush pass abandons unstarted conversations when its config changes.
-- Changes to `ai_policy` or destination tags restart bots already in active calls so the kill switch ends live calls immediately; other in-flight requests, active voice sessions, and already-spawned refresh subprocesses are not cancelled by this policy.
+### 5.3 Reload boundary
+- New turns and call sessions use the published config.
+  Providers and their fallback chains check their bound config, and retained probability judgment evaluators are not revalidated against live policy on each evaluation.
+- Where live config is available, the tool bridge rechecks AI-service tools at invocation, retained memory tools apply live trust rules without changing stores or destinations, deferred rerankers recheck before scoring, and retained knowledge readers recheck immediately before embedding each search query.
+  Under a tag allowlist, a retained destination can rely only on tags it still shares with the live destination and only while the compared settings still match; retagging a replacement does not authorize sending to the old one.
+  Without live config, the bridge, memory tools, and deferred rerankers use their captured config, and the knowledge reader relies on the policy check at embedder construction.
+- `memory(add)` checks again after the similar-memory lookup and before storing, because the lookup can yield across a reload.
+  A memory auto-flush pass leaves the rest of the pass for the new config and checks for supersession after awaited lookups before starting extraction.
+- Subsequent knowledge reader acquisitions replace cached clients when embedding policy or destination tags change without invalidating stored vectors.
+  The live check in retained knowledge search is not a general live check in every embedder call or SDK retry.
+- Before spawning a queued knowledge refresh, the scheduler compares its captured AI settings with the published config when policy is active in either generation and refuses work whose relevant settings changed.
+  Already spawned refresh subprocesses keep the snapshot they started with.
+- Changes to `ai_policy` or destination tags restart bots in active Matrix calls, and retiring call managers skip teardown Mem0 extraction when the incoming policy denies the retained extraction model or embedder.
+  Reload is not a synchronous kill switch for other in-flight requests, active voice sessions, or tool or worker calls that already passed their policy check.
 
 ---
 
@@ -225,12 +236,12 @@ PR 1 computes an instance-wide allowlist.
 Per-agent policy in PR 2 should narrow that allowlist by intersection, never widen it:
 1. Propagate the active per-agent allowlist (`ContextVar` in-turn + explicit serialization across subagent continuations, background jobs, and worker requests).
 2. Pass the scope to policy checks and add per-scope checks wherever clients, evaluators, or other handles outlive the scope that built them.
-   PR 1 intentionally has no stream-time provider, per-embedding, or evaluation-time judgment gate; PR 2 must check at use or bind/cache by scope where needed.
+   PR 1 does not provide general live revalidation inside provider streams, embedder clients, or bound probability judgment evaluators; PR 2 must check at use or bind/cache by scope where needed.
 3. Add per-agent `AgentTools` filtering (+2 LOC) and per-agent rows in `ai_policy_audit.py`.
 
 ---
 
-## 7. Verification & Zero-Request Canary Plan (~600–750 test LOC)
+## 7. Original Verification & Zero-Request Canary Plan (~600–750 test LOC)
 
 Two focused test files matching the ~1:1 test:prod target:
 
@@ -250,7 +261,7 @@ Two focused test files matching the ~1:1 test:prod target:
 
 ---
 
-## 8. File-by-File Net Prod LOC Budget
+## 8. Original File-by-File Net Prod LOC Budget
 
 | Area | Files | Est. Net Prod LOC |
 |---|---|---:|

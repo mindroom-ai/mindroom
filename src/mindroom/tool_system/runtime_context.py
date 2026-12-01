@@ -621,10 +621,7 @@ def live_runtime_config() -> Config | None:
     """Return this conversation or detached request's current runtime config, if available."""
     if (context := get_tool_runtime_context()) is not None:
         if context.config_provider is None and context.orchestrator is not None:
-            from mindroom.config.main import Config  # noqa: PLC0415
-
-            if isinstance(live := getattr(context.orchestrator, "config", None), Config):
-                return live
+            return context.orchestrator.config
         return context.current_config
     if (detached := get_detached_requester_context()) is not None:
         return detached.config_provider()

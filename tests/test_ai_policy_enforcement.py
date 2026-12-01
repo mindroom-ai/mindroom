@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast
-from unittest.mock import AsyncMock, MagicMock, Mock
+from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from structlog.testing import capture_logs
@@ -62,7 +61,6 @@ from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import (
     DetachedRequesterContext,
     detached_requester_context,
-    live_runtime_config,
     tool_runtime_context,
 )
 from mindroom.tool_system.tool_function import ToolFunction
@@ -81,7 +79,6 @@ if TYPE_CHECKING:
 
     from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
-    from mindroom.runtime_protocols import OrchestratorRuntime
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 
@@ -503,28 +500,6 @@ def _retained_tool_context(
         conversation_reader=Mock(),
         relations=Mock(),
     )
-
-
-@pytest.mark.parametrize("orchestrator_kind", ["no_config", "mock_config", "live_config"])
-def test_live_runtime_config_requires_a_real_orchestrator_config(
-    runtime_paths: RuntimePaths,
-    orchestrator_kind: str,
-) -> None:
-    """Use a real live config when available, but never let an incomplete runtime stand-in hide the pinned policy."""
-    config = Config(ai_policy=AIPolicyConfig(default=["trusted"]))
-    live = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
-    orchestrator = {
-        "no_config": SimpleNamespace(),
-        "mock_config": MagicMock(),
-        "live_config": SimpleNamespace(config=live),
-    }[orchestrator_kind]
-    context = replace(
-        _retained_tool_context(config, runtime_paths),
-        orchestrator=cast("OrchestratorRuntime", orchestrator),
-    )
-
-    with tool_runtime_context(context):
-        assert live_runtime_config() is (live if orchestrator_kind == "live_config" else config)
 
 
 @pytest.mark.asyncio

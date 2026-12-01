@@ -54,12 +54,13 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_cli.lifetime import CliTurnLifetime
+    from mindroom.agent_cli.session import TurnToolRegistry
     from mindroom.agent_cli.turn import LiveTurnTools
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.toolkits import AdaptedToolkit
 
 
-def _runtime_context(tmp_path: Path) -> ToolRuntimeContext:
+def _runtime_context(tmp_path: Path, *, cli_registry: TurnToolRegistry | None = None) -> ToolRuntimeContext:
     paths = RuntimePaths(
         config_path=tmp_path / "config.yaml",
         config_dir=tmp_path,
@@ -75,6 +76,9 @@ def _runtime_context(tmp_path: Path) -> ToolRuntimeContext:
         ),
         paths,
     )
+    orchestrator = None
+    if cli_registry is not None:
+        orchestrator = SimpleNamespace(config=config, agent_cli_registry=cli_registry, budgets=None)
     return replace(
         make_test_tool_runtime_context(
             agent_name="helper",
@@ -91,6 +95,7 @@ def _runtime_context(tmp_path: Path) -> ToolRuntimeContext:
             runtime_paths=runtime_paths_for(config),
             relations=make_relation_lookup(),
             conversation_reader=make_conversation_reader_mock(),
+            orchestrator=orchestrator,
         ),
         correlation_id="correlation-1",
         membership_turn_id="$driving:example.test",

@@ -180,7 +180,7 @@ describe("VoiceConfig", () => {
     });
   });
 
-  it("normalizes and saves voice settings without rewriting the provider", async () => {
+  it("normalizes the STT host and clears tags on a model edit", async () => {
     const config = createConfig();
     if (!config.voice) throw new Error("Expected voice config");
     config.voice.stt.host = "http://localhost:8080/";
@@ -206,7 +206,6 @@ describe("VoiceConfig", () => {
           provider: "openai_compatible",
           model: "local-whisper",
           host: "http://localhost:8080",
-          tags: ["local"],
         },
         intelligence: {
           model: "default",

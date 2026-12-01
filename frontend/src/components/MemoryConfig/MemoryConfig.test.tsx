@@ -114,27 +114,37 @@ describe("MemoryConfig", () => {
     expect(hostInput).toBeInTheDocument();
   });
 
-  it("binds the OpenAI embedder to a named credential service", async () => {
+  it("clears tags when the OpenAI embedder changes credential service", () => {
+    mockStore({
+      memory: {
+        embedder: {
+          provider: "openai",
+          tags: ["local"],
+          config: {
+            model: "text-embedding-3-small",
+            credentials_service: "embedding-local",
+          },
+        },
+      },
+    });
     render(<MemoryConfig />);
 
-    const credentialsServiceInput = document.getElementById(
-      "credentials-service",
-    ) as HTMLInputElement;
-    fireEvent.change(credentialsServiceInput, {
+    fireEvent.change(screen.getByLabelText("Credential Service"), {
       target: { value: "embedding-production" },
     });
 
-    await waitFor(() => {
-      expect(mockUpdateMemoryConfig).toHaveBeenCalledWith(
-        expect.objectContaining({
-          embedder: expect.objectContaining({
-            config: expect.objectContaining({
-              credentials_service: "embedding-production",
-            }),
-          }),
-        }),
-      );
-    });
+    expect(mockUpdateMemoryConfig).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        embedder: {
+          provider: "openai",
+          config: {
+            model: "text-embedding-3-small",
+            host: "",
+            credentials_service: "embedding-production",
+          },
+        },
+      }),
+    );
   });
 
   it("removes a cleared credential service from saved config", async () => {
@@ -715,8 +725,8 @@ describe("MemoryConfig", () => {
     expect(mockUpdateMemoryConfig).not.toHaveBeenCalled();
   });
 
-  it("edits embedder options the page does not render through More embedder settings", () => {
-    mockStore(mockConfig, {
+  function renderMoreEmbedderSettings(config = mockConfig) {
+    mockStore(config, {
       agents: [],
       rooms: [],
       diagnostics: [],
@@ -736,6 +746,11 @@ describe("MemoryConfig", () => {
                 anyOf: [{ type: "integer", minimum: 1 }, { type: "null" }],
                 default: null,
               },
+              api_key: {
+                anyOf: [{ type: "string" }, { type: "null" }],
+                default: null,
+                "x-mindroom": { secret: true },
+              },
             },
           },
         },
@@ -748,6 +763,10 @@ describe("MemoryConfig", () => {
     fireEvent.click(
       screen.getByRole("button", { name: /More embedder settings/ }),
     );
+  }
+
+  it("edits embedder options the page does not render through More embedder settings", () => {
+    renderMoreEmbedderSettings();
     fireEvent.change(screen.getByRole("spinbutton", { name: "Dimensions" }), {
       target: { value: "768" },
     });
@@ -755,6 +774,28 @@ describe("MemoryConfig", () => {
     expect(mockUpdateConfigValue).toHaveBeenLastCalledWith(
       ["memory", "embedder", "config", "dimensions"],
       768,
+    );
+  });
+
+  it("clears tags when More embedder settings changes the explicit API key", () => {
+    const previous = mockConfig.memory!.embedder;
+    const embedder = {
+      ...previous,
+      tags: ["local"],
+      config: { ...previous.config, api_key: "old-key" },
+    };
+    renderMoreEmbedderSettings({ memory: { embedder } });
+
+    fireEvent.change(screen.getByLabelText("API key"), {
+      target: { value: "new-key" },
+    });
+
+    expect(mockUpdateConfigValue).toHaveBeenCalledExactlyOnceWith(
+      ["memory", "embedder"],
+      {
+        provider: "openai",
+        config: { model: "text-embedding-3-small", api_key: "new-key" },
+      },
     );
   });
 });

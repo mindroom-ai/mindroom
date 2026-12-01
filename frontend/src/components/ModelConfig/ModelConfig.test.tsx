@@ -238,7 +238,7 @@ describe("ModelConfig", () => {
     expect(screen.getByDisplayValue("claude-haiku-4-5")).toBeTruthy();
   });
 
-  it("saves inline name and model-id edits", async () => {
+  it("clears trust tags when saving an edited model ID", async () => {
     render(<ModelConfig />);
 
     fireEvent.click(screen.getByText("anthropic"));
@@ -258,15 +258,14 @@ describe("ModelConfig", () => {
     await waitFor(() => {
       expect(mockStore.updateConfigValue).toHaveBeenCalledWith(
         ["models", "anthropic-fast"],
-        expect.objectContaining({
+        {
           provider: "anthropic",
           id: "claude-sonnet-5",
-          tags: ["trusted"],
           // Budget prices are edited on the Budgets page and survive row edits.
           pricing: { input: 1, output: 5 },
           // Reasoning levels are authored in YAML or More settings and survive row edits.
           reasoning: { levels: ["low", "high"], default: "low" },
-        }),
+        },
       );
       expect(mockStore.deleteModel).toHaveBeenCalledWith("anthropic");
     });

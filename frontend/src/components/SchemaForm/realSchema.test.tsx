@@ -428,13 +428,13 @@ describe("forms rendered from the real configuration schema", () => {
   );
 
   it.each([
-    ["stt", "host", "http://stt.local/v1", "https://other.example/stt", false],
-    ["tts", "host", "http://tts.local/v1", "https://other.example/tts", false],
-    ["tts", "provider", "openai", "openai_compatible", false],
-    ["tts", "model", "voice-model", "other-voice", true],
+    ["stt", "host", "http://stt.local/v1", "https://other.example/stt"],
+    ["tts", "host", "http://tts.local/v1", "https://other.example/tts"],
+    ["tts", "provider", "openai", "openai_compatible"],
+    ["tts", "model", "voice-model", "other-voice"],
   ] as const)(
-    "keeps cascaded call tags scoped when editing %s.%s",
-    (service, field, input, next, preservesTags) => {
+    "clears only the edited cascaded call service's tags when editing %s.%s",
+    (service, field, input, next) => {
       const profile = {
         backend: "cascaded",
         stt: {
@@ -455,7 +455,7 @@ describe("forms rendered from the real configuration schema", () => {
         config: setPathValue(state.config, path, profile),
       }));
       render(<VoiceConfig />);
-      const { tags, ...original } = profile[service];
+      const { tags: _tags, ...original } = profile[service];
 
       fireEvent.change(screen.getByDisplayValue(input), {
         target: { value: next },
@@ -466,13 +466,12 @@ describe("forms rendered from the real configuration schema", () => {
         [service]: {
           ...original,
           [field]: next,
-          ...(preservesTags ? { tags } : {}),
         },
       });
     },
   );
 
-  it("preserves judgment tags on field edits but not on a provider switch", () => {
+  it("keeps judgment tags on timeout edits but not provider switches", () => {
     useConfigStore.setState((state) => ({
       config: setPathValue(state.config, ["judgments", "default"], {
         provider: "typesafe",

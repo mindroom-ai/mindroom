@@ -148,8 +148,8 @@ def _saved(store: ConversationStore, session_id: str, record: RunRecord) -> tupl
     return persisted, session
 
 
-def _helper_runtime(tmp_path: Path, **helper) -> ToolRuntimeContext:
-    runtime = _runtime_context(tmp_path)
+def _helper_runtime(tmp_path: Path, *, cli_registry: TurnToolRegistry | None = None, **helper) -> ToolRuntimeContext:
+    runtime = _runtime_context(tmp_path, cli_registry=cli_registry)
     runtime.config.agents["helper"] = AgentConfig(display_name="Helper", memory_backend="file", **helper)
     runtime.config.administrators = [runtime.requester_id]
     return runtime
@@ -232,9 +232,7 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
     The follow-up turn, built afresh after the switch, sends the approval receipt the runner binds and the resume's
     system enrichment.
     """
-    runtime = _helper_runtime(tmp_path, tools=["shell", "thread_model"])
-    # The switch reads the runtime's budgets, which this runtime has none of.
-    runtime = replace(runtime, orchestrator=SimpleNamespace(agent_cli_registry=TurnToolRegistry(), budgets=None))
+    runtime = _helper_runtime(tmp_path, cli_registry=TurnToolRegistry(), tools=["shell", "thread_model"])
     persist_entity_accounts(runtime.config, runtime.runtime_paths)
     identity = runtime.execution_identity
     knowledge = _knowledge([])
@@ -369,8 +367,7 @@ async def test_a_recovered_call_s_follow_up_publishes_the_usage_its_turn_spent_b
     The checkpointed run's record carries that usage, as the turn stored it on the run, such as a model switch the
     turn continued.
     """
-    runtime = _helper_runtime(tmp_path, tools=["shell", "thread_model"])
-    runtime = replace(runtime, orchestrator=SimpleNamespace(agent_cli_registry=TurnToolRegistry()))
+    runtime = _helper_runtime(tmp_path, cli_registry=TurnToolRegistry(), tools=["shell", "thread_model"])
     persist_entity_accounts(runtime.config, runtime.runtime_paths)
     identity = runtime.execution_identity
     install_model_providers(monkeypatch, {"default": ScriptedModel([answer("Recovered.", usage(30, 3))])})
@@ -1097,13 +1094,9 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     requests. A shell that ``openclaw_compat`` brings in is approved under the preset and still runs as the agent's
     shell.
     """
-    runtime = _helper_runtime(tmp_path, tools=["openclaw_compat"] if preset else ["shell"])
     registry = TurnToolRegistry()
-    runtime = replace(
-        runtime,
-        storage_path=tmp_path / "attachments",
-        orchestrator=SimpleNamespace(agent_cli_registry=registry),
-    )
+    runtime = _helper_runtime(tmp_path, cli_registry=registry, tools=["openclaw_compat"] if preset else ["shell"])
+    runtime = replace(runtime, storage_path=tmp_path / "attachments")
     persist_entity_accounts(runtime.config, runtime.runtime_paths)
     effects = []
     shell_tokens = []
@@ -1524,12 +1517,15 @@ async def test_an_approved_call_of_an_implied_toolkit_runs_after_its_bash_stoppe
     to their own tool name did, so those resume the same way. The resumed call keeps that name in the reply's tool
     trace, also when the reply's records lost the paused trace.
     """
-    runtime = _helper_runtime(tmp_path, tools=["shell", {"matrix_message": {"defer": deferred}}])
+    registry = TurnToolRegistry()
+    runtime = _helper_runtime(
+        tmp_path,
+        cli_registry=registry,
+        tools=["shell", {"matrix_message": {"defer": deferred}}],
+    )
     runtime.config.tool_approval = ToolApprovalConfig(
         rules=[ApprovalRuleConfig(match="attachment", action="require_approval")],
     )
-    registry = TurnToolRegistry()
-    runtime = replace(runtime, orchestrator=SimpleNamespace(agent_cli_registry=registry))
     persist_entity_accounts(runtime.config, runtime.runtime_paths)
     identity = runtime.execution_identity
 
