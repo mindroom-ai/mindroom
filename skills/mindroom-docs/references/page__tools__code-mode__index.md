@@ -177,5 +177,6 @@ For shared CLI call budgets, receipt limits, and shell lifetimes, see [Approvals
 
 Unlike `mindroom-agent python`, [`code_mode`](https://docs.mindroom.chat/tools/execution-and-coding/#code_mode) runs each snippet in a fresh Monty sandbox without a shell grant.
 Discover tools with `list_tools()`, `search_tools()`, or `describe_tool()`, call one with `tool("toolkit.function", **arguments)`, or call several concurrently with `batch()`.
-Each snippet can make up to 64 tool calls within the remaining turn budget, with no shell or filesystem access, approvals, or interactive waits.
+Each snippet can make up to 64 tool calls within the remaining turn budget, with no direct shell or filesystem access.
+The guest catalog excludes the `shell` and `filesystem` toolkits, approval-gated tools, and tools that wait for human input.
 Nested calls leave summaries in history, not their arguments or raw results.
