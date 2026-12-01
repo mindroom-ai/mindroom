@@ -15284,18 +15284,21 @@ Most tools enable or disable individual functions with `enable_<function>` flags
 
 ## [`gmail`]
 
-`gmail` reads, searches, drafts, sends, replies to, stars, and labels mail in the connected Gmail account.
+`gmail` reads, searches, drafts, sends, replies to, stars, and labels mail in the connected Gmail account, and manages its filters.
 Connect the account through the `google_gmail` OAuth provider; when no usable connection exists, the tool replies with a link to connect.
 To use a Google Workspace service account instead, set `GOOGLE_SERVICE_ACCOUNT_FILE` to the key file path and `GOOGLE_DELEGATED_USER` to the mailbox to impersonate through domain-wide delegation.
 `gmail` always runs in the primary MindRoom runtime, even for agents whose other tools run in a worker, so workers never receive Google credentials.
 
 Its functions are grouped by risk boundary:
 
-- `gmail_read(action, ...)`: `latest`, `from_user`, `unread`, `starred`, `by_context`, `by_date`, `by_thread`, `search_emails`, `get_message`, `get_thread`, `search_threads`, `get_draft`, `list_drafts`, and `list_custom_labels`.
+- `gmail_read(action, ...)`: `latest`, `from_user`, `unread`, `starred`, `by_context`, `by_date`, `by_thread`, `search_emails`, `get_message`, `get_thread`, `search_threads`, `get_draft`, `list_drafts`, `list_custom_labels`, and `list_filters`.
 - `gmail_draft(action, ...)`: `create` and `update` drafts without sending.
 - `gmail_send(action, ...)`: `send` and `reply` to external recipients immediately.
 - `gmail_send_to_self(subject, body)`: always sends to the connected account's own address, so an approval rule can allow it while still requiring approval for `gmail_send`; see [Tool Approval](https://docs.mindroom.chat/tool-approval/).
 - `gmail_manage(action, ...)`: `mark_read`, `mark_unread`, `star`, `unstar`, `apply_label`, `remove_label`, and `delete_custom_label`.
+- `gmail_filters(action, ...)`: `create` and `delete` filters, which act on all future incoming mail, so a human confirms each call whatever the approval rules say.
+  A filter matches sender, recipient, subject, a Gmail search query, or attachments, and can add a label (creating it if needed), skip the inbox, mark as read, star, or set importance; it cannot forward.
+  Filter changes need the `gmail.settings.basic` scope: a Gmail connection made before MindRoom requested it must reconnect once, and a service account offers no `gmail_filters`; see [Scope Rationale](https://docs.mindroom.chat/deployment/google-services-oauth/#scope-rationale).
 
 Archiving, trashing, and sending existing drafts are not available.
 
@@ -18878,6 +18881,7 @@ These rules apply to built-in providers and to providers that plugins register (
   Saving a confidential client may omit `client_secret` only when `client_id` is unchanged, so changing its `client_id` requires the matching new secret.
 - Client config services cannot be copied through the generic copy route.
 - Automatic discovery with `oauth_runtime_bootstrapper()` can register a client dynamically, or use a client ID metadata document for a public client as described in [OAuth Client Registration](https://docs.mindroom.chat/mcp/#oauth-client-registration), only when the provider declares a provider-specific `client_config_services` entry to store it in.
+- `optional_scopes` (mapping of scope to capability name, default `{}`) lists requested scopes a stored grant may lack and stay connected; `/status` lists the capabilities such a grant lacks under `reconnect_to_enable`.
 - `requester_scoped_credentials=True` always stores the provider's tokens in the requester's `user` scope.
 - `pkce_code_challenge_method="S256"` enables PKCE; a custom `token_exchanger` receives `(provider, code, client_config, runtime_paths, code_verifier)` so it can send the verifier.
 - `allowed_email_domains`, `allowed_hosted_domains`, and a custom `claim_validator` restrict which accounts may connect.
@@ -19197,7 +19201,7 @@ Google Cloud is the exception: one read-only provider serves every Google Cloud 
 | Google Calendar | `google_calendar` | `google_calendar_oauth` | `google_calendar_oauth_client` | `google_calendar` | `calendar.events`, `calendar.calendarlist.readonly`, `calendar.freebusy`, `calendar.settings.readonly` |
 | Google Sheets | `google_sheets` | `google_sheets_oauth` | `google_sheets_oauth_client` | `google_sheets` | `spreadsheets` |
 | Google Tasks | `google_tasks` | `google_tasks_oauth` | `google_tasks_oauth_client` | `google_tasks` | `tasks` |
-| Gmail | `google_gmail` | `google_gmail_oauth` | `google_gmail_oauth_client` | `gmail` | `gmail.modify` |
+| Gmail | `google_gmail` | `google_gmail_oauth` | `google_gmail_oauth_client` | `gmail` | `gmail.modify`, `gmail.settings.basic` |
 | Google Cloud | `google_cloud` | `google_cloud_oauth` | `google_cloud_oauth_client` | Each tool's own name, such as `google_bigquery` | `cloud-platform.read-only` |
 
 Scope names are relative to `https://www.googleapis.com/auth/`.
@@ -19225,6 +19229,12 @@ MindRoom requests only the scopes needed for the operations it exposes to agents
   The account's own IAM roles still decide what it can read.
 - `gmail.modify` is the narrowest single Gmail scope that keeps mailbox search and reading, drafts and sending, replies, labels, archiving, and other organization.
   It does not allow permanent deletion that bypasses the trash, and MindRoom does not request the full `mail.google.com` scope.
+- `gmail.settings.basic` lets an agent create and delete Gmail filters.
+  It also authorizes other basic mail settings, such as the vacation responder, IMAP and POP access, and display language, but the `gmail` tool changes only filters.
+  It does not authorize forwarding addresses, automatic forwarding, or delegates, which need `gmail.settings.sharing`, and a filter MindRoom creates cannot forward mail.
+  The scope is optional: a Gmail connection made before MindRoom requested it, or one where the user unticked it on Google's consent screen, stays connected and keeps reading, sending, and organizing mail, and its status lists `Gmail filters` under `reconnect_to_enable`.
+  Until the user reconnects, filter changes reply with a reconnect link instead of changing filters.
+  A custom Google Cloud OAuth client needs `gmail.settings.basic` among the consent screen's scopes, and because it is a restricted scope, a verified app needs its verification updated for it.
 - The OpenID email and profile scopes identify the connected account and enforce [account restrictions](#account-restrictions).
 
 Google API data is used only for the agent operation the user requested.
@@ -19289,6 +19299,7 @@ For non-interactive deployments, seed the shared client at startup with a [crede
 
 To use a Google Workspace service account instead of per-user OAuth, set `GOOGLE_SERVICE_ACCOUNT_FILE` to the service-account key file path in the environment or the config-adjacent `.env`; a relative path resolves from the config directory.
 Set `GOOGLE_DELEGATED_USER` to the account to impersonate through domain-wide delegation, and authorize the service account's client ID for the scopes in the [Providers](#providers) table in the Google Workspace Admin console.
+A service account's Gmail access requests only the mailbox scopes, never `gmail.settings.basic`, so the `gmail` tool offers no filter changes through it.
 The service account then serves every Google tool on this page instead of stored user connections, and the dashboard shows these services as connected.
 Without `GOOGLE_DELEGATED_USER`, Google Cloud tools run as the service account itself, so grant it the IAM roles the tool needs, such as BigQuery Data Viewer and BigQuery Job User for `google_bigquery`.
 With `GOOGLE_DELEGATED_USER` set, Google Cloud tools also run as the impersonated user, so IAM is evaluated for that user rather than for the service account, and domain-wide delegation must authorize `https://www.googleapis.com/auth/cloud-platform.read-only`.
