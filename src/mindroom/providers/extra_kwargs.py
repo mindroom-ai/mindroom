@@ -10,6 +10,7 @@ again when the model is built.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import fields
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
@@ -18,11 +19,12 @@ from mindroom.config.legacy_fields import retired_model_setting
 from mindroom.redaction import redact_sensitive_data
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Mapping
+    from collections.abc import Collection, Iterable
 
     from _typeshed import DataclassInstance
 
 _METADATA_KEY = "secret"
+_GEMINI_HTTP_TRANSPORT = frozenset({"headers", "client_args", "clientArgs", "async_client_args", "asyncClientArgs"})
 # Field metadata marking a setting that holds a credential, a client, or headers or a query string that can
 # carry one, rather than a request parameter; model params never record it.
 SECRET = MappingProxyType({_METADATA_KEY: True})
@@ -33,7 +35,7 @@ def _copied(value: Any) -> Any:  # noqa: ANN401 - arbitrary authored value
 
     Credentials, sessions, and transports authored programmatically are not copyable and are not mutated.
     """
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         return {key: _copied(item) for key, item in value.items()}
     if isinstance(value, list):
         return [_copied(item) for item in value]
@@ -86,12 +88,25 @@ def settings_from_extra_kwargs[T: DataclassInstance](
     return settings_type(**{key: _copied(value) for key, value in values.items()})
 
 
+def _without_transport(name: str, value: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy the request settings while dropping maps that can carry arbitrarily named credentials."""
+    if name == "request_params":
+        return _copied({key: item for key, item in value.items() if key not in {"extra_headers", "extra_query"}})
+    kept: dict[str, Any] = {}
+    for key, options in value.items():
+        if key not in {"http_options", "httpOptions"}:
+            kept[key] = options
+        elif isinstance(options, Mapping):
+            kept[key] = {option: item for option, item in options.items() if option not in _GEMINI_HTTP_TRANSPORT}
+        # Opaque or iterable SDK options can contain credentials, too. Do not include them in the report.
+    return _copied(kept)
+
+
 def settings_params(settings: DataclassInstance) -> dict[str, Any]:
     """Return a route's JSON-safe, non-secret settings, as the request log records them.
 
     Fields marked ``SECRET`` are skipped before their values are read, so credentials and SDK clients are never
-    copied. The rest are masked as the request log masks its records, so the log never records a credential nested in
-    a raw request map such as ``request_params`` or ``extra_body``.
+    copied. Strip nested transport maps before redacting the remaining request parameters as the request log does.
     """
     params: dict[str, Any] = {}
     for field in fields(settings):
@@ -100,6 +115,11 @@ def settings_params(settings: DataclassInstance) -> dict[str, Any]:
         value = getattr(settings, field.name)
         if value is None:
             continue
+        if field.name in {"request_params", "generation_config", "generative_model_kwargs"} and isinstance(
+            value,
+            Mapping,
+        ):
+            value = _without_transport(field.name, value)
         try:
             json.dumps(value)
         except TypeError:

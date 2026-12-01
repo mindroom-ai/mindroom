@@ -27,7 +27,7 @@ from mindroom.providers.extra_kwargs import settings_from_extra_kwargs, settings
 from mindroom.providers.identity import model_identity
 from mindroom.providers.media_files import read_media_bytes
 from mindroom.providers.ollama.errors import provider_error
-from mindroom.providers.ollama.settings import OllamaSettings, ollama_client_options
+from mindroom.providers.ollama.settings import OllamaSettings
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.providers.tool_policy import disables_tools
 from mindroom.token_counting.families import counter_for_model
@@ -165,13 +165,14 @@ class OllamaProvider:
         authored = {
             "format": settings.format,
             "options": options or None,
-            "keep_alive": settings.keep_alive,
             "think": settings.think,
         }
         kwargs: dict[str, Any] = {key: value for key, value in authored.items() if value is not None}
         if tools := _format_tools(request.tools):
             kwargs["tools"] = tools
         kwargs.update(settings.request_params or {})
+        if (keep_alive := settings.effective_keep_alive()) is not None:
+            kwargs["keep_alive"] = keep_alive
         if disables_tools(request.tool_choice):
             # Ollama has no tool_choice, so a request that allows no tool use carries no tools at all.
             kwargs.pop("tools", None)
@@ -187,10 +188,13 @@ class OllamaProvider:
     def client_options(self) -> dict[str, Any]:
         """Return the Ollama SDK client options every request of this model goes out with, as doctor checks them."""
         settings = self.settings
-        params = ollama_client_options(self.identity.endpoint, settings.api_key)
-        if settings.timeout is not None:
-            params["timeout"] = settings.timeout
-        return {**params, **(settings.client_params or {})}
+        params = {} if settings.timeout is None else {"timeout": settings.timeout}
+        return {
+            **params,
+            **(settings.client_params or {}),
+            "host": self.identity.endpoint,
+            "headers": settings.effective_headers(),
+        }
 
 
 def _format_tools(tools: Sequence[ToolSpec]) -> list[dict[str, Any]]:
@@ -321,10 +325,9 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Ol
     api_key = model_config.configured_api_key() or get_ollama_api_key(runtime_paths)
     extra_kwargs = {**(model_config.extra_kwargs or {}), "api_key": api_key}
     settings = settings_from_extra_kwargs(OllamaSettings, extra_kwargs, provider=model_config.provider)
-    # ``client_params`` wins over every client option, so its ``host`` is the server requests reach.
     host = get_ollama_host(
         runtime_paths=runtime_paths,
-        configured_host=(settings.client_params or {}).get("host") or model_config.host,
+        configured_host=settings.effective_host(model_config.host),
         saved_first=False,
     )
     return OllamaProvider(

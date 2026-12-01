@@ -61,20 +61,6 @@ __all__ = ["ResponsesAdapter", "recover_sticky_replay"]
 _STICKY_PROVIDER_ERROR = "can only be processed by the provider that created it"
 
 
-def _effective_organization(settings: ResponsesSettings) -> str | None:
-    """Return the configured organization the Responses wire sends, without exposing the header maps."""
-    client = settings.client_params or {}
-    extra = (settings.request_params or {}).get("extra_headers", settings.extra_headers)
-    defaults = client.get("default_headers", settings.default_headers)
-    for headers in (extra, defaults):
-        if isinstance(headers, Mapping):
-            for name, value in reversed(tuple(headers.items())):
-                if name.lower() == "openai-organization":
-                    return value if isinstance(value, str) else None
-    organization = client.get("organization", settings.organization)
-    return organization if isinstance(organization, str) else None
-
-
 def recover_sticky_replay(
     wire: ResponsesWire,
     settings: ResponsesSettings,
@@ -88,11 +74,8 @@ def recover_sticky_replay(
     slug in ``provider.only`` can cover several endpoints, so it does not prove the items came from one. An
     authored ``input`` the body sends in place of the replay would go unchanged, so such a request is not resent.
     """
-    params = settings.request_params or {}
-    # ``request_params.extra_body`` replaces the settings' ``extra_body`` (``responses_request_kwargs``).
-    extra_body = params.get("extra_body", settings.extra_body) or {}
     sticky = error.code == ENCRYPTED_REPLAY_REJECTED or isinstance(error, RateLimited)
-    if request.overrides.warm_cache_only or not sticky or "input" in params or "input" in extra_body:
+    if request.overrides.warm_cache_only or not sticky or settings.has_body_overrides(("input",)):
         return None
     if not replays_encrypted_state(request_replay(wire, request)):
         return None
@@ -117,12 +100,7 @@ class ResponsesAdapter:
     @property
     def model_params(self) -> dict[str, Any]:
         """The route's JSON-safe, non-secret settings."""
-        settings = self.settings
-        organization = _effective_organization(settings)
-        params = settings.request_params
-        if params is not None and "extra_headers" in params:
-            params = {key: value for key, value in params.items() if key != "extra_headers"}
-        return settings_params(replace(settings, organization=organization, request_params=params))
+        return settings_params(replace(self.settings, organization=self.settings.effective_organization()))
 
     @property
     def token_counter(self) -> TokenCounter:

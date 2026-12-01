@@ -13,6 +13,7 @@ import aiohttp
 import google.auth.exceptions
 import httpx
 import pytest
+from google.genai.types import GenerateContentConfig, HttpOptions
 from google.oauth2.credentials import Credentials
 from pydantic import BaseModel
 
@@ -302,6 +303,7 @@ def _transported_gemini(
             {
                 "client_params": {
                     "enterprise": True,
+                    "vertexai": False,
                     "project": "test-project",
                     "location": "us-central1",
                     "credentials": Credentials(token="test-token"),  # noqa: S106 - synthetic SDK credential
@@ -480,7 +482,10 @@ async def test_gemini_sends_one_attempt_whatever_retries_the_config_authors(tmp_
         "httpx_async_client": httpx.AsyncClient(transport=httpx.MockTransport(respond)),
         "retry_options": {"attempts": 3, "initial_delay": 0.01, "max_delay": 0.01},
     }
-    config = ModelConfig(**_config(GEMINI, client_params={"http_options": http_options}))
+    generation_config = {"httpOptions": {"apiVersion": "v1", "retryOptions": {"attempts": 3, "initialDelay": 0.01}}}
+    config = ModelConfig(
+        **_config(GEMINI, client_params={"http_options": http_options}, generation_config=generation_config),
+    )
     adapter = gemini_adapter.build_provider(config, runtime_paths_for(tmp_path))
 
     attempts = []
@@ -489,8 +494,54 @@ async def test_gemini_sends_one_attempt_whatever_retries_the_config_authors(tmp_
         with pytest.raises(ProviderUnavailable):
             await anext(adapter.stream(_request(overrides=overrides)))
         attempts.append(len(sent))
+        assert sent[0].url.path.startswith("/v1/")
 
     assert attempts == [1, 1]
+
+
+@pytest.mark.asyncio
+async def test_gemini_resolves_the_http_options_that_reach_generation(tmp_path: Path) -> None:
+    """Typed HTTP options keep the transport; the winning request body replaces lower patches, not the REST body."""
+    sent: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return gemini_sse(_gemini_chunk({"text": "ok"}))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        client_options = HttpOptions(
+            base_url="https://gemini.test/",
+            api_version="v1alpha",
+            extra_body={"generationConfig": {"topP": 0.6}},
+            headers={"X-Client-Route": "gateway"},
+            httpx_async_client=client,
+        )
+        body_patch = {"generationConfig": {"temperature": 0.4}}
+        config = _config(
+            GEMINI,
+            client_params={"http_options": client_options},
+            generation_config={"http_options": {"extra_body": {"generationConfig": {"topK": 7}}}},
+            generative_model_kwargs={
+                "httpOptions": HttpOptions(extra_body=body_patch, headers={"x-client-route": "winner"}),
+            },
+            top_p=0.9,
+        )
+        adapter = gemini_adapter.build_provider(ModelConfig(**config), runtime_paths_for(tmp_path))
+        resolved = adapter.settings.resolved_client_options()
+        assert (resolved.vertexai, resolved.api_version, resolved.base_url) == (
+            False,
+            "v1alpha",
+            "https://gemini.test/",
+        )
+        assert resolved.headers == {"x-client-route": "gateway"}
+        assert adapter.settings.effective_http_extra_body() == body_patch
+        _completed([event async for event in adapter.stream(_request())])
+
+    (request,) = sent
+    assert request.url.host == "gemini.test"
+    assert request.url.path.startswith("/v1alpha/")
+    assert request.headers.get_list("x-client-route") == ["winner"]
+    assert json.loads(request.content)["generationConfig"] == {"topP": 0.9, "temperature": 0.4}
 
 
 @pytest.mark.asyncio
@@ -748,17 +799,42 @@ async def test_gemini_decision_requests_fail_on_tools_they_cannot_inspect(
 
 @pytest.mark.asyncio
 async def test_gemini_decision_requests_fail_on_client_body_overrides(tmp_path: Path) -> None:
-    """Body overrides authored on the SDK client can carry native tools too, so a decision refuses to send them."""
+    """A decision refuses client body overrides that reach the wire, not ones cleared by an empty request patch."""
     sent: list[httpx.Request] = []
-    async with httpx.AsyncClient(transport=httpx.MockTransport(sent.append)) as client:
-        http_options = {"extra_body": {"tools": [{"googleSearch": {}}]}, "httpx_async_client": client}
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return gemini_sse(_gemini_chunk({"text": "{}"}))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        http_options = {"extraBody": {"tools": [{"googleSearch": {}}]}, "httpx_async_client": client}
         config = _config(GEMINI, client_params={"http_options": http_options})
         adapter = gemini_adapter.build_provider(ModelConfig(**config), runtime_paths_for(tmp_path))
+        request = _request(tools=[WEATHER], tool_choice="none")
 
         with pytest.raises(ValueError, match="body overrides"):
-            [event async for event in adapter.stream(_request(tools=[WEATHER], tool_choice="none"))]
+            [event async for event in adapter.stream(request)]
+        assert sent == []
 
-    assert sent == []
+        adapter.settings = replace(adapter.settings, generation_config={"http_options": {"extraBody": {}}})
+        assert adapter.settings.effective_http_extra_body() == {}
+        _completed([event async for event in adapter.stream(request)])
+
+    assert json.loads(sent[0].content)["tools"] == [_WEATHER_DECLARATIONS]
+
+
+def test_gemini_builds_a_vertex_decision_config_before_creating_the_client(tmp_path: Path) -> None:
+    """The settings alone pick Vertex's decision format, even where no SDK credentials are arranged yet."""
+    config = ModelConfig(**_config(GEMINI, client_params={"enterprise": True}))
+    adapter = gemini_adapter.build_provider(config, runtime_paths_for(tmp_path))
+    request = _request(tools=[WEATHER], tool_choice="none")
+
+    decision = adapter._request_config(request, None)
+
+    assert isinstance(decision, GenerateContentConfig)
+    assert decision.tools
+    assert decision.response_mime_type is None
+    assert adapter._client is None
 
 
 _WEATHER_DECLARATIONS = {
@@ -2011,6 +2087,35 @@ def test_ollama_host_falls_back_to_the_local_default(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("host", ["https://ollama-proxy.test/models/", None], ids=["override", "null-falls-back"])
+async def test_ollama_client_options_match_the_endpoint_and_headers_on_the_wire(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    host: str | None,
+) -> None:
+    """Client headers replace the configured bearer; both identity and SDK use the resolved MindRoom host."""
+    monkeypatch.setenv("OLLAMA_HOST", "https://wrong.test")
+    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    sent: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return ollama_ndjson(_ollama_done())
+
+    client_params = {"host": host, "headers": {"X-Route": "gateway"}, "transport": httpx.MockTransport(respond)}
+    config = ModelConfig(**_config(OLLAMA, api_key="ollama-key", client_params=client_params))
+    adapter = build_ollama_provider(config, runtime_paths_for(tmp_path))
+    _completed([event async for event in adapter.stream(_request())])
+
+    endpoint = (host or OLLAMA["host"]).rstrip("/")
+    assert adapter.identity.endpoint == adapter.client_options()["host"] == endpoint
+    assert adapter.settings.effective_headers() == {"X-Route": "gateway"}
+    assert str(sent[0].url) == f"{endpoint}/api/chat"
+    assert sent[0].headers["x-route"] == "gateway"
+    assert "authorization" not in sent[0].headers
+
+
+@pytest.mark.asyncio
 async def test_ollama_api_key_variable_supplies_a_missing_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """OLLAMA_API_KEY authenticates a model without its own key, and a configured key beats it."""
     monkeypatch.setenv("OLLAMA_API_KEY", "env-key")
@@ -2060,12 +2165,17 @@ async def test_ollama_native_settings_reach_the_chat_request(tmp_path: Path) -> 
 @pytest.mark.asyncio
 async def test_ollama_request_params_merge_over_the_request_but_keep_it_streaming(tmp_path: Path) -> None:
     """Authored ``request_params`` merge over MindRoom's fields, as on other routes, and the request still streams."""
-    config = _config(OLLAMA, request_params={"model": "other", "messages": [], "stream": False})
+    config = _config(
+        OLLAMA,
+        keep_alive="5m",
+        request_params={"model": "other", "messages": [], "stream": False, "keep_alive": 0},
+    )
 
     request, _ = await run_adapter(config, _request(), tmp_path, ollama_ndjson(_ollama_done()))
 
     body = request["body"]
     assert (body["model"], body["messages"], body["stream"]) == ("other", [], True)
+    assert body["keep_alive"] == 0
 
 
 @pytest.mark.asyncio

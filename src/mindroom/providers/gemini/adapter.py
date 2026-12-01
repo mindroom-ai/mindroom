@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from google import genai
 from google.genai.errors import APIError
-from google.genai.types import HttpOptions
 from pydantic import ValidationError
 
 from mindroom.constants import PROVIDER_ENV_KEYS
@@ -65,7 +64,6 @@ if TYPE_CHECKING:
 _SAMPLING_CONTROL_NAMES = frozenset({"temperature", "top_p", "top_k"})
 # How the SDK's ``ValueError`` begins when a Gemini API client has no API key at all.
 _NO_API_KEY_ERROR = "No API key was provided."
-_GEMINI_API_VERSION = "v1beta"
 # The generation a Gemini model id names, as in ``gemini-3.1-pro-preview`` or ``models/gemini-4-pro``; an alias
 # such as ``gemini-flash-latest`` names none.
 _GEMINI_GENERATION = re.compile(r"gemini-(\d+)(?:[.-]|$)")
@@ -204,8 +202,7 @@ class GeminiProvider:
         }
         # A dedicated setting replaces the authored ``generation_config`` key of the same name only when it is set.
         config: dict[str, Any] = {
-            **(settings.generation_config or {}),
-            **(settings.generative_model_kwargs or {}),
+            **settings.resolved_generation_config(),
             **{key: value for key, value in dedicated.items() if value is not None},
         }
         if system_instruction is not None:
@@ -228,9 +225,6 @@ class GeminiProvider:
         config = {key: value for key, value in config.items() if value is not None}
         if self.capabilities.provider_default_sampling:
             config = {key: value for key, value in config.items() if key not in _SAMPLING_CONTROL_NAMES}
-        # The request pipeline retries a failed request, so one attempt also overrides SDK retries that the generation
-        # config's ``http_options`` authors.
-        config["http_options"] = {**(config.get("http_options") or {}), "retry_options": {"attempts": 1}}
         return config
 
     def _sends_server_tool_parts(self, request: ModelRequest) -> bool:
@@ -247,7 +241,7 @@ class GeminiProvider:
         (https://docs.cloud.google.com/vertex-ai/generative-ai/docs/grounding/grounding-with-google-search), so there
         search replaces the function tools too.
         """
-        if not self.settings.search or not request.tools or self._client_params()["vertexai"]:
+        if not self.settings.search or not request.tools or self.settings.resolved_client_options().vertexai:
             return False
         generation = _GEMINI_GENERATION.match(self.identity.id.rsplit("/", 1)[-1].casefold())
         return generation is not None and int(generation[1]) >= 3
@@ -276,11 +270,13 @@ class GeminiProvider:
 
     def _decision_config(self, config: dict[str, Any]) -> dict[str, Any] | GenerateContentConfig:
         """Keep function schemas but disable function calling and native tools for a decision request."""
-        client_http_options = (self.settings.client_params or {}).get("http_options")
-        if client_http_options is not None and HttpOptions.model_validate(client_http_options).extra_body:
+        settings = self.settings
+        if settings.effective_http_extra_body():
             msg = "Participation decisions cannot safely apply Gemini body overrides"
             raise ValueError(msg)
-        return without_tool_selection(config, vertexai=self._sdk_client().vertexai) if config else config
+        return (
+            without_tool_selection(config, vertexai=settings.resolved_client_options().vertexai) if config else config
+        )
 
     def _sdk_client(self) -> Client:
         if self._client is None:
@@ -288,36 +284,7 @@ class GeminiProvider:
         return self._client
 
     def _client_params(self) -> dict[str, Any]:
-        settings = self.settings
-        if settings.vertexai:
-            params: dict[str, Any] = {"project": settings.project_id, "location": settings.location}
-        else:
-            params = {"api_key": settings.api_key}
-        params = {key: value for key, value in params.items() if value is not None}
-        # The route is always explicit, so google-genai never chooses it from its own environment variables.
-        params["vertexai"] = settings.vertexai
-        if settings.timeout is not None:
-            params["http_options"] = {"timeout": int(settings.timeout * 1000)}
-        params = {**params, **(settings.client_params or {})}
-        # The request pipeline retries a failed request, so one attempt overrides any SDK retries ``client_params``
-        # authors, for the Files API calls of an attachment too large to inline as for generation. google-genai still
-        # retries an upload's transfer a fixed number of times, which no option turns off.
-        # google-genai 3 sends the Gemini API to v1, which lacks the -latest aliases, preview models, and caches, so the
-        # Gemini API keeps v1beta unless ``client_params`` authors another version. Vertex AI keeps its own default.
-        # The SDK takes each option under its snake_case name or its camelCase alias, but refuses both at once, and a
-        # null version counts as unset; an empty one stays, as on main, for a base URL that already names the version.
-        http_options = dict(params.get("http_options") or {})
-        http_options.pop("retryOptions", None)
-        aliased_version = http_options.pop("apiVersion", None)
-        api_version = http_options.pop("api_version", None)
-        if api_version is None:
-            api_version = aliased_version
-        if api_version is None and not settings.vertexai:
-            api_version = _GEMINI_API_VERSION
-        if api_version is not None:
-            http_options["api_version"] = api_version
-        params["http_options"] = {**http_options, "retry_options": {"attempts": 1}}
-        return params
+        return self.settings.resolved_client_options().kwargs
 
 
 def _provider_error(error: Exception, *, provider: str) -> ProviderError:

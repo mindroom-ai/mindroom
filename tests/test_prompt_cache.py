@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from math import inf, nan
-from typing import cast
+from typing import Literal, cast
 
 import pytest
 
@@ -208,3 +208,103 @@ def test_configured_cache_policy(provider: str, extra: dict[str, object], expect
 def test_configured_model_family_cache_policy(config: ModelConfig, expected: PromptCachePolicy) -> None:
     """Implicit provider-managed caches use elastic bounds, even for Claude on OpenRouter Responses."""
     assert configured_prompt_cache_policy(config) is expected
+
+
+@pytest.mark.parametrize(
+    ("provider", "api", "extra", "expected"),
+    [
+        ("anthropic", None, {"request_params": {"cache_control": {"ttl": "5m"}}}, FIXED_5M_PROMPT_CACHE),
+        (
+            "bedrock_claude",
+            None,
+            {
+                "extended_cache_time": False,
+                "request_params": {
+                    "cache_control": {"ttl": "5m"},
+                    "extra_body": {"cache_control": {"ttl": "1h"}},
+                },
+            },
+            EXTENDED_PROMPT_CACHE,
+        ),
+        ("openrouter", "chat_completions", {"extended_cache_time": False}, FIXED_5M_PROMPT_CACHE),
+        (
+            "openai",
+            "chat_completions",
+            {
+                "extra_body": {"prompt_cache_retention": "24h"},
+                "request_params": {"extra_body": {}, "prompt_cache_retention": "in_memory"},
+            },
+            ELASTIC_PROMPT_CACHE,
+        ),
+        (
+            "openai",
+            "responses",
+            {
+                "request_params": {
+                    "prompt_cache_retention": "in_memory",
+                    "extra_body": {"prompt_cache_retention": "24h"},
+                },
+            },
+            FIXED_24H_PROMPT_CACHE,
+        ),
+        (
+            "codex",
+            None,
+            {
+                "extra_body": {
+                    "prompt_cache_options": {"ttl": "30m"},
+                    "prompt_cache_retention": "in_memory",
+                },
+            },
+            ELASTIC_PROMPT_CACHE,
+        ),
+        ("openai", "responses", {"request_params": {"prompt_cache_options": {"ttl": "5m"}}}, ELASTIC_PROMPT_CACHE),
+        (
+            "openai",
+            "responses",
+            {"request_params": {"extra_body": {"prompt_cache_options": {"ttl": "30m"}}}},
+            PromptCachePolicy(warm_ttl_seconds=1800, cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds),
+        ),
+        (
+            "openai",
+            "responses",
+            {"prompt_cache_options": {"ttl": "12h"}},
+            PromptCachePolicy(warm_ttl_seconds=12 * 3600, cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds),
+        ),
+        (
+            "openai",
+            "responses",
+            {"prompt_cache_options": {"ttl": "12h", "mode": "explicit"}},
+            PromptCachePolicy(warm_ttl_seconds=240, cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds),
+        ),
+        (
+            "openai",
+            None,
+            {"prompt_cache_options": {"ttl": "12h"}},
+            PromptCachePolicy(warm_ttl_seconds=240, cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds),
+        ),
+        ("openai", "chat_completions", {"prompt_cache_options": {"ttl": "12h"}}, ELASTIC_PROMPT_CACHE),
+        (
+            "openai",
+            "responses",
+            {"prompt_cache_retention": "24h", "prompt_cache_options": {"ttl": "30m"}},
+            PromptCachePolicy(warm_ttl_seconds=1800, cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds),
+        ),
+        (
+            "openai",
+            "chat_completions",
+            {"prompt_cache_options": {"ttl": "30m", "mode": "explicit"}},
+            None,
+        ),
+    ],
+)
+def test_cache_policy_uses_effective_wire_overrides(
+    provider: str,
+    api: Literal["responses", "chat_completions"] | None,
+    extra: dict[str, object],
+    expected: PromptCachePolicy | None,
+) -> None:
+    """Only fields that reach the SDK govern policy; a minimum lifetime is not a fixed TTL."""
+    model = "anthropic/claude-sonnet-5.5" if provider == "openrouter" else "test-model"
+    config = ModelConfig(provider=provider, id=model, api=api, extra_kwargs=extra)
+    assert configured_prompt_cache_policy(config) == expected

@@ -6,10 +6,15 @@ keys, and a retired key with what to do instead (``config/legacy_fields.py``).
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from mindroom.providers.extra_kwargs import SECRET
+from mindroom.providers.wire_options import canonicalize_headers, extract_header, merge_headers
+
+if TYPE_CHECKING:
+    from collections.abc import Collection
 
 __all__ = [
     "CEREBRAS_FIELDS",
@@ -36,7 +41,58 @@ _CLIENT_FIELDS = frozenset(
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class ChatSettings:
+class _WireSettings:
+    """Authored options shared by both OpenAI SDK request shapes."""
+
+    extra_body: dict[str, Any] | None = None
+    prompt_cache_options: dict[str, Any] | None = None
+    extra_headers: dict[str, Any] | None = field(default=None, metadata=SECRET)
+    default_headers: dict[str, Any] | None = field(default=None, metadata=SECRET)
+    organization: str | None = None
+    request_params: dict[str, Any] | None = None
+    client_params: dict[str, Any] | None = field(default=None, metadata=SECRET)
+
+    def effective_extra_body(self) -> Mapping[str, Any]:
+        """Return the one extra body the SDK merges, even if the raw option clears the configured one."""
+        body = (self.request_params or {}).get("extra_body", self.extra_body)
+        return body if isinstance(body, Mapping) else {}
+
+    def effective_body_field(self, name: str, authored: Any = None) -> Any:  # noqa: ANN401 - raw request body values
+        """Return a body field after raw request parameters and the SDK's extra body override it."""
+        return self.effective_extra_body().get(name, (self.request_params or {}).get(name, authored))
+
+    def has_body_overrides(self, names: Collection[str]) -> bool:
+        """Return whether any of these body fields is overridden, including a null override."""
+        body, params = self.effective_extra_body(), self.request_params or {}
+        return any(name in body or name in params for name in names)
+
+    def effective_default_headers(self) -> dict[str, str]:
+        """Return the configured client header map, with the raw client option taking precedence."""
+        return canonicalize_headers((self.client_params or {}).get("default_headers", self.default_headers))
+
+    def effective_request_headers(self) -> dict[str, str]:
+        """Return the configured request header map, with the raw request option taking precedence."""
+        return canonicalize_headers((self.request_params or {}).get("extra_headers", self.extra_headers))
+
+    def effective_organization(self) -> str | None:
+        """Return the organization set by the configured headers or client options."""
+        return self._effective_tenant("OpenAI-Organization", "organization", self.organization)
+
+    def effective_project(self) -> str | None:
+        """Return the project set by the configured headers or client options."""
+        return self._effective_tenant("OpenAI-Project", "project")
+
+    def _effective_tenant(self, header: str, option: str, authored: str | None = None) -> str | None:
+        headers = merge_headers(
+            {header: (self.client_params or {}).get(option, authored)},
+            self.effective_default_headers(),
+            self.effective_request_headers(),
+        )
+        return extract_header(headers, header)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ChatSettings(_WireSettings):
     """Settings for every Chat Completions route; each route accepts its own subset of these keys."""
 
     store: bool | None = None
@@ -57,18 +113,12 @@ class ChatSettings:
     top_p: float | None = None
     service_tier: str | None = None
     strict_output: bool = True
-    extra_headers: dict[str, Any] | None = field(default=None, metadata=SECRET)
     extra_query: dict[str, Any] | None = field(default=None, metadata=SECRET)
-    extra_body: dict[str, Any] | None = None
-    request_params: dict[str, Any] | None = None
     # Client parameters.
     api_key: str | None = field(default=None, metadata=SECRET)
-    organization: str | None = None
     base_url: str | None = None
     timeout: float | None = None
-    default_headers: dict[str, str] | None = field(default=None, metadata=SECRET)
     default_query: dict[str, Any] | None = field(default=None, metadata=SECRET)
-    client_params: dict[str, Any] | None = field(default=None, metadata=SECRET)
     # Cerebras.
     top_k: int | None = None
     repetition_penalty: float | None = None
@@ -119,11 +169,12 @@ class ChatSettings:
             "repetition_penalty": self.repetition_penalty,
             "top_k": self.top_k,
             "prompt_cache_retention": self.prompt_cache_retention,
+            "prompt_cache_options": self.prompt_cache_options,
         }
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class ResponsesSettings:
+class ResponsesSettings(_WireSettings):
     """Settings for the Responses routes; Codex adds its CLI login and session keys."""
 
     include: list[str] | None = None
@@ -142,21 +193,15 @@ class ResponsesSettings:
     user: str | None = None
     service_tier: str | None = None
     strict_output: bool = True
-    extra_headers: dict[str, Any] | None = field(default=None, metadata=SECRET)
     extra_query: dict[str, Any] | None = field(default=None, metadata=SECRET)
-    extra_body: dict[str, Any] | None = None
-    request_params: dict[str, Any] | None = None
     # Mark the stable system message, the first, with an explicit prompt-cache breakpoint where the route takes one.
     cache_system_prompt: bool = True
     prompt_cache_retention: str | None = None
     # Client parameters.
     api_key: str | None = field(default=None, metadata=SECRET)
-    organization: str | None = None
     base_url: str | None = None
     timeout: float | None = None
-    default_headers: dict[str, str] | None = field(default=None, metadata=SECRET)
     default_query: dict[str, Any] | None = field(default=None, metadata=SECRET)
-    client_params: dict[str, Any] | None = field(default=None, metadata=SECRET)
     # Codex CLI login.
     codex_home: str | None = None
     prompt_cache_key: str | None = None
@@ -172,6 +217,7 @@ class ResponsesSettings:
             "include": self.include,
             "max_output_tokens": self.max_output_tokens,
             "prompt_cache_retention": self.prompt_cache_retention,
+            "prompt_cache_options": self.prompt_cache_options,
             "max_tool_calls": self.max_tool_calls,
             "metadata": self.metadata,
             "parallel_tool_calls": self.parallel_tool_calls,
@@ -194,6 +240,7 @@ CHAT_FIELDS = _CLIENT_FIELDS | {
     "cache_system_prompt",
 } - {
     "prompt_cache_retention",
+    "prompt_cache_options",
     "repetition_penalty",
     "top_k",
 }

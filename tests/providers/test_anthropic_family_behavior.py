@@ -51,6 +51,7 @@ from mindroom.llm.provider import (
     UsageReported,
     complete,
 )
+from mindroom.llm.request_context import bind_request_headers
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.loop_hooks import _prune_in_turn_tool_images_hook
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, native_compaction_route
@@ -128,6 +129,28 @@ def test_unknown_extra_kwargs_are_rejected_with_the_accepted_keys() -> None:
     assert settings.max_tokens == 8192
     assert settings.timeout is None
     assert parse_claude_settings("anthropic", "claude-sonnet-5-5", {"timeout": 120.0}).timeout == 120.0
+
+
+def test_cache_control_is_read_from_the_effective_top_level_body() -> None:
+    """Raw cache control can be replaced or cleared by ``extra_body``."""
+    short = {"type": "ephemeral"}
+    long = {**short, "ttl": "1h"}
+    settings = parse_claude_settings("anthropic", "claude-sonnet-5-5", {"request_params": {"cache_control": long}})
+    assert settings.effective_cache_control() == long
+    for value in (short, None):
+        params = {"cache_control": long, "extra_body": {"cache_control": value}}
+        assert replace(settings, request_params=params).effective_cache_control() == value
+
+
+def test_empty_default_headers_replace_client_params_defaults() -> None:
+    """An explicit empty header map also suppresses betas from the client defaults."""
+    settings = parse_claude_settings(
+        "anthropic",
+        "claude-sonnet-5-5",
+        {"default_headers": {}, "client_params": {"default_headers": {"Anthropic-Beta": "mcp-client-2025-04-04"}}},
+    )
+    assert settings.authored_default_headers() == {}
+    assert settings.authored_beta_options() == ({}, [])
 
 
 @pytest.mark.parametrize(
@@ -1028,6 +1051,47 @@ async def test_a_beta_authored_in_a_header_map_joins_the_request_s_betas_in_one_
         ",".join(["mcp-b", "mcp-a", *added]),
     ]
     assert headers["x-trace"] == "1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("required", "injected"),
+    [
+        (False, " mcp-client-2025-04-04, files-api-2025-04-14, mcp-client-2025-04-04 "),
+        (True, f"mcp-client-2025-04-04, {_THINKING_BINDING_BETA}, files-api-2025-04-14"),
+        (True, ""),
+    ],
+    ids=["enables-beta-method", "extends-required-betas", "empty-header"],
+)
+async def test_injected_beta_headers_extend_the_requests_betas(
+    tmp_path: Path,
+    *,
+    required: bool,
+    injected: str,
+) -> None:
+    """Bound betas select the beta method and never replace the betas the request already needs."""
+    wire = Wire(sse_reply([{"type": "text", "text": '{"city": "Paris"}'}]))
+    fallbacks = [{"model": "claude-opus-5-5"}]
+    # The stable SDK method does not take ``fallbacks``.
+    extra_kwargs = {"request_params": {"fallbacks": fallbacks, "extra_headers": {"x-trace": "authored"}}}
+    if required:
+        extra_kwargs["context_management"] = {"edits": [{"type": "compact_20260112"}]}
+    provider = route_provider(
+        "anthropic",
+        tmp_path,
+        wire,
+        id="claude-sonnet-5-5" if required else "claude-sonnet-4-6",
+        extra_kwargs=extra_kwargs,
+    )
+    with bind_request_headers(lambda: {"Anthropic-Beta": injected, "x-trace": "injected"}):
+        await claude_turn(provider, ModelRequest(messages=_user(), output_schema=_Answer if required else None))
+    betas = ["structured-outputs-2025-11-13", "compact-2026-01-12", _THINKING_BINDING_BETA] if required else []
+    if injected:
+        betas.extend(["mcp-client-2025-04-04", "files-api-2025-04-14"])
+    headers = wire.requests[0].headers
+    assert [value for name, value in headers.multi_items() if name == "anthropic-beta"] == [",".join(betas)]
+    assert headers["x-trace"] == "injected"
+    assert wire.body()["fallbacks"] == fallbacks
 
 
 @pytest.mark.asyncio

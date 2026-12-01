@@ -2400,7 +2400,7 @@ async def test_openrouter_provider_responses_sends_low_effort(
             },
             True,
         ),
-        # As on main, an authored replay policy opts out wherever it is written.
+        # An authored replay policy that is replaced does not reach the SDK.
         (
             "openai/gpt-6.2-sol",
             "https://openrouter.ai/api/v1",
@@ -2408,7 +2408,7 @@ async def test_openrouter_provider_responses_sends_low_effort(
                 "extra_body": {"background": True},
                 "request_params": {"extra_body": {"provider": {"order": ["openai"]}}},
             },
-            False,
+            True,
         ),
         # As on main, the ``openai`` route stays eligible at the Codex endpoint.
         ("gpt-6.2-sol", CODEX_BASE_URL, {}, True),
@@ -4003,6 +4003,57 @@ async def test_client_params_override_the_configured_client_options(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_config", "reply"),
+    [
+        (_OPENAI_CHAT, _chat_reply(_chunk({"content": "ok"}, finish_reason="stop"))),
+        (_OPENAI_RESPONSES, _responses_reply(*_text_events("ok"), _completed())),
+    ],
+    ids=["chat", "responses"],
+)
+async def test_openai_default_tenant_header_omission_wins_across_casing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model_config: dict[str, Any],
+    reply: dict[str, Any],
+) -> None:
+    """The last spelling wins before the SDK overlays headers onto its canonical tenant defaults."""
+    monkeypatch.delenv("OPENAI_CUSTOM_HEADERS", raising=False)
+    options = {
+        "organization": "org-option",
+        "prompt_cache_options": {"ttl": "30m"},
+        "client_params": {
+            "project": "project-option",
+            "default_headers": {
+                "openai-organization": "org-shadowed",
+                "OpenAI-Organization": openai.omit,
+                "openai-project": "project-shadowed",
+                "OpenAI-Project": openai.omit,
+            },
+        },
+    }
+    requests: list[httpx2.Request] = []
+
+    def respond(request: httpx2.Request) -> httpx.Response:
+        requests.append(request)
+        return encoded_response(reply)
+
+    async with httpx2.AsyncClient(transport=httpx2_transport(respond)) as http_client:
+        adapter = build_provider(
+            ModelConfig(**{**model_config, "extra_kwargs": options}),
+            replace(_runtime(tmp_path), http_client=http_client),
+        )
+        await complete(adapter, ModelRequest(messages=[_user()]))
+
+    assert "openai-organization" not in requests[0].headers
+    assert "openai-project" not in requests[0].headers
+    assert json.loads(requests[0].content)["prompt_cache_options"] == {"ttl": "30m"}
+    assert isinstance(adapter, (ChatAdapter, ResponsesAdapter))
+    assert adapter.settings.effective_organization() is None
+    assert adapter.settings.effective_project() is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("layer", ["none", "default", "client", "extra", "request", "empty"])
 async def test_responses_cache_routing_follows_the_wire_organization(
     tmp_path: Path,
@@ -4011,18 +4062,23 @@ async def test_responses_cache_routing_follows_the_wire_organization(
 ) -> None:
     """Fingerprint the winning organization, without recording any other header."""
     monkeypatch.delenv("OPENAI_ORG_ID", raising=False)
+    monkeypatch.delenv("OPENAI_PROJECT_ID", raising=False)
     monkeypatch.delenv("OPENAI_CUSTOM_HEADERS", raising=False)
 
     def headers(source: str) -> dict[str, str]:
-        return {"oPeNaI-OrGaNiZaTiOn": f"org-{source}", "X-Private": "not-for-metadata"}
+        return {
+            "oPeNaI-OrGaNiZaTiOn": f"org-{source}",
+            "oPeNaI-PrOjEcT": f"project-{source}",
+            "X-Private": "not-for-metadata",
+        }
 
-    layers = {
+    layers: dict[str, dict[str, Any]] = {
         "default": {"organization": "org-config", "default_headers": headers("default")},
         "client": {"client_params": {"organization": "org-client-option", "default_headers": headers("client")}},
         "extra": {"extra_headers": headers("extra")},
         "request": {"request_params": {"extra_headers": headers("request")}},
         # The SDK overrides replace their header maps; they do not merge with the named settings.
-        "empty": {"request_params": {"extra_headers": {}}, "client_params": {"default_headers": {}}},
+        "empty": {"request_params": {"extra_headers": None}, "client_params": {"default_headers": {}, "project": ""}},
     }
     options: dict[str, Any] = {}
     if layer != "none":
@@ -4040,6 +4096,10 @@ async def test_responses_cache_routing_follows_the_wire_organization(
 
     expected = {"none": None, "empty": "org-config"}.get(layer, f"org-{layer}")
     assert built.requests[0].headers.get("openai-organization") == expected
+    expected_project = {"none": None, "empty": ""}.get(layer, f"project-{layer}")
+    assert built.requests[0].headers.get("openai-project") == expected_project
+    assert isinstance(built.adapter, ResponsesAdapter)
+    assert built.adapter.settings.effective_project() == expected_project
     params = built.provider.model_params
     assert cache_routing_digest(params) == cache_routing_digest({"organization": expected})
     assert "not-for-metadata" not in json.dumps(params)
@@ -4143,6 +4203,22 @@ def test_unknown_extra_kwargs_are_rejected_with_the_valid_keys(tmp_path: Path) -
 def _runtime(tmp_path: Path, **env: str) -> ProviderRuntime:
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data", process_env=env)
     return provider_runtime(paths)
+
+
+def test_openrouter_system_updates_ignore_replaced_routing_overrides(tmp_path: Path) -> None:
+    runtime = _runtime(tmp_path)
+    config = ModelConfig(
+        provider="openrouter",
+        id="anthropic/claude-opus-5.5",
+        api_key="test-key",
+        extra_kwargs={"extra_body": {"provider": {"order": ["other"]}}},
+    )
+    assert build_provider(config, runtime).capabilities.system_updates is None
+
+    replaced = config.model_copy(
+        update={"extra_kwargs": {**(config.extra_kwargs or {}), "request_params": {"extra_body": None}}},
+    )
+    assert build_provider(replaced, runtime).capabilities.system_updates is not None
 
 
 @pytest.mark.parametrize(

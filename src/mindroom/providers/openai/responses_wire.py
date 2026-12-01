@@ -47,6 +47,7 @@ from mindroom.providers.openai.settings import CODEX_REJECTED_FIELDS
 from mindroom.providers.openai.tool_ids import reformat_tool_call_ids
 from mindroom.providers.openai.tool_search import request_params_with_deferred_tool_search
 from mindroom.providers.tool_policy import disable_tool_selection
+from mindroom.providers.wire_options import merge_headers
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -394,7 +395,7 @@ def _codex_params(params: dict[str, Any], settings: ResponsesSettings, wire: Res
     if settings.prompt_cache_key:
         params.setdefault("prompt_cache_key", settings.prompt_cache_key)
     if settings.session_id:
-        params["extra_headers"] = {**codex_session_headers(settings.session_id), **(params.get("extra_headers") or {})}
+        params["extra_headers"] = merge_headers(codex_session_headers(settings.session_id), params.get("extra_headers"))
     if (settings.prompt_cache_key or settings.session_id) and (
         client_metadata := codex_installation_metadata(codex_home=settings.codex_home)
     ):
@@ -449,7 +450,7 @@ def _add_replay_policy(params: dict[str, Any], request: ModelRequest) -> None:
     if request.portable_replay:
         # An authored ``previous_response_id`` would chain a request that replays its history explicitly.
         params.pop("previous_response_id", None)
-        if isinstance(extra_body := params.get("extra_body"), dict):
+        if isinstance(extra_body := params.get("extra_body"), Mapping):
             params["extra_body"] = {key: value for key, value in extra_body.items() if key != "previous_response_id"}
         _with_encrypted_reasoning(params)
     if request.native_compaction is not None:

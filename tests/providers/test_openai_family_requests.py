@@ -35,7 +35,7 @@ from mindroom.media_inputs import MediaInputs
 from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
 from mindroom.providers.openai.build import accepted_extra_kwargs, build_provider
 from mindroom.providers.openai.chat import ChatAdapter
-from mindroom.providers.openai.chat_wire import ChatStream, chat_request_kwargs
+from mindroom.providers.openai.chat_wire import ChatStream, chat_request_kwargs, sdk_call_kwargs
 from mindroom.providers.openai.codex_auth import CODEX_BASE_URL
 from mindroom.providers.openai.media import chat_file_part, responses_file_part
 from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY
@@ -1270,7 +1270,14 @@ async def test_a_reply_stored_without_a_conversation_digest_replays_once(
     assert (sent[1]["previous_response_id"], sent[1]["input"]) == ("resp_1", [{"role": "user", "content": "Thanks."}])
 
 
-@pytest.mark.parametrize("storage", [{"store": False}, {"request_params": {"store": False}}])
+@pytest.mark.parametrize(
+    "storage",
+    [
+        {"store": False},
+        {"request_params": {"store": False}},
+        {"request_params": {"store": True, "extra_body": {"store": False}}},
+    ],
+)
 def test_disabled_storage_replays_explicitly_with_encrypted_reasoning(tmp_path: Path, storage: dict[str, Any]) -> None:
     """A stateless request never continues a stored response and asks for the reasoning it must replay."""
     adapter = responses_adapter(tmp_path, model_id="reasoning-alias", reasoning_effort="high", **storage)
@@ -1796,6 +1803,7 @@ _CHAT_BODY_VALUES: dict[str, Any] = {
     "repetition_penalty": 1.1,
     "top_k": 5,
     "prompt_cache_retention": "24h",
+    "prompt_cache_options": {"ttl": "30m"},
 }
 # Request settings that are SDK options, a body to merge, or the request's own output format, not body fields.
 _CHAT_NON_BODY_FIELDS = frozenset({"extra_headers", "extra_query", "extra_body", "response_format"})
@@ -1965,3 +1973,9 @@ def test_native_tool_search_gating(
 ) -> None:
     """The OpenAI API and Codex qualify from GPT-5.4 on; compatible OpenAI endpoints do not opt into Responses search."""
     assert openai_native_tool_search_supported(route, model_id, base_url=base_url) is expected
+
+
+def test_invalid_extra_body_cannot_silently_drop_routing_options() -> None:
+    """Reject a list instead of sending an unpinned request to a gateway."""
+    with pytest.raises(TypeError, match="not a mapping"):
+        sdk_call_kwargs({"extra_body": [{"provider": {"only": ["upstream"]}}]}, "chat")

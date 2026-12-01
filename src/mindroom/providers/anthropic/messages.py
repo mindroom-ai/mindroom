@@ -110,6 +110,7 @@ from mindroom.providers.identity import model_identity
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.names import provider_route
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
+from mindroom.providers.wire_options import split_comma_header
 from mindroom.runtime_env_policy import AWS_ENV_BY_KEY, VERTEXAI_CLAUDE_ENV_BY_KEY
 from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import route_context_key, route_request_tokens
@@ -306,7 +307,7 @@ class ClaudeProvider:
         """
         timer = TurnTimer()
         client, body = await asyncio.to_thread(self._prepare, request)
-        kwargs = with_request_headers(body.kwargs)
+        kwargs = _with_injected_betas(with_request_headers(body.kwargs))
         try:
             await request.on_send(sdk_request_body(kwargs, _SDK_OPTION_KEYS))
             if request.compact_on_demand:
@@ -319,7 +320,8 @@ class ClaudeProvider:
                 for ending in self._finished_turn(response, request, body, timer):
                     yield ending
                 return
-            manager = client.beta.messages.stream(**kwargs) if body.beta else client.messages.stream(**kwargs)
+            beta = body.beta or bool(kwargs.get("betas"))
+            manager = client.beta.messages.stream(**kwargs) if beta else client.messages.stream(**kwargs)
             async with manager as events:
                 async for event in events:
                     if event.type in _USAGE_EVENT_TYPES:
@@ -449,7 +451,7 @@ class ClaudeProvider:
 
     def has_strict_thinking_prefix(self, request: ModelRequest) -> bool:
         """Return whether rewriting earlier in-turn messages would invalidate active signed thinking blocks."""
-        sent_model_id = _sent_model_id(self.identity.id, self.settings)
+        sent_model_id = self.settings.sent_model_id(self.identity.id)
         if not checks_thinking_prefix(sent_model_id, self.route):
             return False
         params = self._with_thinking_binding(self._authored_params(request), request)
@@ -583,8 +585,9 @@ class ClaudeProvider:
             endpoint=self.identity.endpoint,
             deferred_tool_names=request.deferred_tools.names,
             tool_choice=request.tool_choice,
-            extended_cache_time=settings.extended_cache_time,
+            extended_cache_time=settings.effective_cache_ttl() == "1h",
             cache_system_prompt=settings.cache_system_prompt and overrides.prompt_cache,
+            automatic_breakpoint=settings.effective_cache_control() is not None,
         )
         if output_tool:
             body = {**body, "tool_choice": {"type": "tool", "name": STRUCTURED_OUTPUT_TOOL}}
@@ -845,16 +848,20 @@ def predates_bedrock_api_2026(model_id: str) -> bool:
     return bool(numbers) and (numbers[0], numbers[1] if len(numbers) > 1 else 0) < _FIRST_API_2026_BEDROCK_VERSION
 
 
-def _sent_model_id(model_id: str, settings: ClaudeSettings) -> str:
-    """Return the model the body names: the raw ``model`` override, ``extra_body`` first as the SDK merges, else the id."""
-    request_params = settings.request_params or {}
-    sent_id = (request_params.get("extra_body") or {}).get("model", request_params.get("model"))
-    return str(sent_id) if sent_id is not None else model_id
+def _with_injected_betas(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Append injected beta flags; a raw header would replace the betas required by the request."""
+    if "extra_headers" not in kwargs:
+        return kwargs
+    headers, betas = split_comma_header(kwargs["extra_headers"], "anthropic-beta")
+    result = {**kwargs, "extra_headers": headers}
+    if betas:
+        result["betas"] = list(dict.fromkeys([*(kwargs.get("betas") or ()), *betas]))
+    return result
 
 
 def _keeps_legacy_api_version(route: ClaudeRouteKind, model_id: str, settings: ClaudeSettings) -> bool:
     """Return whether the request goes to a Claude older than 4.7 on Bedrock, which sends API version 2023-06-01."""
-    return route == "bedrock_claude" and predates_bedrock_api_2026(_sent_model_id(model_id, settings))
+    return route == "bedrock_claude" and predates_bedrock_api_2026(settings.sent_model_id(model_id))
 
 
 def _sampling_in_extra_body(params: dict[str, Any], *, keep: bool) -> dict[str, Any]:
@@ -955,7 +962,7 @@ def _claude_capabilities(
     model_id = model_config.id
     protocol = managed_native_compaction_protocol(
         route=route,
-        model_id=_sent_model_id(model_id, settings),
+        model_id=settings.sent_model_id(model_id),
         settings=settings,
         endpoint=endpoint,
     )
@@ -1087,7 +1094,7 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Cl
     if capabilities.provider_default_sampling:
         _warn_dropped_sampling(route, model_config.id, settings)
     provider = ClaudeProvider(identity=identity, capabilities=capabilities, route=route, settings=settings)
-    if not checks_thinking_prefix(_sent_model_id(model_config.id, settings), route):
+    if not checks_thinking_prefix(settings.sent_model_id(model_config.id), route):
         return provider
     return replace(
         provider,
@@ -1097,14 +1104,8 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Cl
 
 def _warn_dropped_sampling(route: ClaudeRouteKind, model_id: str, settings: ClaudeSettings) -> None:
     """Warn once per model whose config sets sampling controls that API version 2026-10-21 makes MindRoom drop."""
-    request_params = settings.request_params or {}
-    authored = {name: getattr(settings, name) for name in _SAMPLING_CONTROL_NAMES} | {
-        name: value
-        for source in (request_params, request_params.get("extra_body") or {})
-        for name, value in source.items()
-        if name in _SAMPLING_CONTROL_NAMES
-    }
-    names = sorted(name for name, value in authored.items() if value is not None)
+    authored = {"temperature": settings.temperature, "top_p": settings.top_p, "top_k": settings.top_k}
+    names = sorted(name for name, value in authored.items() if settings.effective_body_field(name, value) is not None)
     if names and (route, model_id) not in _SAMPLING_WARNED:
         _SAMPLING_WARNED.add((route, model_id))
         logger.warning("claude_sampling_controls_dropped", model=model_id, route=route, names=names)

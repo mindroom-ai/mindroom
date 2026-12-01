@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from types import MappingProxyType
 from typing import Any
 
 import httpx
@@ -32,9 +33,22 @@ from mindroom.llm.provider import (
     UsageReported,
 )
 from mindroom.llm.usage import MessageMetrics, TokenCounts
+from mindroom.providers.anthropic.settings import ClaudeSettings
 from mindroom.providers.assistant_turn import TurnTimer, finished_turn, stamp_finished_turn
 from mindroom.providers.errors import classify_provider_error, provider_failure, retry_after_seconds
-from mindroom.providers.extra_kwargs import settings_from_extra_kwargs
+from mindroom.providers.extra_kwargs import settings_from_extra_kwargs, settings_params
+from mindroom.providers.gemini.settings import GeminiSettings
+from mindroom.providers.ollama.settings import OllamaSettings
+from mindroom.providers.openai.settings import ChatSettings, ResponsesSettings
+from mindroom.providers.wire_options import (
+    canonicalize_headers,
+    extract_header,
+    merge_body_layers,
+    merge_headers,
+    non_secret_routing_headers,
+    non_secret_routing_query,
+    split_comma_header,
+)
 
 # OpenAI's 429 for a request larger than the account's tokens-per-minute limit.
 _REQUEST_TOO_LARGE = (
@@ -589,3 +603,93 @@ def test_a_finished_turn_reports_usage_only_when_a_counter_is_not_zero(
     assert isinstance(completed, TurnCompleted)
     assert completed.message.metrics.duration is not None
     assert events[:-1] == ([UsageReported(completed.message.metrics)] if reported else [])
+
+
+def test_header_layers_are_last_wins_without_rewriting_header_values() -> None:
+    """Known names get SDK casing; empty strings and whitespace still reach the SDK unchanged."""
+    defaults = {"openai-organization": "first", "X-Route": "default", "X-Absent": None}
+    assert canonicalize_headers(defaults) == {"OpenAI-Organization": "first", "X-Route": "default"}
+    headers = merge_headers(defaults, {"OPENAI-ORGANIZATION": "", "x-route": " alt "})
+    assert headers == {"OpenAI-Organization": "", "x-route": " alt "}
+    assert extract_header({**headers, "openai-organization": "last"}, "OpenAI-Organization") == "last"
+    assert extract_header(headers, "openai-organization") == ""
+
+
+def test_comma_header_split_uses_only_the_winning_value() -> None:
+    """A repeated header is not a second source of beta flags, but the winner's token order is significant."""
+    headers = {"Anthropic-Beta": "old", "ANTHROPIC-BETA": " next , , beta,next ", "X-Route": "alt"}
+    assert split_comma_header(headers, "anthropic-beta") == ({"X-Route": "alt"}, ["next", "beta", "next"])
+    assert split_comma_header(None, "missing") == ({}, [])
+
+
+def test_routing_filters_discard_transport_secrets_and_dynamic_nonrouting_headers() -> None:
+    """Static custom routing survives, but an arbitrary per-turn header cannot become a cache dimension."""
+    headers = {
+        "X-Route": "route",
+        "OPENAI-PROJECT": "old",
+        "openai-project": "project",
+        "Session_ID": "thread",
+        "AUTHORIZATION": "placeholder",
+        "X-Goog-API-Key": "placeholder",
+        "Proxy-Authorization": "placeholder",
+        "COOKIE": "placeholder",
+        "X-Request-ID": "volatile",
+        "TraceParent": "volatile",
+        "X-Stainless-Test": "volatile",
+    }
+    assert non_secret_routing_headers(headers) == {
+        "x-route": "route",
+        "openai-project": "project",
+        "session_id": "thread",
+    }
+    assert non_secret_routing_headers(headers, dynamic=True) == {"openai-project": "project", "session_id": "thread"}
+    assert non_secret_routing_query({"KEY": "placeholder", "Access_Token": "placeholder", "version": [1, 2]}) == {
+        "version": [1, 2],
+    }
+
+
+def test_body_layers_replace_a_nested_value_wholesale() -> None:
+    """Extra body is a flat override, not a deep update."""
+    assert merge_body_layers(
+        {"reasoning": {"effort": "high"}, "model": "m"},
+        None,
+        {"reasoning": {"summary": "auto"}},
+    ) == {
+        "model": "m",
+        "reasoning": {"summary": "auto"},
+    }
+
+
+@pytest.mark.parametrize("settings_type", [ChatSettings, ResponsesSettings, ClaudeSettings, OllamaSettings])
+def test_settings_params_strip_unrecognized_transport_credentials(settings_type: type) -> None:
+    """Unrecognized credential names in header/query maps never reach model parameters."""
+    raw: dict[str, Any] = {
+        "extra_headers": {"X-Tenant-Ticket": "placeholder"},
+        "extra_query": {"vendor_pass": "placeholder"},
+        "extra_body": {"cache": {"ttl": "1h"}},
+    }
+    args = {"max_tokens": None} if settings_type is ClaudeSettings else {}
+    settings = settings_type(request_params=MappingProxyType(raw), **args)
+    recorded = settings_params(settings)["request_params"]
+    assert recorded == {"extra_body": {"cache": {"ttl": "1h"}}}
+    recorded["extra_body"]["cache"]["ttl"] = "5m"
+    assert raw["extra_body"]["cache"]["ttl"] == "1h"
+    assert raw["extra_headers"] == {"X-Tenant-Ticket": "placeholder"}
+    assert raw["extra_query"] == {"vendor_pass": "placeholder"}
+
+
+def test_gemini_settings_params_strip_http_headers_in_both_spellings() -> None:
+    """Gemini request options can carry header credentials independently of the SDK client."""
+    headers = {"X-Tenant-Ticket": "placeholder"}
+    options = MappingProxyType({"headers": headers, "timeout": 1000, "asyncClientArgs": {"headers": headers}})
+    settings = GeminiSettings(
+        generation_config=MappingProxyType({"http_options": options, "temperature": 0.5}),
+        generative_model_kwargs={"httpOptions": options},
+    )
+    summarized = settings_params(settings)
+    assert summarized["generation_config"] == {"http_options": {"timeout": 1000}, "temperature": 0.5}
+    assert summarized["generative_model_kwargs"] == {"httpOptions": {"timeout": 1000}}
+    assert options["headers"] == {"X-Tenant-Ticket": "placeholder"}
+
+    opaque = GeminiSettings(generation_config={"httpOptions": [["headers", headers]], "temperature": 0.5})
+    assert settings_params(opaque)["generation_config"] == {"temperature": 0.5}
