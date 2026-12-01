@@ -319,7 +319,7 @@ Every configured source is served at:
 POST /api/event-sources/{source_id}
 ```
 
-When verification succeeds, MindRoom fans out the normalized event to all enabled, unexpired, authorized matching rules in SQLite and returns `202 Accepted`:
+For an authenticated delivery within the source's allowlists, MindRoom fans out the event to all enabled, unexpired, authorized matching rules and returns `202 Accepted`:
 
 ```json
 {
@@ -329,6 +329,8 @@ When verification succeeds, MindRoom fans out the normalized event to all enable
   "matched_rules": 2
 }
 ```
+
+See [Event source responses](#event-source-responses) for out-of-scope responses with `ignored`.
 
 Verification authenticates the producer only.
 At both `subscribe_event` creation and event fan-out, MindRoom checks that each rule's owner is listed in `subscribers` (or is an administrator) and enforces the source's allowlists.
@@ -472,9 +474,7 @@ Senders use the same `MINDROOM-TRIGGER-V1` signature format and JSON payload sha
 | `422` | Invalid Ed25519 payload, including a missing or empty `message`. |
 | `503` | Webhook secret env var missing/empty, configuration unavailable, or replay/reactive trigger store unavailable. |
 
-MindRoom ignores authenticated deliveries outside `allowed_events`, `allowed_repos`, or `allowed_kinds` and GitHub deliveries without a `repository` (such as organization-level events), firing no rules and skipping GitHub event-specific validation.
-Ignored Ed25519 deliveries still consume their nonce, so replays return `409`.
-The `202` acknowledgment avoids failed-delivery alerts on senders such as GitHub organization webhooks, while authentication, replay, size, header, JSON, and applicable payload validation errors (including a malformed `repository` on an allowlisted event) still fail.
+MindRoom acknowledges authenticated deliveries outside `allowed_events`, `allowed_repos`, or `allowed_kinds`, and GitHub deliveries without a `repository` (such as organization-level events), with `202` and fires no rules, so senders such as GitHub organization webhooks do not record failed deliveries.
 
 ## Signed Trigger Setup Flow
 
@@ -556,7 +556,7 @@ Use `triggers_write(action="watch_pr", repo="owner/repo", number=..., events=...
 
 - **Delivery modes (`delivery_mode`):**
   - **`"webhook"`:** Selected automatically at creation when an authorized shared `github` webhook event source covers `repo` **and** its `allowed_events` covers every requested category (`"pull_request"` always; `"issue_comment"`, `"pull_request_review"`, and `"pull_request_review_comment"` when `"activity"` is watched; at least one of `"check_run"` or `"check_suite"` when `"ci"` is watched).
-    Webhook-backed watches do zero idle polling (`next_poll_at=None`) and wake the ETag REST poller when an in-scope webhook other than `ping` arrives for `repo`.
+    Webhook-backed watches do not poll while idle and check the PR immediately when an in-scope webhook other than `ping` arrives for `repo`.
     Later revocation fails closed without falling back to periodic polling.
   - **`"poll"`:** Selected at creation when no covering webhook source exists and `triggers.github_pr_polling_enabled` is `true` (interval clamped to `min_github_pr_poll_interval_seconds..86400`, default `300s`).
 - **CI scope (`"ci"`):** Tracks GitHub Check Runs (fail-fast on failed runs and one all-green notification when every Check Run passes); legacy GitHub Commit Statuses are not tracked.
