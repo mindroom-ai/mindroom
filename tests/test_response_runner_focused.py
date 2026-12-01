@@ -107,10 +107,11 @@ from mindroom.final_delivery import (
 )
 from mindroom.history.run_checkpoint import save_run_checkpoint
 from mindroom.history.storage import new_scope_session, remove_history_of_redacted_events
+from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.types import HistoryScope
 from mindroom.llm.events import TextDelta
 from mindroom.llm.media import Image
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, MessageMeta
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.logging_config import get_logger
 from mindroom.matrix import typing as typing_module
@@ -154,6 +155,7 @@ from mindroom.runtime_shutdown import (
     ResponseShutdownTimeoutError,
     RuntimeShutdownIntent,
 )
+from mindroom.session_storage.summary_rows import Fold, append_summary
 from mindroom.stop import SpanRegistry
 from mindroom.streaming import (
     INTERRUPTED_RESPONSE_NOTE,
@@ -1982,6 +1984,103 @@ async def test_a_replay_continues_from_its_recovered_run_until_the_turn_keeps_be
     assert "conversation above" not in account
     # The turn's runs name its earlier attempt, recovered or not, so the answer links it.
     assert (replayed.matrix_run_metadata or {}).get(CONTINUED_RUNS_METADATA_KEY) == ["run-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fold", ["run-local", "scope", "unread"])
+async def test_restart_does_not_send_a_folded_wake_again(tmp_path: Path, fold: str) -> None:
+    """Restart also handles a scope fold that committed but has not yet checkpointed the rewritten request."""
+    runner = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
+    request = runner._job_follow_up_request(
+        ConversationKey(runner.deps.agent_name, "!test:localhost", "$thread", "@user:localhost", silent=False),
+        "$wake",
+    )
+    target = request.response_envelope.target
+    scope = runner.deps.state_writer.history_scope()
+    storage = runner.deps.state_writer.create_storage(None)
+    session = new_scope_session(session_id=target.session_id, scope=scope)
+    wake = Message(role="user", content=request.prompt, meta=MessageMeta(runtime_event="wake"))
+    summary = compaction_summary_message("The job was collected.", run_local=True)
+    result = Message(role="tool", tool_call_id="collect-1", content="The job finished.")
+    call = Message(
+        role="assistant",
+        tool_calls=[{"id": "collect-1", "type": "function", "function": {"name": "job", "arguments": "{}"}}],
+    )
+    checkpoint = RunRecord(
+        run_id="crashed",
+        session_id=target.session_id,
+        agent_id=scope.scope_id,
+        metadata=build_matrix_run_metadata("$wake", []),
+        messages=[Message(role="system", content="Help."), summary if fold == "run-local" else wake, call, result],
+    )
+    await save_run_checkpoint(storage, session, checkpoint)
+    if fold == "scope":
+        assert (
+            append_summary(
+                storage,
+                session_id=session.session_id,
+                scope_key=scope.key,
+                based_on=None,
+                covered=[],
+                summary="The job was collected.",
+                fold=Fold(checkpoint, (wake, call, result), frozenset()),
+                session=session,
+            )
+            is not None
+        )
+        # Loading the replay view hides the folded rows before the next checkpoint is saved.
+        stored = storage.get_run(checkpoint.run_id)
+        assert stored is not None
+        assert not stored.messages
+
+    finished = ToolTraceEntry(type="tool_call_completed", tool_name="job", result_preview=result.get_content_string())
+    handle = SimpleNamespace(
+        span=SimpleNamespace(kind=rl.SpanKind.REPLAY),
+        resumed=None,
+        runtime=SimpleNamespace(
+            interrupted_tool_calls=AsyncMock(return_value=(finished,) if fold == "run-local" else ()),
+            restart_interruptions=AsyncMock(return_value=1),
+        ),
+    )
+    with patch("mindroom.response_runner.current_span", return_value=handle):
+        replayed = await runner._with_interrupted_attempt(
+            request,
+            session_id=session.session_id,
+            history_scope=scope,
+            execution_identity=None,
+        )
+    runtime = PreparedResponseRuntime(
+        media_inputs=MediaInputs(),
+        model_prompt=replayed.model_prompt or replayed.prompt,
+        active_model_name="default",
+        show_tool_calls=False,
+        tool_context=runner.deps.tool_runtime.build_turn_context(
+            target,
+            user_id=request.user_id,
+            turn_id=request.turn_id,
+        ),
+    )
+    ctx = runner._turn_context(
+        replayed,
+        runtime,
+        run_id="retried",
+        requester_id=request.user_id,
+        prompt=replayed.prompt,
+        thread_history=(),
+        media=None,
+        transient_enrichment_items=(),
+        matrix_message_available=False,
+    )
+    if fold == "unread":
+        assert ctx.prompt_meta.runtime_event == "wake"
+        assert replayed.prompt == request.prompt
+    else:
+        assert ctx.prompt_meta.runtime_event is None
+        assert request.prompt not in ctx.prompt
+        assert request.prompt not in runtime.model_prompt
+        assert "INTERRUPTED TURN RESUMED" in runtime.model_prompt
+        if fold == "run-local":
+            assert result.get_content_string() in runtime.model_prompt
 
 
 @pytest.mark.asyncio

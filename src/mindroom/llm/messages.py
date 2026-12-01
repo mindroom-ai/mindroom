@@ -72,6 +72,29 @@ def is_queued_notice_message(message: Message) -> bool:
     return marker is True or marker == "persisted"
 
 
+def is_consumable_runtime_event(message: Message) -> bool:
+    """Return whether the runtime sent a one-shot event, rather than standing context or live queue state."""
+    return message.meta.runtime_event is not None or is_parent_steering_message(message)
+
+
+def wake_prompt_event(meta: MessageMeta | None) -> Literal["wake"] | None:
+    """Preserve provenance only for a runtime wake used as the prompt."""
+    return "wake" if meta is not None and meta.runtime_event == "wake" else None
+
+
+def is_standing_turn_context(message: Message) -> bool:
+    """Return whether the context should stay verbatim for the whole turn."""
+    return message.is_turn_context and not is_consumable_runtime_event(message)
+
+
+def included_in_summary_input(message: Message) -> bool:
+    """Return whether portable compaction should read this message."""
+    event = message.meta.runtime_event
+    return event in ("handoff", "wake") or (
+        not message.is_turn_context and event != "notice" and not is_queued_notice_message(message)
+    )
+
+
 MEDIA_FOLLOW_UP_TEXT = "The tool call above generated the attached media."
 PRUNED_MEDIA_FOLLOW_UP_TEXT = "[Earlier tool media omitted to keep context bounded.]"
 _MEDIA_FOLLOW_UP_PREFIXES = (MEDIA_FOLLOW_UP_TEXT, PRUNED_MEDIA_FOLLOW_UP_TEXT)
@@ -396,15 +419,19 @@ __all__ = [
     "ModelProvenance",
     "ToolResultView",
     "Unset",
+    "included_in_summary_input",
+    "is_consumable_runtime_event",
     "is_media_follow_up",
     "is_own_model_message",
     "is_parent_steering_message",
     "is_queued_notice_message",
+    "is_standing_turn_context",
     "media_items",
     "stable_serialize",
     "stored_tool_call",
     "system_text",
     "system_texts",
     "tool_result_view",
+    "wake_prompt_event",
     "with_joined_system",
 ]
