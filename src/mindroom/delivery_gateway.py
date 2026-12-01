@@ -966,9 +966,11 @@ class DeliveryGateway:
         worker = self._recovery_worker()
         outcome = await worker.recover()
         # Debt a crash or an earlier failure left: notes owed, events to redact.
+        unsettled_debt = 0
         for reply in await self.deps.outbox.replies.with_pending_work():
-            await self.settle_reply_debt(reply.reply_id, for_recovery=True)
-        return outcome
+            if not await self.settle_reply_debt(reply.reply_id, for_recovery=True):
+                unsettled_debt += 1
+        return replace(outcome, failed=outcome.failed + unsettled_debt)
 
     async def _frozen_delivery(self, delivery_id: str, stage: DeliveryStage) -> MatrixDelivery | None:
         """Find a retry that no longer needs admission or preparation as a new response."""
@@ -1610,8 +1612,8 @@ class DeliveryGateway:
         """Return whether a Stop reaction on this event reaches a running reply or a pending create."""
         return await self.deps.outbox.replies.accepts_stop(event_id, room_id)
 
-    async def settle_reply_debt(self, reply_id: str, *, for_recovery: bool = False) -> None:
-        """Redact what a reply owes removed and deliver the note it owes, if any.
+    async def settle_reply_debt(self, reply_id: str, *, for_recovery: bool = False) -> bool:
+        """Redact what a reply owes removed and deliver its note; return whether both are settled.
 
         A span ending the reply and a background settlement, such as the one a row's acknowledgement starts, can
         overlap. One waits for the other, so nothing is redacted twice and neither returns while the other is still
@@ -1622,11 +1624,11 @@ class DeliveryGateway:
             lock = asyncio.Lock()
             self._reply_debt_locks[reply_id] = lock
         if for_recovery and lock.locked():
-            return
+            return False
         async with lock:
             reply = await self.deps.outbox.replies.load(reply_id)
             if reply is None:
-                return
+                return True
             done = [
                 event_id for event_id in reply.redaction_pending if await self._redact_owed(reply.room_id, event_id)
             ]
@@ -1635,8 +1637,8 @@ class DeliveryGateway:
                     reply_id,
                     lambda current: rl.redactions_done(current, tuple(done), now_ns=time.time_ns()),
                 )
-            if reply.owed_write is not None:
-                await self._flush_owed_write(reply_id, for_recovery=for_recovery)
+            note_settled = reply.owed_write is None or await self._flush_owed_write(reply_id, for_recovery=for_recovery)
+            return len(done) == len(reply.redaction_pending) and note_settled
 
     async def _redact_owed(self, room_id: str, event_id: str) -> bool:
         """Redact one event a reply owes removed; a failed attempt stays owed for the next settlement."""
@@ -1654,8 +1656,8 @@ class DeliveryGateway:
         # Gone already, with `M_NOT_FOUND`, is what the redaction was for.
         return True
 
-    async def _flush_owed_write(self, reply_id: str, *, for_recovery: bool) -> None:
-        """Render and send the note a reply-authored transition owed."""
+    async def _flush_owed_write(self, reply_id: str, *, for_recovery: bool = False) -> bool:
+        """Send the owed note; return whether it was resolved or no longer needs sending."""
 
         async def compose() -> _NoteRow | None:
             reply = await self.deps.outbox.replies.load(reply_id)
@@ -1681,26 +1683,32 @@ class DeliveryGateway:
             )
 
         sent = await self._send_note(compose, for_recovery=for_recovery)
-        if sent is None or sent.refused:
-            return
-        owed = sent.row.reply.owed_write
+        if sent is None:
+            return True
         current = await self.deps.outbox.replies.load(reply_id)
-        # A note the outbox refuses because the room's membership ended is never sent; one that stays owed
-        # for another reason, such as a payload that could not be prepared yet, the next recovery pass retries.
-        if (
-            owed is not None
-            and current is not None
-            and current.owed_write == owed
-            and not await self.deps.outbox.turn_membership_is_current(
-                turn_id=sent.row.write.span.delivery_id,
-                room_id=current.room_id,
-            )
+        if current is None:
+            return True
+        if current.owed_write is None:
+            # Enqueue clears owed_write before the upload or send. A newly queued note
+            # that is still unresolved will not have been counted by this pass's outbox scan.
+            return sent.event_id is not None or not await self.deps.outbox.unresolved_reply_rows(reply_id)
+
+        owed = sent.row.reply.owed_write
+        if sent.refused or owed is None or current.owed_write != owed:
+            return False
+        if await self.deps.outbox.turn_membership_is_current(
+            turn_id=sent.row.write.span.delivery_id,
+            room_id=current.room_id,
         ):
-            self.deps.logger.warning("reply_owed_write_refused", reply_id=reply_id, note=owed.note)
-            await self.deps.outbox.replies.update(
-                reply_id,
-                lambda latest: rl.owed_write_refused(latest, owed, now_ns=time.time_ns()),
-            )
+            return False
+        # A note the outbox refuses because the room's membership ended is never sent.
+        self.deps.logger.warning("reply_owed_write_refused", reply_id=reply_id, note=owed.note)
+        cleared = await self.deps.outbox.replies.update(
+            reply_id,
+            lambda latest: rl.owed_write_refused(latest, owed, now_ns=time.time_ns()),
+        )
+        remaining = None if cleared is None else cleared.transition.reply
+        return remaining is None or remaining.owed_write is None
 
     async def send_text(self, request: SendTextRequest) -> str | None:
         """Send one response message to a room."""

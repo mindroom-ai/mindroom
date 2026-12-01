@@ -2401,12 +2401,14 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(live, timeout=SETTLE_TIMEOUT_SECONDS)
 
+    @pytest.mark.parametrize("status", [429, 503], ids=["rate-limited", "unavailable"])
     async def test_recovery_generated_restart_note_does_not_wait_out_upload_outage(
         self,
         tmp_path: Path,
         alice: PrincipalStore,
+        status: int,
     ) -> None:
-        """A large owed note uses one upload attempt even when it is first enqueued during recovery."""
+        """A failed upload of a newly queued note must keep recovery active for a later pass."""
         gateway = _gateway(tmp_path, alice)
         client = gateway.deps.runtime.client
         client.upload.return_value = (nio.UploadResponse("mxc://localhost/original"), None)
@@ -2424,15 +2426,17 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             ),
         )
 
-        error = nio.UploadError("Service unavailable")
-        error.transport_response = MagicMock(spec=aiohttp.ClientResponse, status=503)
+        error = nio.UploadError("Try later", status_code="M_LIMIT_EXCEEDED" if status == 429 else "M_UNKNOWN")
+        error.transport_response = MagicMock(spec=aiohttp.ClientResponse, status=status)
         client.upload.reset_mock()
         client.upload.return_value = (error, None)
         client.room_send.reset_mock()
         sleep = AsyncMock(side_effect=AssertionError("recovery waited for its note's upload"))
         with patch("mindroom.matrix.media.asyncio.sleep", sleep):
-            await gateway.recover_deliveries()
+            outcome = await gateway.recover_deliveries()
 
+        assert not outcome.complete
+        assert outcome.failed >= 1
         client.upload.assert_awaited_once()
         sleep.assert_not_awaited()
         client.room_send.assert_not_awaited()
@@ -2441,6 +2445,60 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert note.reply_id == final.reply_id
         assert not note.attempted
         assert note.response_intent is not None
+
+        client.upload.return_value = (nio.UploadResponse("mxc://localhost/restart-note"), None)
+        client.room_send.return_value = nio.RoomSendResponse("$restart-note", _ROOM_ID)
+        retried = await gateway.recover_deliveries()
+        assert retried.complete
+        assert retried.recovered == 1
+        assert not await alice.unresolved_reply_rows(final.reply_id)
+        client.room_send.assert_awaited_once()
+
+    async def test_recovery_stays_incomplete_while_redaction_debt_is_busy_or_fails(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+    ) -> None:
+        """Both a skipped settlement lock and a failed redaction leave work for a later pass."""
+        gateway = _gateway(tmp_path, alice)
+        client = gateway.deps.runtime.client
+        client.room_send.return_value = nio.RoomSendResponse("$original", _ROOM_ID)
+        assert (await final_in_span(gateway, alice, self._final_request("Answer"))).event_id == "$original"
+        final = await _turn_row(alice, DeliveryStage.FINAL)
+        assert final.reply_id is not None
+        await alice.replies.update(
+            final.reply_id,
+            lambda reply: rl.Transition(
+                outcome=rl.Outcome.APPLIED,
+                reply=replace(reply, redaction_pending=("$gone",)),
+            ),
+        )
+        started = asyncio.Event()
+        release = asyncio.Event()
+        refused = nio.RoomRedactError("temporary error", status_code="M_UNKNOWN")
+
+        async def redact(*_args: object, **_kwargs: object) -> nio.RoomRedactError:
+            started.set()
+            await release.wait()
+            return refused
+
+        client.room_redact.side_effect = redact
+        settlement = asyncio.create_task(gateway.settle_reply_debt(final.reply_id))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+            outcome = await asyncio.wait_for(gateway.recover_deliveries(), timeout=SETTLE_TIMEOUT_SECONDS)
+            assert outcome == RecoveryOutcome(recovered=0, failed=1)
+            client.room_redact.assert_awaited_once()
+        finally:
+            release.set()
+            settled = await asyncio.wait_for(settlement, timeout=SETTLE_TIMEOUT_SECONDS)
+
+        assert not settled
+        assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=0, failed=1)
+        client.room_redact.side_effect = None
+        client.room_redact.return_value = nio.RoomRedactResponse("$redaction", _ROOM_ID)
+        assert (await gateway.recover_deliveries()).complete
+        assert not await alice.replies.with_pending_work()
 
     async def test_recovery_does_not_retry_a_blocked_initial_twice(
         self,
