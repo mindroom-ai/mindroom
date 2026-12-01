@@ -771,6 +771,35 @@ async def test_gemini_mcp_credentials_reach_the_wire_but_not_metadata_or_request
     assert credential not in logged
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("http_key", "url_key"), [("httpOptions", "baseUrl"), ("http_options", "base_url")])
+async def test_gemini_gateway_url_is_redacted_in_diagnostics(tmp_path: Path, http_key: str, url_key: str) -> None:
+    """Report only the gateway origin without changing the URL the SDK uses."""
+    seen: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return gemini_sse(_gemini_chunk({"text": "ok"}))
+
+    origin = "https://gateway.invalid"
+    base_url = f"{origin}/gemini?subscription-key=demo-secret-key"
+    config = _config(GEMINI, generation_config={http_key: {url_key: base_url}})
+    log_dir = tmp_path / "request-log"
+    adapter = _transported_gemini(config, respond, runtime_paths_for(tmp_path))
+    provider = pipeline_provider(adapter, log_dir=log_dir)
+    params = adapter.model_params
+    _completed([event async for event in provider.stream(_request())])
+
+    [request] = seen
+    assert str(request.url).startswith(f"{origin}/gemini/")
+    assert "subscription-key=demo-secret-key" in str(request.url)
+    assert params["generation_config"] == {http_key: {url_key: origin}}
+    (log_file,) = log_dir.glob("*.jsonl")
+    logged = log_file.read_text()
+    assert json.loads(logged.splitlines()[0])["model_params"] == params
+    assert "demo-secret-key" not in logged
+
+
 @pytest.mark.parametrize("field", ["generation_config", "generative_model_kwargs"])
 def test_gemini_rejects_non_mapping_generation_settings_at_build(tmp_path: Path, field: str) -> None:
     """A malformed generation layer fails before a request can start a Files API upload."""

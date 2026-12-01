@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
@@ -26,6 +27,8 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import resolve_runtime_paths
 from mindroom.error_handling import describe_reply_error
+from mindroom.history.request_size import RequestSizer
+from mindroom.history.summary_fork import SummaryFork, prepare_fork_request
 from mindroom.llm.errors import (
     MISSING_API_KEY,
     AuthenticationFailed,
@@ -38,6 +41,7 @@ from mindroom.llm.errors import (
 )
 from mindroom.llm.media import Audio, File, Image
 from mindroom.llm.messages import PRUNED_MEDIA_FOLLOW_UP_TEXT, Message, MessageMeta, ModelProvenance
+from mindroom.llm.prompt_cache import PromptCacheStatus, assess_request_prompt_cache
 from mindroom.llm.provider import (
     ModelRequest,
     ProviderCallSink,
@@ -1326,41 +1330,62 @@ async def test_claude_workspace_id_overrides_client_headers_for_cache_routing(
 
 
 @pytest.mark.asyncio
-async def test_claude_sdk_workspace_is_verified_at_dispatch(tmp_path: Path) -> None:
-    """A workspace from the SDK's OAuth config must be accounted for before sending a warm-only request."""
+async def test_claude_sdk_workspace_preserves_warm_cache(tmp_path: Path) -> None:
+    """OAuth turns prove warmth for their configured workspace, but not for another workspace."""
     credentials = tmp_path / "credentials.json"
     credentials.write_text('{"access_token": "test-oauth-token"}', encoding="utf-8")
     credentials.chmod(0o600)
     wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
-    provider = route_provider(
-        "anthropic",
-        tmp_path,
-        wire,
-        api_key=None,
-        extra_kwargs={
-            "client_params": {
-                "config": {
-                    "workspace_id": "ws-sdk",
-                    "authentication": {"type": "user_oauth", "credentials_path": str(credentials)},
+
+    def provider_for_workspace(workspace_id: str) -> claude_messages.ClaudeProvider:
+        return route_provider(
+            "anthropic",
+            tmp_path,
+            wire,
+            api_key=None,
+            extra_kwargs={
+                "client_params": {
+                    "config": {
+                        "workspace_id": workspace_id,
+                        "authentication": {"type": "user_oauth", "credentials_path": str(credentials)},
+                    },
                 },
             },
-        },
-    )
-    settings = replace(provider.settings, default_headers={"Anthropic-Workspace-Id": "ws-sdk"})
-    pinned = replace(provider, settings=settings)
-    request = ModelRequest(messages=_user())
-    on_send = AsyncMock()
-    warm_only = replace(request, overrides=RequestOverrides(warm_cache_only=True), on_send=on_send)
-    with pytest.raises(WarmCacheUnavailableError, match="routing_key_mismatch"):
-        await claude_turn(provider, warm_only)
-    on_send.assert_not_awaited()
-    assert not wire.requests
+        )
 
-    changed = await claude_turn(provider, request)
-    unchanged = await claude_turn(pinned, warm_only)
-    assert [sent.headers.get_list("anthropic-workspace-id") for sent in wire.requests] == [["ws-sdk"]] * 2
-    assert changed.message.meta.cache_routing == pinned.cache_route_key != provider.cache_route_key
-    assert unchanged.message.meta.cache_routing is None
+    with isolated_provider_environment():
+        first, changed = provider_for_workspace("ws-A"), provider_for_workspace("ws-B")
+        history = _user()
+        initial = ModelRequest(messages=tuple(history))
+        await run_loop(spec(first), history)
+        frame = replace(initial, messages=tuple(history))
+        now = time.time()
+        assert assess_request_prompt_cache(first, frame, now=now).status is PromptCacheStatus.WARM
+        assert history[-1].meta.request_identity == request_prefixes(first, initial)[-1]
+
+        fork = SummaryFork(RequestSizer(first, "anthropic"), frame, 100_000, 4_096, False)
+        prepare_warm = partial(
+            prepare_fork_request,
+            summary_prompt="Summarize.",
+            summary_model_identity=first.identity,
+            fork_only=True,
+            clock=lambda: now,
+        )
+        warm, reason = prepare_warm(fork)
+        assert reason is None
+        assert warm is not None
+        assert warm.overrides.warm_cache_only
+        next_history = list(warm.messages)
+        await run_loop(spec(first), next_history, request_template=warm)
+        assert next_history[-1].meta.request_identity == request_prefixes(first, warm)[-1]
+        replay = replace(initial, messages=tuple(next_history))
+        assert assess_request_prompt_cache(first, replay, now=time.time()).status is PromptCacheStatus.WARM
+
+        assert first.cache_route_key != changed.cache_route_key
+        cold = assess_request_prompt_cache(changed, frame, now=now)
+        assert (cold.status, cold.reason) == (PromptCacheStatus.COLD, "routing_mismatch")
+        assert prepare_warm(replace(fork, sizer=RequestSizer(changed, "anthropic"))) == (None, "routing_key_mismatch")
+    assert [sent.headers.get_list("anthropic-workspace-id") for sent in wire.requests] == [["ws-A"]] * 2
 
 
 @pytest.mark.asyncio

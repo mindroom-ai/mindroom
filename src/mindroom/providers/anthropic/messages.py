@@ -324,7 +324,7 @@ class ClaudeProvider:
         """
         timer = TurnTimer()
         client, body = await asyncio.to_thread(self._prepare, request)
-        kwargs, routing = self._dispatch_kwargs(client, body.kwargs, warm_cache_only=request.overrides.warm_cache_only)
+        kwargs, routing = self._dispatch_kwargs(body.kwargs, warm_cache_only=request.overrides.warm_cache_only)
         try:
             await request.on_send(sdk_request_body(kwargs, _SDK_OPTION_KEYS))
             if request.compact_on_demand:
@@ -358,22 +358,10 @@ class ClaudeProvider:
             failure.rejected_media = _rejected_media(error, request.messages)
             raise failure from error
 
-    def _dispatch_kwargs(
-        self,
-        client: _AsyncClaudeClient,
-        static: dict[str, Any],
-        *,
-        warm_cache_only: bool,
-    ) -> tuple[dict[str, Any], str | None]:
-        """Overlay bound headers and verify the effective workspace and routing before sending."""
+    def _dispatch_kwargs(self, static: dict[str, Any], *, warm_cache_only: bool) -> tuple[dict[str, Any], str | None]:
+        """Overlay the bound headers once and verify their effective routing before the request goes out."""
         _, injected = apply_request_headers({})
         kwargs, betas = self.settings.dispatch_headers(self.route, static, injected)
-        name = "anthropic-workspace-id"
-        workspace = client.default_headers.get(name)
-        if isinstance(workspace, str) and not isinstance(kwargs.get("workspace_id"), str):
-            authored = self.settings.authored_default_headers(self.route) | kwargs["extra_headers"]
-            if all(key.lower() != name for key in authored):
-                injected = {name: workspace, **injected}
         if not injected:
             return kwargs, None
         actual = self._cache_route_key(injected, betas)

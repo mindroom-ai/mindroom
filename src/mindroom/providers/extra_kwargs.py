@@ -91,6 +91,14 @@ def settings_from_extra_kwargs[T: DataclassInstance](
     return settings_type(**{key: _copied(value) for key, value in values.items()})
 
 
+def _origin_only(url: str) -> str | None:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    return f"{parts.scheme}://{parts.netloc.rsplit('@', 1)[-1]}" if parts.netloc else ""
+
+
 def _without_mcp_credentials(server: object) -> object:
     if isinstance(server, BaseModel):
         server = server.model_dump(exclude_none=True)
@@ -105,12 +113,9 @@ def _without_mcp_credentials(server: object) -> object:
     }
     for key in ("url", "server_url"):
         if isinstance(value := safe.get(key), str):
-            try:
-                url = urlsplit(value)
-            except ValueError:
+            safe[key] = _origin_only(value)
+            if safe[key] is None:
                 del safe[key]
-            else:
-                safe[key] = f"{url.scheme}://{url.netloc.rsplit('@', 1)[-1]}" if url.netloc else ""
     return safe
 
 
@@ -158,9 +163,11 @@ def _without_transport(name: str, value: Mapping[str, Any]) -> dict[str, Any]:
         if key not in {"http_options", "httpOptions"}:
             kept[key] = options
         elif isinstance(options, Mapping):
-            kept[key] = strip_sensitive_tool_maps(
-                {option: item for option, item in options.items() if option not in _GEMINI_HTTP_TRANSPORT},
-            )
+            safe = {option: item for option, item in options.items() if option not in _GEMINI_HTTP_TRANSPORT}
+            for option in ("base_url", "baseUrl"):
+                if isinstance(url := safe.get(option), str):
+                    safe[option] = _origin_only(url)
+            kept[key] = strip_sensitive_tool_maps(safe)
         # Opaque or iterable SDK options can contain credentials, too. Do not include them in the report.
     return strip_sensitive_tool_maps(kept)
 

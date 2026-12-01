@@ -196,6 +196,10 @@ class ClaudeSettings:
         client = self.client_params or {}
         legacy = self.keeps_legacy_api_version(route, model_id)
         defaults = self.authored_default_headers(route, legacy_version=legacy)
+        config = client.get("config")
+        scope = config.get("workspace_id") if isinstance(config, Mapping) else getattr(config, "workspace_id", None)
+        if isinstance(scope, str):
+            defaults = merge_headers({"anthropic-workspace-id": scope}, defaults)
         extra_headers, authored_betas = self.authored_beta_options(defaults)
         # The SDK keeps client defaults for Omit; extra_body only patches the JSON body.
         workspace_id = (self.request_params or {}).get("workspace_id")
