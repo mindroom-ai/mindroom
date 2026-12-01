@@ -22,6 +22,7 @@ from mindroom.ai_policy import AIPolicyError
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeGitConfig
 from mindroom.config.main import AgentConfig, Config
+from mindroom.config.models import ModelConfig
 from mindroom.embeddings.factory import create_configured_embedder
 from mindroom.knowledge import utils as knowledge_utils
 from mindroom.knowledge.availability import KnowledgeAvailability
@@ -44,6 +45,7 @@ from tests.conftest import bind_runtime_paths, test_runtime_paths
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.config.ai_policy import AIPurpose
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.index_reader import PublishedIndexReader
 
@@ -341,6 +343,7 @@ async def test_queued_refreshes_use_published_policy_and_keep_runtime_overlay(
             await finish.wait()
             assert config.ai_policy is original.ai_policy
             return KnowledgeRefreshResult(0, False, KnowledgeAvailability.REFRESH_FAILED)
+        assert change != "base-removed" or base_id != "docs", "Removed base reached the refresh runner"
         if base_id == "memory":
             assert config.runtime_knowledge_base_overlay(base_id) is overlay
         await create_configured_embedder(config, runtime_paths).aembed(["content"], purpose="document")
@@ -363,6 +366,7 @@ async def test_queued_refreshes_use_published_policy_and_keep_runtime_overlay(
         if change == "base-removed":
             published.knowledge_bases = {}
             published.agents = {}
+            published.memory.embedder.config.host = "https://new-embedder.example.test"
         finish.set()
         for result in await asyncio.wait_for(asyncio.gather(memory, docs, return_exceptions=True), timeout=5):
             assert isinstance(result, AIPolicyError)
@@ -374,16 +378,19 @@ async def test_queued_refreshes_use_published_policy_and_keep_runtime_overlay(
 
 @pytest.mark.asyncio
 async def test_refresh_before_runtime_knows_new_base(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Only the newly saved base is borrowed while the runtime still knows only the old bases."""
+    """A newly saved base keeps its config when both policies allow its destinations."""
     request_config = _config(tmp_path)
+    request_config.memory.embedder.provider = "ollama"
+    request_config.memory.embedder.tags = ["local"]
+    request_config.models["context"] = ModelConfig(provider="openai", id="context-model", tags=["local"])
+    request_config.knowledge_bases["docs"].chunk_context_model = "context"
     published = Config(ai_policy=AIPolicyConfig(default=["local"]))
     scheduler = KnowledgeRefreshScheduler(config_provider=lambda: published)
     ready = KnowledgeRefreshResult(1, True, KnowledgeAvailability.READY)
 
     async def refresh(base_id: str, *, config: Config, **_kwargs: object) -> KnowledgeRefreshResult:
         assert base_id == "docs"
-        assert config.ai_policy is published.ai_policy
-        assert config.knowledge_bases[base_id] is request_config.knowledge_bases[base_id]
+        assert config is request_config
         assert base_id not in published.knowledge_bases
         return ready
 
@@ -391,6 +398,30 @@ async def test_refresh_before_runtime_knows_new_base(tmp_path: Path, monkeypatch
     assert (
         await scheduler.refresh_now("docs", config=request_config, runtime_paths=test_runtime_paths(tmp_path)) == ready
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("purpose", ["embedding", "memory"])
+async def test_refresh_before_runtime_knows_new_base_respects_request_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    purpose: AIPurpose,
+) -> None:
+    """An unrestricted runtime cannot authorize destinations denied by the saved config."""
+    request_config = _config(tmp_path)
+    request_config.models["context"] = ModelConfig(provider="openai", id="context-model")
+    request_config.knowledge_bases["docs"].chunk_context_model = "context"
+    request_config.ai_policy = AIPolicyConfig(default="any", purposes={purpose: []})
+    published = Config()
+    scheduler = KnowledgeRefreshScheduler(config_provider=lambda: published)
+    refresh = AsyncMock()
+    monkeypatch.setattr(refresh_runner_module, "refresh_knowledge_binding_in_subprocess", refresh)
+
+    with pytest.raises(AIPolicyError) as error:
+        await scheduler.refresh_now("docs", config=request_config, runtime_paths=test_runtime_paths(tmp_path))
+
+    assert error.value.purpose == purpose
+    refresh.assert_not_called()
 
 
 @pytest.mark.asyncio

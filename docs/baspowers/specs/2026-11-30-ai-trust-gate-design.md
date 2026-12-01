@@ -228,7 +228,7 @@ Two subtle call sites handled explicitly:
 - `embedder_client_signature` makes subsequent runtime acquisitions replace cached clients when embedding policy or destination tags change, without invalidating the stored vector index.
 - The tool bridge checks live policy on invocation where a live runtime is available, including for tools constructed before the reload.
 - Queued knowledge refreshes use the latest config for bases the runtime knows about, and a memory auto-flush pass abandons unstarted conversations when its config changes.
-- In-flight requests, active voice/call sessions, and already-spawned refresh subprocesses are not cancelled by this policy.
+- Changes to `ai_policy` or destination tags restart bots already in active calls so the kill switch ends live calls immediately; other in-flight requests, active voice sessions, and already-spawned refresh subprocesses are not cancelled by this policy.
 
 ---
 

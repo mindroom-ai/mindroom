@@ -14,6 +14,8 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING
 
+from mindroom.ai_policy import is_model_allowed, model_tags, require_tags_allowed
+from mindroom.config.models import fallback_references
 from mindroom.embeddings.health_state import (
     EmbedderHealthRecorder,
     capture_embedder_health_recorder,
@@ -275,10 +277,25 @@ class KnowledgeRefreshScheduler:
         base_id = target.base_id
         if (overlay := request.config.runtime_knowledge_base_overlay(base_id)) is not None:
             config = config.with_runtime_knowledge_base_overlay(base_id, overlay)
-        elif base_id in request.config.knowledge_bases and base_id not in config.knowledge_bases:
-            # A dashboard save can reach the API before the runtime reloads; carry over only the base.
-            knowledge_bases = {**config.knowledge_bases, base_id: request.config.knowledge_bases[base_id]}
-            config = config.model_copy(update={"knowledge_bases": knowledge_bases})
+        elif (
+            base_id not in config.knowledge_bases and (base := request.config.knowledge_bases.get(base_id)) is not None
+        ):
+            # A dashboard save can reach the API before runtime reload. Check the saved routes against both policies.
+            saved = request.config
+            policies = (saved.ai_policy, config.ai_policy) if base.mode == "semantic" else ()
+            for policy in policies:
+                tags = saved.memory.embedder.tags
+                require_tags_allowed(policy, purpose="embedding", destination="memory.embedder", tags=tags)
+                if (model := base.chunk_context_model) is not None:
+                    for ref in (model, *fallback_references(saved.models, model)):
+                        if ref == model or is_model_allowed(saved.ai_policy, saved.models, ref, purpose="memory"):
+                            require_tags_allowed(
+                                policy,
+                                purpose="memory",
+                                destination=f"models.{ref}",
+                                tags=model_tags(saved.models, ref),
+                            )
+            return saved
         if target != resolve_refresh_target(
             base_id,
             config=config,

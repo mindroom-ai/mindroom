@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from itertools import combinations, product
 from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import urlparse
 
@@ -15,6 +15,7 @@ from mindroom.config.knowledge import KnowledgeRerankerConfig
 from mindroom.config.models import fallback_references
 from mindroom.config.resolution import memory_backend, team_memory_backend
 from mindroom.embeddings.embedder_health import semantic_embedder_configured
+from mindroom.matrix_identifiers import authored_rooms_match
 from mindroom.providers.names import provider_route
 from mindroom.reactive_triggers.store import active_triage_judgments
 from mindroom.tool_system.declarations import SetupType, ToolCategory, ToolFileAccess, is_ai_service_tool
@@ -137,23 +138,31 @@ def _agent_sites(config: Config) -> Iterator[_Site | tuple[str, str]]:
     tools = builtin_tool_registry()
     tool_tags = config.ai_policy.tool_tags if config.ai_policy else {}
     auto_flush = config.memory.auto_flush
+    budget_fallback = config.budgets.fallback_model if config.budgets else None
     for name, agent in config.agents.items():
         site = name if name.startswith("personal_agents.") else f"agents.{name}"
         resolved = config.resolve_agent(name)
+        cold_cache = judgments.cold_cache(config, name)
+        cheap = cold_cache[1] if cold_cache else None
         yield _Site(site, "chat", agent.model)
         yield _compaction(site, resolved.history_settings.compaction_config, agent.model)
         yield _Site(f"{site}.listen.model", "chat", agent.listen.model if agent.listen else None)
         for automation in resolved.automations:
             yield _Site(f"{site}.automations.{automation.name}.model", "chat", automation.model)
         if (learning := agent.skill_learning).enabled:
-            yield _Site(f"{site}.skill_learning.model", "memory", learning.model or agent.model)
-            for room, ref in config.room_models.items() if learning.model is None and agent.rooms else ():
-                model = ref if room in agent.rooms or room.startswith("!") else None
-                yield _Site(f"{site}.skill_learning.room_models.{room}", "memory", model)
+            review = f"{site}.skill_learning"
+            yield _Site(f"{review}.model", "memory", learning.model or agent.model)
+            if learning.model is None:
+                yield _Site(f"{review}.cheap_model", "memory", cheap)
+                yield _Site(f"{review}.budgets.fallback_model", "memory", budget_fallback)
+                yield from (
+                    _Site(f"{review}.room_models.{room}", "memory", ref)
+                    for room, ref in config.room_models.items()
+                    if any(authored_rooms_match(room, own) for own in agent.rooms)
+                )
         if auto_flush.enabled and auto_flush.extractor.model is None and resolved.memory_backend == "file":
             yield _Site(f"{site}.memory.auto_flush", "memory", agent.model)
-        cold_cache = judgments.cold_cache(config, name)
-        yield _Site(f"{site}.cheap_model", "chat", cold_cache[1] if cold_cache else None)
+        yield _Site(f"{site}.cheap_model", "chat", cheap)
         participation, mid_turn = judgments.participation(config, name), judgments.mid_turn(config, name)
         for feature, judge in (
             ("participation", judgments.participation_judgment(config, participation) if participation else None),
@@ -178,25 +187,27 @@ def _active_sites(config: Config, triage: dict[str, str | None]) -> Iterator[_Si
         yield _compaction(f"teams.{name}", config.resolve_scope(name).history_settings.compaction_config, team.model)
     entities = (*config.agents.values(), *config.teams.values())
     judge = judgments.router_judgment(config)
-    # Without a separate judge, multi-responder threads use the router's turn model.
-    counts = Counter(room for entity in entities for room in set(entity.rooms)) if judge is None else Counter()
-    shared_rooms = {room for room, count in counts.items() if count >= 2}
-    has_named_shared_room = any(not room.startswith("!") for room in shared_rooms)
+    # Keep the most specific reference to each shared room: ID, alias, then managed key.
+    shared_rooms = {
+        left if left.startswith(("!", "#")) and not right.startswith("!") else right
+        for first, second in combinations(entities if judge is None else (), 2)
+        for left, right in product(first.rooms, second.rooms)
+        if authored_rooms_match(left, right)
+    }
+    inherited_rooms = shared_rooms.copy()
     for room, ref in config.room_models.items():
         yield _Site(f"room_models.{room}", "chat", ref)
         if entities:
             yield _Site(f"room_models.{room}.routing", "routing", ref)
-            judgment_model = ref if room in shared_rooms or (has_named_shared_room and room.startswith("!")) else None
-            yield _Site(f"room_models.{room}.judgment", "judgment", judgment_model)
+            matched = {shared for shared in shared_rooms if authored_rooms_match(room, shared)}
+            inherited_rooms.difference_update(matched)
+            yield _Site(f"room_models.{room}.judgment", "judgment", ref if matched else None)
     for room, ref in config.room_thread_summary_models.items():
         yield _Site(f"room_thread_summary_models.{room}", "summary", ref)
     if entities:
         yield _Site("router.model", "routing", config.router.model)
-        yield (
-            _judgment("router.judgment", judge)
-            if judge is not None
-            else _Site("router.judgment", "judgment", config.router.model if shared_rooms else None)
-        )
+        inherited_model = config.router.model if inherited_rooms else None
+        yield _judgment("router.judgment", judge) if judge else _Site("router.judgment", "judgment", inherited_model)
     for trigger, alias in triage.items():
         yield _judgment(f"reactive_triggers.{trigger}.triage", judgments.resolve_judgment(config, alias))
     if config.defaults.thread_summary_model or entities:
@@ -217,21 +228,18 @@ def _memory_sites(config: Config) -> Iterator[_Site]:
     backends = {memory_backend(config, name) for name in config.agents}
     if memory.auto_flush.enabled and "file" in backends:
         yield _Site("memory.auto_flush.extractor.model", "memory", memory.auto_flush.extractor.model)
-    backends.add(memory.backend)
     backends.update(team_memory_backend(config, team.agents) for team in config.teams.values())
+    uses_mem0 = "mem0" in (backends or {memory.backend})
     graph = bool(config.knowledge_graph_agents())
-    if graph or "mem0" in backends or semantic_embedder_configured(config):
+    if graph or semantic_embedder_configured(config):
         embed = memory.embedder
         host = embed.config.host if embed.provider in {"openai", "ollama"} else None
         yield _Site("memory.embedder", "embedding", (embed.config.model, embed.provider, embed.tags, host))
-    if "mem0" in backends:
-        llm = memory.llm
-        if llm is None:
-            target: _Target = ("ollama/default", "ollama", [], None)
-        else:
+    if uses_mem0:
+        target: _Target = ("ollama/default", "ollama", [], None)
+        if llm := memory.llm:
             host = llm.config.get(f"{llm.provider}_base_url")
-            alternate_host = {"ollama": "host", "openrouter": "openai_base_url"}.get(llm.provider)
-            if not host and alternate_host:
+            if not host and (alternate_host := {"ollama": "host", "openrouter": "openai_base_url"}.get(llm.provider)):
                 host = llm.config.get(alternate_host)
             model = llm.config.get("model")
             target = (f"{llm.provider}/{model if isinstance(model, str) else 'default'}", llm.provider, llm.tags, host)
@@ -259,8 +267,7 @@ def _voice_sites(config: Config) -> Iterator[_Site]:
     if calls.transcripts.enabled:
         yield _Site("calls.transcripts.notes_model", "summary", calls.transcripts.notes_model)
     authored = config.authored_model_dump().get("calls", {}) if calls.enabled and config.personal_agents else {}
-    names = (*calls.agents.values(), *authored.get("agents", {}).values()) if calls.enabled else ()
-    for name in dict.fromkeys(names):
+    for name in dict.fromkeys((*calls.agents.values(), *authored.get("agents", {}).values())) if calls.enabled else ():
         profile, site = calls.profiles[name], f"calls.profiles.{name}"
         if profile.backend == "cascaded":
             yield _speech(f"{site}.stt", profile.stt)

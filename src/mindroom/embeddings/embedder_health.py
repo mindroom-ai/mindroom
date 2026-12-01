@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.ai_policy import AIPolicyError, allowed_tags
 from mindroom.background_tasks import create_background_task
-from mindroom.config.resolution import memory_backend, memory_search
+from mindroom.config.resolution import memory_backend, memory_search, team_memory_backend
 from mindroom.embeddings.errors import EMBEDDER_EMPTY_VECTOR_DETAIL, describe_embedder_error
 from mindroom.embeddings.health_state import (
     EmbedderHealthRecorder,
@@ -50,16 +50,13 @@ def semantic_embedder_configured(config: Config) -> bool:
     """Return whether any memory backend or knowledge base needs the shared embedder."""
     if any(base.mode == "semantic" for base in config.knowledge_bases.values()):
         return True
-    if _memory_backend_uses_embedder(config.memory.backend, config.memory.search.mode):
-        return True
-    for agent_name in config.agents:
-        if _memory_backend_uses_embedder(memory_backend(config, agent_name), memory_search(config, agent_name).mode):
+    for name in config.agents or (None,):
+        backend = memory_backend(config, name)
+        if backend == "mem0" or (backend == "file" and memory_search(config, name).mode == "semantic"):
             return True
-    return False
-
-
-def _memory_backend_uses_embedder(backend: str, search_mode: str) -> bool:
-    return backend == "mem0" or (backend == "file" and search_mode == "semantic")
+    return any(team_memory_backend(config, team.agents) == "mem0" for team in config.teams.values()) or any(
+        policy.private_agent_knowledge_enabled for policy in config.get_agent_policies().values()
+    )
 
 
 _PROBE_TIMEOUT_SECONDS = 10.0

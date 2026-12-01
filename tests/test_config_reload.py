@@ -2457,25 +2457,32 @@ def test_a_knowledge_graph_change_leaves_an_agent_in_a_call_running() -> None:
 
 
 @pytest.mark.parametrize(
-    "change",
+    ("before", "after"),
     [
-        pytest.param(lambda d: d.update(ai_policy={"default": []}), id="policy"),
-        pytest.param(lambda d: d["models"]["default"].update(tags=["local"]), id="model-tags"),
-        pytest.param(lambda d: d["calls"]["profiles"]["realtime"].update(tags=["local"]), id="profile-tags"),
-        pytest.param(lambda d: d.update(voice={"stt": {"tags": ["local"]}}), id="implicit-stt-tags"),
+        pytest.param(None, lambda d: d.update(ai_policy={"default": []}), id="emergency-default-deny"),
+        pytest.param(None, lambda d: d["models"]["default"].update(tags=["local"]), id="model-tags"),
+        pytest.param(
+            lambda d: d["calls"]["profiles"]["realtime"].update(tags=["local"]),
+            None,
+            id="remove-profile-tags",
+        ),
+        pytest.param(None, lambda d: d.update(voice={"stt": {"tags": ["local"]}}), id="implicit-stt-tags"),
     ],
 )
-def test_ai_policy_metadata_leaves_an_agent_in_a_call_running(change: Callable[[dict[str, Any]], object]) -> None:
-    """Changing trust rules or destination tags does not tear down a connected call."""
+def test_ai_policy_changes_restart_an_agent_in_a_call(
+    before: Callable[[dict[str, Any]], object] | None,
+    after: Callable[[dict[str, Any]], object] | None,
+) -> None:
+    """Changing trust rules or destination tags ends a call that captured the old settings."""
     running_entities = {ROUTER_AGENT_NAME, "general", "writer", "helper"}
-    new_config = _two_call_agents_config(change)
+    new_config = _two_call_agents_config(after)
     plan = build_config_update_plan(
-        current_config=_two_call_agents_config(),
+        current_config=_two_call_agents_config(before),
         new_config=new_config,
         bots=_call_bots(running_entities, in_call={"general"}),
     )
 
-    assert not plan.restart
+    assert plan.restart == {"general"}
     assert plan.new_config is new_config
 
 

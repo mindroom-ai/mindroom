@@ -982,13 +982,11 @@ def config_ai_policy(
         process_env={"MINDROOM_CONFIG_PATH": str(path) if path else os.environ.get("MINDROOM_CONFIG_PATH", "")},
     )
     # This command never reads the provider environment file. Respect explicit process path settings.
-    storage = os.environ.get("MINDROOM_STORAGE_PATH", "").strip()
-    state = os.environ.get(constants.CONTROL_STATE_PATH_ENV, "").strip()
-    control_state_root = (
-        (config_path.parent / Path(state).expanduser())
-        if state
-        else ((Path(storage).expanduser() if storage else config_path.parent / "mindroom_data") / "control_state")
-    )
+    if state := os.environ.get(constants.CONTROL_STATE_PATH_ENV, "").strip():
+        control_state_root = config_path.parent / Path(state).expanduser()
+    else:
+        storage = os.environ.get("MINDROOM_STORAGE_PATH", "").strip()
+        control_state_root = Path(storage or config_path.parent / "mindroom_data").expanduser() / "control_state"
     try:
         data, _ = load_yaml_config_source(config_path)
         # Authored config only: don't read a runtime roster, load plugins, or resolve provider settings.
@@ -1000,6 +998,9 @@ def config_ai_policy(
         _err_console.print("[red]Could not load the config source.[/red] Run `mindroom config validate` for details.")
         raise typer.Exit(1) from None
 
+    if unknown := sorted(expansion.call_templates.keys() - config.personal_agents.keys()):
+        finding = f"calls.agents: roster not loaded; unverified instances: {', '.join(unknown)}"
+        report["findings"].append(("warning", finding))
     if as_json:
         print(json.dumps(report, indent=2))
     else:

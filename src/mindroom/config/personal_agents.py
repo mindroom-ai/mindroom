@@ -15,7 +15,7 @@ from mindroom.config.access import validate_concrete_matrix_user_ids
 from mindroom.config.agent import AgentConfig
 from mindroom.config.schema_hints import dashboard_hint
 from mindroom.config.validation import validate_matrix_localpart
-from mindroom.constants import AGENT_NAME_PATTERN, RESERVED_ENTITY_NAMES, config_relative_path, tracking_dir
+from mindroom.constants import AGENT_NAME_PATTERN, config_relative_path, tracking_dir
 from mindroom.workspaces import MIND_TEMPLATE_CONTEXT_FILES, MIND_WORKSPACE_TEMPLATE, validate_workspace_template_dir
 
 if TYPE_CHECKING:
@@ -377,33 +377,17 @@ def _probe_agents(
     return agents
 
 
-def _call_templates(
-    config: Mapping[str, Any],
-    templates: Mapping[str, dict[str, Any]],
-    *,
-    infer_call_instances: bool,
-) -> dict[str, str]:
+def _call_templates(config: Mapping[str, Any], templates: Mapping[str, object], *, offline: bool) -> dict[str, str]:
     """Return the authored call assignments set aside during expansion."""
     calls = config.get("calls")
     if not isinstance(calls, dict) or not isinstance(calls.get("agents"), dict):
         return {}
-    names = set(templates)
-    if infer_call_instances:
-        patterns = [
-            re.escape(_name_pattern(name, key)).replace(re.escape(_USERNAME_PLACEHOLDER), "[a-z0-9_]+")
-            for key, template in templates.items()
-            if (name := template.get("name")) is None or isinstance(name, str)
-        ]
-        taken = set(config.get("agents", {})) | RESERVED_ENTITY_NAMES
-        if isinstance(teams := config.get("teams"), dict):
-            taken.update(teams)
-        names.update(
-            name
-            for name in calls["agents"].keys() - taken
-            if isinstance(name, str) and any(re.fullmatch(pattern, name) for pattern in patterns)
-        )
-    # A key without a string profile stays in calls.agents, where CallsConfig reports it like any other.
-    assigned = {key: profile for key, profile in calls["agents"].items() if key in names and isinstance(profile, str)}
+    concrete = config.get("agents", {})
+    assigned = {
+        key: profile
+        for key, profile in calls["agents"].items()
+        if isinstance(key, str) and isinstance(profile, str) and (key in templates or (offline and key not in concrete))
+    }
     # Expansion removes these keys, so check their profiles before CallsConfig sees the remaining assignments.
     profiles = calls.get("profiles")
     if unknown := sorted({p for p in assigned.values() if not isinstance(profiles, dict) or p not in profiles}):
@@ -472,7 +456,7 @@ def expand_personal_agents(data: object, roster: Sequence[PersonalAgentRosterEnt
     probes = _probe_agents(templates, owners)
     expanded: dict[str, Any] = {**config, "agents": agents} if instances else config
     probe_data: dict[str, Any] | None = {**config, "agents": {**agents, **probes}} if probes else None
-    call_templates = _call_templates(config, templates, infer_call_instances=roster is None)
+    call_templates = _call_templates(config, templates, offline=roster is None and bool(templates))
     call_agents: dict[str, str] = {}
     if call_templates:
         expanded, call_agents = _with_call_agents(expanded, call_templates, instances)

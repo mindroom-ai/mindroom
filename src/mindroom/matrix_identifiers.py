@@ -75,6 +75,14 @@ def managed_room_alias_localpart(room_key: str, runtime_paths: RuntimePaths) -> 
     return f"{room_key}_{namespace}"
 
 
+def authored_rooms_match(left: str, right: str) -> bool:
+    """Match mixed room references by the unnamespaced localpart, but never conflate IDs or aliases of the same form."""
+    if left[:1] == right[:1] and not is_managed_room_key(left):
+        return left == right
+    left_part, right_part = (ref if is_managed_room_key(ref) else ref[1:].partition(":")[0] for ref in (left, right))
+    return left_part == right_part
+
+
 def managed_room_alias(room_key: str, server_name: str, runtime_paths: RuntimePaths) -> str:
     """Build the full alias MindRoom gives the managed room for a room key, as its record stores it."""
     return f"#{managed_room_alias_localpart(room_key, runtime_paths)}:{server_name}"

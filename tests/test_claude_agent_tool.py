@@ -622,6 +622,27 @@ async def test_claude_send_reuses_session(fake_manager: claude_agent_module._Cla
 
 
 @pytest.mark.asyncio
+async def test_claude_send_replaces_session_when_gateway_changes(
+    fake_manager: claude_agent_module._ClaudeSessionManager,  # noqa: ARG001
+) -> None:
+    """A rebuilt toolkit must not send its prompt to the previous gateway's process."""
+    cloud = claude_agent_module.ClaudeAgentTools(anthropic_base_url="https://claude.example.com")
+    local = claude_agent_module.ClaudeAgentTools(anthropic_base_url="http://localhost:8080")
+    run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
+
+    await _in_call(run_context, cloud.claude_agent_write(action="send", prompt="cloud"))
+    reply = await _in_call(run_context, local.claude_agent_write(action="send", prompt="local"))
+
+    first, second = _FakeClaudeSDKClient.instances
+    assert first.connected is False
+    assert first.options.env["ANTHROPIC_BASE_URL"] == "https://claude.example.com"
+    assert first.queries == ["cloud"]
+    assert second.options.env["ANTHROPIC_BASE_URL"] == "http://localhost:8080"
+    assert second.queries == ["local"]
+    assert "Echo: local" in reply
+
+
+@pytest.mark.asyncio
 async def test_claude_send_sets_gateway_env_vars(fake_manager: claude_agent_module._ClaudeSessionManager) -> None:  # noqa: ARG001
     """Gateway configuration should be propagated to Claude SDK env vars."""
     tools = claude_agent_module.ClaudeAgentTools(
@@ -1850,7 +1871,7 @@ async def _expire(manager: claude_agent_module._ClaudeSessionManager, session_ke
 async def _evict(manager: claude_agent_module._ClaudeSessionManager, session_key: str) -> None:
     namespace = manager._sessions[session_key].namespace
     manager.configure_namespace(namespace=namespace, ttl_minutes=60, max_sessions=1)
-    await manager.get_or_create("other-conversation", namespace, ClaudeAgentOptions())
+    await manager.get_or_create("other-conversation", namespace, ClaudeAgentOptions(), fingerprint="")
 
 
 @pytest.mark.asyncio
