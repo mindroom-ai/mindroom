@@ -21,12 +21,14 @@ from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.mid_turn import MidTurnConfig
 from mindroom.config.models import ModelConfig
-from mindroom.constants import STREAM_STATUS_KEY
+from mindroom.constants import REASONING_CONTENT_KEY, STREAM_STATUS_KEY
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND
 from mindroom.event_journal import EventClass, EventKind, InboundEvent
+from mindroom.llm.provider import ReasoningDelta
 from mindroom.llm.runs import RunStatus, run_tool_executions
 from mindroom.matrix.thread_history_result import thread_history_result
+from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.mid_turn import MID_TURN_MODE_KEY, MidTurnMode
 from mindroom.prompts import QUEUED_MESSAGE_NOTICE_TEXT
 from mindroom.response_payload_preparation import _STEER_CONTINUATION_LINE, _steered_follow_up_prompt
@@ -46,6 +48,7 @@ from tests.conftest import (
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.response_runner_helpers import _envelope, _plain_request, _target
 from tests.scripted_agent_helpers import registered_toolkit
+from tests.streaming_metadata_helpers import ai_run
 from tests.test_reply_endings_characterization import (
     _REQUESTER,
     _ROOM,
@@ -78,6 +81,7 @@ _AGENT_ID = "@mindroom_general:localhost"
 _STEER = "$steer"
 _STEER_TEXT = "Also print the date"
 _FIRST_BATCH = calls(tool_call("echo", "call-1", text="hi"), content="Looking. ")
+_THINKING = "Checking the result."
 # The judge's question is whether the reply should stop for the queue.
 _WAIT = '{"decision": false}'
 _CANNOT_WAIT = '{"decision": true}'
@@ -268,6 +272,25 @@ def _last_edit(turn: _Turn, event_id: str) -> dict[str, Any]:
     return [c for c in turn.homeserver.writes if c.get("m.relates_to", {}).get("event_id") == event_id][-1]
 
 
+def _completed_run_metadata(final: dict[str, Any]) -> dict[str, Any]:
+    assert final[STREAM_STATUS_KEY] == "completed"
+    run_metadata = ai_run(final)
+    assert run_metadata is not None
+    assert run_metadata["status"] == "completed"
+    return run_metadata
+
+
+def _assert_steered(final: dict[str, Any], *, show_reasoning: bool = False) -> None:
+    """A steered reply remains completed, including in its Matrix replacement content."""
+    run_metadata = _completed_run_metadata(final)
+    assert run_metadata["ended_for"] == "steer"
+    assert run_metadata["model"]
+    if show_reasoning:
+        reasoning = visible_content_from_content(final)[REASONING_CONTENT_KEY]
+        assert isinstance(reasoning, dict)
+        assert reasoning["text"] == _THINKING
+
+
 def _answered_sources(turn: _Turn) -> list[str]:
     """Return the message each new reply event answers, in the order the replies were sent."""
     relations = [content.get("m.relates_to", {}) for content in turn.homeserver.writes]
@@ -298,6 +321,7 @@ def _contents(request: ModelRequest) -> list[str]:
     return [str(message.content) for message in request.messages]
 
 
+@pytest.mark.parametrize("streaming", [True, False], ids=["streamed", "whole"])
 @pytest.mark.parametrize(
     ("mode", "judge", "approval"),
     [
@@ -314,6 +338,7 @@ async def test_steer_finishes_old_reply_and_followup_replays_its_tools(
     mode: MidTurnMode,
     judge: list[list[ScriptStep]] | None,
     approval: bool,
+    streaming: bool,
 ) -> None:
     """The reply ends after its tool batch as it stands; the message's own reply carries on from the stored run.
 
@@ -322,8 +347,11 @@ async def test_steer_finishes_old_reply_and_followup_replays_its_tools(
     the message once and then the carry-on line. An explicit Steer is never judged; a judge's "cannot wait" ends the
     reply the same way. An approval resume that owns the reply ends at its approved batch.
     """
-    scripts = {"default": [_FIRST_BATCH, answer("Carried on.")], **({"judge": judge} if judge is not None else {})}
-    turn = await _flow(tmp_path, monkeypatch, scripts=scripts, judge=judge is not None)
+    scripts = {
+        "default": [[ReasoningDelta(_THINKING), *calls(tool_call("echo", "call-1", text="hi"))], answer("Carried on.")],
+        **({"judge": judge} if judge is not None else {}),
+    }
+    turn = await _flow(tmp_path, monkeypatch, scripts=scripts, judge=judge is not None, streaming=streaming)
     notices = _queue_while_tool_runs(turn, tools, mode=mode)
 
     if approval:
@@ -339,7 +367,7 @@ async def test_steer_finishes_old_reply_and_followup_replays_its_tools(
     assert old_reply.state is rl.ReplyState.COMPLETED
     assert old_reply.event_id == "$sent0"
     final = _last_edit(turn, old_reply.event_id)
-    assert final[STREAM_STATUS_KEY] == "completed"
+    _assert_steered(final, show_reasoning=streaming and not approval)
     assert [(e["tool_name"], e["type"], e["result_preview"]) for e in _trace_events(final)] == [
         ("echo", "tool_call_completed", "echoed hi"),
     ]
@@ -360,7 +388,7 @@ async def test_steer_finishes_old_reply_and_followup_replays_its_tools(
     # The cut-off run stores what its request sent, turn context included, then its call and result: no notice, no
     # summary, and no stop flag, which would drop that context for a model switch's continuation to send again.
     sent = [(m.role, m.content) for m in first.messages if m.role != "system"]
-    assert [(m.role, m.content) for m in old_run.messages] == [*sent, ("assistant", "Looking. "), ("tool", "echoed hi")]
+    assert [(m.role, m.content) for m in old_run.messages] == [*sent, ("assistant", None), ("tool", "echoed hi")]
     assert not any(tool.stop_after_call for tool in run_tool_executions(old_run))
     assert not any(m.stop_after_tool_call for m in old_run.messages)
     # The follow-up's request extends the cut-off run's last request whole, then the call and result, then the message.
@@ -377,9 +405,10 @@ async def test_steer_finishes_old_reply_and_followup_replays_its_tools(
     new_reply = await _reply(turn, _STEER)
     assert new_reply.reply_id != old_reply.reply_id
     assert new_reply.state is rl.ReplyState.COMPLETED
-    assert new_reply.event_id not in {None, old_reply.event_id}
+    assert new_reply.event_id is not None
+    assert new_reply.event_id != old_reply.event_id
     assert _answered_sources(turn) == [_SOURCE, _STEER]
-    assert _last_edit(turn, new_reply.event_id)[STREAM_STATUS_KEY] == "completed"
+    assert "ended_for" not in _completed_run_metadata(_last_edit(turn, new_reply.event_id))
     await _assert_settled(turn, _SOURCE)
     await _assert_settled(turn, _STEER)
 
@@ -420,7 +449,8 @@ async def test_team_leader_steer_ends_its_run_and_the_team_followup_replays_it(
     assert len(leader.requests) == 1
     old_reply = await _reply(turn, _SOURCE)
     assert old_reply.state is rl.ReplyState.COMPLETED
-    assert _last_edit(turn, old_reply.event_id)[STREAM_STATUS_KEY] == "completed"
+    assert old_reply.event_id is not None
+    _assert_steered(_last_edit(turn, old_reply.event_id))
 
     await _admit(turn)
     await turn.bot._turn_store.record_pending_turn(
@@ -678,7 +708,7 @@ async def test_hidden_tool_only_steer_of_a_person_approved_resume_ends_with_its_
     assert old_reply.event_id not in [call.args[1] for call in turn.bot.client.room_redact.await_args_list]
     assert set(turn.homeserver.bodies) == {"Thinking...", _APPROVAL_WAIT, _APPROVAL_FALLBACK}
     assert turn.homeserver.bodies[-1] == _APPROVAL_FALLBACK
-    assert _last_edit(turn, old_reply.event_id)[STREAM_STATUS_KEY] == "completed"
+    _assert_steered(_last_edit(turn, old_reply.event_id))
     assert "error" not in turn.homeserver.statuses
     assert await turn.bot.journal_principal().approvals.approval_continuation_for_source(_SOURCE) is None
     await _assert_settled(turn, _SOURCE)

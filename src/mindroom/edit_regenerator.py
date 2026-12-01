@@ -346,6 +346,7 @@ class EditRegenerator:
             prepare_source_turn=prepare_snapshot,
             on_reply_claimed=commit_edit,
             edit_regeneration=True,
+            visible_event_ids=(edited.source_event_id,),
         )
 
     def _regenerate(self, request: ResponseRequest) -> None:

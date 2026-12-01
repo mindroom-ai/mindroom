@@ -30,6 +30,7 @@ from mindroom.ai import (
     stream_agent_response,
 )
 from mindroom.ai_run_metadata import ReplyUsage, build_ai_run_metadata_content
+from mindroom.ai_runtime import queued_message_signal_context
 from mindroom.budgets.pricing import PricedModel
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
@@ -2078,6 +2079,23 @@ class TestUserIdPassthrough:
         assert payload["context"]["window_tokens"] == 2000
         assert "utilization_pct" not in payload["context"]
         assert payload["tools"]["count"] == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("probe")
+    async def test_lazy_run_metadata_retains_the_attempts_follow_up_ending(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Reading a collected turn's metadata after its signal context exits preserves its steering marker."""
+        config, runtime_paths = _bound(tmp_path)
+        _install(monkeypatch, answer("Partial response"))
+        with queued_message_signal_context(None) as signal:
+            signal.ended_for_follow_up = True
+            result = await _respond(make_turn_context("general", session_id="session1"), config, runtime_paths)
+
+        payload = result.run_metadata[AI_RUN_METADATA_KEY]
+        assert (payload["status"], payload["ended_for"]) == ("completed", "steer")
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("probe")

@@ -173,6 +173,7 @@ class TeamAttempt:
         status: RunStatus,
         prior_usage: Sequence[RunMetrics] = (),
         error_info: Mapping[str, Any] | None = None,
+        ended_for_follow_up: bool = False,
     ) -> dict[str, Any]:
         """Return the stored run's metadata payload: the leader's identity, the team's usage, and the prepared history.
 
@@ -196,6 +197,7 @@ class TeamAttempt:
             tool_count=len(run_tool_executions(record)),
             prepared_history=self.prepared_history,
             error_info=error_info,
+            ended_for_follow_up=ended_for_follow_up,
         )
         if self.configured_team_name is None:
             content[TEAM_MEMBERS_CONTENT_KEY] = list(self.members.requested_agent_names)

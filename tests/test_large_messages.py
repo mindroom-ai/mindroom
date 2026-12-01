@@ -1887,18 +1887,18 @@ async def test_prepare_large_message_moves_call_transcript_to_json_sidecar() -> 
 async def test_prepare_large_message_preserves_ai_run_metadata() -> None:
     """AI run metadata should remain in the preview event for large messages."""
     client = _UploadClient(nio.UploadResponse("mxc://server/file999"))
+    ai_run = {"version": 1, "status": "completed", "ended_for": "steer", "usage": {"total_tokens": 1234}}
     content = {
         "body": "m" * 100000,
         "msgtype": "m.text",
-        AI_RUN_METADATA_KEY: {"version": 1, "usage": {"total_tokens": 1234}},
+        AI_RUN_METADATA_KEY: ai_run,
     }
 
     result = await prepare_large_message(client, "!room:server", content, room_encrypted=False)
-    assert AI_RUN_METADATA_KEY in result
-    assert result[AI_RUN_METADATA_KEY]["usage"]["total_tokens"] == 1234
+    assert result[AI_RUN_METADATA_KEY] == ai_run
     assert client.uploaded_data is not None
     uploaded_payload = json.loads(client.uploaded_data.decode("utf-8"))
-    assert uploaded_payload[AI_RUN_METADATA_KEY]["usage"]["total_tokens"] == 1234
+    assert uploaded_payload[AI_RUN_METADATA_KEY] == ai_run
 
 
 @pytest.mark.asyncio

@@ -1416,7 +1416,7 @@ async def test_follow_up_yields_while_human_turn_prepares_before_lock(tmp_path: 
     target = _target(thread_id=key.thread_id, reply_to_event_id="$human")
     conversation = lifecycle._conversation_for(target)
     prompts: list[str] = []
-    run_observations: list[tuple[bool, int, set[str]]] = []
+    run_observations: list[tuple[bool, int, bool]] = []
     prep_entered, resume_prep, human_done = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def stream(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> AsyncIterator[str]:
@@ -1425,7 +1425,7 @@ async def test_follow_up_yields_while_human_turn_prepares_before_lock(tmp_path: 
             (
                 lifecycle.has_waiting_messages_from(target, key.requester_id),
                 conversation.pending_human_messages,
-                set(conversation.requester_steer_event_ids),
+                notice.stopped_reply,
             ),
         )
         yield "Human reply"
@@ -1499,7 +1499,7 @@ async def test_follow_up_yields_while_human_turn_prepares_before_lock(tmp_path: 
             await asyncio.wait_for(human_done.wait(), timeout=5.0)
             await asyncio.gather(*list(runner.inbox._inbox_response_tasks))
 
-        assert (prompts, run_observations) == (["Please continue"], [(False, 0, set())])
+        assert (prompts, run_observations) == (["Please continue"], [(False, 0, False)])
         assert not notice.active
         assert not conversation.has_pending_human_messages()
     finally:

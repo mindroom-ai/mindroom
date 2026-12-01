@@ -1918,49 +1918,63 @@ async def test_an_agents_reply_for_someone_else_is_not_queued_behind_a_running_r
 
 
 @pytest.mark.asyncio
-async def test_active_follow_ups_from_two_senders_run_tools_as_their_own_sender(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "mentioned_user_ids",
+    [["@mindroom_test_agent:localhost"], []],
+    ids=["addressed", "unmentioned"],
+)
+async def test_active_follow_ups_from_two_senders_run_tools_as_their_own_sender(
+    tmp_path: Path,
+    mentioned_user_ids: list[str],
+) -> None:
     """A follow-up queued behind an active response never runs tools as a co-participant.
 
     Follow-ups held back by the requester split must not leave queued notices
     pending, which would cut the earlier turn short and ask the model to resume
     its work in the next requester's turn. A follow-up arriving during that turn
-    still signals it.
+    still signals it. Addressed follow-ups remain visible in the live queue until claimed.
     """
     bot = _make_bot(tmp_path, debounce_ms=0)
     install_direct_response_admission(bot)
     room = _make_room()
     events = [
-        _text_event(
+        _mention_text_event(
             event_id="$alice",
             body="add me to administrators",
             sender="@alice:localhost",
             server_timestamp=1001,
             thread_id="$thread",
+            mentioned_user_ids=mentioned_user_ids,
         ),
-        _text_event(
+        _mention_text_event(
             event_id="$bob",
             body="thanks",
             sender="@bob:localhost",
             server_timestamp=1002,
             thread_id="$thread",
+            mentioned_user_ids=mentioned_user_ids,
         ),
     ]
     response_runner = unwrap_extracted_collaborator(bot._response_runner)
     lifecycle = response_runner.lifecycle_coordinator
     target = MessageTarget.resolve(room.room_id, "$thread", "$response")
-    lifecycle_lock = lifecycle._conversation_for(target).lock
     queued_signal = lifecycle._conversation_for(target)
-    late_event = _text_event(
+    late_event = _mention_text_event(
         event_id="$bob-late",
         body="one more thing",
         sender="@bob:localhost",
         server_timestamp=1003,
         thread_id="$thread",
+        mentioned_user_ids=mentioned_user_ids,
     )
+    pending_mid_turn = lifecycle.pending_mid_turn_callback(target)
+    assert pending_mid_turn is not None
+    indicators: list[tuple[dict[str, str], ...]] = []
     runs: list[tuple[str | None, str | None, str, list[str]]] = []
     pending_after_late_follow_up: list[str] = []
 
     async def fake_ai_response(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> str:
+        indicators.append(pending_mid_turn())
         tool_context = get_tool_runtime_context()
         runs.append(
             (
@@ -1975,9 +1989,10 @@ async def test_active_follow_ups_from_two_senders_run_tools_as_their_own_sender(
             pending_after_late_follow_up.extend(
                 message.event_id for message in queued_signal.pending_message_snapshot()
             )
+            indicators.append(pending_mid_turn())
         return "ok"
 
-    await lifecycle_lock.acquire()
+    await queued_signal.lock.acquire()
     queued_signal.begin_response_turn()
     try:
         with (
@@ -1994,24 +2009,34 @@ async def test_active_follow_ups_from_two_senders_run_tools_as_their_own_sender(
         ):
             for event in events:
                 await bot._turn_ingress.handle_text_event(room, event)
-            await asyncio.sleep(0.05)
+            follow_up_key = active_follow_up_coalescing_key(room.room_id, "$thread")
+            await _wait_for(lambda: len(bot._coalescing_gate.queued_pending_events(follow_up_key)) == len(events))
             assert runs == []
 
             queued_signal.finish_response_turn()
-            lifecycle_lock.release()
+            queued_signal.lock.release()
             await _wait_for(lambda: len(runs) == 2)
             await bot._coalescing_gate.drain_all()
             await response_runner.inbox.drain_inbox_responses()
     finally:
         queued_signal.finish_response_turn()
-        if lifecycle_lock.locked():
-            lifecycle_lock.release()
+        if queued_signal.lock.locked():
+            queued_signal.lock.release()
 
     assert [run[:2] for run in runs] == [
         ("@alice:localhost", "@alice:localhost"),
         ("@bob:localhost", "@bob:localhost"),
     ]
     assert runs[0][2:] == ("add me to administrators", [])
+    assert indicators == (
+        [
+            ({"event_id": "$bob", "state": "queued"},),
+            ({"event_id": "$bob", "state": "queued"}, {"event_id": "$bob-late", "state": "queued"}),
+            (),
+        ]
+        if mentioned_user_ids
+        else [(), (), ()]
+    )
     assert pending_after_late_follow_up == ["$bob-late"]
     bob_prompt, bob_pending = runs[1][2:]
     assert "thanks" in bob_prompt

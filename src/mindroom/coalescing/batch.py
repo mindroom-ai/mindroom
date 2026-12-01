@@ -111,6 +111,8 @@ class PendingEvent:
     claim: TurnClaim | None = None
     notice: QueuedHumanNoticeReservation | None = None
     selection: InteractiveSelectionDispatch | None = None
+    # A held-back message can keep its released notice after an edit addresses someone else.
+    for_this_agent: bool = True
 
     def close(self) -> None:
         """Release this event's claim and queued notice when it will not dispatch; idempotent."""

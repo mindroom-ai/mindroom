@@ -579,6 +579,7 @@ class StreamingDeliveryRequest:
     pipeline_timing: DispatchPipelineTiming | None = None
     visible_event_id_callback: Callable[[str], None] | None = None
     visible_progress_callback: Callable[[str, Sequence[ToolTraceEntry]], None] | None = None
+    pending_mid_turn_callback: Callable[[], tuple[dict[str, str], ...]] | None = None
     allow_new_terminal_message: Callable[[], bool] | None = None
     placeholder_ready: Callable[[], Awaitable[bool]] | None = None
     resolved_in_turn: Callable[[], bool] | None = None
@@ -2322,6 +2323,7 @@ class DeliveryGateway:
             pipeline_timing=request.pipeline_timing,
             visible_event_id_callback=request.visible_event_id_callback,
             visible_progress_callback=request.visible_progress_callback,
+            pending_mid_turn_callback=request.pending_mid_turn_callback,
             latest_thread_event_id=latest_thread_event_id,
             final_text_transform=self._final_text_transform(request.identity),
             transport_is_current=self._stream_transport_gate(delivery_turn_id, request.target.room_id),
@@ -2479,6 +2481,7 @@ class DeliveryGateway:
         show_tool_calls: bool,
         extra_content: dict[str, Any] | None = None,
         visible_progress_callback: Callable[[str, Sequence[ToolTraceEntry]], None] | None = None,
+        pending_mid_turn_callback: Callable[[], tuple[dict[str, str], ...]] | None = None,
     ) -> AbstractAsyncContextManager[ProgressPublisher]:
         """Stream live progress into an existing reply whose terminal delivery the caller owns.
 
@@ -2501,6 +2504,7 @@ class DeliveryGateway:
             active_model=lambda: handle.reply_model,
             ai_run_progress=handle.ai_run_progress,
             visible_progress_callback=visible_progress_callback,
+            pending_mid_turn_callback=pending_mid_turn_callback,
             transport_is_current=self._stream_transport_gate(
                 identity.response_envelope.source_event_id,
                 target.room_id,

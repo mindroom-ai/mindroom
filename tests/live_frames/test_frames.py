@@ -21,6 +21,7 @@ def _docs(data: dict[str, object]) -> LiveDocs:
         tools=tuple(data["tools"]),
         status=data["status"],
         activity=data["activity"],
+        pending_mid_turn=tuple(data.get("pending_mid_turn", ())),
     )
 
 
@@ -87,6 +88,22 @@ def test_live_frames_carry_compactions_in_snapshot_and_delta() -> None:
     finished = {**running, "status": "success", "after_tokens": 4_000}
     after = replace(before, compactions=(finished,))
     assert live_delta(before, after) == {"compactions": [finished]}
+
+
+def test_live_frames_carry_pending_mid_turn_additions_flips_and_clears() -> None:
+    """Empty snapshots keep the old shape; deltas replace the list, even when clearing it."""
+    empty = LiveDocs(md="", reasoning="", tools=(), status="streaming", activity="")
+    queued = {"event_id": "$next", "state": "queued"}
+    steering = {**queued, "state": "steering"}
+    before = replace(empty, pending_mid_turn=(queued,))
+    after = replace(before, pending_mid_turn=(steering,))
+
+    assert "pending_mid_turn" not in empty.to_json()
+    assert before.to_json()["pending_mid_turn"] == [queued]
+    assert live_delta(empty, before) == {"pending_mid_turn": [queued]}
+    assert live_delta(before, after) == {"pending_mid_turn": [steering]}
+    assert live_delta(after, empty) == {"pending_mid_turn": []}
+    assert live_delta(after, after) == {}
 
 
 def test_fitted_tools_cut_long_previews_and_leave_the_oldest_bare() -> None:

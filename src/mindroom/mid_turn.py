@@ -129,6 +129,23 @@ class QueuedMessage:
     mentions_nobody: bool = False
     # The mode it was admitted with; an edit keeps it.
     mode: MidTurnMode = MidTurnMode.AUTO
+    # Presentation only: None uses the source if visible, while () shows nothing.
+    visible_event_ids: tuple[str, ...] | None = field(default=None, compare=False)
+
+    @property
+    def display_event_ids(self) -> tuple[str, ...]:
+        """Return visible Matrix IDs for the indicator, omitting hidden routes and synthetic reruns."""
+        if self.visible_event_ids is not None:
+            return self.visible_event_ids
+        return (self.event_id,) if self.event_id.startswith("$") else ()
+
+    def _between_people(self, active_requester_id: str | None) -> bool:
+        """Return whether someone other than the active requester wrote this message, mentioning nobody."""
+        return active_requester_id is not None and self.mentions_nobody and self.requester_id != active_requester_id
+
+    def is_ambient_for(self, active_requester_id: str | None) -> bool:
+        """Explicit Queue is not an ambient remark, even when unmentioned."""
+        return self.mode is not MidTurnMode.QUEUE and self._between_people(active_requester_id)
 
 
 @dataclass
@@ -167,17 +184,15 @@ class MidTurnGate:
 
     async def acknowledge_queued(self, message: QueuedMessage) -> None:
         """Attempt one best-effort acknowledgement per message, once its caller accepts that it waits."""
-        if self.on_defer is None or message.event_id in self._acknowledged:
+        event_ids = message.display_event_ids
+        if self.on_defer is None or not event_ids or message.event_id in self._acknowledged:
             return
         self._acknowledged.add(message.event_id)
         try:
-            await self.on_defer(message.event_id)
+            # A route answers the last event it names. Keep one reaction per queued message.
+            await self.on_defer(event_ids[-1])
         except Exception:
             logger.warning("mid_turn_reaction_failed")
-
-    def _between_people(self, message: QueuedMessage) -> bool:
-        """Return whether another person than the requester wrote this message, mentioning nobody."""
-        return self.requester_id is not None and message.mentions_nobody and message.requester_id != self.requester_id
 
     async def decide(
         self,
@@ -203,7 +218,7 @@ class MidTurnGate:
             if not current():
                 return MidTurnOutcome.PAUSE
             # Whether the agent answers another person's remark is decided after the reply, not promised here.
-            if not self._between_people(message):
+            if not message._between_people(self.requester_id):
                 await self.acknowledge_queued(message)
         return MidTurnOutcome.WAIT if current() else MidTurnOutcome.PAUSE
 
@@ -233,7 +248,7 @@ class MidTurnGate:
                         raise asyncio.CancelledError
             if reason is not None:
                 # Unjudged, the reply wraps up, unless only other people's messages to nobody in particular wait.
-                if judge and all(self._between_people(message) for message in pending):
+                if judge and all(message._between_people(self.requester_id) for message in pending):
                     outcome = MidTurnOutcome.WAIT
                 logger.info(
                     "Mid-turn judgment skipped",
@@ -268,6 +283,10 @@ class MidTurnGate:
         """
         checked = self._checked
         return self._outcome is MidTurnOutcome.CANNOT_WAIT and bool(checked) and set(checked or ()) <= set(waiting)
+
+    def is_stopping_message(self, message: QueuedMessage) -> bool:
+        """Return whether a verdict said this message, as it reads now, could not wait."""
+        return message in self._stopping
 
     def report_stop(self) -> None:
         """Hand ``on_stop`` the messages, as the judge read them, that this reply's verdicts say it cannot wait for."""
