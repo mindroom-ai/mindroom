@@ -10774,7 +10774,7 @@ expose = [
     "raw_room_event",
     "raw_room_messages_page",
     "read_room_thread_mode",
-    "refresh_buffered_roots",
+    "refresh_buffered_standalone_roots",
     "room_thread_mode_from_state_events",
     "room_threads_page",
     "thread_root_ids_page",

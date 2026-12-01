@@ -27,7 +27,7 @@ from mindroom.matrix.room_thread_pages import (
     message_tail_ts,
     raw_room_messages_page,
     read_room_thread_mode,
-    refresh_buffered_roots,
+    refresh_buffered_standalone_roots,
     room_thread_mode_from_state_events,
     room_threads_page,
     thread_root_ids_page,
@@ -144,10 +144,10 @@ class _ThreadCursorState:
     room_id: str
     client_scope: str | int
     expires_at: float = 0.0
-    native: tuple[tuple[str, int], ...] = ()
     standalone: tuple[tuple[str, int], ...] = ()
     emitted_ids: frozenset[str] = frozenset()
     threads_token: str | None = None
+    threads_limit: int | None = None
     threads_done: bool = False
     messages_token: str | None = None
     messages_done: bool = False
@@ -240,17 +240,25 @@ class _PageCandidates:
             self.standalone.pop(event_id, None)
 
 
+type _NativePage = tuple[str | None, int, tuple[str, ...]]
+
+
 async def _top_up_native(
     client: nio.AsyncClient,
     room_id: str,
     limit: int,
     candidates: _PageCandidates,
     scan: _ForwardScan,
+    pages: list[_NativePage],
+    resume_limit: int | None,
 ) -> None:
     while scan.can_read and len(candidates.native) < limit:
-        page = await room_threads_page(client, room_id, RoomThreadsResponse, limit=limit, page_token=scan.token)
-        for event in page.thread_roots:
-            if is_thread_root_event(event) and event.event_id not in candidates.consumed:
+        page_limit = max(resume_limit, limit) if not pages and resume_limit is not None else limit
+        page = await room_threads_page(client, room_id, RoomThreadsResponse, limit=page_limit, page_token=scan.token)
+        roots = [event for event in page.thread_roots if is_thread_root_event(event)]
+        pages.append((scan.token, page_limit, tuple(event.event_id for event in roots)))
+        for event in roots:
+            if event.event_id not in candidates.consumed:
                 candidates.native.setdefault(event.event_id, event_activity_ts(event))
                 candidates.standalone.pop(event.event_id, None)
                 candidates.fetched_events[event.event_id] = event
@@ -301,43 +309,45 @@ async def _read_buffered_page(
     *,
     paginate: bool,
 ) -> _ThreadListing:
-    candidates = _PageCandidates(dict(state.native), dict(state.standalone), set(state.emitted_ids))
+    candidates = _PageCandidates({}, dict(state.standalone), set(state.emitted_ids))
+    native_pages: list[_NativePage] = []
     threads = _ForwardScan(state.threads_token, state.threads_done, _MAX_THREADS_PAGES_PER_CALL)
     messages = _ForwardScan(state.messages_token, state.messages_done, _MAX_STANDALONE_SCAN_PAGES_PER_CALL)
     tail_ts = state.messages_tail_ts
     while True:
-        await _top_up_native(client, state.room_id, limit, candidates, threads)
+        await _top_up_native(client, state.room_id, limit, candidates, threads, native_pages, state.threads_limit)
         tail_ts = await _top_up_standalone(client, state.room_id, limit, candidates, messages, tail_ts)
         selected = candidates.ordered_ids(limit)
-        carried = {
-            event_id: event_id in candidates.native
-            for event_id in selected
-            if event_id not in candidates.fetched_events
-        }
+        carried = [event_id for event_id in selected if event_id not in candidates.fetched_events]
         if not carried:
             break
-        refreshed = await refresh_buffered_roots(client, state.room_id, carried)
+        refreshed = await refresh_buffered_standalone_roots(client, state.room_id, carried)
         candidates.fetched_events.update(refreshed)
-        if not (skipped := carried.keys() - refreshed.keys()):
+        if not (skipped := set(carried) - refreshed.keys()):
             break
         # Re-select the entire page after refilling; new candidates can outrank even valid roots in this selection.
         candidates.consume(skipped)
 
     roots = [candidates.fetched_events[event_id] for event_id in selected]
     candidates.consume(selected)
-    buffered = bool(candidates.native or candidates.standalone)
-    has_more = buffered or not threads.done or not messages.done
+    # Only /threads applies the same ignore filtering to roots and bundled replies. Resume its first unread page.
+    threads_token, threads_limit, threads_done = threads.token, None, threads.done
+    for token, page_limit, root_ids in native_pages:
+        if any(event_id not in candidates.consumed for event_id in root_ids):
+            threads_token, threads_limit, threads_done = token, page_limit, False
+            break
+    has_more = bool(candidates.standalone) or not threads_done or not messages.done
     if not paginate or not has_more:
         return roots, None, has_more
-    if not buffered and messages.done and threads.token is not None:
-        return roots, threads.token, True
+    if not candidates.standalone and threads_limit is None and messages.done and threads_token is not None:
+        return roots, threads_token, True
     cursor = replace(
         state,
-        native=tuple(candidates.native.items()),
         standalone=tuple(candidates.standalone.items()),
         emitted_ids=frozenset(candidates.consumed),
-        threads_token=threads.token,
-        threads_done=threads.done,
+        threads_token=threads_token,
+        threads_limit=threads_limit,
+        threads_done=threads_done,
         messages_token=messages.token,
         messages_done=messages.done,
         messages_tail_ts=tail_ts,
@@ -381,7 +391,7 @@ async def get_room_threads_page(
     page_token: str | None = None,
     include_standalone_roots: bool | None = None,
 ) -> tuple[list[ThreadRootEvent], str | None]:
-    """List native and eligible reply-less roots without refetching buffered pages."""
+    """List native and eligible reply-less roots, re-reading unread native pages with /threads."""
     roots, next_token, _ = await _get_room_threads_listing(
         client,
         room_id,

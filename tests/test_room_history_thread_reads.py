@@ -325,20 +325,37 @@ async def test_reply_to_buffered_native_root_does_not_repeat_listed_root() -> No
     assert client._send.await_count == 3
 
 
-async def test_stripped_native_root_is_resumed_but_not_synthesized_from_history() -> None:
-    """A missing root body must not hide the native thread or its visible replies."""
-    native = {**_native("stripped", 20), "content": {}}
+@pytest.mark.parametrize("ignored_sender", [False, True])
+async def test_native_root_continuation_uses_threads_ignore_filtering(ignored_sender: bool) -> None:
+    """Only /threads preserves ignored-sender roots and filters their ignored replies from the count."""
+    native = _native("native", 20)
+    if ignored_sender:
+        native["content"] = {}
     not_a_root = {**_message("stripped-message", 40), "content": {}}
-    client = _matrix({None: {"chunk": [native]}}, {None: _page(not_a_root, _message("alert", 30))})
+    point_read = (
+        {"errcode": "M_SENDER_IGNORED", "error": "Sender ignored"}
+        if ignored_sender
+        else {
+            **native,
+            "unsigned": {"m.relations": {"m.thread": {"count": 2, "latest_event": {"origin_server_ts": 25}}}},
+        }
+    )
+    client = _matrix(
+        {None: {"chunk": [native]}},
+        {None: _page(not_a_root, _message("alert", 30))},
+        events={"$native": point_read},
+    )
 
-    roots, token = await get_room_threads_page(client, _ROOM, limit=1)
+    roots, cursor = await get_room_threads_page(client, _ROOM, limit=1)
     assert [root.event_id for root in roots] == ["$alert"]
-    assert token is not None
-    roots, token = await get_room_threads_page(client, _ROOM, limit=2, page_token=token)
-    assert len(roots) == 1
-    assert isinstance(roots[0], nio.BadEvent)
-    assert roots[0].event_id == "$stripped"
-    assert token is None
+    assert cursor is not None
+    roots, cursor = await get_room_threads_page(client, _ROOM, limit=1, page_token=cursor)
+    (root,) = roots
+    assert isinstance(root, nio.BadEvent if ignored_sender else nio.Event)
+    assert root.event_id == "$native"
+    assert root.source["unsigned"] == native["unsigned"]
+    assert cursor is None
+    assert all("/event/" not in call.args[2] for call in client._send.await_args_list)
 
 
 async def test_interleaved_pages_keep_order_and_allow_varying_limits() -> None:
@@ -361,8 +378,15 @@ async def test_interleaved_pages_keep_order_and_allow_varying_limits() -> None:
         roots, cursor = await get_room_threads_page(client, _ROOM, limit=limit, page_token=cursor)
         assert [root.event_id for root in roots] == expected
     assert cursor is None
-    upstream_pages = [call for call in client._send.await_args_list if "/event/" not in call.args[2]]
-    assert len(upstream_pages) == 4
+    paths = [call.args[2] for call in client._send.await_args_list]
+    assert sum("/messages?" in path for path in paths) == 2
+    assert [parse_qs(urlsplit(path).query)["limit"][0] for path in paths if "/threads?" in path] == [
+        "1",
+        "3",
+        "3",
+        "3",
+        "5",
+    ]
     client.room_get_state_event.assert_awaited_once_with(_ROOM, ROOM_THREAD_MODE_EVENT_TYPE, state_key="")
 
 
@@ -385,7 +409,7 @@ async def test_message_scan_advances_past_empty_or_capped_pages(empty: bool) -> 
     assert ([root.event_id for root in roots], cursor) == (["$native" if empty else "$alert"], None)
 
 
-@pytest.mark.parametrize("change", ["redacted", "redacted with replies", "missing", "unmarked notice"])
+@pytest.mark.parametrize("change", ["redacted", "redacted with replies", "missing", "ignored", "unmarked notice"])
 async def test_buffered_standalone_that_no_longer_qualifies_is_replaced(change: str) -> None:
     """Retry the page fill after a point read proves its buffered candidate should not be shown."""
     root = _message("stale", 80)
@@ -393,6 +417,7 @@ async def test_buffered_standalone_that_no_longer_qualifies_is_replaced(change: 
         "redacted": {**root, "content": {}, "unsigned": {"redacted_because": {}}},
         "redacted with replies": {**_native("stale", 90), "redacted_because": {}, "content": {}},
         "missing": {"errcode": "M_NOT_FOUND", "error": "No such event"},
+        "ignored": {"errcode": "M_SENDER_IGNORED", "error": "Sender ignored"},
         "unmarked notice": _message("stale", 80, msgtype="m.notice"),
     }[change]
     client = _matrix(
@@ -453,12 +478,8 @@ async def test_retry_keeps_both_streams_and_the_underlying_cursor_unchanged() ->
     for _ in range(2):
         roots, token = await get_room_threads_page(client, _ROOM, limit=4, page_token=cursor)
         assert ([root.event_id for root in roots], token) == (["$alert", "$promoted", "$older", "$native"], None)
-    starts = [
-        parse_qs(urlsplit(call.args[2]).query).get("from", [None])[0]
-        for call in client._send.await_args_list
-        if "/event/" not in call.args[2]
-    ]
-    assert starts == [None, None, "t2", "m2", "t2", "m2", "t2", "m2"]
+    starts = [parse_qs(urlsplit(call.args[2]).query).get("from", [None])[0] for call in client._send.await_args_list]
+    assert starts == [None, None, None, "t2", "m2", None, "t2", "m2", None, "t2", "m2"]
 
 
 @pytest.mark.parametrize(
@@ -497,13 +518,17 @@ async def test_exhausted_message_stream_hands_off_to_raw_threads_token() -> None
     legacy = "legacy"
     client = _matrix(
         {None: {"chunk": [_native("first", 8)], "next_batch": legacy}, legacy: {"chunk": [_native("old", 3)]}},
-        {None: _page()},
+        {None: _page(_message("alert", 9))},
     )
     roots, cursor = await get_room_threads_page(client, _ROOM, limit=1, include_standalone_roots=True)
+    assert [root.event_id for root in roots] == ["$alert"]
+    assert cursor is not None
+    assert cursor.startswith("mr_threads_v1:")
+    roots, cursor = await get_room_threads_page(client, _ROOM, limit=1, page_token=cursor)
     assert ([root.event_id for root in roots], cursor) == (["$first"], legacy)
     roots, cursor = await get_room_threads_page(client, _ROOM, limit=1, page_token=cursor)
     assert ([root.event_id for root in roots], cursor) == (["$old"], None)
-    assert client._send.await_count == 3
+    assert client._send.await_count == 4
     client.room_get_state_event.assert_not_awaited()
 
 

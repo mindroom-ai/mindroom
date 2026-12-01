@@ -196,31 +196,31 @@ class _RawRoomEventResponse(Response):
 
 
 async def raw_room_event(client: nio.AsyncClient, room_id: str, event_id: str) -> nio.Event | BadEventType | None:
-    """Fetch an event with current redactions, edits, and reply metadata; only M_NOT_FOUND means it is gone."""
+    """Fetch an event with current redactions, edits, and reply metadata; skip missing or ignored events."""
     method, path = nio.Api.room_get_event(client.access_token, room_id, event_id)
     try:
         response = await _send_thread_page(client, _RawRoomEventResponse, method, path, room_id)
     except RoomThreadsPageError as exc:
-        if exc.errcode == "M_NOT_FOUND":
+        if exc.errcode in ("M_NOT_FOUND", "M_SENDER_IGNORED"):
             return None
         raise
     return response.event
 
 
-async def refresh_buffered_roots(
+async def refresh_buffered_standalone_roots(
     client: nio.AsyncClient,
     room_id: str,
-    was_native: Mapping[str, bool],
+    event_ids: Sequence[str],
 ) -> dict[str, ThreadRootEvent]:
-    """Refresh selected carried-over roots before exposing their bodies or metadata."""
+    """Refresh selected carried-over standalone roots before exposing their bodies or metadata."""
     reads = asyncio.Semaphore(6)
 
-    async def read(event_id: str, native: bool) -> ThreadRootEvent | None:
+    async def read(event_id: str) -> ThreadRootEvent | None:
         async with reads:
             event = await raw_room_event(client, room_id, event_id)
         if not is_thread_root_event(event) or event.event_id != event_id:
             return None
-        if native or (
+        if (
             not isinstance(event, nio.RedactedEvent)
             and not _has_redaction_marker(event.source)
             and (has_bundled_thread_replies(event.source) or is_standalone_thread_root(client, room_id, event))
@@ -229,11 +229,11 @@ async def refresh_buffered_roots(
         return None
 
     results = await asyncio.gather(
-        *(read(event_id, native) for event_id, native in was_native.items()),
+        *(read(event_id) for event_id in event_ids),
         return_exceptions=True,
     )
     refreshed: dict[str, ThreadRootEvent] = {}
-    for event_id, outcome in zip(was_native, results, strict=True):
+    for event_id, outcome in zip(event_ids, results, strict=True):
         if isinstance(outcome, BaseException):
             raise outcome
         if outcome is not None:
