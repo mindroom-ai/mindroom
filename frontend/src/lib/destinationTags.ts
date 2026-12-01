@@ -1,25 +1,66 @@
-import { getPathValue, type ConfigPath } from "./configSchema";
+import { isPlainObject } from "./configSchema";
 
-const IDENTITY_KEYS = [
+const ROUTING_KEYS = new Set([
   "provider",
   "host",
-  "base_url",
   "url",
   "endpoint",
-  "azure_endpoint",
+  "apibase",
   "project",
+  "projectid",
   "location",
+  "region",
   "vertexai",
-  "api_base",
-  "anthropic_base_url",
-] as const;
+  "enterprise",
+  "httpoptions",
+]);
+const ROUTING_SUFFIXES = ["baseurl", "endpoint", "url", "host", "region"];
 
-const IDENTITY_LAYERS = [
-  [],
-  ["extra_kwargs"],
-  ["extra_kwargs", "client_params"],
-  ["config"],
-] as const;
+function equalConfigValue(before: unknown, after: unknown): boolean {
+  if (Object.is(before, after)) return true;
+  if (Array.isArray(before) && Array.isArray(after)) {
+    return (
+      before.length === after.length &&
+      before.every((entry, index) => equalConfigValue(entry, after[index]))
+    );
+  }
+  return (
+    isPlainObject(before) &&
+    isPlainObject(after) &&
+    Object.keys(before).length === Object.keys(after).length &&
+    Object.entries(before).every(
+      ([key, entry]) =>
+        Object.prototype.hasOwnProperty.call(after, key) &&
+        equalConfigValue(entry, after[key]),
+    )
+  );
+}
+
+/** Compare whole routing values, walking other maps only to find nested routing keys. */
+function routingFieldsChanged(
+  before: unknown,
+  after: unknown,
+  clientParams = false,
+): boolean {
+  if (Object.is(before, after)) return false;
+  const left = isPlainObject(before) ? before : {};
+  const right = isPlainObject(after) ? after : {};
+  return Object.keys({ ...left, ...right }).some((key) => {
+    const normalized = key.toLowerCase().replace(/_/g, "");
+    if (normalized === "tags") return false;
+    const routing =
+      ROUTING_KEYS.has(normalized) ||
+      ROUTING_SUFFIXES.some((suffix) => normalized.endsWith(suffix)) ||
+      (clientParams && (normalized === "profile" || normalized === "config"));
+    return routing
+      ? !equalConfigValue(left[key], right[key])
+      : routingFieldsChanged(
+          left[key],
+          right[key],
+          normalized === "clientparams",
+        );
+  });
+}
 
 /** Drop trust tags when the configured destination changes, without mutating either object. */
 export function withoutStaleDestinationTags<T extends object>(
@@ -28,19 +69,7 @@ export function withoutStaleDestinationTags<T extends object>(
   { variantChanged = false } = {},
 ): T {
   if (!Object.prototype.hasOwnProperty.call(after, "tags")) return after;
-
-  const identityChanged =
-    variantChanged ||
-    IDENTITY_LAYERS.some((layer) =>
-      IDENTITY_KEYS.some((key) => {
-        const path: ConfigPath = [...layer, key];
-        return !Object.is(
-          getPathValue(before, path),
-          getPathValue(after, path),
-        );
-      }),
-    );
-  if (!identityChanged) return after;
+  if (!variantChanged && !routingFieldsChanged(before, after)) return after;
 
   const updated = { ...after };
   Reflect.deleteProperty(updated, "tags");
