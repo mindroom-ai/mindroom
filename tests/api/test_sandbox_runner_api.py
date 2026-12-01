@@ -1989,6 +1989,41 @@ def test_subprocess_config_projection_keeps_effective_policy_and_omits_agents() 
     }
 
 
+def test_docker_policy_only_snapshot_keeps_projected_startup_paths(tmp_path: Path) -> None:
+    """A Docker request overlays AI policy without replacing its container-relative startup config."""
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        process_env={"MINDROOM_SANDBOX_DEDICATED_WORKER_KEY": "v1:test:agent:code"},
+    )
+    startup = Config.model_validate(
+        {"agents": {"code": {"display_name": "Code"}}, "knowledge_bases": {"docs": {"path": "/projected/docs"}}},
+    )
+    app = FastAPI()
+    sandbox_runner_module.initialize_sandbox_runner_app(app, paths, config=startup)
+
+    config = sandbox_runner_module.request_runtime_config(app, {"ai_policy": {"default": []}})
+
+    assert config.agents == startup.agents
+    assert config.knowledge_bases == startup.knowledge_bases
+    assert config.ai_policy is not None
+    assert config.ai_policy.default == []
+    assert startup.ai_policy is None
+
+
+@pytest.mark.parametrize("tool_name", ["openai", "groq", "agentql"])
+def test_subprocess_config_projection_keeps_ai_policy_for_builtin_tools(tool_name: str) -> None:
+    """An AI-service toolkit's subprocess receives the same outbound policy as the runner."""
+    config = Config.model_validate(
+        {"ai_policy": {"default": ["trusted"], "purposes": {"ai_tool": []}, "tool_tags": {tool_name: ["trusted"]}}},
+    )
+
+    payload = yaml_io.safe_load(sandbox_runner_module._subprocess_config_yaml(config, tool_name))
+
+    assert config.ai_policy is not None
+    assert payload["ai_policy"] == config.ai_policy.model_dump()
+    assert Config.model_validate(payload).ai_policy == config.ai_policy
+
+
 def test_subprocess_config_projection_keeps_agent_file_access() -> None:
     """Worker subprocesses must resolve the routing agent's file_access, not fall back to workspace."""
     config = Config.model_validate(

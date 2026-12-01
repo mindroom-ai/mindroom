@@ -3,10 +3,12 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { Settings } from "@/components/Settings/Settings";
+import { VoiceConfig } from "@/components/VoiceConfig/VoiceConfig";
 import { resolveSettingsSections } from "@/components/Settings/settingsSections";
 import { useConfigSchema } from "@/hooks/useConfigSchema";
 import { useTools } from "@/hooks/useTools";
 import {
+  getPathValue,
   setObjectKey,
   setPathValue,
   type JsonSchema,
@@ -299,6 +301,45 @@ describe("forms rendered from the real configuration schema", () => {
     expect(judgment).toHaveDisplayValue("Default (judgments.default)");
   });
 
+  it("starts AI policy allowlists empty and explicitly labels unrestricted access", () => {
+    render(<Settings />);
+    fireEvent.click(screen.getByRole("button", { name: "Other" }));
+    fireEvent.click(
+      screen.getByRole("checkbox", { name: /^Configure AI policy$/i }),
+    );
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "New purposes key" }),
+      {
+        target: { value: "embedding" },
+      },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Add purposes key" }));
+
+    const policy = () =>
+      getPathValue(useConfigStore.getState().config, ["ai_policy"]);
+    expect(policy()).toEqual({ default: [], purposes: { embedding: [] } });
+
+    const defaultMode = screen.getByRole("combobox", { name: "Default mode" });
+    const purposeMode = screen.getByRole("combobox", {
+      name: "embedding mode",
+    });
+    for (const mode of [defaultMode, purposeMode]) {
+      const labels = within(mode)
+        .getAllByRole("option")
+        .map((option) => option.textContent);
+      expect(labels).toEqual(["Any (unrestricted)", "List"]);
+      expect(mode).toHaveDisplayValue("List");
+    }
+
+    const unrestricted = within(purposeMode).getByRole<HTMLOptionElement>(
+      "option",
+      { name: "Any (unrestricted)" },
+    );
+    fireEvent.change(purposeMode, { target: { value: unrestricted.value } });
+    expect(purposeMode).toHaveDisplayValue("Any (unrestricted)");
+    expect(policy()).toEqual({ default: [], purposes: { embedding: "any" } });
+  });
+
   it("leaves Agent Keys settings out, so nothing of the broker shows while it is off", () => {
     const roots = resolveSettingsSections(ROOT).flatMap((section) =>
       section.entries.map((entry) => entry.root),
@@ -328,6 +369,136 @@ describe("forms rendered from the real configuration schema", () => {
       screen.getByDisplayValue("Cohere, Sentence Transformers or Vertex AI"),
     ).toBeInTheDocument();
     expect(screen.getByText("Field required")).toBeInTheDocument();
+  });
+
+  it.each([
+    {
+      field: "provider",
+      start: { provider: "sentence_transformers", model: "local-ranker" },
+      input: "sentence_transformers",
+      next: "cohere",
+      result: "cohere",
+    },
+    {
+      field: "url",
+      start: {
+        provider: "cohere",
+        model: "ranker",
+        url: "https://trusted.example/rerank",
+      },
+      input: "https://trusted.example/rerank",
+      next: "https://other.example/rerank",
+      result: "https://other.example/rerank",
+    },
+    {
+      field: "threshold",
+      start: { provider: "cohere", model: "ranker", threshold: 0.3 },
+      input: "0.3",
+      next: "0.7",
+      result: 0.7,
+      preservesTags: true,
+    },
+  ])(
+    "keeps reranker tags scoped when editing $field",
+    ({ field, start, input, next, result, preservesTags }) => {
+      useConfigStore.setState((state) => ({
+        config: setPathValue(state.config, ["reranker"], {
+          ...start,
+          tags: ["trusted"],
+        }),
+      }));
+      render(<Settings />);
+      fireEvent.click(screen.getByRole("button", { name: /^Search/ }));
+      expect(
+        screen.getByDisplayValue("Cohere, Sentence Transformers or Vertex AI"),
+      ).toBeInTheDocument();
+
+      fireEvent.change(screen.getByDisplayValue(input), {
+        target: { value: next },
+      });
+
+      expect(
+        getPathValue(useConfigStore.getState().config, ["reranker"]),
+      ).toEqual({
+        ...start,
+        [field]: result,
+        ...(preservesTags ? { tags: ["trusted"] } : {}),
+      });
+    },
+  );
+
+  it.each([
+    ["stt", "host", "http://stt.local/v1", "https://other.example/stt"],
+    ["tts", "host", "http://tts.local/v1", "https://other.example/tts"],
+    ["tts", "provider", "openai", "openai_compatible"],
+    ["tts", "model", "voice-model", "other-voice"],
+  ] as const)(
+    "clears only the edited cascaded call service's tags when editing %s.%s",
+    (service, field, input, next) => {
+      const profile = {
+        backend: "cascaded",
+        stt: {
+          provider: "openai_compatible",
+          model: "transcriber",
+          host: "http://stt.local/v1",
+          tags: ["trusted-stt"],
+        },
+        tts: {
+          provider: "openai",
+          model: "voice-model",
+          host: "http://tts.local/v1",
+          tags: ["trusted-tts"],
+        },
+      };
+      const path = ["calls", "profiles", "local"] as const;
+      useConfigStore.setState((state) => ({
+        config: setPathValue(state.config, path, profile),
+      }));
+      render(<VoiceConfig />);
+      const { tags: _tags, ...original } = profile[service];
+
+      fireEvent.change(screen.getByDisplayValue(input), {
+        target: { value: next },
+      });
+
+      expect(getPathValue(useConfigStore.getState().config, path)).toEqual({
+        ...profile,
+        [service]: {
+          ...original,
+          [field]: next,
+        },
+      });
+    },
+  );
+
+  it("keeps judgment tags on timeout edits but not provider switches", () => {
+    useConfigStore.setState((state) => ({
+      config: setPathValue(state.config, ["judgments", "default"], {
+        provider: "typesafe",
+        tags: ["trusted"],
+        timeout_seconds: 3,
+      }),
+    }));
+    render(<Settings />);
+    fireEvent.click(screen.getByRole("button", { name: "Judgments" }));
+    const saved = () => useConfigStore.getState().config?.judgments?.default;
+    const timeout = screen.getByDisplayValue("3");
+    fireEvent.change(timeout, { target: { value: "4" } });
+    expect(saved()).toEqual({
+      provider: "typesafe",
+      timeout_seconds: 4,
+      tags: ["trusted"],
+    });
+
+    const type = screen.getByRole("combobox", { name: "default type" });
+    const option = within(type).getByRole<HTMLOptionElement>("option", {
+      name: "OpenAI decisions",
+    });
+    fireEvent.change(type, { target: { value: option.value } });
+    expect(saved()).toEqual({
+      provider: "openai_decisions",
+      timeout_seconds: 4,
+    });
   });
 
   it("shows a plugin automation entry with its name and keeps it through an edit", () => {

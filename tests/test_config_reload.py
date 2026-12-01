@@ -23,6 +23,7 @@ import mindroom.orchestrator as orchestrator_module
 import mindroom.tool_system.plugin_imports as plugin_module
 from mindroom.bot import AgentBot
 from mindroom.config.agent import AgentConfig, RoomConfig, TeamConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.calls import CallsConfig, CascadedCallProfile, LiveCallProfile, RealtimeCallProfile
 from mindroom.config.knowledge import KnowledgeBaseConfig
@@ -2376,6 +2377,11 @@ def _two_call_agents_config(change: Callable[[dict[str, Any]], object] | None = 
             id="tool-approval",
         ),
         pytest.param(lambda d: d["models"]["default"].update(id="new-default"), set(), id="agent-model-definition"),
+        pytest.param(
+            lambda d: d["models"]["default"].update(extra_kwargs={"metadata": {"tags": ["provider-specific"]}}),
+            set(),
+            id="provider-kwargs-tags",
+        ),
         pytest.param(lambda d: d["calls"]["profiles"]["realtime"].update(voice="cedar"), set(), id="voice"),
         pytest.param(
             lambda d: d["calls"]["profiles"]["realtime"].update(model="gpt-realtime-new"),
@@ -2449,6 +2455,36 @@ def test_a_knowledge_graph_change_leaves_an_agent_in_a_call_running() -> None:
     )
 
     assert plan.restart == set()
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        pytest.param(None, lambda d: d.update(ai_policy={"default": []}), id="emergency-default-deny"),
+        pytest.param(None, lambda d: d["models"]["default"].update(tags=["local"]), id="model-tags"),
+        pytest.param(
+            lambda d: d["calls"]["profiles"]["realtime"].update(tags=["local"]),
+            None,
+            id="remove-profile-tags",
+        ),
+        pytest.param(None, lambda d: d.update(voice={"stt": {"tags": ["local"]}}), id="implicit-stt-tags"),
+    ],
+)
+def test_ai_policy_changes_restart_an_agent_in_a_call(
+    before: Callable[[dict[str, Any]], object] | None,
+    after: Callable[[dict[str, Any]], object] | None,
+) -> None:
+    """Changing trust rules or destination tags ends a call that captured the old settings."""
+    running_entities = {ROUTER_AGENT_NAME, "general", "writer", "helper"}
+    new_config = _two_call_agents_config(after)
+    plan = build_config_update_plan(
+        current_config=_two_call_agents_config(before),
+        new_config=new_config,
+        bots=_call_bots(running_entities, in_call={"general"}),
+    )
+
+    assert plan.restart == {"general"}
+    assert plan.new_config is new_config
 
 
 def test_config_update_plan_restarts_call_agents_when_administrators_change() -> None:
@@ -3337,6 +3373,47 @@ async def test_replacing_an_agent_unreadies_only_rooms_it_observes() -> None:
     assert set(orchestrator.agent_bots) == {ROUTER_AGENT_NAME, "other"}
     bots[ROUTER_AGENT_NAME].stop.assert_not_awaited()
     fence_every_room.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked_purpose", ["memory", "embedding", "all"])
+async def test_reload_passes_incoming_mem0_denial_to_replaced_and_removed_bots(blocked_purpose: str) -> None:
+    """Teardown happens under the retiring config but receives the incoming Mem0 decision."""
+    old = _owner_reload_config(["lobby"])
+    new = _owner_reload_config(["lobby"], display_name="Generalist")
+    new.agents.pop("other")
+    new.ai_policy = (
+        AIPolicyConfig(default=[])
+        if blocked_purpose == "all"
+        else AIPolicyConfig.model_validate({"default": "any", "purposes": {blocked_purpose: []}})
+    )
+
+    _, bots, _ = await _reload_with_bots(old, new, (ROUTER_AGENT_NAME, "general", "other"))
+
+    for name in ("general", "other"):
+        bots[name].stop.assert_awaited_once()
+        intent = bots[name].stop.await_args.kwargs["shutdown_intent"]
+        assert not intent.allow_mem0_extraction
+
+
+@pytest.mark.asyncio
+async def test_config_risk_warning_failure_does_not_abort_reload() -> None:
+    """The new config finishes applying even if an advisory check fails after the old bot stops."""
+    new_config = _owner_reload_config(["lobby"], display_name="Generalist")
+    with (
+        patch("mindroom.orchestrator.warn_about_config_risks", side_effect=OSError("state unavailable")),
+        capture_logs() as logs,
+    ):
+        orchestrator, bots, _ = await _reload_with_bots(
+            _owner_reload_config(["lobby"]),
+            new_config,
+            (ROUTER_AGENT_NAME, "general", "other"),
+        )
+
+    bots["general"].stop.assert_awaited_once()
+    assert orchestrator.config is new_config
+    assert any(log["event"] == "config_risk_warning_failed" and log["exc_info"] is True for log in logs)
+    assert any(log["event"] == "configuration_update_complete" for log in logs)
 
 
 @pytest.mark.asyncio

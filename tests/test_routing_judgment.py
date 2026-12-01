@@ -419,7 +419,7 @@ async def test_default_and_jev_fallback_use_same_llm_router(tmp_path: Path, monk
 
     router = _FallbackRouter(turns=[], prompts=prompts)
 
-    def load(_config: Config, _paths: RuntimePaths, alias: str) -> _FallbackRouter:
+    def load(_config: Config, _paths: RuntimePaths, alias: str, **_kwargs: object) -> _FallbackRouter:
         aliases.append(alias)
         return router
 

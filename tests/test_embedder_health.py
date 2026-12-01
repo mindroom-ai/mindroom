@@ -11,6 +11,7 @@ import pytest
 from openai import APIConnectionError, APIStatusError, AuthenticationError, PermissionDeniedError
 
 from mindroom.background_tasks import wait_for_background_tasks
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import RouterConfig
 from mindroom.constants import resolve_primary_runtime_paths
@@ -233,6 +234,29 @@ def test_file_backend_semantic_mode_uses_embedder() -> None:
     assert embedder_in_use(_config(memory={"backend": "file", "search": {"mode": "semantic"}}))
 
 
+def test_knowledge_graph_uses_embedder_with_keyword_file_memory() -> None:
+    """A graph-only deployment needs the embedder probe even without semantic search or knowledge bases."""
+    config = Config.model_validate(
+        {
+            "models": {"default": {"provider": "openai", "id": "test"}},
+            "memory": {"embedder": {"provider": "openai"}},
+            "agents": {
+                "helper": {
+                    "display_name": "Helper",
+                    "memory_backend": "file",
+                    "memory_search": {"mode": "keyword"},
+                    "knowledge_graph": True,
+                },
+            },
+            "knowledge_graph": {"model": "default"},
+        },
+    )
+
+    assert embedder_in_use(config)
+    config.agents["helper"].knowledge_graph = False
+    assert not embedder_in_use(config)
+
+
 def test_semantic_knowledge_base_uses_embedder(tmp_path: Path) -> None:
     """Any semantic knowledge base embeds."""
     config = _config(
@@ -441,12 +465,14 @@ async def test_reload_without_embedder_change_keeps_recorded_failure(
     assert get_embedder_failure() == EMBEDDER_AUTH_FAILED_DETAIL
 
 
+@pytest.mark.parametrize("change", ["consumer", "policy"])
 @pytest.mark.asyncio
-async def test_reload_enabling_embedder_use_probes_without_embedder_change(
+async def test_reload_reprobes_when_use_or_policy_changes(
+    change: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Turning on the first semantic consumer probes even with an identical embedder block."""
+    """An unchanged embedder block still re-probes when use or the embedding allowlist changes."""
     probes: list[str] = []
 
     async def fake_check(_config: Config, _runtime_paths: RuntimePaths, *, reason: str) -> None:
@@ -454,11 +480,13 @@ async def test_reload_enabling_embedder_use_probes_without_embedder_change(
 
     monkeypatch.setattr(embedder_health, "check_embedder_health", fake_check)
 
-    handle_embedder_config_reload(
-        _config(memory="none"),
-        _config(memory={"backend": "mem0"}),
-        _runtime_paths(tmp_path),
-    )
+    new = _config(memory={"backend": "mem0"})
+    if change == "consumer":
+        current = _config(memory="none")
+    else:
+        current = new.model_copy(deep=True)
+        new.ai_policy = AIPolicyConfig(default="any", purposes={"embedding": []})
+    handle_embedder_config_reload(current, new, _runtime_paths(tmp_path))
     await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS)
 
     assert probes == ["config_reload"]

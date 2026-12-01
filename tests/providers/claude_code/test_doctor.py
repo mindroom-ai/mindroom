@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from mindroom.cli.doctor import _check_single_provider
+from mindroom.cli.doctor import _check_providers
 from mindroom.config.main import Config
 from mindroom.tool_system import dependencies
 from tests.providers.claude_code.support import fake_cli, left_behind, text_turn
@@ -28,7 +28,7 @@ def _check(cli: FakeCli, *names: str, **settings: Any) -> tuple[int, int, int]: 
     if settings:
         models["wrong"] = {**model, "extra_kwargs": settings}
     config = Config.model_validate({"models": models})
-    return _check_single_provider("claude_code", config, cli.runtime_paths)
+    return _check_providers(config, cli.runtime_paths)
 
 
 def test_doctor_passes_a_signed_in_claude_code_without_sending_it_a_prompt(
@@ -56,7 +56,7 @@ def test_doctor_uses_reasoning_instead_of_authored_effort(tmp_path: Path) -> Non
     }
     config = Config.model_validate({"models": {"default": model}})
 
-    assert _check_single_provider("claude_code", config, cli.runtime_paths) == (1, 0, 0)
+    assert _check_providers(config, cli.runtime_paths) == (1, 0, 0)
 
     [spawn] = cli.events("spawn")
     args = spawn["args"]

@@ -884,6 +884,7 @@ def export_tools_metadata(tool_metadata: Mapping[str, ToolMetadata]) -> list[dic
     for metadata in tool_metadata.values():
         # asdict copies every value deeply, which code such as a judge bound to a lock cannot survive.
         tool_dict = asdict(replace(metadata, factory=None, approval_aliases={}))
+        tool_dict.pop("ai_service_tool")
         tool_dict["category"] = metadata.category.value
         tool_dict["status"] = metadata.status.value
         tool_dict["setup_type"] = metadata.setup_type.value

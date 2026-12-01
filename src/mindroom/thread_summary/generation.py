@@ -165,7 +165,7 @@ def _summary_provider(config: Config, runtime_paths: RuntimePaths, model_name: s
             {**config.models, base_name: model_config.model_copy(update={"extra_kwargs": extra_kwargs})},
         )
         config = config.model_copy(update={"models": models})
-    return provider_registry.build_model_provider(config, runtime_paths, model_name)
+    return provider_registry.build_model_provider(config, runtime_paths, model_name, purpose="summary")
 
 
 def resolve_thread_summary_model_name(

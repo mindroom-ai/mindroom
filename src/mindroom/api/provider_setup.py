@@ -12,13 +12,21 @@ import httpx
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
+from mindroom.ai_policy import is_model_allowed
 from mindroom.api import config_lifecycle
 from mindroom.api.credentials import save_dashboard_api_key
 from mindroom.logging_config import get_logger
-from mindroom.providers.credentials import missing_model_api_key_provider
-from mindroom.providers.key_checks import PROVIDER_KEY_CHECKS
+from mindroom.model_defaults import ANTHROPIC_BASE_URL_DEFAULT, OPENAI_BASE_URL_DEFAULT, OPENROUTER_BASE_URL_DEFAULT
+from mindroom.providers.credentials import (
+    missing_model_api_key_provider,
+    model_has_auth_header_override,
+    model_uses_own_credential,
+)
+from mindroom.providers.key_checks import PROVIDER_KEY_CHECKS, model_uses_probe_endpoint
+from mindroom.providers.names import provider_route
 
 if TYPE_CHECKING:
+    from mindroom.config.ai_policy import AIPurpose
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
@@ -29,6 +37,12 @@ router = APIRouter(prefix="/api/provider-setup", tags=["provider-setup"])
 _ConnectableProvider = Literal["openrouter", "anthropic", "openai"]
 
 _LABELS: dict[_ConnectableProvider, str] = {"openrouter": "OpenRouter", "anthropic": "Anthropic", "openai": "OpenAI"}
+_ENDPOINT_VARIABLES = {"anthropic": "ANTHROPIC_BASE_URL", "openai": "OPENAI_BASE_URL"}
+_DEFAULT_ENDPOINTS = {
+    "anthropic": ANTHROPIC_BASE_URL_DEFAULT,
+    "openai": OPENAI_BASE_URL_DEFAULT,
+    "openrouter": OPENROUTER_BASE_URL_DEFAULT,
+}
 
 _KEY_CHECK_TIMEOUT_SECONDS = 10.0
 
@@ -60,21 +74,50 @@ class ConnectProviderResponse(BaseModel):
     missing: list[MissingProviderKey]
 
 
-def _entity_model_names(config: Config) -> list[str]:
-    """Return the model names used by the router, agents, and teams, in first-use order."""
-    names = [config.router.model]
-    names.extend(agent.model for agent in config.agents.values())
-    names.extend(team.model for team in config.teams.values())
-    return list(dict.fromkeys(names))
+def _allowed_entity_model_names(config: Config) -> list[str]:
+    """Return models allowed for at least one of their configured router, agent, or team uses."""
+    uses: list[tuple[str, AIPurpose]] = [(config.router.model, "routing")]
+    uses.extend((agent.model, "chat") for agent in config.agents.values())
+    uses.extend((team.model, "chat") for team in config.teams.values())
+    return list(
+        dict.fromkeys(
+            name for name, purpose in uses if is_model_allowed(config.ai_policy, config.models, name, purpose=purpose)
+        ),
+    )
 
 
 def _missing_provider_keys(config: Config, runtime_paths: RuntimePaths) -> list[MissingProviderKey]:
     models_by_provider: dict[str, list[str]] = {}
-    for model_name in _entity_model_names(config):
+    for model_name in _allowed_entity_model_names(config):
         provider = missing_model_api_key_provider(config, runtime_paths, model_name)
         if provider is not None:
             models_by_provider.setdefault(provider, []).append(model_name)
     return [MissingProviderKey(provider=provider, models=models) for provider, models in models_by_provider.items()]
+
+
+def _can_verify_provider_key(config: Config, runtime_paths: RuntimePaths, provider: _ConnectableProvider) -> bool:
+    if config.ai_policy is None:
+        return True
+    variable = _ENDPOINT_VARIABLES.get(provider)
+    runtime_endpoint = runtime_paths.first_env_value((variable,)) if variable else None
+    try:
+        return any(
+            provider_route(model.provider) == provider
+            and model_uses_probe_endpoint(
+                model,
+                _DEFAULT_ENDPOINTS[provider],
+                runtime_base_url=runtime_endpoint[0] if runtime_endpoint else None,
+            )
+            and (
+                is_model_allowed(config.ai_policy, config.models, name, purpose="chat")
+                or is_model_allowed(config.ai_policy, config.models, name, purpose="routing")
+            )
+            and not model_has_auth_header_override(model)
+            and not model_uses_own_credential(name, model, runtime_paths)
+            for name, model in config.models.items()
+        )
+    except (OSError, ValueError):
+        return False  # As in doctor, an unreadable credential store cannot prove a model uses the shared key.
 
 
 async def _verify_provider_key(provider: _ConnectableProvider, api_key: str) -> None:
@@ -117,10 +160,15 @@ async def connect_provider(request: Request, payload: ConnectProviderRequest) ->
     api_key = payload.api_key.strip()
     if not api_key:
         raise HTTPException(status_code=400, detail="Paste an API key first.")
+    config, runtime_paths = config_lifecycle.read_committed_runtime_config(request)
+    if not _can_verify_provider_key(config, runtime_paths, payload.provider):
+        raise HTTPException(
+            status_code=403,
+            detail="AI policy requires an allowed model using this provider's default endpoint to verify its key.",
+        )
     await _verify_provider_key(payload.provider, api_key)
     service = save_dashboard_api_key(request, payload.provider, api_key)
     logger.info("provider_key_connected", provider=payload.provider)
-    config, runtime_paths = config_lifecycle.read_committed_runtime_config(request)
     return ConnectProviderResponse(
         service=service,
         missing=_missing_provider_keys(config, runtime_paths),

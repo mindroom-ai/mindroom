@@ -601,6 +601,7 @@ def _agent_loop_hooks(
             allow_tool_output_pruning=prepared.prepared_history.allow_tool_output_pruning,
             pruned_tool_output_version=prepared.prepared_history.pruned_tool_output_version,
             on_usage_updated=on_usage_updated,
+            execution_identity=ctx.execution_identity,
         ),
         participation=ctx.participation,
         skill_review_capture=ctx.skill_review_capture,

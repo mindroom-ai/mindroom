@@ -10,6 +10,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
+from mindroom.ai_policy import require_embedder_allowed, require_mem0_llm_allowed
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.sync import get_api_key_for_provider, get_ollama_host, get_openai_base_url
 from mindroom.embeddings.errors import EmbedderRequestError, embedder_request_error, openai_embedder_error
@@ -48,6 +49,13 @@ _CHROMA_DIRNAME = "chroma"
 # reader: Nothing found on disk", as a first memory search beside the first save into a store did. Chroma keys that
 # shared state by store path, so different stores still work in parallel.
 _STORE_LOCKS: dict[str, threading.Lock] = {}
+
+
+@dataclass(frozen=True)
+class _Mem0NoLLM:
+    """An inert Mem0 LLM slot for operations that never extract facts."""
+
+    config: object
 
 
 @dataclass(frozen=True)
@@ -226,7 +234,7 @@ def _mem0_llm_config(config: Config, runtime_paths: RuntimePaths) -> dict[str, A
             get_secret_from_env("ANTHROPIC_BASE_URL", runtime_paths=runtime_paths) or ANTHROPIC_BASE_URL_DEFAULT
         )
 
-    if llm_provider in {"openai", "anthropic", "openrouter"} and not llm_provider_config.get("api_key"):
+    if memory_llm.uses_shared_provider_key and not llm_provider_config.get("api_key"):
         api_key = get_api_key_for_provider(llm_provider, runtime_paths=runtime_paths)
         if api_key:
             llm_provider_config["api_key"] = api_key
@@ -251,13 +259,20 @@ def _mem0_llm_config(config: Config, runtime_paths: RuntimePaths) -> dict[str, A
     }
 
 
-def _get_memory_config(store_root: Path, config: Config, runtime_paths: RuntimePaths) -> dict:
+def _get_memory_config(
+    store_root: Path,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    needs_llm: bool = True,
+) -> dict:
     """Get Mem0 configuration with a ChromaDB backend and history database under ``store_root``.
 
     Args:
         store_root: The root of one Mem0 store: an agent's state root or the team memory root
         config: Application configuration
         runtime_paths: Explicit runtime context for credential-backed provider settings.
+        needs_llm: Include settings for the memory extraction model.
 
     Returns:
         Configuration dictionary for Mem0
@@ -296,7 +311,7 @@ def _get_memory_config(store_root: Path, config: Config, runtime_paths: RuntimeP
 
     return {
         "embedder": embedder_config,
-        "llm": _mem0_llm_config(config, runtime_paths),
+        **({"llm": _mem0_llm_config(config, runtime_paths)} if needs_llm else {}),
         "vector_store": {
             "provider": "chroma",
             "config": {
@@ -313,6 +328,8 @@ async def create_memory_instance(
     store_root: Path,
     config: Config,
     runtime_paths: RuntimePaths,
+    *,
+    needs_llm: bool = True,
 ) -> AsyncMemory:
     """Create a Mem0 memory instance with ChromaDB backend.
 
@@ -320,12 +337,16 @@ async def create_memory_instance(
         store_root: The root of one Mem0 store: an agent's state root or the team memory root
         config: Application configuration
         runtime_paths: Explicit runtime context for credential-backed provider settings.
+        needs_llm: Enable the configured extraction model. Reads, deletes, and direct text edits do not need it.
 
     Returns:
         Configured AsyncMemory instance
 
     """
-    config_dict = _get_memory_config(store_root, config, runtime_paths)
+    require_embedder_allowed(config)
+    if needs_llm:
+        require_mem0_llm_allowed(config)
+    config_dict = _get_memory_config(store_root, config, runtime_paths, needs_llm=needs_llm)
     store_path = config_dict["vector_store"]["config"]["path"]
     store_lock = _STORE_LOCKS.setdefault(store_path, threading.Lock())
 
@@ -340,6 +361,15 @@ async def create_memory_instance(
         with store_lock, optional_dependency_environment():
             from mem0 import AsyncMemory  # noqa: PLC0415
 
+            if not needs_llm:
+                from mem0.configs.llms.base import BaseLlmConfig  # noqa: PLC0415
+                from mem0.llms.configs import LlmConfig  # noqa: PLC0415
+                from mem0.utils.factory import LlmFactory  # noqa: PLC0415
+
+                # Mem0 eagerly builds an LLM. Its validator knows only built-in providers.
+                provider = "mindroom-no-llm"
+                LlmFactory.provider_to_class.setdefault(provider, (f"{__name__}._Mem0NoLLM", BaseLlmConfig))
+                config_dict["llm"] = LlmConfig.model_construct(provider=provider)
             try:
                 return AsyncMemory.from_config(config_dict)
             except Exception as exc:
@@ -350,26 +380,8 @@ async def create_memory_instance(
                 raise embedder_request_error(exc, failure) from exc
 
     memory = await asyncio.to_thread(build_memory)
-    memory_llm = config.memory.llm
-    llm_config = memory.llm.config
-    if (
-        memory_llm is not None
-        and memory_llm.provider in {"openai", "openrouter"}
-        and llm_config.is_reasoning_model is None
-        and openai_rejects_sampling_controls(str(llm_config.model))
-    ):
-        # Mem0 knows only a few GPT-5 IDs as reasoning models and sends every other model temperature, top_p, and a
-        # token cap. GPT-5 and GPT-6 models, directly or through OpenRouter, reject max_tokens and most of them those
-        # sampling values, and their max_completion_tokens cap would also count reasoning, so they get Mem0's
-        # reasoning-model request instead, unless the config sets ``is_reasoning_model`` itself.
-        llm_config.is_reasoning_model = True
-    if memory_llm is not None and memory_llm.provider == "anthropic":
-        # Mem0 builds its own Claude client, whose key SDK 2 would send as a bearer; it goes in X-Api-Key as on the chat route.
-        from mindroom.providers.anthropic.messages import send_key_as_x_api_key  # noqa: PLC0415
-
-        client = cast("Any", memory.llm).client
-        send_key_as_x_api_key(client, client.api_key)
-    install_mem0_usage_capture(memory.llm, memory_llm.provider if memory_llm is not None else "ollama")
+    if needs_llm:
+        _configure_mem0_llm(memory, config)
     embedder_provider = config.memory.embedder.provider
     if embedder_provider == "openai":
         # Mem0's own OpenAI embedder indexes response.data[0] without validation
@@ -387,3 +399,26 @@ async def create_memory_instance(
 
     logger.info("created_memory_instance", path=store_path)
     return memory
+
+
+def _configure_mem0_llm(memory: AsyncMemory, config: Config) -> None:
+    memory_llm = config.memory.llm
+    provider = memory_llm.provider if memory_llm else "ollama"
+    llm_config = memory.llm.config
+    if (
+        provider in {"openai", "openrouter"}
+        and llm_config.is_reasoning_model is None
+        and openai_rejects_sampling_controls(str(llm_config.model))
+    ):
+        # Mem0 knows only a few GPT-5 IDs as reasoning models and sends every other model temperature, top_p, and a
+        # token cap. GPT-5 and GPT-6 models, directly or through OpenRouter, reject max_tokens and most of them those
+        # sampling values, and their max_completion_tokens cap would also count reasoning, so they get Mem0's
+        # reasoning-model request instead, unless the config sets ``is_reasoning_model`` itself.
+        llm_config.is_reasoning_model = True
+    if provider == "anthropic":
+        # Mem0 builds its own Claude client, whose key SDK 2 would send as a bearer; it goes in X-Api-Key as on the chat route.
+        from mindroom.providers.anthropic.messages import send_key_as_x_api_key  # noqa: PLC0415
+
+        client = cast("Any", memory.llm).client
+        send_key_as_x_api_key(client, client.api_key)
+    install_mem0_usage_capture(memory.llm, provider)

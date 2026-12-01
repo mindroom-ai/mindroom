@@ -17,6 +17,7 @@ from rich.panel import Panel
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.text import Text
 
+from mindroom.ai_policy import require_tool_allowed
 from mindroom.cli.config import print_literal
 from mindroom.config.runtime import load_config
 from mindroom.constants import ROUTER_AGENT_NAME, resolve_avatar_path, workspace_avatar_path
@@ -486,6 +487,7 @@ async def _generate_missing_avatars(
         console.print("\n[dim]⊘ All managed avatars already exist; skipping generation[/dim]")
         return True
 
+    require_tool_allowed(config.ai_policy, "avatar_generation", is_ai_service=True)
     openai_api_key = get_secret_from_env("OPENAI_API_KEY", runtime_paths=runtime_paths)
     if not openai_api_key:
         console.print("[red]Error: OPENAI_API_KEY or OPENAI_API_KEY_FILE environment variable not set[/red]")

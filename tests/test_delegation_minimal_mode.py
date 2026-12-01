@@ -108,6 +108,7 @@ def _live_context(config: Config, paths: RuntimePaths) -> ToolRuntimeContext:
         # The parent's reply target stays on the child's runtime for its Matrix tools.
         target=replace(context.target, reply_to_event_id="$parent-reply"),
         orchestrator=SimpleNamespace(
+            config=config,
             agent_cli_registry=TurnToolRegistry(),
             budgets=BudgetMonitor(runtime_paths=paths, config_provider=lambda: config),
         ),

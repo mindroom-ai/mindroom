@@ -1,6 +1,7 @@
 """Tests for the first-run AI provider setup API."""
 
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -10,9 +11,10 @@ from fastapi.testclient import TestClient
 from mindroom import constants
 from mindroom.api import main, provider_setup
 from mindroom.api.main import app, initialize_api_app
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.credentials.manager import CredentialsManager, get_runtime_credentials_manager
-from tests.api.conftest import publish_api_config
+from tests.api.conftest import api_snapshot, publish_api_config
 
 _OPENROUTER_KEY = "sk-or-v1-secret-test-key"
 
@@ -64,6 +66,21 @@ def _mock_provider(
 
 def test_status_reports_provider_used_by_agents_without_key(client: TestClient) -> None:
     """The router and the Mind agent share the OpenRouter default model, which has no key yet."""
+    response = client.get("/api/provider-setup/status")
+
+    assert response.status_code == 200
+    assert response.json() == {"missing": [{"provider": "openrouter", "models": ["default"]}]}
+
+
+@pytest.mark.parametrize("agent_model", ["default", "sonnet"])
+def test_status_filters_models_by_their_entity_purposes(client: TestClient, agent_model: str) -> None:
+    """A model permitted for routing counts only if the router actually uses it."""
+    config = _hosted_config()
+    config.agents["mind"].model = agent_model
+    config.models["default"].tags = config.models["sonnet"].tags = ["route"]
+    config.ai_policy = AIPolicyConfig(default=[], purposes={"routing": ["route"]})
+    publish_api_config(app, config)
+
     response = client.get("/api/provider-setup/status")
 
     assert response.status_code == 200
@@ -169,11 +186,18 @@ def test_status_ignores_unused_and_keyless_models(client: TestClient) -> None:
     assert client.get("/api/provider-setup/status").json() == {"missing": []}
 
 
+@pytest.mark.parametrize("policy_enabled", [False, True])
 def test_connect_verifies_key_and_saves_canonical_service(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
+    policy_enabled: bool,
 ) -> None:
     """A key the provider accepts is saved under ``openrouter`` as a UI credential."""
+    if policy_enabled:
+        config = _hosted_config()
+        config.models["default"].tags = ["route"]
+        config.ai_policy = AIPolicyConfig(default=[], purposes={"routing": ["route"]})
+        publish_api_config(app, config)
     requests: list[httpx.Request] = []
 
     def openrouter(request: httpx.Request) -> httpx.Response:
@@ -195,6 +219,123 @@ def test_connect_verifies_key_and_saves_canonical_service(
     ]
     assert requests[0].headers["Authorization"] == f"Bearer {_OPENROUTER_KEY}"
     assert _credentials(client).load_credentials("openrouter") == {"api_key": _OPENROUTER_KEY, "_source": "ui"}
+
+
+@pytest.mark.parametrize("blocked_by", ["policy", "host", "base_url", "client_params", "runtime_endpoint"])
+def test_connect_refuses_without_an_allowed_default_endpoint(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    blocked_by: str,
+) -> None:
+    """The public key verifier is never contacted for blocked models or redirected allowed models."""
+    config = _hosted_config()
+    provider = "openai" if blocked_by == "runtime_endpoint" else "openrouter"
+    model = config.models["default"]
+    model.provider = provider
+    model.tags = ["cloud"]
+    config.ai_policy = AIPolicyConfig(default=[], purposes={"chat": ["cloud"]} if blocked_by != "policy" else {})
+    endpoint = "https://private.example/v1"
+    if blocked_by == "host":
+        model.host = endpoint
+    elif blocked_by == "base_url":
+        model.extra_kwargs = {"base_url": endpoint}
+    elif blocked_by == "client_params":
+        model.extra_kwargs = {"client_params": {"base_url": endpoint}}
+    elif blocked_by == "runtime_endpoint":
+        snapshot = api_snapshot(app)
+        paths = snapshot.runtime_paths
+        snapshot.runtime_paths = replace(paths, env_file_values={**paths.env_file_values, "OPENAI_BASE_URL": endpoint})
+    publish_api_config(app, config)
+    requests: list[httpx.Request] = []
+
+    def verify(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200)
+
+    _mock_provider(monkeypatch, verify)
+
+    response = client.post("/api/provider-setup/connect", json={"provider": provider, "api_key": _OPENROUTER_KEY})
+
+    assert response.status_code == 403
+    assert "default endpoint" in response.json()["detail"]
+    assert requests == []
+    assert _credentials(client).load_credentials(provider) is None
+
+
+@pytest.mark.parametrize("own_key", ["inline", "client_params", "dashboard", "authorization", "x-api-key"])
+def test_connect_does_not_use_a_public_model_with_its_own_key_to_probe_a_shared_proxy_key(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    own_key: str,
+) -> None:
+    """The private proxy is the only consumer of the pasted shared key, not the public model."""
+    config = _hosted_config()
+    proxy = config.models["default"]
+    proxy.provider = "openai"
+    proxy.tags = ["trusted"]
+    proxy.extra_kwargs = {"base_url": "https://proxy.example/v1"}
+    public = proxy.model_copy(update={"extra_kwargs": None})
+    if own_key == "inline":
+        public.api_key = "public-key"
+    elif own_key == "client_params":
+        public.extra_kwargs = {"client_params": {"api_key": "public-key"}}
+    elif own_key == "authorization":
+        public.extra_kwargs = {"default_headers": {"Authorization": "Bearer public-key"}}
+    elif own_key == "x-api-key":
+        public.extra_kwargs = {"client_params": {"default_headers": {"X-API-Key": "public-key"}}}
+    else:
+        _credentials(client).save_credentials("model:public", {"api_key": "public-key", "_source": "ui"})
+    config.models["public"] = public
+    config.ai_policy = AIPolicyConfig(default=["trusted"])
+    publish_api_config(app, config)
+    checks: list[str] = []
+
+    def verify(request: httpx.Request) -> httpx.Response:
+        checks.append(str(request.url))
+        return httpx.Response(200)
+
+    _mock_provider(monkeypatch, verify)
+    response = client.post("/api/provider-setup/connect", json={"provider": "openai", "api_key": "proxy-key"})
+
+    assert response.status_code == 403
+    assert checks == []
+    assert _credentials(client).load_credentials("openai") is None
+
+
+@pytest.mark.parametrize("endpoint_source", ["base_url", "client_params", "runtime_env"])
+def test_connect_allows_explicit_official_endpoint_under_policy(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint_source: str,
+) -> None:
+    """An explicitly selected official endpoint is still the shared key's permitted destination."""
+    config = _hosted_config()
+    model = config.models["default"]
+    model.provider = "openai"
+    model.tags = ["trusted"]
+    config.ai_policy = AIPolicyConfig(default=["trusted"])
+    endpoint = "https://api.openai.com/v1"
+    if endpoint_source == "base_url":
+        model.extra_kwargs = {"base_url": endpoint}
+    elif endpoint_source == "client_params":
+        model.extra_kwargs = {"client_params": {"base_url": f"{endpoint}/"}, "base_url": "https://unused.example/v1"}
+    else:
+        snapshot = api_snapshot(app)
+        paths = snapshot.runtime_paths
+        snapshot.runtime_paths = replace(paths, env_file_values={**paths.env_file_values, "OPENAI_BASE_URL": endpoint})
+    publish_api_config(app, config)
+    checks: list[str] = []
+
+    def verify(request: httpx.Request) -> httpx.Response:
+        checks.append(str(request.url))
+        return httpx.Response(200)
+
+    _mock_provider(monkeypatch, verify)
+    response = client.post("/api/provider-setup/connect", json={"provider": "openai", "api_key": "public-key"})
+
+    assert response.status_code == 200
+    assert checks == [f"{endpoint}/models"]
+    assert _credentials(client).load_credentials("openai") == {"api_key": "public-key", "_source": "ui"}
 
 
 def test_connect_anthropic_uses_models_endpoint_and_reports_remaining_openrouter_models(
@@ -220,6 +361,50 @@ def test_connect_anthropic_uses_models_endpoint_and_reports_remaining_openrouter
     assert str(requests[0].url) == "https://api.anthropic.com/v1/models"
     assert requests[0].headers["x-api-key"] == "sk-ant-test"
     assert requests[0].headers["anthropic-version"] == "2023-06-01"
+
+
+@pytest.mark.parametrize(
+    ("params", "headers", "model_headers", "status"),
+    [
+        ({"profile": "company"}, "", {}, 403),
+        ({"config": {"profile": "company"}}, "", {}, 403),
+        ({}, "X-Trace: hello\nAUTHORIZATION: Bearer private", {}, 200),
+        ({}, "x-API-KEY: private", {}, 403),
+        ({}, "X-Trace: hello", {}, 200),
+        ({}, "", {"Authorization": "Bearer private"}, 200),
+        ({}, "", {"X-Api-Key": "private"}, 403),
+    ],
+)
+def test_anthropic_connect_requires_a_proven_default_endpoint_and_shared_key_consumer(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    params: dict[str, object],
+    headers: str,
+    model_headers: dict[str, str],
+    status: int,
+) -> None:
+    """SDK profiles can redirect the endpoint, and only X-Api-Key in either header source replaces the shared key."""
+    config = _hosted_config()
+    model = config.models["sonnet"]
+    model.extra_kwargs = {"client_params": params, "default_headers": model_headers}
+    model.tags = ["trusted"]
+    config.ai_policy = AIPolicyConfig(default=["trusted"])
+    snapshot = api_snapshot(app)
+    paths = snapshot.runtime_paths
+    snapshot.runtime_paths = replace(paths, process_env={**paths.process_env, "ANTHROPIC_CUSTOM_HEADERS": headers})
+    publish_api_config(app, config)
+    requests: list[httpx.Request] = []
+
+    def verify(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200)
+
+    _mock_provider(monkeypatch, verify)
+
+    response = client.post("/api/provider-setup/connect", json={"provider": "anthropic", "api_key": "shared-key"})
+
+    assert response.status_code == status
+    assert len(requests) == int(status == 200)
 
 
 @pytest.mark.parametrize("status_code", [401, 403])

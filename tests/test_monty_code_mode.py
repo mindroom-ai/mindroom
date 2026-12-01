@@ -19,8 +19,10 @@ from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.authorization import is_sender_allowed_for_responder
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
+from mindroom.config.models import ToolConfigEntry
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools import code_mode
 from mindroom.custom_tools.code_mode import _SESSION
@@ -274,6 +276,53 @@ tool('data.total', scores=record['scores'])
     assert not any(isinstance(event, ToolProgress) for event in events)
     assert observed == ["connect", "code_mode", "read", "total", "close"]
     assert not opened
+
+
+@pytest.mark.asyncio
+async def test_guest_tool_calls_recheck_live_ai_policy_before_invocation(authority: DetachedRequesterContext) -> None:
+    """Monty dispatches retained tools through the same live policy middleware as direct calls."""
+    pinned = authority.config
+    pinned.agents["code"].tools.append(ToolConfigEntry(name="jina"))
+    pinned.ai_policy = AIPolicyConfig(default=["trusted"], tool_tags={"jina": ["trusted"]})
+    live = pinned
+    calls_made = []
+
+    def score() -> str:
+        calls_made.append("score")
+        return "allowed score"
+
+    async def reload_before_bridge(call: ToolCall, call_next: ToolNext) -> object:
+        nonlocal live
+        # Publish after catalog authorization, so only the invocation gate can stop this already-admitted call.
+        if call.function.registered_toolkit == "jina" and calls_made:
+            live = pinned.model_copy(
+                update={"ai_policy": AIPolicyConfig(default=["trusted"], purposes={"ai_tool": []})},
+            )
+        return await call_next(call.arguments)
+
+    jina = adapt_toolkit(Toolkit(name="jina", tools=[score]), key="jina")
+    middleware = build_tool_hook_middleware(HookBindings(), pinned, authority.runtime_paths)
+    identity = current_execution_identity()
+    assert identity is not None
+    authority = replace(authority, config_provider=lambda: live)
+    source = (
+        _REFUSAL
+        + """\
+print(tool('jina.score'))
+print(refusal(lambda: tool('jina.score'), 'revoked tool was not refused'))
+"""
+    )
+    with detached_authority_scope(authority, identity):
+        result = await _script_result(
+            source,
+            authority,
+            jina,
+            hooks=LoopHooks(tool_middleware=(reload_before_bridge, middleware)),
+        )
+
+    assert "allowed score" in result
+    assert "Tool jina.score failed or rejected its arguments" in result
+    assert calls_made == ["score"]
 
 
 @pytest.mark.asyncio

@@ -3,22 +3,24 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import httpx
 import nio
 
+from mindroom.ai_policy import check_tags_allowed
 from mindroom.config.voice import normalize_speech_base_url
-from mindroom.credentials.sync import get_api_key_for_service
+from mindroom.credentials import sync as credential_keys
 from mindroom.logging_config import get_logger
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix_rtc.call_session import CallJoinError, required_device_id
 from mindroom.matrix_rtc.focus import OpenIDToken, discover_livekit_service_url, request_sfu_grant
 from mindroom.matrix_rtc.voice_agent import SpeechServiceOptions
-from mindroom.model_defaults import LOCAL_OPENAI_API_KEY_DEFAULT, OPENAI_BASE_URL_DEFAULT
+from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
 
 if TYPE_CHECKING:
-    from mindroom.config.calls import CallProfile, CascadedCallProfile, LiveCallProfile, RealtimeCallProfile
+    from mindroom.config.ai_policy import AIPolicyConfig
+    from mindroom.config.calls import CallProfile
     from mindroom.config.voice import SpeechServiceConfig
     from mindroom.constants import RuntimePaths
     from mindroom.matrix_rtc.events import CallMember
@@ -40,28 +42,43 @@ def resolve_voice_backend(
     call_config: CallProfile,
     runtime_paths: RuntimePaths,
     *,
+    ai_policy: AIPolicyConfig | None,
     agent_name: str,
     room_id: str | None,
     warn_if_unavailable: bool = True,
 ) -> ResolvedVoiceBackend | None:
-    """Resolve backend-specific credentials without affecting call lifecycle."""
-    if call_config.backend in {"realtime", "live"}:
-        realtime_config = cast("RealtimeCallProfile | LiveCallProfile", call_config)
-        api_key = get_api_key_for_service(realtime_config.credentials_service, runtime_paths)
+    """Resolve backend-specific credentials for an allowed speech destination."""
+    destinations = (
+        (("calls.cascaded.stt", call_config.stt.tags), ("calls.cascaded.tts", call_config.tts.tags))
+        if call_config.backend == "cascaded"
+        else ((f"calls.{call_config.backend}", call_config.tags),)
+    )
+    for destination, tags in destinations:
+        if check_tags_allowed(
+            ai_policy,
+            purpose="speech",
+            destination=destination,
+            tags=tags,
+            site=destination,
+            consequence="config_skip",
+        ):
+            return None
+
+    if call_config.backend != "cascaded":
+        api_key = credential_keys.get_api_key_for_service(call_config.credentials_service, runtime_paths)
         if not api_key:
             if warn_if_unavailable:
                 logger.warning(
                     "call_join_skipped_no_openai_key",
                     room_id=room_id,
                     agent=agent_name,
-                    credentials_service=realtime_config.credentials_service,
+                    credentials_service=call_config.credentials_service,
                 )
             return None
         return ResolvedVoiceBackend(realtime_api_key=api_key)
 
-    cascaded_config = cast("CascadedCallProfile", call_config)
     stt = _resolve_speech_service(
-        cascaded_config.stt,
+        call_config.stt,
         runtime_paths,
         agent_name=agent_name,
         component="stt",
@@ -69,7 +86,7 @@ def resolve_voice_backend(
         warn_if_unavailable=warn_if_unavailable,
     )
     tts = _resolve_speech_service(
-        cascaded_config.tts,
+        call_config.tts,
         runtime_paths,
         agent_name=agent_name,
         component="tts",
@@ -94,12 +111,7 @@ def _resolve_speech_service(
     base_url = normalize_speech_base_url(service.host)
     if base_url is None and service.provider == "openai":
         base_url = OPENAI_BASE_URL_DEFAULT
-    api_key = service.api_key
-    if api_key is None:
-        if service.credentials_service is not None:
-            api_key = get_api_key_for_service(service.credentials_service, runtime_paths)
-        elif service.provider == "openai_compatible":
-            api_key = LOCAL_OPENAI_API_KEY_DEFAULT
+    api_key = credential_keys.resolve_speech_api_key(service, runtime_paths)
     if not api_key:
         if warn_if_unavailable:
             logger.warning(

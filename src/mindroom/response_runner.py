@@ -444,6 +444,11 @@ class _LockedTurn:
     collect_only: bool = False
 
 
+def _skill_learning_enabled(config: Config, agent_name: str) -> bool:
+    agent = config.agents.get(agent_name)
+    return agent is not None and agent.skill_learning.enabled
+
+
 def _requested_by_a_person(origin: TurnOrigin) -> bool:
     """Whether a turn counts toward skill learning.
 
@@ -562,19 +567,21 @@ class ResponseRunner:
         response's final request for the review to fork. A contact turn, which the other side drives, skips reviews.
         """
         config = self.deps.runtime.config
-        agent = config.agents.get(self.deps.agent_name)
-        if agent is None or not agent.skill_learning.enabled or request.contact is not None:
+        agent_name = self.deps.agent_name
+        if not _skill_learning_enabled(config, agent_name) or request.contact is not None:
             return None, runtime
         reviews = self.deps.runtime.orchestrator.skill_reviews
-        agent_name = self.deps.agent_name
         reviews.cancel(config, agent_name=agent_name, session_id=session_id, identity=execution_identity)
         if not _requested_by_a_person(request.response_envelope.origin):
             return None, runtime
         capture = SkillReviewCapture()
 
         async def count(run_id: str) -> None:
+            current = self.deps.runtime.config
+            if not _skill_learning_enabled(current, agent_name):
+                return
             await reviews.count(
-                config,
+                current,
                 agent_name=agent_name,
                 session_id=session_id,
                 identity=execution_identity,

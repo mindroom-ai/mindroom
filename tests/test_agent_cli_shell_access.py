@@ -10,7 +10,6 @@ import socket
 import stat
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -78,7 +77,7 @@ async def test_local_minimal_bash_runs_the_real_cli_against_the_running_api(
     running_api: TurnToolRegistry,
 ) -> None:
     """Without workers, the response's Bash finds `mindroom-agent` and reaches the API with its grant."""
-    runtime = _runtime_context(tmp_path)
+    runtime = _runtime_context(tmp_path, cli_registry=running_api)
     # An older `mindroom-agent` on the agent's own PATH, like a `uv tool install`, must not shadow the response's CLI.
     stale_bin = tmp_path / "stale-bin"
     stale_bin.mkdir()
@@ -97,7 +96,6 @@ async def test_local_minimal_bash_runs_the_real_cli_against_the_running_api(
     )
     runtime = replace(
         runtime,
-        orchestrator=SimpleNamespace(agent_cli_registry=running_api),
         runtime_paths=replace(
             runtime.runtime_paths,
             # Arbitrary process variables reach shells only through the agent's passthrough setting.
@@ -149,13 +147,12 @@ async def test_local_minimal_bash_applies_a_heredoc_in_a_checkout(
     running_api: TurnToolRegistry,
 ) -> None:
     """The private launcher works even when a workspace could shadow the installed package."""
-    runtime = _runtime_context(tmp_path)
+    runtime = _runtime_context(tmp_path, cli_registry=running_api)
     runtime.config.agents["helper"] = AgentConfig(
         display_name="Helper",
         tools=[ToolConfigEntry(name="shell")],
         memory_backend="file",
     )
-    runtime = replace(runtime, orchestrator=SimpleNamespace(agent_cli_registry=running_api))
     persist_entity_accounts(runtime.config, runtime.runtime_paths)
     checkout = tmp_path / "checkout"
     (checkout / "mindroom").mkdir(parents=True)

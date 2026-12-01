@@ -10,12 +10,12 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
-from urllib.parse import urlparse
 
 from mindroom.config.schema_hints import ENV_PLACEHOLDER_PATTERN
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.sync import get_api_key_for_provider
 from mindroom.model_defaults import OPENROUTER_BASE_URL_DEFAULT
+from mindroom.origins import normalized_origin
 from mindroom.providers.credentials import (
     model_api_key,
     model_with_dashboard_key,
@@ -43,7 +43,7 @@ _DISPLAY_OVERRIDES = {
 }
 _CLI_KINDS: tuple[Literal["claude_code", "codex"], ...] = ("claude_code", "codex")
 _OPENROUTER_ENV_BASE_URLS = {"openai": "OPENAI_BASE_URL", "anthropic": "ANTHROPIC_BASE_URL"}
-_OFFICIAL_OPENROUTER_HOSTS = frozenset({"openrouter.ai", "www.openrouter.ai"})
+_OPENROUTER_PROBE_ORIGIN = normalized_origin(OPENROUTER_BASE_URL_DEFAULT)
 
 
 type _ProbeKind = Literal["codex", "claude_code", "openrouter", "payg", "unsupported"]
@@ -85,20 +85,22 @@ def _bearer_token(value: object) -> str | None:
     return _clean_secret(parts[1]) if len(parts) == 2 and parts[0].lower() == "bearer" else None
 
 
-def _is_official_openrouter_host(route: str, model_config: ModelConfig, runtime_paths: RuntimePaths) -> bool:
+def _uses_openrouter_probe_origin(route: str, model_config: ModelConfig, runtime_paths: RuntimePaths) -> bool:
+    """Match the key probe's origin; the Anthropic-compatible route uses a different base path."""
     if route not in {"openrouter", "openai", "anthropic"}:
         return False
     authored = _client_params(model_config).get("base_url") or (model_config.extra_kwargs or {}).get("base_url")
     if isinstance(authored, str) and authored.strip():
-        url: str | None = authored.strip()
+        url: str | None = authored
     elif route == "openrouter":
         url = OPENROUTER_BASE_URL_DEFAULT
     else:
         url = get_secret_from_env(_OPENROUTER_ENV_BASE_URLS[route], runtime_paths=runtime_paths)
-    if not isinstance(url, str) or not url.strip():
+    # The URL parser can silently remove control characters, including inside a port.
+    if url is None or not url.strip().isprintable():
         return False
-    parsed = urlparse(url.strip())
-    return parsed.scheme == "https" and (parsed.hostname or "").lower() in _OFFICIAL_OPENROUTER_HOSTS
+    origin = normalized_origin(url)
+    return origin is not None and origin == _OPENROUTER_PROBE_ORIGIN
 
 
 def _find_header(layers: tuple[object, ...], header_name: str) -> object:
@@ -253,7 +255,7 @@ def discover_accounts(config: Config, runtime_paths: RuntimePaths) -> list[Accou
             raw_cli = extra.get("cli_path") if isinstance(extra.get("cli_path"), str) else None
             target, scope = _resolve_cli_scope(raw_cli)
             _, keys, ukeys = grouped["claude_code"].setdefault(scope, (target, [], set()))
-        elif _is_official_openrouter_host(route, mc, runtime_paths):
+        elif _uses_openrouter_probe_origin(route, mc, runtime_paths):
             resolved = _resolve_openrouter_key(route, model_key, mc, runtime_paths)
             if resolved is _Sentinel.UNREADABLE:
                 keys, ukeys = unprobed.setdefault(("openrouter", "openrouter:custom"), ([], set()))

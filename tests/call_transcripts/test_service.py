@@ -14,6 +14,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.call_transcripts import service as service_module
+from mindroom.call_transcripts.notes import ModelNotesWriter
 from mindroom.call_transcripts.service import (
     AgentCallRoom,
     Call,
@@ -26,6 +27,8 @@ from mindroom.call_transcripts.service import (
     _Turn,
 )
 from mindroom.call_transcripts.store import CallTranscriptStore
+from mindroom.config.main import Config
+from tests.conftest import test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection
@@ -991,6 +994,35 @@ async def test_without_a_notes_model_the_message_says_how_long_the_call_was(worl
     assert message.transcript.duration_seconds == 720
     # Its length alone is no title.
     assert world.room.titled == []
+
+
+@pytest.mark.asyncio
+async def test_policy_denied_notes_do_not_hold_or_retry_transcript_delivery(world: World) -> None:
+    """A call can be transcribed and delivered on time when its configured notes model is denied."""
+    config = Config.model_validate(
+        {
+            "models": {"notes": {"provider": "openai", "id": "notes-model"}},
+            "calls": {"transcripts": {"enabled": True, "notes_model": "notes"}},
+            "ai_policy": {"default": "any", "purposes": {"summary": []}},
+        },
+    )
+    writer = ModelNotesWriter(lambda: config, test_runtime_paths(world.tmp_path))
+    world.service = CallTranscriptService(world.store, world.room, world.transcriber, writer, clock=world.clock)
+    call_id = await world.end_by_leaving(ANN)
+    world.clock.advance(DELAY)
+
+    await world.tick()
+
+    [message] = world.room.transcripts
+    assert message.body == "Call · 1 min"
+    assert message.transcript.turns
+    assert message.transcript.names == {}
+    assert world.room.titled == []
+    stored = world.store.call(call_id)
+    assert stored is not None
+    assert stored.transcript_done_at == world.clock.now
+    assert stored.notes_failures == 0
+    assert stored.retry_at is None
 
 
 @pytest.mark.asyncio

@@ -8,12 +8,13 @@ import threading
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from structlog.testing import capture_logs
 
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.constants import (
     HOOK_SOURCE_RUN_METADATA_KEY,
@@ -1072,6 +1073,68 @@ async def test_budgets_cap_each_pass_and_each_agent_and_passes_take_turns(
 
 
 @pytest.mark.asyncio
+async def test_a_policy_reload_leaves_the_rest_of_the_flush_pass_due(
+    tmp_path: Path,
+    extractor: _Extractor,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A new memory denial leaves the next conversation untouched until a later permitted pass."""
+    config = _config(tmp_path, batch={"max_sessions_per_agent_per_cycle": 2, "max_sessions_per_cycle": 2})
+    worker = await _started(config)
+    first, second = _thread("first"), _thread("second")
+    _seed(config, first, [_run("r1", first, T0 + 10)])
+    _seed(config, second, [_run("r2", second, T0 + 20)])
+    current = config
+    worker.config_provider = lambda: current
+
+    async def extract_and_reload(**kwargs: object) -> str | None:
+        nonlocal current
+        if not extractor.calls:
+            current = config.model_copy(update={"ai_policy": AIPolicyConfig(default="any", purposes={"memory": []})})
+        return await extractor(**kwargs)
+
+    monkeypatch.setattr(auto_flush, "_extract_memory_summary", extract_and_reload)
+    await worker._run_cycle(config)
+
+    assert extractor.lines() == [_lines("r1")]
+    assert _entry(tmp_path, first)["seq"] == 1
+    with pytest.raises(StopIteration):
+        _entry(tmp_path, second)
+
+    current = config
+    await worker._run_cycle(current)
+    assert extractor.lines() == [_lines("r1"), _lines("r2")]
+
+
+@pytest.mark.asyncio
+async def test_a_standing_memory_policy_denial_leaves_turns_pending(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A policy denial does not enter failure backoff or discard turns after the stale TTL."""
+    config, clock = _config(tmp_path, stale_ttl_seconds=3600), _Clock()
+    worker = await _started(config, clock)
+    session = _thread("t1")
+    _seed(config, session, [_run("r1", session, T0 + 10)])
+    config.ai_policy = AIPolicyConfig(default="any", purposes={"memory": []})
+    failure = Mock(wraps=auto_flush._record_failure)
+    monkeypatch.setattr(auto_flush, "_record_failure", failure)
+
+    await worker._run_cycle(config)
+    clock.now += 3601
+    await worker._run_cycle(config)
+
+    failure.assert_not_called()
+    assert _general_notes(tmp_path) == []
+    config.ai_policy = None
+    extract = _Extractor()
+    monkeypatch.setattr(auto_flush, "_extract_memory_summary", extract)
+    await worker._run_cycle(config)
+    assert extract.lines() == [_lines("r1")]
+    assert _entry(tmp_path, session)["seq"] == 1
+
+
+@pytest.mark.asyncio
 async def test_no_reply_moves_on_without_extracting_the_same_turns_again(tmp_path: Path, extractor: _Extractor) -> None:
     """When the model finds nothing durable, nothing is written and only later turns are read next time."""
     config = _config(tmp_path)
@@ -1277,7 +1340,7 @@ async def test_extraction_runs_on_the_extractor_model_when_one_is_set(
     _seed(config, session, [_run("r1", session, T0 + 10)])
     requested: list[str] = []
 
-    def model_provider(_config: object, _runtime_paths: object, model_name: str) -> ScriptedModel:
+    def model_provider(_config: object, _runtime_paths: object, model_name: str, **_kwargs: object) -> ScriptedModel:
         requested.append(model_name)
         return ScriptedModel([answer("NO_REPLY")])
 

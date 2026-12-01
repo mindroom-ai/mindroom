@@ -793,6 +793,7 @@ class AgentBot:
                     logger=self.logger,
                 ),
                 turn_policy=self._turn_policy,
+                room_send_guard=self._ingress_validator.room_send_guard,
                 active_runs=active_runs,
                 can_publish_active_run=can_publish_active_run,
             ),
@@ -1476,6 +1477,10 @@ class AgentBot:
         call_manager = self._call_manager
         return () if call_manager is None else call_manager.active_call_requesters
 
+    def disallow_call_mem0_extraction(self) -> Callable[[], None] | None:
+        """Fence call memory before quiescing can revoke access to an active call."""
+        return None if self._call_manager is None else self._call_manager.disallow_mem0_extraction()
+
     def schedule_pending_invite_reconciliation(self) -> None:
         """Recheck cached invites in the background while this bot accepts work, so its own drain covers the task."""
         if not self._accepting_work or self.client is None:
@@ -2088,7 +2093,7 @@ class AgentBot:
         self._calls_full_reconcile_pending = False
         self._call_rooms_reconcile_pending = set()
         if call_manager is not None:
-            await call_manager.shutdown()
+            await call_manager.shutdown(allow_mem0_extraction=shutdown_intent.allow_mem0_extraction)
 
         failures: list[BaseException] = []
         await self._release(

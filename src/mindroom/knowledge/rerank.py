@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
 
+from mindroom.ai_policy import require_tags_allowed
 from mindroom.config.knowledge import KnowledgeRerankerConfig
 from mindroom.constants import runtime_env_path
 from mindroom.credentials.environment import get_secret_from_env
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
+    from mindroom.config.ai_policy import AIPolicyConfig
     from mindroom.config.knowledge import RerankerConfig
     from mindroom.constants import RuntimePaths
 
@@ -39,7 +41,7 @@ _VERTEX_AI_RECORDS_PER_REQUEST = 100
 #: in to Google, and cross-encoder scoring, which is serialized anyway. A step that outlasts its caller's deadline then
 #: holds up later reranking only, never the shared default executor the rest of a reply needs.
 _rerank_thread = ThreadPoolExecutor(1, thread_name_prefix="knowledge-rerank")
-#: The latest build of each reranker config, so a build still running is awaited instead of started again.
+#: Share in-flight builds by reranker config; completed entries are cleared before starting another build.
 _builds: dict[str, Future[Reranker]] = {}
 
 
@@ -212,14 +214,28 @@ def _create_reranker(config: RerankerConfig, runtime_paths: RuntimePaths) -> Rer
     return _CohereReranker(model=config.model, url=config.url or _COHERE_RERANK_URL, api_key=api_key)
 
 
-async def build_reranker(config: RerankerConfig, runtime_paths: RuntimePaths) -> Reranker:
+async def build_reranker(
+    config: RerankerConfig,
+    runtime_paths: RuntimePaths,
+    *,
+    ai_policy: AIPolicyConfig | None,
+) -> Reranker:
     """Build the configured reranker on the reranker thread.
 
     At most one build of a config is in flight: a caller that finds one running, such as a first install, waits for
     it within its own deadline. A caller that gives up never cancels the build the others wait for.
     """
+    require_tags_allowed(
+        ai_policy,
+        purpose="rerank",
+        destination="reranker",
+        tags=config.tags,
+        consequence="kept_search_order",
+    )
     key = config.model_dump_json()
     build = _builds.get(key)
     if build is None or build.done():
+        for completed in [build_key for build_key, pending in _builds.items() if pending.done()]:
+            del _builds[completed]
         build = _builds[key] = _rerank_thread.submit(_create_reranker, config, runtime_paths)
     return await asyncio.shield(asyncio.wrap_future(build))

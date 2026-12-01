@@ -514,9 +514,9 @@ async def test_a_caller_that_gives_up_leaves_the_build_to_the_others(
     release = threading.Event()
     blocker = rerank_module._rerank_thread.submit(release.wait, 10)
     try:
-        first = asyncio.create_task(rerank_module.build_reranker(config, runtime_paths))
+        first = asyncio.create_task(rerank_module.build_reranker(config, runtime_paths, ai_policy=None))
         await asyncio.sleep(0)
-        second = asyncio.create_task(rerank_module.build_reranker(config, runtime_paths))
+        second = asyncio.create_task(rerank_module.build_reranker(config, runtime_paths, ai_policy=None))
         await asyncio.sleep(0)
         first.cancel()
         await asyncio.sleep(0)

@@ -14,7 +14,10 @@ from datetime import time as dt_time
 from typing import TYPE_CHECKING
 from weakref import WeakKeyDictionary
 
+from mindroom.ai_policy import is_model_allowed
 from mindroom.logging_config import get_logger
+from mindroom.providers.key_checks import model_uses_probe_endpoint
+from mindroom.providers.openai.codex_auth import CODEX_BASE_URL
 from mindroom.usage.limit_store import PassiveWindow, format_utc_iso, get_passive_windows
 from mindroom.usage.provider_accounts import AccountSpec, discover_accounts
 from mindroom.usage.provider_analytics import (
@@ -242,6 +245,8 @@ def _build_account(
 
 def _config_signature(config: Config) -> str:
     digest = hashlib.sha256()
+    if config.ai_policy is not None:
+        digest.update(f"ai_policy\x00{config.ai_policy.model_dump_json()}\n".encode())
     for name in sorted(config.models):
         digest.update(f"{name}\x00{config.models[name].model_dump_json()}\n".encode())
     return digest.hexdigest()
@@ -255,7 +260,18 @@ def _usage_sources_signature(config: Config) -> str:
     return digest.hexdigest()
 
 
-async def _probe_account(account: AccountSpec, now: datetime) -> ProbeResult:
+async def _probe_account(account: AccountSpec, now: datetime, config: Config) -> ProbeResult:
+    # Discovery binds each probe to its configured models; only official OpenRouter endpoints receive that probe kind.
+    if (
+        config.ai_policy is not None
+        and account.probe_kind in {"codex", "claude_code", "openrouter"}
+        and not any(
+            is_model_allowed(config.ai_policy, config.models, name, purpose="chat")
+            and (account.probe_kind != "codex" or model_uses_probe_endpoint(config.models[name], CODEX_BASE_URL))
+            for name in account.model_keys
+        )
+    ):
+        return ProbeResult(unavailable_reason="unsupported")
     if account.probe_kind == "codex":
         return await probe_codex(account.target, now)
     if account.probe_kind == "claude_code":
@@ -362,7 +378,7 @@ async def _compute_snapshot(
         if cached_monotonic is None or (_monotonic() - cached_monotonic) >= usage_ttl
         else None
     )
-    probe_results = await asyncio.gather(*(_probe_account(spec, current_utc) for spec in specs))
+    probe_results = await asyncio.gather(*(_probe_account(spec, current_utc, config) for spec in specs))
     usage_scan = await _resolve_daily_usage(usage_key, usage_task, cached_usage)
     attribution = (
         UsageAttribution() if usage_scan is None else attribute_7d_usage(specs, usage_scan, config, current_utc)

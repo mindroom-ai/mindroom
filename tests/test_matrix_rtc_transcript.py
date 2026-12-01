@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import time
 from datetime import timedelta
@@ -575,8 +576,12 @@ async def test_file_memory_transcript_never_follows_planted_workspace_entries(
             os.mkfifo(transcript.path)
     transcript._pending.append("- attacker-controlled line\n")
 
-    with pytest.raises((OSError, ValueError), match=r"Too many levels|Not a directory|No such device|hard link"):
+    with pytest.raises((OSError, ValueError)) as refused:
         await transcript._flush()
+    if isinstance(refused.value, OSError):
+        assert refused.value.errno in {errno.ELOOP, errno.ENOTDIR, errno.ENXIO}
+    else:
+        assert "hard link" in str(refused.value)
 
     assert victim_memory.read_text(encoding="utf-8") == "victim-only note\n"
     assert sorted(path.name for path in victim.iterdir()) == ["MEMORY.md"]

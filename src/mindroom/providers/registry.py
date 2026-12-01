@@ -10,8 +10,9 @@ from __future__ import annotations
 from functools import cache, partial
 from typing import TYPE_CHECKING, Any, cast, get_args
 
+from mindroom.ai_policy import check_tags_allowed, model_tags
 from mindroom.config.models import (
-    fallback_order,
+    fallback_references,
     split_model_reference,
     unsupported_level_message,
 )
@@ -29,10 +30,11 @@ from mindroom.providers.credentials import (
 from mindroom.providers.extra_kwargs import reject_unsupported_extra_kwargs, settings_keys
 from mindroom.providers.gemini.settings import GeminiSettings
 from mindroom.providers.github_copilot.settings import GitHubCopilotSettings
+from mindroom.providers.identity import model_identity
 from mindroom.providers.names import provider_route
 from mindroom.providers.ollama.settings import OllamaSettings
 from mindroom.providers.openai.build import ENDPOINT_VARIABLES as OPENAI_ENDPOINT_VARIABLES
-from mindroom.providers.openai.build import OPENAI_FAMILY_PROVIDERS, ProviderRuntime
+from mindroom.providers.openai.build import OPENAI_FAMILY_PROVIDERS, ProviderRuntime, configured_openai_local_tokenizer
 from mindroom.providers.openai.build import accepted_extra_kwargs as openai_accepted_extra_kwargs
 from mindroom.providers.openai.build import build_provider as build_openai_provider
 from mindroom.providers.pipeline.compose import wrap_provider
@@ -43,11 +45,14 @@ from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.providers.reasoning import apply_reasoning_level
 from mindroom.providers.synthetic_adapter import SyntheticSettings
 from mindroom.providers.synthetic_adapter import build_provider as build_synthetic_provider
+from mindroom.token_counting.families import counter_for_model
 from mindroom.tool_system.context_scope import current_budget_monitor, current_requester_id
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
+    from mindroom.ai_policy import AIPolicyError
+    from mindroom.config.ai_policy import AIPurpose
     from mindroom.config.main import Config
     from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
@@ -66,6 +71,7 @@ __all__ = [
 logger = get_logger(__name__)
 
 _CLAUDE_PROVIDERS = frozenset(get_args(ClaudeRouteKind.__value__))
+_COUNTER_FAMILIES = dict.fromkeys(_CLAUDE_PROVIDERS | {"claude_code"}, "claude") | {"google": "gemini"}
 # A hosted API that sends no stream event for this long has stalled.
 _DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS = 300.0
 # Local servers can stay silent for minutes while a request queues or a model loads.
@@ -82,18 +88,20 @@ _SETTINGS_KEYS = {
 }
 
 
+def _model_config(config: Config, model_name: str) -> ModelConfig:
+    if (model := config.models.get(model_name)) is not None:
+        return model
+    if (msg := unsupported_level_message(config.models, model_name)) is None:
+        msg = f"Unknown model: {model_name}. Available models: {', '.join(sorted(config.models))}"
+    raise ValueError(msg)
+
+
 def configured_model(config: Config, runtime_paths: RuntimePaths, model_name: str) -> ModelConfig:
     """Return the model configured as ``model_name``, with its reasoning level and the dashboard's key applied.
 
     A key written as ``${NAME}`` becomes that runtime env variable's value, and stays as written when it is unset.
     """
-    if model_name not in config.models:
-        msg = unsupported_level_message(config.models, model_name)
-        if msg is None:
-            available = ", ".join(sorted(config.models))
-            msg = f"Unknown model: {model_name}. Available models: {available}"
-        raise ValueError(msg)
-    model_config = model_with_dashboard_key(model_name, config.models[model_name], runtime_paths)
+    model_config = model_with_dashboard_key(model_name, _model_config(config, model_name), runtime_paths)
     return resolve_api_key_reference(apply_reasoning_level(model_config), runtime_paths)
 
 
@@ -155,12 +163,31 @@ def _unset_key_stage(inner: ModelProvider, _request: ModelRequest, *, variable: 
     raise AuthenticationFailed(msg, provider=inner.identity.provider, status_code=401)
 
 
+def _model_denial(
+    config: Config,
+    model_name: str,
+    purpose: AIPurpose,
+    *,
+    site: str,
+    consequence: str = "refused",
+) -> AIPolicyError | None:
+    return check_tags_allowed(
+        config.ai_policy,
+        purpose=purpose,
+        destination=f"models.{model_name}",
+        tags=model_tags(config.models, model_name),
+        site=site,
+        consequence=consequence,
+    )
+
+
 def build_model_provider(
     config: Config,
     runtime_paths: RuntimePaths,
     model_name: str = "default",
     *,
     execution_identity: ToolExecutionIdentity | None = None,
+    purpose: AIPurpose = "chat",
 ) -> ModelProvider:
     """Return the provider for the model configured as ``model_name``, with the full request pipeline.
 
@@ -170,15 +197,27 @@ def build_model_provider(
     does not accept. A model with ``fallbacks`` answers through its fallback chain (``fallback_chain``), whose
     providers are built on first use.
     """
-    provider = _build_single_provider(config, runtime_paths, model_name, execution_identity=execution_identity)
-    chain = fallback_chain(config, runtime_paths, model_name, execution_identity=execution_identity)
+    provider = _build_single_provider(
+        config,
+        runtime_paths,
+        model_name,
+        execution_identity=execution_identity,
+        purpose=purpose,
+    )
+    chain = fallback_chain(config, runtime_paths, model_name, execution_identity=execution_identity, purpose=purpose)
     if chain:
         bound_requester = execution_identity.requester_id if execution_identity is not None else None
-        allow_fallback = (
-            partial(_budget_allows_fallback, config, runtime_paths, bound_requester)
-            if config.budgets is not None
-            else None
-        )
+
+        def allow_fallback(candidate_ref: str) -> bool:
+            if _model_denial(config, candidate_ref, purpose, site="model_fallback", consequence="excluded_fallback"):
+                return False
+            return config.budgets is None or _budget_allows_fallback(
+                config,
+                runtime_paths,
+                bound_requester,
+                candidate_ref,
+            )
+
         stage = partial(
             fallback_stream,
             model_name=model_name,
@@ -218,15 +257,14 @@ def fallback_chain(
     model_name: str,
     *,
     execution_identity: ToolExecutionIdentity | None = None,
+    purpose: AIPurpose = "chat",
 ) -> tuple[ChainModel, ...]:
-    """Return the models ``model_name`` falls back to, in ``fallback_order``, each built only when first tried.
+    """Return the models ``model_name`` falls back to, in configured order, each built only when first tried.
 
     A fallback runs at the reasoning level of a ``name@level`` reference when it offers that level, else at its default.
     """
-    name, level = split_model_reference(model_name)
     chain: list[ChainModel] = []
-    for fallback in fallback_order(config.models, name):
-        reference = f"{fallback}@{level}" if level is not None and f"{fallback}@{level}" in config.models else fallback
+    for reference in fallback_references(config.models, model_name):
         # Built once per chain, on its first failover, and logged at debug since that happens per request.
         build = cache(
             partial(
@@ -236,14 +274,15 @@ def fallback_chain(
                 reference,
                 execution_identity=execution_identity,
                 fallback=True,
+                purpose=purpose,
             ),
         )
         chain.append(
             ChainModel(
                 reference,
-                config.models[fallback].context_window,
+                config.models[reference].context_window,
                 build,
-                cooldown_key=_cooldown_key(config, fallback),
+                cooldown_key=_cooldown_key(config, reference),
             ),
         )
     return tuple(chain)
@@ -255,9 +294,12 @@ def _build_single_provider(
     model_name: str,
     *,
     execution_identity: ToolExecutionIdentity | None,
+    purpose: AIPurpose,
     fallback: bool = False,
 ) -> ModelProvider:
     """Return the provider of the model configured as ``model_name`` alone, without its fallback chain."""
+    if denial := _model_denial(config, model_name, purpose, site="model_provider"):
+        raise denial
     model_config = configured_model(config, runtime_paths, model_name)
     adapter = _build_adapter(model_config, config, runtime_paths, execution_identity=execution_identity)
     # A reference ``configured_model`` left in place has no value, so it must not be sent as the key.
@@ -284,15 +326,13 @@ def _build_single_provider(
     )
 
 
-def model_token_counter(
-    config: Config,
-    runtime_paths: RuntimePaths,
-    model_name: str,
-    *,
-    execution_identity: ToolExecutionIdentity | None = None,
-) -> TokenCounter:
-    """Return how the model configured as ``model_name`` counts tokens."""
-    return build_model_provider(config, runtime_paths, model_name, execution_identity=execution_identity).token_counter
+def model_token_counter(config: Config, runtime_paths: RuntimePaths, model_name: str) -> TokenCounter:
+    """Return the route's counter without building the adapter or looking up its credentials."""
+    model = _model_config(config, model_name)
+    identity = model_identity(model)
+    route = provider_route(model.provider)
+    local_encoder = configured_openai_local_tokenizer(model, identity.id, runtime_paths)
+    return counter_for_model(identity, local_encoder=local_encoder, family=_COUNTER_FAMILIES.get(route))
 
 
 def _sets_base_url(value: object) -> bool:

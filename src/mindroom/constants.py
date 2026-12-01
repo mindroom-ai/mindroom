@@ -1120,6 +1120,7 @@ def find_config_path(*, process_env: Mapping[str, str]) -> Path:
 
 # Other constants
 VOICE_PREFIX = "🎤 "
+VOICE_STT_POLICY_BLOCKED_MESSAGE = "voice.stt is blocked by AI policy (speech)."
 ORIGINAL_SENDER_KEY = "com.mindroom.original_sender"
 # Says an agent wrote this event, whoever's account sent it: from an account MindRoom does not manage, a message,
 # reaction, approval or job cancel never acts as its sender, and a message stays conversation history. Only the key's

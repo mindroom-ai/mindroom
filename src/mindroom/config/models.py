@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_serializer, model_validator
 
 from mindroom.config.access import InviteAcceptancePolicy, ResponderAccessConfig  # noqa: TC001
+from mindroom.config.ai_policy import AITags  # noqa: TC001 - Pydantic needs the runtime type
 from mindroom.config.automations import AutomationList  # noqa: TC001
 from mindroom.config.cold_cache import ColdCacheConfig  # noqa: TC001
 from mindroom.config.judgment import JudgmentAlias, JudgmentThreshold  # noqa: TC001
@@ -1100,6 +1101,7 @@ class ModelConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    tags: AITags = Field(default_factory=list, description="AI policy tags for this model destination")
     provider: str = Field(
         description="Model provider (openai, anthropic, vertexai_claude, ollama, etc)",
     )
@@ -1277,7 +1279,7 @@ def split_model_reference(reference: str) -> tuple[str, str | None]:
     return name, level if separator else None
 
 
-def fallback_order(models: Mapping[str, ModelConfig], name: str) -> list[str]:
+def _fallback_order(models: Mapping[str, ModelConfig], name: str) -> list[str]:
     """Return the models ``name`` falls back to, in order: each fallback followed by its own chain, once each."""
     order: list[str] = []
 
@@ -1289,6 +1291,15 @@ def fallback_order(models: Mapping[str, ModelConfig], name: str) -> list[str]:
 
     visit(name)
     return order
+
+
+def fallback_references(models: Mapping[str, ModelConfig], reference: str) -> list[str]:
+    """Use the primary's reasoning level on each fallback that offers it."""
+    name, level = split_model_reference(reference)
+    fallbacks = _fallback_order(models, name)
+    if level is None:
+        return fallbacks
+    return [ref if (ref := f"{fallback}@{level}") in models else fallback for fallback in fallbacks]
 
 
 def unsupported_level_message(models: Mapping[str, ModelConfig], reference: object) -> str | None:

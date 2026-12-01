@@ -307,7 +307,7 @@ class ConversationResolver:
     def build_envelope(
         self,
         *,
-        event: DispatchEvent,
+        event: DispatchEvent | MatrixMediaEvent,
         facts: IngressFacts,
         target: MessageTarget,
         mentioned_agents: Sequence[MatrixID] = (),
