@@ -53,9 +53,18 @@ def test_route_wire_round_trip_matches_the_existing_json() -> None:
         '"entities":["@first:example.org","@second:example.org"]},"io.mindroom.voice_transcripts":{"$voice":"Bonjour"},'
         '"body":"Réponds à ceci","io.mindroom.route_prompt_structured":true,"io.mindroom.route_revision":[42,"$edit"]}'
     )
-    parsed = parse_route_payload(json.loads(encoded))
-    assert parsed == ParsedRoute(["$voice", "$text"], [_ENTITY, _OTHER], "$root", _ENTITY, False, "Réponds à ceci")
-    message = _route_as_message(parsed_route(json.loads(encoded), sender=_OTHER))
+    decoded = json.loads(encoded)
+    parsed = parse_route_payload(decoded)
+    assert parsed == ParsedRoute(
+        ["$voice", "$text"],
+        [_ENTITY, _OTHER],
+        "$root",
+        _ENTITY,
+        False,
+        "Réponds à ceci",
+        decoded,
+    )
+    message = _route_as_message(parsed_route(decoded, sender=_OTHER))
     assert message.source[constants.ROUTE_EVENT_TYPE] == ["$voice", "$text"]
     assert message.source[constants.ROUTE_TEAM_OWNER_KEY] == _ENTITY
     assert message.source[constants.ROUTE_HAS_MEDIA_KEY] is False

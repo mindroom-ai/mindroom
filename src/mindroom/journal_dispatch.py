@@ -535,9 +535,8 @@ def _as_message(event: nio.UnknownEvent, content: dict[str, Any]) -> nio.RoomMes
 
 def _route_as_message(event: nio.UnknownEvent) -> nio.RoomMessageFormatted:
     """Validate one route and return it as the mention its responder answers, in reply to the last event it names."""
-    content = event.source.get("content") if event.type == ROUTE_EVENT_TYPE else None
-    route: ParsedRoute = parse_route_payload(content)
-    assert isinstance(content, dict)
+    route: ParsedRoute = parse_route_payload(event.source.get("content") if event.type == ROUTE_EVENT_TYPE else None)
+    content = route.content
     message = _as_message(
         event,
         build_message_content(

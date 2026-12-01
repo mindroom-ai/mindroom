@@ -65,6 +65,7 @@ class ParsedRoute:
     team_owner: str | None
     has_media: bool | None
     body: str
+    content: Mapping[str, Any]
 
 
 def build_route_content(
@@ -140,4 +141,5 @@ def parse_route_payload(content: object) -> ParsedRoute:
         team_owner=entity if is_team else None,
         has_media=has_media if isinstance(has_media, bool) else None,
         body=body if isinstance(body, str) else "",
+        content=content,
     )

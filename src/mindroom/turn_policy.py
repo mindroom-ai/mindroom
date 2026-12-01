@@ -563,7 +563,9 @@ class TurnPolicy:
             aimed_at = [candidate for candidate in candidates if candidate in in_thread]
             is_untargeted = len(aimed_at) != 1
             if is_untargeted:
-                aimed_at = candidates if self._routing_admits(requester_user_id, room.room_id) else []
+                aimed_at = (
+                    candidates if self._routing_admits(requester_user_id, room.room_id, observed_room=room) else []
+                )
         owner = self._select_response_owner(aimed_at)
         journal = self.deps.runtime.orchestrator.event_journal_store()
         if owner is None:
@@ -573,7 +575,11 @@ class TurnPolicy:
             saved = await journal.claim_room_event(room.room_id, source_event_id, "command", claim)
         if saved.removesuffix(_UNTARGETED) != me.full_id or me not in (owner, *candidates):
             return False
-        return not saved.endswith(_UNTARGETED) or self._routing_admits(requester_user_id, room.room_id)
+        return not saved.endswith(_UNTARGETED) or self._routing_admits(
+            requester_user_id,
+            room.room_id,
+            observed_room=room,
+        )
 
     def is_room_steward(self, room_id: str) -> bool:
         """Return whether this bot is the room's steward, the one bot that routes there."""

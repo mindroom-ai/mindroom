@@ -169,7 +169,12 @@ from mindroom.voice import handler as voice_handler
 from mindroom.voice.ingress import VoiceIngress, VoiceIngressDeps
 from mindroom.voice.readiness import VoiceReadiness
 from mindroom.voice.visible_voice_echo import VisibleVoiceEchoLifecycle
-from tests.access_schema_support import refresh_memberships, with_responder_access
+from tests.access_schema_support import (
+    joined_members_response,
+    member_event,
+    refresh_memberships,
+    with_responder_access,
+)
 from tests.ai_policy_helpers import forbid_outbound_network as forbid_outbound_network  # noqa: PLC0414 - pytest fixture
 from tests.authorization_helpers import (
     make_test_turn_policy_deps,
@@ -5141,6 +5146,63 @@ async def test_first_message_after_joining_waits_for_the_router_to_apply_the_joi
 
     assert await asyncio.wait_for(precheck, timeout=5) is joined
     assert await harness.turn_store.is_handled(room.room_id, event.event_id) is not joined
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("joined", [True, False], ids=["join-published", "proven-denial"])
+async def test_first_untargeted_command_waits_for_the_router_to_apply_the_join(
+    config: Config,
+    tmp_path: Path,
+    *,
+    joined: bool,
+) -> None:
+    """An agent may answer the sender, but cannot settle an untargeted command until routing access resolves."""
+    with_responder_access(config, "general", users=[_SENDER])
+    with_responder_access(config, ROUTER_AGENT_NAME, current_room_members=True)
+    harness = _build_harness(config, tmp_path)
+    room = _room_with_members(config, "general", ROUTER_AGENT_NAME)
+    room.members_synced = True  # This agent's sync already shows the join.
+    event = _text_event("!help", event_id="$first-command")
+    memberships = harness.runtime.agent_reply_memberships
+    observer_id = _entity_user_id(config, ROUTER_AGENT_NAME)
+    observer = make_matrix_client_mock(user_id=observer_id)
+    observer.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[room.room_id])
+    observer.joined_members.return_value = joined_members_response(room.room_id, observer_id, room.own_user_id)
+    await refresh_memberships(memberships, config, runtime_paths_for(config), observer)
+
+    dispatcher = _obligation_runner(
+        harness,
+        tracking_path=tmp_path / "dispatch-tracking",
+        matrix_user_id=room.own_user_id,
+        entity_name="general",
+        room=room,
+    )
+    journal = harness.runtime.orchestrator.event_journal_store()
+    await admit_dispatch_event(dispatcher, room, event, EventKind.MESSAGE, EventClass.ACTIONABLE)
+    executor = harness.dispatcher.deps.command_executor
+    with patch.object(executor, "execute", wraps=executor.execute) as execute:
+        assert await dispatcher.drain_once() == 1
+        assert await dispatcher.store.is_pending(event.event_id)
+        assert await journal.room_event_owner(room.room_id, event.event_id, "command") is None
+        execute.assert_not_awaited()
+
+        if joined:
+            assert memberships.apply_member_event(
+                config,
+                room.room_id,
+                member_event(_SENDER, "join"),
+                control_user_id=observer_id,
+            )
+        else:
+            room.remove_member(_SENDER)  # The agent no longer sees a join the observer needs to catch up to.
+        await _settle_dispatcher(harness, dispatcher)
+        assert await dispatcher.drain_once() == 0
+
+    assert not await dispatcher.store.is_pending(event.event_id)
+    expected_owner = f"{room.own_user_id} untargeted" if joined else None
+    assert await journal.room_event_owner(room.room_id, event.event_id, "command") == expected_owner
+    assert execute.await_count == len(harness.gateway.sent) == int(joined)
 
 
 @pytest.mark.asyncio

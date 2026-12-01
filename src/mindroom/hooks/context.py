@@ -279,6 +279,7 @@ def _as_room_bot[T](
         if bot is None:
             return refused
         try:
+            # Replacement-only: draining replies can finish steward state ops at shutdown, unlike new external sends.
             async with bot.admission_fence():
                 return refused if bot.client is None else await capability(bot, bot.client)(room_id, *args, **options)
         except (ResponseAdmissionRefusedError, nio.LocalProtocolError):
