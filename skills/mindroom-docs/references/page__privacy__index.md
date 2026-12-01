@@ -63,12 +63,13 @@ The gateway runs open-source [Sygnal](https://github.com/element-hq/sygnal) `v0.
 
 What the homeserver sends to the gateway depends on the push format:
 
-- **`event_id_only`**: The app requests this format for homeservers behind Cloudflare Access.
+- **`event_id_only`**: The iOS app requests this format when registering push after discovering the homeserver's Cloudflare Access advert.
   The homeserver sends the event ID, room ID, unread count, and device push token, along with the app's opaque routing tag (`mindroom_account`) for the account on that device.
   It omits message content, sender display names, and room names.
 - **`full` (default)**: The homeserver sends room and event IDs and available sender and room metadata, such as the sender user ID and display name and the room name or alias.
-  For end-to-end encrypted rooms, it sends the encrypted event payload, not the message plaintext, and includes a cleartext ring hint for incoming calls.
-  For unencrypted rooms, it sends the message event body so the gateway can format and truncate a notification preview before forwarding it.
+  For encrypted events such as `m.room.encrypted` messages, it sends the encrypted event payload, never the message plaintext, and includes a cleartext ring hint for incoming calls.
+  For unencrypted messages, it sends the message event body so the gateway can format and truncate a notification preview before forwarding it.
+  Unencrypted events can still occur in an encrypted room: for example, the gateway can receive a `reason` note from an invitation (`m.room.member`) as unencrypted event content.
 
 The gateway uses no database and keeps temporary HTTP request buffers in RAM-backed storage (`/tmp` on `tmpfs`), not on disk.
 It sends the device push token and a delivery payload to Apple Push Notification service (APNs) for iOS or Google Firebase Cloud Messaging (FCM) for Android.

@@ -1148,9 +1148,10 @@ Set up the homeserver (examples use `chat.example.com`):
    If `/_matrix` also passes through this nginx, the check refuses Matrix requests that encode `/` in a path parameter, such as some state keys, so send `/_matrix` to the homeserver without this nginx where you can.
 5. Run a homeserver that allows the `cf-access-token` header in CORS, such as the MindRoom fork of Tuwunel (`v1.9.4-mindroom.18` or later).
 
-Before moving an existing homeserver behind Access, delete its pushers for the app (app ID `chat.mindroom.app`) that point at the public push gateway, for example with Tuwunel's `!admin query pusher get-pushers <user>` and `!admin query pusher remove-pusher <user> <pushkey>`.
-Those pushers use the `full` format, which sends message content for unencrypted rooms.
-An account signed in before the move cannot remove them, because its sign-out cannot pass Access.
+Before moving an existing homeserver behind Access, delete its pushers for the iOS app (app ID `chat.mindroom.app`) that point at the public push gateway, for example with Tuwunel's `!admin query pusher get-pushers <user>` and `!admin query pusher remove-pusher <user> <pushkey>`.
+If any accounts on that homeserver also signed in on Android, remove their Android pushers (app ID `com.mindroom_ai.app`) for the public gateway as well.
+Those pushers use the `full` format, which can send unencrypted event content.
+An account signed in on iOS before the move cannot remove its pushers after the move, because its sign-out cannot pass Access.
 Such accounts need to sign out and in again.
 To take a homeserver off Access later, keep answering the advert path with a 404 and `Access-Control-Allow-Origin: *`, and have iOS accounts sign out and in again; until then the app keeps waiting for an Access sign-in that can no longer finish.
 
@@ -30581,12 +30582,13 @@ The gateway runs open-source [Sygnal](https://github.com/element-hq/sygnal) `v0.
 
 What the homeserver sends to the gateway depends on the push format:
 
-- **`event_id_only`**: The app requests this format for homeservers behind Cloudflare Access.
+- **`event_id_only`**: The iOS app requests this format when registering push after discovering the homeserver's Cloudflare Access advert.
   The homeserver sends the event ID, room ID, unread count, and device push token, along with the app's opaque routing tag (`mindroom_account`) for the account on that device.
   It omits message content, sender display names, and room names.
 - **`full` (default)**: The homeserver sends room and event IDs and available sender and room metadata, such as the sender user ID and display name and the room name or alias.
-  For end-to-end encrypted rooms, it sends the encrypted event payload, not the message plaintext, and includes a cleartext ring hint for incoming calls.
-  For unencrypted rooms, it sends the message event body so the gateway can format and truncate a notification preview before forwarding it.
+  For encrypted events such as `m.room.encrypted` messages, it sends the encrypted event payload, never the message plaintext, and includes a cleartext ring hint for incoming calls.
+  For unencrypted messages, it sends the message event body so the gateway can format and truncate a notification preview before forwarding it.
+  Unencrypted events can still occur in an encrypted room: for example, the gateway can receive a `reason` note from an invitation (`m.room.member`) as unencrypted event content.
 
 The gateway uses no database and keeps temporary HTTP request buffers in RAM-backed storage (`/tmp` on `tmpfs`), not on disk.
 It sends the device push token and a delivery payload to Apple Push Notification service (APNs) for iOS or Google Firebase Cloud Messaging (FCM) for Android.
