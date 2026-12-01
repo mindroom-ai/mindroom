@@ -69,7 +69,7 @@ class PythonSandboxTools(Toolkit):
                 "Python Sandbox",
                 effective_timeout,
                 self.max_memory_bytes,
-                timeout_grace=6.0,
+                wall_timeout=effective_timeout + 6.0,
                 os_policy={
                     "datetime": "system",
                     "timezone": "utc",

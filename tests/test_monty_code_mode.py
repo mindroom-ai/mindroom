@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from functools import wraps
 from typing import TYPE_CHECKING, Annotated
@@ -11,7 +12,7 @@ from unittest.mock import AsyncMock
 
 import nio
 import pytest
-from pydantic import AliasChoices, Field
+from pydantic import AliasChoices, Field, ValidationError
 from structlog.testing import capture_logs
 
 from mindroom import monty_runtime
@@ -103,6 +104,15 @@ def test_registration() -> None:
     assert not metadata.executes_code
     assert metadata.function_names == ("code_mode",)
     assert "code_mode" not in Config().defaults.tools
+
+
+@pytest.mark.asyncio
+async def test_timeout_is_not_a_code_mode_argument() -> None:
+    """The provider schema and runtime validation accept only the script source."""
+    (function,) = adapt_toolkit(code_mode.CodeModeTools(), key="code_mode").functions
+    assert set(function.parameters["properties"]) == {"code"}
+    with pytest.raises(ValidationError, match="timeout"):
+        await function.entrypoint(code="1", timeout=30)
 
 
 @pytest.fixture
@@ -202,8 +212,8 @@ async def _run(
     return events, record
 
 
-def _script(code: str, *, timeout: float | None = None) -> ScriptedModel:
-    return ScriptedModel([calls(tool_call("code_mode", "script", code=code, timeout=timeout)), answer("done")])
+def _script(code: str) -> ScriptedModel:
+    return ScriptedModel([calls(tool_call("code_mode", "script", code=code)), answer("done")])
 
 
 def _result(record: RunRecord, index: int = 0, *, error: bool = False) -> str:
@@ -219,10 +229,9 @@ async def _script_result(
     authority: DetachedRequesterContext | ToolRuntimeContext,
     *other: AdaptedToolkit,
     hooks: LoopHooks = NO_HOOKS,
-    script_timeout: float | None = None,
     error: bool = False,
 ) -> str:
-    _, record = await _run(_script(code, timeout=script_timeout), authority, *other, hooks=hooks)
+    _, record = await _run(_script(code), authority, *other, hooks=hooks)
     return _result(record, error=error)
 
 
@@ -514,7 +523,7 @@ for qualified in {keys!r}:
 
 @pytest.mark.asyncio
 async def test_workflow_peer_tools_are_excluded_from_the_guest_catalog(authority: DetachedRequesterContext) -> None:
-    """Tools that can yield a workflow slot are native-only, outside the guest timeout."""
+    """Tools that can yield a workflow slot are native-only."""
     peers = WorkflowPeerTools(run_id="workflow", node_key="node")
     adapted = adapt_toolkit(peers, key=peers.name)
     assert {"read_peer_messages", "ask_user"} <= {function.name for function in adapted.functions}
@@ -532,7 +541,7 @@ assert [entry['toolkit'] for entry in list_tools()] == ['data', 'data']
 
 @pytest.mark.asyncio
 async def test_secret_requests_are_excluded_from_the_guest_catalog(authority: DetachedRequesterContext) -> None:
-    """A guest timeout must not cancel a job's human wait."""
+    """Tools that wait for human input are native-only."""
     secret_tools = []
     for toolkit_name, request_name in (
         ("egress_credentials", "request_secret"),
@@ -652,7 +661,6 @@ print(rows[3]['error'])
 """,
         authority,
         adapt_toolkit(Toolkit(name="data", tools=[fetch, opaque]), key="data"),
-        script_timeout=5,
     )
     assert entered == [2, 1]
     assert "Result: (2, False, False, False)" in result
@@ -1253,9 +1261,14 @@ async def test_long_exception_message_keeps_traceback_location(authority: Detach
 
 
 @pytest.mark.asyncio
-async def test_cpu_deadline_stays_a_one_line_error(authority: DetachedRequesterContext) -> None:
-    """A real deadline is reported without a guest traceback."""
-    result = await _script_result("while True:\n    pass", authority, script_timeout=0.5, error=True)
+async def test_cpu_deadline_stays_a_one_line_error(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A real compute deadline is reported without a guest traceback."""
+    monkeypatch.setattr(code_mode, "_COMPUTE_TIMEOUT_SECONDS", 0.5)
+    async with asyncio.timeout(5):
+        result = await _script_result("while True:\n    pass", authority, error=True)
     assert result.partition("\n\n")[0] == "TimeoutError: Code Mode reached its time limit."
 
 
@@ -1332,29 +1345,92 @@ async def test_guest_host_failures_log_only_safe_breadcrumbs(
 
 
 @pytest.mark.asyncio
-async def test_timeout_cancels_running_tool_and_keeps_partial_output(authority: DetachedRequesterContext) -> None:
-    """Timeout includes asynchronous host work and joins it, retaining prints emitted before suspension."""
-    cancelled = asyncio.Event()
+async def test_guest_tool_wait_does_not_spend_compute_budget(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A real script resumes after a host call longer than its Python compute budget."""
+    monkeypatch.setattr(code_mode, "_COMPUTE_TIMEOUT_SECONDS", 0.3)
+
+    async def wait() -> int:
+        await asyncio.sleep(0.6)
+        return 41
+
+    async with asyncio.timeout(5):
+        result = await _script_result(
+            "tool('data.wait') + 1",
+            authority,
+            adapt_toolkit(Toolkit(name="data", tools=[wait]), key="data"),
+        )
+    assert "Result: 42" in result
+    assert "1 attempted" in result
+
+
+@pytest.mark.asyncio
+async def test_saturated_sandbox_slots_report_busy_without_tool_failure(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Admission contention is not a guest deadline or an unhealthy worker."""
+    monkeypatch.setattr(code_mode, "_COMPUTE_TIMEOUT_SECONDS", 0.3)
+    monkeypatch.setattr(monty_runtime, "_MAX_PARALLEL_RUNS", 1)
+    async with monty_runtime._sandbox_slots(), asyncio.timeout(5):
+        _, record = await _run(_script("1"), authority)
+    assert _result(record, error=True).splitlines()[0] == "Code Mode is busy; try again shortly."
+    assert record.failing_tools == {}
+
+
+@pytest.mark.asyncio
+async def test_worker_checkout_timeout_counts_as_tool_failure(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker that fails to start on time gets blamed and releases the slot."""
+    monty = pytest.importorskip("pydantic_monty")
+    monkeypatch.setattr(code_mode, "_COMPUTE_TIMEOUT_SECONDS", 0.3)
+    monkeypatch.setattr(monty_runtime, "_MAX_PARALLEL_RUNS", 1)
+    slots = monty_runtime._sandbox_slots()
+
+    @asynccontextmanager
+    async def stalled_checkout(*_args: object, **_kwargs: object) -> AsyncIterator[None]:
+        await asyncio.Event().wait()
+        yield
+
+    monkeypatch.setattr(monty.AsyncMonty, "checkout", stalled_checkout)
+    async with asyncio.timeout(5):
+        _, record = await _run(_script("1"), authority)
+    assert _result(record, error=True).splitlines()[0] == "Code Mode could not run its Monty worker."
+    assert record.failing_tools["code_mode"].failures == 1
+    assert not slots.locked()
+
+
+@pytest.mark.asyncio
+async def test_parent_cancellation_during_guest_tool_wait_releases_slot(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancellation joins the guest tool and propagates out after closing the sandbox."""
+    monkeypatch.setattr(monty_runtime, "_MAX_PARALLEL_RUNS", 1)
+    slots = monty_runtime._sandbox_slots()
+    started, finished = asyncio.Event(), asyncio.Event()
 
     async def wait() -> None:
         try:
+            started.set()
             await asyncio.Event().wait()
         finally:
-            cancelled.set()
+            finished.set()
 
-    result = await _script_result(
-        "print('waiting')\ntool('data.wait')",
-        authority,
-        adapt_toolkit(Toolkit(name="data", tools=[wait]), key="data"),
-        script_timeout=3,
-        error=True,
-    )
-    assert result.splitlines()[0] == "TimeoutError: Code Mode reached its time limit."
-    assert "Traceback" not in result
-    assert "waiting" in result
-    assert "data.wait" in result
-    assert "1 attempted" in result
-    assert cancelled.is_set()
+    guest = adapt_toolkit(Toolkit(name="data", tools=[wait]), key="data")
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        task = group.create_task(_script_result("tool('data.wait')", authority, guest))
+        await started.wait()
+        assert slots.locked()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert finished.is_set()
+    assert not slots.locked()
 
 
 @pytest.mark.asyncio
