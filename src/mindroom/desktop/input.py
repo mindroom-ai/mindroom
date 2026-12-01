@@ -1,5 +1,12 @@
 """Shared finite policy for application-local input: the apps it may never target, keys, and scroll directions."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
 # MindRoom's own windows grant shell auto-approval, control leases, and app access, so agent input must never reach them.
 MINDROOM_APP_IDS = frozenset(
     {
@@ -28,13 +35,29 @@ DESKTOP_SAFE_KEYS = frozenset(
         "pageup",
         "return",
         "right",
+        "space",
         "tab",
         "up",
     },
 )
 DESKTOP_SCROLL_DIRECTIONS = frozenset({"up", "down", "left", "right"})
-_SELECTION_KEYS = frozenset({"left", "right", "up", "down", "home", "end", "pageup", "pagedown", "tab"})
-_EDIT_KEYS = frozenset({"a", "c", "x", "v", "z", "f"})
+CLICK_MODIFIERS = frozenset({"cmd", "shift", "alt", "ctrl"})
+PASTE_FORMATS = frozenset({"text", "md", "html"})
+_SELECTION_KEYS = frozenset(
+    {"left", "right", "up", "down", "home", "end", "pageup", "pagedown", "tab", "enter", "return"},
+)
+_EDIT_KEYS = frozenset({"a", "c", "x", "v", "z", "f", "s", "l", "k", "enter", "return"})
+_SHIFT_COMMAND_KEYS = frozenset({"z", "f"})
+_CHORD_MODIFIER_ALIASES = {"cmd": "command"}
+_CLICK_MODIFIER_ALIASES = {
+    "cmd": "cmd",
+    "command": "cmd",
+    "shift": "shift",
+    "alt": "alt",
+    "option": "alt",
+    "ctrl": "ctrl",
+    "control": "ctrl",
+}
 
 
 def normalize_key_chord(keys: list[str]) -> tuple[str, ...]:
@@ -42,19 +65,50 @@ def normalize_key_chord(keys: list[str]) -> tuple[str, ...]:
     if not keys or any(not isinstance(key, str) for key in keys):
         msg = "Keyboard chord is not allowed."
         raise ValueError(msg)
-    normalized = tuple(key.strip().lower() for key in keys)
-    if len(normalized) == 1 and normalized[0] in DESKTOP_SAFE_KEYS:
-        return normalized
-    modifiers, key = normalized[:-1], normalized[-1]
+    raw = tuple(key.strip().lower() for key in keys)
+    if len(raw) == 1:
+        if raw[0] in DESKTOP_SAFE_KEYS:
+            return raw
+        msg = "Keyboard chord is not allowed; use approved app-local editing or navigation keys."
+        raise ValueError(msg)
+    modifiers = tuple(_CHORD_MODIFIER_ALIASES.get(modifier, modifier) for modifier in raw[:-1])
+    key = raw[-1]
     if len(modifiers) == len(set(modifiers)):
         if modifiers == ("shift",) and key in _SELECTION_KEYS:
-            return normalized
+            return (*modifiers, key)
         if modifiers in {("command",), ("ctrl",)} and key in _EDIT_KEYS:
-            return normalized
-        if key == "z" and set(modifiers) in ({"command", "shift"}, {"ctrl", "shift"}):
+            return (*modifiers, key)
+        if key in _SHIFT_COMMAND_KEYS and set(modifiers) in ({"command", "shift"}, {"ctrl", "shift"}):
             return ("command" if "command" in modifiers else "ctrl", "shift", key)
     msg = "Keyboard chord is not allowed; use approved app-local editing or navigation keys."
     raise ValueError(msg)
 
 
-__all__ = ["DESKTOP_SAFE_KEYS", "DESKTOP_SCROLL_DIRECTIONS", "MINDROOM_APP_IDS", "normalize_key_chord"]
+def normalize_click_modifiers(modifiers: Sequence[str] | None) -> tuple[str, ...]:
+    """Normalize optional click modifier names to canonical ``cmd``/``shift``/``alt``/``ctrl`` tokens."""
+    if not modifiers:
+        return ()
+    if isinstance(modifiers, (str, bytes)) or any(not isinstance(item, str) for item in modifiers):
+        msg = "Click modifiers must be a list of cmd, shift, alt, or ctrl."
+        raise ValueError(msg)
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in modifiers:
+        canonical = _CLICK_MODIFIER_ALIASES.get(raw.strip().lower())
+        if canonical is None or canonical in seen:
+            msg = f"Unsupported or duplicate click modifier: {raw!r}."
+            raise ValueError(msg)
+        seen.add(canonical)
+        result.append(canonical)
+    return tuple(result)
+
+
+__all__ = [
+    "CLICK_MODIFIERS",
+    "DESKTOP_SAFE_KEYS",
+    "DESKTOP_SCROLL_DIRECTIONS",
+    "MINDROOM_APP_IDS",
+    "PASTE_FORMATS",
+    "normalize_click_modifiers",
+    "normalize_key_chord",
+]

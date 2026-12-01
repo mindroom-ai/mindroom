@@ -21,6 +21,7 @@ from mindroom.config.models import BackgroundToolJobsConfig
 from mindroom.custom_tools.job import JobTools
 from mindroom.delegation.background import ACKNOWLEDGED_BY, _job_acknowledgers, carried_job_receipts
 from mindroom.delegation.cost import receipts_metadata
+from mindroom.event_journal import ToolJobStore
 from mindroom.event_journal import tool_jobs as event_journal_tool_jobs
 from mindroom.event_journal.schema import SQLITE_DIALECT, schema_statements
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
@@ -61,7 +62,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
-    from mindroom.event_journal import ToolJobStore
+    from mindroom.event_journal import EventJournalStore
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -2921,6 +2922,7 @@ async def test_cold_jobs_list_team_visibility_and_carried_receipts_parity(
     async with _open_runtime(tmp_path) as runtime:
         await _finish_and_ack(runtime, cold_tool_id, owner=owner)
         await _finish_and_ack(runtime, cold_team_id, owner=team_member)
+        await _finish_and_ack(runtime, "other-session", owner=replace(team_member, session_id="other-session"))
         await _finish_and_ack(
             runtime,
             cold_deleg_id,
@@ -2948,8 +2950,12 @@ async def test_cold_jobs_list_team_visibility_and_carried_receipts_parity(
             operation=_completed,
         )
 
-    for jid in (cold_tool_id, hot_unconsumed_id, cold_deleg_id):
-        await rewrite_saved_job(tmp_path, jid, updated_at="2026-11-27T12:00:00+00:00")
+    for jid, timestamp in (
+        (cold_tool_id, "2026-11-27T12:00:00+00:00"),
+        (hot_unconsumed_id, "2026-11-27T07:00:00-05:00"),
+        (cold_deleg_id, "2026-11-27T12:00:00.000000Z"),
+    ):
+        await rewrite_saved_job(tmp_path, jid, updated_at=timestamp)
 
     async with _open_runtime(tmp_path, recover=True) as restored:
         assert set(restored._entries) == {hot_unconsumed_id, workflow_node_id}
@@ -2989,6 +2995,194 @@ async def test_cold_jobs_list_team_visibility_and_carried_receipts_parity(
             patch.setattr(store_cls, "load_by_delegation_ids", promote_mid_await)
             assert [j.job_id for j in await restored.delegation_jobs(("cold-deleg-1",))] == [cold_deleg_id]
         assert cold_deleg_id in restored._entries
+
+
+@pytest.mark.asyncio
+async def test_listing_pages_past_hidden_cold_rows_without_holding_runtime_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An entirely hidden page advances by its raw last row; an in-flight read does not block runtime work."""
+    owner = job_owner()
+    reading, resume = asyncio.Event(), asyncio.Event()
+    async with _open_runtime(tmp_path) as runtime:
+        shadow = runtime_module.BackgroundJob(
+            "a-shadow",
+            runtime._canonical_owner(owner),
+            "tool",
+            0,
+            status="completed",
+            consumed=True,
+            updated_at="2026-11-27T12:00:00+00:00",
+        )
+        await runtime._store.accept(shadow.job_id, json.dumps(asdict(shadow)))
+        waited = await runtime.wait(shadow.job_id, owner=owner, depth=0)
+        assert waited.claim is not None
+        runtime.hold_inline(shadow.job_id, waited.claim)
+        for n in range(19):
+            hidden = asdict(replace(shadow, job_id=f"b-hidden-{n:02}", depth=1))
+            if n == 18:
+                del hidden["tool_name"]
+            await runtime._store.accept(hidden["job_id"], json.dumps(hidden))
+        for n in range(22):
+            job = replace(shadow, job_id=f"c-visible-{n:02}")
+            await runtime._store.accept(job.job_id, json.dumps(asdict(job)))
+
+        load = AsyncMock(wraps=runtime._store.load_listable)
+
+        async def gated_load(_store: ToolJobStore, **kwargs: str | int | None) -> object:
+            if not reading.is_set():
+                reading.set()
+                await resume.wait()
+            return await load(**kwargs)
+
+        monkeypatch.setattr(ToolJobStore, "load_listable", gated_load)
+        listing = asyncio.create_task(runtime.list_jobs(owner=owner, depth=0, limit=2, offset=1))
+        try:
+            await asyncio.wait_for(reading.wait(), JOB_TEST_TIMEOUT)
+            assert not runtime._lock.locked()
+            await start_job(
+                runtime,
+                "added-during-list",
+                tool_name="tool",
+                depth=0,
+                adapter={},
+                owner=owner,
+                operation=_completed,
+            )
+        finally:
+            resume.set()
+            result = await listing
+
+        assert [job.job_id for job in result] == ["c-visible-01", "c-visible-02"]
+        assert load.await_count == 2
+        assert load.await_args_list[1].kwargs["after_job_id"] == "b-hidden-18"
+
+
+@pytest.mark.asyncio
+async def test_listing_stops_at_hot_terminal_cutoff(
+    journal_store: EventJournalStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Retained acknowledged jobs also match the DB query, but must not cause a full scan."""
+    owner = job_owner()
+    store = journal_store.tool_jobs("runtime")
+    await store.take_ownership()
+    runtime = ToolJobRuntime(store, grant=lambda _: "allowed", authorize_execution=lambda *_: None, cancel=AsyncMock())
+    template = runtime_module.BackgroundJob(
+        "hot-017-tied",
+        runtime._canonical_owner(owner),
+        "tool",
+        0,
+        status="completed",
+        consumed=True,
+        updated_at="2026-11-27T12:00:00+00:00",
+    )
+    hot_ids = [f"hot-{n:03}" for n in range(200)]
+    for job_id in hot_ids:
+        await store.accept(job_id, json.dumps(asdict(replace(template, job_id=job_id))))
+        waited = await runtime.wait(job_id, owner=owner, depth=0)
+        await runtime.release_wait(job_id, waited.claim)
+    newer = replace(template, job_id="cold-newer", updated_at="2026-11-27T12:00:01+00:00")
+    for job in (template, newer, replace(newer, job_id="cold-hidden", depth=1)):
+        await store.accept(job.job_id, json.dumps(asdict(job)))
+
+    assert {job.job_id for job in runtime.retained_jobs()} == set(hot_ids)
+    load = AsyncMock(wraps=store.load_listable)
+    monkeypatch.setattr(ToolJobStore, "load_listable", load)
+
+    page = await runtime.list_jobs(owner=owner, depth=0, limit=20)
+    assert [job.job_id for job in page] == ["cold-newer", *hot_ids[:18], "hot-017-tied"]
+    assert load.await_count <= 2
+
+
+@pytest.mark.asyncio
+async def test_listing_stops_when_hot_and_cold_outcomes_fill_page(
+    journal_store: EventJournalStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mixed full page need not scan the rest of a session for the same requester."""
+    owner = job_owner()
+    store = journal_store.tool_jobs("runtime")
+    await store.take_ownership()
+    runtime = ToolJobRuntime(store, grant=lambda _: "allowed", authorize_execution=lambda *_: None, cancel=AsyncMock())
+    cold = runtime_module.BackgroundJob(
+        "visible-cold",
+        runtime._canonical_owner(owner),
+        "tool",
+        0,
+        status="completed",
+        consumed=True,
+        updated_at="2026-11-27T12:00:00+00:00",
+    )
+    hot_ids = [f"hot-{n:02}" for n in range(19)]
+    for job_id in hot_ids:
+        await store.accept(job_id, json.dumps(asdict(replace(cold, job_id=job_id))))
+        waited = await runtime.wait(job_id, owner=owner, depth=0)
+        await runtime.release_wait(job_id, waited.claim)
+    await store.accept(cold.job_id, json.dumps(asdict(cold)))
+    hidden = replace(cold, owner=replace(cold.owner, requester_id="@other:test"), updated_at="2026-11-27T11:59:59Z")
+    for n in range(200):
+        job = replace(hidden, job_id=f"hidden-{n:03}")
+        await store.accept(job.job_id, json.dumps(asdict(job)))
+
+    assert {job.job_id for job in runtime.retained_jobs()} == set(hot_ids)
+    load = AsyncMock(wraps=store.load_listable)
+    monkeypatch.setattr(ToolJobStore, "load_listable", load)
+
+    page = await runtime.list_jobs(owner=owner, depth=0, limit=20)
+    assert [job.job_id for job in page] == [*hot_ids, cold.job_id]
+    assert load.await_count <= 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_before_shutdown", [False, True])
+async def test_listing_reports_runtime_closed_when_shutdown_overlaps_cold_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    read_before_shutdown: bool,
+) -> None:
+    """An in-flight listing reports closure consistently, whether the journal read lands or not."""
+    reading, resume = asyncio.Event(), asyncio.Event()
+    async with _open_runtime(tmp_path) as runtime:
+        load = AsyncMock(wraps=runtime._store.load_listable)
+
+        async def gated_load(_store: ToolJobStore, **kwargs: str | int | None) -> object:
+            rows = await load(**kwargs) if read_before_shutdown else None
+            reading.set()
+            await resume.wait()
+            return rows if rows is not None else await load(**kwargs)
+
+        monkeypatch.setattr(ToolJobStore, "load_listable", gated_load)
+        listing = asyncio.create_task(runtime.list_jobs(owner=job_owner(), depth=0))
+        try:
+            await asyncio.wait_for(reading.wait(), JOB_TEST_TIMEOUT)
+            await runtime.shutdown()
+        finally:
+            resume.set()
+            with pytest.raises(JobAccessError, match="Tool job runtime is closed"):
+                await listing
+
+
+@pytest.mark.asyncio
+async def test_listing_skips_db_when_active_jobs_fill_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The active-only fast path honors offset, ID ties, and the empty-session guard without reading SQLite."""
+    owner = job_owner()
+    finish = asyncio.Event()
+
+    async def running() -> BackgroundOutcome:
+        await finish.wait()
+        return await _completed()
+
+    async with _open_runtime(tmp_path) as runtime:
+        for jid in ("b", "a"):
+            await start_job(runtime, jid, tool_name="tool", depth=0, adapter={}, owner=owner, operation=running)
+            backdate_job(runtime, jid, datetime(2026, 11, 27, tzinfo=UTC))
+        load = AsyncMock(side_effect=AssertionError("active page must not read SQLite"))
+        monkeypatch.setattr(ToolJobStore, "load_listable", load)
+        assert [job.job_id for job in await runtime.list_jobs(owner=owner, depth=0, limit=1, offset=1)] == ["b"]
+        assert await runtime.list_jobs(owner=replace(owner, session_id=None), depth=0) == []
+        load.assert_not_awaited()
 
 
 @pytest.mark.asyncio

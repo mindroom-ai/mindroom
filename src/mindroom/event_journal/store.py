@@ -384,9 +384,28 @@ class ToolJobStore:
         """Return non-inline saved jobs whose ID starts with *prefix*."""
         return await self._backend.read(partial(tool_jobs.load_by_prefix, prefix=prefix))
 
-    async def load_listable(self, *, recipient: str, room_id: str | None) -> tuple[SavedToolJob, ...]:
-        """Return non-inline saved jobs belonging to *(recipient, room_id)*."""
-        return await self._backend.read(partial(tool_jobs.load_listable, recipient=recipient, room_id=room_id))
+    async def load_listable(
+        self,
+        *,
+        recipient: str,
+        room_id: str | None,
+        session_id: str,
+        limit: int | None = None,
+        after_updated_at_us: int | None = None,
+        after_job_id: str | None = None,
+    ) -> tuple[tool_jobs.ListableToolJob, ...]:
+        """Return cold non-inline jobs for one session in list order, optionally after a page cursor."""
+        return await self._backend.read(
+            partial(
+                tool_jobs.load_listable,
+                recipient=recipient,
+                room_id=room_id,
+                session_id=session_id,
+                limit=limit,
+                after_updated_at_us=after_updated_at_us,
+                after_job_id=after_job_id,
+            ),
+        )
 
     async def load_expirable(self, *, inline_before: datetime, ended_before: datetime) -> tuple[SavedToolJob, ...]:
         """Return terminal saved jobs older than the inline or non-inline retention cutoff."""

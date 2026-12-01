@@ -308,6 +308,32 @@ def _install_polling_client(
     return polls, sleeps
 
 
+@pytest.mark.parametrize("submit_call", [True, False], ids=["tools-call", "calls-wait"])
+def test_wait_by_default_continues_past_thirty_seconds(
+    submit_call: bool,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    call_id = "12345678-1234-4234-8234-123456789abc"
+    argv = ["tools", "call", "a.b", "--call-id", call_id] if submit_call else ["calls", "wait", call_id]
+    initial: dict[str, object] | None = {"status": "queued", "progress_revision": 0} if submit_call else None
+    completed: dict[str, object] = {"status": "completed", "outcome": "ok", "progress_revision": 2}
+    polls, sleeps = _install_polling_client(
+        monkeypatch,
+        [
+            {"status": "running", "progress_revision": 1},
+            {"status": "running", "progress_revision": 2},
+            completed,
+        ],
+        initial=initial,
+        step=25.0,
+    )
+    assert main(argv) == 0
+    assert json.loads(capsys.readouterr().out) == {"call_id": call_id, **completed}
+    assert polls == [(call_id, {"wait": 25.0, "after_progress": rev}) for rev in (0 if submit_call else None, 1, 2)]
+    assert sleeps == []
+
+
 def test_tools_call_long_polls_immediately_without_sleeping(capsys, monkeypatch) -> None:
     polls, sleeps = _install_polling_client(
         monkeypatch,
@@ -383,7 +409,7 @@ def test_calls_wait_repolls_once_on_initial_progress_then_backs_off(capsys, monk
         ],
         step=0.01,
     )
-    assert main(["calls", "wait", call_id, "--timeout", "1"]) == 0
+    assert main(["calls", "wait", call_id]) == 0
     assert json.loads(capsys.readouterr().out)["outcome"] == "ok"
     assert [kwargs["after_progress"] for _, kwargs in polls] == [None, 1, 1]
     assert sleeps == [pytest.approx(0.2)]

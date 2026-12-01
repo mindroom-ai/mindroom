@@ -443,6 +443,12 @@ class TriggersConfig(BaseModel):
         le=1000,
         description="Maximum trigger records one owner may create",
     )
+    callback_ttl_seconds: int = Field(
+        default=86400,
+        ge=60,
+        le=30 * 86400,
+        description="Default lifetime in seconds for single-use agent callbacks",
+    )
     admin_users: list[str] = Field(
         default_factory=list,
         description="Matrix users allowed to manage external triggers for other owners",

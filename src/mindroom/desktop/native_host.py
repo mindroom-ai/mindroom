@@ -8,14 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import os
-import shutil
 import stat
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Protocol, cast
 
+from mindroom.desktop.browser_extension_hub import BrowserExtensionHub
 from mindroom.desktop.command_journal import (
     DesktopCommandJournalError,
     check_controller_binding,
@@ -51,7 +51,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.desktop.bridge import DesktopBridge
     from mindroom.desktop.bridge_session import DesktopBridgeSession, DesktopBridgeSessionDeps
-    from mindroom.desktop.playwright_mcp import BrowserProvider
+    from mindroom.desktop.browser_contract import BrowserProvider
     from mindroom.matrix.device_identity import PinnedMatrixDevice
 
 
@@ -123,6 +123,7 @@ class NativeHostDependencies:
     runtime_factory: _RuntimeFactory | None = None
     login: _LoginHandler | None = None
     pair: _PairHandler | None = None
+    extension_hub: BrowserExtensionHub | None = None
 
 
 class NativeDesktopHost:
@@ -148,7 +149,32 @@ class NativeDesktopHost:
         self._config: NativeDesktopConfig | None = None
         self._config_error: dict[str, object] | None = None
         self._config_error_revision = 0
+        if self._dependencies.extension_hub is not None:
+            self._extension_hub = self._dependencies.extension_hub
+            self._owns_extension_hub = False
+        else:
+            raw_socket = runtime_paths.env_value("MINDROOM_BROWSER_RELAY_SOCKET")
+            self._extension_hub = BrowserExtensionHub(
+                socket_path=Path(raw_socket).expanduser() if raw_socket else None,
+            )
+            self._owns_extension_hub = True
         self._refresh_config()
+
+    @property
+    def extension_hub(self) -> BrowserExtensionHub:
+        """Return the process-lifetime browser extension hub owned by this host."""
+        return self._extension_hub
+
+    async def start_extension_hub(self) -> None:
+        """Start the browser extension Unix socket hub so live status reflects connected browsers immediately."""
+        if self._extension_hub.running:
+            return
+        with suppress(OSError, RuntimeError):
+            await self._extension_hub.start()
+
+    def add_status_change_listener(self, callback: Callable[[], None]) -> Callable[[], None]:
+        """Subscribe to live status changes such as browser extension peer connect/disconnect/pause updates."""
+        return self._extension_hub.add_status_listener(callback)
 
     def _refresh_config(self) -> None:
         """Follow terminal edits while stopped without changing a running bridge's authority."""
@@ -260,26 +286,12 @@ class NativeDesktopHost:
             },
             "permissions": _permission_status(),
             "shell": shell_status_payload,
-            "browser": {
-                "configured": browser_configured,
-                "mode": config.browser.mode if config else "extension",
-                "stable_targeting": bool(config and config.browser.mode in {"profile", "cdp"}),
-                "cdp_url": config.browser.cdp_url if config else None,
-                "profile_dir": str(config.browser.profile_dir) if config and config.browser.profile_dir else None,
-                "allow_private_networks": config.browser.allow_private_networks if config else False,
-                "executable_path": str(config.browser.executable_path)
-                if config and config.browser.executable_path
-                else None,
-                "user_data_dir": str(config.browser.user_data_dir) if config and config.browser.user_data_dir else None,
-                "runtime": "available" if _browser_runtime_available(config) else "missing",
-                "extension": (
-                    "connected"
-                    if runtime_status.get("browser_connected")
-                    else ("disconnected" if browser_configured else "disabled")
-                ),
-                "reconnect_token_configured": bool(self._runtime_paths.env_value("PLAYWRIGHT_MCP_EXTENSION_TOKEN")),
-                "last_error": None,
-            },
+            "browser": _browser_status_payload(
+                config=config,
+                browser_configured=browser_configured,
+                browser_connected=bool(runtime_status.get("browser_connected")),
+                extension_summary=self._extension_hub.status_summary(),
+            ),
             "apps": [
                 {"id": app_id, "name": app_id, "installed": None, "running": None}
                 for app_id in (config.allowed_app_ids if config is not None else ())
@@ -581,7 +593,13 @@ class NativeDesktopHost:
             self._host_lock_fd = _acquire_host_lock(self._runtime_paths.storage_root)
             started = False
             try:
-                runtime = (self._dependencies.runtime_factory or NativeBridgeRuntime)(self._runtime_paths, config)
+                if config.browser.enabled and config.browser.mode == "extension":
+                    await self.start_extension_hub()
+                runtime = (
+                    self._dependencies.runtime_factory(self._runtime_paths, config)
+                    if self._dependencies.runtime_factory is not None
+                    else NativeBridgeRuntime(self._runtime_paths, config, extension_hub=self._extension_hub)
+                )
                 self._helper_state = "starting"
                 self._startup_task = asyncio.create_task(runtime.start())
                 try:
@@ -749,7 +767,7 @@ class NativeDesktopHost:
                 )
             if not _browser_runtime_available(config):
                 recovery = (
-                    "Install Node.js, then reopen Desktop Control."
+                    "Install Playwright (`uv pip install playwright`)."
                     if config.browser.mode == "extension"
                     else "Install Playwright (`uv pip install playwright && uv run playwright install chromium`) "
                     "or configure a Chromium executable path."
@@ -759,14 +777,22 @@ class NativeDesktopHost:
                     "The browser automation runtime is missing.",
                     recovery=recovery,
                 )
+            if config.browser.mode == "extension":
+                await self.start_extension_hub()
             runtime = self._require_runtime()
             try:
                 await runtime.connect_browser()
             except Exception as exc:
+                recovery = (
+                    "Run `mindroom desktop install-browser-extension`, load the MindRoom Browser Control extension "
+                    "in your browser, ensure it is not paused, and retry."
+                    if config.browser.mode == "extension"
+                    else "Check the configured browser mode and endpoint, then retry."
+                )
                 raise NativeProtocolError(
                     "browser_unavailable",
-                    str(exc) or "Browser extension connection failed.",
-                    recovery="Check the extension, selected profile, and reconnect token, then retry.",
+                    str(exc) or "Browser connection failed.",
+                    recovery=recovery,
                     retryable=True,
                 ) from exc
             return {"status": self.status()}
@@ -785,8 +811,12 @@ class NativeDesktopHost:
                     runtime, self._runtime = self._runtime, None
                     await runtime.stop()
             finally:
-                self._release_host_lock()
-                self._helper_state = "stopped"
+                try:
+                    if self._owns_extension_hub:
+                        await self._extension_hub.stop()
+                finally:
+                    self._release_host_lock()
+                    self._helper_state = "stopped"
 
     def _release_host_lock(self) -> None:
         lock_fd, self._host_lock_fd = self._host_lock_fd, None
@@ -815,9 +845,12 @@ class NativeBridgeRuntime:
         runtime_paths: RuntimePaths,
         config: NativeDesktopConfig,
         deps: DesktopBridgeSessionDeps | None = None,
+        *,
+        extension_hub: BrowserExtensionHub | None = None,
     ) -> None:
         self._runtime_paths, self._config = runtime_paths, config
         self._deps = deps
+        self._extension_hub = extension_hub
         self._session: DesktopBridgeSession | None = None
         self._opened_session: dict[str, str] = {}
         self._supervisor: asyncio.Task[None] | None = None
@@ -844,6 +877,7 @@ class NativeBridgeRuntime:
             session,
             runtime_paths=self._runtime_paths,
             http_headers=http_headers,
+            extension_hub=self._extension_hub,
             deps=self._deps,
         )
         self._supervisor = asyncio.create_task(self._supervise(self._session), name="native_desktop_supervisor")
@@ -1172,11 +1206,17 @@ async def serve_native_stream(
         sequence += 1
         await emit({"v": NATIVE_PROTOCOL_VERSION, "type": "status", "sequence": sequence, "status": status})
 
+    status_changed = asyncio.Event()
+    unsubscribe_status = host.add_status_change_listener(status_changed.set)
+
     async def watch_status() -> None:
         while True:
-            await asyncio.sleep(1)
+            with suppress(TimeoutError):
+                await asyncio.wait_for(status_changed.wait(), timeout=1.0)
+            status_changed.clear()
             await emit_status_if_changed()
 
+    await host.start_extension_hub()
     await emit(host.hello())
     await emit_status_if_changed()
     watcher = asyncio.create_task(watch_status(), name="native_desktop_status")
@@ -1246,6 +1286,7 @@ async def serve_native_stream(
             task.cancel()
         await asyncio.gather(*regular_tasks, return_exceptions=True)
         await asyncio.gather(*stop_tasks, return_exceptions=True)
+        unsubscribe_status()
         watcher.cancel()
         await asyncio.gather(watcher, return_exceptions=True)
         await host.shutdown()
@@ -1420,11 +1461,41 @@ def _request_permission(permission: str) -> None:
 
 
 def _browser_runtime_available(config: NativeDesktopConfig | None) -> bool:
-    if config is None or config.browser.mode == "extension":
-        return shutil.which("npx") is not None
-    from mindroom.desktop.local_browser_runtime import local_browser_runtime_available
+    from mindroom.desktop.local_browser_runtime import is_playwright_installed, local_browser_runtime_available
 
+    if config is None:
+        return is_playwright_installed()
     return local_browser_runtime_available(config.browser)
+
+
+def _browser_status_payload(
+    *,
+    config: NativeDesktopConfig | None,
+    browser_configured: bool,
+    browser_connected: bool,
+    extension_summary: dict[str, object],
+) -> dict[str, object]:
+    browser_mode = config.browser.mode if config else "extension"
+    extension_state = (
+        "connected"
+        if browser_configured and browser_connected
+        else ("disconnected" if browser_configured else "disabled")
+    )
+    return {
+        "configured": browser_configured,
+        "mode": browser_mode,
+        "stable_targeting": True,
+        "cdp_url": config.browser.cdp_url if config else None,
+        "profile_dir": str(config.browser.profile_dir) if config and config.browser.profile_dir else None,
+        "allow_private_networks": config.browser.allow_private_networks if config else False,
+        "executable_path": str(config.browser.executable_path) if config and config.browser.executable_path else None,
+        "user_data_dir": str(config.browser.user_data_dir) if config and config.browser.user_data_dir else None,
+        "runtime": "available" if _browser_runtime_available(config) else "missing",
+        "extension": extension_state,
+        "extension_peer": extension_summary,
+        "reconnect_token_configured": False,
+        "last_error": None,
+    }
 
 
 _SET_BROWSER_CONFIG_ALLOWED_KEYS = frozenset(

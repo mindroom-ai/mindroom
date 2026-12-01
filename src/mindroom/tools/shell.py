@@ -99,14 +99,30 @@ _WORKING_METHOD_NOTE = (
     "renames, run tests, and recheck suspicious results (e.g. zero counts)."
 )
 
+_TIMEOUT_GUIDANCE = "Omit `timeout` (null) unless the command may hang; setting it hard-kills the command."
+_MANAGED_RUN_NOTE = (
+    "Waits up to `background_after` (default 120s); if still running, returns a managed job handle (`job_id`). "
+    'The command continues until done, `timeout`, or `job(action="cancel")`.'
+)
+_UNMANAGED_RUN_NOTE = (
+    "Outside a managed shell job, turn-scoped calls wait up to 120s in the foreground. "
+    "If still running with `timeout` omitted or >120s, the command moves to the background with PID/log/wait/stop "
+    "commands and stops at `timeout` (if set) or when the turn ends. "
+    f"For these calls: {_TIMEOUT_GUIDANCE} "
+    "Detach servers meant to outlive the turn with `nohup cmd > out.log 2>&1 &`. "
+    "With neither a turn scope nor an enclosing job, there is no handoff and omitting `timeout` stops the command "
+    "at 120s; set `timeout` above 120s for longer calls in this case. "
+    "Wait in one command (`until <check>; do sleep 10; done`), not in repeated tool calls."
+)
+_SAVE_OUTPUT_NOTE = "`mindroom_output_path` saves full output (up to the byte limit, ignoring `tail`) on completion."
+
 # How a call uses the named workers its agent may run, which `workers.named` owns and removes.
 _NAMED_WORKERS_NOTE = (
     "Named workers: pass `worker` (short name) for an isolated pod (own processes, ports, `/tmp`; same workspace), "
-    "started on first use and reused across calls in this reply (`background_after=0` fans out in parallel; scripts "
-    "can call `mindroom-agent workers run NAME -- COMMAND`). "
-    "Cold pod startup counts toward the foreground `background_after` wait "
-    "(`timeout` applies inside the worker after boot). `[worker: NAME, started]` marks MindRoom-recorded "
-    "startup, not pod restarts. Removed when reply/jobs end or after several idle minutes—save outputs to workspace "
+    "started on first use and reused across calls in this reply. Scripts can call "
+    "`mindroom-agent workers run NAME -- COMMAND`. `timeout` applies inside the worker after boot. "
+    "`[worker: NAME, started]` marks MindRoom-recorded startup, not pod restarts. "
+    "Removed after the turn's work finishes or several idle minutes—save outputs to workspace "
     "and keep long work in the call itself (not detached). Give each worker its own output dir and git worktree; "
     "pre-install shared deps in workspace (caches start empty). `request_network_access` does not apply to named "
     "workers. Pass `sandbox=true` (scratch only) or `mount_dir` (non-hidden workspace subdir; optional "
@@ -437,17 +453,29 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 cwd_note = "CWD is your agent workspace (`$MINDROOM_AGENT_WORKSPACE`)."
             notes = (cwd_note, _WORKING_METHOD_NOTE) if self.base_dir is not None else (_WORKING_METHOD_NOTE,)
             description = function.description or ""
+            managed = f"{_MANAGED_RUN_NOTE} {_TIMEOUT_GUIDANCE}"
+            unmanaged = _UNMANAGED_RUN_NOTE
             if self._local_sandbox_active:
                 description = (
                     f"Run a command using the local sandbox ({self._local_sandbox}; network: {self._local_sandbox_network}). "
-                    "Returns output (or the last `tail` lines if set). Commands stay in the foreground of the tool call, "
-                    "even in a managed job. Set `timeout` for long commands; don't detach them."
+                    "The command stays in the foreground of its call (don't detach)."
+                )
+                unmanaged = (
+                    "Outside a managed shell job, the command stops at `timeout` if set, otherwise at 120s. "
+                    "Set `timeout` above 120s for commands that need longer in that case."
                 )
                 if not job_owns_execution():
                     notes = (
                         *notes,
                         "For unsandboxed host access, request run_unsandboxed_shell_command with a justification.",
                     )
+            if self._named_workers:
+                notes = (*notes, _NAMED_WORKERS_NOTE)
+                managed += " Cold pod startup counts toward `background_after`; set `background_after=0` to fan out."
+            if not read_only:
+                managed += f" {_SAVE_OUTPUT_NOTE} Stopped commands save no file."
+                unavailable = "Stopped" if self._local_sandbox_active else "Stopped or backgrounded"
+                unmanaged += f" {_SAVE_OUTPUT_NOTE} {unavailable} commands save no file."
             hidden = (
                 () if self._named_workers else ("worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only")
             )
@@ -456,9 +484,8 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             }
             return replace(
                 function,
-                description="\n\n".join(
-                    (description, *notes, *((_NAMED_WORKERS_NOTE,) if self._named_workers else ())),
-                ).strip(),
+                description="\n\n".join((description, unmanaged, *notes)).strip(),
+                managed_description="\n\n".join((description, managed, *notes)).strip(),
                 offer_output_path=not read_only,
                 parameters=closed_parameters(self.run_shell_command, {**function.parameters, "properties": properties}),
             )
@@ -637,20 +664,13 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
         ) -> str | ToolOutcome | ToolOutputFileHandled:
             """Run a command via non-login Bash (prepared env; pass ``["bash", "-lc", cmd]`` only if login startup is needed).
 
-            Returns stdout then stderr. Set ``tail`` for just the last lines; failure keeps all retained stderr.
-            Large output is saved to a file with a tail preview. Waits up to 120s in foreground:
-            ``timeout`` <= 120 stops the process group inline and returns output so far; if still running at 120s, calls
-            with ``background_after`` (unset) return a job handle (runs until done, ``timeout``, or cancel), while other
-            calls (including subagents) background with PID/log/wait/stop commands and stop at ``timeout`` or turn end.
-            Set ``timeout`` on commands that may hang; detach servers meant to outlive the turn via
-            ``nohup cmd > out.log 2>&1 &``; poll in one command (``until <check>; do sleep 10; done`` + ``timeout``)
-            instead of repeated ``sleep`` turns. With ``mindroom_output_path``, saves full output (up to byte limit)
-            ignoring ``tail`` (managed top-level jobs save on completion; stopped/in-turn-backgrounded calls save none).
+            Returns stdout then stderr (all retained stderr on failure).
 
             Args:
                 args: Shell command string (preferred; cd, &&, pipes, redirects), or argv list (no shell syntax).
-                tail: Last lines of each stream to return, or null for the default inline limits.
-                timeout: Stop command + process group after N seconds (<= 120 inline; null/> 120 backgrounds at 120s).
+                tail: Omit (null) to let large output auto-spill to writable storage with a preview.
+                    Set only for the last N lines of each stream.
+                timeout: Hard-kill the command and its process group after this many seconds.
                 worker: Named worker (1-32 lowercase letters/digits/hyphens); null uses normal worker.
                 resource_profile: Named worker size (small/standard/large; set on first call; null = default).
                 sandbox: Run named worker in isolated sandbox (scratch only unless mount_dir set; no creds/secrets/CLI grants).
@@ -732,7 +752,8 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             Args:
                 args: Shell command string or argv list.
                 justification: Why this exact command needs host access outside the sandbox.
-                tail: Last lines of each stream to return, or null for the default inline limits.
+                tail: Omit (null) to let large output auto-spill to writable storage with a preview.
+                    Set only for the last N lines of each stream.
                 timeout: Stop after this many seconds, bounded by the foreground limit.
                 workdir: Existing directory for this call.
 

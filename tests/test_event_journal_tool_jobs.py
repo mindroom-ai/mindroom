@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import time
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -21,6 +23,8 @@ from mindroom.event_journal import (
     tool_job_run_id,
 )
 from mindroom.event_journal import tool_jobs as event_journal_tool_jobs
+from mindroom.event_journal.schema import TOOL_JOB_METADATA_COLUMNS
+from mindroom.tool_jobs.runtime import ToolJobRuntime
 from tests.approval_card_helpers import pending_card, terminal_edit
 from tests.journal_helpers import PlanRecorder, sqlite_plan_database
 
@@ -223,23 +227,32 @@ def _legacy_row(job_id: str, **overrides: object) -> tuple[str, str]:
         "consumed": True,
         "returned_inline": False,
         "kind": "tool",
-        "owner": {"agent_name": "code", "room_id": "!hot:test"},
+        "owner": {"agent_name": "code", "room_id": "!hot:test", "session_id": "session"},
         **overrides,
     }
     return job_id, json.dumps(payload)
 
 
+def _create_legacy_tool_jobs_table(tx: Transaction) -> None:
+    tx.execute("DROP TABLE tool_jobs")
+    tx.execute(
+        "CREATE TABLE tool_jobs (job_id TEXT NOT NULL PRIMARY KEY, job_json TEXT NOT NULL, result_payload_json TEXT)",
+    )
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("has_metadata", [False, True], ids=["legacy", "metadata"])
 async def test_legacy_tool_jobs_table_upgrades_and_backfills_metadata(
+    has_metadata: bool,
     journal_database: Callable[[], EventJournalStore],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A pre-metadata tool_jobs table upgrades in bounded batches and backfills metadata on SQLite and PostgreSQL."""
+    """Both previous schemas backfill the session and replace the room-wide listing index on either backend."""
     now = datetime(2026, 11, 27, 12, 0, tzinfo=UTC)
     old_inline = (now - timedelta(days=2)).isoformat()
     old_ended = (now - timedelta(days=31)).isoformat()
     recent = (now - timedelta(hours=1)).isoformat()
-    team_owner = {"agent_name": "member", "transport_agent_name": "team", "room_id": "!team:test"}
+    team_owner = {"agent_name": "member", "transport_agent_name": "team", "room_id": "!team:test", "session_id": "team"}
     wf_owner = {"agent_name": "code", "room_id": "!wf:test"}
     rows_to_seed = (
         _legacy_row("00000001active", status="running", consumed=False, updated_at=recent),
@@ -257,7 +270,7 @@ async def test_legacy_tool_jobs_table_upgrades_and_backfills_metadata(
             kind="delegation",
             updated_at=recent,
             adapter={"child": {"delegation_id": "deleg-cold-1"}},
-            owner={"agent_name": "code", "room_id": None},
+            owner={"agent_name": "code", "room_id": None, "session_id": "detached"},
         ),
         _legacy_row("wf000001main", kind="workflow", updated_at=recent, owner=wf_owner),
         _legacy_row(
@@ -283,23 +296,27 @@ async def test_legacy_tool_jobs_table_upgrades_and_backfills_metadata(
             '{"job_id": "zzzzsurrogate", "status": "completed", "consumed": true, '
             '"owner": {"agent_name": "code", "room_id": "\\ud800"}}',
         ),
+        _legacy_row("zzzzbadsession", owner={"agent_name": "code", "session_id": 1}),
+        _legacy_row("zzzznulsession", owner={"agent_name": "code", "session_id": "bad\x00session"}),
+        _legacy_row("zzzzsurrogatesession", owner={"agent_name": "code", "session_id": "bad\ud800session"}),
     )
+
+    def seed(tx: Transaction) -> None:
+        _create_legacy_tool_jobs_table(tx)
+        if has_metadata:
+            for name, ddl in TOOL_JOB_METADATA_COLUMNS:
+                if name != "session_id":
+                    tx.execute(f"ALTER TABLE tool_jobs ADD COLUMN {name} {ddl}")
+            tx.execute(
+                "CREATE INDEX tool_jobs_list ON tool_jobs (recipient, room_id, updated_at_us DESC, job_id/*bytes*/) "
+                "WHERE cold AND NOT returned_inline",
+            )
+        for row in rows_to_seed:
+            tx.execute("INSERT INTO tool_jobs (job_id, job_json) VALUES (?, ?)", row)
 
     seed_store = journal_database()
     try:
-        await seed_store.backend.write(
-            lambda tx: (
-                tx.execute("DROP TABLE tool_jobs"),
-                tx.execute(
-                    "CREATE TABLE tool_jobs ("
-                    "job_id TEXT NOT NULL PRIMARY KEY, job_json TEXT NOT NULL, result_payload_json TEXT)",
-                ),
-                *[
-                    tx.execute("INSERT INTO tool_jobs (job_id, job_json) VALUES (?, ?)", (job_id, job_json))
-                    for job_id, job_json in rows_to_seed
-                ],
-            ),
-        )
+        await seed_store.backend.write(seed)
     finally:
         await seed_store.close()
 
@@ -323,22 +340,32 @@ async def test_legacy_tool_jobs_table_upgrades_and_backfills_metadata(
             "abcdef01coldfuture",
             "abcdef01coldlist",
         ]
-        assert [row.job_id for row in await jobs.load_listable(recipient="team", room_id="!team:test")] == [
+        assert [
+            row.job_id for row in await jobs.load_listable(recipient="team", room_id="!team:test", session_id="team")
+        ] == [
             "abcdef01coldfuture",
             "abcdef01coldlist",
         ]
-        assert [row.job_id for row in await jobs.load_listable(recipient="code", room_id=None)] == ["abcdef02deleg"]
+        assert [
+            row.job_id for row in await jobs.load_listable(recipient="code", room_id=None, session_id="detached")
+        ] == [
+            "abcdef02deleg",
+        ]
+        if has_metadata:
+            # The old name must be free on both backends after the upgrade.
+            await upgraded.backend.write(lambda tx: tx.execute("CREATE INDEX tool_jobs_list ON tool_jobs (job_id)"))
         assert {
             row.job_id
             for row in await jobs.load_expirable(
                 inline_before=now - timedelta(days=1),
                 ended_before=now - timedelta(days=30),
             )
-        } == {"abcdef01coldinline", "abcdef01coldlist"}
+        } == {"abcdef01coldinline", "abcdef01coldlist", "zzzzbadsession", "zzzznulsession", "zzzzsurrogatesession"}
         assert [row.job_id for row in await jobs.load_by_delegation_ids(("deleg-cold-1", "missing"))] == [
             "abcdef02deleg",
         ]
         assert await jobs.load_by_id("abcdef01coldinline", cold_only=True) is not None
+        assert await jobs.load_by_id("zzzzbadsession", cold_only=True) is not None
         assert await jobs.load_by_id("00000001active", cold_only=True) is None
         assert await jobs.load_by_id("00000001active") is not None
         assert await jobs.load_by_prefix("a\U0010ffff") == ()
@@ -356,6 +383,99 @@ async def test_legacy_tool_jobs_table_upgrades_and_backfills_metadata(
     assert event_journal_tool_jobs._extract_metadata(bad_deleg)[5] is None
 
 
+@pytest.mark.asyncio
+async def test_tool_jobs_reupgrade_backfills_rows_written_after_rollback(
+    journal_database: Callable[[], EventJournalStore],
+) -> None:
+    """A rolled-back writer leaves session metadata NULL even though the column still exists."""
+    rolled_back = journal_database()
+    job_id, job_json = _legacy_row("after-rollback")
+
+    def legacy_write(tx: Transaction) -> None:
+        tx.execute(
+            "CREATE INDEX tool_jobs_list ON tool_jobs (recipient, room_id, updated_at_us DESC, job_id/*bytes*/) "
+            "WHERE cold AND NOT returned_inline",
+        )
+        tx.execute(
+            "INSERT INTO tool_jobs (job_id, job_json, cold, recipient, room_id) VALUES (?, ?, ?, ?, ?)",
+            (job_id, job_json, True, "code", "!hot:test"),
+        )
+
+    await rolled_back.backend.write(legacy_write)
+    await rolled_back.close()
+
+    reupgraded = journal_database()
+    jobs = reupgraded.tool_jobs("reader")
+    rows = await jobs.load_listable(recipient="code", room_id="!hot:test", session_id="session")
+    assert [row.job_id for row in rows] == [job_id]
+    # The old name is free on both backends after re-upgrade.
+    await reupgraded.backend.write(lambda tx: tx.execute("CREATE INDEX tool_jobs_list ON tool_jobs (job_id)"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("job_id", "session_id"),
+    [("zzzzbadsession", 1), ("zzzznulsession", "bad\x00session"), ("zzzzsurrogatesession", "bad\ud800session")],
+    ids=["non-string", "nul", "surrogate"],
+)
+async def test_recover_ignores_cold_legacy_job_with_unindexable_session(
+    job_id: str,
+    session_id: object,
+    journal_database: Callable[[], EventJournalStore],
+) -> None:
+    """An unindexable session ID must not make an already consumed job block startup after upgrade."""
+    row = _legacy_row(
+        job_id,
+        owner={"agent_name": "code", "room_id": "!hot:test", "session_id": session_id},
+        tool_name="search",
+        depth=0,
+    )
+
+    def seed(tx: Transaction) -> None:
+        _create_legacy_tool_jobs_table(tx)
+        tx.execute("INSERT INTO tool_jobs (job_id, job_json) VALUES (?, ?)", row)
+
+    seed_store = journal_database()
+    await seed_store.backend.write(seed)
+    await seed_store.close()
+
+    upgraded = journal_database()
+    jobs = upgraded.tool_jobs("runtime")
+    await jobs.take_ownership()
+    runtime = ToolJobRuntime(jobs, grant=lambda _: "allowed", authorize_execution=lambda *_: None, cancel=AsyncMock())
+    await runtime.recover()
+    assert runtime.retained_jobs() == ()
+    assert await jobs.load_by_id(job_id, cold_only=True) is not None
+    metadata = await upgraded.backend.read(lambda tx: tx.fetchone("SELECT session_id FROM tool_jobs"))
+    assert metadata is not None
+    assert metadata["session_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_listable_keyset_pages_order_by_instant_and_then_id(journal_store: EventJournalStore) -> None:
+    """Keys use exact microseconds and byte-ordered IDs, including across a page boundary at a tie."""
+    jobs = journal_store.tool_jobs("owner")
+    await jobs.take_ownership()
+    owner = {"agent_name": "code", "room_id": "!r:test", "session_id": "here"}
+    for job_id, timestamp in (
+        ("ä", "1970-01-01T01:00:00.000001+01:00"),
+        ("z", "1970-01-01T00:00:00.000001Z"),
+        ("older", "1970-01-01T00:00:00+00:00"),
+    ):
+        await jobs.accept(*_legacy_row(job_id, owner=owner, updated_at=timestamp))
+    await jobs.accept(*_legacy_row("other", owner={**owner, "session_id": "elsewhere"}, updated_at="2026-01-01"))
+
+    load = partial(jobs.load_listable, recipient="code", room_id="!r:test", session_id="here")
+    (first,) = await load(limit=1)
+    assert (first.job_id, first.updated_at_us) == ("z", 1)
+    rest = await load(limit=2, after_updated_at_us=first.updated_at_us, after_job_id=first.job_id)
+    assert [(row.job_id, row.updated_at_us) for row in rest] == [("ä", 1), ("older", 0)]
+    with pytest.raises(ValueError, match="cursor"):
+        await load(after_job_id="z")
+    with pytest.raises(ValueError, match="positive"):
+        await load(limit=0)
+
+
 def test_tool_jobs_cold_queries_use_targeted_indexes_without_stat1(tmp_path: Path) -> None:
     """Every targeted tool_jobs query uses its index on an un-ANALYZEd SQLite journal, and prefix bounds are exact."""
     ej = event_journal_tool_jobs
@@ -366,14 +486,22 @@ def test_tool_jobs_cold_queries_use_targeted_indexes_without_stat1(tmp_path: Pat
         ("load_ended_rooms", ej.load_ended_rooms, "USING INDEX tool_jobs_ended_rooms", 1),
         (
             "list_room",
-            lambda tx: ej.load_listable(tx, recipient="agent", room_id="!r:test"),
-            "USING INDEX tool_jobs_list",
+            lambda tx: ej.load_listable(tx, recipient="agent", room_id="!r:test", session_id="session", limit=20),
+            "USING INDEX tool_jobs_list_session",
             1,
         ),
         (
             "list_null",
-            lambda tx: ej.load_listable(tx, recipient="agent", room_id=None),
-            "USING INDEX tool_jobs_list",
+            lambda tx: ej.load_listable(
+                tx,
+                recipient="agent",
+                room_id=None,
+                session_id="session",
+                limit=20,
+                after_updated_at_us=1,
+                after_job_id="a",
+            ),
+            "USING INDEX tool_jobs_list_session",
             1,
         ),
         (
@@ -400,6 +528,8 @@ def test_tool_jobs_cold_queries_use_targeted_indexes_without_stat1(tmp_path: Pat
             captured = recorder.record(query)
             assert len(captured) == expected_count, (name, captured)
             assert all(expected_index in plan and "USE TEMP B-TREE" not in plan for plan in captured), (name, captured)
+            if name == "list_null":
+                assert "updated_at_us<?" in captured[0]
 
     assert event_journal_tool_jobs._prefix_upper_bound("a\U0010ffff") == "b"
     assert event_journal_tool_jobs._prefix_upper_bound("\U0010ffff") is None

@@ -15,12 +15,12 @@ import typer
 
 from mindroom.cli.config import activate_cli_runtime
 from mindroom.constants import llm_request_log_dir, resolve_session_state_root
-from mindroom.debug_report import DebugReportSources, build_debug_report, collect_ids
 
 if TYPE_CHECKING:
     from typing import NoReturn
 
     from mindroom.constants import RuntimePaths
+    from mindroom.debug_report import DebugReportSources
 
 _BUG_REPORT_TYPE = "io.mindroom.bug_report"
 
@@ -86,6 +86,7 @@ def _llm_request_log_dir(config_source: dict[str, Any], storage_root: Path) -> P
 
 def _resolve_sources(runtime_paths: RuntimePaths) -> DebugReportSources:
     from mindroom.config.matrix import EventJournalConfig  # noqa: PLC0415
+    from mindroom.debug_report import DebugReportSources  # noqa: PLC0415
 
     storage_root = runtime_paths.storage_root
     config_source, journal_error = _read_config_source(runtime_paths)
@@ -142,6 +143,9 @@ def debug_report(
     output: Path | None = typer.Option(None, "--output", "-o", help="Write the JSON here instead of stdout."),  # noqa: B008
 ) -> None:
     """Collect what MindRoom stored about a reported conversation, as JSON."""
+    # CLI help does not need Zstandard.
+    from mindroom.debug_report import build_debug_report, collect_ids  # noqa: PLC0415
+
     ids = collect_ids(
         _read_report(report) if report is not None else None,
         event_ids=event or (),
