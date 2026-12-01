@@ -124,15 +124,10 @@ def _make_voice_event(
     return voice_event
 
 
-def _threaded_room() -> MagicMock:
-    room = MagicMock(spec=nio.MatrixRoom)
-    room.room_id = "!test:server"
-    room.canonical_alias = None
-    room.users = {
-        "@mindroom_home:localhost": MagicMock(),
-        "@mindroom_router:localhost": MagicMock(),
-        "@user:example.com": MagicMock(),
-    }
+def _threaded_room() -> nio.MatrixRoom:
+    room = nio.MatrixRoom("!test:server", "@mindroom_home:localhost")
+    for user_id in ("@mindroom_home:localhost", "@mindroom_router:localhost", "@user:example.com"):
+        room.add_member(user_id, None, None)
     room.members_synced = True
     return room
 

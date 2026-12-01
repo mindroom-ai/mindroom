@@ -408,13 +408,13 @@ def _handled_turn_source_event_ids(handled_turn: TurnRecord | None) -> list[str]
     return list(handled_turn.source_event_ids) if handled_turn is not None else []
 
 
-def _make_room(room_id: str = "!room:localhost") -> MagicMock:
+def _make_room(room_id: str = "!room:localhost", *, joined_user_id: str | None = None) -> MagicMock:
     room = MagicMock(spec=nio.MatrixRoom)
     room.room_id = room_id
     room.own_user_id = "@mindroom_general:localhost"
     room.canonical_alias = None
     room.members_synced = True
-    room.users = {}
+    room.users = {joined_user_id: nio.MatrixUser(joined_user_id)} if joined_user_id is not None else {}
     room.invited_users = {}
     return room
 
@@ -7385,7 +7385,7 @@ async def test_coalesced_attachment_ids_reach_envelope_and_model_payload(tmp_pat
 async def test_coalesced_non_primary_mention_reaches_final_envelope(tmp_path: Path) -> None:
     """Mention metadata from non-primary coalesced events should reach context extraction."""
     bot = _make_bot(tmp_path, debounce_ms=10)
-    room = _make_room()
+    room = _make_room(joined_user_id=bot.matrix_id.full_id)
     # The batch's last event is its primary one, so the mention rides on an earlier event.
     first = _mention_text_event(
         event_id="$mention",
@@ -7446,7 +7446,7 @@ async def test_untrusted_nested_skip_mentions_does_not_suppress_visible_mentions
 ) -> None:
     """Nested edit-layer skip metadata should not suppress visible mentions."""
     bot = _make_bot(tmp_path, debounce_ms=0)
-    room = _make_room()
+    room = _make_room(joined_user_id=bot.matrix_id.full_id)
     event = _text_event(event_id="$nested-skip", body="* @test_agent edited")
     content = event.source["content"]
     assert isinstance(content, dict)
@@ -7478,7 +7478,7 @@ async def test_untrusted_coalesced_payload_metadata_spoofing_does_not_reach_enve
 ) -> None:
     """Synthetic coalesced user batches should not trust internal keys from primary content."""
     bot = _make_bot(tmp_path, debounce_ms=10)
-    room = _make_room()
+    room = _make_room(joined_user_id=bot.matrix_id.full_id)
     first = _text_event(event_id="$coalesced-first", body="first")
     second = _text_event(event_id="$coalesced-spoof", body="@test_agent second", server_timestamp=1001)
     second_content = second.source["content"]
@@ -7689,7 +7689,7 @@ async def test_untrusted_sidecar_payload_metadata_spoofing_does_not_reach_envelo
 ) -> None:
     """User-authored sidecar JSON should hydrate text without trusting internal payload keys."""
     bot = _make_bot(tmp_path, debounce_ms=0)
-    room = _make_room()
+    room = _make_room(joined_user_id=bot.matrix_id.full_id)
     sidecar_event = _file_event(event_id="$sidecar-spoof", body="preview.txt")
     sidecar_content = sidecar_event.source["content"]
     assert isinstance(sidecar_content, dict)
@@ -7837,7 +7837,7 @@ async def test_sidecar_hydration_preserves_trusted_attachment_metadata(tmp_path:
 async def test_sidecar_hydration_refreshes_prompt_and_mentions_before_dispatch(tmp_path: Path) -> None:
     """Prepared sidecar metadata should feed the envelope and persisted prompts before dispatch."""
     bot = _make_bot(tmp_path, debounce_ms=0)
-    room = _make_room()
+    room = _make_room(joined_user_id=bot.matrix_id.full_id)
     hydrated = PreparedIngress(
         sender="@user:localhost",
         event_id="$sidecar",
