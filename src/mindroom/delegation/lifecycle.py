@@ -205,6 +205,12 @@ def child_tool_runtime_context(
     assert observation is not None, "A child's tool context is built inside the child's run"
     # A model switch can rebuild the context without starting a new child turn.
     previous = observation.tool_context
+    # A workflow self-copy keeps its caller's grant, but cannot regain team access once delegated.
+    is_workflow_self_copy = (
+        not context.is_delegated_child
+        and delegation_grant(child) == "workflow"
+        and child.child_agent_name == child.caller_agent_name
+    )
     observation.tool_context = replace(
         context,
         agent_name=child.child_agent_name,
@@ -214,7 +220,7 @@ def child_tool_runtime_context(
         persona=child.persona,
         turn_id=observation.turn_id,
         parent_turn_id=context.turn_id,
-        _delegated_child=True,
+        _delegated_child=not is_workflow_self_copy,
         tool_calls_shown=False,
         runtime_attachment_ids=(
             previous.runtime_attachment_ids

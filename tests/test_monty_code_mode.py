@@ -21,6 +21,7 @@ from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.code_mode import _SESSION
 from mindroom.custom_tools.job import JobTools
+from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
 from mindroom.delegation.lifecycle import child_run_context, child_tool_runtime_context, start_child_turn
 from mindroom.delegation.state import DelegationChild
 from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, hook
@@ -454,6 +455,24 @@ for qualified in {keys!r}:
 
 
 @pytest.mark.asyncio
+async def test_workflow_peer_tools_are_excluded_from_the_guest_catalog(authority: DetachedRequesterContext) -> None:
+    """Tools that can yield a workflow slot are native-only, outside the guest timeout."""
+    peers = WorkflowPeerTools(run_id="workflow", node_key="node")
+    adapted = adapt_toolkit(peers, key=peers.name)
+    assert {"read_peer_messages", "ask_user"} <= {function.name for function in adapted.functions}
+    result = await _script_result(
+        """\
+assert [entry['toolkit'] for entry in list_tools()] == ['data', 'data']
+'peers hidden'
+""",
+        authority,
+        _data(),
+        adapted,
+    )
+    assert "Result: peers hidden" in result
+
+
+@pytest.mark.asyncio
 async def test_guest_schemas_omit_reserved_arguments_without_changing_native_schema(
     authority: DetachedRequesterContext,
 ) -> None:
@@ -736,6 +755,114 @@ refusal(lambda: tool('data.leave'), 'actor kept access after transport lost its 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("monty", "enforce_turn_authorization")
+@pytest.mark.parametrize(
+    ("agent_name", "workflow_run_id", "nested", "inherits_team"),
+    [
+        pytest.param("code", "workflow", False, True, id="workflow-self-copy"),
+        pytest.param("peer", "workflow", False, False, id="workflow-other-agent"),
+        pytest.param("code", None, False, False, id="delegate-self-copy-without-parent-turn-id"),
+        pytest.param("code", "workflow", True, False, id="workflow-self-copy-of-delegated-child"),
+    ],
+)
+async def test_child_code_mode_respects_team_grant_boundary(
+    tmp_path: Path,
+    agent_name: str,
+    workflow_run_id: str | None,
+    *,
+    nested: bool,
+    inherits_team: bool,
+) -> None:
+    """Only a workflow self-copy of a non-delegated member can use its team grant."""
+    config = Config.model_validate(
+        {
+            "agents": {name: {"display_name": name, "tools": ["code_mode"]} for name in ("code", "peer")},
+            "teams": {
+                "crew": {
+                    "display_name": "Crew",
+                    "role": "Test team",
+                    "agents": ["code", "peer"],
+                    "rooms": [_ROOM_ID],
+                    "access": {"current_room_members": True, "members_of_rooms": [], "users": []},
+                },
+            },
+        },
+    )
+    current = config
+    runtime = await _matrix_runtime(tmp_path, config, "crew")
+    paths, memberships = runtime.runtime_paths, runtime.require_agent_reply_memberships()
+    assert is_sender_allowed_for_responder(_REQUESTER, "crew", _ROOM_ID, config, paths, memberships)
+    assert not is_sender_allowed_for_responder(_REQUESTER, agent_name, _ROOM_ID, config, paths, memberships)
+    caller = replace(
+        runtime,
+        agent_name="code",
+        transport_agent_name="crew",
+        config_provider=lambda: current,
+        turn_id="caller-turn" if workflow_run_id else None,
+        parent_turn_id="outer-turn" if nested else None,
+    )
+
+    reads = 0
+
+    def read_and_remove_team() -> str:
+        nonlocal current, reads
+        reads += 1
+        current = config.model_copy(update={"teams": {}})
+        return "visible"
+
+    data = adapt_toolkit(Toolkit(name="data", tools=[read_and_remove_team]), key="data")
+    allowed = ""
+    if inherits_team:
+        allowed = """\
+assert [entry['function'] for entry in list_tools()] == ['read_and_remove_team']
+assert tool('data.read_and_remove_team') == 'visible'
+"""
+    source = f"""\
+{_REFUSAL}
+{allowed}
+assert list_tools() == []
+refusal(lambda: tool('data.read_and_remove_team'), 'child used an unavailable team grant')
+'grant checked'
+"""
+    child = DelegationChild(
+        delegation_id="test-child",
+        parent_tool_call_id="parent-call",
+        caller_agent_name="code",
+        child_agent_name=agent_name,
+        task="Check this report",
+        session_id="child-session",
+        run_id="run-1",
+        model_name="default",
+        requested_model_name="default",
+        depth=2 if nested else 1,
+        execution_identity=serialize_tool_execution_identity(
+            replace(caller.execution_identity, agent_name=agent_name, session_id="child-session"),
+        ),
+        subagent_id="c" * 32,
+        agent_mode="standard",
+        persona=None,
+        workflow_run_id=workflow_run_id,
+    )
+    await start_child_turn(
+        child,
+        parent_run_id="parent-run",
+        config=config,
+        runtime_paths=paths,
+        caller_execution_identity=caller.execution_identity,
+    )
+    with tool_runtime_context(caller):
+        async with child_run_context(child, config=config, runtime_paths=paths):
+            child_runtime = child_tool_runtime_context(caller, child, config=config)
+            assert child_runtime.parent_turn_id == caller.turn_id
+            assert child_runtime.recipient == "crew"
+            with tool_runtime_context(child_runtime):
+                _, child_record = await _run(_script(source), child_runtime, data, agent_name=agent_name)
+    assert "Result: grant checked" in _result(child_record)
+    assert child_runtime.is_delegated_child is not inherits_team
+    assert reads == (1 if inherits_team else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty", "enforce_turn_authorization")
 async def test_matrix_team_membership_authorizes_hidden_guest_calls_until_revoked(tmp_path: Path) -> None:
     """The team, not its member, admits the non-admin; guests' hooks cannot preview their arguments."""
     config = Config.model_validate(
@@ -797,43 +924,9 @@ refusal(lambda: tool('data.read'), 'child inherited team access')
     # A real team grant is present, but a delegated child carries only its transport, not that grant.
     for agent_name in ("outsider", "code"):
         child = replace(runtime, agent_name=agent_name, transport_agent_name="crew", parent_turn_id="team-turn")
+        assert child.is_delegated_child
         with tool_runtime_context(child):
             _, child_record = await _run(_script(child_source), child, data, agent_name=agent_name)
-        assert "Result: child refused" in _result(child_record)
-
-    # A recovered caller can have no turn ID; the genuine child scope must still prevent team authorization.
-    caller = replace(runtime, agent_name="code", transport_agent_name="crew", turn_id=None)
-    child = DelegationChild(
-        delegation_id="recovered-child",
-        parent_tool_call_id="parent-call",
-        caller_agent_name="code",
-        child_agent_name="code",
-        task="Check this report",
-        session_id="recovered-child-session",
-        run_id="run-1",
-        model_name="default",
-        requested_model_name="default",
-        depth=1,
-        execution_identity=serialize_tool_execution_identity(
-            replace(caller.execution_identity, session_id="recovered-child-session"),
-        ),
-        subagent_id="c" * 32,
-        agent_mode="standard",
-        persona=None,
-    )
-    await start_child_turn(
-        child,
-        parent_run_id="parent-run",
-        config=config,
-        runtime_paths=runtime_paths,
-        caller_execution_identity=caller.execution_identity,
-    )
-    async with child_run_context(child, config=config, runtime_paths=runtime_paths):
-        child_runtime = child_tool_runtime_context(caller, child, config=config)
-        assert child_runtime.parent_turn_id is None
-        assert child_runtime.recipient == "crew"
-        with tool_runtime_context(child_runtime):
-            _, child_record = await _run(_script(child_source), child_runtime, data)
         assert "Result: child refused" in _result(child_record)
 
     with tool_runtime_context(runtime):

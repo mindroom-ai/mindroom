@@ -56,8 +56,13 @@ if TYPE_CHECKING:
 _MAX_CALLS = 64
 _MAX_OUTPUT_BYTES = 65_536
 _UNAVAILABLE = "Code Mode requires an authenticated native agent run with `code_mode` enabled."
-# Both Monty toolkits share a semaphore; a guest must not check out a second interpreter while holding its first.
-_BLOCKED_TOOLKITS = {"dynamic_tools", "filesystem", "python_sandbox", "shell"}
+_BLOCKED_TOOLKITS = {
+    "dynamic_tools",
+    "filesystem",
+    "python_sandbox",  # Both Monty toolkits share a semaphore; the guest already holds a slot.
+    "shell",
+    "workflow_peers",  # A script timeout catches cancellation and can leave the agent running outside its yielded slot.
+}
 _BLOCKED_FUNCTIONS = {
     ("daytona", "daytona_run"),
     ("desktop", "run_desktop_shell"),

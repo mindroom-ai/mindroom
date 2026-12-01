@@ -130,7 +130,7 @@ class ToolRuntimeContext:
     # The agent turn the calls run in, and in a delegated child's turn the turn that delegated it; None outside a turn.
     turn_id: str | None = None
     parent_turn_id: str | None = None
-    _delegated_child: bool = field(default=False, kw_only=True, repr=False, compare=False)
+    _delegated_child: bool | None = field(default=None, kw_only=True, repr=False, compare=False)
     # Vetted fork parent ``(room_id, thread_id)`` scopes loaded into this turn's history.
     fork_parent_scopes: frozenset[tuple[str, str]] = frozenset()
     automation_origin: str | None = None
@@ -145,8 +145,8 @@ class ToolRuntimeContext:
 
     @property
     def is_delegated_child(self) -> bool:
-        """Whether this is a delegated child's turn, even if its parent turn ID was not restored."""
-        return self._delegated_child or self.parent_turn_id is not None
+        """Whether this turn is a delegated child for requester authorization."""
+        return self._delegated_child if self._delegated_child is not None else self.parent_turn_id is not None
 
     def judgment_observation(
         self,
