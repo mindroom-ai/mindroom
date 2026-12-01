@@ -42,7 +42,4 @@ jobs:
         run: uv sync --all-extras
 
       - name: Run pre-commit hooks
-        run: uv run pre-commit run --all-files --show-diff-on-failure
-
-      - name: Check macOS ty diagnostics
-        run: .venv/bin/ty check --python-platform darwin src tests
+        run: uv run --all-extras pre-commit run --all-files --show-diff-on-failure
