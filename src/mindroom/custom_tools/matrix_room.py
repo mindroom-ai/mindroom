@@ -492,7 +492,7 @@ class MatrixRoomTools(Toolkit):
         workflow: str | None,
     ) -> str:
         try:
-            thread_roots, next_token, state = await get_room_threads_page_with_state(
+            thread_roots, next_token, has_more, state = await get_room_threads_page_with_state(
                 context.client,
                 room_id,
                 limit=limit,
@@ -519,7 +519,7 @@ class MatrixRoomTools(Toolkit):
             room_id=room_id,
             include_summaries=include_summaries,
             next_token=next_token,
-            has_more=next_token is not None,
+            has_more=has_more,
         )
 
     async def _all_rooms_threads(
@@ -548,18 +548,19 @@ class MatrixRoomTools(Toolkit):
             """Return a shared room's rows, whether it has older threads, and why reading it failed."""
             async with reads:
                 try:
-                    roots, next_token, state = await get_room_threads_page_with_state(
+                    roots, _, has_more, state = await get_room_threads_page_with_state(
                         context.client,
                         room_id,
                         limit=limit,
                         workflow=workflow,
+                        paginate=False,
                     )
                     labels = await self._thread_labels(context, room_id, roots, identities, state=state)
                 except Exception as exc:  # One unreadable room must not hide the others.
                     logger.warning("matrix_room_threads_room_unreadable", room_id=room_id, exc_info=True)
                     return [], False, exc
             rows = self._thread_rows(room_id, roots, labels, workflow)
-            return [({"room_id": room_id, **row}, event) for row, event in rows], next_token is not None, None
+            return [({"room_id": room_id, **row}, event) for row, event in rows], has_more, None
 
         results = await asyncio.gather(*(read_room(room_id) for room_id in room_ids))
         rows = sorted(

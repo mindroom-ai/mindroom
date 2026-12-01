@@ -6,7 +6,7 @@ import json
 import re
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import nio
 import pytest
@@ -69,6 +69,7 @@ def _matrix(
     messages: dict[str | None, dict[str, Any]],
     *,
     mode: object = "thread",
+    events: dict[str, dict[str, Any]] | None = None,
 ) -> Mock:
     """Parse actual nio responses while scripting the wire pages served for each from token."""
 
@@ -77,7 +78,15 @@ def _matrix(
         query = parse_qs(url.query)
         token = query.get("from", [None])[0]
         assert method == "GET"
-        if url.path.endswith("/messages"):
+        if "/event/" in url.path:
+            event_id = unquote(url.path.rsplit("/", 1)[-1])
+            body = (events or {}).get(event_id) or next(
+                item
+                for page in (*native.values(), *messages.values())
+                for item in page.get("chunk", ())
+                if item.get("event_id") == event_id
+            )
+        elif url.path.endswith("/messages"):
             assert query["dir"] == ["b"]
             assert query["limit"] == ["100"]
             assert json.loads(query["filter"][0]) == {"types": ["m.room.message", "m.room.encrypted"]}
@@ -124,6 +133,7 @@ async def test_standalone_classification_uses_relations_redactions_and_trusted_n
     accepted = [
         *ordinary,
         conversation,
+        {**conversation, "event_id": "$mixed-case-agent", "sender": "@MindRoom_alerts:example.org"},
         _message("call", msgtype="m.notice", **{CALL_CONTENT_KEY: {"call_id": "call-1"}}),
     ]
     accepted.extend(
@@ -167,7 +177,8 @@ async def test_standalone_classification_uses_relations_redactions_and_trusted_n
     )
 
 
-async def test_encrypted_standalone_reads_use_nio_transport_without_nio_replacing_wire_events() -> None:
+@pytest.mark.parametrize("buffered", [False, True])
+async def test_encrypted_standalone_reads_use_nio_transport_without_nio_replacing_wire_events(buffered: bool) -> None:
     """Classify local plaintext and encrypted edits, while returning only the original wire envelope."""
     edit = _encrypted("edit", 6)
     unsigned = {"m.relations": {"m.replace": {"latest_event": edit}}}
@@ -198,8 +209,15 @@ async def test_encrypted_standalone_reads_use_nio_transport_without_nio_replacin
             patch.object(client, "_handle_messages_response", side_effect=AssertionError("decrypted at transport")),
         ):
             http.get(re.compile(r".*/threads\?"), payload={"chunk": []})
+            if buffered:
+                http.get(re.compile(r".*/event/.*notice(?:\?|$)"), payload=candidates[0])
+                candidates.insert(0, _message("first", 7))
             http.get(re.compile(r".*/messages\?"), payload=_page(*candidates))
-            roots, token = await get_room_threads_page(client, _ROOM, limit=5, include_standalone_roots=True)
+            roots, token = await get_room_threads_page(client, _ROOM, limit=1, include_standalone_roots=True)
+            if buffered:
+                assert [event.event_id for event in roots] == ["$first"]
+                assert token is not None
+                roots, token = await get_room_threads_page(client, _ROOM, limit=1, page_token=token)
     finally:
         await client.close()
     assert token is None
@@ -285,10 +303,11 @@ async def test_first_page_sorts_roots_across_fetched_history_pages(with_native: 
     )
     roots, cursor = await get_room_threads_page(client, _ROOM, limit=2)
     assert [root.event_id for root in roots] == (["$native", "$alert"] if with_native else ["$alert", "$next"])
+    assert client._send.await_count == 3  # No point fetches for roots already read this call.
     assert cursor is not None
     roots, cursor = await get_room_threads_page(client, _ROOM, limit=1, page_token=cursor)
     assert ([root.event_id for root in roots], cursor) == (["$backdated"], None)
-    assert client._send.await_count == 3
+    assert client._send.await_count == 4
 
 
 async def test_reply_to_buffered_native_root_does_not_repeat_listed_root() -> None:
@@ -302,7 +321,8 @@ async def test_reply_to_buffered_native_root_does_not_repeat_listed_root() -> No
     native[None] = {"chunk": [_native("second", 110), first]}
     roots, cursor = await get_room_threads_page(client, _ROOM, limit=2, page_token=cursor)
     assert ([root.event_id for root in roots], cursor) == (["$second"], None)
-    assert client._send.await_count == 2
+    assert roots[0].source["unsigned"] == _native("second", 110)["unsigned"]
+    assert client._send.await_count == 3
 
 
 async def test_stripped_native_root_is_resumed_but_not_synthesized_from_history() -> None:
@@ -341,7 +361,8 @@ async def test_interleaved_pages_keep_order_and_allow_varying_limits() -> None:
         roots, cursor = await get_room_threads_page(client, _ROOM, limit=limit, page_token=cursor)
         assert [root.event_id for root in roots] == expected
     assert cursor is None
-    assert client._send.await_count == 4
+    upstream_pages = [call for call in client._send.await_args_list if "/event/" not in call.args[2]]
+    assert len(upstream_pages) == 4
     client.room_get_state_event.assert_awaited_once_with(_ROOM, ROOM_THREAD_MODE_EVENT_TYPE, state_key="")
 
 
@@ -358,10 +379,38 @@ async def test_message_scan_advances_past_empty_or_capped_pages(empty: bool) -> 
         {None: pages.pop("m0"), **pages, "m5": _page(_message("alert", 100))},
     )
     roots, cursor = await get_room_threads_page(client, _ROOM, limit=1)
-    assert [root.event_id for root in roots] == ["$native"]
+    assert [root.event_id for root in roots] == (["$alert"] if empty else ["$native"])
     assert cursor is not None
     roots, cursor = await get_room_threads_page(client, _ROOM, limit=1, page_token=cursor)
-    assert ([root.event_id for root in roots], cursor) == (["$alert"], None)
+    assert ([root.event_id for root in roots], cursor) == (["$native" if empty else "$alert"], None)
+
+
+@pytest.mark.parametrize("change", ["redacted", "redacted with replies", "missing", "unmarked notice"])
+async def test_buffered_standalone_that_no_longer_qualifies_is_replaced(change: str) -> None:
+    """Retry the page fill after a point read proves its buffered candidate should not be shown."""
+    root = _message("stale", 80)
+    live = {
+        "redacted": {**root, "content": {}, "unsigned": {"redacted_because": {}}},
+        "redacted with replies": {**_native("stale", 90), "redacted_because": {}, "content": {}},
+        "missing": {"errcode": "M_NOT_FOUND", "error": "No such event"},
+        "unmarked notice": _message("stale", 80, msgtype="m.notice"),
+    }[change]
+    client = _matrix(
+        {None: {"chunk": []}},
+        {
+            None: _page(_message("first", 100), root, _message("status", 10, msgtype="m.notice"), end="older"),
+            "older": _page(_message("next", 5)),
+        },
+        events={"$stale": live},
+    )
+    roots, cursor = await get_room_threads_page(client, _ROOM, limit=1)
+    assert [event.event_id for event in roots] == ["$first"]
+    assert cursor is not None
+    assert client._send.await_count == 2
+    roots, cursor = await get_room_threads_page(client, _ROOM, limit=1, page_token=cursor)
+    assert ([event.event_id for event in roots], cursor) == (["$next"], None)
+    assert "/event/" in client._send.await_args_list[2].args[2]
+    assert "/messages?" in client._send.await_args_list[3].args[2]
 
 
 async def test_listed_standalone_receiving_a_reply_does_not_reappear_as_native() -> None:
@@ -378,7 +427,7 @@ async def test_listed_standalone_receiving_a_reply_does_not_reappear_as_native()
     assert cursor is not None
     roots, cursor = await get_room_threads_page(client, _ROOM, limit=2, page_token=cursor)
     assert ([root.event_id for root in roots], cursor) == (["$native", "$older"], None)
-    assert client._send.await_count == 3
+    assert client._send.await_count == 4
 
 
 async def test_retry_keeps_both_streams_and_the_underlying_cursor_unchanged() -> None:
@@ -404,7 +453,11 @@ async def test_retry_keeps_both_streams_and_the_underlying_cursor_unchanged() ->
     for _ in range(2):
         roots, token = await get_room_threads_page(client, _ROOM, limit=4, page_token=cursor)
         assert ([root.event_id for root in roots], token) == (["$alert", "$promoted", "$older", "$native"], None)
-    starts = [parse_qs(urlsplit(call.args[2]).query).get("from", [None])[0] for call in client._send.await_args_list]
+    starts = [
+        parse_qs(urlsplit(call.args[2]).query).get("from", [None])[0]
+        for call in client._send.await_args_list
+        if "/event/" not in call.args[2]
+    ]
     assert starts == [None, None, "t2", "m2", "t2", "m2", "t2", "m2"]
 
 
@@ -476,7 +529,7 @@ async def test_buffered_cursor_is_scoped_to_room_and_account_or_client(user_id: 
     client = _matrix({None: {"chunk": []}}, {None: _page(_message("first", 2), _message("old"))})
     client.user_id = user_id
     cursor = await _buffered_cursor(client)
-    other = _matrix({}, {})
+    other = _matrix({}, {}, events={"$old": _message("old")})
     other.user_id = "@other:example.org" if user_id else None
     await _assert_invalid_cursor(other, cursor)
     other.room_get_state = AsyncMock()
@@ -493,8 +546,8 @@ async def test_buffered_cursor_is_scoped_to_room_and_account_or_client(user_id: 
     other.user_id = _AGENT
     roots, token = await get_room_threads_page(other if user_id else client, _ROOM, limit=1, page_token=cursor)
     assert ([root.event_id for root in roots], token) == (["$old"], None)
-    assert client._send.await_count == 2
-    other._send.assert_not_awaited()
+    assert client._send.await_count == (2 if user_id else 3)
+    assert other._send.await_count == (1 if user_id else 0)
 
 
 async def test_buffered_cursor_expires_and_evicts_oldest_at_capacity(monkeypatch: pytest.MonkeyPatch) -> None:

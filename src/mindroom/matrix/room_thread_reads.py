@@ -5,12 +5,12 @@ from __future__ import annotations
 import contextlib
 import secrets
 from collections import OrderedDict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from heapq import nlargest
 from itertools import chain
 from threading import Lock
 from time import monotonic
-from typing import Any, TypeGuard
+from typing import TYPE_CHECKING, Any
 
 import nio
 from aiohttp import ClientError
@@ -23,14 +23,19 @@ from mindroom.matrix.room_thread_pages import (
     ThreadRootEvent,
     event_activity_ts,
     is_standalone_thread_root,
+    is_thread_root_event,
     message_tail_ts,
     raw_room_messages_page,
     read_room_thread_mode,
+    refresh_buffered_roots,
     room_thread_mode_from_state_events,
     room_threads_page,
     thread_root_ids_page,
 )
 from mindroom.matrix_identifiers import is_concrete_matrix_user_id
+
+if TYPE_CHECKING:
+    from collections.abc import Collection
 
 logger = get_logger(__name__)
 
@@ -139,8 +144,8 @@ class _ThreadCursorState:
     room_id: str
     client_scope: str | int
     expires_at: float = 0.0
-    native: tuple[ThreadRootEvent, ...] = ()
-    standalone: tuple[nio.Event, ...] = ()
+    native: tuple[tuple[str, int], ...] = ()
+    standalone: tuple[tuple[str, int], ...] = ()
     emitted_ids: frozenset[str] = frozenset()
     threads_token: str | None = None
     threads_done: bool = False
@@ -195,118 +200,177 @@ def _store_thread_cursor(state: _ThreadCursorState) -> str:
     return token
 
 
-def _is_thread_root_event(event: object) -> TypeGuard[ThreadRootEvent]:
-    # Nio's /threads parser can return BadEvent or UnknownBadEvent despite its Event-only annotation.
-    return isinstance(event, (nio.Event, nio.BadEvent)) and isinstance(event.event_id, str) and bool(event.event_id)
+@dataclass(slots=True)
+class _ForwardScan:
+    """A page budget and token guard shared by every top-up of one endpoint during this call."""
+
+    token: str | None
+    done: bool
+    remaining: int
+    seen: set[str | None] = field(default_factory=set)
+
+    def advance(self, next_token: str | None) -> None:
+        self.remaining -= 1
+        self.seen.add(self.token)
+        self.done = next_token is None or next_token in self.seen
+        self.token = None if self.done else next_token
+
+    @property
+    def can_read(self) -> bool:
+        return not self.done and self.remaining > 0
+
+
+@dataclass(slots=True)
+class _PageCandidates:
+    native: dict[str, int]
+    standalone: dict[str, int]
+    consumed: set[str]
+    fetched_events: dict[str, ThreadRootEvent] = field(default_factory=dict)
+
+    def ordered_ids(self, limit: int) -> list[str]:
+        # Stable timestamp sort preserves native wire order and descending event ID for standalone ties.
+        candidates = [*self.native.items(), *sorted(self.standalone.items(), reverse=True)]
+        candidates.sort(key=lambda item: (item[1], item[0] in self.native), reverse=True)
+        return [event_id for event_id, _ in candidates[:limit]]
+
+    def consume(self, event_ids: Collection[str]) -> None:
+        self.consumed.update(event_ids)
+        for event_id in event_ids:
+            self.native.pop(event_id, None)
+            self.standalone.pop(event_id, None)
 
 
 async def _top_up_native(
     client: nio.AsyncClient,
-    state: _ThreadCursorState,
+    room_id: str,
     limit: int,
-    native: dict[str, ThreadRootEvent],
-    standalone: dict[str, nio.Event],
-) -> tuple[str | None, bool]:
-    token, done = state.threads_token, state.threads_done
-    seen_tokens = {token}
-    for _ in range(_MAX_THREADS_PAGES_PER_CALL):
-        if done or len(native) >= limit:
-            break
-        page = await room_threads_page(client, state.room_id, RoomThreadsResponse, limit=limit, page_token=token)
+    candidates: _PageCandidates,
+    scan: _ForwardScan,
+) -> None:
+    while scan.can_read and len(candidates.native) < limit:
+        page = await room_threads_page(client, room_id, RoomThreadsResponse, limit=limit, page_token=scan.token)
         for event in page.thread_roots:
-            if (
-                _is_thread_root_event(event)
-                and event.event_id not in state.emitted_ids
-                and event.event_id not in native
-            ):
-                native[event.event_id] = event
-                standalone.pop(event.event_id, None)
-        token = page.next_batch if page.next_batch not in seen_tokens else None
-        done = token is None
+            if is_thread_root_event(event) and event.event_id not in candidates.consumed:
+                candidates.native.setdefault(event.event_id, event_activity_ts(event))
+                candidates.standalone.pop(event.event_id, None)
+                candidates.fetched_events[event.event_id] = event
+        scan.advance(page.next_batch)
         if not page.thread_roots:
-            break
-        seen_tokens.add(token)
-    return token, done
+            scan.remaining = 0
 
 
-def _reached_merge_floor(
-    limit: int,
-    native: dict[str, ThreadRootEvent],
-    standalone: dict[str, nio.Event],
-    tail_ts: int | None,
-) -> bool:
-    if tail_ts is None or len(native) + len(standalone) < limit:
+def _reached_merge_floor(limit: int, candidates: _PageCandidates, tail_ts: int | None) -> bool:
+    if tail_ts is None or len(candidates.native) + len(candidates.standalone) < limit:
         return False
-    top = nlargest(limit, (event_activity_ts(event) for event in chain(native.values(), standalone.values())))
-    return tail_ts < top[-1]
+    return tail_ts < nlargest(limit, chain(candidates.native.values(), candidates.standalone.values()))[-1]
 
 
 async def _top_up_standalone(
     client: nio.AsyncClient,
-    state: _ThreadCursorState,
+    room_id: str,
     limit: int,
-    native: dict[str, ThreadRootEvent],
-    standalone: dict[str, nio.Event],
-) -> tuple[str | None, bool, int | None]:
-    token, done, tail_ts = state.messages_token, state.messages_done, state.messages_tail_ts
-    seen_tokens = {token}
-    for _ in range(_MAX_STANDALONE_SCAN_PAGES_PER_CALL):
-        if done or _reached_merge_floor(limit, native, standalone, tail_ts):
-            break
-        page = await raw_room_messages_page(client, state.room_id, start=token)
+    candidates: _PageCandidates,
+    scan: _ForwardScan,
+    tail_ts: int | None,
+) -> int | None:
+    while scan.can_read and not _reached_merge_floor(limit, candidates, tail_ts):
+        page = await raw_room_messages_page(client, room_id, start=scan.token)
         for event in page.chunk:
             if (
                 isinstance(event, nio.Event)
-                and event.event_id not in state.emitted_ids
-                and event.event_id not in native
-                and event.event_id not in standalone
-                and is_standalone_thread_root(client, state.room_id, event)
+                and event.event_id not in candidates.consumed
+                and event.event_id not in candidates.native
+                and event.event_id not in candidates.fetched_events
+                and is_standalone_thread_root(client, room_id, event)
             ):
-                standalone[event.event_id] = event
+                candidates.standalone.setdefault(event.event_id, event.server_timestamp)
+                candidates.fetched_events[event.event_id] = event
         if (page_tail := message_tail_ts(page.chunk)) is not None:
             tail_ts = page_tail
-        token = page.end if page.end and page.end not in seen_tokens else None
-        done = token is None
-        if not page.chunk:
-            break
-        seen_tokens.add(token)
-    return token, done, tail_ts
+        scan.advance(page.end or None)
+    return tail_ts
+
+
+type _ThreadListing = tuple[list[ThreadRootEvent], str | None, bool]
 
 
 async def _read_buffered_page(
     client: nio.AsyncClient,
     state: _ThreadCursorState,
     limit: int,
-) -> tuple[list[ThreadRootEvent], str | None]:
-    # Only mutate local buffers: a failed read or a retry leaves the input cursor unchanged.
-    native = {event.event_id: event for event in state.native}
-    standalone = {event.event_id: event for event in state.standalone}
-    threads_token, threads_done = await _top_up_native(client, state, limit, native, standalone)
-    messages_token, messages_done, tail_ts = await _top_up_standalone(client, state, limit, native, standalone)
-    candidates = list(native.values()) + sorted(standalone.values(), key=lambda event: event.event_id, reverse=True)
-    candidates.sort(key=lambda event: (event_activity_ts(event), event.event_id in native), reverse=True)
-    emitted = candidates[:limit]
-    emitted_now = {event.event_id for event in emitted}
-    next_native = tuple(event for event in native.values() if event.event_id not in emitted_now)
-    next_standalone = tuple(event for event in standalone.values() if event.event_id not in emitted_now)
-    if not next_native and not next_standalone and messages_done:
-        if threads_done:
-            return emitted, None
-        if threads_token is not None:
-            return emitted, threads_token
-    return emitted, _store_thread_cursor(
-        replace(
-            state,
-            native=next_native,
-            standalone=next_standalone,
-            emitted_ids=state.emitted_ids | emitted_now,
-            threads_token=threads_token,
-            threads_done=threads_done,
-            messages_token=messages_token,
-            messages_done=messages_done,
-            messages_tail_ts=tail_ts,
-        ),
+    *,
+    paginate: bool,
+) -> _ThreadListing:
+    candidates = _PageCandidates(dict(state.native), dict(state.standalone), set(state.emitted_ids))
+    threads = _ForwardScan(state.threads_token, state.threads_done, _MAX_THREADS_PAGES_PER_CALL)
+    messages = _ForwardScan(state.messages_token, state.messages_done, _MAX_STANDALONE_SCAN_PAGES_PER_CALL)
+    tail_ts = state.messages_tail_ts
+    while True:
+        await _top_up_native(client, state.room_id, limit, candidates, threads)
+        tail_ts = await _top_up_standalone(client, state.room_id, limit, candidates, messages, tail_ts)
+        selected = candidates.ordered_ids(limit)
+        carried = {
+            event_id: event_id in candidates.native
+            for event_id in selected
+            if event_id not in candidates.fetched_events
+        }
+        if not carried:
+            break
+        refreshed = await refresh_buffered_roots(client, state.room_id, carried)
+        candidates.fetched_events.update(refreshed)
+        if not (skipped := carried.keys() - refreshed.keys()):
+            break
+        # Re-select the entire page after refilling; new candidates can outrank even valid roots in this selection.
+        candidates.consume(skipped)
+
+    roots = [candidates.fetched_events[event_id] for event_id in selected]
+    candidates.consume(selected)
+    buffered = bool(candidates.native or candidates.standalone)
+    has_more = buffered or not threads.done or not messages.done
+    if not paginate or not has_more:
+        return roots, None, has_more
+    if not buffered and messages.done and threads.token is not None:
+        return roots, threads.token, True
+    cursor = replace(
+        state,
+        native=tuple(candidates.native.items()),
+        standalone=tuple(candidates.standalone.items()),
+        emitted_ids=frozenset(candidates.consumed),
+        threads_token=threads.token,
+        threads_done=threads.done,
+        messages_token=messages.token,
+        messages_done=messages.done,
+        messages_tail_ts=tail_ts,
     )
+    return roots, _store_thread_cursor(cursor), True
+
+
+async def _get_room_threads_listing(
+    client: nio.AsyncClient,
+    room_id: str,
+    *,
+    limit: int,
+    page_token: str | None = None,
+    include_standalone_roots: bool | None = None,
+    paginate: bool,
+) -> _ThreadListing:
+    state = _load_thread_cursor(page_token, room_id, client)
+    if limit <= 0:
+        return [], None, False
+    if state is not None:
+        if include_standalone_roots is False:
+            state = replace(state, standalone=(), messages_done=True, messages_token=None)
+    elif (
+        page_token is not None
+        or include_standalone_roots is False
+        or (include_standalone_roots is None and await read_room_thread_mode(client, room_id) == "room")
+    ):
+        response = await room_threads_page(client, room_id, RoomThreadsResponse, limit=limit, page_token=page_token)
+        roots = [event for event in response.thread_roots if is_thread_root_event(event)]
+        return roots, response.next_batch if paginate else None, response.next_batch is not None
+    else:
+        state = _ThreadCursorState(room_id, _client_scope(client))
+    return await _read_buffered_page(client, state, limit, paginate=paginate)
 
 
 async def get_room_threads_page(
@@ -318,21 +382,15 @@ async def get_room_threads_page(
     include_standalone_roots: bool | None = None,
 ) -> tuple[list[ThreadRootEvent], str | None]:
     """List native and eligible reply-less roots without refetching buffered pages."""
-    state = _load_thread_cursor(page_token, room_id, client)
-    if limit <= 0:
-        return [], None
-    if state is not None:
-        if include_standalone_roots is False:
-            state = replace(state, standalone=(), messages_done=True, messages_token=None)
-        return await _read_buffered_page(client, state, limit)
-    if (
-        page_token is not None
-        or include_standalone_roots is False
-        or (include_standalone_roots is None and await read_room_thread_mode(client, room_id) == "room")
-    ):
-        response = await room_threads_page(client, room_id, RoomThreadsResponse, limit=limit, page_token=page_token)
-        return [event for event in response.thread_roots if _is_thread_root_event(event)], response.next_batch
-    return await _read_buffered_page(client, _ThreadCursorState(room_id, _client_scope(client)), limit)
+    roots, next_token, _ = await _get_room_threads_listing(
+        client,
+        room_id,
+        limit=limit,
+        page_token=page_token,
+        include_standalone_roots=include_standalone_roots,
+        paginate=True,
+    )
+    return roots, next_token
 
 
 async def _fetch_room_state(client: nio.AsyncClient, room_id: str) -> nio.RoomGetStateResponse:
@@ -357,7 +415,8 @@ async def get_room_threads_page_with_state(
     limit: int,
     page_token: str | None = None,
     workflow: str | None,
-) -> tuple[list[ThreadRootEvent], str | None, nio.RoomGetStateResponse | None]:
+    paginate: bool = True,
+) -> tuple[list[ThreadRootEvent], str | None, bool, nio.RoomGetStateResponse | None]:
     """Reuse workflow state for mode gating; unlabelled listings only read the mode when needed."""
     if workflow is not None:
         _load_thread_cursor(page_token, room_id, client)  # Reject invalid cursors before reading workflow state.
@@ -367,8 +426,18 @@ async def get_room_threads_page_with_state(
         if state is None
         else {"include_standalone_roots": room_thread_mode_from_state_events(state.events) != "room"}
     )
-    roots, next_token = await get_room_threads_page(client, room_id, limit=limit, page_token=page_token, **options)
-    return roots, next_token, state
+    if paginate:
+        roots, next_token = await get_room_threads_page(client, room_id, limit=limit, page_token=page_token, **options)
+        return roots, next_token, next_token is not None, state
+    roots, _, has_more = await _get_room_threads_listing(
+        client,
+        room_id,
+        limit=limit,
+        page_token=page_token,
+        paginate=False,
+        **options,
+    )
+    return roots, None, has_more, state
 
 
 async def recent_thread_reply_sources(

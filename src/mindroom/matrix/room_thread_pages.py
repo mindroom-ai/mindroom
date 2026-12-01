@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 import nio
 from aiohttp import ClientError
@@ -16,7 +17,7 @@ from mindroom.matrix.client_visible_messages import decrypt_bundled_replacement
 from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.state_failures import StateFailure, state_failure
-from mindroom.matrix_identifiers import is_concrete_matrix_user_id
+from mindroom.matrix_identifiers import has_agent_username, is_concrete_matrix_user_id
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -70,8 +71,23 @@ def _matrix_int(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def _bundled_thread(source: dict[str, Any]) -> dict[str, Any]:
+def _bundled_thread(source: Mapping[str, Any]) -> dict[str, Any]:
     return _object(_object(_object(source.get("unsigned")).get("m.relations")).get("m.thread"))
+
+
+def _has_redaction_marker(source: Mapping[str, Any]) -> bool:
+    return "redacted_because" in source or "redacted_because" in _object(source.get("unsigned"))
+
+
+def has_bundled_thread_replies(source: Mapping[str, Any]) -> bool:
+    """Report whether the server bundled replies to this root."""
+    bundle = _bundled_thread(source)
+    return (_matrix_int(bundle.get("count")) or 0) > 0 or isinstance(bundle.get("latest_event"), dict)
+
+
+def is_thread_root_event(event: object) -> TypeGuard[ThreadRootEvent]:
+    """Accept identifiable native roots, including stripped bodies nio parses as BadEvent."""
+    return isinstance(event, (nio.Event, nio.BadEvent)) and isinstance(event.event_id, str) and bool(event.event_id)
 
 
 def _activity_ts(source: dict[str, Any], root_ts: object) -> int:
@@ -163,6 +179,68 @@ async def raw_room_messages_page(
     return await _send_thread_page(client, _RawRoomMessagesResponse, method, path, room_id)
 
 
+@dataclass
+class _RawRoomEventResponse(Response):
+    """A point read that does not let nio replace Megolm events during response handling."""
+
+    event: nio.Event | BadEventType
+
+    @classmethod
+    @verify(Schemas.room_event, nio.RoomGetEventError, pass_arguments=False)
+    def from_dict(cls, parsed_dict: dict[str, Any], room_id: str) -> _RawRoomEventResponse | nio.RoomGetEventError:
+        """Keep the original wire event and any bundled relations."""
+        event = nio.Event.parse_event(parsed_dict)
+        if isinstance(event, nio.MegolmEvent):
+            event.room_id = room_id
+        return cls(event)
+
+
+async def raw_room_event(client: nio.AsyncClient, room_id: str, event_id: str) -> nio.Event | BadEventType | None:
+    """Fetch an event with current redactions, edits, and reply metadata; only M_NOT_FOUND means it is gone."""
+    method, path = nio.Api.room_get_event(client.access_token, room_id, event_id)
+    try:
+        response = await _send_thread_page(client, _RawRoomEventResponse, method, path, room_id)
+    except RoomThreadsPageError as exc:
+        if exc.errcode == "M_NOT_FOUND":
+            return None
+        raise
+    return response.event
+
+
+async def refresh_buffered_roots(
+    client: nio.AsyncClient,
+    room_id: str,
+    was_native: Mapping[str, bool],
+) -> dict[str, ThreadRootEvent]:
+    """Refresh selected carried-over roots before exposing their bodies or metadata."""
+    reads = asyncio.Semaphore(6)
+
+    async def read(event_id: str, native: bool) -> ThreadRootEvent | None:
+        async with reads:
+            event = await raw_room_event(client, room_id, event_id)
+        if not is_thread_root_event(event) or event.event_id != event_id:
+            return None
+        if native or (
+            not isinstance(event, nio.RedactedEvent)
+            and not _has_redaction_marker(event.source)
+            and (has_bundled_thread_replies(event.source) or is_standalone_thread_root(client, room_id, event))
+        ):
+            return event
+        return None
+
+    results = await asyncio.gather(
+        *(read(event_id, native) for event_id, native in was_native.items()),
+        return_exceptions=True,
+    )
+    refreshed: dict[str, ThreadRootEvent] = {}
+    for event_id, outcome in zip(was_native, results, strict=True):
+        if isinstance(outcome, BaseException):
+            raise outcome
+        if outcome is not None:
+            refreshed[event_id] = outcome
+    return refreshed
+
+
 def is_standalone_thread_root(client: nio.AsyncClient, room_id: str, event: nio.Event | BadEventType) -> bool:
     """Classify a wire event without replacing its original envelope."""
     if (
@@ -174,16 +252,12 @@ def is_standalone_thread_root(client: nio.AsyncClient, room_id: str, event: nio.
         or (_matrix_int(event.server_timestamp) or 0) <= 0
         or not isinstance(source := event.source, dict)
         or not _object(source.get("content"))
-        or "redacted_because" in source
-        or "redacted_because" in _object(source.get("unsigned"))
+        or _has_redaction_marker(source)
         or not EventInfo.from_event(source).can_be_thread_root
     ):
         return False
-    bundle = _bundled_thread(source)
-    if (
-        (_matrix_int(bundle.get("count")) or 0) > 0
-        or isinstance(bundle.get("latest_event"), dict)
-        or (isinstance(event, nio.MegolmEvent) and getattr(client, "olm", None) is None)
+    if has_bundled_thread_replies(source) or (
+        isinstance(event, nio.MegolmEvent) and getattr(client, "olm", None) is None
     ):
         return False
     clear = readable_event(client, event)
@@ -207,7 +281,7 @@ def is_standalone_thread_root(client: nio.AsyncClient, room_id: str, event: nio.
         return True
     user_id = getattr(client, "user_id", None)
     if (
-        not event.sender.startswith("@mindroom_")
+        not has_agent_username(event.sender)
         or not isinstance(user_id, str)
         or not is_concrete_matrix_user_id(user_id)
         or event.sender.partition(":")[2] != user_id.partition(":")[2]

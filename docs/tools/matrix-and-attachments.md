@@ -53,6 +53,9 @@ Use `matrix_message` or `matrix_api` for writes.
 | `threads` | Thread-root previews with sender, timestamp, reply count, and latest activity; `limit` defaults to 20 (range 1-50), and `next_token` plus `has_more` support paging through `page_token`; `include_summaries=True` adds each thread's current `summary` (or `null`) and `summary_pinned`, at the cost of reading every listed thread; `workflow` (`needs_you`, `working`, `later` or `all`) labels each row with its `workflow` group as MindRoom Chat computes it (`done` for resolved threads, unless a foreground approval asked after the resolve still waits), adds `why` (`approval`, `question` or `your_turn`) to `needs_you` rows and `back_at` (ms) to `later` rows when known, and keeps only the named group, so a filtered page can hold fewer rows than `limit`; `room_id="all"` lists one page of threads from every room the requester is a member of and shares with the agent, each row with its `room_id`, waiting rows first, without `page_token` |
 | `state` | Without `event_type`, a summary of up to 100 non-member state events; with `event_type` alone, all matching state events with full `content`; with `event_type` and `state_key` (including `""`), that single state event |
 
+In thread-mode rooms, a `page_token` for the combined thread listing expires after about 10 minutes or a process restart.
+If it expires, restart from page 1 without a `page_token`.
+
 Pass an `agents` result's `name` as `recipient` in [`matrix_message`](matrix-message.md#agent-conversations) to address that agent.
 The list covers conversation targets only; the `run_subagent` tool describes the caller's allowed subagents.
 Each agent, requester, and room combination may make 20 calls per 30 seconds.
