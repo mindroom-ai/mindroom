@@ -234,7 +234,14 @@ def _sdk_client_kwargs(
     """
     authored = {key: value for key, value in (settings.client_params or {}).items() if key != "base_url"}
     configured_values = {key: value for key, value in configured.items() if value is not None}
-    return configured_values | authored | {"http_client": http_client, "max_retries": 0}
+    options = configured_values | authored | {"http_client": http_client, "max_retries": 0}
+    if isinstance(settings, ResponsesSettings) and isinstance(headers := options.get("default_headers"), Mapping):
+        # The SDK inserts its canonical organization header after differently cased defaults.
+        options["default_headers"] = {
+            "OpenAI-Organization" if name.lower() == "openai-organization" else name: value
+            for name, value in headers.items()
+        }
+    return options
 
 
 def _cli_login_error(error: CliLoginError, *, provider: str) -> ProviderError:

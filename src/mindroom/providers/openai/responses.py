@@ -61,6 +61,20 @@ __all__ = ["ResponsesAdapter", "recover_sticky_replay"]
 _STICKY_PROVIDER_ERROR = "can only be processed by the provider that created it"
 
 
+def _effective_organization(settings: ResponsesSettings) -> str | None:
+    """Return the configured organization the Responses wire sends, without exposing the header maps."""
+    client = settings.client_params or {}
+    extra = (settings.request_params or {}).get("extra_headers", settings.extra_headers)
+    defaults = client.get("default_headers", settings.default_headers)
+    for headers in (extra, defaults):
+        if isinstance(headers, Mapping):
+            for name, value in reversed(tuple(headers.items())):
+                if name.lower() == "openai-organization":
+                    return value if isinstance(value, str) else None
+    organization = client.get("organization", settings.organization)
+    return organization if isinstance(organization, str) else None
+
+
 def recover_sticky_replay(
     wire: ResponsesWire,
     settings: ResponsesSettings,
@@ -104,9 +118,11 @@ class ResponsesAdapter:
     def model_params(self) -> dict[str, Any]:
         """The route's JSON-safe, non-secret settings."""
         settings = self.settings
-        # Raw client options may contain credentials; expose only the effective organization.
-        organization = (settings.client_params or {}).get("organization", settings.organization)
-        return settings_params(replace(settings, organization=organization))
+        organization = _effective_organization(settings)
+        params = settings.request_params
+        if params is not None and "extra_headers" in params:
+            params = {key: value for key, value in params.items() if key != "extra_headers"}
+        return settings_params(replace(settings, organization=organization, request_params=params))
 
     @property
     def token_counter(self) -> TokenCounter:

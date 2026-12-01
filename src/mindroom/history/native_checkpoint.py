@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import run_coroutine_until_complete
@@ -203,7 +202,7 @@ async def prepare_native_before_reply(
     return prefix_size, run
 
 
-async def compact_native_scope(  # noqa: C901 - keep the provider call and guarded commit boundaries together
+async def compact_native_scope(  # noqa: C901, PLR0915 - keep the provider call and guarded commit boundaries together
     context: ScopeSessionContext,
     plan: ResolvedHistoryExecutionPlan,
     fork: SummaryFork,
@@ -304,27 +303,24 @@ async def compact_native_scope(  # noqa: C901 - keep the provider call and guard
         mode="auto",
     )
 
-    async def append() -> bool:
-        return await run_session_storage_operation(
-            lambda: storage,
-            partial(
-                persist_native_after_checkpoint,
-                session=session,
-                basis=basis,
-                tail=tail,
-                runs=runs,
-                checkpoint=checkpoint,
-            ),
-        )
+    committed = False
 
-    async def commit_and_report() -> CompactionOutcome:
-        try:
-            if not await (append() if guard_commit is None else guard_commit(append)):
-                raise ConversationChangedError  # noqa: TRY301 - reload on either the guard or the append rejecting
-        except ConversationChangedError:
-            await run_session_storage_operation(lambda: storage, lambda opened: opened.reload_log(session))
-            raise
-        # Once the append succeeds, shutdown or foreground activity cannot skip its completion.
+    def persist(opened: ConversationStore) -> bool:
+        nonlocal committed
+        committed = persist_native_after_checkpoint(
+            opened,
+            session=session,
+            basis=basis,
+            tail=tail,
+            runs=runs,
+            checkpoint=checkpoint,
+        )
+        return committed
+
+    async def append() -> bool:
+        return await run_session_storage_operation(lambda: storage, persist)
+
+    async def report() -> CompactionOutcome:
         return await run_coroutine_until_complete(
             report_committed(
                 outcome,
@@ -336,6 +332,20 @@ async def compact_native_scope(  # noqa: C901 - keep the provider call and guard
                 complete=complete,
             ),
         )
+
+    async def commit_and_report() -> CompactionOutcome:
+        try:
+            if not await (append() if guard_commit is None else guard_commit(append)):
+                raise ConversationChangedError  # noqa: TRY301 - reload on either the guard or the append rejecting
+        except ConversationChangedError:
+            await run_session_storage_operation(lambda: storage, lambda opened: opened.reload_log(session))
+            raise
+        except asyncio.CancelledError:
+            # The storage lane can commit before re-raising cancellation; the guard has released its lock now.
+            if committed:
+                await report()
+            raise
+        return await report()
 
     commit = commit_and_report()
     outcome = await (run_coroutine_until_complete(commit) if guard_commit is None else commit)
