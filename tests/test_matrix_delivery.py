@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
 import pytest
@@ -14,6 +15,8 @@ from nio import crypto
 from structlog.testing import capture_logs
 
 from mindroom.delivery_gateway import _matrix_delivery_failure_reason
+from mindroom.event_journal import DeliveryStage
+from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker, PermanentDeliveryError
 from mindroom.matrix.client_delivery import (
     DeliveredMatrixEvent,
     MatrixDeliveryFailure,
@@ -21,6 +24,7 @@ from mindroom.matrix.client_delivery import (
     build_edit_event_content,
     edit_message_outcome,
     edit_message_result,
+    prepare_message_content,
     resolve_room_encryption_outcome,
     send_message_outcome,
     send_message_result,
@@ -30,6 +34,9 @@ from mindroom.matrix.large_messages import _MATRIX_EVENT_HARD_LIMIT, _calculate_
 if TYPE_CHECKING:
     from collections.abc import Callable
     from io import BytesIO
+
+    from mindroom.event_journal import EventJournalStore, MatrixDelivery
+    from mindroom.event_journal.models import PermanentDeliveryFailure
 
 
 def _mock_client(*, encrypted: bool = False) -> AsyncMock:
@@ -194,10 +201,8 @@ def test_edit_fallback_formatted_body_is_the_new_html_without_the_marker() -> No
     """Only the plain-text fallback is marked; the HTML one deliberately is not.
 
     The envelope declares ``org.matrix.custom.html`` at top level, so a client
-    that renders the fallback rich shows ``formatted_body``. Ours is the new
-    HTML verbatim -- the replacement's when it has one, the raw new text when
-    it does not -- and never gains the ``"* "`` the plain body gets. Pinned
-    because the asymmetry is invisible from either half alone.
+    that renders the fallback rich shows the replacement's HTML verbatim,
+    without the ``"* "`` the plain body gets.
     """
     with_html = build_edit_event_content(
         event_id="$original:localhost",
@@ -214,14 +219,22 @@ def test_edit_fallback_formatted_body_is_the_new_html_without_the_marker() -> No
     assert with_html["formatted_body"] == "<p>the corrected answer</p>"
     assert with_html["body"] == "* the corrected answer"
 
-    without_html = build_edit_event_content(
+
+@pytest.mark.parametrize("extra_content", [None, {"format": "org.matrix.custom.html", "formatted_body": 42}])
+def test_plain_edit_fallback_does_not_treat_raw_markdown_as_html(extra_content: dict[str, object] | None) -> None:
+    """A stale format in either input does not make the marked plain body HTML."""
+    text = "| col |\n<b>raw</b> **bold**"
+    envelope = build_edit_event_content(
         event_id="$original:localhost",
-        new_content={"body": "the corrected answer", "msgtype": "m.text"},
-        new_text="the corrected answer",
+        new_content={"body": text, "msgtype": "m.text", "format": "org.matrix.custom.html"},
+        new_text=text,
+        extra_content=extra_content,
     )
 
-    assert without_html["format"] == "org.matrix.custom.html"
-    assert without_html["formatted_body"] == "the corrected answer"
+    assert envelope["body"] == f"* {text}"
+    assert envelope["m.new_content"]["body"] == text
+    assert "format" not in envelope
+    assert "formatted_body" not in envelope
 
 
 def test_edit_fallback_body_survives_extra_content_metadata() -> None:
@@ -405,6 +418,23 @@ async def test_send_message_outcome_maps_an_unrepresentable_payload() -> None:
 
     assert isinstance(outcome, MatrixDeliveryFailure)
     assert outcome.kind is MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE
+    client.room_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_prepare_message_content_reports_a_local_sidecar_error_as_retryable() -> None:
+    """Callers preparing durable content get a sanitized failure, not a fallback payload to persist."""
+    client = _mock_client()
+    client.upload.side_effect = nio.LocalProtocolError("local transport detail")
+    content = {"body": "x" * 70_000, "msgtype": "m.text"}
+
+    outcome = await prepare_message_content(client, "!room:localhost", content)
+
+    assert outcome == MatrixDeliveryFailure(
+        MatrixDeliveryFailureKind.SEND_EXCEPTION,
+        "Failed to upload Matrix message sidecar",
+    )
+    client.upload.assert_awaited_once()
     client.room_send.assert_not_awaited()
 
 
@@ -689,3 +719,113 @@ def test_gateway_failure_vocabulary_covers_every_failure_kind() -> None:
     assert len(set(reasons.values())) == len(MatrixDeliveryFailureKind)
     assert all("detail" in reason for reason in reasons.values())
     assert _matrix_delivery_failure_reason(None) == "matrix delivery failed"
+
+
+@pytest.mark.asyncio
+async def test_materialization_cas_protects_against_concurrent_preparers(
+    journal_database: Callable[[], EventJournalStore],
+) -> None:
+    """Only the current intent can be installed or failed, and only one payload can win."""
+    first, second = journal_database(), journal_database()
+    try:
+        one, two = first.principal("@agent:localhost"), second.principal("@agent:localhost")
+        key = {"delivery_id": "response", "stage": DeliveryStage.FINAL}
+        old = {"content": {"body": "old"}}
+        new = {"content": {"body": "new"}}
+        await one.enqueue_matrix_delivery(**key, room_id="!room:localhost", thread_id=None, response_intent=old)
+        assert await one.claim_matrix_delivery(**key) is None
+        await two.enqueue_matrix_delivery(**key, room_id="!room:localhost", thread_id=None, response_intent=new)
+        await one.record_permanent_matrix_delivery_failure(**key, expected_response_intent=old, reason="stale refusal")
+        assert not await one.materialize_matrix_delivery(
+            **key,
+            expected_response_intent=old,
+            expected_result=None,
+            payload={"body": "stale"},
+            result=None,
+        )
+        # Re-enqueueing just the result must invalidate the old preparation too.
+        updated_result = {"answer": "new result"}
+        await two.enqueue_matrix_delivery(
+            **key,
+            room_id="!room:localhost",
+            thread_id=None,
+            response_intent=new,
+            result=updated_result,
+        )
+        assert not await one.materialize_matrix_delivery(
+            **key,
+            expected_response_intent=new,
+            expected_result=None,
+            payload={"body": "stale result"},
+            result=None,
+        )
+        pending = await one.load_matrix_delivery(**key)
+        assert pending is not None
+        assert pending.result == updated_result
+        winners = await asyncio.gather(
+            *(
+                contender.materialize_matrix_delivery(
+                    **key,
+                    expected_response_intent=new,
+                    expected_result=updated_result,
+                    payload={"body": label},
+                    result={**updated_result, "winner": label},
+                )
+                for contender, label in ((one, "one"), (two, "two"))
+            ),
+        )
+        winner = "one" if winners == [True, False] else "two"
+        assert sum(winners) == 1
+        assert not await two.retire_unattempted_intent(pending)  # Even before the winner claims.
+        await one.record_permanent_matrix_delivery_failure(**key, expected_response_intent=new, reason="late refusal")
+        claimed = await one.claim_matrix_delivery(**key)
+        assert claimed is not None
+        assert claimed.payload is not None
+        assert claimed.response_intent is None
+        assert claimed.payload["body"] == winner
+        assert claimed.result == {**updated_result, "winner": winner}
+        assert not await two.retire_unattempted_intent(pending)
+    finally:
+        await first.close()
+        await second.close()
+
+
+@pytest.mark.asyncio
+async def test_prepare_refusal_reports_an_ack_that_won_after_the_refusal_cas(journal_store: EventJournalStore) -> None:
+    """A losing preparer returns the outcome its reread observed, without another send."""
+    store = journal_store.principal("agent@alice")
+    key = {"delivery_id": "answer", "stage": DeliveryStage.FINAL}
+    await store.enqueue_matrix_delivery(
+        **key,
+        room_id="!room:localhost",
+        thread_id=None,
+        response_intent={"body": "sample"},
+    )
+    record_failure = store.record_permanent_matrix_delivery_failure
+
+    async def prepare(pending: MatrixDelivery, *, resolved_edits_event_id: str | None, for_recovery: bool) -> bool:
+        assert resolved_edits_event_id is None
+        assert not for_recovery
+        assert pending.response_intent is not None
+        assert await store.materialize_matrix_delivery(
+            **key,
+            expected_response_intent=pending.response_intent,
+            expected_result=None,
+            payload={"body": "winner's wire payload"},
+            result=None,
+        )
+        assert await store.claim_matrix_delivery(**key)
+        msg = "losing preparer's refusal"
+        raise PermanentDeliveryError(msg)
+
+    async def record_then_ack(*, reason: str, **_kwargs: object) -> PermanentDeliveryFailure:
+        failure = await record_failure(**key, reason=reason, expected_response_intent={"body": "sample"})
+        assert failure.acknowledged_event_id is None
+        await store.acknowledge_matrix_delivery(**key, event_id="$winner", delivered_projections=())
+        return failure
+
+    send = AsyncMock()
+    worker = MatrixDeliveryWorker(store=store, send=send, prepare_before_claim=prepare)
+    with patch.object(type(store), "record_permanent_matrix_delivery_failure", side_effect=record_then_ack):
+        assert await worker.flush(**key) == "$winner"
+    send.assert_not_awaited()

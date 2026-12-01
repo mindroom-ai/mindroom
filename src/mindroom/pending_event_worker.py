@@ -197,25 +197,26 @@ class PendingEventWorker:
     async def wait_stopped(self, *, timeout_seconds: float | None) -> bool:
         """Retain unfinished owners when the caller's shutdown budget expires."""
         tasks = self._owned_tasks()
-        if tasks:
-            done, pending = await asyncio.wait(tasks, timeout=timeout_seconds)
-            if pending:
-                return False
+        done, pending = await asyncio.wait(tasks, timeout=timeout_seconds) if tasks else (set(), set())
+        if pending:
+            return False
+        try:
             for task in done:
                 if not task.cancelled():
                     task.result()
-        self._pump = None
-        self._retry = None
-        self._deferral_scan = None
-        self._lanes.clear()
-        self._rooms = {
-            room_id: _RoomProgress(deferred_count=progress.deferred_count)
-            for room_id, progress in self._rooms.items()
-            if progress.deferred_count
-        }
-        self._ready_rooms.clear()
-        self._room_retries.clear()
-        self._scan_cursor = self._scanned_through = None
+        finally:
+            self._pump = None
+            self._retry = None
+            self._deferral_scan = None
+            self._lanes.clear()
+            self._rooms = {
+                room_id: _RoomProgress(deferred_count=progress.deferred_count)
+                for room_id, progress in self._rooms.items()
+                if progress.deferred_count
+            }
+            self._ready_rooms.clear()
+            self._room_retries.clear()
+            self._scan_cursor = self._scanned_through = None
         return True
 
     async def stop(self, *, shutdown_intent: RuntimeShutdownIntent = GENERIC_SHUTDOWN) -> None:

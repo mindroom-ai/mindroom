@@ -338,12 +338,12 @@ def _sent_events(room_send: AsyncMock) -> list[dict[str, Any]]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("uploads", [True, False], ids=["sidecar", "upload-failure-fallback"])
-async def test_a_late_bound_sidecar_preview_freezes_clean_preview_body_as_row_new_text(
+async def test_a_late_bound_sidecar_preview_freezes_the_complete_edit_envelope(
     tmp_path: Path,
     journal_store: EventJournalStore,
     uploads: bool,
 ) -> None:
-    """A late-bound row preview freezes its clean marker-free preview body as ``new_text`` for claim-time wrapping."""
+    """Once a late-bound row has a target, preparation sizes and freezes the actual edit."""
     outbox = journal_store.principal("agent@alice")
     room_send = AsyncMock(
         side_effect=[None, nio.RoomSendResponse("$reply", _ROOM), nio.RoomSendResponse("$edit", _ROOM)],
@@ -374,26 +374,25 @@ async def test_a_late_bound_sidecar_preview_freezes_clean_preview_body_as_row_ne
     assert row is not None
     assert row.reply_row is not None
     assert (row.edits_event_id, row.acknowledged_event_id) == ("$reply", "$edit")
-    assert "m.new_content" not in row.payload
-    assert row.reply_row.new_text == row.payload["body"]
     placeholder_sent, placeholder_resent, wire = _sent_events(room_send)
     assert placeholder_sent == placeholder_resent
+    assert wire == row.payload
     assert wire["m.relates_to"] == {"rel_type": "m.replace", "event_id": "$reply"}
-    assert wire["m.new_content"] == row.payload
-    assert wire["body"] == f"* {row.payload['body']}"
     assert wire["body"].startswith("* xxxx")
     assert ("io.mindroom.long_text" in wire["m.new_content"]) is uploads
     _assert_no_raw_markers_on_wire(wire)
     if uploads:
         frozen = {**replacement, DURABLE_DELIVERY_ID_KEY: row.payload[DURABLE_DELIVERY_ID_KEY]}
-        file = row.payload["file"]
+        file = wire["m.new_content"]["file"]
         uploaded = decrypt_media_bytes(
             sidecars[0],
             key=file["key"]["k"],
             sha256=file["hashes"]["sha256"],
             iv=file["iv"],
         )
-        assert json.loads(uploaded) == frozen
+        full = json.loads(uploaded)
+        assert full["m.new_content"] == frozen
+        assert full["m.relates_to"] == wire["m.relates_to"]
 
 
 def test_pre_upgrade_late_bound_sidecar_row_keeps_verbatim_new_text_for_exact_recovery() -> None:

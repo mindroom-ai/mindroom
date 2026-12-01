@@ -16,6 +16,7 @@ from pydantic import (
     model_validator,
 )
 
+from mindroom.agent_cli.json_io import MAX_LONG_POLL_SECONDS
 from mindroom.agent_cli.json_io import canonical_json as _canonical_json
 from mindroom.config.tool_aliases import canonical_tool_name
 
@@ -73,6 +74,7 @@ class ToolCallOperation(_Operation):
     stream: bool = False
     # Return the structured value to the owning command window, by reference if too large for the receipt.
     raw_result: bool = False
+    wait: float | None = Field(default=None, ge=0, le=MAX_LONG_POLL_SECONDS, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def _validate_result_mode(self) -> ToolCallOperation:
@@ -82,9 +84,21 @@ class ToolCallOperation(_Operation):
         return self
 
     @property
+    def submit_wait(self) -> float:
+        """Long-poll only for calls that do not stream their output."""
+        return 0.0 if self.stream else (self.wait or 0.0)
+
+    @property
     def canonical_arguments_json(self) -> str:
         """Return the exact JSON representation retained by the live response owner."""
         return _canonical_json(self.arguments)
+
+
+class CallResultAckOperation(_Operation):
+    """Release a referenced result after its owning command has read it."""
+
+    operation: Literal["calls.result.ack"]
+    call_id: _WIRE_UUID
 
 
 class ContextListOperation(_Operation):
@@ -126,6 +140,7 @@ AgentCliOperation = Annotated[
     | ToolSearchOperation
     | ToolDescribeOperation
     | ToolCallOperation
+    | CallResultAckOperation
     | ContextListOperation
     | ContextReadOperation,
     Field(discriminator="operation"),

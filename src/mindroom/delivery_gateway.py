@@ -9,8 +9,9 @@ from collections import ChainMap
 from collections.abc import Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
+from functools import partial
 from html import escape as html_escape
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
 from uuid import NAMESPACE_URL, uuid5
 from weakref import WeakValueDictionary
 
@@ -45,7 +46,6 @@ from mindroom.event_journal.replies import (
     PreparedReplyRow,
     ReplyRowEnqueue,
     ReplyRowRequest,
-    edit_delivery_id,
 )
 from mindroom.failure_text import failure_text
 from mindroom.final_delivery import (
@@ -75,6 +75,7 @@ from mindroom.matrix.client_delivery import (
 from mindroom.matrix.inline_media import attach_inline_media
 from mindroom.matrix.large_messages import (
     MatrixEventTooLargeError,
+    MatrixSidecarUploadError,
     fit_reasoning_to_ordinary_event,
     prepare_large_message,
 )
@@ -152,6 +153,7 @@ if TYPE_CHECKING:
         CompactionLifecycleProgress,
         CompactionLifecycleStart,
         CompactionOutcome,
+        PendingIdleCompaction,
     )
     from mindroom.hooks import MessageEnvelope
     from mindroom.response_lifecycle import ResponseHookService
@@ -184,24 +186,15 @@ class _ReplyStreamHooks:
     progress_delivered: ProgressDelivered
 
 
-@dataclass(frozen=True, slots=True)
-class _PreparedWirePayload:
-    """One frozen primary event plus any lossless continuation events."""
+type _FailedDeliveries = frozenset[tuple[str, DeliveryStage]]
+
+
+class _ResponseIntent(TypedDict):
+    """Captured response content, before choosing its physical Matrix envelope."""
 
     content: dict[str, Any]
-    continuation_payloads: tuple[dict[str, Any], ...] = ()
-    # Whether the content is a preview of a message too large for one event, not the message itself.
-    previews: bool = False
-
-
-def _result_with_segment_payloads(
-    result: dict[str, object] | None,
-    prepared: _PreparedWirePayload | MatrixDeliveryFailure,
-) -> dict[str, object] | None:
-    """Store continuation payloads in local outbox state, never on Matrix."""
-    if isinstance(prepared, MatrixDeliveryFailure) or not prepared.continuation_payloads:
-        return result
-    return {**(result or {}), _SEGMENT_PAYLOADS_RESULT_KEY: list(prepared.continuation_payloads)}
+    new_text: NotRequired[str]
+    continuation_reply_to_event_id: str | None
 
 
 def _continuation_payloads(result: Mapping[str, object] | None) -> tuple[dict[str, Any], ...]:
@@ -426,22 +419,20 @@ def _shown_before(reply: rl.Reply, handle: SpanHandle | None) -> Presentation:
 
 
 def _reply_row_wire_content(claimed: MatrixDelivery) -> dict[str, Any]:
-    """Return the event one claimed row sends, wrapping a reply edit whose target was bound late.
+    """Reproduce the envelope of a claimed, pre-upgrade wrapperless reply edit.
 
-    A reply row prepared before the reply's create was acknowledged stores the
-    replacement content alone; its target is the event that create bound,
-    known only when the row is claimed. Wrapping is deterministic, so a resend
-    sends the same bytes under the same transaction ID.
+    An attempted legacy row must match the physical event it sent, including
+    its outer HTML fallback for plain text. New intents freeze the full edit
+    envelope before claim and never take this compatibility path.
     """
+    assert claimed.payload is not None, "a claimed delivery has a wire payload"
     payload = dict(claimed.payload)
     if claimed.reply_id is None or claimed.edits_event_id is None or "m.new_content" in payload:
         return payload
-    new_text = None if claimed.reply_row is None else claimed.reply_row.new_text
-    envelope = build_edit_event_content(
-        event_id=claimed.edits_event_id,
-        new_content=payload,
-        new_text=new_text if new_text is not None else str(payload.get("body", "")),
-    )
+    stored_text = None if claimed.reply_row is None else claimed.reply_row.new_text
+    new_text = stored_text if stored_text is not None else str(payload.get("body", ""))
+    envelope = build_edit_event_content(event_id=claimed.edits_event_id, new_content=payload, new_text=new_text)
+    envelope.update(format="org.matrix.custom.html", formatted_body=payload.get("formatted_body", new_text))
     envelope[DURABLE_DELIVERY_ID_KEY] = payload.get(DURABLE_DELIVERY_ID_KEY)
     return envelope
 
@@ -494,6 +485,7 @@ class SendTextRequest:  # noqa: D101
     delivery_result: dict[str, object] | None = None
     # Set when this send is a durable write of an agent or team reply.
     reply_write: ReplyWrite | None = None
+    failed_deliveries: _FailedDeliveries | None = None
 
 
 @dataclass(frozen=True)
@@ -506,6 +498,7 @@ class EditTextRequest:  # noqa: D101
     delivery_result: dict[str, object] | None = None
     # Set when this edit is a durable write of an agent or team reply.
     reply_write: ReplyWrite | None = None
+    failed_deliveries: _FailedDeliveries | None = None
 
 
 @dataclass(frozen=True)
@@ -526,6 +519,10 @@ class MatrixCompactionLifecycle:
     delivery_gateway: DeliveryGateway
     target: MessageTarget
     reply_to_event_id: str | None
+
+    def record_idle(self, pending: PendingIdleCompaction, on_delivered: Callable[[], Awaitable[None]]) -> bool:  # noqa: ARG002
+        """Leave idle compactions for a reply rather than sending a separate notice."""
+        return False
 
     async def start(self, event: CompactionLifecycleStart) -> str | None:
         """Send the initial visible lifecycle notice."""
@@ -721,7 +718,10 @@ class DeliveryGateway:
         does not -- under the event ID of the message that really was sent.
         """
         row = await self.deps.outbox.load_matrix_delivery(delivery_id=turn_id, stage=stage)
-        content = dict(row.payload) if row is not None else fallback
+        if row is None:
+            return DeliveredMatrixEvent(event_id=event_id, content_sent=fallback)
+        assert row.payload is not None, "an acknowledged delivery has a wire payload"
+        content = dict(row.payload)
         return DeliveredMatrixEvent(event_id=event_id, content_sent=content)
 
     async def _send_claimed(
@@ -861,6 +861,7 @@ class DeliveryGateway:
         send: SendDelivery,
         *,
         handoff: Callable[[tuple[str, ...]], None] | None,
+        on_preparation_failure: Callable[[MatrixDeliveryFailure], None] | None = None,
     ) -> MatrixDeliveryWorker:
         """Return the outbox writer, for a live delivery or for recovery.
 
@@ -886,6 +887,7 @@ class DeliveryGateway:
             delivery_locks=self._delivery_turn_locks,
             reply_row_resolved=self.deps.reply_row_resolved,
             run_reply_effects=self._run_reply_effects,
+            prepare_before_claim=partial(self._prepare_unattempted_delivery, on_failure=on_preparation_failure),
         )
 
     def _recovery_worker(self) -> MatrixDeliveryWorker:
@@ -972,9 +974,30 @@ class DeliveryGateway:
         worker = self._recovery_worker()
         outcome = await worker.recover()
         # Debt a crash or an earlier failure left: notes owed, events to redact.
+        unsettled_debt = 0
         for reply in await self.deps.outbox.replies.with_pending_work():
-            await self.settle_reply_debt(reply.reply_id)
-        return outcome
+            if not await self.settle_reply_debt(reply.reply_id, failed_deliveries=outcome.failed_deliveries):
+                unsettled_debt += 1
+        return replace(outcome, failed=outcome.failed + unsettled_debt)
+
+    async def _frozen_delivery(self, delivery_id: str, stage: DeliveryStage) -> MatrixDelivery | None:
+        """Find a retry that no longer needs admission or preparation as a new response."""
+        row = await self.deps.outbox.load_matrix_delivery(delivery_id=delivery_id, stage=stage)
+        return row if row is not None and (row.attempted or row.acknowledged_event_id is not None) else None
+
+    async def _frozen_reply_payload(self, write: ReplyWrite) -> Mapping[str, object] | None:
+        """Recognize the same reused rows as the transactional reply decision."""
+        if write.stage not in {DeliveryStage.INITIAL, DeliveryStage.FINAL}:
+            return None  # EDITs are sequenced writes, not the reusable INITIAL/FINAL slots.
+        row = await self._frozen_delivery(write.span.delivery_id, write.stage)
+        if row is None or row.reply_id is None:
+            return None
+        if write.create is not None:
+            # An interactive acknowledgement can reuse the reply created by its first write.
+            return row.payload
+        if row.reply_id != write.reply_id or (write.stage is DeliveryStage.FINAL and row.span_id != write.span.span_id):
+            return None
+        return row.payload
 
     async def _send_content(  # noqa: PLR0911
         self,
@@ -997,6 +1020,7 @@ class DeliveryGateway:
                 content=content,
                 new_text=None,
                 result=request.delivery_result,
+                failed_deliveries=request.failed_deliveries,
             )
         if request.delivery_turn_id is None:
             return await send_message_outcome(client, room_id, content, transaction_id=request.transaction_id)
@@ -1009,50 +1033,33 @@ class DeliveryGateway:
                 requested_delivery = delivered
             return delivered.event_id
 
-        # Prepared before the row is written, so the frozen payload is the one
-        # that goes on the wire. Uploading the sidecar after the claim left the
-        # row holding the oversized original while Matrix received an MXC
-        # reference, and a recovery resend would upload again -- minting a new
-        # MXC, and new encrypted-file keys, under a transaction ID the
-        # homeserver had already accepted. An attempted row is already frozen,
-        # so preparation is skipped and `enqueue` leaves that stored payload
-        # untouched for the claimed send below.
-        prepared = await self._prepared_for_the_wire(
-            room_id,
-            content,
-            turn_id=request.delivery_turn_id,
-            stage=DeliveryStage.FINAL,
-            continuation_thread_id=request.target.resolved_thread_id,
-            continuation_reply_to_event_id=request.target.reply_to_event_id,
-        )
-        if isinstance(prepared, MatrixDeliveryFailure):
-            if prepared.kind is not MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE:
-                return prepared
-            preparation_failure: MatrixDeliveryFailure | None = prepared
-        else:
-            preparation_failure = None
-            content = prepared.content
-        delivery_result = _result_with_segment_payloads(request.delivery_result, prepared)
-
+        existing = await self._frozen_delivery(request.delivery_turn_id, DeliveryStage.FINAL)
+        payload = None if existing is None else existing.payload
+        intent = None
+        if payload is None:
+            intent = await self._capture_response_intent(request.target, content)
+            if isinstance(intent, MatrixDeliveryFailure):
+                return intent
+        preparation_failures: list[MatrixDeliveryFailure] = []
         try:
-            event_id = await self._response_delivery(send, handoff=self.deps.turn_handoff).deliver(
+            event_id = await self._response_delivery(
+                send,
+                handoff=self.deps.turn_handoff,
+                on_preparation_failure=preparation_failures.append,
+            ).deliver(
                 delivery_id=request.delivery_turn_id,
                 stage=DeliveryStage.FINAL,
                 room_id=room_id,
                 thread_id=request.target.resolved_thread_id,
-                payload=content,
-                result=delivery_result,
-                permanent_failure_reason=(
-                    _matrix_delivery_failure_reason(preparation_failure) if preparation_failure is not None else None
-                ),
+                payload=payload,
+                response_intent=intent,
+                result=request.delivery_result,
                 turn_key=request.delivery_turn_key,
             )
         except _DeliveryRefusedError as exc:
             return exc.failure
         if event_id is None:
-            # The delivery was withdrawn by membership or ended in an explicit
-            # permanent failure, so there is nothing left for recovery to send.
-            return preparation_failure
+            return preparation_failures[-1] if preparation_failures else None
         if requested_delivery is not None and requested_delivery.event_id == event_id:
             return requested_delivery
         # The delivery was already acknowledged, so nothing was sent and the
@@ -1060,6 +1067,29 @@ class DeliveryGateway:
         # reached the room; reporting it as a failed send would make a
         # delivered answer look lost and invite a duplicate.
         return await self._acknowledged_delivery(request.delivery_turn_id, DeliveryStage.FINAL, event_id, content)
+
+    async def _capture_reply_row(
+        self,
+        write: ReplyWrite,
+        target: MessageTarget,
+        content: dict[str, Any],
+        new_text: str | None,
+        result: dict[str, object] | None,
+    ) -> PreparedReplyRow | MatrixDeliveryFailure:
+        """Only a new reply write requires admission and a response intent."""
+        payload = await self._frozen_reply_payload(write)
+        if payload is not None:
+            return PreparedReplyRow(payload=payload, result=result)
+        intent = await self._capture_response_intent(
+            target,
+            content,
+            new_text=None if write.stage is DeliveryStage.INITIAL else new_text,
+        )
+        return (
+            intent
+            if isinstance(intent, MatrixDeliveryFailure)
+            else PreparedReplyRow(response_intent=intent, result=result)
+        )
 
     async def _deliver_reply_write(  # noqa: C901
         self,
@@ -1069,59 +1099,19 @@ class DeliveryGateway:
         content: dict[str, Any],
         new_text: str | None,
         result: dict[str, object] | None,
+        failed_deliveries: _FailedDeliveries | None = None,
     ) -> MatrixSendOutcome | None:
         """Send one durable write of a reply as its next row, after the reply's earlier rows.
 
-        The payload is prepared and enqueued under the reply's sending lock,
-        and earlier rows whose outcome is unknown are flushed before it; an
-        edit whose target the reply's create has not bound yet is aimed at it
-        when claimed. The lifecycle rule decides the row inside its enqueue
-        transaction; a rule that writes no row raises ``ReplyWriteRefusedError``
-        and nothing is sent. The returned event is the one the reply shows on.
+        The lifecycle rule decides the row and its target inside the enqueue transaction.
+        An earlier create may still have to bind the target before the edit can be
+        prepared. A rule that writes no row raises ``ReplyWriteRefusedError``.
+        The returned event is the one the reply shows on.
         """
-
-        async def prepare() -> PreparedReplyRow:
-            reply = await self.deps.outbox.replies.load(write.reply_id)
-            assert reply is not None or write.create is not None, "a reply exists while its rows are written"
-            event_id = None if reply is None else reply.event_id
-            stage = write.stage
-            delivery_id = write.span.delivery_id
-            if stage is DeliveryStage.EDIT:
-                assert reply is not None
-                delivery_id = edit_delivery_id(delivery_id, reply.reply_sequence + 1)
-            edits = stage is not DeliveryStage.INITIAL and event_id is not None
-            payload: dict[str, Any] = (
-                build_edit_event_content(event_id=event_id, new_content=content, new_text=new_text or "")
-                if edits and event_id is not None
-                else content
-            )
-            prepared = await self._prepared_for_the_wire(
-                target.room_id,
-                payload,
-                turn_id=delivery_id,
-                stage=stage,
-                continuation_thread_id=target.resolved_thread_id,
-                continuation_reply_to_event_id=event_id if edits else target.reply_to_event_id,
-            )
-            failure_reason = None
-            wrapped_text = new_text or str(content.get("body", ""))
-            if isinstance(prepared, MatrixDeliveryFailure):
-                if prepared.kind is not MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE:
-                    raise _DeliveryRefusedError(_matrix_delivery_failure_reason(prepared), failure=prepared)
-                failure_reason = _matrix_delivery_failure_reason(prepared)
-            else:
-                payload = prepared.content
-                if prepared.previews:
-                    # The fallback of an edit repeats its replacement, which now shows the start of the text.
-                    wrapped_text = str(payload.get("body", ""))
-            return PreparedReplyRow(
-                payload=payload,
-                result=_result_with_segment_payloads(result, prepared),
-                permanent_failure_reason=failure_reason,
-                # Wrapped when the row is claimed, if the reply's create binds an event by then.
-                new_text=wrapped_text if not edits and stage is not DeliveryStage.INITIAL else None,
-            )
-
+        prepared = await self._capture_reply_row(write, target, content, new_text, result)
+        if isinstance(prepared, MatrixDeliveryFailure):
+            return prepared
+        preparation_failures: list[MatrixDeliveryFailure] = []
         recorded: list[ReplyRowEnqueue] = []
         refused_failure: MatrixDeliveryFailure | None = None
 
@@ -1135,6 +1125,7 @@ class DeliveryGateway:
             delivery = await self._response_delivery(
                 self._send_claimed_event,
                 handoff=self.deps.turn_handoff,
+                on_preparation_failure=preparation_failures.append,
             ).deliver_reply_row(
                 ReplyRowRequest(
                     reply_id=write.reply_id,
@@ -1145,14 +1136,24 @@ class DeliveryGateway:
                     stage=write.stage,
                     author_generation=None if write.handle is None else write.handle.runtime.generation,
                 ),
-                prepare=prepare,
+                prepared,
                 enqueue=write.enqueue,
                 on_enqueued=enqueued,
+                failed_deliveries=failed_deliveries,
             )
         except _DeliveryRefusedError as exc:
             # Refused before or while sending: what was recorded still ran its transaction.
             refused_failure = exc.failure
             delivery = ReplyRowDelivery(enqueue=recorded[0] if recorded else None)
+        finally:
+            # Once the outbox owns the entry, a later reply must not repeat it, even if Matrix is down.
+            if (
+                write.handle is not None
+                and not write.placeholder_only
+                and write.handle.compactions.has_pending_acknowledgments()
+                and recorded
+            ):
+                await self._acknowledge_reply_compactions(write.handle.compactions, recorded[0])
         if delivery.enqueue is not None:
             await self._run_reply_effects(delivery.enqueue.applied.post_commit)
             if delivery.enqueue.delivery_id is None:
@@ -1160,16 +1161,45 @@ class DeliveryGateway:
                 # refused: it resolves to the row already recorded.
                 raise ReplyWriteRefusedError(delivery.enqueue.transition)
         if delivery.event_id is None:
-            return refused_failure
+            return refused_failure or (preparation_failures[-1] if preparation_failures else None)
         reply = None if write.handle is None else write.handle.reply
         if reply is None or reply.event_id is None:
             # The reply's create bound its event when Matrix acknowledged it; the span reads it from here on.
             reply = await self.deps.outbox.replies.load(write.reply_id)
             if reply is not None and write.handle is not None:
                 write.handle.note_reply(reply)
-        # Every row shows on the reply's event, even one prepared as a create and aimed at that event when claimed.
+        # Every row shows on the reply's original event, including a late-bound edit.
         event_id = delivery.event_id if reply is None or reply.event_id is None else reply.event_id
         return DeliveredMatrixEvent(event_id=event_id, content_sent=content)
+
+    async def _acknowledge_reply_compactions(self, recorder: ReplyCompactions, row: ReplyRowEnqueue) -> None:
+        """Consume entries only from the actual frozen row, not the regenerated payload of a retry."""
+        if row.delivery_id is None or row.stage is None:
+            return
+        try:
+            frozen = await self.deps.outbox.load_matrix_delivery(delivery_id=row.delivery_id, stage=row.stage)
+        except Exception:
+            self.deps.logger.exception(
+                "Could not read reply row to acknowledge compaction entry",
+                delivery_id=row.delivery_id,
+            )
+            return
+        if (
+            frozen is not None
+            and not frozen.permanently_failed
+            and not frozen.retired
+            and frozen.reply_row is not None
+            and not frozen.reply_row.placeholder_only
+        ):
+            content = (
+                frozen.payload
+                if frozen.payload is not None
+                else frozen.response_intent.get("content")
+                if frozen.response_intent is not None
+                else None
+            )
+            if isinstance(content, Mapping):
+                await recorder.mark_delivered(content.get(constants.COMPACTIONS_CONTENT_KEY))
 
     async def _run_reply_effects(self, effects: tuple[PostCommitEffect, ...]) -> None:
         """Run the work a committed reply transition left for after its commit."""
@@ -1269,7 +1299,12 @@ class DeliveryGateway:
             tool_trace=rendered.tool_trace,
         )
 
-    async def _send_note[T](self, compose: Callable[[], Awaitable[_NoteRow | T]]) -> _SentNote | T:
+    async def _send_note[T](
+        self,
+        compose: Callable[[], Awaitable[_NoteRow | T]],
+        *,
+        failed_deliveries: _FailedDeliveries | None = None,
+    ) -> _SentNote | T:
         """Send the note row ``compose`` builds from its reply as it stands, building it again when the reply changed.
 
         ``compose`` returns something other than a row when the reply needs no note now; that value is returned.
@@ -1284,6 +1319,7 @@ class DeliveryGateway:
                     model=row.model,
                     error_info=row.error_info,
                     provisional=row.provisional,
+                    failed_deliveries=failed_deliveries,
                 )
             except ReplyWriteRefusedError as refused:
                 if refused.transition.outcome is ReplyOutcome.RECOMPUTE:
@@ -1303,6 +1339,7 @@ class DeliveryGateway:
         model: Mapping[str, str] | None = None,
         error_info: Mapping[str, Any] | None = None,
         provisional: Mapping[str, Any] | None = None,
+        failed_deliveries: _FailedDeliveries | None = None,
     ) -> str | None:
         """Send one rendered reply row as an edit of the reply's event, or as its create.
 
@@ -1337,6 +1374,7 @@ class DeliveryGateway:
             tool_trace=list(rendered.tool_trace) or None,
             extra_content=extra_content,
             event_id=event_id,
+            failed_deliveries=failed_deliveries,
         )
 
     async def _send_reply_write(
@@ -1350,6 +1388,7 @@ class DeliveryGateway:
         event_id: str | None,
         skip_mentions: bool = False,
         delivery_result: dict[str, object] | None = None,
+        failed_deliveries: _FailedDeliveries | None = None,
     ) -> str | None:
         """Send one reply row as an edit of ``event_id``, or as the reply's create; return the event it shows on.
 
@@ -1365,6 +1404,7 @@ class DeliveryGateway:
                     extra_content=extra_content,
                     delivery_result=delivery_result,
                     reply_write=write,
+                    failed_deliveries=failed_deliveries,
                 ),
             )
         edited = await self.edit_text(
@@ -1376,6 +1416,7 @@ class DeliveryGateway:
                 extra_content=extra_content,
                 delivery_result=delivery_result,
                 reply_write=write,
+                failed_deliveries=failed_deliveries,
             ),
         )
         return event_id if edited else None
@@ -1617,21 +1658,24 @@ class DeliveryGateway:
         """Return whether a Stop reaction on this event reaches a running reply or a pending create."""
         return await self.deps.outbox.replies.accepts_stop(event_id, room_id)
 
-    async def settle_reply_debt(self, reply_id: str) -> None:
-        """Redact what a reply owes removed and deliver the note it owes, if any.
+    async def settle_reply_debt(self, reply_id: str, *, failed_deliveries: _FailedDeliveries | None = None) -> bool:
+        """Redact what a reply owes removed and deliver its note; return whether both are settled.
 
         A span ending the reply and a background settlement, such as the one a row's acknowledgement starts, can
         overlap. One waits for the other, so nothing is redacted twice and neither returns while the other is still
-        delivering what the reply owes.
+        delivering what the reply owes. Recovery supplies its set of failed deliveries (even if empty), skips
+        a busy reply, and does not wait out an upload outage.
         """
         lock = self._reply_debt_locks.get(reply_id)
         if lock is None:
             lock = asyncio.Lock()
             self._reply_debt_locks[reply_id] = lock
+        if failed_deliveries is not None and lock.locked():
+            return False
         async with lock:
             reply = await self.deps.outbox.replies.load(reply_id)
             if reply is None:
-                return
+                return True
             done = [
                 event_id for event_id in reply.redaction_pending if await self._redact_owed(reply.room_id, event_id)
             ]
@@ -1640,8 +1684,11 @@ class DeliveryGateway:
                     reply_id,
                     lambda current: rl.redactions_done(current, tuple(done), now_ns=time.time_ns()),
                 )
-            if reply.owed_write is not None:
-                await self._flush_owed_write(reply_id)
+            note_settled = reply.owed_write is None or await self._flush_owed_write(
+                reply_id,
+                failed_deliveries=failed_deliveries,
+            )
+            return len(done) == len(reply.redaction_pending) and note_settled
 
     async def _redact_owed(self, room_id: str, event_id: str) -> bool:
         """Redact one event a reply owes removed; a failed attempt stays owed for the next settlement."""
@@ -1659,8 +1706,8 @@ class DeliveryGateway:
         # Gone already, with `M_NOT_FOUND`, is what the redaction was for.
         return True
 
-    async def _flush_owed_write(self, reply_id: str) -> None:
-        """Render and send the note a reply-authored transition owed."""
+    async def _flush_owed_write(self, reply_id: str, *, failed_deliveries: _FailedDeliveries | None = None) -> bool:
+        """Send the owed note; return whether it was resolved or no longer needs sending."""
 
         async def compose() -> _NoteRow | None:
             reply = await self.deps.outbox.replies.load(reply_id)
@@ -1685,27 +1732,33 @@ class DeliveryGateway:
                 error_info=with_error_fallback(owed.error_info, note.text),
             )
 
-        sent = await self._send_note(compose)
-        if sent is None or sent.refused:
-            return
-        owed = sent.row.reply.owed_write
+        sent = await self._send_note(compose, failed_deliveries=failed_deliveries)
+        if sent is None:
+            return True
         current = await self.deps.outbox.replies.load(reply_id)
-        # A note the outbox refuses because the room's membership ended is never sent; one that stays owed
-        # for another reason, such as a payload that could not be prepared yet, the next recovery pass retries.
-        if (
-            owed is not None
-            and current is not None
-            and current.owed_write == owed
-            and not await self.deps.outbox.turn_membership_is_current(
-                turn_id=sent.row.write.span.delivery_id,
-                room_id=current.room_id,
-            )
+        if current is None:
+            return True
+        if current.owed_write is None:
+            # Enqueue clears owed_write before the upload or send. A newly queued note
+            # that is still unresolved will not have been counted by this pass's outbox scan.
+            return sent.event_id is not None or not await self.deps.outbox.unresolved_reply_rows(reply_id)
+
+        owed = sent.row.reply.owed_write
+        if sent.refused or owed is None or current.owed_write != owed:
+            return False
+        if await self.deps.outbox.turn_membership_is_current(
+            turn_id=sent.row.write.span.delivery_id,
+            room_id=current.room_id,
         ):
-            self.deps.logger.warning("reply_owed_write_refused", reply_id=reply_id, note=owed.note)
-            await self.deps.outbox.replies.update(
-                reply_id,
-                lambda latest: rl.owed_write_refused(latest, owed, now_ns=time.time_ns()),
-            )
+            return False
+        # A note the outbox refuses because the room's membership ended is never sent.
+        self.deps.logger.warning("reply_owed_write_refused", reply_id=reply_id, note=owed.note)
+        cleared = await self.deps.outbox.replies.update(
+            reply_id,
+            lambda latest: rl.owed_write_refused(latest, owed, now_ns=time.time_ns()),
+        )
+        remaining = None if cleared is None else cleared.transition.reply
+        return remaining is None or remaining.owed_write is None
 
     async def send_text(self, request: SendTextRequest) -> str | None:
         """Send one response message to a room."""
@@ -1793,6 +1846,7 @@ class DeliveryGateway:
                 content=content,
                 new_text=request.new_text,
                 result=request.delivery_result,
+                failed_deliveries=request.failed_deliveries,
             )
         return await edit_message_outcome(
             client,
@@ -2477,86 +2531,122 @@ class DeliveryGateway:
 
         return transport_is_current
 
-    async def _prepared_for_the_wire(
+    async def _capture_response_intent(
         self,
-        room_id: str,
+        target: MessageTarget,
         content: dict[str, Any],
         *,
-        turn_id: str,
-        stage: DeliveryStage,
-        continuation_thread_id: str | None = None,
-        continuation_reply_to_event_id: str | None = None,
-    ) -> _PreparedWirePayload | MatrixDeliveryFailure:
-        """Prepare a payload for the wire, unless a frozen one already exists.
-
-        Preparation can upload a sidecar, so it must not run for a turn whose
-        row has already been attempted. That row is frozen and `enqueue`
-        refuses to overwrite it, so preparing again would upload an attachment
-        nothing can ever reference -- or fail before the durable payload gets
-        another chance to reach Matrix.
-
-        A durable row may be replayed after room encryption is enabled, and an
-        attempted row cannot be rebuilt. Durable sidecars therefore use the
-        encrypted form before the payload is frozen, even while the room is
-        currently plaintext. Direct sends keep standard plaintext sidecars and
-        rebuild only if encryption changes during their upload.
-        """
-        existing = await self.deps.outbox.load_matrix_delivery(delivery_id=turn_id, stage=stage)
-        if existing is not None and existing.attempted:
-            return _PreparedWirePayload(content=content)
-        client = self._ready_client()
-        encryption_outcome = await resolve_room_encryption_outcome(
-            client,
-            room_id,
+        new_text: str | None = None,
+    ) -> _ResponseIntent | MatrixDeliveryFailure:
+        """Admit the room and snapshot volatile inline-media descriptors before enqueue."""
+        encryption = await resolve_room_encryption_outcome(
+            self._ready_client(),
+            target.room_id,
             operation="prepare_durable_delivery",
         )
-        if isinstance(encryption_outcome, MatrixDeliveryFailure):
-            return encryption_outcome
-        split = self.deps.runtime.config.defaults.large_message_strategy == "split"
+        if isinstance(encryption, MatrixDeliveryFailure):
+            return encryption
+        intent: _ResponseIntent = {
+            "content": attach_inline_media(content, target.room_id, room_encrypted=encryption),
+            "continuation_reply_to_event_id": target.reply_to_event_id,
+        }
+        if new_text is not None:
+            intent["new_text"] = new_text
+        return intent
+
+    async def _prepare_unattempted_delivery(
+        self,
+        pending: MatrixDelivery,
+        *,
+        resolved_edits_event_id: str | None,
+        for_recovery: bool,
+        on_failure: Callable[[MatrixDeliveryFailure], None] | None = None,
+    ) -> bool:
+        """Materialize the actual event and any continuations before the first claim."""
+        assert pending.response_intent is not None
+        intent = cast("_ResponseIntent", pending.response_intent)
+        client = self._ready_client()
+        room_id = pending.room_id
+        encryption = await resolve_room_encryption_outcome(client, room_id, operation="prepare_durable_delivery")
+        if isinstance(encryption, MatrixDeliveryFailure):
+            if on_failure is not None:
+                on_failure(encryption)
+            return False
+        edits_event_id = resolved_edits_event_id or pending.edits_event_id
+        content = intent["content"]
+        if edits_event_id is not None:
+            content = build_edit_event_content(
+                event_id=edits_event_id,
+                new_content=content,
+                new_text=intent.get("new_text") or str(content.get("body", "")),
+            )
         payload = attach_inline_media(
-            matrix_delivery_payload(self.deps.outbox.principal_id, turn_id, stage, content),
+            matrix_delivery_payload(self.deps.outbox.principal_id, pending.delivery_id, pending.stage, content),
             room_id,
-            room_encrypted=encryption_outcome,
+            room_encrypted=encryption,
         )
-        # Reasoning is fitted against what would otherwise segment the reply or move it to a sidecar; durable rows
-        # are sized for encrypted delivery, as prepare_large_message sizes them below.
+        split = self.deps.runtime.config.defaults.large_message_strategy == "split"
         wire_content = fit_reasoning_to_ordinary_event(
             client,
             room_id,
             payload,
             room_encrypted=True,
-            size_limit=first_segment_target_bytes(payload, room_encrypted=encryption_outcome) if split else None,
+            size_limit=first_segment_target_bytes(payload, room_encrypted=encryption) if split else None,
         )
         segmented = (
             segment_matrix_content(
                 wire_content,
-                room_encrypted=encryption_outcome,
-                continuation_thread_id=continuation_thread_id,
-                continuation_reply_to_event_id=continuation_reply_to_event_id,
+                room_encrypted=encryption,
+                continuation_thread_id=pending.thread_id,
+                continuation_reply_to_event_id=edits_event_id or intent["continuation_reply_to_event_id"],
             )
             if split
             else None
         )
+        result = pending.result
         if segmented is not None:
-            # Segments already carry the durable identity copied from wire_content.
+            prepared = segmented.first
+            result = {**(result or {}), _SEGMENT_PAYLOADS_RESULT_KEY: list(segmented.continuations)}
             self.deps.logger.info(
                 "Prepared lossless Matrix response segmentation",
-                delivery_id=turn_id,
-                stage=stage.value,
+                delivery_id=pending.delivery_id,
+                stage=pending.stage.value,
                 continuation_count=len(segmented.continuations),
             )
-            return _PreparedWirePayload(content=segmented.first, continuation_payloads=segmented.continuations)
-        try:
-            prepared = await prepare_large_message(
-                client,
-                room_id,
-                wire_content,
-                room_encrypted=encryption_outcome,
-                prepare_for_encrypted_delivery=True,
-            )
-            return _PreparedWirePayload(content=prepared, previews=prepared is not wire_content)
-        except MatrixEventTooLargeError as error:
-            return MatrixDeliveryFailure(MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE, str(error))
+        else:
+            try:
+                # Freeze sidecars in encrypted form even in plaintext rooms: a retry cannot change
+                # the payload under the same transaction ID if room encryption turns on later.
+                prepared = await prepare_large_message(
+                    client,
+                    room_id,
+                    wire_content,
+                    room_encrypted=encryption,
+                    prepare_for_encrypted_delivery=True,
+                    wait_for_upload_outage=not for_recovery,
+                )
+            except MatrixSidecarUploadError as error:
+                if on_failure is not None:
+                    on_failure(MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, str(error)))
+                return False
+            except MatrixEventTooLargeError as error:
+                failure = MatrixDeliveryFailure(MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE, str(error))
+                if on_failure is not None:
+                    on_failure(failure)
+                raise PermanentDeliveryError(_matrix_delivery_failure_reason(failure)) from error
+        installed = await self.deps.outbox.materialize_matrix_delivery(
+            delivery_id=pending.delivery_id,
+            stage=pending.stage,
+            expected_response_intent=pending.response_intent,
+            expected_result=pending.result,
+            payload=prepared,
+            result=result,
+            edits_event_id=edits_event_id,
+        )
+        if not installed:
+            logger.debug("matrix_delivery_materialization_superseded", delivery_id=pending.delivery_id)
+        # Even if another process won, claim only reads the payload installed in the outbox.
+        return True
 
     def _final_text_transform(self, identity: ResponseIdentity) -> FinalTextTransform:
         """Return the hook that shapes the answer before its terminal payload is built.

@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics
 
 type MediaKind = Literal["audio", "image", "file", "video"]
-type StopReason = Literal["end", "tool_use", "output_limit", "refusal", "content_filter", "incomplete"]
+type StopReason = Literal["end", "tool_use", "output_limit", "refusal", "content_filter", "incomplete", "compaction"]
 type ToolChoice = Literal["none"]
 # How a route enforces an output schema: natively, by a JSON-schema response format, by a forced call of the
 # ``structured_output_tools`` tool, whose arguments are the answer, or only by JSON mode.
@@ -69,6 +69,8 @@ class Capabilities:
     url_media: frozenset[MediaKind] = frozenset()
     native_tool_search: bool = False
     native_compaction: bool = False
+    native_compaction_on_demand: bool = False
+    native_compaction_client_triggered: bool = False
     provider_default_sampling: bool = False
     system_updates: Callable[[ModelRequest], bool] | None = None
     strict_thinking_prefix: Callable[[ModelRequest], bool] | None = None
@@ -235,6 +237,7 @@ class ModelRequest:
     deferred_tools: DeferredTools = DeferredTools()
     portable_replay: bool = False
     native_compaction: NativeCompactionReplay | None = None
+    compact_on_demand: bool = False
     strip_encrypted_replay: bool = False
     fallback_model: str | None = None
     # The retry stage's internal budget, typed ``object`` to keep ``providers.pipeline`` out of this module.
@@ -291,9 +294,11 @@ class StreamProgress:
     It shows that the provider is still sending: idle limits count it as activity, and output consumers skip it.
     ``commits`` marks the start of a hosted tool whose rerun would repeat work or cost (``hosted_tool_started``):
     once an attempt yields it, a retry could run the tool twice, so any later failure of the attempt is final.
+    ``produced_work`` marks model output still buffered by the adapter; it can incur spend but does not block retries.
     """
 
     commits: bool = False
+    produced_work: bool = False
 
 
 # Hosted tools whose rerun repeats no work: a tool search only looks up deferred tool definitions, and a compaction

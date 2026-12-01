@@ -14,7 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -345,7 +345,7 @@ def resolve_call(
         (call.owner_id, call.generation, call.tool_call_id),
     )
     if owner is None:
-        return approval_cards.RecordedApprovalDecision(resolution=None, recorded=False)
+        return approval_cards.RecordedApprovalDecision(resolution=None)
     owner_kind = cast("OwnerKind", str(owner["owner_kind"]))
     if owner_kind == "reply":
         # A failure fence and a decision can arrive through different stores.
@@ -378,14 +378,13 @@ def resolve_call(
     if row["decision"] is not None:
         return approval_cards.RecordedApprovalDecision(
             resolution=None if card is None else approval_cards.terminal_resolution(transaction, card),
-            recorded=False,
             delivery_id=delivery_id,
             card_event_id=card_event_id,
         )
     if owner_kind == "reply" and (
         row["state"] not in {"waiting", "failing"} or int(row["continuation_generation"]) != call.generation
     ):
-        return approval_cards.RecordedApprovalDecision(resolution=None, recorded=False)
+        return approval_cards.RecordedApprovalDecision(resolution=None)
     # Only a paused reply joins a continuation, so only a reply-owned call can carry a failure.
     failure = approval_continuations.failure_of_row(row)
     now = time.time_ns() if now_ns is None else now_ns
@@ -419,30 +418,36 @@ def resolve_call(
             call.tool_call_id,
         ),
     )
-    resolution = (
-        None
-        if card is None
-        else approval_cards.queue_terminal_edit(
+    resolution = None
+    decided_card = None
+    if card is not None:
+        resolution = approval_cards.queue_terminal_edit(
             transaction,
             card,
             status=decision,
             reason=decision_reason,
             metadata=metadata if decision == requested else None,
         )
-    )
+        decided_card = approval_signals.DecidedCard(
+            card.delivery_id,
+            card.card_event_id,
+            card.room_id,
+            status=decision,
+            reason=decision_reason,
+            resolved_by=decided_by,
+            created_grant=decided_by is not None and "auto_approval" in resolution,
+            payload=approval_cards.decode_object_payload(card.payload_json, description="approval card"),
+        )
     # Its waiter wakes, and its card's terminal edit is sent, as this commits, whoever decided it.
-    approval_signals.decided(
-        transaction,
-        call,
-        None if card is None else approval_signals.DecidedCard(card.delivery_id, card_event_id, card.room_id),
+    approval_signals.decided(transaction, call, decided_card)
+    recorded = approval_cards.RecordedApprovalDecision(
+        resolution=resolution,
+        recorded_status=decision,
+        delivery_id=delivery_id,
+        card_event_id=card_event_id,
     )
     if owner_kind != "reply":
-        return approval_cards.RecordedApprovalDecision(
-            resolution=resolution,
-            recorded=True,
-            delivery_id=delivery_id,
-            card_event_id=card_event_id,
-        )
+        return recorded
     continuation_principal_id = str(row["continuation_principal_id"])
     ready = transaction.fetchone(
         """
@@ -459,11 +464,8 @@ def resolve_call(
     )
     continuation = approval_continuations.get(transaction, continuation_principal_id, approval_id=call.owner_id)
     assert continuation is not None, "a paused reply decided in this transaction exists"
-    return approval_cards.RecordedApprovalDecision(
-        resolution=resolution,
-        recorded=True,
-        delivery_id=delivery_id,
-        card_event_id=card_event_id,
+    return replace(
+        recorded,
         continuation_ready=ready is not None,
         continuation_entity_name=continuation.entity_name,
         continuation_room_id=continuation.room_id,

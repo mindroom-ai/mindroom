@@ -55,6 +55,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
+    from mindroom.event_journal import EventJournalStore
+
 
 @pytest.fixture(autouse=True)
 def _reset_inline_media_registry() -> Iterator[None]:
@@ -429,48 +431,52 @@ def test_segmented_messages_never_splits_inline_image_token_in_half() -> None:
 
 
 @pytest.mark.asyncio
-async def test_delivery_gateway_prepared_for_wire_attaches_inline_media_in_encrypted_rooms_only(tmp_path: Path) -> None:
-    """DeliveryGateway._prepared_for_the_wire attaches keys before sizing/freezing in encrypted rooms only."""
+@pytest.mark.parametrize("encrypted_at_recovery", [True, False])
+async def test_durable_intent_keeps_inline_media_across_registry_loss(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    encrypted_at_recovery: bool,
+) -> None:
+    """Capture before enqueue; retain the captured keys only if recovery still sends to an encrypted room."""
     room_id = "!enc:localhost"
-    file1 = _encrypted_file("mxc://hs/gw1")
-    register_inline_media(room_id, "mxc://hs/gw1", file1)
-
+    uri = "mxc://hs/gw1"
+    file = _encrypted_file(uri)
+    register_inline_media(room_id, uri, file)
     runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
     config = bind_runtime_paths(Config(agents={"agent": AgentConfig(display_name="Agent")}), runtime_paths)
-    outbox = SimpleNamespace(principal_id="p1", load_matrix_delivery=AsyncMock(return_value=None))
-
-    def _make_gateway(*, encrypted: bool) -> DeliveryGateway:
-        client = _encrypted_client(room_id, encrypted=encrypted)
-        return DeliveryGateway(
-            DeliveryGatewayDeps(
-                runtime=SimpleNamespace(client=client, config=config, orchestrator=None),
-                runtime_paths=runtime_paths,
-                agent_name="agent",
-                logger=MagicMock(),
-                resolver=SimpleNamespace(),
-                response_hooks=SimpleNamespace(),
-                outbox=outbox,
-                turn_handoff=None,
-                sending_device_id=lambda: "DEV1",
-            ),
-        )
-
-    content = build_message_content("![gw](mxc://hs/gw1)")
-    enc_prepared = await _make_gateway(encrypted=True)._prepared_for_the_wire(
-        room_id=room_id,
-        turn_id="turn-1",
-        stage=DeliveryStage.FINAL,
-        content=content,
+    outbox = journal_store.principal("agent@alice")
+    client = _encrypted_client(room_id)
+    runtime = SimpleNamespace(client=client, config=config, orchestrator=None)
+    deps = DeliveryGatewayDeps(
+        runtime=runtime,
+        runtime_paths=runtime_paths,
+        agent_name="agent",
+        logger=MagicMock(),
+        resolver=SimpleNamespace(),
+        response_hooks=SimpleNamespace(),
+        outbox=outbox,
+        turn_handoff=None,
+        sending_device_id=lambda: "DEV1",
     )
-    assert enc_prepared.content[INLINE_MEDIA_CONTENT_KEY] == {"mxc://hs/gw1": file1}
-
-    plain_prepared = await _make_gateway(encrypted=False)._prepared_for_the_wire(
-        room_id=room_id,
-        turn_id="turn-2",
-        stage=DeliveryStage.FINAL,
-        content=content,
+    intent = await DeliveryGateway(deps)._capture_response_intent(
+        MessageTarget.resolve(room_id, None, None),
+        build_message_content(f"![gw]({uri})"),
     )
-    assert INLINE_MEDIA_CONTENT_KEY not in plain_prepared.content
+    assert isinstance(intent, dict)
+    assert intent["content"][INLINE_MEDIA_CONTENT_KEY] == {uri: file}
+    await outbox.enqueue_matrix_delivery(
+        delivery_id="turn-1",
+        stage=DeliveryStage.FINAL,
+        room_id=room_id,
+        thread_id=None,
+        response_intent=intent,
+    )
+    _REGISTRY.clear()
+    runtime.client = _encrypted_client(room_id, encrypted=encrypted_at_recovery)
+    worker = DeliveryGateway(deps)._recovery_worker()
+    assert (await worker.recover()).recovered == 1
+    sent = runtime.client.room_send.await_args.kwargs["content"]
+    assert sent.get(INLINE_MEDIA_CONTENT_KEY) == ({uri: file} if encrypted_at_recovery else None)
 
 
 def test_attach_inline_media_strips_preexisting_map_when_unencrypted() -> None:

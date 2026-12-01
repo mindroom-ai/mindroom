@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 from google.oauth2.credentials import Credentials
 
-from mindroom.config.models import ModelConfig
+from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import resolve_runtime_paths
 from mindroom.providers.gemini.adapter import build_provider as build_gemini_provider
 from mindroom.providers.ollama.adapter import build_provider as build_ollama_provider
@@ -25,6 +25,7 @@ from tests.providers.golden_support import (
     encoded_response,
     ndjson_response,
     normalized_request,
+    pipeline_provider,
     replay_through_pipeline,
     sse_response,
 )
@@ -110,6 +111,38 @@ async def replay(golden: Golden, root: Path) -> Replay:
 def gemini_sse(*chunks: dict[str, Any], status: int = 200) -> httpx.Response:
     """Return a streamed Gemini reply made of ``chunks``."""
     return sse_response(chunks, status=status)
+
+
+def priced_gemini_model() -> ModelConfig:
+    """Return fresh settings for the provisional-usage fixture's $1/M input model."""
+    return ModelConfig(provider="gemini", id="gemini-test", api_key="test-key", pricing=ModelPricing(input=1, output=2))
+
+
+def gemini_without_final_usage(model: ModelConfig, root: Path, *, with_tool: bool) -> ModelProvider:
+    """Stream a provisional $0.02 reply, optionally after a tool call with $0.10 final usage at $1/M input."""
+    root.mkdir()
+    sends = 0
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        nonlocal sends
+        sends += 1
+        if with_tool and sends == 1:
+            call = {"id": "echo-id", "name": "echo", "args": {"text": "example"}}
+            candidate = {
+                "index": 0,
+                "finishReason": "STOP",
+                "content": {"role": "model", "parts": [{"functionCall": call}]},
+            }
+            return gemini_sse({"candidates": [candidate], "usageMetadata": {"promptTokenCount": 100_000}})
+        return gemini_sse(
+            {
+                "candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": "Done."}]}}],
+                "usageMetadata": {"promptTokenCount": 20_000},
+            },
+            {"candidates": [{"index": 0, "finishReason": "STOP"}]},
+        )
+
+    return pipeline_provider(build_adapter(model.model_dump(exclude_none=True), root, respond))
 
 
 def ollama_ndjson(*chunks: dict[str, Any], status: int = 200) -> httpx.Response:

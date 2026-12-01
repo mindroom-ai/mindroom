@@ -321,7 +321,7 @@ async def bundled_replacement_body(
     return None
 
 
-def _room_message_fallback_body(event: nio.Event) -> str:
+def _room_message_fallback_body(event: nio.Event | nio.BadEvent) -> str:
     """Return one best-effort Matrix body for a room message event."""
     if is_visible_room_message(event):
         return event.body
@@ -353,7 +353,13 @@ def _decrypt_wire_event_source(
     return decrypted.source if decrypted is not None and isinstance(decrypted.source, dict) else None
 
 
-def _decrypt_bundled_replacement(
+def has_redaction_marker(source: Mapping[str, Any]) -> bool:
+    """Recognize a Matrix redaction marker on a wire event or in its unsigned metadata."""
+    unsigned = source.get("unsigned")
+    return "redacted_because" in source or (isinstance(unsigned, dict) and "redacted_because" in unsigned)
+
+
+def decrypt_bundled_replacement(
     client: nio.AsyncClient,
     raw_source: Mapping[str, Any],
     *,
@@ -363,7 +369,11 @@ def _decrypt_bundled_replacement(
 ) -> tuple[dict[str, Any] | None, bool]:
     """Return ``(edit_source, unreadable)`` for the newest same-sender bundled ``m.replace`` edit."""
     for candidate in bundled_replacement_candidates(raw_source):
-        if candidate.get("sender") != sender:
+        if (
+            candidate.get("sender") != sender
+            or (room_id is not None and candidate.get("room_id", room_id) != room_id)
+            or has_redaction_marker(candidate)
+        ):
             continue
         resolved = _decrypt_wire_event_source(client, candidate, room_id)
         if resolved is None:
@@ -395,7 +405,7 @@ def decrypt_event_with_edit(
     if not isinstance(sender, str):
         return decrypted, None
     event_id = decrypted.get("event_id") or raw.get("event_id")
-    edit, unreadable = _decrypt_bundled_replacement(
+    edit, unreadable = decrypt_bundled_replacement(
         client,
         raw,
         sender=sender,
@@ -408,7 +418,7 @@ def decrypt_event_with_edit(
 
 
 async def thread_root_body_preview(
-    event: nio.Event,
+    event: nio.Event | nio.BadEvent,
     *,
     client: nio.AsyncClient,
     config: Config,
@@ -694,8 +704,10 @@ __all__ = [
     "apply_latest_edits_to_messages",
     "bundled_replacement_body",
     "bundled_replacement_candidates",
+    "decrypt_bundled_replacement",
     "decrypt_event_with_edit",
     "extract_visible_edit_body",
+    "has_redaction_marker",
     "is_visible_room_message",
     "message_preview",
     "replace_visible_message",

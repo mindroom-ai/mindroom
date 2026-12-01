@@ -395,7 +395,8 @@ def format_auto_background_message(
     lines = [
         f"Still running after {timeout:g}s; moved to the background (PID {pid}).",
         f"Log: {display_path} (receives ongoing stdout+stderr and ends with the exit status).",
-        f"Wait: end=$((SECONDS+110)); while ((SECONDS<end)) && kill -0 {pid} 2>/dev/null; do sleep 2; done",
+        f"Wait: end=$((SECONDS+110)); while ((SECONDS<end)) && kill -0 {pid} 2>/dev/null; do sleep 2; done "
+        f"&& tail -n 200 -- {shlex.quote(str(log_path.absolute()))}",
         f"Stop: kill -- -{pid}",
         lifetime_line,
     ]

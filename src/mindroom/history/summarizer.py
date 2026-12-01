@@ -113,9 +113,8 @@ class SummaryChunk:
 
 
 class _SummarySource(NamedTuple):
-    unread_runs: list[AnyRunRecord]
     previous_summary: str | None
-    runs: list[AnyRunRecord]
+    runs: Sequence[AnyRunRecord]
 
 
 @timed("system_prompt_assembly.history_prepare.compaction_model_init")
@@ -200,12 +199,15 @@ def _after_native_checkpoint(previous_summary: str | None, runs: Sequence[AnyRun
     removes the summary too.
     """
     basis_by_index: dict[int, str] = {}
-    for index, position, recorded_basis, summary in iter_readable_checkpoints(runs):
-        if (expected := basis_by_index.get(index)) is None:
-            expected = basis_by_index[index] = replay_basis(previous_summary, runs[:index])
+    for index, position, after, recorded_basis, summary in iter_readable_checkpoints(runs):
+        covered = index + after
+        if (expected := basis_by_index.get(covered)) is None:
+            expected = basis_by_index[covered] = replay_basis(previous_summary, runs[:covered])
         if recorded_basis == expected:
+            if after:
+                return _SummarySource(summary, runs[covered:])
             tail = replace(runs[index], messages=checkpoint_tail(runs[index].messages, position))
-            return _SummarySource(list(runs[:index]), summary, [tail, *runs[index + 1 :]])
+            return _SummarySource(summary, [tail, *runs[index + 1 :]])
     return None
 
 
@@ -330,7 +332,7 @@ async def _build_from_sources(
             max_input_tokens=max_tokens,
             token_estimator=est,
         )
-        if built:
+        if built or (not src.runs and sources[-1].runs and await asyncio.to_thread(est, text) <= max_tokens):
             return text, built, src
     return "", [], sources[-1]
 
@@ -380,13 +382,13 @@ async def _summarize_xml_chunk(  # noqa: PLR0915
 ) -> SummaryChunk | None:
     summary_model = st.current_model
     estimator = partial(count, summary_model.model.token_counter, upper_bound=True)
-    original = _SummarySource([], previous_summary, list(runs))
+    original = _SummarySource(previous_summary, runs)
     sources = [src for src in (_after_native_checkpoint(previous_summary, runs), original) if src is not None]
     settings = summarizer.history_settings
     build = partial(_build_from_sources, sources, settings)
 
     budget = summary_model.input_budget_tokens
-    if st.shrunk_budget_tokens is not None:
+    if st.shrunk_budget_tokens is not None and sources[0].runs:
         first_tokens = await asyncio.to_thread(
             whole_run_input_tokens,
             previous_summary=sources[0].previous_summary,
@@ -396,28 +398,33 @@ async def _summarize_xml_chunk(  # noqa: PLR0915
         )
         budget = min(budget, max(st.shrunk_budget_tokens, first_tokens))
     summary_input, included_runs, source = await build(budget, estimator)
-    if not included_runs:
+    if not summary_input:
         return None
     retry = replace(
         DEFAULT_SUMMARY_RETRY_POLICY,
         max_attempts=st.xml_max_attempts or DEFAULT_SUMMARY_RETRY_POLICY.max_attempts,
     )
-    min_tokens = await asyncio.to_thread(
-        minimum_summary_input_tokens,
-        previous_summary=source.previous_summary,
-        first_run=source.runs[0],
-        token_estimator=estimator,
+    min_tokens = (
+        await asyncio.to_thread(
+            minimum_summary_input_tokens,
+            previous_summary=source.previous_summary,
+            first_run=source.runs[0],
+            token_estimator=estimator,
+        )
+        if source.runs
+        else await asyncio.to_thread(estimator, summary_input)
     )
     attempt = 1
     while True:
         input_est = await asyncio.to_thread(estimator, summary_input)
+        covered = len(original.runs) - len(source.runs)
         fields = {
             "session_id": summarizer.session_id,
             "scope": summarizer.scope.key,
             "model_name": summary_model.name,
             "attempt": attempt,
             "native_checkpoint": source is not original,
-            "native_checkpoint_runs": len(source.unread_runs),
+            "native_checkpoint_runs": covered,
             "candidate_runs": len(source.runs),
             "included_runs": len(included_runs),
             "summary_input_estimate": input_est,
@@ -446,7 +453,7 @@ async def _summarize_xml_chunk(  # noqa: PLR0915
                 rebuilt = (
                     (summary_input, included_runs, source) if fits else await build(fb.input_budget_tokens, fb_est)
                 )
-                if not rebuilt[1]:
+                if not rebuilt[0]:
                     raise
                 logger.info(
                     "Compaction summary refused; switching to fallback model",
@@ -475,7 +482,7 @@ async def _summarize_xml_chunk(  # noqa: PLR0915
                     await asyncio.sleep(retry.same_input_retry_delay_seconds)
                 else:
                     rebuilt = await build(decision.budget, estimator)
-                    if not rebuilt[1] or await asyncio.to_thread(estimator, rebuilt[0]) >= input_est:
+                    if not rebuilt[0] or await asyncio.to_thread(estimator, rebuilt[0]) >= input_est:
                         raise
                     summary_input, included_runs, source = rebuilt
                     budget = st.shrunk_budget_tokens = decision.budget
@@ -484,7 +491,7 @@ async def _summarize_xml_chunk(  # noqa: PLR0915
         ms = _elapsed_ms(started)
         logger.info("Compaction summary chunk completed", **fields, compaction_strategy="xml", duration_ms=ms)
         st.xml_max_attempts = None
-        folded = list(runs[: len(source.unread_runs) + len(included_runs)])
+        folded = list(runs[: covered + len(included_runs)])
         return SummaryChunk(summary, folded, summary_model)
 
 

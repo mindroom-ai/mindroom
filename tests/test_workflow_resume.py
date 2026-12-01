@@ -97,14 +97,15 @@ async def test_tool_that_failed_after_it_was_invoked_is_not_run_again_until_reru
 ) -> None:
     """A tool that raised may have had its effect before it did: its own failure does not make its call safe to repeat."""
     with pytest.raises(NodeFailed) as failed:
-        await stack.result("@0", "tool", tool_args("counter", "fail_once"))
+        await stack.result("@0", "tool", tool_args("counter", "fail_once"), {"label": "Original call"})
     # The script still reads why the tool failed.
     assert (failed.value.kind, str(failed.value).startswith("The counter failed once.")) == ("indeterminate", True)
 
     await _resume(stack)
     with pytest.raises(NodeFailed) as refused:
-        await stack.result("@0", "tool", tool_args("counter", "fail_once"))
+        await stack.result("@0", "tool", _B, {"label": "Replacement call"})
     assert (refused.value.kind, stack.counting_tool.calls) == ("indeterminate", 1)
+    assert _node(stack, "@0").label == "Original call"
 
     await _resume(stack, rerun=[f"n{_node(stack, '@0').seq}"])
     assert (await stack.result("@0", "tool", tool_args("counter", "fail_once")), stack.counting_tool.calls) == ("ok", 2)
@@ -929,3 +930,43 @@ async def test_cached_node_restamps_phase_on_reuse_without_invalidating_result(s
     assert (reused.cached, reused.result, stack.counting_tool.lines) == (True, "appended", ["a"])
     assert node is not None
     assert (node.phase, node.generation) == ("New", 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["foreach", "parallel", "shell", "named-shell"])
+async def test_cached_label_changes_without_rerunning(stack: WorkflowStack, operation: str) -> None:
+    """Renaming or removing a branch label or a shell name leaves replay identity alone."""
+    named = operation == "named-shell"
+    lane = "" if named else "/0:sample"
+    key, following = f"{lane}@0", f"{lane}@1"
+    if lane:
+        await _group(stack, "@0", [lane])
+    meta: dict[str, object] = {}
+    if operation in ("shell", "named-shell"):
+        kind, args = "tool", tool_args("shell", "run_shell_command", args="echo sample")
+        fallback = "Shell"
+    else:
+        kind, args = "group", {"op": operation}
+        meta["members"] = [f"{lane}/0:part"]
+        fallback = operation
+    suffix = " · shell" if operation == "shell" else ""
+    original_name = {"name": "Old"} if named else {}
+    result = await stack.result(key, kind, args, {**meta, **original_name, "label": f"Old{suffix}"})
+    before = _node(stack, key)
+    assert (before.label, before.name) == (f"Old{suffix}", original_name.get("name"))
+    await stack.result(following, "tool", _A)
+
+    for label in (f"Updated{suffix}", None):
+        await _resume(stack)
+        if lane:
+            await _group(stack, "@0", [lane])
+        name = label if named else None
+        replay_meta = {**meta, "label": label} if label is not None else meta
+        if name is not None:
+            replay_meta["name"] = name
+        reused = await stack.submit(key, kind, args, replay_meta)
+        saved = _node(stack, key)
+        assert (reused.cached, reused.result) == (True, result)
+        assert (saved.label, saved.name) == (label or fallback, name)
+        assert (saved.handle, saved.generation, saved.digest) == (before.handle, before.generation, before.digest)
+        assert (await stack.submit(following, "tool", _A)).cached

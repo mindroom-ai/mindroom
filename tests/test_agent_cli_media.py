@@ -55,7 +55,7 @@ async def _run(tmp_path, result, *, policy=None):  # noqa: C901
         hooks.append((call.function.name, "after"))
         return value
 
-    async def run_shell_command(args: str, timeout: int = 30, tail: int = 100) -> str:  # noqa: ASYNC109
+    async def run_shell_command(args: str, kill_after: int = 30, tail: int = 100) -> str:
         # HTTP arrives in a separate task without the provider stream's context.
         receipts.append(
             await asyncio.create_task(

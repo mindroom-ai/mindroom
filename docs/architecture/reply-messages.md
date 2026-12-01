@@ -110,7 +110,6 @@ Routing:
 
 Delivery and recovery:
 
-- A reply write made while its create's outcome is unknown is sized as a plain message and wrapped as an edit only when claimed, so after a homeserver outage an answer near the event size limit can be refused and end with the delivery-failed note.
 - A reply still streaming when an upgrade from an earlier release stops the backend can keep its partial text, and its replay may answer in a new message, because upgrades are assumed to run with no reply in flight.
 - An upgrade from a release before v2026.10.228 cancels every approval of a paused reply that release left pending, because it cannot rebuild the reply such an approval paused; approvals of scheduled calls are kept, and pending approvals survive an upgrade from any later release.
   A cancelled approval's Matrix message keeps what it showed, which can still say that it waits for approval, and a click on its card does nothing.

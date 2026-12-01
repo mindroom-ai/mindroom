@@ -37,62 +37,9 @@ EVENT_TURN_STARTED = "turn:started"
 EVENT_TURN_PAUSED = "turn:paused"
 EVENT_TURN_RESUMED = "turn:resumed"
 EVENT_TURN_ENDED = "turn:ended"
+EVENT_APPROVAL_REQUESTED = "approval:requested"
+EVENT_APPROVAL_DECIDED = "approval:decided"
 
-BUILTIN_EVENT_NAMES = frozenset(
-    {
-        EVENT_MESSAGE_RECEIVED,
-        EVENT_MESSAGE_ENRICH,
-        EVENT_SYSTEM_ENRICH,
-        EVENT_MESSAGE_BEFORE_RESPONSE,
-        EVENT_MESSAGE_FINAL_RESPONSE_TRANSFORM,
-        EVENT_MESSAGE_AFTER_RESPONSE,
-        EVENT_MESSAGE_CANCELLED,
-        EVENT_AGENT_STARTED,
-        EVENT_AGENT_STOPPED,
-        EVENT_BOT_READY,
-        EVENT_COMPACTION_BEFORE,
-        EVENT_COMPACTION_AFTER,
-        EVENT_SCHEDULE_FIRED,
-        EVENT_REACTION_RECEIVED,
-        EVENT_ROOM_MEMBER_JOINED,
-        EVENT_ROOM_MEMBER_LEFT,
-        EVENT_CONFIG_RELOADED,
-        EVENT_SESSION_STARTED,
-        EVENT_TOOL_BEFORE_CALL,
-        EVENT_TOOL_AFTER_CALL,
-        EVENT_TOOL_RESULT_TRANSFORM,
-        EVENT_TOOL_ENVIRONMENT,
-        EVENT_CONTACT_BEFORE_SEND,
-        EVENT_JUDGMENT_COMPLETED,
-        EVENT_TURN_RESOLVE_PLAN,
-        EVENT_TURN_STARTED,
-        EVENT_TURN_PAUSED,
-        EVENT_TURN_RESUMED,
-        EVENT_TURN_ENDED,
-    },
-)
-type HookScope = Literal["agent", "room", "service"] | None
-# The events one process emits once for itself, where a hook may take the service scope.
-SERVICE_SCOPE_EVENTS = frozenset({EVENT_BOT_READY, EVENT_CONFIG_RELOADED})
-_RESERVED_EVENT_NAMESPACES = frozenset(
-    {
-        "message",
-        "system",
-        "agent",
-        "bot",
-        "compaction",
-        "schedule",
-        "reaction",
-        "room",
-        "config",
-        "session",
-        "tool",
-        "contact",
-        "judgment",
-        "turn",
-    },
-)
-_EVENT_NAME_PATTERN = re.compile(r"^[a-z0-9_.-]+(:[a-z0-9_.-]+)+$")
 _DEFAULT_EVENT_TIMEOUT_MS: dict[str, int] = {
     EVENT_MESSAGE_RECEIVED: 15000,
     EVENT_MESSAGE_ENRICH: 2000,
@@ -123,8 +70,17 @@ _DEFAULT_EVENT_TIMEOUT_MS: dict[str, int] = {
     EVENT_TURN_PAUSED: 3000,
     EVENT_TURN_RESUMED: 2000,
     EVENT_TURN_ENDED: 3000,
+    EVENT_APPROVAL_REQUESTED: 3000,
+    EVENT_APPROVAL_DECIDED: 3000,
 }
+BUILTIN_EVENT_NAMES = frozenset(_DEFAULT_EVENT_TIMEOUT_MS)
+_RESERVED_EVENT_NAMESPACES = frozenset(name.split(":", 1)[0] for name in _DEFAULT_EVENT_TIMEOUT_MS)
+_EVENT_NAME_PATTERN = re.compile(r"^[a-z0-9_.-]+(:[a-z0-9_.-]+)+$")
 _DEFAULT_CUSTOM_EVENT_TIMEOUT_MS = 1000
+
+type HookScope = Literal["agent", "room", "service"] | None
+# The events one process emits once for itself, where a hook may take the service scope.
+SERVICE_SCOPE_EVENTS = frozenset({EVENT_BOT_READY, EVENT_CONFIG_RELOADED})
 
 EnrichmentCachePolicy = Literal["stable", "volatile"]
 
@@ -183,6 +139,15 @@ class BoundTurnRerunner(Protocol):
 
     def __call__(self, *, model_name: str | None = None) -> Awaitable[TurnRerunResult]:
         """Request the bound rerun, optionally with a configured model reference."""
+
+
+class ApprovalOutcome(StrEnum):
+    """How a tool approval ended, as ``approval:decided`` reports it."""
+
+    APPROVED = "approved"
+    DENIED = "denied"
+    EXPIRED = "expired"
+    CANCELLED = "cancelled"
 
 
 class TurnOutcome(StrEnum):

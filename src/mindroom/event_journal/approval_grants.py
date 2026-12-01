@@ -357,7 +357,7 @@ def create(
         metadata=replace(metadata, auto_approval=grant.wire(), provenance=provenance),
         grant_id=grant.grant_id,
     )
-    if not first.recorded or first.resolution is None or first.resolution["status"] != "approved":
+    if first.resolution is None or first.recorded_status != "approved":
         return (first,)
     transaction.execute(
         """

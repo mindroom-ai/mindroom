@@ -18,20 +18,20 @@ from nio.exceptions import OlmTrustError
 from mindroom.constants import EDIT_REPLACEMENT_ONLY_CONTENT_KEYS
 from mindroom.llm.media import named_mime_type
 from mindroom.logging_config import get_logger
-from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.inline_media import attach_inline_media
 from mindroom.matrix.large_messages import (
     MatrixEventTooLargeError,
+    MatrixSidecarUploadError,
     fit_reasoning_to_ordinary_event,
     prepare_large_message,
 )
 from mindroom.matrix.media import (
     cached_homeserver_max_upload_size,
-    durable_session_closed,
     format_byte_size,
     homeserver_max_upload_size,
     prepare_media_upload,
+    transport_closed_for_shutdown,
     upload_content_uri,
     upload_media_bytes,
 )
@@ -146,10 +146,7 @@ def _log_matrix_delivery_exception(
     cache_bypass: bool,
 ) -> None:
     """Log one local Matrix send/edit exception without exposing device details."""
-    shutdown_fenced = durable_session_closed(client) or (
-        isinstance(client, MindRoomAsyncClient) and client.process_shutdown_transport_fenced
-    )
-    log = logger.warning if shutdown_fenced else logger.error
+    log = logger.warning if transport_closed_for_shutdown(client) else logger.error
     log(
         "matrix_message_delivery_exception",
         room_id=room_id,
@@ -422,6 +419,8 @@ async def prepare_message_content(
             room_encrypted=encryption_outcome,
             prepare_for_encrypted_delivery=True,
         )
+    except MatrixSidecarUploadError as error:
+        return MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, str(error))
     except MatrixEventTooLargeError as error:
         return MatrixDeliveryFailure(MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE, str(error))
 
@@ -1102,14 +1101,18 @@ def build_edit_event_content(
             # updates return to m.text.
             "msgtype": replacement_content.get("msgtype", "m.text"),
             "body": f"* {new_text}",
-            "format": "org.matrix.custom.html",
-            "formatted_body": new_content.get("formatted_body", new_text),
         },
     )
     if extra_content:
         edit_content.update(
             {key: value for key, value in extra_content.items() if key not in EDIT_REPLACEMENT_ONLY_CONTENT_KEYS},
         )
+    formatted_body = replacement_content.get("formatted_body")
+    if isinstance(formatted_body, str):
+        edit_content.update(format="org.matrix.custom.html", formatted_body=formatted_body)
+    else:
+        edit_content.pop("format", None)
+        edit_content.pop("formatted_body", None)
     return edit_content
 
 

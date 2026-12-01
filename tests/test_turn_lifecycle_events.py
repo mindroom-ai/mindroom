@@ -495,7 +495,7 @@ async def test_a_stop_on_a_paused_reply_ends_its_turn_cancelled(
     assert paused.run is None
     assert ended.run is not None
     assert ended.run.run_id == pre_pause.run_id == persisted.run_id
-    assert ended.run.provider_calls == (earlier, pre_pause)
+    assert ended.run.provider_calls == (replace(earlier, cost_unknown=True), pre_pause)
     assert seen == [
         (EVENT_TURN_STARTED, request.turn_id, None),
         (EVENT_TURN_PAUSED, request.turn_id, None),

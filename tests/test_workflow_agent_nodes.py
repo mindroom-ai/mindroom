@@ -22,6 +22,7 @@ import pytest_asyncio
 
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.approval import manager as approval_manager
+from mindroom.config.models import ModelPricing
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.recovery import read_child_run
 from mindroom.event_journal import BackgroundApprovalDecision
@@ -175,6 +176,37 @@ async def test_saved_answer_is_reused_and_no_agent_runs_again(stack: WorkflowSta
 
 
 @pytest.mark.asyncio
+async def test_agent_only_foreach_restamps_labels_without_new_turns(stack: WorkflowStack) -> None:
+    """Add and remove a branch label on resume without replacing either agent or relabeling the named one."""
+    model = stack.child_script(answer("first"), answer("second"))
+    members: dict[str, object] = {"members": ["/0:west", "/0:east"]}
+    west, east = "/0:west@0", "/0:east@0"
+    named_args = _PROMPT | {"name": "reviewer"}
+    named_meta: dict[str, object] = {"name": "reviewer"}
+    await stack.result("@0", "group", {"op": "foreach"}, members)
+    assert await stack.result(west, "agent", _PROMPT) == "first"
+    assert await stack.result(east, "agent", named_args, named_meta) == "second"
+    original = {key: _node(stack, key) for key in (west, east)}
+    assert (original[west].label, original[east].label) == ("Say hi", "reviewer")
+
+    for west_label in ("West", None):
+        await stack.end_attempt(ScriptRunState.FAILED)
+        await stack.resume(stack.run_id)
+        assert (await stack.submit("@0", "group", {"op": "foreach"}, members)).cached
+        west_meta: dict[str, object] = {"label": west_label} if west_label is not None else {}
+        for key, args, meta, label in (
+            (west, _PROMPT, west_meta, west_label or "Say hi"),
+            (east, named_args, named_meta, "reviewer"),
+        ):
+            reused = await stack.submit(key, "agent", args, meta)
+            saved, before = _node(stack, key), original[key]
+            assert (reused.cached, reused.result) == (True, before.result)
+            assert (saved.label, saved.name) == (label, before.name)
+            assert (saved.generation, saved.handle, saved.digest) == (before.generation, before.handle, before.digest)
+        assert (len(model.requests), len(_node_jobs(stack))) == (2, 2)
+
+
+@pytest.mark.asyncio
 async def test_redelivered_request_attaches_and_starts_one_child(stack: WorkflowStack) -> None:
     """The same call sent twice by one attempt is one node and one job, also while the turn still runs."""
     gate = _hanging(stack, "once")
@@ -192,7 +224,7 @@ async def test_redelivered_request_attaches_and_starts_one_child(stack: Workflow
 async def test_next_attempt_waits_for_the_job_that_still_runs_and_starts_none(stack: WorkflowStack) -> None:
     """An agent outlives the attempt that asked for it: the replay finds its node live and takes the same answer."""
     gate = _hanging(stack, "survived")
-    await stack.submit("@0", "agent", _PROMPT)
+    await stack.submit("@0", "agent", _PROMPT, {"label": "Old"})
     await _replayed(stack)
 
     attached = await stack.submit("@0", "agent", _PROMPT)
@@ -200,7 +232,33 @@ async def test_next_attempt_waits_for_the_job_that_still_runs_and_starts_none(st
 
     assert (attached.state, attached.cached) == ("running", False)
     assert await stack.result("@0", "agent", _PROMPT) == "survived"
+    assert _node(stack).label == "Say hi"
     assert (_node(stack).generation, _node(stack).attempt, len(_node_jobs(stack))) == (1, 2, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finished_before_attach", [False, True])
+async def test_replayed_agent_uses_current_label_for_schema_correction(
+    stack: WorkflowStack,
+    finished_before_attach: bool,
+) -> None:
+    """A new schema-correction job must not republish a label withdrawn on resume."""
+    gate = asyncio.Event()
+    stack.child_script([Await(gate.wait), *answer("no JSON")], answer("true"))
+    request = _PROMPT | {"schema": {"type": "boolean"}}
+    await stack.submit("@0", "agent", request, {"label": "Old"})
+    await _replayed(stack)
+
+    if finished_before_attach:
+        gate.set()
+        await wait_for_status(stack.jobs, stack.node_job("@0").job_id, "completed")
+        with pytest.raises(ScriptRuntimeUnavailableError, match="correct"):
+            await stack.submit("@0", "agent", request)
+    else:
+        assert (await stack.submit("@0", "agent", request)).state == "running"
+        gate.set()
+    assert await stack.result("@0", "agent", request) is True
+    assert delegation_child(stack.node_job("@0")).task == "Say hi"
 
 
 @pytest.mark.asyncio
@@ -249,6 +307,7 @@ async def test_job_that_was_never_started_ends_its_call_as_safe_to_run_again(
     )
     assert "A resume runs it again" in str(stopped.value)
     assert _node_jobs(stack) == []
+    assert stack.store.tree_usage_entries(stack.run_id) == []
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)
     stack.child_script(answer("second try"))
@@ -352,10 +411,11 @@ async def test_agent_whose_record_cannot_be_read_after_it_wrote_is_not_run_again
     async def unreadable(*_args: object, **_options: object) -> None:
         if read == "fails":
             msg = "The session store is locked."
-            raise OSError(msg)
+            raise sqlite3.OperationalError(msg)
 
     monkeypatch.setattr(agent_nodes, "read_child_run", unreadable)
-    stack.child_script(calls(tool_call("append", "c1", line="a")), answer("appended it"))
+    stack.context.config.models["default"].pricing = ModelPricing(input=1, output=1)
+    stack.child_script(calls(tool_call("append", "c1", line="a")), answer("appended it", usage(11, 3)))
 
     with pytest.raises(NodeFailed) as unknown:
         await stack.result("@0", "agent", _PROMPT)
@@ -370,10 +430,31 @@ async def test_agent_whose_record_cannot_be_read_after_it_wrote_is_not_run_again
     waited = await stack.jobs.wait(stack.node_job("@0").job_id, owner=stack.context.execution_identity, depth=0)
     assert (waited.claim is not None, waited.job.consumed) == (True, read == "finds nothing")
     await stack.jobs.release_wait(waited.job.job_id, waited.claim)
+    unknown_spend = [{"cost_usd": 0.000014, "cost_unknown": True}]
+    assert stack.store.tree_usage_entries(stack.run_id) == unknown_spend
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)
     again = await stack.submit("@0", "agent", _PROMPT)
     assert (again.state, _node(stack).generation, stack.counting_tool.lines) == ("failed", 1, ["a"])
+    assert stack.store.tree_usage_entries(stack.run_id) == unknown_spend
+
+
+@pytest.mark.asyncio
+async def test_veto_before_a_workflow_child_starts_records_no_spend(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed job can prove its child executed nothing when the pre-delegation hook vetoed it."""
+
+    async def veto(*, before: bool, **_kwargs: object) -> str | None:
+        return "Blocked by policy" if before else None
+
+    monkeypatch.setattr("mindroom.delegation.hooks.dispatch_external_tool_hooks", veto)
+    model = stack.child_script(answer("Unexpected execution"))
+    with pytest.raises(NodeFailed, match="Blocked by policy"):
+        await stack.result("@0", "agent", _PROMPT)
+    assert not model.requests
+    assert not stack.store.tree_usage_entries(stack.run_id)
 
 
 @pytest.mark.asyncio
@@ -395,6 +476,7 @@ async def test_job_that_was_started_and_is_gone_leaves_its_call_indeterminate(
     assert "job record is no longer retained" in str(receipt.error["message"])
     assert "A resume runs it again" not in str(receipt.error["message"])
     assert (_node(stack).state, _node(stack).generation) == (WorkflowNodeState.INDETERMINATE, 1)
+    assert stack.store.tree_usage_entries(stack.run_id) == [{"cost_usd": None, "cost_unknown": True}]
 
 
 @pytest.mark.asyncio
@@ -456,7 +538,7 @@ async def test_a_stopped_agent_that_made_a_call_is_not_run_again_without_rerun(
     if stopped_in == "the call itself":
         stack.counting_tool.after_effect = held
     stack.child_script(calls(tool_call("append", "c1", line="a")), [Await(held), *answer("done")])
-    await stack.submit("@0", "agent", _PROMPT)
+    await stack.submit("@0", "agent", _PROMPT, {"label": "Old"})
     await asyncio.wait_for(wrote.wait(), 5)
 
     await stack.engine.cancel(stack.run_id, reason="Stopped.")
@@ -468,8 +550,9 @@ async def test_a_stopped_agent_that_made_a_call_is_not_run_again_without_rerun(
     await stack.resume(stack.run_id)
     stack.child_script(calls(tool_call("append", "c2", line="a")), answer("again"))
     with pytest.raises(NodeFailed) as refused:
-        await stack.result("@0", "agent", _PROMPT)
+        await stack.result("@0", "agent", _PROMPT, {"label": "New"})
     assert (refused.value.kind, stack.counting_tool.lines, _node(stack).generation) == ("indeterminate", ["a"], 1)
+    assert _node(stack).label == "Old"
 
 
 @pytest.mark.asyncio
@@ -740,12 +823,15 @@ async def test_agent_whose_job_wrote_before_its_handle_was_stamped_is_not_run_ag
     await stack.engine.cancel(stack.run_id, reason="Stopped while jobs were off.")
 
     assert _node(stack).state is WorkflowNodeState.INDETERMINATE
+    unknown_spend = [{"cost_usd": None, "cost_unknown": True}]
+    assert stack.store.tree_usage_entries(stack.run_id) == unknown_spend
     monkeypatch.undo()
     await stack.resume(stack.run_id)
     stack.child_script(calls(tool_call("append", "two", line="once")), answer("recorded"))
     with pytest.raises(NodeFailed):
         await stack.result("@0", "agent", request)
     assert stack.counting_tool.lines == ["once"]
+    assert stack.store.tree_usage_entries(stack.run_id) == unknown_spend
 
 
 @pytest.mark.asyncio
@@ -1048,6 +1134,17 @@ async def test_the_job_snapshot_holds_the_label_not_the_prompt(stack: WorkflowSt
     assert (child.task, len(child.task)) == (f"{prompt[:65]}... [truncated]", 80)
     sent = [str(message.content) for message in model.requests[0].messages if message.role == "user"]
     assert prompt in sent[-1]
+
+
+@pytest.mark.asyncio
+async def test_empty_agent_prompt_does_not_fall_back_to_a_display_label(stack: WorkflowStack) -> None:
+    """Even an empty prompt is distinct from the label shown on the delegation job."""
+    model = stack.child_script(answer("short"))
+    label = "Display caption"
+    with pytest.raises(NodeFailed, match="Cannot delegate an empty task"):
+        await stack.result("@0", "agent", {"prompt": ""}, {"label": label})
+    assert delegation_child(stack.node_job("@0")).task == label
+    assert model.requests == []
 
 
 @pytest.mark.asyncio
@@ -1632,7 +1729,7 @@ async def test_minimal_agent_node_runs_through_bash_cli_without_membership_turn_
     """A `minimal=True` workflow agent runs without `membership_turn_id`, offers only Bash, and calls CLI tools."""
     assert stack.context.membership_turn_id is None
 
-    async def run_shell_command(args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ARG001, ASYNC109
+    async def run_shell_command(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
         owner = shell_cli_owner(stack.context.orchestrator.agent_cli_registry)  # type: ignore[union-attr]
         call_id = uuid4()
         await owner.operation(

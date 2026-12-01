@@ -281,18 +281,35 @@ def test_desktop_helper_bundles_playwright_and_mindroom_browser(monkeypatch: pyt
 
 
 def test_smoke_desktop_helper_verifies_unpaired_and_cdp_playwright_runtime(tmp_path: Path) -> None:
-    """smoke-desktop-helper.py validates both fresh unpaired status and CDP Playwright runtime availability."""
+    """smoke-desktop-helper.py validates extension bundle, Native Messaging CLI, unpaired status, and CDP runtime."""
+    import shutil  # noqa: PLC0415
+    import tempfile  # noqa: PLC0415
+
     repository = Path(__file__).resolve().parents[1]
     helper_app = tmp_path / "MindRoom Desktop Helper.app"
     helper_exe = helper_app / "Contents" / "MacOS" / "MindRoom Desktop Helper"
     helper_exe.parent.mkdir(parents=True)
-    helper_exe.write_text(
-        f"""#!{sys.executable}
-import argparse, asyncio, sys
+    ext_resources = helper_app / "Contents" / "Resources" / "browser-extension"
+    ext_resources.mkdir(parents=True)
+    shutil.copy2(
+        repository / "src" / "mindroom" / "desktop" / "browser_extension" / "manifest.json",
+        ext_resources / "manifest.json",
+    )
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="mr-smoke-") as sock_dir:
+        isolated_socket = str(Path(sock_dir) / "relay.sock")
+        helper_exe.write_text(
+            f"""#!{sys.executable}
+import argparse, asyncio, os, sys
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, {str(repository / "src")!r})
+os.environ.setdefault("MINDROOM_BROWSER_RELAY_SOCKET", {isolated_socket!r})
+from mindroom.desktop.native_entry import _dispatch_native_messaging_argv
+
+if (shim_rc := _dispatch_native_messaging_argv(sys.argv[1:])) is not None:
+    sys.exit(shim_rc)
+
 from mindroom.constants import resolve_runtime_paths
 from mindroom.desktop.native_host import run_native_stdio
 
@@ -309,15 +326,18 @@ fake_perms = {{
 with patch("mindroom.desktop.native_host._permission_status", return_value=fake_perms):
     asyncio.run(run_native_stdio(runtime_paths, helper_version="0.0.0"))
 """,
-        encoding="utf-8",
-    )
-    helper_exe.chmod(0o755)
+            encoding="utf-8",
+        )
+        helper_exe.chmod(0o755)
 
-    result = subprocess.run(
-        [sys.executable, str(repository / "macos" / "smoke-desktop-helper.py"), str(helper_app)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+        result = subprocess.run(
+            [sys.executable, str(repository / "macos" / "smoke-desktop-helper.py"), str(helper_app)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
     assert result.returncode == 0, result.stderr + result.stdout
-    assert "CDP Playwright runtime" in result.stdout
+    assert (
+        "Verified helper startup, extension bundle, Native Messaging shim, status, and clean EOF shutdown."
+        in result.stdout
+    )

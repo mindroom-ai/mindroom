@@ -119,7 +119,7 @@ class _Stack:
             "call_id": str(uuid4()),
             "toolkit": "shell",
             "function": "run_shell_command",
-            "arguments": {"args": ["bash", "-c", command], "worker": "w", "timeout": 600},
+            "arguments": {"args": ["bash", "-c", command], "worker": "w", "kill_after": 600},
             **operation,
         }
 
@@ -153,7 +153,7 @@ async def _stack(tmp_path: Path, mode: str = "forkserver") -> AsyncIterator[_Sta
     async def run_shell_command(
         args: list[str] | str,
         tail: int = 100,
-        timeout: int | None = None,  # noqa: ASYNC109
+        kill_after: int | None = None,
         worker: str | None = None,
     ) -> str:
         """Run a command in the runner; a named worker needs Kubernetes, so the shared runner stands in for it."""
@@ -162,7 +162,7 @@ async def _stack(tmp_path: Path, mode: str = "forkserver") -> AsyncIterator[_Sta
             entered.set()
             await release.wait()
             return "outer done"
-        return await function.entrypoint(args, tail=tail, timeout=timeout)
+        return await function.entrypoint(args, tail=tail, kill_after=kill_after)
 
     owner, token = await _make_owner(tmp_path, run_shell_command)
     registry = TurnToolRegistry()

@@ -879,6 +879,7 @@ async def test_an_oversized_send_freezes_the_payload_matrix_receives(tmp_path: P
     from mindroom.delivery_gateway import SendTextRequest  # noqa: PLC0415 - a request type only this test builds
 
     gateway = _delivery_gateway(tmp_path)
+    gateway.deps.runtime.client.upload.return_value = (nio.UploadResponse("mxc://localhost/sidecar"), None)
 
     await gateway._send_content(
         SendTextRequest(

@@ -2,26 +2,39 @@
 
 from __future__ import annotations
 
+import json
+import math
+import re
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Never
+from difflib import get_close_matches
+from typing import TYPE_CHECKING, Any
 
 from jsonschema import Draft202012Validator
+from jsonschema.exceptions import ValidationError
 from referencing import Registry
-from referencing.exceptions import NoSuchResource
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Callable, Collection, Iterable, Sequence
+    from collections.abc import Set as AbstractSet
 
     from mindroom.llm.provider import ToolSpec
     from mindroom.tool_system.tool_function import ToolFunction
 
 
-class _InvalidToolArgumentsError(ValueError):
-    """Expose one neutral failure without leaking validator or schema details."""
+_VALIDATION_MESSAGE_LIMIT = 256
+_PROPERTY_PREVIEW_LIMIT = 48
 
-    def __init__(self) -> None:
-        super().__init__("Invalid tool arguments")
+
+class InvalidToolArgumentsError(ValueError):
+    """An argument validation failure with a bounded, caller-safe message."""
+
+    def __init__(self, detail: str = "") -> None:
+        message = f"Invalid tool arguments: {detail}" if detail else "Invalid tool arguments"
+        if len(message) > _VALIDATION_MESSAGE_LIMIT:
+            message = f"{message[: _VALIDATION_MESSAGE_LIMIT - 3]}..."
+        super().__init__(message)
 
 
 class UnknownToolError(ValueError):
@@ -39,10 +52,6 @@ class ToolKey:
 def tool_definition(tool: ToolSpec) -> dict[str, object]:
     """Return the name, description, and input schema the model is shown for one tool definition."""
     return {"name": tool.name, "description": tool.description or "", "parameters": dict(tool.parameters)}
-
-
-def _no_remote_schema(uri: str) -> Never:
-    raise NoSuchResource(ref=uri)
 
 
 def _with_nullable_optional_properties(
@@ -75,6 +84,69 @@ def _with_nullable_optional_properties(
     return resolved
 
 
+def _property_label(name: str) -> str:
+    preview = name if len(name) <= _PROPERTY_PREVIEW_LIMIT else f"{name[: _PROPERTY_PREVIEW_LIMIT - 3]}..."
+    return json.dumps(preview)
+
+
+def _argument_path(error: ValidationError) -> str:
+    path = "$"
+    for key in error.absolute_path:
+        if isinstance(key, int):
+            segment = f"[{key}]"
+        elif isinstance(key, str):
+            segment = (
+                f".{key}"
+                if len(key) <= _PROPERTY_PREVIEW_LIMIT and key.isascii() and key.isidentifier()
+                else (f"[{_property_label(key)}]")
+            )
+        else:
+            segment = "[?]"
+        if len(path) + len(segment) > 100:
+            return f"{path}..."
+        path += segment
+    return path
+
+
+def _unexpected_property_detail(schema: Mapping[str, Any], arguments: Mapping[str, object], path: str) -> str:
+    properties = schema.get("properties", {})
+    patterns = "|".join(schema.get("patternProperties", {}))
+    for key in arguments:
+        if not isinstance(key, str) or key in properties or (patterns and re.search(patterns, key)):
+            continue
+        detail = f"Unexpected property {_property_label(key)} at {path}"
+        if len(key) <= _PROPERTY_PREVIEW_LIMIT:
+            candidates = [name for name in properties if isinstance(name, str) and len(name) <= _PROPERTY_PREVIEW_LIMIT]
+            if matches := get_close_matches(key, candidates, n=1):
+                detail += f"; did you mean {_property_label(matches[0])}?"
+        return detail
+    return f"{path}: additional properties are not allowed"
+
+
+def _validation_detail(error: ValidationError) -> str:
+    # ValidationError.message and str(error) can contain instance values and whole subschemas.
+    path = _argument_path(error)
+    if error.validator == "required":
+        missing = next((name for name in error.validator_value if name not in error.instance), None)
+        if isinstance(missing, str):
+            return f"Missing required property {_property_label(missing)} at {path}"
+    if (
+        error.validator == "additionalProperties"
+        and error.validator_value is False
+        and isinstance(error.schema, Mapping)
+    ):
+        return _unexpected_property_detail(error.schema, error.instance, path)
+    if error.validator == "type":
+        expected = error.validator_value
+        if isinstance(expected, str):
+            return f"{path}: expected {expected}"
+        if isinstance(expected, list) and expected:
+            return f"{path}: expected {' or '.join(expected)}"
+    if error.validator == "enum":
+        return f"{path}: expected an allowed enum value"
+    return f"{path}: value does not match the schema"
+
+
 def validate_tool_arguments(
     schema: Mapping[str, Any] | ToolFunction,
     arguments: dict[str, object],
@@ -91,16 +163,158 @@ def validate_tool_arguments(
         nullable = nullable_optional_parameters
     else:
         raw_schema = schema.parameters
-        nullable = (
-            (*schema.nullable_optional_parameters, *nullable_optional_parameters)
-            if nullable_optional_parameters
-            else schema.nullable_optional_parameters
-        )
+        nullable = (*schema.nullable_optional_parameters, *nullable_optional_parameters)
     validation_schema = _with_nullable_optional_properties(raw_schema, arguments, nullable)
     try:
-        Draft202012Validator(validation_schema, registry=Registry(retrieve=_no_remote_schema)).validate(arguments)
-    except Exception as exc:  # jsonschema and referencing expose separate exception families.
-        raise _InvalidToolArgumentsError from exc
+        Draft202012Validator(validation_schema, registry=Registry()).validate(arguments)
+    except ValidationError as exc:
+        raise InvalidToolArgumentsError(_validation_detail(exc)) from None
+    except Exception:  # Malformed schemas and blocked references must remain opaque.
+        raise InvalidToolArgumentsError from None
+
+
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+_CAMEL_UPPER_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_STOP_WORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "for",
+        "from",
+        "in",
+        "is",
+        "it",
+        "of",
+        "on",
+        "or",
+        "that",
+        "the",
+        "this",
+        "to",
+        "with",
+    },
+)
+_BM25_K1 = 1.2
+_BM25_B = 0.75
+
+
+def _words(text: str, unicode_words: bool) -> list[str]:
+    return re.findall(r"[^\W_]+", text, 0 if unicode_words else re.ASCII)
+
+
+def _chunk_parts(chunk: str) -> tuple[str, list[str]]:
+    split = _CAMEL_UPPER_RE.sub(r"\1 \2", _CAMEL_BOUNDARY_RE.sub(r"\1 \2", chunk))
+    return chunk.lower(), split.lower().split()
+
+
+def _stem(word: str) -> str:
+    if len(word) > 4 and word.endswith("ies"):
+        return f"{word[:-3]}y"
+    if len(word) > 4 and word.endswith(("ches", "shes", "sses", "xes", "zes")):
+        return word[:-2]
+    if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+        return word[:-1]
+    return word
+
+
+def tokenize_search_text(text: str, *, unicode_words: bool = False) -> list[str]:
+    """Split identifiers and prose into stemmed search terms, retaining whole camelCase words."""
+    tokens: list[str] = []
+    for whole, parts in map(_chunk_parts, _words(text, unicode_words)):
+        tokens.extend(_stem(part) for part in parts if part not in _STOP_WORDS)
+        if len(parts) > 1 and whole not in _STOP_WORDS:
+            tokens.append(_stem(whole))
+    return tokens
+
+
+def _chunk_query_groups(
+    chunk: tuple[str, list[str]],
+    aliases: Callable[[str, str], set[str]],
+    *,
+    drop_stop_words: bool,
+) -> list[frozenset[str]]:
+    word, parts = chunk
+    selected = [part for part in parts if part not in _STOP_WORDS] if drop_stop_words else parts
+    whole = _stem(word)
+    whole_terms = {whole, *aliases(word, whole)} if len(parts) > 1 else set()
+    if not selected:
+        return [frozenset(whole_terms)] if whole_terms and word not in _STOP_WORDS else []
+    groups: list[frozenset[str]] = []
+    for part in selected:
+        stemmed = _stem(part)
+        groups.append(frozenset({stemmed, *whole_terms, *aliases(part, stemmed)}))
+    return groups
+
+
+def _no_aliases(*_terms: str) -> set[str]:
+    return set()
+
+
+def bm25_query_groups(
+    query: str,
+    *,
+    aliases: Callable[[str, str], set[str]] = _no_aliases,
+    unicode_words: bool = False,
+) -> list[frozenset[str]]:
+    """Build groups of alternative terms per query word, optionally expanding toolkit aliases."""
+    chunks = list(map(_chunk_parts, _words(query, unicode_words)))
+    raw_groups = [group for chunk in chunks for group in _chunk_query_groups(chunk, aliases, drop_stop_words=True)]
+    if not raw_groups:
+        raw_groups = [group for chunk in chunks for group in _chunk_query_groups(chunk, aliases, drop_stop_words=False)]
+    return list(dict.fromkeys(raw_groups))
+
+
+def bm25_corpus_stats(
+    documents: Iterable[tuple[AbstractSet[str], int]],
+    query_groups: Sequence[frozenset[str]],
+) -> tuple[dict[str, float], float]:
+    """Return query terms' inverse document frequencies and the average document length."""
+    doc_count = total_length = 0
+    doc_freq: Counter[str] = Counter()
+    for terms, length in documents:
+        doc_count += 1
+        total_length += length
+        doc_freq.update(terms)
+    query_terms = {term for group in query_groups for term in group}
+    idfs = {term: math.log(1.0 + (doc_count - doc_freq[term] + 0.5) / (doc_freq[term] + 0.5)) for term in query_terms}
+    return idfs, total_length / doc_count if total_length else 1.0
+
+
+def bm25_term_score(
+    term_frequency: int,
+    document_length: int,
+    average_length: float,
+    idf: float,
+    *,
+    field_weight: float = 0.0,
+) -> float:
+    """Score a term with BM25 length normalization and optional exact field membership weight."""
+    if term_frequency:
+        denom = term_frequency + _BM25_K1 * (1.0 - _BM25_B + _BM25_B * (document_length / average_length))
+        field_weight += (term_frequency * (_BM25_K1 + 1.0)) / denom
+    return idf * field_weight
+
+
+def _metadata_exact_match(item: Mapping[str, object], query: str) -> int:
+    toolkit = item.get("toolkit")
+    toolkit = toolkit.lower() if isinstance(toolkit, str) else ""
+    function = item.get("function", item.get("name"))
+    function = function.lower() if isinstance(function, str) else ""
+    if toolkit and function and query == f"{toolkit}.{function}":
+        return 2
+    return int(query in (toolkit, function))
+
+
+def _metadata_search_document(item: Mapping[str, object]) -> tuple[str, Counter[str]]:
+    text = " ".join(value for key, value in item.items() if key != "next" and isinstance(value, str))
+    counts = Counter(tokenize_search_text(text, unicode_words=True))
+    return text.lower(), counts
 
 
 def search_tool_metadata[T: Mapping[str, object]](
@@ -108,8 +322,31 @@ def search_tool_metadata[T: Mapping[str, object]](
     query: str,
     limit: int,
 ) -> list[T]:
-    """Return stable catalog-order matches containing every query word."""
-    words = query.lower().split()
-    return [
-        item for item in items if all(word in " ".join(str(value) for value in item.values()).lower() for word in words)
-    ][:limit]
+    """Prefer exact identities, then token matches, ordered by word coverage within each tier."""
+    raw_query = query.strip().lower()
+    if not raw_query:
+        return list(items[:limit])
+    query_groups = bm25_query_groups(query, unicode_words=True)
+    tokens_by_word: dict[str, set[str]] = {}
+    for word in _words(query, unicode_words=True):
+        tokens_by_word.setdefault(word.lower(), set()).update(tokenize_search_text(word, unicode_words=True))
+    content_words = tokens_by_word.keys() - _STOP_WORDS or tokens_by_word.keys()
+    documents = [_metadata_search_document(item) for item in items]
+    idfs, average_length = bm25_corpus_stats(((counts.keys(), counts.total()) for _, counts in documents), query_groups)
+
+    matches: list[tuple[int, float, int, T]] = []
+    for item, (searchable, counts) in zip(items, documents, strict=True):
+        length = counts.total()
+        exact = _metadata_exact_match(item, raw_query)
+        score = sum(
+            max(bm25_term_score(counts[term], length, average_length, idfs[term]) for term in group)
+            for group in query_groups
+        )
+        # Count each word once, even if it matches both a token and a substring.
+        covered = sum(
+            word in searchable or any(term in counts for term in tokens_by_word[word]) for word in content_words
+        )
+        if exact or score or covered:
+            matches.append((exact, score, covered, item))
+    matches.sort(key=lambda match: (match[0], bool(match[1]), match[2], match[1]), reverse=True)
+    return [item for _, _, _, item in matches[:limit]]

@@ -11,6 +11,7 @@ from mindroom.reply_lifecycle import WriteStage
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from typing import Any
     from uuid import UUID
 
     from mindroom.reply_lifecycle import Reply
@@ -422,7 +423,7 @@ class ReplyRowFacts:
 
     # Whether the row shows only the reply's placeholder.
     placeholder_only: bool
-    # The body an edit carries when its target was bound after the row was prepared.
+    # Legacy edits kept this body when their target was bound after preparation.
     new_text: str | None = None
 
 
@@ -436,7 +437,7 @@ class MatrixDelivery:
     membership_epoch: int
     thread_id: str | None
     transaction_id: str
-    payload: Mapping[str, object]
+    payload: Mapping[str, Any] | None
     edits_event_id: str | None
     acknowledged_event_id: str | None
     # The scan key recovery pages on. Without it a pass that fails a whole page
@@ -469,6 +470,9 @@ class MatrixDelivery:
     reply_sequence: int | None = None
     # What the row's acknowledgement and late edit target need; never sent.
     reply_row: ReplyRowFacts | None = None
+    # An earlier create must bind the edit target before this row can be claimed.
+    edit_target_pending: bool = False
+    response_intent: Mapping[str, Any] | None = None
 
     @property
     def permanently_failed(self) -> bool:
@@ -476,9 +480,14 @@ class MatrixDelivery:
         return self.permanent_failure_reason is not None
 
     @property
+    def resolved(self) -> bool:
+        """Return whether delivery was acknowledged, permanently refused, or retired."""
+        return self.acknowledged_event_id is not None or self.permanently_failed or self.retired
+
+    @property
     def has_interactive_prompt(self) -> bool:
         """Return whether this frozen payload carries an interactive prompt."""
-        return INTERACTIVE_PROMPT_KEY in self.payload
+        return self.payload is not None and INTERACTIVE_PROMPT_KEY in self.payload
 
 
 @dataclass(frozen=True, slots=True)

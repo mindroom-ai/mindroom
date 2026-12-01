@@ -28,6 +28,7 @@ from mindroom.script_runs.reasons import MAX_RUNTIME_EXCEEDED, RUNTIME_RESTARTED
 from mindroom.script_runs.worker_client import ScriptWorkerClient
 from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.workflow_runs.engine import WorkflowEngine
+from mindroom.workflow_runs.graph import graph_rows
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, bound_worker_launch_config
 from tests.tool_job_helpers import wait_for_status
@@ -154,8 +155,66 @@ async def test_real_local_script_returns_its_report(local_stack: LocalWorkflowSt
     _, nodes = local_stack.status(run.run_id)
     assert [(node.label, node.state) for node in nodes] == [
         ("counter.append", WorkflowNodeState.COMPLETED),
-        ("shell.run_shell_command", WorkflowNodeState.COMPLETED),
+        ("Shell · exit", WorkflowNodeState.COMPLETED),
     ]
+
+
+@pytest.mark.asyncio
+async def test_nested_fanout_graph_preserves_branch_labels_and_order(local_stack: LocalWorkflowStack) -> None:
+    """The real SDK and gateway persist labels and order through three nested fan-outs."""
+    run = await local_stack.start("""\
+from mindroom.workflow import foreach, parallel, shell
+
+
+def _collect_samples():
+    return foreach(
+        ["First", {"title": "Second"}],
+        lambda _: shell("printf sample").ok,
+        item_label=lambda item: item if isinstance(item, str) else item["title"],
+    )
+
+
+def main(args):
+    return foreach(["West", "East"], lambda _: parallel([
+        _collect_samples, lambda: shell("printf sample", name="Tail check").ok,
+    ]), name="Sample collection", item_label=str)
+""")
+    done = await local_stack.engine.wait(run.run_id)
+    assert (done.state, done.result) == (WorkflowRunState.COMPLETED, [[[True, True], True]] * 2)
+    graph = graph_rows(local_stack.store.nodes(run.run_id, light=True), {}, (), ())
+    (root,) = [row for row in graph.groups if "parent" not in row]
+    assert (root["label"], root["order"], root["branches"]) == ("Sample collection", [0, 0], 2)
+    for branch, item in enumerate(("West", "East")):
+        (middle,) = [row for row in graph.groups if row.get("parent") == root["id"] and row["label"] == item]
+        (inner,) = [row for row in graph.groups if row.get("parent") == middle["id"]]
+        assert (middle["order"], middle["branches"]) == ([branch, 0], 2)
+        assert (inner["label"], inner["order"], inner["branches"]) == ("collect samples", [0, 0], 2)
+        assert sorted((row["order"], row["label"]) for row in graph.nodes if row["group"] == inner["id"]) == [
+            ([0, 0], "First · shell"),
+            ([1, 0], "Second · shell"),
+        ]
+        assert [(row["order"], row["label"]) for row in graph.nodes if row["group"] == middle["id"]] == [
+            ([1, 0], "Tail check"),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_foreach_inputs_do_not_become_persisted_labels(local_stack: LocalWorkflowStack) -> None:
+    """A real workflow keeps raw items out of its stored display labels by default."""
+    run = await local_stack.start(
+        """\
+from mindroom.workflow import foreach, shell
+
+def main(args):
+    return foreach(args["items"], lambda _: shell("printf sample").ok)
+""",
+        args={"items": ["(202) 555-0147", "604231", "4111 1111 1111 1111"]},
+    )
+    done = await local_stack.engine.wait(run.run_id)
+    assert (done.state, done.result) == (WorkflowRunState.COMPLETED, [True] * 3)
+    graph = graph_rows(local_stack.store.nodes(run.run_id, light=True), {}, (), ())
+    assert "label" not in graph.groups[0]
+    assert [row["label"] for row in graph.nodes] == ["Shell · printf"] * 3
 
 
 @pytest.mark.asyncio

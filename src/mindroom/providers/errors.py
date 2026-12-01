@@ -269,6 +269,7 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
             code=marker,
             provider_code=code,
             retry_after_seconds=retry_after_seconds,
+            explicit_rejection=True,
         )
 
     if (

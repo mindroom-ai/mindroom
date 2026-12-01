@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.event_journal import CallKey, EventJournalStore, approval_signals
-from mindroom.event_journal.approval_signals import DecidedCard, PausedReply
+from mindroom.event_journal.approval_signals import DecidedCard, PausedReply, ShownCard
 from mindroom.event_journal.sqlite_backend import SqliteBackend
 
 if TYPE_CHECKING:
@@ -251,7 +251,16 @@ async def test_a_decision_reports_the_card_whose_terminal_edit_it_queued(tmp_pat
     """A decided-card listener hears each decision that queued a card's terminal edit, until it stops."""
     store = EventJournalStore.open_sqlite(tmp_path / "journal.db")
     call = CallKey.detached("tool-job:job-1", "call-1")
-    card = DecidedCard("script-approval:tool-job:job-1:call-1", "$card", "!room:localhost")
+    card = DecidedCard(
+        "script-approval:tool-job:job-1:call-1",
+        "$card",
+        "!room:localhost",
+        status="approved",
+        reason=None,
+        resolved_by="@alice:localhost",
+        created_grant=False,
+        payload={},
+    )
     cards: list[DecidedCard] = []
     stop = store.approval_signals.follow_decided_cards(cards.append)
 
@@ -259,6 +268,21 @@ async def test_a_decision_reports_the_card_whose_terminal_edit_it_queued(tmp_pat
     await store.backend.write(lambda transaction: approval_signals.decided(transaction, call, None))
     stop()
     await store.backend.write(lambda transaction: approval_signals.decided(transaction, call, card))
+
+    assert cards == [card]
+    await store.close()
+
+
+async def test_a_shown_card_is_reported_to_its_listeners_until_they_stop(tmp_path: Path) -> None:
+    """A shown-card listener hears each card first shown in Matrix, until it stops."""
+    store = EventJournalStore.open_sqlite(tmp_path / "journal.db")
+    card = ShownCard("script-approval:tool-job:job-1:call-1", "$card", "!room:localhost", {"tool_name": "run"})
+    cards: list[ShownCard] = []
+    stop = store.approval_signals.follow_shown_cards(cards.append)
+
+    await store.backend.write(lambda transaction: approval_signals.shown(transaction, card))
+    stop()
+    await store.backend.write(lambda transaction: approval_signals.shown(transaction, card))
 
     assert cards == [card]
     await store.close()

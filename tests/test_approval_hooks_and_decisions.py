@@ -1,0 +1,878 @@
+"""Plugins hear when an approval card is shown and decided, and can decide one for its requester."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from functools import partial
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import AsyncMock, Mock
+
+import nio
+import pytest
+import pytest_asyncio
+
+from mindroom import orchestrator as orchestrator_module
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.approval import inbound as approval_inbound
+from mindroom.approval import manager as approval_manager
+from mindroom.approval import plugin_decisions
+from mindroom.approval.hook_events import ApprovalHookEvents
+from mindroom.approval.plugin_decisions import bind_tool_approval_decisions
+from mindroom.config.main import Config
+from mindroom.event_journal import ApprovalDecision, approval_calls
+from mindroom.event_journal.approval_signals import ApprovalSignals, ShownCard
+from mindroom.hooks import HookRegistry, HookRegistryState
+from mindroom.orchestrator import _MultiAgentOrchestrator
+from mindroom.plugin_api import (
+    EVENT_APPROVAL_DECIDED,
+    EVENT_APPROVAL_REQUESTED,
+    EVENT_BOT_READY,
+    AgentLifecycleContext,
+    ApprovalDecidedContext,
+    ApprovalOutcome,
+    ApprovalRequestedContext,
+    HookBindings,
+    ToolApprovalDecisionRefusedError,
+    ToolApprovalDecisionResult,
+    ToolRuntimeContext,
+    decide_tool_approval,
+    get_tool_runtime_context,
+    hook,
+)
+from mindroom.tool_approval_grants import approval_binding
+from mindroom.tool_system.context_scope import bind_current_tool_call
+from mindroom.tool_system.invocation import ToolCall
+from mindroom.tool_system.runtime_context import tool_runtime_context
+from tests.access_schema_support import joined_members_response
+from tests.bot_helpers import _hook_plugin
+from tests.conftest import (
+    SETTLE_TIMEOUT_SECONDS,
+    bind_runtime_paths,
+    handle_card_response_for_test,
+    install_bots,
+    test_runtime_paths,
+)
+from tests.test_orchestrator_runtime import _matrix_free_startup, _startable_bot
+from tests.test_scheduled_tool_approval import _schedule
+from tests.test_tool_approval_grants import _JOB_DECISION_WAIT_SECONDS, _approve, _card, _job_call, _manager, _stop
+from tests.test_tool_approval_grants import _posted_job_card as _wait_for_job_card
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Awaitable, Callable
+    from pathlib import Path
+
+    from mindroom.approval.manager import ApprovalActionResult, ApprovalManager
+    from mindroom.approval.tool_approval import MatrixApprovalAction
+    from mindroom.event_journal import ApprovalCardView, BackgroundApprovalDecision, CallKey, EventJournalStore
+    from mindroom.runtime_protocols import OrchestratorRuntime
+
+pytestmark = pytest.mark.asyncio
+
+_REQUESTER = "@human:test"
+_CARD_DEADLINE_NS = 9_000_000_000_000_000_000  # The reply card fixture's default deadline.
+
+
+def _config(tmp_path: Path) -> Config:
+    config = Config.model_validate({"agents": {"code": {"display_name": "Code", "access": {"users": [_REQUESTER]}}}})
+    return bind_runtime_paths(config, test_runtime_paths(tmp_path))
+
+
+class _Heard:
+    """The approval hook contexts one plugin received, in order."""
+
+    def __init__(self) -> None:
+        self.contexts: list[ApprovalRequestedContext | ApprovalDecidedContext] = []
+        self._changed = asyncio.Event()
+
+    def registry(self) -> HookRegistry:
+        @hook(EVENT_APPROVAL_REQUESTED)
+        async def requested(ctx: ApprovalRequestedContext) -> None:
+            self._hear(ctx)
+
+        @hook(EVENT_APPROVAL_DECIDED)
+        async def decided(ctx: ApprovalDecidedContext) -> None:
+            self._hear(ctx)
+
+        return HookRegistry.from_plugins([_hook_plugin("approvals-plugin", [requested, decided])])
+
+    def _hear(self, ctx: ApprovalRequestedContext | ApprovalDecidedContext) -> None:
+        self.contexts.append(ctx)
+        self._changed.set()
+
+    async def wait_for(self, count: int) -> None:
+        async with asyncio.timeout(_JOB_DECISION_WAIT_SECONDS):
+            while len(self.contexts) < count:
+                self._changed.clear()
+                await self._changed.wait()
+
+    def requested(self) -> list[ApprovalRequestedContext]:
+        return [ctx for ctx in self.contexts if isinstance(ctx, ApprovalRequestedContext)]
+
+    def decided(self) -> list[ApprovalDecidedContext]:
+        return [ctx for ctx in self.contexts if isinstance(ctx, ApprovalDecidedContext)]
+
+
+type _Approvals = tuple[EventJournalStore, ApprovalManager, _Heard]
+
+
+@pytest.fixture
+def approval_client() -> SimpleNamespace:
+    """A bot with a synced room and a separate live joined-members response."""
+    room = nio.MatrixRoom("!room:test", "@mindroom_code:localhost")
+    room.members_synced = True
+    room.add_member(_REQUESTER, None, None)
+    return SimpleNamespace(
+        rooms={room.room_id: room},
+        joined_members=AsyncMock(return_value=joined_members_response(room.room_id, _REQUESTER)),
+    )
+
+
+@pytest.fixture
+def approval_runtime(tmp_path: Path) -> SimpleNamespace:
+    """The live runtime bindings available to approval hooks and decisions."""
+    return SimpleNamespace(
+        config=_config(tmp_path),
+        runtime_paths=test_runtime_paths(tmp_path),
+        agent_reply_memberships=AgentReplyMembershipIndex(),
+        send_approval_notice=AsyncMock(return_value=True),
+    )
+
+
+@pytest_asyncio.fixture
+async def approvals(
+    journal_store: EventJournalStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    approval_client: SimpleNamespace,
+    approval_runtime: SimpleNamespace,
+) -> AsyncIterator[_Approvals]:
+    """Bind the approval manager and observe the journal's approval events through a plugin."""
+    manager = _manager(journal_store, tmp_path)
+    manager.transport.sender_bot = lambda _sender, _room_id: SimpleNamespace(client=approval_client)
+    monkeypatch.setattr(approval_manager, "_MANAGER", manager)
+    heard = _Heard()
+    registry = heard.registry()
+    approval_runtime.service_hook_bindings = lambda: HookBindings(registry=registry)
+    runtime = cast("OrchestratorRuntime", approval_runtime)
+    events = ApprovalHookEvents(runtime)
+    events.follow(journal_store.approval_signals)
+    bind_tool_approval_decisions(runtime)
+    try:
+        yield journal_store, manager, heard
+    finally:
+        bind_tool_approval_decisions(None)
+        await events.close()
+        await approval_manager.shutdown_approval_manager()
+
+
+@asynccontextmanager
+async def _posted_job_card(
+    journal: EventJournalStore,
+    manager: ApprovalManager,
+    *,
+    offer_timed_approval: bool = True,
+) -> AsyncIterator[tuple[asyncio.Task[BackgroundApprovalDecision], ApprovalCardView]]:
+    """Wait for the job's card to appear and clean up its waiter on exit."""
+    waiting = _job_call(manager, "job", operation="binding:shell" if offer_timed_approval else None)
+    try:
+        yield waiting, await _wait_for_job_card(journal, "job")
+    finally:
+        await _stop([waiting])
+
+
+async def _job_decision(journal: EventJournalStore, call: CallKey) -> BackgroundApprovalDecision | None:
+    return await journal.principal("router@shared").approvals.detached_decision(call)
+
+
+@pytest.mark.parametrize("seconds", [None, 600], ids=["once", "timed"])
+async def test_a_paused_replys_card_is_reported_when_shown_and_when_approved(
+    approvals: _Approvals,
+    seconds: int | None,
+) -> None:
+    """A reply's card reports what it shows once, and its decision says who approved and whether a grant began."""
+    journal, manager, heard = approvals
+
+    card_event_id = await _card(journal, manager, "first")
+    await heard.wait_for(1)
+    [requested] = heard.requested()
+    approval = requested.approval
+    assert (requested.agent_name, requested.room_id, requested.thread_id) == ("code", "!room:test", "$thread")
+    assert (approval.approval_id, approval.card_event_id) == ("card-first", card_event_id)
+    assert (approval.tool_name, approval.requester_id) == ("shell", _REQUESTER)
+    assert approval.arguments_preview == '{"command":"first"}'
+    assert approval.arguments_truncated is False
+    assert approval.approvable is True
+    assert approval.auto_approve_minutes == (5, 10, 30)
+    assert approval.expires_at == datetime.fromtimestamp(_CARD_DEADLINE_NS // 1_000_000_000, tz=UTC)
+    assert approval.scheduled_for is None
+
+    assert (await _approve(manager, card_event_id, seconds=seconds)).consumed
+    await heard.wait_for(2)
+    [decided] = heard.decided()
+    decision = decided.decision
+    assert (decided.agent_name, decided.room_id, decided.thread_id) == ("code", "!room:test", "$thread")
+    assert (decision.approval_id, decision.card_event_id) == ("card-first", card_event_id)
+    assert (decision.outcome, decision.decided_by) == (ApprovalOutcome.APPROVED, _REQUESTER)
+    assert decision.created_timed_grant is (seconds is not None)
+    assert requested.correlation_id == f"{EVENT_APPROVAL_REQUESTED}:card-first"
+
+
+async def test_a_scheduled_calls_approval_hook_reports_its_run_time(
+    approvals: _Approvals,
+) -> None:
+    """The hook exposes when a scheduled call will run so the requester can review it."""
+    _journal, manager, heard = approvals
+    execute_at = datetime(2030, 1, 2, 14, tzinfo=UTC)
+
+    assert await _schedule(manager, execute_at=execute_at)
+    await heard.wait_for(1)
+
+    [requested] = heard.requested()
+    assert requested.approval.scheduled_for == execute_at
+
+
+async def test_a_jobs_card_is_reported_when_shown_and_when_denied(
+    approvals: _Approvals,
+) -> None:
+    """A background job's request and its denial both reach approval hooks."""
+    journal, manager, heard = approvals
+    async with _posted_job_card(journal, manager) as (waiting, card):
+        await heard.wait_for(1)
+        [requested] = heard.requested()
+        assert requested.approval.approval_id == "script-approval:tool-job:job:call-job"
+        assert requested.approval.card_event_id == card.card_event_id
+        assert requested.approval.arguments_preview == '{"command":"job"}'
+
+        denied = await handle_card_response_for_test(
+            manager,
+            room_id=card.room_id,
+            sender_id=_REQUESTER,
+            card_event_id=card.card_event_id,
+            status="denied",
+            reason="not now",
+            authorize_responder=lambda _agent: True,
+        )
+        assert denied.consumed
+        assert (await asyncio.wait_for(waiting, _JOB_DECISION_WAIT_SECONDS)).status == "denied"
+        await heard.wait_for(2)
+        [decided] = heard.decided()
+        assert (decided.decision.outcome, decided.decision.reason) == (ApprovalOutcome.DENIED, "not now")
+
+
+async def test_a_cancelled_jobs_card_is_reported_as_cancelled_and_shown_cards_are_not_reported_again(
+    approvals: _Approvals,
+) -> None:
+    """Recovery does not emit another request before the job's cancellation is reported."""
+    journal, manager, heard = approvals
+    async with _posted_job_card(journal, manager) as (_waiting, card):
+        await heard.wait_for(1)
+        await manager.recover_cards_on_startup()
+        assert await manager.settle_pending_background_approvals(card.call.owner_id, reason="Job cancelled.") == 1
+        await heard.wait_for(2)
+        assert [type(ctx) for ctx in heard.contexts] == [ApprovalRequestedContext, ApprovalDecidedContext]
+        [decided] = heard.decided()
+        assert (decided.decision.outcome, decided.decision.decided_by) == (ApprovalOutcome.CANCELLED, None)
+
+
+async def test_a_plugin_approves_a_jobs_card_once_for_its_requester(
+    approvals: _Approvals,
+) -> None:
+    """The API resumes the job and reports who approved it; a second decision cannot overwrite the first."""
+    journal, manager, heard = approvals
+    async with _posted_job_card(journal, manager) as (waiting, card):
+        result = await decide_tool_approval(card.delivery_id, acting_user_id=_REQUESTER, approve=True)
+
+        assert result == ToolApprovalDecisionResult("decided")
+        assert (await asyncio.wait_for(waiting, _JOB_DECISION_WAIT_SECONDS)).status == "approved"
+        await heard.wait_for(2)
+        assert heard.decided()[0].decision.decided_by == _REQUESTER
+        assert await decide_tool_approval(card.delivery_id, acting_user_id=_REQUESTER, approve=False) == (
+            ToolApprovalDecisionResult("already_decided")
+        )
+        decision = await _job_decision(journal, card.call)
+        assert decision is not None
+        assert decision.status == "approved"
+        assert await decide_tool_approval("no-such-approval", acting_user_id=_REQUESTER, approve=True) == (
+            ToolApprovalDecisionResult("not_found")
+        )
+
+
+async def test_a_plugin_denies_a_jobs_card_with_a_reason(
+    approvals: _Approvals,
+) -> None:
+    """A denial through the API records its reason as a reply to the card would."""
+    journal, manager, _heard = approvals
+    async with _posted_job_card(journal, manager) as (waiting, card):
+        await decide_tool_approval(
+            card.delivery_id,
+            acting_user_id=_REQUESTER,
+            approve=False,
+            reason="Use the staging host.",
+        )
+
+        decision = await asyncio.wait_for(waiting, _JOB_DECISION_WAIT_SECONDS)
+        assert (decision.status, decision.reason) == ("denied", "Use the staging host.")
+
+
+async def test_a_plugins_timed_approval_auto_approves_a_later_matching_call(
+    approvals: _Approvals,
+    approval_runtime: SimpleNamespace,
+) -> None:
+    """Approving for ten minutes through the API starts the grant the card's own option would."""
+    journal, manager, _heard = approvals
+    operation = approval_binding(approval_runtime.config)
+    await _card(journal, manager, "first", operation=operation)
+
+    await decide_tool_approval("card-first", acting_user_id=_REQUESTER, approve=True, auto_approve_minutes=10)
+
+    first = await journal.principal("agent@code").approvals.approval_continuation("first")
+    assert first is not None
+    assert first.calls[0].decision is ApprovalDecision.APPROVED
+    await _card(journal, manager, "later", operation=operation)
+    later = await journal.principal("agent@code").approvals.approval_continuation("later")
+    assert later is not None
+    assert later.calls[0].decision is ApprovalDecision.APPROVED
+
+
+@pytest.mark.parametrize(
+    ("acting_user_id", "offers_timed_approval", "auto_approve_minutes"),
+    [
+        ("@mallory:test", True, None),
+        ("@mindroom_code:localhost", True, None),
+        (_REQUESTER, False, 5),
+    ],
+    ids=["another person", "the agent itself", "timed approval the card does not offer"],
+)
+async def test_a_refused_decision_leaves_the_call_pending(
+    approvals: _Approvals,
+    acting_user_id: str,
+    *,
+    offers_timed_approval: bool,
+    auto_approve_minutes: int | None,
+) -> None:
+    """Only the requester decides, and only with the options the card offers; a refusal changes nothing."""
+    journal, manager, _heard = approvals
+    async with _posted_job_card(journal, manager, offer_timed_approval=offers_timed_approval) as (waiting, card):
+        with pytest.raises(ToolApprovalDecisionRefusedError):
+            await decide_tool_approval(
+                card.delivery_id,
+                acting_user_id=acting_user_id,
+                approve=True,
+                auto_approve_minutes=auto_approve_minutes,
+            )
+
+        assert await _job_decision(journal, card.call) is None
+        assert not waiting.done()
+
+
+async def test_a_tool_call_cannot_decide_an_approval(approvals: _Approvals) -> None:
+    """A tool with a room context cannot decide, even when it names the real requester."""
+    journal, manager, _heard = approvals
+    async with _posted_job_card(journal, manager) as (_waiting, card):
+        with tool_runtime_context(Mock(spec=ToolRuntimeContext)), pytest.raises(RuntimeError, match="tool call"):
+            await decide_tool_approval(card.delivery_id, acting_user_id=_REQUESTER, approve=True)
+
+        assert await _job_decision(journal, card.call) is None
+
+
+async def test_a_plugin_can_only_deny_a_card_with_unreviewable_arguments(
+    approvals: _Approvals,
+    approval_runtime: SimpleNamespace,
+) -> None:
+    """Truncation without a full copy hides timed options and makes an approval a no-op, not a denial."""
+    journal, manager, heard = approvals
+
+    async def drop_full_arguments(_room: str, _thread: str | None, content: dict, _sender: str) -> dict:
+        # Model a failed sidecar upload; leave timed options in the payload to exercise the hook's filtering.
+        content.pop("full_arguments")
+        return content
+
+    manager.transport.prepare_approval_event = drop_full_arguments
+    await _card(journal, manager, "long", command="echo " * 400)
+    await heard.wait_for(1)
+    [requested] = heard.requested()
+    assert requested.approval.arguments_truncated is True
+    assert requested.approval.approvable is False
+    assert requested.approval.auto_approve_minutes == ()
+
+    with pytest.raises(ToolApprovalDecisionRefusedError, match="full arguments could not be shown"):
+        await decide_tool_approval("card-long", acting_user_id=_REQUESTER, approve=True)
+    card = await journal.principal("router@shared").approvals.approval_card_for_delivery(delivery_id="card-long")
+    assert card is not None
+    assert not card.decided
+    approval_runtime.send_approval_notice.assert_not_awaited()
+
+    result = await decide_tool_approval("card-long", acting_user_id=_REQUESTER, approve=False, reason="Cannot review")
+    assert result == ToolApprovalDecisionResult("decided")
+    await heard.wait_for(2)
+    assert heard.decided()[0].decision.reason == "Cannot review"
+
+
+async def test_stale_timed_approval_is_refused_and_leaves_call_pending(
+    approvals: _Approvals,
+    approval_runtime: SimpleNamespace,
+) -> None:
+    """The old card can no longer create a grant after a config reload."""
+    journal, manager, _heard = approvals
+    operation = approval_binding(approval_runtime.config)
+    await _card(journal, manager, "first", operation=operation)
+    approval_runtime.config = approval_runtime.config.model_copy(deep=True)
+    approval_runtime.config.agents["code"].display_name = "New Code"
+
+    with pytest.raises(ToolApprovalDecisionRefusedError, match=r"can no longer start auto-approval$"):
+        await decide_tool_approval("card-first", acting_user_id=_REQUESTER, approve=True, auto_approve_minutes=10)
+
+    card = await journal.principal("router@shared").approvals.approval_card_for_delivery(delivery_id="card-first")
+    assert card is not None
+    assert not card.decided
+
+
+@pytest.mark.parametrize("race", ["decision", "expiry", "timed expiry"])
+async def test_a_concurrent_decision_or_expiry_is_not_reported_as_decided_by_the_hook_plugin(
+    approvals: _Approvals,
+    approval_runtime: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    race: str,
+) -> None:
+    """A competing decision or a deadline may win after the plugin checks the card."""
+    journal, manager, heard = approvals
+    operation = approval_binding(approval_runtime.config)
+    card_id = await _card(journal, manager, "first", operation=operation, expires_at_ns=_CARD_DEADLINE_NS)
+    handle_action = approval_inbound.handle_matrix_approval_action
+
+    async def race_with_action(
+        action: MatrixApprovalAction,
+        *,
+        authorize_responder: Callable[[str], bool],
+        before_consume: Callable[[], Awaitable[None]] | None = None,
+    ) -> ApprovalActionResult:
+        if race == "decision":
+            assert (await _approve(manager, card_id, seconds=None)).consumed
+        else:
+            # Only the journal transaction sees the deadline pass.
+            monkeypatch.setattr(approval_calls, "time", SimpleNamespace(time_ns=lambda: _CARD_DEADLINE_NS))
+        return await handle_action(action, authorize_responder=authorize_responder, before_consume=before_consume)
+
+    monkeypatch.setattr(approval_inbound, "handle_matrix_approval_action", race_with_action)
+    result = await decide_tool_approval(
+        "card-first",
+        acting_user_id=_REQUESTER,
+        approve=True,
+        auto_approve_minutes=10 if race == "timed expiry" else None,
+    )
+    assert result == ToolApprovalDecisionResult("already_decided")
+    await heard.wait_for(2)
+    assert heard.decided()[0].decision.outcome == (
+        ApprovalOutcome.APPROVED if race == "decision" else ApprovalOutcome.EXPIRED
+    )
+
+
+async def test_a_requester_who_left_the_room_cannot_decide(
+    approvals: _Approvals,
+    approval_client: SimpleNamespace,
+) -> None:
+    """A live departure wins even if the synced room still shows the requester as joined."""
+    journal, manager, _heard = approvals
+    await _card(journal, manager, "first")
+    approval_client.joined_members.return_value = joined_members_response("!room:test")
+
+    with pytest.raises(ToolApprovalDecisionRefusedError, match="can no longer decide this approval in its room"):
+        await decide_tool_approval("card-first", acting_user_id=_REQUESTER, approve=True)
+    approval_client.joined_members.assert_awaited_once_with("!room:test")
+
+
+@pytest.mark.parametrize("raises", [False, True], ids=["homeserver error", "transport exception"])
+async def test_a_failed_live_membership_lookup_refuses_to_decide(
+    approvals: _Approvals,
+    approval_client: SimpleNamespace,
+    *,
+    raises: bool,
+) -> None:
+    """A lookup failure is not proof that the requester is or is not joined."""
+    journal, manager, _heard = approvals
+    await _card(journal, manager, "first")
+    if raises:
+        approval_client.joined_members.side_effect = TimeoutError
+    else:
+        approval_client.joined_members.return_value = nio.JoinedMembersError("unavailable", room_id="!room:test")
+
+    with pytest.raises(RuntimeError, match="Could not verify room membership for this approval"):
+        await decide_tool_approval("card-first", acting_user_id=_REQUESTER, approve=True)
+
+
+async def test_a_live_joined_alias_counts_as_the_requester(
+    approvals: _Approvals,
+    approval_client: SimpleNamespace,
+    approval_runtime: SimpleNamespace,
+) -> None:
+    """The canonical requester can decide when only their configured bridge alias is joined."""
+    journal, manager, _heard = approvals
+    await _card(journal, manager, "first")
+    alias = "@human_bridge:test"
+    approval_runtime.config.authorization.aliases = {_REQUESTER: [alias]}
+    approval_client.rooms["!room:test"].remove_member(_REQUESTER)
+    approval_client.joined_members.return_value = joined_members_response("!room:test", alias)
+
+    assert await decide_tool_approval("card-first", acting_user_id=_REQUESTER, approve=True) == (
+        ToolApprovalDecisionResult("decided")
+    )
+
+
+async def test_a_decision_interrupted_by_store_shutdown_does_not_claim_a_winner(
+    approvals: _Approvals,
+    approval_client: SimpleNamespace,
+) -> None:
+    """Detaching only the store while awaiting live membership is a runtime error."""
+    journal, manager, _heard = approvals
+    await _card(journal, manager, "first")
+
+    async def lose_store(room_id: str) -> nio.JoinedMembersResponse:
+        manager.cards = None
+        return joined_members_response(room_id, _REQUESTER)
+
+    approval_client.joined_members.side_effect = lose_store
+    with pytest.raises(RuntimeError, match="Tool approvals cannot be decided after MindRoom has stopped"):
+        await decide_tool_approval("card-first", acting_user_id=_REQUESTER, approve=True)
+
+
+@pytest.mark.parametrize("manager_stopped", [False, True], ids=["unbound", "fully-stopped"])
+async def test_a_decision_interrupted_by_runtime_shutdown_does_not_claim_a_winner(
+    approvals: _Approvals,
+    approval_client: SimpleNamespace,
+    *,
+    manager_stopped: bool,
+) -> None:
+    """Once shutdown unbinds decisions, an in-flight membership lookup cannot let one commit."""
+    journal, manager, _heard = approvals
+    await _card(journal, manager, "first")
+
+    async def stop_runtime(room_id: str) -> nio.JoinedMembersResponse:
+        bind_tool_approval_decisions(None)
+        if manager_stopped:
+            await approval_manager.shutdown_approval_manager()
+        return joined_members_response(room_id, _REQUESTER)
+
+    approval_client.joined_members.side_effect = stop_runtime
+    with pytest.raises(RuntimeError, match="Tool approvals cannot be decided after MindRoom has stopped"):
+        await decide_tool_approval("card-first", acting_user_id=_REQUESTER, approve=True)
+
+    approval_client.joined_members.assert_awaited_once_with("!room:test")
+    card = await journal.principal("router@shared").approvals.approval_card_for_delivery(delivery_id="card-first")
+    assert card is not None
+    assert not card.decided
+
+
+async def test_a_detached_tool_call_cannot_decide_an_approval() -> None:
+    """The active call is enough to refuse, even without a room tool context."""
+    assert get_tool_runtime_context() is None
+    with (
+        bind_current_tool_call(Mock(spec=ToolCall)),
+        pytest.raises(RuntimeError, match="cannot be called from a tool call"),
+    ):
+        await decide_tool_approval("card-first", acting_user_id=_REQUESTER, approve=True)
+
+
+@pytest.mark.parametrize(
+    ("options", "error", "match"),
+    [
+        ({"approve": "false"}, TypeError, "approve must be a bool"),
+        ({"approve": True, "auto_approve_minutes": 5.0}, ValueError, "auto_approve_minutes must be"),
+        ({"approve": True, "auto_approve_minutes": True}, ValueError, "auto_approve_minutes must be"),
+        ({"approve": False, "reason": 123}, TypeError, "reason must be a str or None"),
+    ],
+)
+async def test_decision_options_require_strict_types(
+    options: dict[str, Any],
+    error: type[Exception],
+    match: str,
+) -> None:
+    """Reject noncanonical types instead of coercing them."""
+    with pytest.raises(error, match=match):
+        await decide_tool_approval("card-first", acting_user_id=_REQUESTER, **options)
+
+
+@pytest.mark.parametrize("expired", [False, True], ids=["decided", "expired"])
+async def test_only_the_requester_can_learn_that_a_card_is_no_longer_pending(
+    approvals: _Approvals,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    expired: bool,
+) -> None:
+    """The caller must own the card before the API discloses a terminal state."""
+    journal, manager, _heard = approvals
+    card_id = await _card(journal, manager, "first", expires_at_ns=_CARD_DEADLINE_NS)
+    if expired:
+        monkeypatch.setattr(plugin_decisions, "time", SimpleNamespace(time_ns=lambda: _CARD_DEADLINE_NS))
+    else:
+        assert (await _approve(manager, card_id, seconds=None)).consumed
+
+    with pytest.raises(ToolApprovalDecisionRefusedError, match="Only the person who asked"):
+        await decide_tool_approval("card-first", acting_user_id="@mallory:test", approve=True)
+    assert await decide_tool_approval("card-first", acting_user_id=_REQUESTER, approve=True) == (
+        ToolApprovalDecisionResult("already_decided")
+    )
+
+
+@asynccontextmanager
+async def _follow_shown_cards(events: ApprovalHookEvents) -> AsyncIterator[Callable[[str], None]]:
+    """Feed the worker through the shown-card callback it registers on a fresh signal source."""
+    signals = Mock(spec=ApprovalSignals)
+    try:
+        events.follow(signals)
+        shown: Callable[[ShownCard], None] = signals.follow_shown_cards.call_args.args[0]
+        yield lambda name: shown(_shown_card(name))
+    finally:
+        await events.close()
+
+
+async def test_queued_approval_hooks_use_the_reloaded_registry_and_drop_on_close(
+    approval_runtime: SimpleNamespace,
+    tmp_path: Path,
+) -> None:
+    """Reloaded hooks receive pending events with the live config; shutdown discards the rest."""
+    old, new = _Heard(), _Heard()
+    bindings = HookBindings(registry=old.registry())
+    approval_runtime.service_hook_bindings = lambda: bindings
+    events = ApprovalHookEvents(cast("OrchestratorRuntime", approval_runtime))
+    async with _follow_shown_cards(events) as show:
+        show("first")
+        bindings = HookBindings(registry=new.registry())
+        approval_runtime.config = _config(tmp_path)
+        await new.wait_for(1)
+        [requested] = new.requested()
+        assert requested.config is approval_runtime.config
+        assert not old.contexts
+
+        show("second")
+    assert len(new.contexts) == 1
+
+
+def _shown_card(name: str) -> ShownCard:
+    return ShownCard(
+        f"card-{name}",
+        f"$card-{name}",
+        "!room:test",
+        {"tool_name": "shell", "approver_user_id": _REQUESTER, "expires_at": "2099-01-01T00:00:00+00:00"},
+    )
+
+
+async def test_approval_hooks_close_when_a_hook_swallows_cancellation(approval_runtime: SimpleNamespace) -> None:
+    """Swallowed cancellation neither starts the next subscriber nor keeps shutdown waiting."""
+    entered, cancelled, later_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    @hook(EVENT_APPROVAL_REQUESTED, priority=10)
+    async def catches_cancellation(_ctx: ApprovalRequestedContext) -> None:
+        entered.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.set()
+
+    @hook(EVENT_APPROVAL_REQUESTED, priority=20)
+    async def later(_ctx: ApprovalRequestedContext) -> None:
+        later_started.set()
+
+    registry = HookRegistry.from_plugins([_hook_plugin("catches", [catches_cancellation, later])])
+    lifetime = HookRegistryState(registry).lifetime()
+    approval_runtime.service_hook_bindings = lambda: HookBindings(registry=lifetime.registry, registry_state=lifetime)
+    events = ApprovalHookEvents(cast("OrchestratorRuntime", approval_runtime))
+    async with asyncio.timeout(_JOB_DECISION_WAIT_SECONDS), _follow_shown_cards(events) as show:
+        show("first")
+        await entered.wait()
+        lifetime.end()
+    assert cancelled.is_set()
+    assert not later_started.is_set()
+
+
+async def test_a_cancelled_approval_hook_does_not_strand_the_next_event(approval_runtime: SimpleNamespace) -> None:
+    """A hook cancelled while the dispatcher is open must not stop the queue from draining."""
+    heard = _Heard()
+
+    @hook(EVENT_APPROVAL_REQUESTED)
+    async def cancels_first(ctx: ApprovalRequestedContext) -> None:
+        if ctx.approval.approval_id == "card-first":
+            raise asyncio.CancelledError
+        heard._hear(ctx)
+
+    registry = HookRegistry.from_plugins([_hook_plugin("cancels", [cancels_first])])
+    approval_runtime.service_hook_bindings = lambda: HookBindings(registry=registry)
+    events = ApprovalHookEvents(cast("OrchestratorRuntime", approval_runtime))
+    async with _follow_shown_cards(events) as show:
+        show("first")
+        show("second")
+        await heard.wait_for(1)
+        assert [ctx.approval.approval_id for ctx in heard.requested()] == ["card-second"]
+
+
+async def test_external_cancellation_stops_an_open_approval_worker(approval_runtime: SimpleNamespace) -> None:
+    """Loop teardown cancellation is not treated as one hook declining to finish."""
+    entered = asyncio.Event()
+
+    @hook(EVENT_APPROVAL_REQUESTED)
+    async def waits(_ctx: ApprovalRequestedContext) -> None:
+        entered.set()
+        await asyncio.Future()
+
+    registry = HookRegistry.from_plugins([_hook_plugin("waits", [waits])])
+    approval_runtime.service_hook_bindings = lambda: HookBindings(registry=registry)
+    events = ApprovalHookEvents(cast("OrchestratorRuntime", approval_runtime))
+    async with _follow_shown_cards(events) as show:
+        show("first")
+        worker = events._worker
+        assert worker is not None
+        await asyncio.wait_for(entered.wait(), _JOB_DECISION_WAIT_SECONDS)
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(worker), _JOB_DECISION_WAIT_SECONDS)
+        assert worker.cancelled()
+
+
+async def test_approval_dispatch_continues_after_a_binding_failure(approval_runtime: SimpleNamespace) -> None:
+    """A dispatch failure costs that event, not the rest of the queue."""
+    heard = _Heard()
+    bindings = HookBindings(registry=heard.registry())
+    approval_runtime.service_hook_bindings = Mock(
+        side_effect=[bindings, bindings, RuntimeError("could not resolve hook bindings"), bindings],
+    )
+    events = ApprovalHookEvents(cast("OrchestratorRuntime", approval_runtime))
+    async with _follow_shown_cards(events) as show:
+        show("first")
+        show("second")
+        await heard.wait_for(1)
+        assert [ctx.approval.approval_id for ctx in heard.requested()] == ["card-second"]
+
+
+async def _assert_approval_decisions_unbound() -> None:
+    with pytest.raises(RuntimeError, match="until MindRoom has started"):
+        await decide_tool_approval("unknown", acting_user_id=_REQUESTER, approve=True)
+
+
+async def test_orchestrator_binds_approval_decisions_at_startup_publication(
+    journal_store: EventJournalStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Decision access starts after config publication, not while transport, bots, and jobs are starting."""
+    config = _config(tmp_path)
+    config.memory.backend = "none"
+    orchestrator = _MultiAgentOrchestrator(
+        runtime_paths=test_runtime_paths(tmp_path),
+        config=config,
+        api_enabled=False,
+    )
+    monkeypatch.setattr(orchestrator, "event_journal_store", lambda: journal_store)
+    phases: list[str] = []
+
+    async def check_starting(phase: str) -> None:
+        assert orchestrator._approval_hook_events._signals is journal_store.approval_signals
+        await _assert_approval_decisions_unbound()
+        phases.append(phase)
+
+    async def initialize() -> None:
+        orchestrator._configure_approval_store_transport()
+        await check_starting("transport")
+        bot = _startable_bot("code", start=AsyncMock(side_effect=partial(check_starting, "bot start")))
+        bot.client = None
+        install_bots(orchestrator, {"code": bot})
+
+    publish = orchestrator.config_reload.startup_published
+
+    def publish_unbound(config: Config) -> None:
+        assert plugin_decisions._RUNTIME is None
+        publish(config)
+        phases.append("config published")
+
+    def check_ready() -> None:
+        assert orchestrator.config_reload.fully_applied_config is orchestrator.config
+        assert plugin_decisions._RUNTIME is orchestrator
+        phases.append("runtime ready")
+
+    @hook(EVENT_BOT_READY, scope="service")
+    async def on_ready(_ctx: AgentLifecycleContext) -> None:
+        try:
+            assert orchestrator._runtime_ready_event.is_set()
+            result = await decide_tool_approval("unknown", acting_user_id=_REQUESTER, approve=True)
+            assert result == ToolApprovalDecisionResult("not_found")
+            phases.append("bot:ready")
+        finally:
+            assert orchestrator._runtime_shutdown_event is not None
+            orchestrator._runtime_shutdown_event.set()
+
+    monkeypatch.setattr(orchestrator, "initialize", initialize)
+    monkeypatch.setattr(orchestrator.config_reload, "startup_published", publish_unbound)
+    monkeypatch.setattr(orchestrator_module, "set_runtime_ready", check_ready)
+    monkeypatch.setattr(
+        orchestrator._tool_job_runtime,
+        "sync",
+        AsyncMock(side_effect=partial(check_starting, "tool-job sync")),
+    )
+    orchestrator.hook_registry_state.registry = HookRegistry.from_plugins(
+        [_hook_plugin("approvals-plugin", [on_ready])],
+    )
+    bind_tool_approval_decisions(None)
+    with _matrix_free_startup(orchestrator):
+        try:
+            await asyncio.wait_for(orchestrator._start_runtime(), timeout=SETTLE_TIMEOUT_SECONDS)
+        finally:
+            await orchestrator.stop()
+
+    assert phases == ["transport", "bot start", "tool-job sync", "config published", "runtime ready", "bot:ready"]
+
+
+async def test_orchestrator_stops_approval_decisions_and_hooks_before_tearing_down_work(
+    journal_store: EventJournalStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Work owners see approvals unbound, and a late transport reconfiguration cannot turn them back on."""
+    orchestrator = _MultiAgentOrchestrator(
+        runtime_paths=test_runtime_paths(tmp_path),
+        config=_config(tmp_path),
+        api_enabled=False,
+    )
+    approval_cards = journal_store.principal("router@shared")
+    monkeypatch.setattr(orchestrator, "_approval_cards", lambda: approval_cards)
+    events = orchestrator._approval_hook_events
+
+    async def check_approvals() -> None:
+        assert events._closed
+        assert events._signals is None
+        await _assert_approval_decisions_unbound()
+
+    completed_checks = 0
+
+    async def during_shutdown() -> None:
+        nonlocal completed_checks
+        await check_approvals()
+        orchestrator._configure_approval_store_transport()
+        await check_approvals()
+        completed_checks += 1
+
+    stop_schedule = AsyncMock(side_effect=during_shutdown)
+    quiesce_jobs = AsyncMock(side_effect=during_shutdown)
+    monkeypatch.setattr(type(orchestrator.scheduled_tasks), "stop", stop_schedule)
+    monkeypatch.setattr(type(orchestrator._tool_job_runtime), "quiesce", quiesce_jobs)
+    monkeypatch.setattr(
+        orchestrator_module,
+        "shutdown_approval_runtime",
+        AsyncMock(side_effect=RuntimeError("stop boundary")),
+    )
+    try:
+        orchestrator._configure_approval_store_transport()
+        bind_tool_approval_decisions(orchestrator)
+        assert events._signals is journal_store.approval_signals
+        assert await decide_tool_approval("unknown", acting_user_id=_REQUESTER, approve=True) == (
+            ToolApprovalDecisionResult("not_found")
+        )
+        with pytest.raises(RuntimeError, match="stop boundary"):
+            await orchestrator.stop()
+        stop_schedule.assert_awaited_once()
+        quiesce_jobs.assert_awaited_once()
+        assert completed_checks == 2
+    finally:
+        bind_tool_approval_decisions(None)
+        await events.close()
+        await approval_manager.shutdown_approval_manager()

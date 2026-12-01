@@ -724,14 +724,20 @@ See the [Matrix Desktop Bridge](https://docs.mindroom.chat/tools/desktop/) guide
 │ --help  -h        Show this message and exit.                                          │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Set up and run ───────────────────────────────────────────────────────────────────────╮
-│ setup    Pair and save the connection shared with the macOS app.                       │
-│ access   Save the read-only folders and shell access shared with the macOS app.        │
-│ run      Run the bridge with the saved app, folder, and shell setup.                   │
+│ setup                       Pair and save the connection shared with the macOS app.    │
+│ access                      Save the read-only folders and shell access shared with    │
+│                             the macOS app.                                             │
+│ run                         Run the bridge with the saved app, folder, and shell       │
+│                             setup.                                                     │
+│ install-browser-extension   Install the MindRoom browser extension and native host.    │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Advanced ─────────────────────────────────────────────────────────────────────────────╮
-│ app      Serve the macOS app's private helper over standard input and output.          │
-│ login    Log in once, create an Olm device, and save its access token privately.       │
-│ pair     Claim one requester-agent pairing through authenticated Matrix E2EE.          │
+│ app                         Serve the macOS app's private helper over standard input   │
+│                             and output.                                                │
+│ login                       Log in once, create an Olm device, and save its access     │
+│                             token privately.                                           │
+│ pair                        Claim one requester-agent pairing through authenticated    │
+│                             Matrix E2EE.                                               │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 
 
@@ -972,19 +978,18 @@ Applications stay observe-only unless `--allow-control` grants a short lease, an
 │                                                             setup (80 unless changed).       │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Browser ────────────────────────────────────────────────────────────────────────────────────╮
-│ --browser-extension    --no-browser-extension      Expose Playwright MCP control of an       │
-│                                                    existing browser profile when its         │
-│                                                    extension is installed.                   │
+│ --browser-extension    --no-browser-extension      Expose stable browser automation via the  │
+│                                                    first-party MindRoom Browser Control      │
+│                                                    extension.                                │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Browser extension ──────────────────────────────────────────────────────────────────────────╮
-│ --browser-executable             PATH                       Chrome-family executable to open │
-│                                                             the Playwright extension         │
-│                                                             connection page, including       │
-│                                                             Brave.                           │
+│ --browser-executable             PATH                       Optional Chrome-family           │
+│                                                             executable path (primarily for   │
+│                                                             profile mode).                   │
 │ --browser-user-data-dir          PATH                       Existing browser user-data root  │
 │                                                             containing the profile where the │
 │                                                             extension is installed.          │
-│ --browser-timeout-seconds        INTEGER RANGE [1<=x<=120]  Local Playwright MCP call        │
+│ --browser-timeout-seconds        INTEGER RANGE [1<=x<=120]  Local desktop browser call       │
 │                                                             timeout.                         │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Controller ─────────────────────────────────────────────────────────────────────────────────╮
@@ -999,6 +1004,46 @@ Applications stay observe-only unless `--allow-control` grants a short lease, an
 │ --matrix-http-headers-file        PATH  Owner-only JSON file of HTTP headers added to every  │
 │                                         Matrix request.                                      │
 │                                         [env var: MINDROOM_DESKTOP_MATRIX_HTTP_HEADERS_FILE] │
+╰──────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+```
+
+<!-- OUTPUT:END -->
+
+### desktop install-browser-extension
+
+Sync the first-party MindRoom Browser Control MV3 extension to a local directory and register Chromium Native Messaging host manifests for detected browsers.
+
+<!-- CODE:START -->
+<!-- from mindroom.cli.main import app -->
+<!-- from typer import rich_utils -->
+<!-- from typer.testing import CliRunner -->
+<!-- runner = CliRunner() -->
+<!-- previous_max_width = rich_utils.MAX_WIDTH -->
+<!-- rich_utils.MAX_WIDTH = 96 -->
+<!-- result = runner.invoke(app, ["desktop", "install-browser-extension", "--help"]) -->
+<!-- rich_utils.MAX_WIDTH = previous_max_width -->
+<!-- print("```") -->
+<!-- print(result.output) -->
+<!-- print("```") -->
+<!-- CODE:END -->
+<!-- OUTPUT:START -->
+<!-- ⚠️ This content is auto-generated by `markdown-code-runner`. -->
+```
+
+ Usage: root desktop install-browser-extension [OPTIONS]
+
+ Install the MindRoom browser extension and native host.
+
+╭─ Options ────────────────────────────────────────────────────────────────────────────────────╮
+│ --extension-dir            PATH  Destination directory for the synced unpacked browser       │
+│                                  extension.                                                  │
+│ --host-executable          PATH  Explicit Native Messaging host executable path (defaults to │
+│                                  MindRoom helper/launcher).                                  │
+│ --all-browsers                   Write Native Messaging manifests for all supported Chromium │
+│                                  browsers even if not detected.                              │
+│ --help             -h            Show this message and exit.                                 │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
 
 

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from mindroom.matrix.large_messages import sidecar_upload_is_usable
 
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
-def card_approvable(content: dict[str, Any]) -> bool:
+
+def card_approvable(content: Mapping[str, Any]) -> bool:
     """Return whether an approval of a prepared card can be honored: a reviewer can see every argument.
 
     The journal stores this when the card is reserved, so a click never reads the card's payload to decide.
@@ -18,7 +21,7 @@ def card_approvable(content: dict[str, Any]) -> bool:
     return not content.get("arguments_truncated") or _full_arguments_available(content)
 
 
-def _full_arguments_available(content: dict[str, Any]) -> bool:
+def _full_arguments_available(content: Mapping[str, Any]) -> bool:
     """Return whether one card delivers the complete arguments inline or via a sidecar."""
     full_arguments = content.get("full_arguments")
     if isinstance(full_arguments, dict) and bool(full_arguments):
