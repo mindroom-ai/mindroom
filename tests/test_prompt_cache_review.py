@@ -134,15 +134,35 @@ def test_live_request_reader_follows_rotation_and_skips_pruned_files(
     assert [record["request_log_id"] for _, record in records] == ["rotated", "paired", "live"]
 
 
-@pytest.mark.skipif(sys.version_info >= (3, 14), reason="Python 3.14+ uses the standard library for Zstandard")
-def test_live_request_reader_only_needs_backports_for_archives(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The standalone script reads plain logs without requiring backports.zstd."""
-    monkeypatch.setitem(sys.modules, "backports.zstd", None)
+def test_live_request_reader_skips_unreadable_archives(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Bad magic and a truncated frame warn without hiding a newer request."""
+    live_test = _load_script(".claude/skills/live-test/scripts/llm_requests.py")
+    frame = zstd.compress(b"{}\n")
+    bad_magic = tmp_path / "llm-requests-2026-04-01.jsonl.zst"
+    truncated = tmp_path / "llm-requests-2026-04-02.jsonl.zst"
+    live = tmp_path / "llm-requests-2026-04-03.jsonl"
+    bad_magic.write_bytes(b"\x00" + frame[1:])
+    truncated.write_bytes(frame[:-1])
+    payload = {"request_log_id": "live", "timestamp": "2026-04-03T11:00:00Z", "body": {}}
+    live.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+    assert [record for _, record in live_test.requests(tmp_path)] == [payload]
+    stderr = capsys.readouterr().err
+    assert str(bad_magic) in stderr
+    assert str(truncated) in stderr
+
+
+def test_live_request_reader_only_needs_zstd_for_archives(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The standalone script reads plain logs without its version's Zstandard codec."""
+    if sys.version_info >= (3, 14):
+        codec, message = "compression.zstd", r"requires compression\.zstd"
+    else:
+        codec, message = "backports.zstd", r"requires Python 3\.14\+ or backports\.zstd"
+    monkeypatch.setitem(sys.modules, codec, None)
     live_test = _load_script(".claude/skills/live-test/scripts/llm_requests.py")
     (tmp_path / "requests.jsonl").write_text('{"timestamp":"2026-04-01T00:00:00Z","body":{}}\n', encoding="utf-8")
     assert len(live_test.requests(tmp_path)) == 1
     (tmp_path / "requests.jsonl.zst").write_bytes(zstd.compress(b"{}\n"))
-    with pytest.raises(RuntimeError, match=r"requires Python 3\.14\+ or backports\.zstd"):
+    with pytest.raises(RuntimeError, match=message):
         live_test.requests(tmp_path)
 
 

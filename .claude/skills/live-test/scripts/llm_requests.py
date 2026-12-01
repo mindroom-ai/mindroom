@@ -16,13 +16,25 @@ import argparse
 import json
 import os
 import sys
-from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+try:
+    # Fully qualified imports identify missing submodules in ModuleNotFoundError.
+    if sys.version_info >= (3, 14):
+        import compression.zstd as zstd  # noqa: PLR0402
+    else:
+        import backports.zstd as zstd  # noqa: PLR0402
+except ModuleNotFoundError as error:
+    if error.name not in {"compression.zstd", "_zstd", "backports", "backports.zstd"}:
+        raise
+    zstd = None
+
 if TYPE_CHECKING:
     from typing import TextIO
+
+_READ_ERRORS = (OSError, EOFError) if zstd is None else (OSError, EOFError, zstd.ZstdError)
 
 
 def _utc(timestamp: str) -> datetime:
@@ -54,29 +66,14 @@ def _tool_names(body: dict[str, Any]) -> list[str | None]:
 def _open_jsonl(path: Path) -> TextIO:
     if path.suffix != ".zst":
         return path.open(encoding="utf-8", errors="replace")
-    if sys.version_info >= (3, 14):
-        from compression import zstd  # noqa: PLC0415
-    else:
-        try:
-            # A fully qualified import identifies the missing submodule in ModuleNotFoundError.
-            import backports.zstd as zstd  # noqa: PLC0415, PLR0402
-        except ModuleNotFoundError as error:
-            if error.name not in {"backports", "backports.zstd"}:
-                raise
-            msg = "Reading .jsonl.zst request logs requires Python 3.14+ or backports.zstd."
-            raise RuntimeError(msg) from error
+    if zstd is None:
+        msg = (
+            "Reading .jsonl.zst request logs requires compression.zstd."
+            if sys.version_info >= (3, 14)
+            else "Reading .jsonl.zst request logs requires Python 3.14+ or backports.zstd."
+        )
+        raise RuntimeError(msg)
     return zstd.open(path, "rt", encoding="utf-8", errors="replace")
-
-
-def _open_log(path: Path, listed: set[Path]) -> TextIO:
-    try:
-        return _open_jsonl(path)
-    except FileNotFoundError:
-        if path.suffix == ".jsonl":
-            archive = path.with_suffix(".jsonl.zst")
-            if archive not in listed and archive.is_file():
-                return _open_jsonl(archive)
-        raise
 
 
 def requests(log_dir: Path) -> list[tuple[datetime, dict[str, Any]]]:
@@ -87,13 +84,28 @@ def requests(log_dir: Path) -> list[tuple[datetime, dict[str, Any]]]:
         key=lambda path: (path.name.removesuffix(".zst"), path.suffix != ".zst"),
     )
     listed = set(paths)
-    for path in paths:
-        # Retention may remove files between listing the directory and opening them.
-        with suppress(FileNotFoundError), _open_log(path, listed) as handle:
-            for line in handle:
-                record = json.loads(line)
-                if "body" in record:
-                    found.append((_utc(record["timestamp"]), record))
+    for listed_path in paths:
+        path = listed_path
+        try:
+            try:
+                handle = _open_jsonl(path)
+            except FileNotFoundError:
+                # Retention may archive a plain file between listing it and opening it.
+                if path.suffix != ".jsonl":
+                    continue
+                path = path.with_suffix(".jsonl.zst")
+                if path in listed or not path.is_file():
+                    continue
+                handle = _open_jsonl(path)
+            with handle:
+                for line in handle:
+                    record = json.loads(line)
+                    if "body" in record:
+                        found.append((_utc(record["timestamp"]), record))
+        except FileNotFoundError:
+            continue
+        except _READ_ERRORS as error:
+            print(f"Warning: cannot read {path}: {error}", file=sys.stderr)
     return sorted(found, key=lambda item: item[0])
 
 
