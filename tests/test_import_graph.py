@@ -164,6 +164,7 @@ _ALLOWED_THIRD_PARTY_ROOTS: dict[str, frozenset[str]] = {
     | frozenset(
         {
             "authlib",
+            "backports",  # HTTPX2/urllib3 can activate the zstd codec on Python 3.13.
             "chardet",
             "charset_normalizer",
             "docstring_parser",

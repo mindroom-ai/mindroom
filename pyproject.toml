@@ -20,6 +20,8 @@ dependencies = [
   "anyio>=4.10",
   # Authlib 1.8 moved its HTTPX client to httpx2, which oauth/providers.py now uses.
   "authlib>=1.9.9",
+  # Backport of Python 3.14's compression.zstd (PEP 784).
+  "backports-zstd>=1; python_version<'3.14'",
   "certifi>=2026.4.22",
   # Click 8.5 drops `typer.Argument(help=...)` text from Typer 0.25's `--help`.
   "click<8.5",
