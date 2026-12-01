@@ -126,7 +126,8 @@ Filters for `action="list"`:
 - `tag` keeps only that tag in the output.
 - `include_tag` returns only threads that have the tag, and `exclude_tag` returns only threads without it; they can be combined.
 - `include_untagged=True` lists the whole room, including threads that have no tags, and cannot be combined with `thread_id`.
-  It reads at most 2,000 thread roots, so check the `truncated` field before treating the list as complete.
+  It reads at most 2,000 native thread roots and, outside `room` mode, scans up to 2,000 recent room-history events for reply-less roots.
+  The `truncated` field reflects both caps; check it before treating the list as complete.
 
 ```python
 thread_tags(action="tag", tag="blocked", data={"blocked_by": ["$otherThread"]})

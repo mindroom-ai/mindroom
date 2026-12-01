@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import json
 import re
 from typing import Any
@@ -21,6 +20,8 @@ from mindroom.matrix.room_history_reads import (
     enumerate_room_thread_root_ids,
     get_room_threads_page,
 )
+
+pytestmark = pytest.mark.asyncio
 
 _ROOM = "!room:example.org"
 _AGENT = "@mindroom_alerts:example.org"
@@ -59,8 +60,8 @@ def _encrypted(name: str, ts: int, **extra: object) -> dict[str, Any]:
     }
 
 
-def _page(*chunk: dict[str, Any], end: str | None = None, start: str = "head") -> dict[str, Any]:
-    return {"chunk": list(chunk), "start": start, **({"end": end} if end is not None else {})}
+def _page(*chunk: dict[str, Any], end: str | None = None) -> dict[str, Any]:
+    return {"chunk": list(chunk), "start": "head", **({"end": end} if end is not None else {})}
 
 
 def _matrix(
@@ -105,33 +106,41 @@ def _matrix(
     )
 
 
-@pytest.mark.asyncio
 async def test_standalone_classification_uses_relations_redactions_and_trusted_notice_content() -> None:
     """Synthesize actual top-level conversation roots, not replies, redactions or internal notices."""
-    accepted = [
-        *(
-            _message(kind, msgtype=kind, url="mxc://example.org/content")
-            for kind in ("m.text", "m.image", "m.audio", "org.example.custom")
-        ),
-        _message("conversation", msgtype="m.notice", **{CONVERSATION_CONTENT_KEY: True}),
-        _message("call", msgtype="m.notice", **{CALL_CONTENT_KEY: {"call_id": "call-1"}}),
-    ]
-    for shape in (None, "event", "latest_event"):
-        root = _message(f"edited-{shape}", msgtype="m.notice")
+
+    def edited(root: dict[str, Any], *, shape: str | None = None, **content: object) -> dict[str, Any]:
         edit = _message(
             "edit",
-            **{
-                "m.new_content": {"msgtype": "m.notice", CONVERSATION_CONTENT_KEY: True},
-                "m.relates_to": {"rel_type": "m.replace", "event_id": root["event_id"]},
-            },
+            **{"m.new_content": content, "m.relates_to": {"rel_type": "m.replace", "event_id": root["event_id"]}},
         )
-        root["unsigned"] = {"m.relations": {"m.replace": {shape: edit} if shape else edit}}
-        accepted.append(root)
+        return {**root, "unsigned": {"m.relations": {"m.replace": {shape: edit} if shape else edit}}}
+
+    ordinary = [
+        _message(kind, msgtype=kind, url="mxc://example.org/content")
+        for kind in ("m.text", "m.image", "m.audio", "org.example.custom")
+    ] + [edited(_message("finished", msgtype="m.notice"), msgtype="m.text")]
+    conversation = _message("conversation", msgtype="m.notice", **{CONVERSATION_CONTENT_KEY: True})
+    accepted = [
+        *ordinary,
+        conversation,
+        _message("call", msgtype="m.notice", **{CALL_CONTENT_KEY: {"call_id": "call-1"}}),
+    ]
+    accepted.extend(
+        edited(
+            _message(f"edited-{shape}", msgtype="m.notice"),
+            shape=shape,
+            msgtype="m.notice",
+            **{CONVERSATION_CONTENT_KEY: True},
+        )
+        for shape in (None, "event", "latest_event")
+    )
     rejected = [
         _message("status", msgtype="m.notice"),
+        edited(_message("now-status"), msgtype="m.notice"),
         _message("fake-call", msgtype="m.notice", **{CALL_CONTENT_KEY: {"call_id": ""}}),
-        {**accepted[4], "event_id": "$foreign", "sender": "@mindroom_alerts:elsewhere.org"},
-        {**accepted[4], "event_id": "$non-agent", "sender": "@alice:example.org"},
+        {**conversation, "event_id": "$foreign", "sender": "@mindroom_alerts:elsewhere.org"},
+        {**conversation, "event_id": "$non-agent", "sender": "@alice:example.org"},
         {**accepted[-1], "event_id": "$different-author", "sender": "@mindroom_other:example.org"},
         {**_message("redacted"), "unsigned": {"redacted_because": {}}},
         {**_message("stripped"), "redacted_because": {}, "content": {}},
@@ -153,31 +162,11 @@ async def test_standalone_classification_uses_relations_redactions_and_trusted_n
     )
     client.user_id = "not-a-matrix-id:example.org"
     assert await enumerate_room_thread_root_ids(client, _ROOM, include_standalone_roots=True) == (
-        [root["event_id"] for root in accepted[:4]],
+        [root["event_id"] for root in ordinary],
         False,
     )
 
 
-@pytest.mark.asyncio
-async def test_standalone_classification_uses_the_bundled_edits_msgtype() -> None:
-    """A streaming notice edited into text counts as a root; text edited into a status notice does not."""
-    roots = []
-    for name, original, edited in (("completed", "m.notice", "m.text"), ("status", "m.text", "m.notice")):
-        root = _message(name, msgtype=original)
-        edit = _message(
-            f"{name}-edit",
-            **{
-                "m.new_content": {"msgtype": edited, "body": name},
-                "m.relates_to": {"rel_type": "m.replace", "event_id": root["event_id"]},
-            },
-        )
-        root["unsigned"] = {"m.relations": {"m.replace": edit}}
-        roots.append(root)
-    client = _matrix({None: {"chunk": []}}, {None: _page(*roots)})
-    assert await enumerate_room_thread_root_ids(client, _ROOM, include_standalone_roots=True) == (["$completed"], False)
-
-
-@pytest.mark.asyncio
 async def test_encrypted_standalone_reads_use_nio_transport_without_nio_replacing_wire_events() -> None:
     """Classify local plaintext and encrypted edits, while returning only the original wire envelope."""
     edit = _encrypted("edit", 6)
@@ -220,7 +209,6 @@ async def test_encrypted_standalone_reads_use_nio_transport_without_nio_replacin
     assert root.source["unsigned"] == unsigned
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("missing", ["sender_key", "session_id"])
 async def test_missing_megolm_keys_are_not_sent_to_decryption(missing: str) -> None:
     """A malformed ciphertext root is dropped and a malformed edit falls back to the original content."""
@@ -239,46 +227,36 @@ async def test_missing_megolm_keys_are_not_sent_to_decryption(missing: str) -> N
     client.decrypt_event.assert_not_called()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("cap", [2, 2000])
-async def test_enumeration_merges_new_alerts_even_when_native_threads_fill_the_cap(cap: int) -> None:
-    """Use native reply activity, advance empty history pages, and preserve the native-before-standalone tie break."""
+async def test_enumeration_merges_new_alerts_even_when_native_threads_fill_the_cap() -> None:
+    """Advance empty history pages and preserve the native-before-standalone tie break."""
     client = _matrix(
-        {
-            None: {
-                "chunk": [_native("native-1", 7), _native("native-2", 4)],
-                **({"next_batch": "old"} if cap == 2 else {}),
-            },
-        },
+        {None: {"chunk": [_native("native-1", 7), _native("native-2", 4)], "next_batch": "old"}},
         {None: _page(end="empty"), "empty": _page(_message("alert", 9), _message("tie", 7), _message("older", 2))},
     )
-    roots, truncated = await enumerate_room_thread_root_ids(
-        client,
-        _ROOM,
-        max_thread_roots=cap,
-        include_standalone_roots=True,
+    assert await enumerate_room_thread_root_ids(client, _ROOM, max_thread_roots=2, include_standalone_roots=True) == (
+        ["$alert", "$native-1"],
+        True,
     )
-    assert roots == ["$alert", "$native-1", "$tie", "$native-2", "$older"][:cap]
-    assert truncated is (cap == 2)
     assert client._send.await_count == 3
 
 
-@pytest.mark.asyncio
-async def test_enumeration_reports_unread_history_at_exact_native_cap() -> None:
-    """The oldest native root covers the cut, but history beyond it still makes the listing incomplete."""
-    reply = _message("reply", 4, **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$native"}})
+@pytest.mark.parametrize("tail_ts", [4, 9])
+async def test_native_cap_cuts_off_at_tail_even_with_backdated_events(tail_ts: int) -> None:
+    """A cutoff reports unread history, but an out-of-order early timestamp does not trigger it."""
+    notices = [_message("backdated", msgtype="m.notice"), _message("status", tail_ts, msgtype="m.notice")]
     client = _matrix(
         {None: {"chunk": [_native("native", 5)]}},
-        {None: _page(reply, end="older"), "older": _page(_message("older-alert", 2), start="older")},
+        {None: _page(*notices, end="older"), "older": _page(_message("alert", 8))},
     )
-    assert await enumerate_room_thread_root_ids(client, _ROOM, max_thread_roots=1, include_standalone_roots=True) == (
-        ["$native"],
-        True,
+    ids, truncated = await enumerate_room_thread_root_ids(
+        client,
+        _ROOM,
+        max_thread_roots=1,
+        include_standalone_roots=True,
     )
-    assert client._send.await_count == 2
+    assert (ids, truncated) == (["$alert" if tail_ts > 5 else "$native"], True)
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("repeat", [True, False])
 async def test_enumeration_reports_truncated_on_repeated_tokens_or_page_bound(
     repeat: bool,
@@ -295,34 +273,38 @@ async def test_enumeration_reports_truncated_on_repeated_tokens_or_page_bound(
     assert client._send.await_count == 3
 
 
-@pytest.mark.asyncio
-async def test_enumeration_preserves_history_read_errors() -> None:
-    """A failed history read is not a report that the room has no standalone roots."""
+@pytest.mark.parametrize("with_native", [False, True])
+async def test_first_page_sorts_roots_across_fetched_history_pages(with_native: bool) -> None:
+    """An old root in the first wire page cannot outrank newer roots already fetched from page two."""
+    notices = [_message(f"notice-{i}", 110, msgtype="m.notice") for i in range(99)]
+    native = [_native("native", 199)] if with_native else []
+    alerts = [_message("alert", 80)] if with_native else [_message("alert", 100), _message("next", 99)]
     client = _matrix(
-        {None: {"chunk": []}},
-        {None: {"errcode": "M_LIMIT_EXCEEDED", "error": "Slow down", "retry_after_ms": 321}},
+        {None: {"chunk": native}},
+        {None: _page(_message("backdated", 1), *notices, end="older"), "older": _page(*alerts)},
     )
-    with pytest.raises(RoomThreadsPageError) as exc:
-        await enumerate_room_thread_root_ids(client, _ROOM, include_standalone_roots=True)
-    assert (exc.value.errcode, exc.value.retry_after_ms) == ("M_LIMIT_EXCEEDED", 321)
+    roots, cursor = await get_room_threads_page(client, _ROOM, limit=2)
+    assert [root.event_id for root in roots] == (["$native", "$alert"] if with_native else ["$alert", "$next"])
+    assert cursor is not None
+    roots, cursor = await get_room_threads_page(client, _ROOM, limit=1, page_token=cursor)
+    assert ([root.event_id for root in roots], cursor) == (["$backdated"], None)
+    assert client._send.await_count == 3
 
 
-@pytest.mark.asyncio
-async def test_first_page_keeps_scanning_when_next_alert_can_outrank_a_native_root() -> None:
-    """Filling the page does not prove the next message page is older than the current merge floor."""
-    client = _matrix(
-        {None: {"chunk": [_native("native", 5)]}},
-        {None: _page(_message("newest", 101), end="older"), "older": _page(_message("next", 100), start="older")},
-    )
-    roots, token = await get_room_threads_page(client, _ROOM, limit=2)
-    assert [root.event_id for root in roots] == ["$newest", "$next"]
-    assert token is not None
-    roots, token = await get_room_threads_page(client, _ROOM, limit=2, page_token=token)
-    assert [root.event_id for root in roots] == ["$native"]
-    assert token is None
+async def test_reply_to_buffered_native_root_does_not_repeat_listed_root() -> None:
+    """A reply can move an unread thread ahead of a listed thread on the server."""
+    first, second = _native("first", 80), _native("second", 60)
+    native = {None: {"chunk": [first, second]}}
+    client = _matrix(native, {None: _page(_message("standalone", 100))})
+    roots, cursor = await get_room_threads_page(client, _ROOM, limit=2)
+    assert [root.event_id for root in roots] == ["$standalone", "$first"]
+    assert cursor is not None
+    native[None] = {"chunk": [_native("second", 110), first]}
+    roots, cursor = await get_room_threads_page(client, _ROOM, limit=2, page_token=cursor)
+    assert ([root.event_id for root in roots], cursor) == (["$second"], None)
+    assert client._send.await_count == 2
 
 
-@pytest.mark.asyncio
 async def test_stripped_native_root_is_resumed_but_not_synthesized_from_history() -> None:
     """A missing root body must not hide the native thread or its visible replies."""
     native = {**_native("stripped", 20), "content": {}}
@@ -339,127 +321,93 @@ async def test_stripped_native_root_is_resumed_but_not_synthesized_from_history(
     assert token is None
 
 
-@pytest.mark.asyncio
-async def test_backdated_message_does_not_block_a_newer_alert_in_its_page() -> None:
-    """Sort a wire page by origin time before merging it against the native roots."""
-    page = _page(_message("bridged", 10), _message("alert", 30))
-    client = _matrix({None: {"chunk": [_native("native", 20)]}}, {None: page, "head": page})
-    token = None
-    for expected in ("$alert", "$native", "$bridged"):
-        roots, token = await get_room_threads_page(client, _ROOM, limit=1, page_token=token)
-        assert [root.event_id for root in roots] == [expected]
-        assert (token is None) is (expected == "$bridged")
-
-
-@pytest.mark.asyncio
-async def test_backdated_message_ahead_of_timeline_tail_does_not_stop_scan() -> None:
-    """Only the raw timeline tail can bound another page, not an early skewed timestamp."""
-    replies = [
-        _message(f"reply-{ts}", ts, **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$native"}})
-        for ts in (10, 100, 90)
-    ]
-    client = _matrix(
-        {None: {"chunk": [_native("native", 50)]}},
-        {None: _page(*replies, end="older"), "older": _page(_message("alert", 80), start="older")},
-    )
-    roots, _ = await get_room_threads_page(client, _ROOM, limit=1)
-    assert [root.event_id for root in roots] == ["$alert"]
-    assert await enumerate_room_thread_root_ids(client, _ROOM, max_thread_roots=1, include_standalone_roots=True) == (
-        ["$alert"],
-        True,
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("limit", [1, 5])
-async def test_paginate_interleaved_roots_without_duplicates_or_drops(limit: int) -> None:
-    """Resume both streams within pages, including roots sharing a timestamp in non-lexical order."""
+async def test_interleaved_pages_keep_order_and_allow_varying_limits() -> None:
+    """Keep native ties in wire order, and standalone ties in descending event-ID order."""
     native = [_native("a", 80), _native("z", 80), _native("c", 60), _native("d", 30)]
     client = _matrix(
         {None: {"chunk": native[:2], "next_batch": "t2"}, "t2": {"chunk": native[2:]}},
         {
             None: _page(_message("top", 90), native[0], _message("m", 80), _message("n", 80), end="m2"),
-            "head": _page(_message("top", 90), native[0], _message("m", 80), _message("n", 80), end="m2"),
-            "m2": _page(_message("middle", 40), _message("bottom", 20), start="m2"),
+            "m2": _page(_message("middle", 40), _message("bottom", 20)),
         },
     )
-    seen: list[str] = []
-    token = None
-    for _ in range(12):
-        roots, token = await get_room_threads_page(client, _ROOM, limit=limit, page_token=token)
-        assert len(roots) <= limit
-        seen.extend(root.event_id for root in roots)
-        if token is None:
-            break
-    assert seen == ["$top", "$a", "$z", "$n", "$m", "$c", "$middle", "$d", "$bottom"]
-    assert token is None
+    cursor = None
+    for limit, expected in [
+        (1, ["$top"]),
+        (3, ["$a", "$z", "$n"]),
+        (2, ["$m", "$c"]),
+        (5, ["$middle", "$d", "$bottom"]),
+    ]:
+        roots, cursor = await get_room_threads_page(client, _ROOM, limit=limit, page_token=cursor)
+        assert [root.event_id for root in roots] == expected
+    assert cursor is None
+    assert client._send.await_count == 4
     client.room_get_state_event.assert_awaited_once_with(_ROOM, ROOM_THREAD_MODE_EVENT_TYPE, state_key="")
 
 
-@pytest.mark.asyncio
-async def test_empty_standalone_buffer_advances_and_unconsumed_native_head_is_not_lost() -> None:
-    """Five reply-only pages resume at the sixth page, then return both standalone and untouched native roots."""
-    replies = {
-        f"m{i}": _page(
-            _message(f"reply-{i}", 100, **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$native"}}),
-            end=f"m{i + 1}",
-        )
-        for i in range(5)
-    }
+@pytest.mark.parametrize("empty", [False, True])
+async def test_message_scan_advances_past_empty_or_capped_pages(empty: bool) -> None:
+    """No eligible roots in one call does not cause the next call to reopen history."""
+    pages = (
+        {f"m{i}": _page(_native(f"reply-{i}", 100), end=f"m{i + 1}") for i in range(5)}
+        if not empty
+        else {"m0": _page(end="m5")}
+    )
     client = _matrix(
         {None: {"chunk": [_native("native", 30)]}},
-        {None: replies.pop("m0"), **replies, "m5": _page(_message("alert", 100), start="m5")},
+        {None: pages.pop("m0"), **pages, "m5": _page(_message("alert", 100))},
     )
-    roots, token = await get_room_threads_page(client, _ROOM, limit=1)
-    # Native roots may be returned at the scan bound even if later history is unexamined.
+    roots, cursor = await get_room_threads_page(client, _ROOM, limit=1)
     assert [root.event_id for root in roots] == ["$native"]
-    assert token is not None
-    roots, token = await get_room_threads_page(client, _ROOM, limit=1, page_token=token)
-    assert [root.event_id for root in roots] == ["$alert"]
-    assert token is None
+    assert cursor is not None
+    roots, cursor = await get_room_threads_page(client, _ROOM, limit=1, page_token=cursor)
+    assert ([root.event_id for root in roots], cursor) == (["$alert"], None)
 
 
-@pytest.mark.asyncio
 async def test_listed_standalone_receiving_a_reply_does_not_reappear_as_native() -> None:
-    """Resume at the first unread native root, not the live head where the listed alert just moved."""
-    old_native = _native("native", 50)
-    native = {None: {"chunk": [old_native]}}
-    client = _matrix(native, {None: _page(_message("alert", 100))})
-    roots, token = await get_room_threads_page(client, _ROOM, limit=1)
-    assert [root.event_id for root in roots] == ["$alert"]
-    assert token is not None
-
-    native[None] = {"chunk": [_native("alert", 105), old_native]}
-    roots, token = await get_room_threads_page(client, _ROOM, limit=2, page_token=token)
-    assert [root.event_id for root in roots] == ["$native"]
-    assert token is None
-
-    assert parse_qs(urlsplit(client._send.await_args.args[2]).query)["limit"] == ["2"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("why", ["reply", "redaction"])
-async def test_disappearing_standalone_anchor_does_not_filter_the_next_wire_page(why: str) -> None:
-    """A fallback for the first unread item's page must not affect later pages' timestamps."""
-    first, anchor = _message("first", 100), _message("anchor", 10)
-    unsigned = _native("anchor", 101)["unsigned"] if why == "reply" else {"redacted_because": {}}
+    """A later /threads page can contain a listed standalone alert, now with replies."""
     client = _matrix(
-        {None: {"chunk": []}},
         {
-            None: _page(first, anchor, end="older"),
-            "head": _page(_message("arrival", 101), first, {**anchor, "unsigned": unsigned}, end="older"),
-            "older": _page(_message("mid", 25), start="older"),
+            None: {"chunk": [_native("native", 50)], "next_batch": "t2"},
+            "t2": {"chunk": [_native("alert", 105), _native("older", 30)]},
         },
+        {None: _page(_message("alert", 100))},
     )
-    roots, token = await get_room_threads_page(client, _ROOM, limit=1)
+    roots, cursor = await get_room_threads_page(client, _ROOM, limit=1)
+    assert [root.event_id for root in roots] == ["$alert"]
+    assert cursor is not None
+    roots, cursor = await get_room_threads_page(client, _ROOM, limit=2, page_token=cursor)
+    assert ([root.event_id for root in roots], cursor) == (["$native", "$older"], None)
+    assert client._send.await_count == 3
+
+
+async def test_retry_keeps_both_streams_and_the_underlying_cursor_unchanged() -> None:
+    """A failed call after native top-up cannot consume either buffer or advance the input token."""
+    messages = {
+        None: _page(_message("first", 100), _message("promoted", 40), end="m2"),
+        "m2": {"errcode": "M_LIMIT_EXCEEDED", "error": "Slow down", "retry_after_ms": 321},
+    }
+    client = _matrix(
+        {
+            None: {"chunk": [_native("native", 60)], "next_batch": "t2"},
+            "t2": {"chunk": [_native("promoted", 80), _native("older", 70)]},
+        },
+        messages,
+    )
+    roots, cursor = await get_room_threads_page(client, _ROOM, limit=1)
     assert [root.event_id for root in roots] == ["$first"]
-    assert token is not None
-    roots, token = await get_room_threads_page(client, _ROOM, limit=1, page_token=token)
-    assert [root.event_id for root in roots] == ["$mid"]
-    assert token is None
+    assert cursor is not None
+    with pytest.raises(RoomThreadsPageError, match="Slow down") as exc:
+        await get_room_threads_page(client, _ROOM, limit=4, page_token=cursor)
+    assert (exc.value.errcode, exc.value.retry_after_ms) == ("M_LIMIT_EXCEEDED", 321)
+    messages["m2"] = _page(_message("alert", 90))
+    for _ in range(2):
+        roots, token = await get_room_threads_page(client, _ROOM, limit=4, page_token=cursor)
+        assert ([root.event_id for root in roots], token) == (["$alert", "$promoted", "$older", "$native"], None)
+    starts = [parse_qs(urlsplit(call.args[2]).query).get("from", [None])[0] for call in client._send.await_args_list]
+    assert starts == [None, None, "t2", "m2", "t2", "m2", "t2", "m2"]
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "mode",
     ["room", "thread", "mixed", None, nio.RoomGetStateEventError(message="No setting", status_code="M_NOT_FOUND")],
@@ -474,7 +422,6 @@ async def test_first_page_only_excludes_standalone_in_room_mode(mode: object) ->
     assert client._send.await_count == (1 if mode == "room" else 2)
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("errcode", ["M_FORBIDDEN", "M_LIMIT_EXCEEDED", "M_UNKNOWN"])
 async def test_mode_read_keeps_structured_errors(errcode: str) -> None:
     """Permission errors, rate limits and server failures cannot silently turn into missing state."""
@@ -492,23 +439,73 @@ async def test_mode_read_keeps_structured_errors(errcode: str) -> None:
         await get_room_threads_page(client, _ROOM, limit=5)
 
 
-@pytest.mark.asyncio
-async def test_legacy_token_only_reads_threads_and_bad_composite_never_hits_matrix() -> None:
-    """Keep Matrix continuations working and fail invalid composite cursors before any read."""
+async def test_exhausted_message_stream_hands_off_to_raw_threads_token() -> None:
+    """Once buffers drain, native-only continuation does not rely on the cursor cache."""
     legacy = "legacy"
     client = _matrix(
         {None: {"chunk": [_native("first", 8)], "next_batch": legacy}, legacy: {"chunk": [_native("old", 3)]}},
         {None: _page()},
     )
-    roots, token = await get_room_threads_page(client, _ROOM, limit=1, include_standalone_roots=True)
-    assert ([root.event_id for root in roots], token) == (["$first"], legacy)
-    roots, token = await get_room_threads_page(client, _ROOM, limit=1, page_token=token)
-    assert ([root.event_id for root in roots], token) == (["$old"], None)
-    position = {"token": None, "done": False, "anchor": None, "anchor_ts": None, "limit": None}
-    malformed = {"threads": {**position, "anchor": "$a", "anchor_ts": True, "limit": 1}, "messages": position}
-    for invalid in ("*", *(base64.urlsafe_b64encode(json.dumps(value).encode()).decode() for value in ({}, malformed))):
-        with pytest.raises(RoomThreadsPageError, match="Invalid threads page_token") as exc:
-            await get_room_threads_page(client, _ROOM, limit=1, page_token=f"mr_threads_v1:{invalid}")
-        assert exc.value.errcode == "M_INVALID_PARAM"
-    client.room_get_state_event.assert_not_awaited()
+    roots, cursor = await get_room_threads_page(client, _ROOM, limit=1, include_standalone_roots=True)
+    assert ([root.event_id for root in roots], cursor) == (["$first"], legacy)
+    roots, cursor = await get_room_threads_page(client, _ROOM, limit=1, page_token=cursor)
+    assert ([root.event_id for root in roots], cursor) == (["$old"], None)
     assert client._send.await_count == 3
+    client.room_get_state_event.assert_not_awaited()
+
+
+async def _buffered_cursor(client: Mock) -> str:
+    _, cursor = await get_room_threads_page(client, _ROOM, limit=1, include_standalone_roots=True)
+    assert cursor is not None
+    assert cursor.startswith("mr_threads_v1:")
+    return cursor
+
+
+async def _assert_invalid_cursor(client: Mock, cursor: str, room_id: str = _ROOM) -> None:
+    before = client._send.await_count
+    with pytest.raises(RoomThreadsPageError, match="Invalid or expired threads page_token") as exc:
+        await get_room_threads_page(client, room_id, limit=0, page_token=cursor)
+    assert exc.value.errcode == "M_INVALID_PARAM"
+    assert client._send.await_count == before
+    client.room_get_state_event.assert_not_awaited()
+
+
+@pytest.mark.parametrize("user_id", [_AGENT, None])
+async def test_buffered_cursor_is_scoped_to_room_and_account_or_client(user_id: str | None) -> None:
+    """Only the issuing room and account (or instance before login) can resume the listing."""
+    client = _matrix({None: {"chunk": []}}, {None: _page(_message("first", 2), _message("old"))})
+    client.user_id = user_id
+    cursor = await _buffered_cursor(client)
+    other = _matrix({}, {})
+    other.user_id = "@other:example.org" if user_id else None
+    await _assert_invalid_cursor(other, cursor)
+    other.room_get_state = AsyncMock()
+    with pytest.raises(RoomThreadsPageError, match="Invalid or expired threads page_token"):
+        await reads.get_room_threads_page_with_state(other, _ROOM, limit=1, page_token=cursor, workflow="all")
+    other.room_get_state.assert_not_awaited()
+    await _assert_invalid_cursor(client, cursor, "!other:example.org")
+    await _assert_invalid_cursor(client, "mr_threads_v1:unknown")
+    assert await get_room_threads_page(client, _ROOM, limit=0, page_token=cursor) == ([], None)
+    assert await get_room_threads_page(client, _ROOM, limit=1, page_token=cursor, include_standalone_roots=False) == (
+        [],
+        None,
+    )
+    other.user_id = _AGENT
+    roots, token = await get_room_threads_page(other if user_id else client, _ROOM, limit=1, page_token=cursor)
+    assert ([root.event_id for root in roots], token) == (["$old"], None)
+    assert client._send.await_count == 2
+    other._send.assert_not_awaited()
+
+
+async def test_buffered_cursor_expires_and_evicts_oldest_at_capacity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A token lives for at most its TTL; a full cache evicts earlier tokens first."""
+    now = reads.monotonic()
+    monkeypatch.setattr(reads, "monotonic", lambda: now)
+    monkeypatch.setattr(reads, "_MAX_THREAD_CURSORS", 2)
+    client = _matrix({None: {"chunk": []}}, {None: _page(_message("first", 2), _message("old"))})
+    evicted, older, newest = [await _buffered_cursor(client) for _ in range(3)]
+    await _assert_invalid_cursor(client, evicted)
+    roots, token = await get_room_threads_page(client, _ROOM, limit=1, page_token=older)
+    assert ([root.event_id for root in roots], token) == (["$old"], None)
+    now += reads._THREAD_CURSOR_TTL_SECONDS
+    await _assert_invalid_cursor(client, newest)

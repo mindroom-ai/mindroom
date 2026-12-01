@@ -7377,6 +7377,7 @@ path = "mindroom.matrix.room_thread_reads"
 depends_on = [
     "mindroom.logging_config",
     "mindroom.matrix.room_thread_pages",
+    "mindroom.matrix_identifiers",
 ]
 visibility = ["mindroom.matrix.room_history_reads"]
 
