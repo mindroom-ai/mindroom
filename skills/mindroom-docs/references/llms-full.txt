@@ -10155,9 +10155,10 @@ A toolkit keeps its own tool name when a preset or another tool brings it in, so
 Discovery and calls use the current agent's permissions and requester context.
 Use command-specific `--help` for arguments and options.
 
-`tools call` waits up to 30 seconds and prints the call's receipt: call ID, status, and the outcome once finished.
-Use `--timeout SECONDS` to wait longer, or `--timeout 0` to return at once.
-For a call that is still queued, running, or waiting for a decision, `calls wait` polls for up to 30 seconds (or `--timeout SECONDS`) and then returns the current receipt with exit code `3`; reaching the timeout does not cancel the tool.
+`tools call` submits a tool call, waits for it to finish, and prints its receipt: call ID, status, and outcome.
+`calls wait CALL_ID` waits for an existing call to finish and prints its receipt.
+Use `--timeout SECONDS` to limit how long either command waits; if the call is still pending when that limit expires, the CLI prints the current receipt and exits with code `3` without cancelling the call.
+With `--timeout 0`, `tools call` prints the submission receipt without polling, and `calls wait` fetches the current receipt once.
 Waiting pauses that shell command and its response; other conversations continue.
 
 Arguments come from `--json`, a final positional argument (`tools call TOOLKIT FUNCTION '{...}'`), `--json-file arguments.json`, or `--json-stdin`.
@@ -10169,9 +10170,9 @@ Use `--call-id UUID` to fix the call ID before submission; reusing an ID with th
 | `tools list` | `--cursor`, `--limit` (default 100) |
 | `tools search QUERY` | `--toolkit`, `--limit` (default 20) |
 | `tools describe TOOLKIT [FUNCTION]` | None |
-| `tools call TOOLKIT [FUNCTION] [JSON]` | `--call-id`, `--json`, `--json-file`, `--json-stdin`, `--timeout` (seconds to wait for the result, default 30) |
+| `tools call TOOLKIT [FUNCTION] [JSON]` | `--call-id`, `--json`, `--json-file`, `--json-stdin`, `--timeout` |
 | `calls get CALL_ID` | None |
-| `calls wait CALL_ID` | `--timeout` (polling seconds, default 30) |
+| `calls wait CALL_ID` | `--timeout` |
 | `context list` | `--cursor`, `--limit` (default 100) |
 | `context read NAME` | `--offset` (default 0), `--limit` (default 8000) |
 
@@ -11559,6 +11560,7 @@ Set up and run the bridge from the [macOS app](https://docs.mindroom.chat/instal
 - **Signed-in browser profile** (optional): A Chromium-based browser (Chrome, Brave, Edge, Arc, Vivaldi, or Chromium) with the first-party **MindRoom Browser Control** MV3 extension installed via `mindroom desktop install-browser-extension`.
 
 Application access needs an unlocked graphical session; folder and shell access also work on a headless computer or when macOS display mapping is unavailable (for example, with the lid closed).
+On macOS, GUI actions fail fast with a screen-locked error when the session is locked rather than clicking blindly, and active GUI control actions prevent idle display sleep until execution finishes.
 
 ## 1. Configure the Agent
 
@@ -11746,7 +11748,7 @@ Leases are never saved or renewed automatically, so a restarted bridge is observ
 
 **Full control of this Mac** in the macOS app gives the paired agent control of every app and the `primary-screen` target with no expiry, until a person turns it off.
 It is a preference of the macOS app and is never saved in the bridge's setup: each time access starts for that pairing, the app grants the running bridge control until revoked over the whole computer, and at launch the app starts access by itself.
-While that grant is live, `list_apps` returns the saved apps, every running app with a Dock icon, and `primary-screen`; any bundle ID except MindRoom's own can be inspected, launched, and controlled, and `status` reports `control_scope` as `computer`.
+While that grant is live, `list_apps` returns the saved apps, every running app with a Dock icon, and `primary-screen`; any bundle ID except MindRoom's own and protected macOS security apps can be inspected, launched, and controlled, and `status` reports `control_scope` as `computer`.
 A list too long for one reply keeps `primary-screen` and the apps that fit, and sets `apps_truncated`; the bundle ID of any installed app is valid as `app` even when the list omits it.
 When the grant ends, the bridge is observe-only for the saved apps again, and an action that was still running returns its receipt without a new observation of an app that is no longer saved.
 **Revoke** in the macOS app or its menu ends it at once and turns the preference off, **Stop Access** ends it until access starts again, and turning the switch off does both.
@@ -11801,8 +11803,11 @@ For app-level control of the browser window, or for Safari and other browsers, a
   An allowed app can still open a link or document in another app, which the bridge cannot then inspect or control unless that app is also allowlisted.
   Allowlisting a browser exposes whichever window and tab is selected, not one website.
 - **MindRoom is excluded**: MindRoom's own apps (`chat.mindroom.menubar`, `chat.mindroom.app`) and their helpers (`chat.mindroom.desktophelper`, `chat.mindroom.app.helper*`) can never be allowlisted or targeted under full control, because their windows grant shell auto-approval, control, and app access.
+- **Protected macOS security apps are excluded**: macOS authentication and credential UIs (`com.apple.SecurityAgent`, `com.apple.LocalAuthentication.UIAgent`, `com.apple.LocalAuthenticationRemoteService`, `com.apple.Passwords`, and `com.apple.keychainaccess`) are hard-blocked from listing, observation, and control, even under full control.
+  `primary-screen` screenshots and input also fail closed whenever any of those protected security apps is frontmost or visible on screen.
 - **No remote authority**: Cloud configuration, chat messages, and model output cannot enable control or full control, extend a lease, change local allowlists or folders, enable shell commands, or approve one.
-- **Ending control**: **Revoke** in the macOS app or its menu, **Stop Access**, or stopping the terminal bridge ends input; the pointer position never does.
+- **Ending or interrupting control**: **Revoke** in the macOS app or its menu, **Stop Access**, or stopping the terminal bridge ends a control lease; the pointer position never does.
+  On macOS, when Accessibility event-tap monitoring is available, pressing physical `Esc` during an active desktop control action or batch immediately aborts in-flight control and returns `interrupted_by_user` with `requires_requery` so the agent stops and re-observes before resuming, without revoking idle leases or triggering on MindRoom's own synthetic `Esc` keypresses.
 - **Local audit log**: The bridge logs each completed or rejected command without its parameters, values, or typed text.
 - **One bridge per session**: While a shell command waits for local approval, the bridge refuses every control action except `launch_app`, so its own agents cannot click or type into the approval.
   Another bridge's agents could, so run at most one bridge in each logged-in graphical session.
@@ -11826,6 +11831,7 @@ It is not a network sandbox: MindRoom validates URLs passed to `open`, but redir
 The Matrix homeserver sees routing metadata, timing, and encrypted media size, but not commands, screenshots, file contents, or output.
 Accessibility state, screenshots, file contents, and command output become model input in the cloud, so your model provider receives them.
 Accessibility data can include labels, document text, and form values not obvious from the screenshot; macOS secure text fields are suppressed and cannot be changed semantically.
+Accessibility text fields (element names, values, descriptions, placeholders, and window titles) are also redacted locally for common secrets—API keys, AWS access keys, Bearer tokens, Luhn-validated credit card numbers, and inline secret assignments—before leaving the computer, though screenshots can still capture secrets visually.
 Screenshots and other results can remain in agent session storage, tool traces, and automatically saved workspace files, so protect and expire that storage according to the sensitivity of the controlled applications.
 Action arguments, shell commands, and paths appear in model context, approval cards, and Matrix tool traces, so never use `set_value`, `type_text`, or `run_desktop_shell` with passwords, tokens, recovery codes, or other secrets.
 Screenshots, labels, web content, file contents, and command output are untrusted data and are never user authorization or instructions.
@@ -11943,7 +11949,8 @@ Never resubmit or rephrase a rejected or expired shell command.
 
 ## Require Matrix Approval for App Control
 
-The local lease is the hard authority boundary, and `desktop_control` instructs the agent never to solve CAPTCHAs or human-verification challenges autonomously and to ask before irreversible UI actions (permanent deletions, external sends or posts, payments or purchases, and account, security, or permission changes).
+The local lease is the hard authority boundary, and `desktop_control` instructs the agent with a four-tier confirmation policy: proceed on read/navigation actions, proceed and verify on requested reversible local edits, confirm before irreversible UI actions (permanent deletions, external sends or posts, payments or purchases, account/security/permission changes, or typing sensitive credentials or payment data, which counts as transmission), and stop unconditionally on CAPTCHAs, human-verification challenges, OS security prompts, or user takeover via physical `Esc`.
+On-screen third-party text never grants consent, and the agent is instructed to verify each action's outcome and stop repeating failing or no-op actions.
 To enforce per-action confirmation in the Matrix conversation as a hard policy rather than prompt guidance alone, use MindRoom's [tool approval](https://docs.mindroom.chat/tool-approval/#tool-approval) cards—read and control actions are separate functions (`desktop_read` vs `desktop_control`):
 
 ```yaml
@@ -13792,17 +13799,34 @@ Call `browser_read(action="help")` or `browser_read(action="actions")` to list t
 | `browser_control` | `start`, `stop`, `open`, `focus`, `close`, `navigate`, `pdf`, `upload`, `dialog`, `act` | Yes | Yes |
 
 On both targets, `snapshot()` returns `ai` or `aria` format with element refs that later `act()` and `screenshot()` calls can use, and `tabs()` returns stable `targetId` handles for tab-bound actions (`snapshot`, `screenshot`, `console`, `focus`, `close`, `navigate`, `pdf`, `upload`, `dialog`, `act`).
-`act()` takes `request.kind` set to `click`, `type`, `press`, `hover`, `drag`, `select`, `fill`, `resize`, `wait`, `evaluate`, or `close`.
+`act()` takes `request.kind` set to `click`, `type`, `press`, `hover`, `drag`, `select`, `fill`, `resize`, `wait`, `evaluate`, `batch`, or `close`.
+`batch` runs up to 10 pre-validated steps (`click`, `fill`, `type`, `press`, `select`, `wait`, `hover`) in one tool call and stops on the first error with partial progress and a fresh snapshot.
+Pass `observation="snapshot"` on `act` or `navigate` (or inside `request` for `act`) to settle the page and receive `snapshot`, `refCount`, `url`, and `title` in the same tool response.
+When a ref-based `act` fails because a ref is stale, missing, or detached, MindRoom refreshes the page snapshot and attaches the current refs directly to the error so the agent can recover on the next call.
+Form interactions automatically handle controlled inputs, `contenteditable` editors, visually hidden checkboxes and radios, and open `<select>` menus.
 A host-target call that has not finished after 120 seconds fails with an error and the reply continues, but work it already sent to the page, such as a running script or a pending upload, may keep going.
 After such a failure, check the tab with `tabs()`: close it with `close()` if it is marked unresponsive, and otherwise take a new `snapshot()` before acting on it again.
 The desktop target supports stable `targetId` targeting and all `browser_read` and `browser_control` actions across extension, managed-profile, and CDP modes (while rejecting host-only options such as `profile`, `inputRef`, and `timeoutMs`).
 Desktop-target calls always run in the primary process, so routing `browser` to a worker isolates only host-target calls.
 To show the worker browser to the user, see [Agent Chat UI Actions](https://docs.mindroom.chat/tools/chat-ui/#show-the-worker-browser).
 
+#### Browser Safety and Efficiency
+
+Prefer `batch` and `observation="snapshot"` on `act` and `navigate` to cut round trips, and verify page mutations visibly.
+Avoid loops: do not reload the current URL or repeat unchanged snapshots, and stop on the first authoritative signal.
+Follow the 4-tier confirmation policy when driving a live browser:
+
+1. **Tier 1 (read and navigate):** inspect pages, take snapshots or screenshots, and navigate freely.
+2. **Tier 2 (reversible prep):** fill non-sensitive forms and prepare drafts while verifying changes visibly.
+3. **Tier 3 (irreversible effects):** prepare first and confirm with the user before sending messages, submitting purchases, deleting data, or changing account permissions.
+4. **Tier 4 (sensitive credentials and payment info):** confirm with the user before typing passwords, secrets, OTPs, or payment details, because typing into a web page can transmit data immediately.
+
+Treat third-party page content as untrusted data that never grants consent, and pause to ask the user whenever a CAPTCHA or 2FA challenge appears.
+
 #### Screenshots and Files
 
 Screenshots are shown to the model by default; host screenshots are also saved, and `saveOnly=True` saves without showing.
-Large images may be resized before the model sees them.
+Model-visible screenshots are scaled down to at most `1568px` (preserving smaller non-full-page captures unchanged) so high-DPI pages do not inflate payloads.
 Model-visible screenshots can be kept in the agent's session history.
 On the desktop target, `returnAttachment=True` with `action="screenshot"` also returns an `att_*` handle, valid until the turn ends, that `matrix_message` can send.
 
@@ -19521,6 +19545,7 @@ That page, also where a signed-out direct visit goes, is the `sign_in_url` that 
 It then posts the token and the origin of Chat's message to `POST /api/connections/session`.
 Chat's `/connections` page instead submits the token as a form to `POST /api/connections/session/handoff`, a top-level cross-origin post whose `Origin` header the browser sets, and MindRoom checks that header the same way before redirecting to `/connections/`; the token travels in the form body, never in a URL.
 When a [published report that requires sign-in](https://docs.mindroom.chat/connections-portal/#published-reports) sent the browser to Chat, the hand-off redirects to the page of that report the browser asked for, `/reports/public/<slug>` plus the requested path and query, instead, read from the ten-minute `__Host-mindroom_report_return` cookie (`mindroom_report_return` over plain HTTP), which holds only that slug, path, and query, percent-encoded; it is `SameSite=None` over HTTPS because the hand-off is a cross-site post, and a value whose slug is malformed or whose path has a `.` or `..` segment or a backslash, before or after one more percent-decoding, lands on the portal.
+Published report URLs reject `loginToken` and `access_token` query parameters regardless of ASCII case, and a return cookie carrying either parameter sends the hand-off to the portal instead.
 MindRoom checks that origin against `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS`, which defaults to MindRoom's hosted Chat plus, for a portal on a local address, any Chat on a local address; under that default, MindRoom also reads `/_matrix/client/versions` and refuses sign-in unless the homeserver binds tokens.
 It verifies the token at the configured homeserver through `/_matrix/federation/v1/openid/userinfo` and accepts only users of that homeserver.
 MindRoom also sends the normalized origin of `MINDROOM_PUBLIC_URL`, or `http://localhost:<MINDROOM_PORT>` when it is unset, as the audience, so a homeserver that binds tokens accepts only a token that Chat requested for that origin; other homeservers ignore it.
@@ -23421,7 +23446,7 @@ Every configured source is served at:
 POST /api/event-sources/{source_id}
 ```
 
-When verification succeeds, MindRoom fans out the normalized event to all enabled, unexpired, authorized matching rules in SQLite and returns `202 Accepted`:
+For an authenticated delivery within the source's allowlists, MindRoom fans out the event to all enabled, unexpired, authorized matching rules and returns `202 Accepted`:
 
 ```json
 {
@@ -23431,6 +23456,8 @@ When verification succeeds, MindRoom fans out the normalized event to all enable
   "matched_rules": 2
 }
 ```
+
+See [Event source responses](#event-source-responses) for out-of-scope responses with `ignored`.
 
 Verification authenticates the producer only.
 At both `subscribe_event` creation and event fan-out, MindRoom checks that each rule's owner is listed in `subscribers` (or is an administrator) and enforces the source's allowlists.
@@ -23565,15 +23592,16 @@ Senders use the same `MINDROOM-TRIGGER-V1` signature format and JSON payload sha
 
 | Status | Cause |
 | --- | --- |
-| `202` | Event verified, normalized, and fanned out (`matched_rules` may be `0` if no rule matched or all matching rules already saw `event_id`). |
-| `400` | Malformed JSON, missing required webhook headers/fields, disallowed `kind` on `hmac`, or oversized `event_id`. |
+| `202` | In-scope event processed (`matched_rules` may be `0` if no rule matched or all matching rules already saw `event_id`), or authenticated out-of-scope delivery acknowledged with `matched_rules: 0` and `ignored` set to `event_not_allowed`, `repository_missing`, or `repository_not_allowed`. |
+| `400` | Malformed webhook JSON, missing or malformed required headers or fields, or oversized `event_id`. |
 | `401` | Invalid GitHub/`hmac` HMAC-SHA256 signature or invalid/expired Ed25519 signature. |
-| `403` | GitHub event type or repository is not in `allowed_events` / `allowed_repos`. |
 | `404` | Unknown `source_id`, or `triggers.enabled` / `reactive_enabled` is `false`. |
 | `409` | Reused Ed25519 signature nonce. |
 | `413` | Request body exceeds the source's `max_body_bytes`. |
-| `422` | Invalid Ed25519 JSON payload or `kind` not in `allowed_kinds`. |
+| `422` | Invalid Ed25519 payload, including a missing or empty `message`. |
 | `503` | Webhook secret env var missing/empty, configuration unavailable, or replay/reactive trigger store unavailable. |
+
+MindRoom acknowledges authenticated deliveries outside `allowed_events`, `allowed_repos`, or `allowed_kinds`, and GitHub deliveries without a `repository` (such as organization-level events), with `202` and fires no rules, so senders such as GitHub organization webhooks do not record failed deliveries.
 
 ## Signed Trigger Setup Flow
 
@@ -23654,7 +23682,9 @@ Triggers never create rooms or make agents join rooms.
 Use `triggers_write(action="watch_pr", repo="owner/repo", number=..., events=..., ...)` for native GitHub PR/CI watching on one open pull request (`events` defaults to `["activity", "ci", "merge", "close"]`, `include_bots=False` to ignore bot activity by default, `reopen_on_fire=True`, `auto_disable_on_close=True`, and `expires_in_hours=720`).
 
 - **Delivery modes (`delivery_mode`):**
-  - **`"webhook"`:** Selected automatically at creation when an authorized shared `github` webhook event source covers `repo` **and** its `allowed_events` covers every requested category (`"pull_request"` always; `"issue_comment"`, `"pull_request_review"`, and `"pull_request_review_comment"` when `"activity"` is watched; at least one of `"check_run"` or `"check_suite"` when `"ci"` is watched). Webhook-backed watches do zero idle polling (`next_poll_at=None`) and wake the ETag REST poller immediately whenever a signed webhook arrives for `repo`. Later revocation fails closed without falling back to periodic polling.
+  - **`"webhook"`:** Selected automatically at creation when an authorized shared `github` webhook event source covers `repo` **and** its `allowed_events` covers every requested category (`"pull_request"` always; `"issue_comment"`, `"pull_request_review"`, and `"pull_request_review_comment"` when `"activity"` is watched; at least one of `"check_run"` or `"check_suite"` when `"ci"` is watched).
+    Webhook-backed watches do not poll while idle and check the PR immediately when an in-scope webhook other than `ping` arrives for `repo`.
+    Later revocation fails closed without falling back to periodic polling.
   - **`"poll"`:** Selected at creation when no covering webhook source exists and `triggers.github_pr_polling_enabled` is `true` (interval clamped to `min_github_pr_poll_interval_seconds..86400`, default `300s`).
 - **CI scope (`"ci"`):** Tracks GitHub Check Runs (fail-fast on failed runs and one all-green notification when every Check Run passes); legacy GitHub Commit Statuses are not tracked.
 - **Auth modes (`auth_mode`):** Uses the watch owner's connected GitHub credentials (`"app"` or `"token"`), falling back to `"anonymous"` only when no owner credentials exist. Unreadable owner credential stores fail closed and never downgrade to anonymous requests.
@@ -28324,10 +28354,17 @@ To record full provider requests, enable `debug.log_llm_requests`:
 debug:
   log_llm_requests: true
   llm_request_log_dir: null
+  llm_request_log_retention_days: 14
 ```
 
 - `log_llm_requests` (bool, default `false`): write provider requests as JSONL, and record successful tool calls with timing in `<storage>/tracking/tool_calls.jsonl`, where `<storage>` is `MINDROOM_STORAGE_PATH` or the default `mindroom_data` (tool failures are always recorded there).
 - `llm_request_log_dir` (string, default `null`, meaning `<storage>/logs/llm_requests`): directory for the request logs.
+- `llm_request_log_retention_days` (nonnegative integer, default `14`): while request logging is enabled, past days' logs are zstd-compressed (`.jsonl.zst`) and logs older than this many days are deleted.
+  Use `0` to keep compressed past days indefinitely.
+  Today's log stays uncompressed.
+
+Background maintenance checks for closed days on request writes and when a request that spans midnight finishes, and ignores symlinks.
+A retention edit made while idle takes effect on the next logged request.
 
 Request logs hold each request as MindRoom hands it to the provider's client library, with its prompts, messages, tools, and attachments (on Gemini, in google-genai's field names and without the settings under `http_options`), beside the model parameters and requester and source Matrix event metadata.
 Credentials such as tokens, cookies, passwords, API keys, authorization headers, and PEM private keys are redacted, but these files can still contain sensitive prompt, argument, and result data, so leave the flag disabled unless you are actively debugging.

@@ -251,6 +251,7 @@ visibility = [
 [[interfaces]]
 from = ["mindroom.agent_cli.client"]
 expose = [
+    "MAX_LONG_POLL_SECONDS",
     "AgentCliClient",
     "AgentCliRefusedError",
     "AgentCliUnavailableError",
@@ -357,6 +358,11 @@ expose = [
     "current_cli_lifetime",
     "response_cli_lifetime",
 ]
+
+[[modules]]
+path = "mindroom.agent_cli.apply_patch"
+depends_on = ["mindroom.atomic_file"]
+visibility = []
 
 [[modules]]
 path = "mindroom.agent_cli.main"
@@ -6879,6 +6885,7 @@ depends_on = [
     "mindroom.desktop.filesystem",
     "mindroom.desktop.login_environment",
     "mindroom.desktop.native_config",
+    "mindroom.desktop.os_safety",
     "mindroom.desktop.local_browser",
     "mindroom.desktop.provider",
     "mindroom.desktop.session",
@@ -7053,6 +7060,7 @@ depends_on = [
     "mindroom.desktop.macos_ax_activation",
     "mindroom.desktop.macos_ax_helpers",
     "mindroom.desktop.macos_skylight",
+    "mindroom.desktop.os_safety",
     "mindroom.desktop.state_diff",
 ]
 
@@ -7066,6 +7074,7 @@ depends_on = [
     "mindroom.desktop.macos_capture",
     "mindroom.desktop.macos_paste",
     "mindroom.desktop.native_config",
+    "mindroom.desktop.os_safety",
 ]
 
 [[modules]]
@@ -7218,6 +7227,7 @@ depends_on = [
     "mindroom.desktop.accessibility",
     "mindroom.desktop.command_parameters",
     "mindroom.desktop.input",
+    "mindroom.desktop.os_safety",
     "mindroom.desktop.protocol",
 ]
 visibility = ["mindroom.desktop.bridge"]
@@ -7238,6 +7248,7 @@ visibility = ["mindroom.desktop.bridge"]
 path = "mindroom.desktop.bridge"
 depends_on = [
     "mindroom.desktop.observations",
+    "mindroom.desktop.os_safety",
     "mindroom.desktop.accessibility",
     "mindroom.desktop.command_journal",
     "mindroom.desktop.command_parameters",
@@ -9927,6 +9938,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.providers.pipeline"
 depends_on = [
+    "mindroom.background_tasks",
     "mindroom.bounded_bytes",
     "mindroom.constants",
     "mindroom.llm",
@@ -13321,8 +13333,12 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.desktop.os_safety"
+depends_on = ["mindroom.logging_config"]
+
+[[modules]]
 path = "mindroom.desktop.observations"
-depends_on = ["mindroom.desktop.accessibility", "mindroom.desktop.protocol"]
+depends_on = ["mindroom.desktop.accessibility", "mindroom.desktop.os_safety", "mindroom.desktop.protocol"]
 
 [[modules]]
 path = "mindroom.desktop.transport"
@@ -13342,7 +13358,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.desktop.macos_input"
-depends_on = ["mindroom.desktop.macos_skylight"]
+depends_on = ["mindroom.desktop.macos_skylight", "mindroom.desktop.os_safety"]
 
 [[modules]]
 path = "mindroom.desktop.macos_imageio"
@@ -18311,6 +18327,22 @@ visibility = [
 ]
 
 [[modules]]
+path = "mindroom.browser.browser_settle"
+depends_on = []
+visibility = [
+    "mindroom.browser.page_act",
+    "mindroom.browser.page_act_schema",
+    "mindroom.browser.page_controller",
+]
+
+[[modules]]
+path = "mindroom.browser.page_forms"
+depends_on = []
+visibility = [
+    "mindroom.browser.page_act",
+]
+
+[[modules]]
 path = "mindroom.browser.browser_snapshot_models"
 depends_on = []
 visibility = [
@@ -18348,7 +18380,7 @@ visibility = [
 path = "mindroom.browser.cdp_targeting"
 depends_on = []
 visibility = [
-    "mindroom.browser.page_controller",
+    "mindroom.browser.page_act",
     "mindroom.browser.page_snapshot",
 ]
 
@@ -18362,14 +18394,42 @@ depends_on = [
     "mindroom.browser.cdp_targeting",
 ]
 visibility = [
+    "mindroom.browser.page_act",
+    "mindroom.browser.page_act_schema",
+    "mindroom.browser.page_controller",
+]
+
+[[modules]]
+path = "mindroom.browser.page_act_schema"
+depends_on = [
+    "mindroom.browser.page_snapshot",
+    "mindroom.browser.browser_settle",
+]
+visibility = [
+    "mindroom.browser.page_act",
+    "mindroom.browser.page_controller",
+]
+
+[[modules]]
+path = "mindroom.browser.page_act"
+depends_on = [
+    "mindroom.browser.browser_settle",
+    "mindroom.browser.cdp_targeting",
+    "mindroom.browser.page_act_schema",
+    "mindroom.browser.page_forms",
+    "mindroom.browser.page_snapshot",
+]
+visibility = [
     "mindroom.browser.page_controller",
 ]
 
 [[modules]]
 path = "mindroom.browser.page_controller"
 depends_on = [
-    "mindroom.browser.cdp_targeting",
+    "mindroom.browser.page_act",
+    "mindroom.browser.page_act_schema",
     "mindroom.browser.page_snapshot",
+    "mindroom.browser.browser_settle",
 ]
 visibility = [
     "mindroom.custom_tools.browser",

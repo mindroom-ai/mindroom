@@ -1383,7 +1383,15 @@ def test_provider_paste_enforces_focus_guard_and_sends_background_cmd_v(
     menu_calls: list[tuple[str, str, tuple[str, ...]]] = []
     menu_succeeds = [True]
 
-    def fake_menu_shortcut(app_id: str, state_id: str, keys: tuple[str, ...], *, target: KeyboardTarget) -> bool:
+    def fake_menu_shortcut(
+        app_id: str,
+        state_id: str,
+        keys: tuple[str, ...],
+        *,
+        target: KeyboardTarget,
+        is_xpc_panel: bool = False,
+    ) -> bool:
+        del is_xpc_panel
         menu_calls.append((app_id, state_id, tuple(keys)))
         if menu_succeeds[0]:
             target()
