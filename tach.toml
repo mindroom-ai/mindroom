@@ -708,11 +708,11 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
-    "mindroom.api.config_lifecycle",
     "mindroom.cli.main",
     "mindroom.commands.config_commands",
     "mindroom.orchestration.config_lifecycle",
     "mindroom.orchestrator",
+    "mindroom.startup_pinned_settings",
 ]
 
 [[modules]]
@@ -2669,10 +2669,9 @@ depends_on = [
     "mindroom.config.commit",
     "mindroom.config.load_attempt",
     "mindroom.config.main",
-    "mindroom.event_journal.opening",
     "mindroom.knowledge.status",
-    "mindroom.tool_jobs.settings",
     "mindroom.logging_config",
+    "mindroom.startup_pinned_settings",
     "mindroom.tool_system.plugins",
 ]
 
@@ -5358,14 +5357,13 @@ depends_on = [
     "mindroom.api.config_lifecycle",
     "mindroom.api.main",
     "mindroom.config.load_attempt",
-    "mindroom.config.main",
     "mindroom.config.yaml_includes",
     "mindroom.config.reload_status",
     "mindroom.event_journal.opening",
     "mindroom.orchestration.runtime",
-    "mindroom.tool_jobs.settings",
     "mindroom.orchestration.config_updates",
     "mindroom.logging_config",
+    "mindroom.startup_pinned_settings",
 ]
 
 [[modules]]
@@ -15290,11 +15288,10 @@ depends_on = ["mindroom.tool_jobs.instances"]
 visibility = [
     "mindroom.agents",
     "mindroom.ai",
-    "mindroom.api.config_lifecycle",
     "mindroom.approval.execution",
     "mindroom.commands.config_commands",
     "mindroom.delegation.execution",
-    "mindroom.orchestration.config_lifecycle",
+    "mindroom.startup_pinned_settings",
     "mindroom.teams",
     "mindroom.tool_jobs.execution",
     "mindroom.workflow_runs.start",
@@ -19247,6 +19244,11 @@ depends_on = []
 [[modules]]
 path = "mindroom.startup_maintenance"
 depends_on = ["mindroom.logging_config", "mindroom.orchestration.runtime"]
+
+[[modules]]
+path = "mindroom.startup_pinned_settings"
+depends_on = ["mindroom.event_journal.opening", "mindroom.tool_jobs.settings"]
+visibility = ["mindroom.api.config_lifecycle", "mindroom.orchestration.config_lifecycle"]
 
 [[modules]]
 path = "mindroom.steward_duties"

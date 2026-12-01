@@ -188,6 +188,11 @@ class RuntimePaths:
     process_env: Mapping[str, str] = field(default_factory=dict, repr=False)
     env_file_values: Mapping[str, str] = field(default_factory=dict, repr=False)
 
+    def __post_init__(self) -> None:
+        """Snapshot both layers, including mapping proxies backed by a caller's mutable dict."""
+        object.__setattr__(self, "process_env", MappingProxyType(dict(self.process_env)))
+        object.__setattr__(self, "env_file_values", MappingProxyType(dict(self.env_file_values)))
+
     @overload
     def env_value(self, name: str, *, default: str) -> str: ...
 
@@ -423,8 +428,8 @@ def resolve_runtime_paths(
         env_path=env_path,
         storage_root=resolved_storage_root,
         control_state_root=resolved_control_state_root,
-        process_env=cast("Mapping[str, str]", MappingProxyType(resolved_process_env)),
-        env_file_values=cast("Mapping[str, str]", MappingProxyType(env_file_values)),
+        process_env=resolved_process_env,
+        env_file_values=env_file_values,
     )
 
 
@@ -441,7 +446,7 @@ def _with_primary_runtime_env(paths: RuntimePaths) -> RuntimePaths:
         env_path=paths.env_path,
         storage_root=paths.storage_root,
         control_state_root=paths.control_state_root,
-        process_env=cast("Mapping[str, str]", MappingProxyType(normalized_process_env)),
+        process_env=normalized_process_env,
         env_file_values=paths.env_file_values,
     )
 
@@ -638,8 +643,8 @@ def deserialize_runtime_paths(payload: object) -> RuntimePaths:
         config_dir=config_path.parent,
         env_path=config_path.parent / ".env",
         storage_root=storage_root,
-        process_env=cast("Mapping[str, str]", MappingProxyType(process_env)),
-        env_file_values=cast("Mapping[str, str]", MappingProxyType(env_file_values)),
+        process_env=process_env,
+        env_file_values=env_file_values,
     )
 
 
@@ -734,7 +739,7 @@ def runtime_paths_with_storage_root(runtime_paths: RuntimePaths, storage_root: P
         env_path=runtime_paths.env_path,
         storage_root=resolved_storage_root,
         control_state_root=resolved_control_state_root,
-        process_env=cast("Mapping[str, str]", MappingProxyType(normalized_process_env)),
+        process_env=normalized_process_env,
         env_file_values=runtime_paths.env_file_values,
     )
 
@@ -818,14 +823,8 @@ def isolated_runtime_paths(runtime_paths: RuntimePaths) -> RuntimePaths:
         env_path=runtime_paths.env_path,
         storage_root=runtime_paths.storage_root,
         control_state_root=None,
-        process_env=cast(
-            "Mapping[str, str]",
-            MappingProxyType(runtime_env_policy.isolated_worker_runtime_env(runtime_paths.process_env)),
-        ),
-        env_file_values=cast(
-            "Mapping[str, str]",
-            MappingProxyType(runtime_env_policy.isolated_worker_runtime_env(runtime_paths.env_file_values)),
-        ),
+        process_env=runtime_env_policy.isolated_worker_runtime_env(runtime_paths.process_env),
+        env_file_values=runtime_env_policy.isolated_worker_runtime_env(runtime_paths.env_file_values),
     )
 
 

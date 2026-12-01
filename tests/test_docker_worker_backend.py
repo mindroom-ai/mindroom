@@ -23,7 +23,13 @@ import pytest
 import yaml
 from structlog.testing import capture_logs
 
+from mindroom.config import worker_projection
+from mindroom.config.agent import AgentConfig, AgentPrivateConfig, AgentPrivateKnowledgeConfig
+from mindroom.config.knowledge import KnowledgeBaseConfig
+from mindroom.config.memory import MemoryConfig
+from mindroom.config.models import DefaultsConfig
 from mindroom.config.personal_agents import CreatedAgentEntry, GeneratedAgentEdits, PersonalAgentRoster
+from mindroom.config.plugin import PluginEntryConfig
 from mindroom.config.runtime import load_config
 from mindroom.config.worker_projection import worker_config_data
 from mindroom.constants import (
@@ -92,6 +98,8 @@ from tests.test_personal_agents_config import _entry as personal_agent_entry
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+
+    from pydantic import BaseModel
 
 _TEST_AUTH_TOKEN = "test-token"  # noqa: S105
 _ROTATED_AUTH_TOKEN = "rotated-token"  # noqa: S105
@@ -3176,6 +3184,23 @@ administrators:
         "memory": {"backend": "file"},
         "knowledge_bases": {"docs": {"path": "./.mindroom-worker-assets/knowledge_bases/docs"}},
     }
+
+
+@pytest.mark.parametrize(
+    ("model", "fields"),
+    [
+        (DefaultsConfig, worker_projection._DEFAULTS_FIELDS),
+        (AgentConfig, worker_projection._AGENT_FIELDS),
+        (AgentPrivateConfig, worker_projection._PRIVATE_FIELDS),
+        (AgentPrivateKnowledgeConfig, worker_projection._PRIVATE_KNOWLEDGE_FIELDS),
+        (KnowledgeBaseConfig, worker_projection._KNOWLEDGE_BASE_FIELDS),
+        (PluginEntryConfig, worker_projection._PLUGIN_FIELDS),
+        (MemoryConfig, worker_projection._MEMORY_FIELDS),
+    ],
+)
+def test_worker_projection_allowlists_reference_live_fields(model: type[BaseModel], fields: tuple[str, ...]) -> None:
+    """Model field renames must not silently drop settings from the worker config."""
+    assert not set(fields).difference(model.model_fields)
 
 
 def test_worker_config_data_error_for_a_malformed_tool_entry_omits_its_values() -> None:
