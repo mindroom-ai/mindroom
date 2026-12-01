@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import shutil
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn
 
 import httpx
 import pytest
@@ -18,7 +19,9 @@ from mindroom.cli.config_bundle import initialize_runtime_bundle
 from mindroom.cli.main import app
 from mindroom.config.bundle import install_config_bundle
 from mindroom.config.main import Config
+from mindroom.config.reload_status import ConfigReloadStatus
 from mindroom.config.runtime import load_config
+from tests.conftest import make_config_reload_lifecycle
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -418,6 +421,37 @@ def test_apply_bundle_settles_one_receipt_and_rolls_back_only_confirmed_failure(
         assert (tmp_path / "active.previous/config.yaml").read_text() == "agents: {}\n# candidate\n"
     else:
         assert receipt["rollback"] is None
+
+
+def test_apply_bundle_does_not_roll_back_an_unexpected_runtime_load_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An internal load exception is not evidence that the runtime rejected the candidate bytes."""
+    source, target, _first = _active_tree(tmp_path)
+    paths = activate_cli_runtime(target / "config.yaml", storage_path=tmp_path / "storage")
+    current = load_config(paths)
+    lifecycle = make_config_reload_lifecycle(paths, current_config=current)
+    lifecycle._record_applied(current)
+    (source / "config.yaml").write_text("defaults: {enable_streaming: false}\n")
+
+    def fail_validation(*_args: object, **_kwargs: object) -> NoReturn:
+        msg = "unexpected runtime load error"
+        raise RuntimeError(msg)
+
+    def respond(call: int) -> dict[str, object]:
+        if call > 1:
+            asyncio.run(lifecycle._apply_queued_config_reload())
+        return lifecycle.status.model_dump()
+
+    monkeypatch.setattr("mindroom.config.load_attempt.validate_loaded_config_source", fail_validation)
+    _serve_runtime(monkeypatch, respond)
+    code, receipt = _apply(source, target, "--rollback-on-failure")
+
+    assert (code, receipt["status"], receipt["rollback"]) == (1, "pending", None), receipt
+    assert lifecycle.status == ConfigReloadStatus(status="failed")
+    assert lifecycle.fully_applied_config is current
+    assert _fingerprint_of(target) == _fingerprint_of(source)
 
 
 @pytest.mark.parametrize("problem", ["missing_key", "runtime_unavailable", "non_source", "infinite_wait"])

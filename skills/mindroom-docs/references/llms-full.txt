@@ -15354,18 +15354,23 @@ Most tools enable or disable individual functions with `enable_<function>` flags
 
 ## [`gmail`]
 
-`gmail` reads, searches, drafts, sends, replies to, stars, and labels mail in the connected Gmail account.
+`gmail` reads, searches, drafts, sends, replies to, stars, and labels mail in the connected Gmail account, and manages its filters.
 Connect the account through the `google_gmail` OAuth provider; when no usable connection exists, the tool replies with a link to connect.
 To use a Google Workspace service account instead, set `GOOGLE_SERVICE_ACCOUNT_FILE` to the key file path and `GOOGLE_DELEGATED_USER` to the mailbox to impersonate through domain-wide delegation.
 `gmail` always runs in the primary MindRoom runtime, even for agents whose other tools run in a worker, so workers never receive Google credentials.
 
 Its functions are grouped by risk boundary:
 
-- `gmail_read(action, ...)`: `latest`, `from_user`, `unread`, `starred`, `by_context`, `by_date`, `by_thread`, `search_emails`, `get_message`, `get_thread`, `search_threads`, `get_draft`, `list_drafts`, and `list_custom_labels`.
+- `gmail_read(action, ...)`: `latest`, `from_user`, `unread`, `starred`, `by_context`, `by_date`, `by_thread`, `search_emails`, `get_message`, `get_thread`, `search_threads`, `get_draft`, `list_drafts`, `list_custom_labels`, and `list_filters`.
 - `gmail_draft(action, ...)`: `create` and `update` drafts without sending.
 - `gmail_send(action, ...)`: `send` and `reply` to external recipients immediately.
 - `gmail_send_to_self(subject, body)`: always sends to the connected account's own address, so an approval rule can allow it while still requiring approval for `gmail_send`; see [Tool Approval](https://docs.mindroom.chat/tool-approval/).
 - `gmail_manage(action, ...)`: `mark_read`, `mark_unread`, `star`, `unstar`, `apply_label`, `remove_label`, and `delete_custom_label`.
+- `gmail_filters(action, ...)`: `create` and `delete` filters, which act on all future incoming mail, so each call asks for confirmation even when the approval rules would allow it, unless the requester has an active [`!auto_approve`](https://docs.mindroom.chat/tool-approval/#auto-approve-everything) window.
+  A filter matches sender, recipient, subject, a Gmail search query, or attachments, and can add a label (creating it if needed), skip the inbox, mark as read, star, or set importance; it cannot forward.
+  Initial Gmail sign-in and **Connect all** where Gmail is grouped request `gmail.modify` for Gmail, which covers mail and `list_filters`.
+  Filter changes need the optional `gmail.settings.basic` scope; open the upgrade link from `gmail_filters` to grant it, then retry.
+  A [service account](https://docs.mindroom.chat/deployment/google-services-oauth/#service-account) does not offer `gmail_filters`.
 
 Archiving, trashing, and sending existing drafts are not available.
 
@@ -18948,6 +18953,10 @@ These rules apply to built-in providers and to providers that plugins register (
   Saving a confidential client may omit `client_secret` only when `client_id` is unchanged, so changing its `client_id` requires the matching new secret.
 - Client config services cannot be copied through the generic copy route.
 - Automatic discovery with `oauth_runtime_bootstrapper()` can register a client dynamically, or use a client ID metadata document for a public client as described in [OAuth Client Registration](https://docs.mindroom.chat/mcp/#oauth-client-registration), only when the provider declares a provider-specific `client_config_services` entry to store it in.
+- `optional_scopes` (mapping of scope to capability name, default `{}`) lists scopes that are skipped by default and not required to stay connected.
+  A single-provider `POST /api/oauth/{provider_id}/connect` or `GET /api/oauth/{provider_id}/authorize` with `include_optional_scopes=true` requests those scopes too; **Connect all** requests only required scopes.
+  For example, Gmail uses `gmail.modify` for mail and listing filters, and the `gmail_filters` reconnect link requests `gmail.settings.basic` to enable filter changes.
+  `/status` lists missing optional capabilities under `reconnect_to_enable`.
 - `requester_scoped_credentials=True` always stores the provider's tokens in the requester's `user` scope.
 - `pkce_code_challenge_method="S256"` enables PKCE; a custom `token_exchanger` receives `(provider, code, client_config, runtime_paths, code_verifier)` so it can send the verifier.
 - `allowed_email_domains`, `allowed_hosted_domains`, and a custom `claim_validator` restrict which accounts may connect.
@@ -18955,7 +18964,7 @@ These rules apply to built-in providers and to providers that plugins register (
 - `account_claims_reader` (callable, default `None`) takes the token data of a finished code exchange and returns verified account claims, such as `{"login": "octo"}`, for a provider whose token response names no account.
   It runs once per connection, never on refresh, and the callback waits for it, so it should answer within a few seconds; if it raises or returns `{}`, the account still connects, without a label.
   The Connections pages label the account with the claim `email`, else `login`.
-- `consent_group` (`OAuthConsentGroup(key, display_name)`, default `None`) lets services that share one OAuth app connect together from the Connections portal with one sign-in, and should be set only when the provider's refresh tokens stay valid after use and none of its scopes can make the provider refuse or block a combined sign-in.
+- `consent_group` (`OAuthConsentGroup(key, display_name)`, default `None`) lets services that share one OAuth app connect together from the Connections portal with one sign-in, and should be set only when the provider's refresh tokens stay valid after use and none of its required scopes can make the provider refuse or block a combined sign-in.
   Providers with the same `key`, which uses only letters, numbers, colon, underscore, and hyphen, form one group, and `display_name` names it on the portal's **Connect all** button.
 
 ### Troubleshooting OAuth Connections
@@ -19099,7 +19108,7 @@ Services come from each agent's tools, including deferred tools and plugin or MC
 The agent list shows at once, and each agent's counts of connected accounts and set keys fill in as they load.
 Each service's status loads independently, so one failing or unconnected service does not block the others.
 When an agent has two or more unconnected Google Workspace services, services of an additional Google workspace, or Microsoft 365 services, a **Connect all** button above its tools, such as **Connect all Google services**, connects them with one sign-in.
-Google Cloud, Microsoft Teams, Teams Meetings, and People keep their own **Connect** button, because Google can block a sign-in that asks for Google Cloud access and Microsoft refuses one that needs administrator consent.
+Google Cloud, Gmail, Microsoft Teams, Teams Meetings, and People keep their own **Connect** button, because Google can block a sign-in on MindRoom's provisioned client that asks for Google Cloud or Gmail access and Microsoft refuses one that needs administrator consent.
 Services whose access the user does not grant on the consent screen stay unconnected, and the result page names them.
 Using an agent requires a matching `access.users` grant, administrator authority, or membership in a configured grant room; `access.current_room_members` does not apply because browser requests have no current room.
 Users listed in `agents.<name>.credential_managers` see that shared agent even without use access, but credential management alone grants no tool access.
@@ -19189,8 +19198,8 @@ That page also lists the scopes each Google tool requests and how to restrict wh
 ## Choose Providers
 
 Add only the Google tools your agents need.
-Each Google Workspace tool has its own connection, and the [Connections portal](https://docs.mindroom.chat/connections-portal/#what-the-portal-shows) can connect all of an agent's Google Workspace tools with one sign-in.
-Google Cloud tools such as `google_bigquery` use one Google Cloud connection instead; see [Providers](https://docs.mindroom.chat/deployment/google-services-oauth/#providers).
+Each Google Workspace tool has its own connection, and **Connect all** in the [Connections portal](https://docs.mindroom.chat/connections-portal/#what-the-portal-shows) connects the agent's Google Workspace tools other than Gmail with one sign-in.
+Gmail and Google Cloud each keep their own **Connect** button, and all Google Cloud tools such as `google_bigquery` share one connection; see [Providers](https://docs.mindroom.chat/deployment/google-services-oauth/#providers).
 
 ```yaml
 agents:
@@ -19257,8 +19266,9 @@ How connections are made, stored per credential scope, disconnected, and reset i
 
 ## Providers
 
-Each Google Workspace tool has its own provider, so users can approve each service separately or connect all of an agent's Google Workspace services at once from the [Connections portal](https://docs.mindroom.chat/connections-portal/#what-the-portal-shows).
-Google Cloud is the exception: one read-only provider serves every Google Cloud tool, such as `google_bigquery`, so users connect once for all of them.
+Each Google Workspace tool has its own provider, so users can approve each service separately or use **Connect all** for the services in a consent group from the [Connections portal](https://docs.mindroom.chat/connections-portal/#what-the-portal-shows).
+The built-in `google_gmail` provider uses its own sign-in outside the built-in Google consent group because the provisioned client does not have restricted Gmail scopes verified.
+Google Cloud also uses a separate sign-in: one read-only provider serves every Google Cloud tool, such as `google_bigquery`.
 
 | Tool | Provider ID | Token service | Client config service | Settings service | Google scopes |
 | --- | --- | --- | --- | --- | --- |
@@ -19267,7 +19277,7 @@ Google Cloud is the exception: one read-only provider serves every Google Cloud 
 | Google Calendar | `google_calendar` | `google_calendar_oauth` | `google_calendar_oauth_client` | `google_calendar` | `calendar.events`, `calendar.calendarlist.readonly`, `calendar.freebusy`, `calendar.settings.readonly` |
 | Google Sheets | `google_sheets` | `google_sheets_oauth` | `google_sheets_oauth_client` | `google_sheets` | `spreadsheets` |
 | Google Tasks | `google_tasks` | `google_tasks_oauth` | `google_tasks_oauth_client` | `google_tasks` | `tasks` |
-| Gmail | `google_gmail` | `google_gmail_oauth` | `google_gmail_oauth_client` | `gmail` | `gmail.modify` |
+| Gmail | `google_gmail` | `google_gmail_oauth` | `google_gmail_oauth_client` | `gmail` | `gmail.modify`, `gmail.settings.basic` (on demand) |
 | Google Cloud | `google_cloud` | `google_cloud_oauth` | `google_cloud_oauth_client` | Each tool's own name, such as `google_bigquery` | `cloud-platform.read-only` |
 
 Scope names are relative to `https://www.googleapis.com/auth/`.
@@ -19294,7 +19304,16 @@ MindRoom requests only the scopes needed for the operations it exposes to agents
 - `cloud-platform.read-only` lets Google Cloud tools such as `google_bigquery` read data and run read-only queries as the connected account.
   The account's own IAM roles still decide what it can read.
 - `gmail.modify` is the narrowest single Gmail scope that keeps mailbox search and reading, drafts and sending, replies, labels, archiving, and other organization.
+  It also allows `gmail_read(action="list_filters")`.
   It does not allow permanent deletion that bypasses the trash, and MindRoom does not request the full `mail.google.com` scope.
+- `gmail.settings.basic` lets an agent create and delete Gmail filters.
+  It also authorizes other basic mail settings, such as the vacation responder, IMAP and POP access, and display language, but the `gmail` tool changes only filters.
+  Direct Gmail API calls, including those made with Agent Keys, can use this scope to create filters that forward to an already-verified forwarding address; MindRoom's `gmail` tool never sets forwarding on filters.
+  Adding forwarding addresses, setting account-wide automatic forwarding, and managing delegates require `gmail.settings.sharing`.
+  Default Gmail sign-in and **Connect all** for a custom Workspace that includes Gmail request only `gmail.modify` for Gmail access.
+  For filter changes, open the upgrade link returned by `gmail_filters` to request `gmail.settings.basic` (`include_optional_scopes=true`).
+  If the grant lacks this scope, the connection stays usable for mail and listing filters and its status lists `Gmail filters` under `reconnect_to_enable`.
+  To offer filter changes with a custom OAuth client, add `gmail.settings.basic` to its consent screen scopes and update verification if required.
 - The OpenID email and profile scopes identify the connected account and enforce [account restrictions](#account-restrictions).
 
 Google API data is used only for the agent operation the user requested.
@@ -19358,22 +19377,24 @@ For non-interactive deployments, seed the shared client at startup with a [crede
 ## Service Account
 
 To use a Google Workspace service account instead of per-user OAuth, set `GOOGLE_SERVICE_ACCOUNT_FILE` to the service-account key file path in the environment or the config-adjacent `.env`; a relative path resolves from the config directory.
-Set `GOOGLE_DELEGATED_USER` to the account to impersonate through domain-wide delegation, and authorize the service account's client ID for the scopes in the [Providers](#providers) table in the Google Workspace Admin console.
+Set `GOOGLE_DELEGATED_USER` to the account to impersonate through domain-wide delegation, and authorize the service account's client ID in the Google Workspace Admin console for the relevant scopes in the [Providers](#providers) table, except for Gmail as described below.
+For Gmail, authorize `gmail.readonly`, `gmail.modify`, and `gmail.compose`; MindRoom's service-account setup requests only these mailbox scopes and does not offer `gmail_filters`.
 The service account then serves every Google tool on this page instead of stored user connections, and the dashboard shows these services as connected.
 Without `GOOGLE_DELEGATED_USER`, Google Cloud tools run as the service account itself, so grant it the IAM roles the tool needs, such as BigQuery Data Viewer and BigQuery Job User for `google_bigquery`.
 With `GOOGLE_DELEGATED_USER` set, Google Cloud tools also run as the impersonated user, so IAM is evaluated for that user rather than for the service account, and domain-wide delegation must authorize `https://www.googleapis.com/auth/cloud-platform.read-only`.
 
 ## Production Verification Follow-up
 
-Google classifies the `documents`, `tasks`, and `cloud-platform.read-only` scopes as sensitive and the `drive` scope as restricted.
-Until Google approves a sensitive scope on your production project, users can see an unverified-app warning and test-user limits still apply, so do not enable that provider for general users before approval.
+Google classifies the `documents`, `tasks`, and `cloud-platform.read-only` scopes as sensitive and `drive`, `gmail.modify`, and `gmail.settings.basic` as restricted.
+Until Google approves a new sensitive or restricted scope on your production project, users can see an unverified-app warning, be subject to test-user limits, or be blocked, so do not enable that provider for general users before approval.
+Default Gmail sign-in and **Connect all** omit `gmail.settings.basic` from the requested scopes, so an unverified-scope warning or block for it affects only the filter upgrade flow unless Google carries forward an earlier grant on the same Google Cloud project via `include_granted_scopes=true`.
 A project whose consent screen is **Internal** to your Google Workspace organization does not need verification.
-To add the Docs, Tasks, or Google Cloud provider to a project whose consent screen is already in verification:
+To add a sensitive or restricted scope to a project whose consent screen is already in verification:
 
 1. Do not add the new scope to the production consent configuration while another verification submission is under review, unless you intend to change that submission.
 2. Validate the integration in a separate Google Cloud testing project with test users: enable the API, add the scope, and register the callback.
 3. After the production review completes, add the API and scope to the production project's Data Access configuration.
-4. Submit the sensitive-scope verification follow-up with a scope justification and an end-to-end demo.
+4. Submit the verification follow-up with a scope justification and an end-to-end demo.
 
 ## Account Restrictions
 

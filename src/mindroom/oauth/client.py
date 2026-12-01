@@ -25,6 +25,7 @@ from mindroom.oauth.credential_lifecycle import (
     load_oauth_credentials_snapshot_sync,
     oauth_credential_generation,
     oauth_credentials_have_required_scopes,
+    oauth_credentials_have_scopes,
     oauth_credentials_match_client_id,
     oauth_credentials_satisfy_identity_policy,
     refresh_oauth_credentials_sync,
@@ -40,6 +41,7 @@ from mindroom.oauth.providers import (
 )
 from mindroom.oauth.service import (
     OAUTH_ACCESS_REJECTED_REASON,
+    OAUTH_MISSING_WRITE_SCOPE_REASON,
     OAUTH_REFRESH_REJECTED_REASON,
     OAUTH_RESET_REQUIRED_REASON,
     oauth_connection_required,
@@ -128,6 +130,7 @@ class _OAuthClientThreadState(threading.local):
         self.connection_required = False
         self.connection_reason: str | None = None
         self.entrypoint_depth = 0
+        self.include_optional_scopes = False
 
 
 class ScopedOAuthClientMixin:
@@ -203,14 +206,20 @@ class ScopedOAuthClientMixin:
         """Keep ``auth_method``, an authentication method of the toolkit's class, bound to it as its fallback."""
         self._original_auth = MethodType(auth_method, self)
 
-    def _oauth_entrypoint(self, entrypoint: Callable[..., object]) -> Callable[..., object]:
+    def _oauth_entrypoint(self, entrypoint: Callable[..., object], *, authenticate: bool) -> Callable[..., object]:
         """Return ``entrypoint`` called through the OAuth call policy, with its signature for schema derivation."""
 
         @wraps(entrypoint)
         def oauth_entrypoint(*args: object, **kwargs: object) -> object:
             lock = self._provided_credentials_lock if self._provided_credentials is not None else nullcontext()
             with lock, self._oauth_entrypoint_scope() as outermost:
-                return self._run_scoped_oauth_entrypoint(entrypoint, args, kwargs, outermost=outermost)
+                return self._run_scoped_oauth_entrypoint(
+                    entrypoint,
+                    args,
+                    kwargs,
+                    outermost=outermost,
+                    authenticate=authenticate,
+                )
 
         return oauth_entrypoint
 
@@ -220,6 +229,7 @@ class ScopedOAuthClientMixin:
         state = self._oauth_call_state
         outermost = state.entrypoint_depth == 0
         if outermost:
+            state.include_optional_scopes = False
             self._clear_oauth_connection_required()
             self._reset_google_authorization_rejected()
         state.entrypoint_depth += 1
@@ -228,6 +238,7 @@ class ScopedOAuthClientMixin:
         finally:
             state.entrypoint_depth -= 1
             if outermost:
+                state.include_optional_scopes = False
                 self._clear_oauth_connection_required()
                 self._reset_google_authorization_rejected()
 
@@ -238,10 +249,11 @@ class ScopedOAuthClientMixin:
         kwargs: dict[str, object],
         *,
         outermost: bool,
+        authenticate: bool,
     ) -> object:
         """Run one entrypoint and translate shared auth state at its outer boundary."""
         try:
-            if result := self._ensure_structured_auth():
+            if authenticate and (result := self._ensure_structured_auth()):
                 return result
             result = entrypoint(*args, **kwargs)
         except RefreshError:
@@ -276,6 +288,7 @@ class ScopedOAuthClientMixin:
                 self._oauth_credential_context(),
                 reason=OAUTH_ACCESS_REJECTED_REASON,
                 retry_safe=partial_result is None,
+                include_optional_scopes=self._oauth_call_state.include_optional_scopes,
             ),
         )
         if partial_result is not None:
@@ -350,7 +363,12 @@ class ScopedOAuthClientMixin:
         )
 
     def _connection_required(self, *, reason: str | None = None) -> OAuthConnectionRequired:
-        return oauth_connection_required(self._oauth_credential_context(), reason=reason)
+        return oauth_connection_required(
+            self._oauth_credential_context(),
+            reason=reason,
+            include_optional_scopes=self._oauth_call_state.include_optional_scopes
+            and reason != OAUTH_RESET_REQUIRED_REASON,
+        )
 
     def _raise_connection_required(self) -> NoReturn:
         raise self._connection_required()
@@ -358,7 +376,8 @@ class ScopedOAuthClientMixin:
     def _structured_auth_failure(self, exc: OAuthConnectionRequired) -> str:
         return json.dumps(oauth_connection_required_payload(exc))
 
-    def _ensure_structured_auth(self) -> str | None:
+    def _ensure_structured_auth(self, *, include_optional_scopes: bool = False) -> str | None:
+        self._oauth_call_state.include_optional_scopes = include_optional_scopes
         try:
             self._authenticate()
         except OAuthConnectionRequired as exc:
@@ -491,7 +510,7 @@ class ScopedOAuthClientMixin:
             state.last_failure = _GoogleRefreshFailure.MISSING
             self._raise_google_refresh_failure(state.last_failure)
         refreshed = self._raw_credentials_from_token_data(result.credentials)
-        if not refreshed.valid:
+        if not refreshed.valid or not self._stored_credentials_have_required_scopes(result.credentials):
             state.last_failure = _GoogleRefreshFailure.MISSING
             self._raise_google_refresh_failure(state.last_failure)
         credentials.token = refreshed.token
@@ -531,6 +550,8 @@ class ScopedOAuthClientMixin:
             self.service = None
         elif failure is _GoogleRefreshFailure.MISSING:
             self._mark_oauth_connection_required()
+            self.creds = None
+            self.service = None
         raise _SanitizedGoogleRefreshError(_SANITIZED_GOOGLE_REFRESH_ERROR_MESSAGE) from None
 
     def _refresh_google_token_data(
@@ -567,6 +588,10 @@ class ScopedOAuthClientMixin:
             refreshed["expires_at"] = refreshed_expires_at
         if credentials.refresh_token:
             refreshed["refresh_token"] = credentials.refresh_token
+        # Google may answer with a narrower grant; keep the stored scopes only when it names none.
+        if credentials.granted_scopes:
+            refreshed["scopes"] = list(credentials.granted_scopes)
+            refreshed.pop("scope", None)
         return refreshed
 
     def _consume_oauth_connection_required(self) -> tuple[bool, str | None]:
@@ -589,6 +614,35 @@ class ScopedOAuthClientMixin:
     def _stored_credentials_have_required_scopes(self, token_data: dict[str, Any]) -> bool:
         """Return whether stored credentials can authenticate this toolkit."""
         return oauth_credentials_have_required_scopes(self._oauth_provider, token_data)
+
+    def _write_scope_upgrade_result(self) -> str | None:
+        """Return the reconnect prompt when the stored grant authenticates this toolkit but lacks a provider scope."""
+        if self._provided_credentials is not None or self._should_fallback_to_original_auth():
+            return None
+        token_data = self._load_token_data()
+        if (
+            not token_data
+            or oauth_credentials_have_scopes(token_data, self._oauth_provider.scopes)
+            or not self._stored_credentials_have_required_scopes(token_data)
+        ):
+            return None
+        missing_capabilities = tuple(
+            capability
+            for scope, capability in self._oauth_provider.optional_scopes.items()
+            if not oauth_credentials_have_scopes(token_data, (scope,))
+        )
+        return self._scope_upgrade_result(missing_capabilities)
+
+    def _scope_upgrade_result(self, missing_capabilities: tuple[str, ...]) -> str:
+        """Build the reconnect prompt for a known missing write capability."""
+        return self._structured_auth_failure(
+            oauth_connection_required(
+                self._oauth_credential_context(),
+                reason=OAUTH_MISSING_WRITE_SCOPE_REASON,
+                missing_capabilities=missing_capabilities,
+                include_optional_scopes=bool(missing_capabilities),
+            ),
+        )
 
     def _should_fallback_to_original_auth(self) -> bool:
         """Return whether the tool should defer to its original auth flow."""

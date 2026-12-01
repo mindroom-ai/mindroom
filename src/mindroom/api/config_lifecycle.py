@@ -23,10 +23,9 @@ from mindroom.config.main import (
     Config,
     ConfigRuntimeValidationError,
 )
-from mindroom.event_journal.opening import pending_event_journal_restart
 from mindroom.knowledge.status import reconcile_knowledge_mode_transition_states
 from mindroom.logging_config import get_logger
-from mindroom.tool_jobs.settings import pending_background_tool_jobs_restart
+from mindroom.startup_pinned_settings import has_pending_restart
 from mindroom.tool_system.plugins import config_plugins
 
 if TYPE_CHECKING:
@@ -405,10 +404,7 @@ def config_pending_restart(request: Request) -> bool:
     snapshot = _request_or_current_snapshot(request)
     if snapshot.runtime_config is None:
         return False
-    return pending_event_journal_restart(
-        snapshot.runtime_config,
-        snapshot.runtime_paths,
-    ) or pending_background_tool_jobs_restart(snapshot.runtime_config, snapshot.runtime_paths)
+    return has_pending_restart(snapshot.runtime_config, snapshot.runtime_paths)
 
 
 def config_uses_includes(request: Request) -> bool:

@@ -61,12 +61,14 @@ if TYPE_CHECKING:
         "gmail_send",
         "gmail_send_to_self",
         "gmail_manage",
+        "gmail_filters",
     ),
     action_scoped_grants=(
         "gmail_read",
         "gmail_draft",
         "gmail_send",
         "gmail_manage",
+        "gmail_filters",
     ),
 )
 def gmail_tools() -> type[GmailTools]:

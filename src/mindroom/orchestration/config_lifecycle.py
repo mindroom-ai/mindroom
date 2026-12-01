@@ -9,14 +9,13 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from mindroom.config.load_attempt import ConfigLoad, load_config_attempt
-from mindroom.config.main import failed_config_source_fingerprint
 from mindroom.config.reload_status import ConfigReloadStatus
 from mindroom.config.yaml_includes import source_files_fingerprint
 from mindroom.event_journal.opening import describe_event_journal, pending_event_journal_restart
 from mindroom.logging_config import get_logger
 from mindroom.orchestration.config_updates import build_config_update_plan, plugin_change_paths
 from mindroom.orchestration.runtime import cancel_logged_task, create_logged_task
-from mindroom.tool_jobs.settings import pending_background_tool_jobs_restart
+from mindroom.startup_pinned_settings import has_pending_restart
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -173,12 +172,7 @@ class ConfigReloadLifecycle:
         """Acknowledge source bytes only after their complete runtime publication."""
         self._fully_applied_config = config
         self.status = ConfigReloadStatus(
-            status="restart_required"
-            if (
-                pending_event_journal_restart(config, self.runtime_paths)
-                or pending_background_tool_jobs_restart(config, self.runtime_paths)
-            )
-            else "applied",
+            status="restart_required" if has_pending_restart(config, self.runtime_paths) else "applied",
             fingerprint=config.source_fingerprint,
         )
 
@@ -254,6 +248,8 @@ class ConfigReloadLifecycle:
             # that applies it; this stale read is never adopted.
             return None
         self.record_load_sources(published.source_files, loaded=published.config is not None)
+        if published.error is not None:
+            self.status = ConfigReloadStatus(status="failed", fingerprint=published.failure_receipt_fingerprint)
         new_config = published.loaded_config()
         self.status = ConfigReloadStatus(status="pending", fingerprint=new_config.source_fingerprint)
         async with self._response_admission_apply_lock:
@@ -553,11 +549,9 @@ class ConfigReloadLifecycle:
         logger.info("Configuration file changed, checking for updates...")
         try:
             updated = await self._update_config()
-        except Exception as exc:
-            self.status = ConfigReloadStatus(
-                status="failed",
-                fingerprint=failed_config_source_fingerprint(exc) or self.status.fingerprint,
-            )
+        except Exception:
+            if self.status.status != "failed":
+                self.status = ConfigReloadStatus(status="failed", fingerprint=self.status.fingerprint)
             logger.exception("Configuration update failed; will retry if a new change is queued")
             return
         if updated is None:

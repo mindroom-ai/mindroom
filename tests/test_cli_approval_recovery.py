@@ -1696,7 +1696,12 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Recover the paused switch attempt's own compacted prefix without repeating the source's folded wake."""
-    runtime = _helper_runtime(tmp_path, tools=["shell", "matrix_message", "compact_context", "thread_model"])
+    registry = TurnToolRegistry()
+    runtime = _helper_runtime(
+        tmp_path,
+        cli_registry=registry,
+        tools=["shell", "matrix_message", "compact_context", "thread_model"],
+    )
     runtime.config.defaults.compaction = CompactionConfig(model="summary")
     runtime.config.models["default"].context_window = 48_000
     runtime.config.models["alternate"] = ModelConfig(provider="synthetic", id="alternate", context_window=48_000)
@@ -1704,7 +1709,6 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
     runtime.config.tool_approval = ToolApprovalConfig(
         rules=[ApprovalRuleConfig(match="attachment", action="require_approval")],
     )
-    registry = TurnToolRegistry()
 
     async def stop_waiting(paused):
         error = ResponsePausedForApproval(paused)
@@ -1716,7 +1720,6 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
         runtime,
         target=MessageTarget.resolve(runtime.room_id, runtime.resolved_thread_id, None),
         membership_turn_id=source,
-        orchestrator=SimpleNamespace(agent_cli_registry=registry, budgets=None),
         cli_approval_handler=stop_waiting,
     )
     persist_entity_accounts(runtime.config, runtime.runtime_paths)
@@ -1877,7 +1880,10 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
     monkeypatch.setattr(type(preparer.ingress_hook_runner), "apply_system_enrichment", enrich)
     request = await preparer.with_system_enrichment(request, target_member_names=None)
     assert enrich.await_args.args[0].body == wake
-    runtime = replace(runtime, orchestrator=SimpleNamespace(agent_cli_registry=TurnToolRegistry(), budgets=None))
+    runtime = replace(
+        runtime,
+        orchestrator=SimpleNamespace(config=runtime.config, agent_cli_registry=TurnToolRegistry(), budgets=None),
+    )
     restarted = _approval_execution(tmp_path / "second", runtime, monkeypatch, None)
     result = await restarted.continue_run(
         gen2,
