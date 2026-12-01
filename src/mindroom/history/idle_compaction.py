@@ -253,10 +253,6 @@ def _idle_replay_budget(
     return None
 
 
-async def _identity_complete(outcome: CompactionOutcome) -> CompactionOutcome:
-    return outcome
-
-
 async def compact_idle_scope(
     context: ScopeSessionContext,
     inputs: HistoryPreparationInputs,
@@ -359,7 +355,6 @@ async def compact_idle_scope(
             replay_window_tokens=plan.replay_window_tokens,
             threshold_tokens=idle_threshold,
             progress=None,
-            complete=_identity_complete,
             model=fork.sizer.model,
             fork=fork,
             fork_only=True,

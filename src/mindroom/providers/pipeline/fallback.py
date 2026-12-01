@@ -75,7 +75,6 @@ def _fallback_request(request: ModelRequest, *, model_name: str) -> ModelRequest
     return replace(
         request,
         native_compaction=None,
-        compact_on_demand=False,
         portable_replay=True,
         strip_encrypted_replay=True,
         fallback_model=model_name,

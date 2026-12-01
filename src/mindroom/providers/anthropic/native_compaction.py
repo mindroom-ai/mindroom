@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from mindroom.model_defaults import (
     ANTHROPIC_BASE_URL_DEFAULT,
@@ -34,8 +34,8 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import NativeCompactionReplay
     from mindroom.providers.anthropic.settings import ClaudeRouteKind, ClaudeSettings
 
-COMPACTION_BETA = "compact-2026-01-12"
-ON_DEMAND_COMPACTION_BETA = "compact-2026-09-04"
+COMPACTION_BETA: Final = "compact-2026-01-12"
+ON_DEMAND_COMPACTION_BETA: Final = "compact-2026-09-04"
 _COMPACTION_EDIT_TYPE = "compact_20260112"
 # Claude requires at least this many input tokens before it compacts.
 MIN_COMPACTION_THRESHOLD = 50_000
@@ -57,54 +57,42 @@ def authored_native_compaction_supported(*, route: ClaudeRouteKind, settings: Cl
     return route in _NATIVE_COMPACTION_ROUTES and bool(_compact_edits(settings.effective_context_management()))
 
 
-def native_compaction_supported(
+def managed_native_compaction_protocol(
     *,
     route: ClaudeRouteKind,
     model_id: str,
     settings: ClaudeSettings,
     endpoint: str | None,
-) -> bool:
-    """Return whether MindRoom may add its own compaction trigger on this route.
-
-    MindRoom manages compaction on Vertex AI Claude, Anthropic's own endpoint, and OpenRouter's Messages endpoint.
-    Other gateways use text compaction unless an authored ``context_management`` supplies its own compaction policy.
-    """
-    request_params = settings.request_params or {}
-    extra_body = request_params.get("extra_body") or {}
-    # OpenRouter may serve another model from a fallback list. Do not send a managed edit to an unknown model.
-    if endpoint == ANTHROPIC_OPENROUTER_BASE_URL and any(
-        field in request_params or field in extra_body for field in ("models", "fallbacks")
-    ):
-        return False
-    return (
-        route in _NATIVE_COMPACTION_ROUTES
-        and model_id.startswith(CLAUDE_NATIVE_COMPACTION_MODEL_PREFIXES)
-        and settings.context_management is None
-        and "context_management" not in request_params
-        and "context_management" not in extra_body
-        and (route == "vertexai_claude" or endpoint in {ANTHROPIC_BASE_URL_DEFAULT, ANTHROPIC_OPENROUTER_BASE_URL})
-    )
-
-
-def on_demand_native_compaction_supported(
-    *,
-    route: ClaudeRouteKind,
-    model_id: str,
-    settings: ClaudeSettings,
-    endpoint: str | None,
-) -> bool:
-    """Only the direct Messages API supports this beta; its signed replay conflicts with a remaining task budget."""
+) -> Literal["compact-2026-09-04", "compact-2026-01-12"] | None:
+    """Select the managed compaction beta, or leave the provider's request policy alone."""
     params = settings.request_params or {}
-    sent = (params, params.get("extra_body"))
+    extra = params.get("extra_body") or {}
+    sent = (params, extra)
+    if (
+        route not in _NATIVE_COMPACTION_ROUTES
+        or not model_id.startswith(CLAUDE_NATIVE_COMPACTION_MODEL_PREFIXES)
+        or settings.context_management is not None
+        or any("context_management" in body for body in sent)
+        # OpenRouter can switch to another model without notice.
+        or (
+            endpoint == ANTHROPIC_OPENROUTER_BASE_URL
+            and any(key in body for body in sent for key in ("models", "fallbacks"))
+        )
+    ):
+        return None
+    if route == "vertexai_claude" or endpoint == ANTHROPIC_OPENROUTER_BASE_URL:
+        return COMPACTION_BETA
+    if endpoint != ANTHROPIC_BASE_URL_DEFAULT:
+        return None
+    # The signed block cannot replay alongside a remaining task budget, and MindRoom needs to own the prefix.
     task_budget = (settings.effective_output_config() or {}).get("task_budget") or {}
-    return (
-        route == "anthropic"
-        and endpoint == ANTHROPIC_BASE_URL_DEFAULT
-        and task_budget.get("remaining") is None
-        and COMPACTION_BETA not in (settings.betas or ())
-        and not any(isinstance(body, Mapping) and "messages" in body for body in sent)
-        and native_compaction_supported(route=route, model_id=model_id, settings=settings, endpoint=endpoint)
-    )
+    if (
+        task_budget.get("remaining") is not None
+        or COMPACTION_BETA in (settings.betas or ())
+        or any(isinstance(body, Mapping) and "messages" in body for body in sent)
+    ):
+        return None
+    return ON_DEMAND_COMPACTION_BETA
 
 
 def on_demand_compaction() -> dict[str, str]:
@@ -227,10 +215,9 @@ __all__ = [
     "ON_DEMAND_COMPACTION_BETA",
     "authored_native_compaction_supported",
     "compaction_context_management",
-    "native_compaction_supported",
+    "managed_native_compaction_protocol",
     "native_replay_messages_for_route",
     "on_demand_compaction",
-    "on_demand_native_compaction_supported",
     "record_native_checkpoint_on",
     "uses_compaction_edit",
 ]

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.history.compaction import (
@@ -13,6 +13,7 @@ from mindroom.history.compaction import (
     compaction_hooks_registered,
     emit_compaction_hook,
     iso_utc_now,
+    report_committed,
     scope_usage_recorder,
 )
 from mindroom.history.native_compaction_hook import native_transcript
@@ -23,13 +24,14 @@ from mindroom.history.summary_fork import SummaryFork, compaction_fork_request, 
 from mindroom.history.summary_message import is_scope_summary
 from mindroom.history.tool_pruning import tier1_min_headroom
 from mindroom.history.types import CompactionOutcome, owner_scope
-from mindroom.hooks import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
+from mindroom.hooks import EVENT_COMPACTION_BEFORE
 from mindroom.llm.errors import ProviderError, WarmCacheUnavailableError
 from mindroom.llm.runs import RunStatus
 from mindroom.logging_config import get_logger
 from mindroom.native_compaction import (
     AFTER_CHECKPOINT_KEY,
     after_checkpoint_items,
+    after_checkpoint_state,
     checkpoint_items,
     native_replay,
     request_replay_basis,
@@ -42,15 +44,12 @@ if TYPE_CHECKING:
     from mindroom.history.compaction import CompactionCommitGuard, CompactionKind
     from mindroom.history.request_size import RequestFrame, RequestSizer
     from mindroom.history.session_context import ScopeSessionContext
-    from mindroom.history.storage import ChunkBasis
     from mindroom.history.summary_call import SummaryUsageRecorder
-    from mindroom.history.types import ResolvedHistoryExecutionPlan
+    from mindroom.history.types import CompactionLifecycleProgress, ResolvedHistoryExecutionPlan
     from mindroom.hooks import TranscriptLine
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.llm.usage import MessageMetrics
-    from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
 
 logger = get_logger(__name__)
@@ -128,7 +127,8 @@ def _native_anchor(
 
 
 type _Complete = Callable[[CompactionOutcome], Awaitable[CompactionOutcome]]
-type NativeReplyAttempt = tuple[int, Callable[[_Complete | None], Awaitable[CompactionOutcome]]]
+type _Progress = Callable[[CompactionLifecycleProgress], Awaitable[None]]
+type NativeReplyAttempt = tuple[int, Callable[[_Progress | None, _Complete | None], Awaitable[CompactionOutcome]]]
 
 
 async def prepare_native_before_reply(
@@ -154,7 +154,7 @@ async def prepare_native_before_reply(
         return None
     fork = SummaryFork(sizer, prefix, plan.replay_window_tokens or 0, plan.reserve_tokens, mid_turn=False)
 
-    async def run(complete: _Complete | None = None) -> CompactionOutcome:
+    async def run(_progress: _Progress | None, complete: _Complete | None) -> CompactionOutcome:
         outcome = await compact_native_scope(
             context,
             plan,
@@ -171,30 +171,7 @@ async def prepare_native_before_reply(
     return prefix_size, run
 
 
-async def _call_native_checkpoint(
-    model: ModelProvider,
-    request: ModelRequest,
-    *,
-    timeout_seconds: float,
-    on_usage: SummaryUsageRecorder,
-    idle: bool,
-) -> tuple[dict[str, Any], MessageMetrics] | None:
-    """Foreground callers report the real error; an opportunistic idle call can simply skip."""
-    try:
-        return await request_native_compaction(
-            model=model,
-            request=request,
-            timeout_seconds=timeout_seconds,
-            on_usage=on_usage,
-        )
-    except (ProviderError, TimeoutError, WarmCacheUnavailableError, CompactionSummaryIncompleteError) as error:
-        if not idle:
-            raise
-        logger.debug("Idle native checkpoint unavailable", error_type=type(error).__name__)
-        return None
-
-
-async def compact_native_scope(
+async def compact_native_scope(  # noqa: C901 - keep the provider call and guarded commit boundaries together
     context: ScopeSessionContext,
     plan: ResolvedHistoryExecutionPlan,
     fork: SummaryFork,
@@ -211,12 +188,10 @@ async def compact_native_scope(
 ) -> CompactionOutcome | None:
     """Compact only the persisted prefix, never an incoming prompt; an idle call must stay pinned and warm."""
     session, storage = context.session, context.storage
+    if session is None or (anchor := _native_anchor(session, fork.request, runs, warm_basis=fork.native_basis)) is None:
+        return None
     native = fork.request.native_compaction
-    if session is None or native is None:
-        return None
-    anchor = _native_anchor(session, fork.request, runs, warm_basis=fork.native_basis)
-    if anchor is None:
-        return None
+    assert native is not None
     answer, covered = anchor
     previous = current_summary_text(session)
     tail = next(run for run in reversed(session.runs) if run.parent_run_id is None)
@@ -231,24 +206,27 @@ async def compact_native_scope(
     if basis is None:
         await run_session_storage_operation(lambda: storage, lambda opened: opened.reload_log(session))
         raise ConversationChangedError
-    request = compaction_fork_request(replace(fork.request, compact_on_demand=True), warm_only=warm_clock is not None)
+    idle = warm_clock is not None
+    request = compaction_fork_request(replace(fork.request, compact_on_demand=True), warm_only=idle)
     sent = request if warm_clock is None else pin_warm_dispatch(fork, request, warm_clock)[0]
     if sent is None:
         return None
     model = fork.sizer.model
     if before_request is not None:
         before_request()
-    result = await _call_native_checkpoint(
-        model,
-        sent,
-        timeout_seconds=plan.compaction_timeout_seconds,
-        on_usage=on_usage if on_usage is not None else scope_usage_recorder(storage, session.session_id),
-        idle=warm_clock is not None,
-    )
-    if result is None:
+    try:
+        item, usage = await request_native_compaction(
+            model=model,
+            request=sent,
+            timeout_seconds=plan.compaction_timeout_seconds,
+            on_usage=on_usage if on_usage is not None else scope_usage_recorder(storage, session.session_id),
+        )
+    except (ProviderError, TimeoutError, WarmCacheUnavailableError, CompactionSummaryIncompleteError) as error:
+        if not idle:
+            raise
+        logger.debug("Idle native checkpoint unavailable", error_type=type(error).__name__)
         return None
-    item, usage = result
-    checkpoint = {"route": native.route, "basis": covered, "items": [item]}
+    checkpoint = after_checkpoint_state(native.route, covered, [item])
     updated = replace(answer, provider_data={**(answer.provider_data or {}), AFTER_CHECKPOINT_KEY: checkpoint})
     after_tokens = await asyncio.to_thread(
         model.request_tokens,
@@ -257,7 +235,7 @@ async def compact_native_scope(
     if max_after_tokens is not None and after_tokens > max_after_tokens:
         return None
     scope = owner_scope(session)
-    kind: CompactionKind = "idle" if warm_clock is not None else "native"
+    kind: CompactionKind = "idle" if idle else "native"
     outcome = CompactionOutcome(
         mode="auto",
         session_id=session.session_id,
@@ -280,52 +258,8 @@ async def compact_native_scope(
             tail,
             native.route,
             reset_scope=model.capabilities.replay_reset_scope,
-            stripped=fork.request.strip_encrypted_replay,
             session_runs=runs,
         )
-    outcome = await commit_native_checkpoint(
-        storage=storage,
-        session=session,
-        basis=basis,
-        tail=tail,
-        runs=runs,
-        checkpoint=checkpoint,
-        outcome=outcome,
-        transcript=transcript,
-        kind=kind,
-        guard_commit=guard_commit,
-        complete=complete,
-    )
-    if kind == "native":
-        logger.info(
-            "Compaction completed",
-            session_id=session.session_id,
-            scope=scope.key,
-            kind=kind,
-            mode="native",
-            before_tokens=before_tokens,
-            after_tokens=after_tokens,
-            cache_read_tokens=usage.tokens.cache_read_tokens,
-        )
-    return outcome
-
-
-async def commit_native_checkpoint(
-    *,
-    storage: ConversationStore,
-    session: ConversationSession,
-    basis: ChunkBasis,
-    tail: AnyRunRecord,
-    runs: Sequence[AnyRunRecord],
-    checkpoint: dict[str, Any],
-    outcome: CompactionOutcome,
-    transcript: Sequence[TranscriptLine],
-    kind: CompactionKind,
-    guard_commit: CompactionCommitGuard | None,
-    complete: _Complete | None = None,
-) -> CompactionOutcome:
-    """Run the usual compaction observers around the guarded single-row commit."""
-    scope = owner_scope(session)
     workspace = await emit_compaction_hook(
         event_name=EVENT_COMPACTION_BEFORE,
         scope=scope,
@@ -356,23 +290,27 @@ async def commit_native_checkpoint(
         except ConversationChangedError:
             await run_session_storage_operation(lambda: storage, lambda opened: opened.reload_log(session))
             raise
-        await emit_compaction_hook(
-            event_name=EVENT_COMPACTION_AFTER,
+        return await report_committed(
+            outcome,
             scope=scope,
             transcript=transcript,
-            session_id=session.session_id,
-            token_count_before=outcome.before_tokens,
-            token_count_after=outcome.after_tokens,
-            compaction_summary=outcome.summary or None,
             kind=kind,
-            mode="auto",
-            summary_model=outcome.summary_model,
-            compacted_at=outcome.compacted_at,
-            compacted_run_count=None,
             workspace_root=workspace,
+            hook_run_count=None,
+            complete=complete,
         )
-        return await complete(outcome) if complete is not None else outcome
 
-    if guard_commit is None:
-        return await run_coroutine_until_complete(commit_and_report())
-    return await commit_and_report()
+    commit = commit_and_report()
+    outcome = await (run_coroutine_until_complete(commit) if guard_commit is None else commit)
+    if not idle:
+        logger.info(
+            "Compaction completed",
+            session_id=session.session_id,
+            scope=scope.key,
+            kind=kind,
+            mode="native",
+            before_tokens=before_tokens,
+            after_tokens=after_tokens,
+            cache_read_tokens=usage.tokens.cache_read_tokens,
+        )
+    return outcome

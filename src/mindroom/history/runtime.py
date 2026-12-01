@@ -87,7 +87,6 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.history.native_checkpoint import NativeReplyAttempt
     from mindroom.history.request_size import RequestFrame, RequestSizer
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.summary_fork import SummaryFork
@@ -354,16 +353,15 @@ async def _size_scope_replay(
         allow_native_compaction=native_route is not None,
     )
     if native_route is not None and sizer.model.capabilities.native_compaction_client_triggered:
-        decision = decide(request_tokens=request_size.tokens)
-        provisional = _SizedScopeReplay(probe_request, native_history, request_size, decision)
+        trigger = execution_plan.trigger_tokens
         # Native gets first use of the original prefix, even if the reply would exceed the limit.
-        if defer_client_compaction or not client_compaction_due(
-            sizer.model,
-            probe_request,
-            request_size.tokens,
-            decision.trigger_tokens,
-        ):
-            return provisional
+        if defer_client_compaction or trigger is None or request_size.tokens <= trigger:
+            return _SizedScopeReplay(
+                probe_request,
+                native_history,
+                request_size,
+                decide(request_tokens=request_size.tokens),
+            )
         decide = partial(decide, allow_native_compaction=False)
     request_size, compaction_decision = await _sized_without_held_updates(
         sizer,
@@ -404,7 +402,7 @@ async def _size_scope_replay(
 
 
 @timed("system_prompt_assembly.history_prepare.scope_history")
-async def prepare_scope_history(
+async def prepare_scope_history(  # noqa: C901 - coordinate native and text compaction before settling the replay
     *,
     sizer: RequestSizer,
     frame: RequestFrame,
@@ -484,7 +482,19 @@ async def prepare_scope_history(
             visible_runs,
             sized.request,
         )
-        await _run_native_lifecycle(scope_context, execution_plan, len(visible_runs), compaction_lifecycle, attempt)
+        if attempt is not None:
+            prefix_tokens, compact = attempt
+            await run_scope_compaction_with_lifecycle(
+                mode="auto",
+                session_id=scope_context.session_id,
+                scope=scope_context.scope,
+                execution_plan=execution_plan,
+                history_budget=execution_plan.trigger_tokens,
+                current_history_tokens=prefix_tokens,
+                runs_before=len(visible_runs),
+                compaction_lifecycle=compaction_lifecycle,
+                compact=compact,
+            )
         visible_runs = scope_visible_runs(session)
         native_history = configure_native(session=session, runs=visible_runs)
         sized = await size_replay(
@@ -834,34 +844,6 @@ async def _send_notice[T](
             scope=scope.key,
         )
         return None
-
-
-async def _run_native_lifecycle(
-    context: ScopeSessionContext,
-    plan: ResolvedHistoryExecutionPlan,
-    runs_before: int,
-    lifecycle: CompactionLifecycle | None,
-    attempt: NativeReplyAttempt | None,
-) -> None:
-    """Report only an eligible native attempt; the caller can still fall back to portable compaction."""
-    if attempt is None:
-        return
-    before_tokens, run = attempt
-
-    async def compact(_progress: _Progress | None, complete: _Complete) -> CompactionOutcome:
-        return await run(complete)
-
-    await run_scope_compaction_with_lifecycle(
-        mode="auto",
-        session_id=context.session_id,
-        scope=context.scope,
-        execution_plan=plan,
-        history_budget=plan.trigger_tokens,
-        current_history_tokens=before_tokens,
-        runs_before=runs_before,
-        compaction_lifecycle=lifecycle,
-        compact=compact,
-    )
 
 
 async def _compact_stored_scope(

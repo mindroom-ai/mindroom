@@ -8,6 +8,7 @@ import hashlib
 import json
 import random
 import threading
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -111,6 +112,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.config.main import Config
+    from mindroom.history.compaction import CompactionCommitGuard
     from mindroom.history.request_size import RequestFrame
     from mindroom.history.runtime import PreparedScopeHistory
     from mindroom.history.types import (
@@ -121,6 +123,7 @@ if TYPE_CHECKING:
     )
     from mindroom.llm.provider import ModelProvider
     from mindroom.llm.runs import RunRecord
+    from mindroom.providers.anthropic.messages import ClaudeProvider
     from mindroom.providers.openai.responses import ResponsesAdapter
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
@@ -1145,6 +1148,86 @@ def _native_scope_fixture(
     return config, ScopeSessionContext(_SCOPE, db, stored, stored.session_id, lambda: db), warm
 
 
+def _direct_claude_scope(
+    tmp_path: Path,
+    wire: Wire,
+    *,
+    threshold: int = 32_000,
+    reported_tokens: int = 22_000,
+    prefix_text: str = _LONG_PREFIX,
+    large_tool_output: bool = False,
+) -> tuple[ClaudeProvider, NativeCompactionReplay, Config, ScopeSessionContext, ModelRequest]:
+    model = route_provider("anthropic", tmp_path, wire)
+    native = native_settings(model, threshold=threshold)
+    assert native is not None
+    config, context, warm = _native_scope_fixture(
+        tmp_path,
+        model,
+        native,
+        reported_tokens=reported_tokens,
+        prefix_text=prefix_text,
+        large_tool_output=large_tool_output,
+    )
+    return model, native, config, context, warm
+
+
+async def _allow_commit(append: Callable[[], Awaitable[bool]]) -> bool:
+    return await append()
+
+
+async def _refuse_commit(_append: Callable[[], Awaitable[bool]]) -> bool:
+    msg = "A skipped compaction must not try to commit"
+    raise AssertionError(msg)
+
+
+async def _idle(
+    model: ModelProvider,
+    config: Config,
+    context: ScopeSessionContext,
+    *,
+    guard: CompactionCommitGuard = _allow_commit,
+    age: float = 10,
+    threshold: int = 8_000,
+) -> CompactionOutcome | None:
+    return await compact_idle_scope(
+        context,
+        _inputs(config),
+        model,
+        config,
+        idle_threshold=threshold,
+        guard_commit=guard,
+        clock=lambda: _WARM_AT + age,
+    )
+
+
+@contextmanager
+def _observe_compaction(
+    config: Config,
+    context: ScopeSessionContext,
+    *,
+    include_before: bool = True,
+) -> Iterator[list[CompactionHookContext]]:
+    events: list[CompactionHookContext] = []
+
+    @hook(EVENT_COMPACTION_BEFORE)
+    async def before(event: CompactionHookContext) -> None:
+        events.append(event)
+
+    @hook(EVENT_COMPACTION_AFTER)
+    async def after(event: CompactionHookContext) -> None:
+        events.append(event)
+
+    registry = HookRegistry.from_plugins([_plugin("native-observers", [before, after] if include_before else [after])])
+    runtime = _hook_runtime_context(
+        config=config,
+        runtime_paths=runtime_paths_for(config),
+        registry=registry,
+        session_id=context.session_id,
+    )
+    with tool_runtime_context(runtime):
+        yield events
+
+
 def _compaction_usage_count(storage: ConversationStore) -> int:
     with storage.transaction(write=False) as connection:
         (entries,) = connection.execute(
@@ -1186,10 +1269,7 @@ async def test_direct_claude_idle_only_attaches_to_an_unchanged_answer(
 ) -> None:
     """Commit updates only the anchor JSON after the guard; a stale call is still billed."""
     wire = Wire(httpx.Response(200, json=claude_message([_SIGNED], stop_reason="compaction")))
-    model = route_provider("anthropic", tmp_path, wire)
-    native = native_settings(model, threshold=32_000)
-    assert native is not None
-    config, context, warm = _native_scope_fixture(tmp_path, model, native)
+    model, native, config, context, warm = _direct_claude_scope(tmp_path, wire)
     db, session = context.storage, context.session
     assert session is not None
     before = [message.to_dict() for run in session.runs for message in run.messages]
@@ -1210,20 +1290,9 @@ async def test_direct_claude_idle_only_attaches_to_an_unchanged_answer(
             compact_runs(db, separate, ["earlier"], "A different summary.")
         return await append()
 
-    async def compact() -> CompactionOutcome | None:
-        return await compact_idle_scope(
-            context,
-            _inputs(config),
-            model,
-            config,
-            idle_threshold=8_000,
-            guard_commit=guard,
-            clock=lambda: _WARM_AT + 10,
-        )
-
     if race == "none":
         with capture_logs() as logs:
-            outcome = await compact()
+            outcome = await _idle(model, config, context, guard=guard)
         _assert_native_idle_completion(outcome, logs)
         stored = db.load_session(session.session_id)
         assert stored is not None
@@ -1245,7 +1314,7 @@ async def test_direct_claude_idle_only_attaches_to_an_unchanged_answer(
         assert not sizing.reported
     else:
         with capture_logs() as logs, pytest.raises(ConversationChangedError):
-            await compact()
+            await _idle(model, config, context, guard=guard)
         assert not any(log["event"] == "Idle compaction completed" for log in logs)
         assert not any(
             after_checkpoint_items(message, native.route) for run in session.runs for message in run.messages
@@ -1259,10 +1328,7 @@ async def test_direct_claude_idle_only_attaches_to_an_unchanged_answer(
 async def test_native_idle_does_not_send_a_warm_prefix_over_the_active_window(tmp_path: Path) -> None:
     """Lowering the active model's window can leave a valid trigger but a prefix too large to send."""
     wire = Wire()
-    model = route_provider("anthropic", tmp_path, wire)
-    native = native_settings(model, threshold=32_000)
-    assert native is not None
-    config, context, warm = _native_scope_fixture(tmp_path, model, native, reported_tokens=70_000)
+    model, _native, config, context, warm = _direct_claude_scope(tmp_path, wire, reported_tokens=70_000)
     config.models["default"].context_window = 40_000
     assert context.session is not None
     prefix = replace(warm, messages=tuple(message for run in context.session.runs for message in run.messages))
@@ -1270,19 +1336,8 @@ async def test_native_idle_does_not_send_a_warm_prefix_over_the_active_window(tm
     assert sizing.cache.is_warm
     assert sizing.tokens > 40_000
 
-    async def commit(append: Callable[[], Awaitable[bool]]) -> bool:
-        return await append()
-
     with capture_logs() as logs:
-        outcome = await compact_idle_scope(
-            context,
-            _inputs(config),
-            model,
-            config,
-            idle_threshold=8_000,
-            guard_commit=commit,
-            clock=lambda: _WARM_AT + 10,
-        )
+        outcome = await _idle(model, config, context)
     assert outcome is None
     (event,) = [log for log in logs if log["event"] == "Idle compaction skipped"]
     assert (event["reason"], event["scope"]) == ("exceeds_context_window", _SCOPE.key)
@@ -1343,36 +1398,8 @@ async def test_responses_idle_compaction_attaches_and_replays_an_encrypted_check
     assert session is not None
     original = session.runs[-1].messages[-1].to_dict()
     updated_at = session.updated_at
-    events: list[CompactionHookContext] = []
-
-    @hook(EVENT_COMPACTION_BEFORE)
-    async def before(event: CompactionHookContext) -> None:
-        events.append(event)
-
-    @hook(EVENT_COMPACTION_AFTER)
-    async def after(event: CompactionHookContext) -> None:
-        events.append(event)
-
-    async def commit(append: Callable[[], Awaitable[bool]]) -> bool:
-        return await append()
-
-    registry = HookRegistry.from_plugins([_plugin("responses-native", [before, after])])
-    runtime = _hook_runtime_context(
-        config=config,
-        runtime_paths=runtime_paths_for(config),
-        registry=registry,
-        session_id=context.session_id,
-    )
-    with tool_runtime_context(runtime):
-        outcome = await compact_idle_scope(
-            context,
-            _inputs(config),
-            model,
-            config,
-            idle_threshold=8_000,
-            guard_commit=commit,
-            clock=lambda: _WARM_AT + 10,
-        )
+    with _observe_compaction(config, context) as events:
+        outcome = await _idle(model, config, context)
     assert outcome is not None
     assert bodies[0]["input"][-1] == {"type": "compaction_trigger"}
     assert "Completed as requested." in str(bodies[0]["input"][:-1])
@@ -1404,10 +1431,7 @@ async def test_native_preflight_keeps_the_entire_prefix_when_the_turn_is_empty(
 ) -> None:
     """Removing an empty turn must leave the final assistant anchor available for compaction."""
     wire = Wire(httpx.Response(200, json=claude_message([_SIGNED], stop_reason="compaction")))
-    model = route_provider("anthropic", tmp_path, wire)
-    native = native_settings(model, threshold=10_000)
-    assert native is not None
-    config, context, warm = _native_scope_fixture(tmp_path, model, native)
+    model, native, config, context, warm = _direct_claude_scope(tmp_path, wire, threshold=10_000)
     assert context.session is not None
     runs = context.session.runs
     request = replace(
@@ -1425,7 +1449,7 @@ async def test_native_preflight_keeps_the_entire_prefix_when_the_turn_is_empty(
         request,
     )
     assert attempt is not None
-    await attempt[1](None)
+    await attempt[1](None, None)
     assert wire.body()["messages"][-1]["role"] == "assistant"
 
 
@@ -1434,42 +1458,15 @@ async def test_native_idle_rejects_an_oversize_checkpoint_before_hooks_or_write(
     """The provider's accepted call is billed even if its signed checkpoint would expand replay."""
     verbose = {**_SIGNED, "content": _LONG_PREFIX * 2}
     wire = Wire(httpx.Response(200, json=claude_message([verbose], stop_reason="compaction")))
-    model = route_provider("anthropic", tmp_path, wire)
-    native = native_settings(model, threshold=32_000)
-    assert native is not None
-    config, context, _warm = _native_scope_fixture(tmp_path, model, native)
-    events: list[CompactionHookContext] = []
+    model, native, config, context, _warm = _direct_claude_scope(tmp_path, wire)
     commits: list[bool] = []
-
-    @hook(EVENT_COMPACTION_BEFORE)
-    async def before(event: CompactionHookContext) -> None:
-        events.append(event)
-
-    @hook(EVENT_COMPACTION_AFTER)
-    async def after(event: CompactionHookContext) -> None:
-        events.append(event)
 
     async def commit(append: Callable[[], Awaitable[bool]]) -> bool:
         commits.append(True)
         return await append()
 
-    registry = HookRegistry.from_plugins([_plugin("native-observers", [before, after])])
-    runtime = _hook_runtime_context(
-        config=config,
-        runtime_paths=runtime_paths_for(config),
-        registry=registry,
-        session_id=context.session_id,
-    )
-    with tool_runtime_context(runtime), capture_logs() as logs:
-        outcome = await compact_idle_scope(
-            context,
-            _inputs(config),
-            model,
-            config,
-            idle_threshold=8_000,
-            guard_commit=commit,
-            clock=lambda: _WARM_AT + 10,
-        )
+    with _observe_compaction(config, context) as events, capture_logs() as logs:
+        outcome = await _idle(model, config, context, guard=commit)
     assert outcome is None
     assert any(log["event"] == "Idle compaction skipped" for log in logs)
     assert not events
@@ -1487,10 +1484,7 @@ async def test_cancelled_foreground_native_write_finishes_checkpoint_hook_and_no
 ) -> None:
     """Once the write is in flight, cancellation drains the commit and its success reports."""
     wire = Wire(httpx.Response(200, json=claude_message([_SIGNED], stop_reason="compaction")))
-    model = route_provider("anthropic", tmp_path, wire)
-    native = native_settings(model, threshold=10_000)
-    assert native is not None
-    config, context, _warm = _native_scope_fixture(tmp_path, model, native)
+    model, native, config, context, _warm = _direct_claude_scope(tmp_path, wire, threshold=10_000)
     lifecycle = RecordingCompactionLifecycle()
     after_events: list[CompactionHookContext] = []
 
@@ -1540,28 +1534,13 @@ async def test_direct_claude_idle_logs_a_skipped_checkpoint(tmp_path: Path, *, e
     """An expired cache sends nothing; an unsigned result is billed but not attached or logged as a commit."""
     unsigned = {**_SIGNED, "signature": ""}
     wire = Wire(httpx.Response(200, json=claude_message([unsigned], stop_reason="compaction")))
-    model = route_provider("anthropic", tmp_path, wire)
-    native = native_settings(model, threshold=32_000)
-    assert native is not None
-    config, context, _warm = _native_scope_fixture(tmp_path, model, native)
+    model, _native, config, context, _warm = _direct_claude_scope(tmp_path, wire)
     policy = model.capabilities.prompt_cache
     assert policy is not None
     age = policy.warm_ttl_seconds + 1 if expired else 10
 
-    async def unexpected_commit(_append: Callable[[], Awaitable[bool]]) -> bool:
-        msg = "A skipped compaction must not try to commit"
-        raise AssertionError(msg)
-
     with capture_logs() as logs:
-        outcome = await compact_idle_scope(
-            context,
-            _inputs(config),
-            model,
-            config,
-            idle_threshold=8_000,
-            guard_commit=unexpected_commit,
-            clock=lambda: _WARM_AT + age,
-        )
+        outcome = await _idle(model, config, context, guard=_refuse_commit, age=age)
     assert outcome is None
     assert not any(log["event"] == "Idle compaction completed" for log in logs)
     (event,) = [log for log in logs if log["event"] == "Idle compaction skipped"]
@@ -1576,33 +1555,21 @@ async def test_direct_claude_idle_logs_a_skipped_checkpoint(tmp_path: Path, *, e
 async def test_foreground_native_compaction_precedes_persisting_tool_pruning(tmp_path: Path) -> None:
     """The over-budget reply gets a native attempt before a prunable tool result can disable its native policy."""
     wire = Wire(httpx.Response(200, json=claude_message([_SIGNED], stop_reason="compaction")))
-    model = route_provider("anthropic", tmp_path, wire)
-    native = native_settings(model, threshold=10_000)
-    assert native is not None
-    config, context, warm = _native_scope_fixture(tmp_path, model, native, large_tool_output=True)
+    model, _native, config, context, warm = _direct_claude_scope(
+        tmp_path,
+        wire,
+        threshold=10_000,
+        large_tool_output=True,
+    )
     assert config.defaults.compaction is not None
     config.defaults.compaction.replay_window_tokens = 18_000
     lifecycle = RecordingCompactionLifecycle()
 
-    observed: list[CompactionHookContext] = []
-
-    @hook(EVENT_COMPACTION_AFTER)
-    async def after(event: CompactionHookContext) -> None:
-        observed.append(event)
-
-    registry = HookRegistry.from_plugins([_plugin("native-observer", [after])])
-    paths = runtime_paths_for(config)
-    runtime = _hook_runtime_context(
-        config=config,
-        runtime_paths=paths,
-        registry=registry,
-        session_id=context.session_id,
-    )
     session = context.session
     assert session is not None
     prefix = replace(warm, messages=tuple(message for run in session.runs for message in run.messages))
     before = request_sizer(model, config, "default").size(prefix).tokens
-    with tool_runtime_context(runtime):
+    with _observe_compaction(config, context, include_before=False) as observed:
         prepared = await _prepare(
             model,
             config,
@@ -1638,13 +1605,10 @@ async def test_foreground_claude_does_not_dispatch_a_tiny_or_oversized_prefix(
 ) -> None:
     """A huge incoming turn cannot by itself justify native compaction; an unfit prefix cannot be sent."""
     wire = Wire(sse_reply([{"type": "text", "text": "Answer the new prompt."}]))
-    model = route_provider("anthropic", tmp_path, wire)
-    native = native_settings(model, threshold=10_000)
-    assert native is not None
-    config, context, _warm = _native_scope_fixture(
+    model, _native, config, context, _warm = _direct_claude_scope(
         tmp_path,
-        model,
-        native,
+        wire,
+        threshold=10_000,
         prefix_text=_LONG_PREFIX if oversized else "Brief prior work.",
         reported_tokens=130_000 if oversized else 80,
     )
@@ -1701,10 +1665,7 @@ async def test_direct_claude_foreground_compacts_the_persisted_prefix_or_falls_b
     """Exceeding the trigger schedules native compaction first, even below the replay limit."""
     returned = _SIGNED if signed else {**_SIGNED, "signature": ""}
     wire = Wire(httpx.Response(200, json=claude_message([returned], stop_reason="compaction")))
-    model = route_provider("anthropic", tmp_path, wire)
-    native = native_settings(model, threshold=10_000)
-    assert native is not None
-    config, context, _warm = _native_scope_fixture(tmp_path, model, native)
+    model, native, config, context, _warm = _direct_claude_scope(tmp_path, wire, threshold=10_000)
     portable = summary_model("Portable fallback.")
     install_model_providers(monkeypatch, {"default": portable})
     lifecycle = RecordingCompactionLifecycle()
@@ -1750,10 +1711,7 @@ async def test_foreground_native_provider_failure_reports_the_error_and_falls_ba
             },
         ),
     )
-    model = route_provider("anthropic", tmp_path, wire)
-    native = native_settings(model, threshold=10_000)
-    assert native is not None
-    config, context, _warm = _native_scope_fixture(tmp_path, model, native)
+    model, _native, config, context, _warm = _direct_claude_scope(tmp_path, wire, threshold=10_000)
     lifecycle = RecordingCompactionLifecycle() if notices else None
     portable = summary_model("Portable fallback.")
     install_model_providers(monkeypatch, {"default": portable})
@@ -1776,10 +1734,7 @@ async def test_ineligible_native_anchor_does_not_start_a_foreground_notice(
 ) -> None:
     """When a newer user message makes the assistant ineligible, only the portable attempt reports a lifecycle."""
     wire = Wire()
-    model = route_provider("anthropic", tmp_path, wire)
-    native = native_settings(model, threshold=10_000)
-    assert native is not None
-    config, context, _warm = _native_scope_fixture(tmp_path, model, native)
+    model, _native, config, context, _warm = _direct_claude_scope(tmp_path, wire, threshold=10_000)
     assert context.session is not None
     trailing_user = _completed_run("last", messages=[Message(role="user", content="Please also check the test.")])
     context.storage.save_run(context.session, trailing_user, record_usage=False)
@@ -1797,7 +1752,7 @@ async def test_successive_native_checkpoint_hooks_see_only_new_work(tmp_path: Pa
     """Both hooks observe only the active replay; the earlier checkpoint's carrier is not the old answer."""
     wire = Wire(httpx.Response(200, json=claude_message([_SIGNED], stop_reason="compaction")))
     model = route_provider("anthropic", tmp_path, wire)
-    config, paths = _make_config(
+    config, _paths = _make_config(
         tmp_path,
         defaults_compaction=CompactionConfig(threshold_tokens=8_000),
         models={"default": ModelConfig(provider="anthropic", id=model.identity.id, context_window=120_000)},
@@ -1805,24 +1760,7 @@ async def test_successive_native_checkpoint_hooks_see_only_new_work(tmp_path: Pa
     db = create_agent_state_storage("test_agent", tmp_path)
     session = _session("session")
     context = ScopeSessionContext(_SCOPE, db, session, session.session_id, lambda: db)
-    observed: list[CompactionHookContext] = []
-
-    @hook(EVENT_COMPACTION_BEFORE)
-    async def before(event: CompactionHookContext) -> None:
-        observed.append(event)
-
-    @hook(EVENT_COMPACTION_AFTER)
-    async def after(event: CompactionHookContext) -> None:
-        observed.append(event)
-
-    registry = HookRegistry.from_plugins([_plugin("native-observers", [before, after])])
-    runtime = _hook_runtime_context(
-        config=config,
-        runtime_paths=paths,
-        registry=registry,
-        session_id=session.session_id,
-    )
-    with tool_runtime_context(runtime):
+    with _observe_compaction(config, context) as observed:
         for label in ("a", "b"):
             run = _completed_run(
                 label,
@@ -1913,19 +1851,8 @@ async def test_openrouter_claude_idle_text_fork_respects_its_native_context(tmp_
         key = warm_frame_key(context.storage.path, _SCOPE, context.session_id)
         remember_fork_frame(key, replace(warm, native_compaction=replace(native, threshold=61_000)))
 
-    async def allow(append: Callable[[], Awaitable[bool]]) -> bool:
-        return await append()
-
     async def attempt() -> CompactionOutcome | None:
-        return await compact_idle_scope(
-            context,
-            _inputs(config),
-            model,
-            config,
-            idle_threshold=8_000 if case != "too-big" else 6_000,
-            guard_commit=allow,
-            clock=lambda: _WARM_AT + 1,
-        )
+        return await _idle(model, config, context, age=1, threshold=8_000 if case != "too-big" else 6_000)
 
     outcome = None
     if case == "unexpected":
@@ -1963,68 +1890,56 @@ async def test_openrouter_claude_idle_text_fork_respects_its_native_context(tmp_
 async def test_native_idle_frame_is_skipped_after_summary_model_hot_reload(tmp_path: Path) -> None:
     """A queued native frame cannot override a newly configured portable summary model."""
     wire = Wire()
-    model = route_provider("anthropic", tmp_path, wire)
-    native = native_settings(model, threshold=32_000)
-    assert native is not None
-    config, context, _warm = _native_scope_fixture(tmp_path, model, native)
+    model, _native, config, context, _warm = _direct_claude_scope(tmp_path, wire)
     assert config.defaults.compaction is not None
     config.defaults.compaction.model = "default"  # Explicit even when the same route would serve.
 
-    async def unexpected_commit(_append: Callable[[], Awaitable[bool]]) -> bool:
-        msg = "The stale warm frame must not commit"
-        raise AssertionError(msg)
-
     with capture_logs() as logs:
-        assert (
-            await compact_idle_scope(
-                context,
-                _inputs(config),
-                model,
-                config,
-                idle_threshold=8_000,
-                guard_commit=unexpected_commit,
-                clock=lambda: _WARM_AT + 10,
-            )
-            is None
-        )
+        assert await _idle(model, config, context, guard=_refuse_commit) is None
     assert any(log.get("fork_skip_reason") == "native_compaction_active" for log in logs)
     assert not wire.requests
 
 
+_JSON_FORMAT = {"type": "json_schema", "schema": {"type": "object"}}
+_THINKING_4K = {"type": "enabled", "budget_tokens": 4_096}
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("changed", ["format", "tool_choice", "thinking", "effort", "retention"])
-async def test_queued_claude_native_compaction_refuses_cache_policy_drift(tmp_path: Path, changed: str) -> None:
-    """The same route is not a warm cache proof after its shaping settings or retention were reloaded."""
-    old, new = {
-        "format": (
-            {
-                "request_params": {
-                    "extra_body": {
-                        "output_config": {
-                            "format": {
-                                "type": "json_schema",
-                                "schema": {"type": "object"},
-                            },
-                        },
-                    },
-                },
-            },
+@pytest.mark.parametrize(
+    ("old", "new", "age"),
+    [
+        pytest.param(
+            {"request_params": {"extra_body": {"output_config": {"format": _JSON_FORMAT}}}},
             {},
+            10,
+            id="format",
         ),
-        "tool_choice": ({"request_params": {"tool_choice": {"type": "any"}}}, {}),
-        "thinking": (
-            {"thinking": {"type": "enabled", "budget_tokens": 4_096}},
+        pytest.param({"request_params": {"tool_choice": {"type": "any"}}}, {}, 10, id="tool-choice"),
+        pytest.param(
+            {"thinking": _THINKING_4K},
             {
-                "thinking": {"type": "enabled", "budget_tokens": 4_096},
-                "request_params": {"extra_body": {"thinking": {"type": "enabled", "budget_tokens": 8_192}}},
+                "thinking": _THINKING_4K,
+                "request_params": {"extra_body": {"thinking": {**_THINKING_4K, "budget_tokens": 8_192}}},
             },
+            10,
+            id="thinking",
         ),
-        "effort": (
+        pytest.param(
             {"request_params": {"output_config": {"effort": "medium"}}},
             {"request_params": {"output_config": {"effort": "high"}}},
+            10,
+            id="effort",
         ),
-        "retention": ({"extended_cache_time": False}, {"extended_cache_time": True}),
-    }[changed]
+        pytest.param({"extended_cache_time": False}, {"extended_cache_time": True}, 3_000, id="retention"),
+    ],
+)
+async def test_queued_claude_native_compaction_refuses_cache_policy_drift(
+    tmp_path: Path,
+    old: dict[str, Any],
+    new: dict[str, Any],
+    age: int,
+) -> None:
+    """The same route is not a warm cache proof after its shaping settings or retention were reloaded."""
     wire = Wire()
     original = route_provider("anthropic", tmp_path, wire, extra_kwargs=old)
     model = route_provider("anthropic", tmp_path, wire, extra_kwargs=new)
@@ -2034,29 +1949,14 @@ async def test_queued_claude_native_compaction_refuses_cache_policy_drift(tmp_pa
     assert context.session is not None
     request = replace(warm, messages=tuple(message for run in context.session.runs for message in run.messages))
     assert request_sizer(original, config, "default").size(request, now=_WARM_AT + 10).cache.is_warm
-    age = 3_000 if changed == "retention" else 10
     sizing = request_sizer(model, config, "default").size(request, now=_WARM_AT + age)
     assert not sizing.cache.is_warm
-    if changed == "retention":
+    if age == 3_000:
         assert cache_routing_digest(original.model_params) is not None
         assert cache_routing_digest(model.model_params) is None
         assert sizing.cache.is_cold
 
-    async def commit(append: Callable[[], Awaitable[bool]]) -> bool:
-        return await append()
-
-    assert (
-        await compact_idle_scope(
-            context,
-            _inputs(config),
-            model,
-            config,
-            idle_threshold=8_000,
-            guard_commit=commit,
-            clock=lambda: _WARM_AT + age,
-        )
-        is None
-    )
+    assert await _idle(model, config, context, age=age) is None
     assert not wire.requests
 
 
@@ -2111,17 +2011,6 @@ async def test_idle_responses_native_does_not_dispatch_after_cache_routing_reloa
     dispatch = Mock(side_effect=AssertionError("reloaded Responses cache routing must not dispatch"))
     monkeypatch.setattr(type(reloaded), "stream", dispatch)
 
-    async def commit(append: Callable[[], Awaitable[bool]]) -> bool:
-        return await append()
-
-    outcome = await compact_idle_scope(
-        context,
-        _inputs(config),
-        reloaded,
-        config,
-        idle_threshold=8_000,
-        guard_commit=commit,
-        clock=lambda: _WARM_AT + 10,
-    )
+    outcome = await _idle(reloaded, config, context)
     assert outcome is None
     dispatch.assert_not_called()

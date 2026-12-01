@@ -27,6 +27,11 @@ logger = get_logger(__name__)
 AFTER_CHECKPOINT_KEY = "mindroom_native_after_checkpoint"
 
 
+def after_checkpoint_state(route: str, basis: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Record the checkpoint that consumed an answer separately from the one that produced it."""
+    return {"route": route, "basis": basis, "items": items}
+
+
 def native_compaction_route(
     *,
     provider: str,

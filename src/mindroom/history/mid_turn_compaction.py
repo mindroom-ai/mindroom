@@ -278,20 +278,21 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
     # Sizing can tokenize the whole request, so it stays off the event loop that serves every room.
     request_size = await asyncio.to_thread(policy.sizer.size, live_request)
     trigger = _mid_turn_trigger(policy, live_request)
-    if not requested and (trigger is None or request_size.tokens <= trigger):
-        return
-    if (
-        not requested
-        and scope_fold is not None
-        and await _prune_before_fold(
-            policy,
-            state,
-            scope_fold,
-            live_request,
-            request_size,
-            trigger=trigger,
-            allowed=compaction.allow_tool_output_pruning,
-            pruned_tool_output_version=compaction.pruned_tool_output_version,
+    if not requested and (
+        trigger is None
+        or request_size.tokens <= trigger
+        or (
+            scope_fold is not None
+            and await _prune_before_fold(
+                policy,
+                state,
+                scope_fold,
+                live_request,
+                request_size,
+                trigger=trigger,
+                allowed=compaction.allow_tool_output_pruning,
+                pruned_tool_output_version=compaction.pruned_tool_output_version,
+            )
         )
     ):
         return
@@ -343,15 +344,16 @@ async def _prune_before_fold(
     live_request: ModelRequest,
     before: RequestSize,
     *,
-    trigger: int | None,
+    trigger: int,
     allowed: bool,
     pruned_tool_output_version: int,
 ) -> bool:
     store, session = scope_fold
-    if (
-        trigger is None
-        or has_in_turn_fallback(state.messages)
-        or not can_prune_tool_outputs(policy.sizer.model, live_request, session.runs, allowed=allowed)
+    if has_in_turn_fallback(state.messages) or not can_prune_tool_outputs(
+        policy.sizer.model,
+        live_request,
+        session.runs,
+        allowed=allowed,
     ):
         return False
     pruned = read_scope_state(session).pruned_tool_output_map()

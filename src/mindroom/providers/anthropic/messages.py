@@ -17,7 +17,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast
 
 import anthropic
-from anthropic import NOT_GIVEN, AsyncAnthropic, AsyncAnthropicVertex, NotGiven
+from anthropic import NOT_GIVEN, AsyncAnthropic, AsyncAnthropicVertex
 from anthropic.lib.streaming import (
     ParsedBetaContentBlockStopEvent,
     ParsedBetaMessageStopEvent,
@@ -63,10 +63,9 @@ from mindroom.providers.anthropic.native_compaction import (
     ON_DEMAND_COMPACTION_BETA,
     authored_native_compaction_supported,
     compaction_context_management,
-    native_compaction_supported,
+    managed_native_compaction_protocol,
     native_replay_messages_for_route,
     on_demand_compaction,
-    on_demand_native_compaction_supported,
     record_native_checkpoint_on,
     uses_compaction_edit,
 )
@@ -315,7 +314,7 @@ class ClaudeProvider:
                 # timeout also bypasses the SDK's high-max_tokens check for non-streaming requests.
                 assert isinstance(client, AsyncAnthropic)
                 timeout = client.timeout
-                kwargs.setdefault("timeout", 600.0 if timeout is None or isinstance(timeout, NotGiven) else timeout)
+                kwargs.setdefault("timeout", 600.0 if timeout is None else timeout)
                 response = await client.beta.messages.create(**kwargs)
                 for ending in self._finished_turn(response, request, body, timer):
                     yield ending
@@ -980,28 +979,18 @@ def _claude_capabilities(
 ) -> Capabilities:
     """Return what one Claude route offers for this model."""
     model_id = model_config.id
-    sent_model = _sent_model_id(model_id, settings)
-    on_demand = on_demand_native_compaction_supported(
+    protocol = managed_native_compaction_protocol(
         route=route,
-        model_id=sent_model,
+        model_id=_sent_model_id(model_id, settings),
         settings=settings,
         endpoint=endpoint,
     )
-    managed = (
-        on_demand
-        if route == "anthropic" and endpoint == ANTHROPIC_BASE_URL_DEFAULT
-        else native_compaction_supported(
-            route=route,
-            model_id=sent_model,
-            settings=settings,
-            endpoint=endpoint,
-        )
-    )
+    on_demand = protocol == ON_DEMAND_COMPACTION_BETA
     return Capabilities(
         structured_output=_structured_output(route, model_id, settings),
         omitted_media=frozenset({"audio", "video"}),
         native_tool_search=native_tool_search_supported(route, model_id),
-        native_compaction=managed,
+        native_compaction=protocol is not None,
         native_compaction_on_demand=on_demand,
         native_compaction_client_triggered=on_demand,
         # Only a model that keeps API version 2023-06-01 sends sampling controls (``_SAMPLING_CONTROL_NAMES``).

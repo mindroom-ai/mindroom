@@ -64,11 +64,10 @@ def native_compaction_after_turn_hook(
             )
             runs = session_runs if isinstance(session_runs, Sequence) else session_runs()
             transcript = native_transcript(
-                sent_request,
+                effective_request,
                 state.record,
                 checkpoint.route,
                 reset_scope=reset_scope,
-                stripped=stripped,
                 session_runs=runs,
             )
             await emit_compaction_hook(
@@ -131,11 +130,15 @@ def native_transcript(
     route: str,
     *,
     reset_scope: str | None = None,
-    stripped: bool = False,
     session_runs: Sequence[AnyRunRecord] = (),
 ) -> tuple[TranscriptLine, ...]:
     """Project the pre-compaction messages covered by this native checkpoint into compaction transcript lines."""
-    replay = native_replay(sent_request.messages, route, reset_scope=reset_scope, stripped=stripped)
+    replay = native_replay(
+        sent_request.messages,
+        route,
+        reset_scope=reset_scope,
+        stripped=sent_request.strip_encrypted_replay,
+    )
     replayed = replay.messages
     if 0 <= replay.boundary < len(sent_request.messages):
         anchor = sent_request.messages[replay.boundary]
