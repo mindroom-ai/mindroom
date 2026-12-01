@@ -929,7 +929,6 @@ class TurnDispatcher:
                     message=turn.event.body if turn.media_events else None,
                     requester_user_id=prepared.dispatch.requester_user_id,
                     extra_content=extra_content,
-                    unjoined_mentioned_agents=prepared.dispatch.context.unjoined_mentioned_agents,
                     media_events=list(turn.media_events) or None,
                     handled_turn=None
                     if ids in ((), (turn.event.event_id,), (route_event.event_id,))

@@ -142,6 +142,7 @@ MindRoom reads a message's mentions from `m.mentions.user_ids`, or when that is 
 A hook or tool send with [`mentions`](https://docs.mindroom.chat/hooks/#sending-messages) mentions only the users listed there, and one with `wake_mentioned=False` mentions none of the agents it names.
 Mentioning someone who has not joined the room, even if invited, does not suppress normal replies or start a conversation in `mentions` mode.
 An agent you can address outside the room may still count toward an explicit [ad hoc team request](https://docs.mindroom.chat/configuration/teams/#ad-hoc-teams); a command explicitly addressed to an absent agent is not run by another agent.
+If another agent answers, it receives a note when the message mentions an absent agent or team you can use.
 
 A thread MindRoom cannot read in full, because it holds more than 2,000 messages or 16 MiB of stored content or because reading it failed, is not continued from an untagged message when the room has more than one possible responder, unless an agent is still answering there; mention the agent or team to continue it.
 In a `mentions` room such a thread needs a mention even when the room has one possible responder.

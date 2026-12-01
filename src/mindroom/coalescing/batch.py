@@ -318,7 +318,10 @@ def _render_coalesced_prompt(
     )
 
 
-def _batch_payload_metadata(pending_events: list[PendingEvent]) -> DispatchPayloadMetadata:
+def _batch_payload_metadata(
+    pending_events: list[PendingEvent],
+    source_event_prompts: Mapping[str, str],
+) -> DispatchPayloadMetadata:
     """Aggregate canonical per-event payload metadata for one prepared turn.
 
     Mentions come only from events that do not ask receivers to ignore them, so a
@@ -328,11 +331,14 @@ def _batch_payload_metadata(pending_events: list[PendingEvent]) -> DispatchPaylo
         payload_metadata_from_source(
             pending_event.event.source,
             trust_internal_metadata=pending_event.event.payload_trusted or pending_event.facts.sender_is_managed,
+            media_caption=(
+                source_event_prompts[pending_event.event.event_id]
+                if pending_event.event.raw_event is not None
+                else None
+            ),
         )
         for pending_event in pending_events
     ]
-    mention_metadata = [metadata for metadata in event_metadata if metadata.skip_mentions is not True]
-    inspected_content = any(metadata.mentioned_user_ids is not None for metadata in event_metadata)
     return DispatchPayloadMetadata(
         attachment_ids=tuple(
             merge_attachment_ids(*(list(metadata.attachment_ids or ()) for metadata in event_metadata)),
@@ -343,21 +349,7 @@ def _batch_payload_metadata(pending_events: list[PendingEvent]) -> DispatchPaylo
         ),
         raw_audio_fallback=any(metadata.raw_audio_fallback is True for metadata in event_metadata),
         voice_transcript=any(metadata.voice_transcript is True for metadata in event_metadata),
-        mentioned_user_ids=(
-            tuple(
-                dict.fromkeys(
-                    user_id for metadata in mention_metadata for user_id in metadata.mentioned_user_ids or ()
-                ),
-            )
-            if inspected_content
-            else None
-        ),
-        formatted_bodies=(
-            tuple(body for metadata in mention_metadata for body in metadata.formatted_bodies or ())
-            if inspected_content
-            else None
-        ),
-        skip_mentions=not mention_metadata if inspected_content else None,
+        mention_sources=tuple(content for metadata in event_metadata for content in metadata.mention_sources or ()),
     )
 
 
@@ -540,7 +532,7 @@ def build_prepared_turn(
         coalescing_key=key,
         active_follow_up=active_follow_up,
         stopped_reply=any(event.notice.stopped_reply for event in ordered_pending_events if event.notice is not None),
-        payload=_batch_payload_metadata(ordered_pending_events),
+        payload=_batch_payload_metadata(ordered_pending_events, source_event_prompts),
         current_prompt_is_structured=prompt_rendering.is_structured,
         media_events=tuple(
             pending_event.event.raw_event

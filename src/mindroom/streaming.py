@@ -41,6 +41,7 @@ from mindroom.matrix.client_delivery import build_edit_event_content, edit_messa
 from mindroom.matrix.large_messages import should_send_oversized_nonterminal_streaming_edit
 from mindroom.matrix.mentions import format_message_with_mentions, visible_markdown
 from mindroom.matrix.message_builder import markdown_to_html
+from mindroom.matrix.room_membership import joined_mention_entity_names
 from mindroom.orchestration.runtime import (
     SYNC_RESTART_CANCEL_MSG,
     USER_STOP_CANCEL_MSG,
@@ -360,6 +361,7 @@ def _copy_changed_tool_trace(
 @dataclass(frozen=True, slots=True)
 class _LiveStateKey:
     event_id: str
+    allowed_entity_names: frozenset[str] | None
     accumulated_text: str
     reasoning_text: str
     segment_count: int
@@ -429,6 +431,7 @@ class _StreamingDeliverySnapshot:
     interactive_creator_agent: str | None
     interactive_source_event_id: str | None
     markdown_renderer: Callable[[str], str]
+    allowed_entity_names: frozenset[str] | None
     chars_since_last_update: int
     untransformed_text: str | None = None
     suppress_push: bool = False
@@ -516,6 +519,7 @@ def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _Pr
         tool_trace=tool_trace if snapshot.show_tool_calls else None,
         extra_content=extra_content,
         markdown_renderer=snapshot.markdown_renderer,
+        allowed_entity_names=snapshot.allowed_entity_names,
     )
     if in_progress:
         # Matrix suppresses m.notice before evaluating mention rules. Streaming
@@ -901,6 +905,7 @@ class StreamingResponse:
         assert self.event_id is not None
         key = _LiveStateKey(
             event_id=self.event_id,
+            allowed_entity_names=self._joined_mention_names(),
             accumulated_text=self.accumulated_text,
             reasoning_text=self.reasoning_text,
             segment_count=len(self._reasoning_segments),
@@ -917,14 +922,23 @@ class StreamingResponse:
         cached = self._live_state_cache
         if cached is not None and cached[0] == key:
             return self.event_id, cached[1]
-        if cached is not None and cached[0].accumulated_text == key.accumulated_text:
+        if (
+            cached is not None
+            and cached[0].accumulated_text == key.accumulated_text
+            and cached[0].allowed_entity_names == key.allowed_entity_names
+        ):
             md = cached[1].md
         else:
             display_text, _ = _visible_text(self.accumulated_text, in_progress=True)
             md = (
                 ""
                 if display_text == _PROGRESS_PLACEHOLDER
-                else visible_markdown(self.config, self.runtime_paths, display_text)
+                else visible_markdown(
+                    self.config,
+                    self.runtime_paths,
+                    display_text,
+                    allowed_entity_names=key.allowed_entity_names,
+                )
             )
         docs = LiveDocs(
             md=md,
@@ -1166,7 +1180,11 @@ class StreamingResponse:
                 canonical_final_body_candidate=canonical_final_body_candidate,
             )
         try:
-            final_delivery = await self._prepare_delivery_async(is_final=True, allow_empty_progress=has_placeholder)
+            final_delivery = await self._prepare_delivery_async(
+                client=client,
+                is_final=True,
+                allow_empty_progress=has_placeholder,
+            )
             # A stream with text, or a placeholder it may end with nothing, always has a final payload.
             assert final_delivery is not None
             send_succeeded = await self._send_prepared_delivery(
@@ -1218,6 +1236,7 @@ class StreamingResponse:
     ) -> bool:
         """Send one progress update: the stream's first message, or an edit of it; ``finalize`` sends the terminal one."""
         prepared_delivery = await self._prepare_delivery_async(
+            client=client,
             is_final=False,
             allow_empty_progress=allow_empty_progress,
         )
@@ -1368,9 +1387,15 @@ class StreamingResponse:
             edit_content=edit_content,
         )
 
+    def _joined_mention_names(self, client: nio.AsyncClient | None = None) -> frozenset[str] | None:
+        if client is None and self.live is not None:
+            client = self.live.client
+        return joined_mention_entity_names(client, self.room_id, self.config, self.runtime_paths)
+
     def _delivery_snapshot(
         self,
         *,
+        client: nio.AsyncClient | None = None,
         is_final: bool,
         allow_empty_progress: bool,
     ) -> _StreamingDeliverySnapshot | None:
@@ -1398,6 +1423,7 @@ class StreamingResponse:
             interactive_creator_agent=self.interactive_creator_agent,
             interactive_source_event_id=self.interactive_source_event_id,
             markdown_renderer=self._render_markdown,
+            allowed_entity_names=self._joined_mention_names(client),
             chars_since_last_update=self.chars_since_last_update,
             tool_trace_version=self._tool_trace_version,
             ai_run_version=ai_run_version,
@@ -1521,11 +1547,13 @@ class StreamingResponse:
     async def _prepare_delivery_async(
         self,
         *,
+        client: nio.AsyncClient | None = None,
         is_final: bool,
         allow_empty_progress: bool,
     ) -> _PreparedStreamingDelivery | None:
         """Prepare one outbound payload without blocking the event loop on formatting."""
         snapshot = self._delivery_snapshot(
+            client=client,
             is_final=is_final,
             allow_empty_progress=allow_empty_progress,
         )
@@ -2219,6 +2247,7 @@ async def _drive_stream_delivery(  # noqa: C901, PLR0912
                 streaming.chars_since_last_update > 0 and streaming.accumulated_text.strip()
             ):
                 prepared_phase_boundary_flush = await streaming._prepare_delivery_async(
+                    client=client,
                     is_final=False,
                     allow_empty_progress=False,
                 )

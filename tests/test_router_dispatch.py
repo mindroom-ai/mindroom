@@ -187,7 +187,6 @@ class TestAgentBot(AgentBotTestBase):
             message="[Attached image]",
             requester_user_id="@user:localhost",
             extra_content={"com.mindroom.original_sender": "@user:localhost"},
-            unjoined_mentioned_agents=[],
             media_events=[event],
             handled_turn=None,
             prompt_is_structured=False,
@@ -711,16 +710,15 @@ class TestAgentBot(AgentBotTestBase):
         _wrap_extracted_collaborators(bot)
         bot.client = AsyncMock()
 
-        room = MagicMock(spec=nio.MatrixRoom)
-        room.room_id = "!test:localhost"
+        room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
+        for user_id in (
+            bot.matrix_id.full_id,
+            "@mindroom_calculator:localhost",
+            "@mindroom_general:localhost",
+            "@user:localhost",
+        ):
+            room.add_member(user_id, None, None)
         room.members_synced = True
-        room.canonical_alias = None
-        room.users = {
-            "@mindroom_router:localhost": MagicMock(),
-            "@mindroom_calculator:localhost": MagicMock(),
-            "@mindroom_general:localhost": MagicMock(),
-            "@user:localhost": MagicMock(),
-        }
 
         text_event = self._make_handler_event("message", sender="@user:localhost", event_id="$route_text")
         text_event.body = "help me"
@@ -767,16 +765,15 @@ class TestAgentBot(AgentBotTestBase):
         _wrap_extracted_collaborators(bot)
         bot.client = AsyncMock()
 
-        room = MagicMock(spec=nio.MatrixRoom)
-        room.room_id = "!test:localhost"
+        room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
+        for user_id in (
+            bot.matrix_id.full_id,
+            "@mindroom_calculator:localhost",
+            "@mindroom_general:localhost",
+            "@user:localhost",
+        ):
+            room.add_member(user_id, None, None)
         room.members_synced = True
-        room.canonical_alias = None
-        room.users = {
-            "@mindroom_router:localhost": MagicMock(),
-            "@mindroom_calculator:localhost": MagicMock(),
-            "@mindroom_general:localhost": MagicMock(),
-            "@user:localhost": MagicMock(),
-        }
         event = self._make_handler_event(
             "message",
             sender="@mindroom_router:localhost",

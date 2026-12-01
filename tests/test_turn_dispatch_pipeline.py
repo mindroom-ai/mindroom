@@ -108,7 +108,6 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Iterator, Sequence
     from pathlib import Path
 
-    from mindroom.matrix.identity import MatrixID
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation, _Conversation
 
@@ -952,7 +951,6 @@ class TestAgentBot(AgentBotTestBase):
             *,
             requester_user_id: str,
             extra_content: dict[str, Any] | None = None,
-            unjoined_mentioned_agents: Sequence[MatrixID] = (),
             media_events: list[object] | None = None,
             handled_turn: TurnRecord | None = None,
             prompt_is_structured: bool = False,  # noqa: ARG001
@@ -962,7 +960,6 @@ class TestAgentBot(AgentBotTestBase):
             assert mid_turn_mode is MidTurnMode.AUTO
             assert requester_user_id == "@user:localhost"
             assert extra_content is None
-            assert not unjoined_mentioned_agents
             assert media_events is None
             assert handled_turn is not None
             assert handled_turn.source_event_prompts == {"$voice": "voice prompt", "$text": "hello"}

@@ -522,6 +522,43 @@ async def test_coalesced_edit_rebuilds_combined_prompt(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sibling_in_history", [True, False])
+async def test_coalesced_edit_keeps_an_unedited_siblings_absent_mention(
+    tmp_path: Path,
+    *,
+    sibling_in_history: bool,
+) -> None:
+    """Regenerating after an untagged sibling changes keeps context from the rest of the living batch."""
+    first, last = "$first", "$last"
+    sibling_body = "@research compare the figures"
+    record = _turn_record(
+        source_event_ids=(first, last),
+        source_event_prompts={first: sibling_body, last: "Use June"},
+        source_event_metadata=_source_metadata(first, last),
+    )
+    harness = _harness(tmp_path, turn_record=record)
+    harness.config.agents["research"] = AgentConfig(display_name="Research")
+    research = entity_ids(harness.config, harness.runtime_paths)["research"]
+    harness.room.members_synced = True
+    if sibling_in_history:
+        harness.context.thread_history = (
+            make_visible_message(
+                event_id=first,
+                body="Compare the figures",
+                content={"m.mentions": {"user_ids": [research.full_id]}},
+            ),
+        )
+    event, info = _edit_event(original_event_id=last, new_body="Use July instead")
+
+    await _handle_edit(harness, event, info)
+
+    call = harness.generate_response.await_args
+    assert call is not None
+    [note] = call.args[0].transient_enrichment_items
+    assert note.text == "Research was mentioned but is not in this room and cannot see this message."
+
+
+@pytest.mark.asyncio
 async def test_coalesced_sibling_edit_excludes_redacted_source_prompt(tmp_path: Path) -> None:
     """Editing a sibling rebuilds without the deleted member's text, and the lock rechecks only what it ran with."""
     first_event_id = "$m1:example.org"

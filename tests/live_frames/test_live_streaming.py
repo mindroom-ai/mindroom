@@ -41,7 +41,7 @@ from tests.conftest import bind_runtime_paths, make_matrix_client_mock, runtime_
 from tests.streaming_helpers import FakeReplyRecords
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
     from pathlib import Path
 
     import nio
@@ -1233,9 +1233,15 @@ async def test_ticks_of_an_unchanged_reply_render_its_markdown_once(
     rendered: list[str] = []
     render = streaming_module.visible_markdown
 
-    def counting(config: Config, runtime_paths: object, text: str) -> str:
+    def counting(
+        config: Config,
+        runtime_paths: object,
+        text: str,
+        *,
+        allowed_entity_names: Collection[str] | None = None,
+    ) -> str:
         rendered.append(text)
-        return render(config, runtime_paths, text)
+        return render(config, runtime_paths, text, allowed_entity_names=allowed_entity_names)
 
     monkeypatch.setattr(streaming_module, "visible_markdown", counting)
     records, edits = _records(), _Edits()

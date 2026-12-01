@@ -100,6 +100,7 @@ from tests.conftest import (
     test_runtime_paths,
     unwrap_extracted_collaborator,
 )
+from tests.identity_helpers import persist_entity_accounts
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.streaming_helpers import FakeReplyRecords, reply_hooks
 
@@ -423,6 +424,8 @@ class TestStreamingBehavior:
         # Set up helper bot (the one that will stream)
         config = self.config
         config.defaults.enable_streaming = streaming
+        config.agents["hidden"] = AgentConfig(display_name="Hidden Personal Agent")
+        persist_entity_accounts(config, runtime_paths_for(config))
 
         helper_bot = make_test_agent_bot(
             mock_helper_agent,
@@ -461,14 +464,18 @@ class TestStreamingBehavior:
         def answer(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> AsyncIterator[object]:
             answered.append(ctx.entity_label)
             if ctx.entity_label == "helper":
-                return _aiter("Let me help with that calculation. ", "@mindroom_calculator:localhost what's 2+2?")
+                return _aiter("I don't know @hidden. ", "@calculator what's 2+2?")
             return _aiter("4")
 
         mock_stream_agent_response.side_effect = answer
 
         # Set up room
-        mock_room = MagicMock()
-        mock_room.room_id = "!test:localhost"
+        mock_room = nio.MatrixRoom("!test:localhost", helper_bot.matrix_id.full_id)
+        for user_id in ("@user:localhost", helper_bot.matrix_id.full_id, calc_bot.matrix_id.full_id):
+            mock_room.add_member(user_id, None, None)
+        mock_room.members_synced = True
+        helper_bot.client.rooms[mock_room.room_id] = mock_room
+        calc_bot.client.rooms[mock_room.room_id] = mock_room
 
         # User asks helper for help
         user_event = MagicMock()
@@ -498,6 +505,16 @@ class TestStreamingBehavior:
         assert len(streaming_edit_contents) == int(streaming)
         assert final_edit_content[STREAM_STATUS_KEY] == STREAM_STATUS_COMPLETED
         assert answered == ["helper"]
+        for content in (*streaming_edit_contents, final_edit_content):
+            visible = content["m.new_content"]
+            assert "@hidden" in visible["body"]
+            assert "Hidden Personal Agent" not in visible["formatted_body"]
+            assert "@mindroom_hidden:localhost" not in visible["formatted_body"]
+            assert "@mindroom_hidden:localhost" not in visible.get("m.mentions", {}).get("user_ids", [])
+        assert final_edit_content["m.new_content"]["m.mentions"]["user_ids"] == [calc_bot.matrix_id.full_id]
+        assert (
+            f"https://matrix.to/#/{calc_bot.matrix_id.full_id}" in final_edit_content["m.new_content"]["formatted_body"]
+        )
 
         def helper_event(event_id: str, content: dict[str, object]) -> nio.RoomMessageText:
             return nio.RoomMessageText.from_dict(
@@ -511,9 +528,6 @@ class TestStreamingBehavior:
                 },
             )
 
-        # The user the helper answered is still in the room.
-        mock_room.users = {"@user:localhost": MagicMock()}
-        mock_room.invited_users = {}
         for event in (
             helper_event("$helper_response_123", placeholder_content),
             *(helper_event("$helper_streaming_edit", content) for content in streaming_edit_contents),
@@ -564,8 +578,10 @@ class TestStreamingBehavior:
         mock_stream_agent_response.side_effect = _answer_stream("4")
 
         # Set up room
-        mock_room = MagicMock()
-        mock_room.room_id = "!test:localhost"
+        mock_room = nio.MatrixRoom("!test:localhost", calc_bot.matrix_id.full_id)
+        mock_room.add_member(calc_bot.matrix_id.full_id, None, None)
+        mock_room.add_member("@mindroom_helper:localhost", None, None)
+        mock_room.members_synced = True
 
         # Helper sends initial complete message mentioning calculator
         initial_event = MagicMock()

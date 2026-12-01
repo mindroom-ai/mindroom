@@ -30,7 +30,6 @@ from mindroom.constants import (
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
-    ROUTE_ABSENT_MENTIONS_KEY,
     ROUTE_EVENT_TYPE,
     ROUTE_HAS_MEDIA_KEY,
     ROUTE_PROMPT_FILE_KEY,
@@ -594,12 +593,6 @@ def _route_as_message(event: nio.UnknownEvent) -> nio.RoomMessageFormatted:
     ):
         msg = "Route team members must be distinct Matrix user IDs and include its responder"
         raise TypeError(msg)
-    absent_mentions = route.get("absent_mentions", [])
-    if not isinstance(absent_mentions, list) or not all(
-        isinstance(user_id, str) and try_parse_historical_matrix_user_id(user_id) for user_id in absent_mentions
-    ):
-        msg = "Route absent mentions must be a list of Matrix user IDs"
-        raise TypeError(msg)
     voice_transcripts = content.get(ROUTE_VOICE_TRANSCRIPTS_KEY, {})
     if not isinstance(voice_transcripts, dict) or not all(
         isinstance(event_id, str) and isinstance(transcript, str) for event_id, transcript in voice_transcripts.items()
@@ -627,8 +620,6 @@ def _route_as_message(event: nio.UnknownEvent) -> nio.RoomMessageFormatted:
         message.source[ROUTE_HAS_MEDIA_KEY] = has_media
     if "entities" in route:
         message.source[ROUTE_TEAM_OWNER_KEY] = entity
-    if absent_mentions:
-        message.source[ROUTE_ABSENT_MENTIONS_KEY] = absent_mentions
     return message
 
 

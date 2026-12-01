@@ -87,6 +87,16 @@ def mock_agent_user() -> AgentMatrixUser:
     )
 
 
+@pytest.fixture
+def room() -> nio.MatrixRoom:
+    """Both configured agents and the writer are joined to the test room."""
+    room = nio.MatrixRoom("!test:localhost", "@mindroom_calculator:localhost")
+    for user_id in ("@mindroom_calculator:localhost", "@mindroom_helper:localhost", "@user:localhost"):
+        room.add_member(user_id, None, None)
+    room.members_synced = True
+    return room
+
+
 class TestStreamingEdits:
     """Test that streaming edits don't trigger duplicate responses."""
 
@@ -112,6 +122,7 @@ class TestStreamingEdits:
         mock_stream_agent_response: MagicMock,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
+        room: nio.MatrixRoom,
     ) -> None:
         """Test that agents regenerate their response when users edit messages."""
         # Set up bot
@@ -124,10 +135,6 @@ class TestStreamingEdits:
 
         # Mock the turn's answer
         mock_stream_agent_response.side_effect = _answer_stream("I can help with that!")
-
-        # Set up room
-        mock_room = MagicMock()
-        mock_room.room_id = "!test:localhost"
 
         # Initial message mentioning the agent
         initial_event = MagicMock()
@@ -142,7 +149,7 @@ class TestStreamingEdits:
         }
 
         # Process initial message - bot should respond
-        await bot._on_message(mock_room, initial_event)
+        await bot._on_message(room, initial_event)
         await drain_coalescing(bot)
         assert bot.client.room_send.call_count == 2  # thinking + final
         assert mock_stream_agent_response.call_count == 1
@@ -175,7 +182,7 @@ class TestStreamingEdits:
         # Process edit - bot SHOULD regenerate its response.
         mock_generate_response = AsyncMock(return_value="$response123")
         install_edit_regeneration_mock(bot, mock_generate_response)
-        await bot._on_message(mock_room, edit_event1)
+        await bot._on_message(room, edit_event1)
         await drain_coalescing(bot)
         assert mock_generate_response.await_count == 1
 
@@ -203,7 +210,7 @@ class TestStreamingEdits:
         # Process second edit - bot should regenerate again.
         mock_generate_response = AsyncMock(return_value="$response123")
         install_edit_regeneration_mock(bot, mock_generate_response)
-        await bot._on_message(mock_room, edit_event2)
+        await bot._on_message(room, edit_event2)
         await drain_coalescing(bot)
         assert mock_generate_response.await_count == 1
 
@@ -214,6 +221,7 @@ class TestStreamingEdits:
         mock_stream_agent_response: MagicMock,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
+        room: nio.MatrixRoom,
     ) -> None:
         """Test that agents still respond to new messages after seeing edits."""
         # Set up bot
@@ -226,10 +234,6 @@ class TestStreamingEdits:
 
         # Mock the turn's answer
         mock_stream_agent_response.side_effect = _answer_stream("Here's the answer!")
-
-        # Set up room
-        mock_room = MagicMock()
-        mock_room.room_id = "!test:localhost"
 
         # Mark that we already responded to some original message
         await bot._turn_store.record_turn(TurnRecord.create(["$original123"]), room_id="!test:localhost")
@@ -247,7 +251,7 @@ class TestStreamingEdits:
         }
 
         # Process new message - bot SHOULD respond
-        await bot._on_message(mock_room, new_event)
+        await bot._on_message(room, new_event)
         await drain_coalescing(bot)
         assert bot.client.room_send.call_count == 2  # thinking + final
         assert mock_stream_agent_response.call_count == 1
@@ -259,6 +263,7 @@ class TestStreamingEdits:
         mock_stream_agent_response: MagicMock,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
+        room: nio.MatrixRoom,
     ) -> None:
         """Test that agents ignore ALL edits from other agents, even first-time mentions."""
         # Set up bot
@@ -272,10 +277,6 @@ class TestStreamingEdits:
         # Mock the turn's answer
         mock_stream_agent_response.side_effect = _answer_stream("I can help with that!")
 
-        # Set up room
-        mock_room = MagicMock()
-        mock_room.room_id = "!test:localhost"
-
         # Initial message from another agent WITHOUT mentioning calculator
         initial_event = MagicMock()
         initial_event.sender = "@mindroom_helper:localhost"  # Another agent
@@ -288,7 +289,7 @@ class TestStreamingEdits:
         }
 
         # Process initial message - calculator should NOT respond (not mentioned)
-        await bot._on_message(mock_room, initial_event)
+        await bot._on_message(room, initial_event)
         await drain_coalescing(bot)
         assert bot.client.room_send.call_count == 0
         assert mock_stream_agent_response.call_count == 0
@@ -314,7 +315,7 @@ class TestStreamingEdits:
         }
 
         # Process edit - calculator should STILL NOT respond (it's an edit from an agent)
-        await bot._on_message(mock_room, edit_event)
+        await bot._on_message(room, edit_event)
         await drain_coalescing(bot)
         assert bot.client.room_send.call_count == 0
         assert mock_stream_agent_response.call_count == 0
@@ -326,6 +327,7 @@ class TestStreamingEdits:
         mock_stream_agent_response: MagicMock,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
+        room: nio.MatrixRoom,
     ) -> None:
         """An agent does not answer a user's edit of a message it never answered, even one that adds its mention.
 
@@ -342,10 +344,6 @@ class TestStreamingEdits:
         # Mock the turn's answer
         mock_stream_agent_response.side_effect = _answer_stream("I can help with that!")
 
-        # Set up room
-        mock_room = MagicMock()
-        mock_room.room_id = "!test:localhost"
-
         # Initial message from user WITHOUT mentioning calculator
         initial_event = MagicMock()
         initial_event.sender = "@user:localhost"  # Regular user
@@ -358,7 +356,7 @@ class TestStreamingEdits:
         }
 
         # Process initial message - calculator should NOT respond (not mentioned)
-        await bot._on_message(mock_room, initial_event)
+        await bot._on_message(room, initial_event)
         await drain_coalescing(bot)
         assert bot.client.room_send.call_count == 0
         assert mock_stream_agent_response.call_count == 0
@@ -384,7 +382,7 @@ class TestStreamingEdits:
         }
 
         # Process edit - calculator should NOT respond (it never answered the original)
-        await bot._on_message(mock_room, edit_event)
+        await bot._on_message(room, edit_event)
         await drain_coalescing(bot)
         assert bot.client.room_send.call_count == 0
         assert mock_stream_agent_response.call_count == 0

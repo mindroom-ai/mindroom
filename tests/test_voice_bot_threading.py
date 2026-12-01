@@ -355,14 +355,8 @@ async def test_voice_message_in_main_room_creates_thread(
         return_value=mock_context,
     )
 
-    room = MagicMock(spec=nio.MatrixRoom)
-    room.room_id = "!test:server"
-    room.canonical_alias = None
-    room.users = {
-        "@mindroom_home:localhost": MagicMock(),
-        "@user:example.com": MagicMock(),
-    }
-    room.members_synced = True
+    room = _threaded_room()
+    room.remove_member("@mindroom_router:localhost")
 
     voice_event = _make_voice_event(event_id="$voice123", source={"content": {}})
 
@@ -403,14 +397,8 @@ async def test_voice_message_in_thread_continues_thread(
         return_value=mock_context,
     )
 
-    room = MagicMock(spec=nio.MatrixRoom)
-    room.room_id = "!test:server"
-    room.canonical_alias = None
-    room.users = {
-        "@mindroom_home:localhost": MagicMock(),
-        "@user:example.com": MagicMock(),
-    }
-    room.members_synced = True
+    room = _threaded_room()
+    room.remove_member("@mindroom_router:localhost")
 
     voice_event = _make_voice_event(
         event_id="$voice456",
@@ -448,14 +436,8 @@ async def test_voice_plain_reply_to_thread_message_stays_threaded_transitively(
 ) -> None:
     """Plain-reply audio should inherit thread context transitively from the replied-to event."""
     bot = mock_home_bot
-    room = MagicMock(spec=nio.MatrixRoom)
-    room.room_id = "!test:server"
-    room.canonical_alias = None
-    room.users = {
-        "@mindroom_home:localhost": MagicMock(),
-        "@user:example.com": MagicMock(),
-    }
-    room.members_synced = True
+    room = _threaded_room()
+    room.remove_member("@mindroom_router:localhost")
 
     voice_event = _make_voice_event(
         event_id="$voice789",

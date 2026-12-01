@@ -42,7 +42,7 @@ The MindRoom account stays in the rooms it already joined.
 
 When a message is not addressed to a joined participant and does not explicitly request an [ad hoc team](teams.md#ad-hoc-teams), MindRoom finds the responders the sender may address in that room.
 
-- In configured rooms, candidates are the agents and teams that list the room in `rooms`.
+- In configured rooms, candidates are the joined agents and teams that list the room in `rooms`.
 - In any other room, candidates are the MindRoom agents and teams currently joined to the room.
 - Either way, candidates the sender is not allowed to address are removed.
 

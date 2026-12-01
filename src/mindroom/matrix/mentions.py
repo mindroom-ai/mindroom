@@ -14,7 +14,7 @@ from mindroom.matrix_identifiers import unnamespaced_agent_name_from_username_lo
 from mindroom.tool_system.events import build_tool_trace_content, ensure_visible_tool_marker_spacing
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Collection
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -61,6 +61,7 @@ def parse_mentions_in_text(
     runtime_paths: RuntimePaths,
     *,
     allow_generated_agent_localparts: bool = True,
+    allowed_entity_names: Collection[str] | None = None,
 ) -> tuple[str, list[str], str]:
     """Parse text for agent/team mentions and return processed text with user IDs.
 
@@ -69,6 +70,7 @@ def parse_mentions_in_text(
         config: Application configuration
         runtime_paths: Explicit runtime context for namespace-aware mention resolution
         allow_generated_agent_localparts: Whether generated localparts like @mindroom_agent are aliases
+        allowed_entity_names: Configured aliases eligible for expansion, or None for all
 
     Returns:
         Tuple of (plain_text, list_of_mentioned_user_ids, markdown_text_with_links)
@@ -84,6 +86,7 @@ def parse_mentions_in_text(
         registry=registry,
         config=config,
         allow_generated_agent_localparts=allow_generated_agent_localparts,
+        allowed_entity_names=allowed_entity_names,
     )
 
     return (
@@ -222,6 +225,7 @@ def _resolve_mention_tokens(
     registry: EntityIdentityRegistry,
     config: Config,
     allow_generated_agent_localparts: bool,
+    allowed_entity_names: Collection[str] | None = None,
 ) -> list[_MentionReplacement]:
     """Resolve scanned tokens into render-ready replacements."""
     replacements: list[_MentionReplacement] = []
@@ -231,6 +235,7 @@ def _resolve_mention_tokens(
             registry=registry,
             config=config,
             allow_generated_agent_localparts=allow_generated_agent_localparts,
+            allowed_entity_names=allowed_entity_names,
         )
         if resolution is None:
             continue
@@ -252,6 +257,7 @@ def _resolve_mention_token(
     registry: EntityIdentityRegistry,
     config: Config,
     allow_generated_agent_localparts: bool,
+    allowed_entity_names: Collection[str] | None,
 ) -> _MentionResolution | None:
     """Resolve one scanned mention token into an entity or literal-user target."""
     if token.explicit_user_id is not None:
@@ -259,6 +265,7 @@ def _resolve_mention_token(
             token,
             registry=registry,
             config=config,
+            allowed_entity_names=allowed_entity_names,
         )
     return _resolve_entity_alias_token(
         token.localpart,
@@ -266,6 +273,7 @@ def _resolve_mention_token(
         registry=registry,
         config=config,
         allow_generated_agent_localparts=allow_generated_agent_localparts,
+        allowed_entity_names=allowed_entity_names,
     )
 
 
@@ -274,14 +282,16 @@ def _resolve_explicit_matrix_id_token(
     *,
     registry: EntityIdentityRegistry,
     config: Config,
-) -> _MentionResolution | None:
+    allowed_entity_names: Collection[str] | None,
+) -> _MentionResolution:
     """Resolve one explicit full MXID token."""
     explicit_user_id = token.explicit_user_id
     if explicit_user_id is None:
         msg = "Explicit MXID token is missing explicit_user_id"
         raise ValueError(msg)
 
-    if entity_name := registry.current_entity_name_for_user_id(explicit_user_id, include_router=False):
+    entity_name = registry.current_entity_name_for_user_id(explicit_user_id, include_router=False)
+    if entity_name is not None and (allowed_entity_names is None or entity_name in allowed_entity_names):
         return _entity_mention_resolution(
             entity_name,
             registry=registry,
@@ -297,15 +307,17 @@ def _resolve_entity_alias_token(
     registry: EntityIdentityRegistry,
     config: Config,
     allow_generated_agent_localparts: bool,
+    allowed_entity_names: Collection[str] | None,
 ) -> _MentionResolution | None:
     """Resolve one alias-style token to a local configured agent or team, if any."""
     if has_server_name:
         return None
-    if entity_name := _find_matching_entity_name_for_localpart(
+    entity_name = _find_matching_entity_name_for_localpart(
         localpart,
         config,
         allow_generated_agent_localparts=allow_generated_agent_localparts,
-    ):
+    )
+    if entity_name is not None and (allowed_entity_names is None or entity_name in allowed_entity_names):
         return _entity_mention_resolution(
             entity_name,
             registry=registry,
@@ -451,13 +463,29 @@ def _is_wrapped_in_single_backticks(text: str, start: int, end: int) -> bool:
     return start > 0 and end < len(text) and text[start - 1] == "`" and text[end] == "`"
 
 
-def _parse_visible_mentions(text: str, config: Config, runtime_paths: RuntimePaths) -> tuple[str, list[str], str]:
-    return parse_mentions_in_text(ensure_visible_tool_marker_spacing(text), config, runtime_paths)
+def _parse_visible_mentions(
+    text: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    allowed_entity_names: Collection[str] | None,
+) -> tuple[str, list[str], str]:
+    return parse_mentions_in_text(
+        ensure_visible_tool_marker_spacing(text),
+        config,
+        runtime_paths,
+        allowed_entity_names=allowed_entity_names,
+    )
 
 
-def visible_markdown(config: Config, runtime_paths: RuntimePaths, text: str) -> str:
+def visible_markdown(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    text: str,
+    *,
+    allowed_entity_names: Collection[str] | None = None,
+) -> str:
     """Return the Markdown a message's ``formatted_body`` is rendered from: tool markers spaced, mentions as links."""
-    return _parse_visible_mentions(text, config, runtime_paths)[2]
+    return _parse_visible_mentions(text, config, runtime_paths, allowed_entity_names)[2]
 
 
 def format_message_with_mentions(
@@ -471,6 +499,7 @@ def format_message_with_mentions(
     extra_content: dict[str, Any] | None = None,
     *,
     markdown_renderer: Callable[[str], str] | None = None,
+    allowed_entity_names: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Parse text for mentions and create properly formatted Matrix message.
 
@@ -486,12 +515,18 @@ def format_message_with_mentions(
         tool_trace: Optional structured tool trace metadata
         extra_content: Optional custom metadata fields merged into content
         markdown_renderer: Optional response-scoped renderer for repeated Markdown input
+        allowed_entity_names: Configured aliases eligible for expansion, or None for all
 
     Returns:
         Properly formatted content dict for room_send
 
     """
-    plain_text, mentioned_user_ids, markdown_text = _parse_visible_mentions(text, config, runtime_paths)
+    plain_text, mentioned_user_ids, markdown_text = _parse_visible_mentions(
+        text,
+        config,
+        runtime_paths,
+        allowed_entity_names,
+    )
 
     # Convert markdown (with links) to HTML
     # The markdown converter will properly handle the [@DisplayName](url) format

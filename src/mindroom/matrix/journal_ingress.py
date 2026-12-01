@@ -11,13 +11,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 
 import nio
 
-from mindroom.constants import (
-    ROUTE_ABSENT_MENTIONS_KEY,
-    ROUTE_EVENT_TYPE,
-    ROUTE_REVISION_KEY,
-    ROUTE_TEAM_OWNER_KEY,
-    SILENT_SCHEDULE_EVENT_TYPE,
-)
+from mindroom.constants import ROUTE_EVENT_TYPE, ROUTE_REVISION_KEY, ROUTE_TEAM_OWNER_KEY, SILENT_SCHEDULE_EVENT_TYPE
 from mindroom.event_journal import (
     EventClass,
     EventKind,
@@ -366,7 +360,7 @@ def parse_journal_event(stored: JournalEvent) -> nio.Event:
     security_metadata = source.pop(_SECURITY_METADATA_KEY, None)
     # What marks a message as a route is written only by the dispatch of a route event, so no stored event keeps a
     # mark of its own: not beside its content, and not in the content of anything but a route.
-    route_markers = {ROUTE_EVENT_TYPE, ROUTE_TEAM_OWNER_KEY, ROUTE_ABSENT_MENTIONS_KEY}
+    route_markers = {ROUTE_EVENT_TYPE, ROUTE_TEAM_OWNER_KEY}
     for marker in route_markers:
         source.pop(marker, None)
     if stored.kind is not EventKind.ROUTE and isinstance(content := source.get("content"), dict):

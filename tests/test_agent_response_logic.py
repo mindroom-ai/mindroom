@@ -37,6 +37,7 @@ from mindroom.turn_policy import PreparedDispatch, ResponseAction, TurnPolicy, _
 from tests.authorization_helpers import (
     make_test_turn_policy_deps,
 )
+from tests.bot_helpers import resolve_response_action_for_test
 from tests.conftest import (
     agent_response_should_respond,
     bind_runtime_paths,
@@ -354,7 +355,8 @@ class TestAgentResponseLogic:
                 return_value=ResponderCandidatePermissions([candidate_ids["calculator"], candidate_ids["general"]], []),
             ),
         ):
-            multiple_visible_action = await policy._resolve_response_action(
+            multiple_visible_action = await resolve_response_action_for_test(
+                policy,
                 dispatch,
                 room,
                 has_active_response_for_target=lambda _target: False,
@@ -366,7 +368,8 @@ class TestAgentResponseLogic:
             "mindroom.turn_policy.classify_responder_candidates_from_cached_room",
             new=MagicMock(return_value=ResponderCandidatePermissions([candidate_ids["calculator"]], [])),
         ):
-            single_visible_action = await policy._resolve_response_action(
+            single_visible_action = await resolve_response_action_for_test(
+                policy,
                 dispatch,
                 room,
                 has_active_response_for_target=lambda _target: False,
@@ -434,7 +437,8 @@ class TestAgentResponseLogic:
                 new=MagicMock(return_value=TeamResolution.none()),
             ),
         ):
-            action = await policy._resolve_response_action(
+            action = await resolve_response_action_for_test(
+                policy,
                 dispatch,
                 room,
                 has_active_response_for_target=lambda _target: False,
@@ -506,7 +510,8 @@ class TestAgentResponseLogic:
                 return_value=ResponderCandidatePermissions([candidate_ids["calculator"], candidate_ids["general"]], []),
             ),
         ):
-            action = await policy._resolve_response_action(
+            action = await resolve_response_action_for_test(
+                policy,
                 dispatch,
                 room,
                 has_active_response_for_target=lambda _target: False,
@@ -587,7 +592,8 @@ class TestAgentResponseLogic:
                 new=MagicMock(return_value=TeamResolution.none()),
             ),
         ):
-            action = await policy._resolve_response_action(
+            action = await resolve_response_action_for_test(
+                policy,
                 dispatch,
                 room,
                 has_active_response_for_target=lambda _target: False,

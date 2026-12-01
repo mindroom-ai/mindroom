@@ -9919,13 +9919,12 @@ def test_team_route_rejects_malformed_members(config: Config, members: object) -
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-@pytest.mark.parametrize("joined_before_delivery", [False, True])
-async def test_steward_route_carries_only_visible_absent_mentions(
+@pytest.mark.parametrize("case", ["invited", "joined-before-delivery", "missing-source"])
+async def test_routed_answer_reads_visible_absent_mentions_without_publishing_them(
     config: Config,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    joined_before_delivery: bool,
+    case: str,
 ) -> None:
     """A routed follow-up preserves off-room context, not targets, and rechecks membership before answering."""
     for name in ("visible", "hidden"):
@@ -9933,29 +9932,44 @@ async def test_steward_route_carries_only_visible_absent_mentions(
     for name in ("general", "research", "visible", ROUTER_AGENT_NAME):
         with_responder_access(config, name, users=[_SENDER])
     with_responder_access(config, "hidden", current_room_members=True)
+    for name in ("general", "research", "visible"):
+        config.agents[name].rooms = [_ROOM_ID]
     persist_entity_accounts(config, runtime_paths_for(config))
     room = _room_with_members(config, "general", "research", ROUTER_AGENT_NAME)
     room.members_synced = True
+    visible, hidden = (_entity_user_id(config, name) for name in ("visible", "hidden"))
+    room.add_member(visible, None, None, invited=True)
     router = _build_harness(config, tmp_path, agent_name=ROUTER_AGENT_NAME)
     assert isinstance(router.runtime.orchestrator, ReadyRuntime)
     router.runtime.orchestrator.steward = ROUTER_AGENT_NAME
-    monkeypatch.setattr(
-        "mindroom.router.relay.suggest_responder_for_message",
-        AsyncMock(return_value=ResponderSelection("general")),
-    )
-    event = _text_event("Please take a look")
-    visible, hidden = (_entity_user_id(config, name) for name in ("visible", "hidden"))
-    event.source["content"]["m.mentions"] = {"user_ids": [visible, hidden, visible]}
+    select = AsyncMock(return_value=ResponderSelection("general"))
+    monkeypatch.setattr("mindroom.router.relay.suggest_responder_for_message", select)
+    event = _text_event("@visible @hidden please take a look")
 
     await router.deliver(room, event)
 
+    call = select.await_args
+    assert call is not None
+    assert [agent.full_id for agent in call.args[1]] == [
+        _entity_user_id(config, name) for name in ("general", "research")
+    ]
     [content] = router.gateway.routes
-    assert content[constants.ROUTE_EVENT_TYPE]["absent_mentions"] == [visible]
+    assert "absent_mentions" not in content[constants.ROUTE_EVENT_TYPE]
+    assert visible not in str(content)
     assert hidden not in str(content)
     routed = _route_as_delivered(config, content, steward=ROUTER_AGENT_NAME)
-    if joined_before_delivery:
+    if case == "joined-before-delivery":
+        room.remove_member(visible)
         room.add_member(visible, None, None)
     receiver = _build_harness(config, tmp_path, agent_name="general")
+    client = receiver.runtime.client
+    assert isinstance(client, AsyncMock)
+    read = nio.RoomGetEventResponse()
+    read.event = event
+    client.room_get_event.side_effect = None
+    client.room_get_event.return_value = (
+        nio.RoomGetEventError("Deleted", "M_NOT_FOUND") if case == "missing-source" else read
+    )
     context = await receiver.ingress.deps.resolver.extract_dispatch_context(room, routed, thread_id=None)
     assert [agent.full_id for agent in context.all_mentioned_agents] == [_entity_user_id(config, "general")]
     await receiver.deliver(room, routed)
@@ -9963,7 +9977,7 @@ async def test_steward_route_carries_only_visible_absent_mentions(
     [request] = receiver.runner.requests
     assert request.response_envelope.mentioned_agents == ("general",)
     assert [item.text for item in request.transient_enrichment_items] == (
-        [] if joined_before_delivery else ["Visible was mentioned but is not in this room and cannot see this message."]
+        ["Visible was mentioned but is not in this room and cannot see this message."] if case == "invited" else []
     )
 
 
@@ -9978,3 +9992,39 @@ async def test_command_addressed_only_to_an_absent_agent_is_not_run(config: Conf
     await harness.deliver(room, event)
     assert harness.gateway.sent == []
     assert harness.runner.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["solo", "team", "mixed", "exact"])
+async def test_a_batch_keeps_each_sources_mention_rules(config: Config, tmp_path: Path, case: str) -> None:
+    """Later text and pills cannot erase earlier tags; exact metadata still overrides only its own body."""
+    config.agents["dev"] = AgentConfig(display_name="Dev")
+    persist_entity_accounts(config, runtime_paths_for(config))
+    harness = _build_harness(config, tmp_path)
+    room = _room_with_members(config, "general")
+    room.members_synced = True
+    first = _text_event("@dev @research compare these" if case == "team" else "@dev check this", event_id="$first")
+    last = _text_event("use latest figures", event_id="$last", origin_server_ts=1_000_001)
+    if case == "mixed":
+        last.source["content"]["m.mentions"] = {"user_ids": [_entity_user_id(config, "general")]}
+    elif case == "exact":
+        first.source["content"][constants.EXACT_MENTIONS_KEY] = True
+        first.source["content"]["m.mentions"] = {"user_ids": []}
+    batch = build_prepared_turn(
+        requester_coalescing_key(room.room_id, None, _SENDER),
+        [make_pending_event(event, room, source_kind=MESSAGE_SOURCE_KIND) for event in (first, last)],
+        queues_other_run=nothing_else_queued,
+    )
+    await harness.dispatcher.handle_prepared_turn(batch)
+    await harness.runner.settle_inbox_responses()
+
+    if case in {"team", "mixed"}:
+        assert not harness.runner.requests
+        [rejection] = harness.gateway.sent
+        assert "Team request" in rejection.response_text
+        assert "'dev'" in rejection.response_text
+    else:
+        [request] = harness.runner.requests
+        assert [item.text for item in request.transient_enrichment_items] == (
+            [] if case == "exact" else ["Dev was mentioned but is not in this room and cannot see this message."]
+        )

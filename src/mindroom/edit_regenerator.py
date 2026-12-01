@@ -18,6 +18,7 @@ from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_sources import ResponseSources, Unclaimed
 from mindroom.runtime_protocols import SupportsClientConfigMemberships  # noqa: TC001
+from mindroom.thread_utils import analyze_message_mentions, should_skip_mentions
 from mindroom.timestamp_formatting import normalize_timestamp_ms
 from mindroom.turn_policy import ResponseAction
 from mindroom.turn_record import RevisionSnapshotChangedError, canonicalize_turn_record
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
     from mindroom.hooks.ingress import IngressHookRunner
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.event_info import EventInfo
+    from mindroom.matrix.identity import MatrixID
     from mindroom.reply_lifecycle import Reply
     from mindroom.response_runner import ResponseRunner
     from mindroom.response_sources import SourceFate
@@ -294,6 +296,36 @@ class EditRegenerator:
                 return tagged, True
         return coalesced_prompt([part for part in parts if part is not None]), False
 
+    def _unjoined_mentions(
+        self,
+        room: nio.MatrixRoom,
+        record: TurnRecord,
+        context: MessageContext,
+        edited: _EditedSource,
+    ) -> list[MatrixID]:
+        if not record.is_coalesced:
+            return context.unjoined_mentioned_agents
+        history = {message.event_id: message.content for message in context.thread_history}
+        prompts = record.source_event_prompts or {}
+        edited_id = record.prompt_source_event_id(edited.source_event_id)
+        unjoined: list[MatrixID] = []
+        for source_id in edited.live_source_event_ids:
+            if source_id == edited_id:
+                unjoined.extend(context.unjoined_mentioned_agents)
+                continue
+            content = history.get(source_id, {"body": prompts.get(source_id, "")})
+            if not should_skip_mentions(content):
+                unjoined.extend(
+                    analyze_message_mentions(
+                        {"content": content},
+                        None,
+                        self.deps.runtime.config,
+                        self.deps.runtime_paths,
+                        room=room,
+                    ).unjoined_mentioned_agents,
+                )
+        return list(dict.fromkeys(unjoined))
+
     def _request(
         self,
         room: nio.MatrixRoom,
@@ -329,7 +361,7 @@ class EditRegenerator:
             await self.deps.turn_store.remove_stale_runs_for_edit(turn_record=record, requester_user_id=requester_id)
 
         absent_mentions_item = absent_mentioned_entities_item(
-            context.unjoined_mentioned_agents,
+            self._unjoined_mentions(room, record, context, edited),
             envelope=envelope,
             config=self.deps.runtime.config,
             runtime_paths=self.deps.runtime_paths,

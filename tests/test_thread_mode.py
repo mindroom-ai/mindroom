@@ -476,7 +476,10 @@ class TestRouterHandoffThreadMode:
             captured_content.update(content)
             return delivered_matrix_event("$reply", content)
 
-        room = _matrix_room("!room:localhost")
+        room = _matrix_room(
+            "!room:localhost",
+            members=("@mindroom_assistant:localhost", "@mindroom_coder:localhost"),
+        )
 
         # Mixed agent modes keep the router itself in thread mode.
         assert _entity_thread_mode(bot.config, ROUTER_AGENT_NAME, room_id=room.room_id) == "thread"
@@ -525,7 +528,10 @@ class TestRouterHandoffThreadMode:
             captured_content.update(content)
             return delivered_matrix_event("$reply", content)
 
-        room = _matrix_room("!room:localhost")
+        room = _matrix_room(
+            "!room:localhost",
+            members=("@mindroom_assistant:localhost", "@mindroom_coder:localhost"),
+        )
 
         with (
             patch(

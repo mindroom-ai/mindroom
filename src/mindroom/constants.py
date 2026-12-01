@@ -1143,8 +1143,6 @@ ROUTE_EVENT_TYPE = "io.mindroom.route"
 ROUTE_HAS_MEDIA_KEY = "io.mindroom.route_has_media"
 # Journal-only field outside the normalized message content: which bot may execute a team route.
 ROUTE_TEAM_OWNER_KEY = "io.mindroom.route_team_owner"
-# Journal-only field: visible mentions of entities outside the room the steward routed from.
-ROUTE_ABSENT_MENTIONS_KEY = "io.mindroom.route_absent_mentions"
 # In a route's content: whether its `body`, the steward's prompt for the turn, holds the steward's own message tags.
 ROUTE_PROMPT_STRUCTURED_KEY = "io.mindroom.route_prompt_structured"
 # In a route handed to its responder: the long-text file of a route whose prompt is too long for one event.

@@ -86,6 +86,7 @@ from mindroom.matrix.room_history_reads import (
     find_route_event_id_via_room_messages,
     missing_outbox_delivery_copy_indices_via_room_messages,
 )
+from mindroom.matrix.room_membership import joined_mention_entity_names
 from mindroom.matrix.segmented_messages import first_segment_target_bytes, segment_matrix_content
 from mindroom.matrix.state_failures import is_transient_homeserver_status
 from mindroom.message_target import MessageTarget
@@ -1789,6 +1790,12 @@ class DeliveryGateway:
             latest_thread_event_id=latest_thread_event_id,
             tool_trace=request.tool_trace,
             extra_content=request.extra_content,
+            allowed_entity_names=joined_mention_entity_names(
+                self.deps.runtime.client,
+                resolved_target.room_id,
+                config,
+                self.deps.runtime_paths,
+            ),
         )
         if request.skip_mentions:
             content[SKIP_MENTIONS_KEY] = True
@@ -1871,6 +1878,12 @@ class DeliveryGateway:
             request.new_text,
             tool_trace=request.tool_trace,
             extra_content=request.extra_content,
+            allowed_entity_names=joined_mention_entity_names(
+                self.deps.runtime.client,
+                target.room_id,
+                config,
+                self.deps.runtime_paths,
+            ),
         )
 
         outcome = await self._edit_content(request, target.room_id, content)

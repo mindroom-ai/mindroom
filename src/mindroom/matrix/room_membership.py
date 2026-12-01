@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 from weakref import WeakKeyDictionary
@@ -11,6 +12,7 @@ from weakref import WeakKeyDictionary
 import nio
 from nio.durable import RecordKind
 
+from mindroom.entity_resolution import entity_identity_registry
 from mindroom.logging_config import get_logger
 from mindroom.matrix.joined_members import read_joined_members
 
@@ -20,6 +22,7 @@ if TYPE_CHECKING:
     from nio.durable import SyncRecord
 
     from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
 
 logger = get_logger(__name__)
 
@@ -103,6 +106,24 @@ def cached_joined_member_ids(room: nio.MatrixRoom) -> frozenset[str]:
     if snapshot is not None:
         return snapshot.joined_user_ids
     return frozenset(room.users).difference(room.invited_users)
+
+
+def joined_mention_entity_names(
+    client: nio.AsyncClient | None,
+    room_id: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> frozenset[str] | None:
+    """Return the entities whose aliases can be expanded for this room, if membership is known."""
+    room = client.rooms.get(room_id) if client is not None and isinstance(client.rooms, Mapping) else None
+    if not isinstance(room, nio.MatrixRoom) or not room_membership_is_complete(room):
+        return None
+    registry = entity_identity_registry(config, runtime_paths)
+    return frozenset(
+        name
+        for user_id in cached_joined_member_ids(room)
+        if (name := registry.current_entity_name_for_user_id(user_id, include_router=False)) is not None
+    )
 
 
 def cached_member_ids(room: nio.MatrixRoom) -> frozenset[str]:

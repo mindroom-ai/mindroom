@@ -19,7 +19,6 @@ from mindroom.constants import (
     AGENT_AUTHORED_KEY,
     HOOK_SOURCE_KEY,
     ORIGINAL_SENDER_KEY,
-    ROUTE_ABSENT_MENTIONS_KEY,
     ROUTE_EVENT_TYPE,
     ROUTE_PROMPT_FILE_KEY,
     ROUTE_REVISION_KEY,
@@ -5508,15 +5507,13 @@ class TestRouteDispatch:
         event = text_event("$message", "an ordinary message", sender="@mindroom_other:example.org")
         event.source[ROUTE_EVENT_TYPE] = ["$question"]
         event.source[ROUTE_TEAM_OWNER_KEY] = BOT
-        event.source[ROUTE_ABSENT_MENTIONS_KEY] = [BOT]
         event.source["content"][ROUTE_EVENT_TYPE] = {"entity": BOT, "event_ids": ["$question"]}
         event.source["content"][ROUTE_TEAM_OWNER_KEY] = BOT
-        event.source["content"][ROUTE_ABSENT_MENTIONS_KEY] = [BOT]
 
         [delivered] = await self._delivered(alice, event, kind=EventKind.MESSAGE)
 
         assert delivered.body == "an ordinary message"
-        route_markers = {ROUTE_EVENT_TYPE, ROUTE_TEAM_OWNER_KEY, ROUTE_ABSENT_MENTIONS_KEY}
+        route_markers = {ROUTE_EVENT_TYPE, ROUTE_TEAM_OWNER_KEY}
         assert route_markers.isdisjoint(delivered.source)
         assert route_markers.isdisjoint(delivered.source["content"])
 
@@ -5573,8 +5570,6 @@ class TestRouteDispatch:
             {"route": {"entity": BOT, "event_id": "$question"}},
             {"route": {"entity": 7, "event_ids": ["$question"]}},
             {"route": {"entity": BOT, "event_ids": ["$question"], "thread_id": 7}},
-            {"route": {"entity": BOT, "event_ids": ["$question"], "absent_mentions": BOT}},
-            {"route": {"entity": BOT, "event_ids": ["$question"], "absent_mentions": [BOT, "bad-id"]}},
             pytest.param({"extra_content": {ROUTE_VOICE_TRANSCRIPTS_KEY: ["x"]}}, id="voice-transcripts-not-an-object"),
             pytest.param(
                 {"extra_content": {"body": "Answer the question", ROUTE_VOICE_TRANSCRIPTS_KEY: {"$question": 7}}},

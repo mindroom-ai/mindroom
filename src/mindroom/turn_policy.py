@@ -190,7 +190,6 @@ class TurnPolicy:
             and not context.mentioned_agents
             and not context.am_i_mentioned
             and not context.has_non_agent_mentions
-            and not self._context_team_mentions(context, requester_user_id)[1]
             and has_multiple_non_agent_users_in_thread(
                 context.planning_thread_history,
                 self.deps.runtime.config,
@@ -211,13 +210,7 @@ class TurnPolicy:
             room_id=room_id,
         )
 
-    def _classify_candidates(
-        self,
-        room: nio.MatrixRoom,
-        requester_id: str,
-        *,
-        joined_only: bool = False,
-    ) -> ResponderCandidatePermissions:
+    def _classify_candidates(self, room: nio.MatrixRoom, requester_id: str) -> ResponderCandidatePermissions:
         """Classify the room's responder candidates for one requester from its cached membership."""
         candidates = classify_responder_candidates_from_cached_room(
             room,
@@ -226,9 +219,9 @@ class TurnPolicy:
             self.deps.runtime_paths,
             self.deps.agent_reply_memberships,
         )
-        if not joined_only or not room_membership_is_complete(room):
+        if not room_membership_is_complete(room):
             return candidates
-        # A managed room can list an agent that hasn't joined; it cannot join or surface an explicit team here.
+        # A managed room can list an entity that hasn't joined and cannot answer here.
         joined = cached_joined_member_ids(room)
         return replace(
             candidates,
@@ -244,6 +237,8 @@ class TurnPolicy:
         requester_user_id: str,
     ) -> ParticipationConfig | None:
         """Select an authorized existing agent for a proven multi-human thread."""
+        if self._context_team_mentions(context, requester_user_id)[1]:
+            return None
         participation = self._adaptive_thread_participation(context, requester_user_id, room_id=room.room_id)
         if participation is None or not self._is_participating_thread_agent(context, room_id=room.room_id):
             return None
@@ -531,12 +526,12 @@ class TurnPolicy:
         dispatch: PreparedDispatch,
         room: nio.MatrixRoom,
         *,
+        tagged_agents: list[MatrixID],
         availability: _ResponderAvailability,
         available_responders_in_room: list[MatrixID],
     ) -> TeamResolution:
         """Decide team formation using sender-visible candidates without losing explicit intent."""
         context = dispatch.context
-        tagged_agents, _ = self._context_team_mentions(context, dispatch.requester_user_id)
         # Untagged threads are routed by the steward; only current mentions can form a team here.
         if context.is_thread and not tagged_agents:
             return TeamResolution.none()
@@ -605,15 +600,15 @@ class TurnPolicy:
                 requester_user_id,
                 args_text=command.args.get("args_text", ""),
             )
-            if command.type is CommandType.DESKTOP
+            if command.type is CommandType.DESKTOP and not mentioned_agents and not names_me
             else None
         )
         if names_me:
             aimed_at = [me]
-        elif command.type is CommandType.DESKTOP and desktop_agent is not None:
-            aimed_at = [me] if desktop_agent == self.deps.agent_name else []
         elif mentioned_agents:
             aimed_at = [candidate for candidate in candidates if candidate in mentioned_agents]
+        elif desktop_agent is not None:
+            aimed_at = [me] if desktop_agent == self.deps.agent_name else []
         else:
             in_thread = get_agents_in_thread(thread_history, config, self.deps.runtime_paths, room_id=room.room_id)
             aimed_at = [candidate for candidate in candidates if candidate in in_thread]
@@ -661,6 +656,8 @@ class TurnPolicy:
         self,
         room: nio.MatrixRoom,
         dispatch: PreparedDispatch,
+        *,
+        has_explicit_team_request: bool,
     ) -> DispatchPlan:
         """Plan a turn this entity does not answer by its own rules: the room's steward routes one that names nobody.
 
@@ -673,7 +670,7 @@ class TurnPolicy:
             not self.is_room_steward(room.room_id)
             or context.mentioned_agents
             or context.has_non_agent_mentions
-            or self._context_team_mentions(context, requester_user_id)[1]
+            or has_explicit_team_request
         ):
             return ignore
         if context.planning_thread_history_unavailable:
@@ -748,16 +745,18 @@ class TurnPolicy:
             else:
                 self.deps.logger.debug("Skipping response: room reply mode requires a mention to start a conversation")
             return DispatchPlan(kind="ignore")
+        team_mentions = self._context_team_mentions(dispatch.context, dispatch.requester_user_id)
         # A steward that may not answer this requester only routes their message.
         if not is_router and self.can_reply_to_sender_in_room(dispatch.requester_user_id, room.room_id):
             action = await self._resolve_response_action(
                 dispatch,
                 room,
+                team_mentions=team_mentions,
                 has_active_response_for_target=has_active_response_for_target,
             )
             if action.kind != "skip":
                 return DispatchPlan(kind="respond", response_action=action)
-        return await self._plan_routing(room, dispatch)
+        return await self._plan_routing(room, dispatch, has_explicit_team_request=team_mentions[1])
 
     async def _reply_mode_awaits_mention(
         self,
@@ -855,7 +854,7 @@ class TurnPolicy:
     ) -> bool:
         """Return whether this agent surfaces the team these mentioned agents ask for, picked as a turn picks it."""
         availability = self._responder_availability()
-        candidates = self._classify_candidates(room, envelope.requester_id, joined_only=True)
+        candidates = self._classify_candidates(room, envelope.requester_id)
         sender_visible_responders = [*candidates.allowed, *candidates.pending]
         # Two or more tagged agents ask for the same team in any thread or room.
         form_team = decide_team_formation(
@@ -941,6 +940,7 @@ class TurnPolicy:
         dispatch: PreparedDispatch,
         room: nio.MatrixRoom,
         *,
+        team_mentions: tuple[list[MatrixID], bool],
         has_active_response_for_target: Callable[[MessageTarget], bool],
     ) -> ResponseAction:
         """Decide whether to respond as a team, individually, or not at all."""
@@ -948,11 +948,8 @@ class TurnPolicy:
         requester_user_id = dispatch.requester_user_id
         planning_thread_history = context.planning_thread_history
         availability = self._responder_availability()
-        _, has_explicit_team_request = self._context_team_mentions(context, requester_user_id)
-        candidates = self._only_the_contact_answerer(
-            dispatch,
-            self._classify_candidates(room, requester_user_id, joined_only=has_explicit_team_request),
-        )
+        tagged_agents, has_explicit_team_request = team_mentions
+        candidates = self._only_the_contact_answerer(dispatch, self._classify_candidates(room, requester_user_id))
         available_responders_in_room = self._filter_materializable_responders(candidates.allowed, availability)
         pending_responders_in_room = self._filter_materializable_responders(candidates.pending, availability)
         registry = entity_identity_registry(self.deps.runtime.config, self.deps.runtime_paths)
@@ -996,8 +993,11 @@ class TurnPolicy:
             if should_continue_active_thread or single_visible_self:
                 return ResponseAction(kind="individual")
             return ResponseAction(kind="skip")
-        participation_action = self._adaptive_response_action(dispatch, available_responders_in_room)
-        if participation_action is not None:
+        if (
+            not has_explicit_team_request
+            and (participation_action := self._adaptive_response_action(dispatch, available_responders_in_room))
+            is not None
+        ):
             return participation_action
         agents_in_thread = get_agents_in_thread(
             planning_thread_history,
@@ -1011,6 +1011,7 @@ class TurnPolicy:
             form_team = await self._decide_team_for_sender(
                 dispatch,
                 room,
+                tagged_agents=tagged_agents,
                 availability=availability,
                 available_responders_in_room=sender_visible_responders_in_room,
             )

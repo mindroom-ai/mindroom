@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from mindroom.attachments.ids import merge_attachment_ids
 from mindroom.attachments.storage import parse_attachment_ids_from_event_source
-from mindroom.authorization import filter_responders_by_sender_permissions
 from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
     AUTOMATION_ORIGIN_KEY,
@@ -360,25 +359,6 @@ async def _voice_transcripts(deps: _RouterRelaySupport, event_ids: list[str]) ->
     return {ROUTE_VOICE_TRANSCRIPTS_KEY: transcripts} if carried else {}
 
 
-def _absent_mention_route_fields(
-    deps: _RouterRelaySupport,
-    requester_user_id: str,
-    unjoined: Sequence[MatrixID],
-) -> dict[str, list[str]]:
-    """Never serialize absent mentions the requester cannot address outside this room."""
-    if not unjoined:
-        return {}
-    visible = filter_responders_by_sender_permissions(
-        unjoined,
-        requester_user_id,
-        deps.runtime.config,
-        deps.runtime_paths,
-        deps.runtime.agent_reply_memberships,
-        room_id=None,
-    )
-    return {"absent_mentions": list(dict.fromkeys(agent.full_id for agent in visible))} if visible else {}
-
-
 async def execute_router_relay(  # noqa: PLR0911
     deps: _RouterRelaySupport,
     room: nio.MatrixRoom,
@@ -390,7 +370,6 @@ async def execute_router_relay(  # noqa: PLR0911
     requester_user_id: str,
     extra_content: dict[str, Any] | None = None,
     media_events: list[MediaDispatchEvent] | None = None,
-    unjoined_mentioned_agents: Sequence[MatrixID] = (),
     handled_turn: TurnRecord | None = None,
     prompt_is_structured: bool = False,
     mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
@@ -484,7 +463,6 @@ async def execute_router_relay(  # noqa: PLR0911
         "event_ids": event_ids,
         "has_media": has_media,
         **thread,
-        **_absent_mention_route_fields(deps, requester_user_id, unjoined_mentioned_agents),
     }
     if action.form_team is not None:
         route["entities"] = [member.full_id for member in action.form_team.eligible_members]

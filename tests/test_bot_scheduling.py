@@ -1264,7 +1264,6 @@ class TestRouterSkipsSingleAgent:
             "requester_user_id": "@user:localhost",
             "extra_content": None,
             "media_events": None,
-            "unjoined_mentioned_agents": [],
             "handled_turn": None,
             "prompt_is_structured": False,
             "mid_turn_mode": MidTurnMode.AUTO,

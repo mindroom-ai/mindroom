@@ -124,6 +124,20 @@ class TestMentionParsing:
         assert processed == "Hey @actual_calculator:localhost can you help with this?"
         assert mentions == ["@actual_calculator:localhost"]
 
+    def test_parse_keeps_an_unallowed_full_id_literal(self) -> None:
+        """A literal MXID does not reveal the configured display name of an absent agent."""
+        config = _make_config(_default_runtime_paths())
+        user_id = "@actual_calculator:localhost"
+        processed, mentions, markdown = mentions_module.parse_mentions_in_text(
+            user_id,
+            config,
+            _runtime_paths_for(config),
+            allowed_entity_names=(),
+        )
+        assert processed == user_id
+        assert mentions == [user_id]
+        assert markdown == f"[{user_id}](https://matrix.to/#/{user_id})"
+
     def test_parse_without_at_skips_regex_scanners(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Plain text without @ cannot contain mentions, so skip regex scanner work."""
         config = _make_config(_default_runtime_paths())

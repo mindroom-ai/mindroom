@@ -4582,6 +4582,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.delivery_gateway"
 depends_on = [
+    "mindroom.matrix.room_membership",
     "mindroom.ai_run_metadata",
     "mindroom.cancellation",
     "mindroom.failure_text",
@@ -4617,6 +4618,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.edit_regenerator"
 depends_on = [
+    "mindroom.thread_utils",
     "mindroom.reply_turn.enrichment",
     "mindroom.entity_resolution",
     "mindroom.hooks",
@@ -7439,6 +7441,7 @@ depends_on = [
     "mindroom.constants",
 ]
 visibility = [
+    "mindroom.dispatch_handoff",
     "mindroom.approval.inbound",
     "mindroom.custom_tools.matrix_user_reads",
     "mindroom.matrix.client_visible_messages",
@@ -9597,6 +9600,7 @@ visibility = ["mindroom.streaming"]
 [[modules]]
 path = "mindroom.streaming"
 depends_on = [
+    "mindroom.matrix.room_membership",
     "mindroom.ai_run_metadata",
     "mindroom.constants",
     "mindroom.tool_system.context_bound_streams",
@@ -9828,7 +9832,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.matrix.room_membership"
-depends_on = ["mindroom.matrix.joined_members", "mindroom.logging_config"]
+depends_on = ["mindroom.entity_resolution", "mindroom.matrix.joined_members", "mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.matrix.thread_fork_access"
@@ -18754,6 +18758,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.dispatch_handoff"
 depends_on = [
+    "mindroom.matrix.visible_body",
     "mindroom.attachments.storage",
     "mindroom.constants",
     "mindroom.matrix.media",
@@ -18988,7 +18993,6 @@ depends_on = []
 [[modules]]
 path = "mindroom.router.relay"
 depends_on = [
-    "mindroom.authorization",
     "mindroom.routing_judgment",
     "mindroom.teams.formation",
     "mindroom.thread_utils",

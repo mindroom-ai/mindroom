@@ -67,7 +67,7 @@ from tests.conftest import (
 from tests.streaming_helpers import FakeReplyRecords, reply_hooks
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Sequence
     from contextlib import AbstractAsyncContextManager
 
     from mindroom.streaming import ProgressPublisher
@@ -638,6 +638,7 @@ async def test_nonterminal_delivery_formats_off_event_loop_thread(config: Config
         extra_content: dict[str, object] | None = None,
         *,
         markdown_renderer: Callable[[str], str] | None = None,
+        allowed_entity_names: Collection[str] | None = None,
     ) -> dict[str, Any]:
         format_thread_ids.append(threading.get_ident())
         return original_format(
@@ -650,6 +651,7 @@ async def test_nonterminal_delivery_formats_off_event_loop_thread(config: Config
             tool_trace=tool_trace,
             extra_content=extra_content,
             markdown_renderer=markdown_renderer,
+            allowed_entity_names=allowed_entity_names,
         )
 
     with patch("mindroom.streaming.format_message_with_mentions", new=recording_format):

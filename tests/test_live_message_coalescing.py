@@ -1936,7 +1936,7 @@ async def test_active_follow_ups_from_two_senders_run_tools_as_their_own_sender(
     """
     bot = _make_bot(tmp_path, debounce_ms=0)
     install_direct_response_admission(bot)
-    room = _make_room()
+    room = _make_room(joined_user_id=bot.matrix_id.full_id)
     events = [
         _mention_text_event(
             event_id="$alice",
@@ -2068,7 +2068,7 @@ async def test_follow_up_run_is_superseded_only_when_no_other_requester_waits(
     """
     bot = _make_bot(tmp_path, debounce_ms=0)
     install_direct_response_admission(bot)
-    room = _make_room()
+    room = _make_room(joined_user_id=bot.matrix_id.full_id)
     messages = [
         ("$alice-first", "alice first", "@alice:localhost", 1001),
         ("$bob", "bob middle", "@bob:localhost", 1002),
@@ -2141,9 +2141,9 @@ async def test_follow_up_run_waits_for_an_agent_reply_written_for_the_same_reque
     """An agent reply written for Alice is its own run, so her newer message cannot absorb her earlier one past it."""
     bot = _make_bot(tmp_path, debounce_ms=0, other_agent_names=("research",))
     install_direct_response_admission(bot)
-    room = _make_room()
+    room = _make_room(joined_user_id=bot.matrix_id.full_id)
     # A reply written for Alice wakes the agent it mentions only while she is in the room.
-    room.users = {"@alice:localhost": MagicMock()}
+    room.users["@alice:localhost"] = nio.MatrixUser("@alice:localhost")
     research = entity_identity_registry(bot.config, bot.runtime_paths).current_id("research").full_id
     messages = [
         ("$alice-first", "alice first", "@alice:localhost", 1001),
@@ -4415,7 +4415,10 @@ def test_room_level_turn_preserves_mentions_without_rewriting_physical_relation(
     )
 
     assert batch.coalescing_key.thread_id is None
-    assert batch.payload.mentioned_user_ids == ("@agent:localhost",)
+    assert batch.payload.mention_sources is not None
+    assert any(
+        source.get("m.mentions") == {"user_ids": ["@agent:localhost"]} for source in batch.payload.mention_sources
+    )
     assert batch.event.source["content"]["m.relates_to"]["event_id"] == "$stale-thread"
 
 
@@ -4437,7 +4440,10 @@ def test_room_level_mention_batch_preserves_plain_reply_relation() -> None:
 
     content = batch.event.source["content"]
     assert content["m.relates_to"] == {"m.in_reply_to": {"event_id": "$old-reply"}}
-    assert batch.payload.mentioned_user_ids == ("@agent:localhost",)
+    assert batch.payload.mention_sources is not None
+    assert any(
+        source.get("m.mentions") == {"user_ids": ["@agent:localhost"]} for source in batch.payload.mention_sources
+    )
     assert not EventInfo.from_event(batch.event.source).can_be_thread_root
 
 
@@ -4491,7 +4497,10 @@ def test_single_mentioned_followup_turn_uses_canonical_key_without_rewriting_sou
 
     assert batch.coalescing_key.thread_id == "$new-thread"
     assert batch.event.source["content"]["m.relates_to"]["event_id"] == "$old-thread"
-    assert batch.payload.mentioned_user_ids == ("@agent:localhost",)
+    assert batch.payload.mention_sources is not None
+    assert any(
+        source.get("m.mentions") == {"user_ids": ["@agent:localhost"]} for source in batch.payload.mention_sources
+    )
 
 
 def test_single_followup_batch_uses_coalescing_thread_relation() -> None:
@@ -6195,7 +6204,11 @@ def test_prepared_turn_merges_mentions_across_events() -> None:
         ],
         queues_other_run=nothing_else_queued,
     )
-    assert batch.payload.mentioned_user_ids == ("@mindroom_test_agent:localhost",)
+    assert batch.payload.mention_sources is not None
+    assert any(
+        source.get("m.mentions") == {"user_ids": ["@mindroom_test_agent:localhost"]}
+        for source in batch.payload.mention_sources
+    )
 
 
 def test_prepared_turn_preserves_voice_fallback_metadata() -> None:
@@ -6928,8 +6941,11 @@ def test_prepared_turn_preserves_formatted_body_mentions() -> None:
         ],
         queues_other_run=nothing_else_queued,
     )
-    assert batch.payload.formatted_bodies is not None
-    assert "@mindroom_test_agent:localhost" in batch.payload.formatted_bodies[0]
+    assert batch.payload.mention_sources is not None
+    assert any(
+        "@mindroom_test_agent:localhost" in str(source.get("formatted_body"))
+        for source in batch.payload.mention_sources
+    )
 
 
 def _resolver_mention_context(
