@@ -48,6 +48,7 @@ from mindroom.hooks import (
 )
 from mindroom.hooks.execution import emit
 from mindroom.hooks.sender import HookMessageSender as SenderAlias
+from mindroom.hooks.sender import send_hook_message
 from mindroom.inbound_turn_normalizer import DispatchPayload
 from mindroom.logging_config import get_logger
 from mindroom.matrix.users import AgentMatrixUser
@@ -69,6 +70,8 @@ from tests.conftest import (
     bind_runtime_paths,
     delivered_matrix_event,
     install_runtime_journal_support,
+    make_conversation_reader_mock,
+    make_matrix_client_mock,
     message_origin,
     prepare_payload_via_seam,
     replace_turn_deps,
@@ -79,6 +82,7 @@ from tests.conftest import (
     unwrap_extracted_collaborator,
     wrap_extracted_collaborators,
 )
+from tests.identity_helpers import entity_ids
 from tests.turn_dispatch_helpers import dispatch_test_turn, make_test_turn
 
 if TYPE_CHECKING:
@@ -96,6 +100,41 @@ def _config(tmp_path: Path) -> Config:
         ),
         runtime_paths,
     )
+
+
+@pytest.mark.asyncio
+async def test_hook_send_formats_only_joined_agent_aliases(tmp_path: Path) -> None:
+    """A hook may quote an off-room alias without resolving its identity or waking it."""
+    config = _config(tmp_path)
+    config.agents["hidden"] = AgentConfig(display_name="Hidden Personal Agent")
+    paths = runtime_paths_for(config)
+    ids = entity_ids(config, paths)
+    room = nio.MatrixRoom("!room:localhost", ids["code"].full_id)
+    room.add_member(ids["code"].full_id, None, None)
+    client = make_matrix_client_mock()
+    client.rooms = {room.room_id: room}
+    send = AsyncMock(return_value=delivered_matrix_event("$hook"))
+    with patch("mindroom.hooks.sender.send_matrix_message", send):
+        assert (
+            await send_hook_message(
+                client,
+                config,
+                paths,
+                room.room_id,
+                "@code, not @hidden",
+                None,
+                "test",
+                None,
+                conversation_reader=make_conversation_reader_mock(),
+            )
+            == "$hook"
+        )
+
+    content = send.await_args.args[2]
+    assert "@hidden" in content["body"]
+    assert "Hidden Personal Agent" not in content["formatted_body"]
+    assert ids["hidden"].full_id not in content["formatted_body"]
+    assert content["m.mentions"] == {"user_ids": [ids["code"].full_id]}
 
 
 def test_hooks_package_reexports_hook_message_sender() -> None:

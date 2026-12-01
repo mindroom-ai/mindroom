@@ -136,22 +136,24 @@ def _listed_or_found_user_ids(
     content marks it exact. Otherwise, when that field is absent or empty, falls
     back to Matrix HTML pills and finally raw visible-body mention tokens.
     """
+    explicit = explicit_mentioned_user_ids(content)
+    if explicit is not None:
+        return explicit
+    body = content.get("body")
+    return resolve_mentioned_user_ids_from_text(body, config, runtime_paths) if isinstance(body, str) else []
+
+
+def explicit_mentioned_user_ids(content: Mapping[str, object]) -> list[str] | None:
+    """Read Matrix mention metadata or HTML pills from visible content, never from plain text."""
     mentions = content.get("m.mentions")
     raw_user_ids = cast("dict[str, object]", mentions).get("user_ids") if isinstance(mentions, dict) else None
     user_ids = raw_user_ids if isinstance(raw_user_ids, list) else []
     if user_ids or content.get(EXACT_MENTIONS_KEY) is True:
         return [user_id for user_id in user_ids[:_MAX_MENTIONED_USER_IDS] if isinstance(user_id, str)]
-
     formatted_body = content.get("formatted_body")
-    if isinstance(formatted_body, str):
-        pill_user_ids = _MATRIX_PILL_RE.findall(formatted_body)
-        if pill_user_ids:
-            return pill_user_ids[:_MAX_MENTIONED_USER_IDS]
-
-    body = content.get("body")
-    if isinstance(body, str):
-        return resolve_mentioned_user_ids_from_text(body, config, runtime_paths)
-    return []
+    if isinstance(formatted_body, str) and (pills := _MATRIX_PILL_RE.findall(formatted_body)):
+        return pills[:_MAX_MENTIONED_USER_IDS]
+    return None
 
 
 def _split_room_mentioned_agents(
@@ -253,16 +255,27 @@ def mentions_another_participant(
     room: nio.MatrixRoom,
 ) -> bool | None:
     """Return whom a message mentions: ``None`` nobody, ``False`` this agent, ``True`` only other agents or people."""
-    mentioned_agents, am_i_mentioned, has_non_agent_mentions = check_agent_mentioned(
-        event_source,
-        agent_id,
-        config,
-        runtime_paths,
-        room=room,
-    )
-    if am_i_mentioned:
+    analysis = analyze_message_mentions(event_source, agent_id, config, runtime_paths, room=room)
+    if analysis.am_i_mentioned:
         return False
-    return True if mentioned_agents or has_non_agent_mentions else None
+    if analysis.mentioned_agents or analysis.has_non_agent_mentions:
+        return True
+    # Admission has no requester permissions. Separate possible team requests conservatively;
+    # the turn planner will check what this requester may actually ask for.
+    if len(analysis.raw_mentioned_agents) >= 2:
+        registry = entity_identity_registry(config, runtime_paths)
+        if (
+            len(
+                {
+                    member.full_id
+                    for member in analysis.raw_mentioned_agents
+                    if registry.current_entity_name_for_user_id(member.full_id, include_router=False) in config.agents
+                },
+            )
+            >= 2
+        ):
+            return True
+    return None
 
 
 def _local_thread_history(

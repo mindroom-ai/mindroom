@@ -1027,6 +1027,7 @@ async def test_acceptance_kickoff_gives_only_its_room_to_the_dispatched_model(
     for member in (OWNER, CO_OWNER, _agent(paths, "mind_alice"), _agent(paths, "mind_bob")):
         room.add_member(member, member, None)
 
+    bot.client.rooms[OTHER_ROOM] = room
     await announce_acceptance(ContactActor(OWNER, None, config, paths, lambda _name: bot), record, "mind_alice")
 
     [kickoff] = bot.client.room_send.await_args_list
@@ -1049,7 +1050,6 @@ async def test_acceptance_kickoff_gives_only_its_room_to_the_dispatched_model(
             "type": "m.room.message",
         },
     )
-    bot.client.rooms[OTHER_ROOM] = room
     await admit_dispatch_event(bot._journal_dispatcher, room, event, EventKind.MESSAGE, EventClass.ACTIONABLE)
     await bot._journal_dispatcher.drain_once()
     await drain_coalescing(bot)

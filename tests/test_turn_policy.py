@@ -26,7 +26,7 @@ from mindroom.constants import ROUTER_AGENT_NAME, SKIP_MENTIONS_KEY, TEAM_MEMBER
 from mindroom.conversation_resolver import MessageContext
 from mindroom.custom_tools.thread_move import _plan_thread_copy
 from mindroom.dispatch_source import ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND
-from mindroom.entity_resolution import entity_identity_registry
+from mindroom.entity_resolution import entity_identity_registry, persisted_owner_matrix_id
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.interactive_models import InteractivePrompt, interactive_prompt_content
 from mindroom.logging_config import get_logger
@@ -579,22 +579,33 @@ async def test_mentioning_two_agents_forms_explicit_team_for_owner_only(config: 
 
 
 @pytest.mark.asyncio
-async def test_dm_room_with_multiple_agents_forms_auto_team(config: Config) -> None:
-    """Untagged DM-room messages auto-team all visible agents."""
-    policy = _policy_for(config, "general")
-    room = _room_with_members(_SENDER, _entity_id(config, "general").full_id, _entity_id(config, "research").full_id)
-
+@pytest.mark.parametrize("tags_owner", [False, True])
+async def test_dm_auto_team_with_an_absent_mention(config: Config, *, tags_owner: bool) -> None:
+    """A lone absent tag does not block DM auto-team; a tag of the owner still asks for silence."""
     config.agents["absent"] = AgentConfig(display_name="Absent")
-    persist_entity_accounts(config, runtime_paths_for(config))
-    context = replace(_context(), unjoined_mentioned_agents=[_entity_id(config, "absent")])
+    paths = runtime_paths_for(config)
+    persist_entity_accounts(config, paths)
+    policy = _policy_for(config, "general")
+    room = _room_with_members(_SENDER, policy.deps.matrix_id.full_id, _entity_id(config, "research").full_id)
+    room.members_synced = True
+    owner_id = persisted_owner_matrix_id(paths)
+    assert owner_id is not None
+    event = _text_event(f"{owner_id} @absent check this" if tags_owner else "@absent check this")
+    mentions = analyze_message_mentions(event.source, policy.deps.matrix_id, config, paths, room=room)
+    assert mentions.unjoined_mentioned_agents == [_entity_id(config, "absent")]
+    context = replace(_context(), has_non_agent_mentions=mentions.has_non_agent_mentions)
     with patch("mindroom.turn_policy.is_dm_room", new=AsyncMock(return_value=True)) as is_dm_room:
         plan = await _plan(policy, room, _dispatch(context, agent_name="general"))
 
-    is_dm_room.assert_awaited_once_with(policy.deps.runtime.client, _ROOM_ID)
-    assert plan.kind == "respond"
-    assert plan.response_action.kind == "team"
-    assert plan.response_action.form_team.intent is TeamIntent.DM_AUTO_TEAM
-    assert plan.response_action.form_team.mode is TeamMode.COLLABORATE
+    if tags_owner:
+        is_dm_room.assert_not_awaited()
+        assert plan.kind == "ignore"
+    else:
+        is_dm_room.assert_awaited_once_with(policy.deps.runtime.client, _ROOM_ID)
+        assert plan.kind == "respond"
+        assert plan.response_action.kind == "team"
+        assert plan.response_action.form_team.intent is TeamIntent.DM_AUTO_TEAM
+        assert plan.response_action.form_team.mode is TeamMode.COLLABORATE
 
 
 @pytest.mark.asyncio
@@ -1476,14 +1487,20 @@ async def test_desktop_command_mentions_take_precedence_over_its_private_room(
     policy = _policy_for(config, "general", journal_store=journal_store)
     room = _room_with_members(_SENDER, policy.deps.matrix_id.full_id)
     room.members_synced = True
-    for index, (args, name) in enumerate((("disconnect confirm", "research"), ("status", None), ("status", "general"))):
+    cases = (
+        ("disconnect confirm", ["research"]),
+        ("status", []),
+        ("status", ["general"]),
+        ("status", ["general", "general"]),
+    )
+    for index, (args, names) in enumerate(cases):
         event_id = f"$command-{index}"
         command = command_parser.parse(f"!desktop {args}")
         assert command is not None
-        targets = [_entity_id(config, name)] if name is not None else []
+        targets = [_entity_id(config, name) for name in names]
         assert await policy.aims_command_at_me(room, _SENDER, command, targets, source_event_id=event_id) == (
-            name != "research"
+            names != ["research"]
         )
         assert await journal_store.room_event_owner(room.room_id, event_id, "command") == (
-            None if name == "research" else policy.deps.matrix_id.full_id
+            None if names == ["research"] else policy.deps.matrix_id.full_id
         )

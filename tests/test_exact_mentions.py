@@ -108,6 +108,8 @@ async def _sent_card(
 ) -> dict[str, Any]:
     """Send ``text`` from a hook with ``mentions`` and ``wake_mentioned`` and return the Matrix content it sent."""
     client = make_matrix_client_mock(user_id=ROUTER)
+    room = _room_with(ALPHA, BETA)
+    client.rooms = {room.room_id: room}
     transport = AsyncMock(side_effect=delivered_matrix_side_effect("$card"))
     with patch("mindroom.hooks.sender.send_matrix_message", new=transport):
         event_id = await _hook_context(config, route, client).send_message(

@@ -11,11 +11,13 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, unquote, urlsplit
 
 import aiohttp
+import nio
 import pytest
 from structlog.testing import capture_logs
 
 from mindroom.ai import ai_response
 from mindroom.attachments.storage import register_local_attachment
+from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ToolApprovalConfig
 from mindroom.constants import AGENT_AUTHORED_KEY
 from mindroom.custom_tools import matrix_user_writes
@@ -34,6 +36,7 @@ from tests.approval_continuation_helpers import approval_continuation, decided_c
 from tests.conftest import install_model_providers, make_turn_context
 from tests.delegation_helpers import approval_calls_for, approval_executor
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.identity_helpers import persist_entity_accounts
 from tests.matrix_user_helpers import (
     AGENT,
     OWNER,
@@ -58,8 +61,6 @@ from tests.matrix_user_helpers import (
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    import nio
 
     from mindroom.attachments.storage import AttachmentRecord
     from mindroom.config.main import Config
@@ -213,6 +214,41 @@ async def test_send_formats_and_stamps_the_message(
     assert send.query["user_id"] == [OWNER]
     # The room's encryption is read first, by this call's own client.
     assert homeserver.paths()[0] == ENCRYPTION_PATH
+
+
+@pytest.mark.asyncio
+async def test_user_writes_expand_aliases_only_for_members_in_the_bots_synced_room(
+    config: Config,
+    paths: RuntimePaths,
+    homeserver: FakeHomeserver,
+    agent_id: str,
+) -> None:
+    """The ad-hoc owner client does not have the synced roster used to format its writes."""
+    config.agents["hidden"] = AgentConfig(display_name="Hidden Personal Agent")
+    persist_entity_accounts(config, paths, usernames={AGENT: AGENT})
+    room = nio.MatrixRoom(ROOM, agent_id)
+    room.add_member(agent_id, None, None)
+    homeserver.answers[OWN_EVENT_PATH] = text_message("$own", "Before", sender=OWNER)
+    message = f"@{AGENT} can ask @hidden"
+    tool = owner_toolkit(config, paths)
+    with owner_turn(config, paths), homeserver.serving_the_toolkit():
+        turn = get_tool_runtime_context()
+        assert turn is not None
+        turn.client.rooms = {ROOM: room}
+        assert json.loads(await tool.matrix_user_write(action="send", room_id=ROOM, message=message))["status"] == "ok"
+        assert (
+            json.loads(await tool.matrix_user_write(action="edit", room_id=ROOM, event_id="$own", message=message))[
+                "status"
+            ]
+            == "ok"
+        )
+
+    sent, edit = _sent(homeserver)
+    for content in (sent, edit["m.new_content"]):
+        assert "@hidden" in content["body"]
+        assert "Hidden Personal Agent" not in content["formatted_body"]
+        assert current_entity_id("hidden", paths).full_id not in content["formatted_body"]
+        assert content["m.mentions"] == {"user_ids": [agent_id]}
 
 
 @pytest.mark.asyncio

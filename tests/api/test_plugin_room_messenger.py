@@ -116,6 +116,8 @@ def _config(tmp_path: Path, reserved: Mapping[str, list[str]] | None = None) -> 
 def _reader_client(user_id: str = ROUTER, *, joined: bool = True) -> SimpleNamespace:
     """A bot's client, the router's unless named, as room reads see it: joined to the room with ``MEMBERS`` and ``POWER``."""
     room = nio.MatrixRoom(ROOM, user_id)
+    for member in MEMBERS:
+        room.add_member(member, None, None)
     # The router holds the room's highest power, so it is the steward that reads the room while it runs.
     room.power_levels.users[ROUTER] = 100
     return SimpleNamespace(

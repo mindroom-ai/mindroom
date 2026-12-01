@@ -546,6 +546,7 @@ class TurnPolicy:
         is_dm = (
             not context.is_thread
             and not tagged_agents
+            and not context.has_non_agent_mentions
             and len(available_responders_in_room) > 1
             and await is_dm_room(self._client(), room.room_id) is True
         )
@@ -595,7 +596,7 @@ class TurnPolicy:
             )
             if desktop_agent is not None:
                 # A saved claim cannot override Desktop's current room-derived target.
-                if desktop_agent != self.deps.agent_name or (mentioned_agents and list(mentioned_agents) != [me]):
+                if desktop_agent != self.deps.agent_name or (mentioned_agents and set(mentioned_agents) != {me}):
                     return False
                 names_me = True
         joined = cached_joined_member_ids(room)

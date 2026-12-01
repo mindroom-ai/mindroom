@@ -41,6 +41,7 @@ from mindroom.coalescing.batch import (
     RequesterCoalescingOwner,
     active_follow_up_coalescing_key,
     build_prepared_turn,
+    pending_event_addressing,
     requester_coalescing_key,
 )
 from mindroom.coalescing.gate import CoalescingGate, IngressAdmissionClosedError, ReadyPendingEvent
@@ -10121,16 +10122,64 @@ async def test_routed_answer_reads_visible_absent_mentions_without_publishing_th
 
 
 @pytest.mark.asyncio
-async def test_command_addressed_only_to_an_absent_agent_is_not_run(config: Config, tmp_path: Path) -> None:
-    """A command to an absent agent is not mistaken for a room-wide command by the only joined agent."""
+@pytest.mark.parametrize("representation", ["metadata", "html-pill", "plain-text"])
+async def test_command_addressed_to_an_absent_agent_requires_a_pill(
+    config: Config,
+    tmp_path: Path,
+    representation: str,
+) -> None:
+    """A bridged pill targets the command even off-room; bare text does not opt into command parsing."""
     harness = _build_harness(config, tmp_path)
-    room = _room_with_members(config, "general")
-    room.members_synced = True
-    event = _text_event("@Research !help")
-    event.source["content"]["m.mentions"] = {"user_ids": [_entity_user_id(config, "research")]}
+    room = _joined_room(config, "general")
+    event = _text_event("@Research !model")
+    research = _entity_user_id(config, "research")
+    if representation == "metadata":
+        event.source["content"]["m.mentions"] = {"user_ids": [research]}
+    elif representation == "html-pill":
+        event.source["content"]["formatted_body"] = f'<a href="https://matrix.to/#/{research}">@Research</a> !model'
+    facts = harness.ingress.deps.ingress.classify(event, room_id=room.room_id)
+    assert (command_for(facts, event.body) is not None) is (representation != "plain-text")
+
     await harness.deliver(room, event)
-    assert harness.gateway.sent == []
-    assert harness.runner.requests == []
+
+    assert not harness.gateway.sent
+    assert len(harness.runner.requests) == (representation == "plain-text")
+
+
+@pytest.mark.asyncio
+async def test_off_room_team_request_does_not_merge_with_a_follow_up_to_me(config: Config, tmp_path: Path) -> None:
+    """The running agent still answers a follow-up to itself separately from an off-room team request."""
+    config.agents["dev"] = AgentConfig(display_name="Dev")
+    persist_entity_accounts(config, runtime_paths_for(config))
+    harness = _build_harness(config, tmp_path, thread_history=_follow_up_history(config))
+    room = _joined_room(config, "general")
+    idle = asyncio.Event()
+    batches: list[PreparedTurn] = []
+    gate, _ = _follow_up_gate(harness, idle, batches, 2)
+    key = active_follow_up_coalescing_key(room.room_id, _THREAD_ROOT)
+    sources = (
+        _text_event("@dev @research compare these", event_id="$team", thread_id=_THREAD_ROOT),
+        _text_event(
+            "@general answer this separately",
+            event_id="$solo",
+            thread_id=_THREAD_ROOT,
+            origin_server_ts=1_000_001,
+        ),
+    )
+    for event, other in zip(sources, (True, False), strict=True):
+        pending = make_pending_event(event, room, source_kind=MESSAGE_SOURCE_KIND, active_follow_up=True)
+        pending.event = replace(
+            pending.event,
+            for_another_participant=harness.ingress._mentions_another_participant(room, event.source),
+        )
+        assert pending_event_addressing(pending) is other
+        await gate.admit(key, ready_result=ReadyPendingEvent(pending_event=pending))
+    idle.set()
+    await gate.drain_all()
+
+    assert [batch.handled_turn.source_event_ids for batch in batches] == [("$team",), ("$solo",)]
+    [request] = harness.runner.requests
+    assert request.sources.logical_source_event_ids == ("$solo",)
 
 
 @pytest.mark.asyncio
