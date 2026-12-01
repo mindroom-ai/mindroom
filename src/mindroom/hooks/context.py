@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import time
 from dataclasses import dataclass, field
+from datetime import datetime  # noqa: TC003 - public approval payload annotations are resolved at runtime
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -31,6 +32,7 @@ from .types import (
     EVENT_TOOL_BEFORE_CALL,
     EVENT_TOOL_ENVIRONMENT,
     EVENT_TOOL_RESULT_TRANSFORM,
+    ApprovalOutcome,
     EnrichmentCachePolicy,
     EnrichmentItem,
     TurnOutcome,
@@ -692,6 +694,65 @@ class JudgmentCompletedContext(HookContext):
     agent_name: str | None = None
     room_id: str | None = None
     thread_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ApprovalRequestInfo:
+    """One tool-approval card just shown to its requester."""
+
+    # Pass this to ``decide_tool_approval``; ``approval:decided`` reports the same ID.
+    approval_id: str
+    card_event_id: str
+    tool_name: str
+    # The person who asked and alone may decide.
+    requester_id: str
+    # The redacted arguments the card shows, as compact JSON text.
+    arguments_preview: str
+    # Whether the preview omitted part of the call's arguments.
+    arguments_truncated: bool
+    # False when the full arguments could not be shown and the card can only be denied.
+    approvable: bool
+    # The auto-approval durations the card offers; empty when it offers none.
+    auto_approve_minutes: tuple[int, ...]
+    expires_at: datetime
+    # When a scheduled call will run, if this approval is for one; None for an immediate call.
+    scheduled_for: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ApprovalDecisionInfo:
+    """How one tool-approval card shown in Matrix was decided."""
+
+    approval_id: str
+    card_event_id: str
+    tool_name: str
+    outcome: ApprovalOutcome
+    reason: str | None
+    # The person who decided; None when the deadline or MindRoom ended it.
+    decided_by: str | None
+    # Whether this decision started auto-approval for a few minutes.
+    created_timed_grant: bool
+
+
+@dataclass(slots=True, kw_only=True)
+class ApprovalRequestedContext(HookContext):
+    """Context for ``approval:requested``."""
+
+    approval: ApprovalRequestInfo
+    # The agent whose call asks; None only for a card that names none.
+    agent_name: str | None
+    room_id: str
+    thread_id: str | None
+
+
+@dataclass(slots=True, kw_only=True)
+class ApprovalDecidedContext(HookContext):
+    """Context for ``approval:decided``."""
+
+    decision: ApprovalDecisionInfo
+    agent_name: str | None
+    room_id: str
+    thread_id: str | None
 
 
 @dataclass(slots=True)

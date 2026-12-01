@@ -11,6 +11,12 @@ lists, and fails on a change to them until the change is pinned there with `PLUG
 from __future__ import annotations
 
 from mindroom.agent_loop.helper import HelperResult, complete_prompt
+from mindroom.approval.plugin_decisions import (
+    ToolApprovalDecisionRefusedError,
+    ToolApprovalDecisionResult,
+    ToolApprovalDecisionStatus,
+    decide_tool_approval,
+)
 from mindroom.automations import Ask, AutomationContext, Done, automation, automation_threads
 from mindroom.config.main import Config
 from mindroom.constants import ROUTER_AGENT_NAME, VOICE_PREFIX, RuntimePaths, resolve_config_relative_path
@@ -29,6 +35,8 @@ from mindroom.hooks import (
     ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND,
     EVENT_AGENT_STARTED,
     EVENT_AGENT_STOPPED,
+    EVENT_APPROVAL_DECIDED,
+    EVENT_APPROVAL_REQUESTED,
     EVENT_BOT_READY,
     EVENT_COMPACTION_AFTER,
     EVENT_COMPACTION_BEFORE,
@@ -59,6 +67,11 @@ from mindroom.hooks import (
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     AfterResponseContext,
     AgentLifecycleContext,
+    ApprovalDecidedContext,
+    ApprovalDecisionInfo,
+    ApprovalOutcome,
+    ApprovalRequestedContext,
+    ApprovalRequestInfo,
     BeforeResponseContext,
     BoundTurnRerunner,
     CancelledResponseContext,
@@ -181,6 +194,8 @@ __all__ = [
     "ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND",
     "EVENT_AGENT_STARTED",
     "EVENT_AGENT_STOPPED",
+    "EVENT_APPROVAL_DECIDED",
+    "EVENT_APPROVAL_REQUESTED",
     "EVENT_BOT_READY",
     "EVENT_COMPACTION_AFTER",
     "EVENT_COMPACTION_BEFORE",
@@ -215,6 +230,11 @@ __all__ = [
     "AfterResponseContext",
     "AgentLifecycleContext",
     "ApprovalAlias",
+    "ApprovalDecidedContext",
+    "ApprovalDecisionInfo",
+    "ApprovalOutcome",
+    "ApprovalRequestInfo",
+    "ApprovalRequestedContext",
     "Ask",
     "AtlassianConnectionConfig",
     "Audio",
@@ -282,6 +302,9 @@ __all__ = [
     "SystemEnrichContext",
     "TokenCounts",
     "ToolAfterCallContext",
+    "ToolApprovalDecisionRefusedError",
+    "ToolApprovalDecisionResult",
+    "ToolApprovalDecisionStatus",
     "ToolBeforeCallContext",
     "ToolCategory",
     "ToolEnvironmentContext",
@@ -322,6 +345,7 @@ __all__ = [
     "current_call",
     "current_execution_identity",
     "current_plugin_context",
+    "decide_tool_approval",
     "dump_worker_target",
     "emit_custom_event",
     "ensure_worker_service",

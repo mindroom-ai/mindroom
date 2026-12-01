@@ -215,6 +215,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
     from contextlib import AbstractContextManager
 
+    from mindroom.event_journal import EventJournalStore
     from mindroom.orchestration.script_runtime import ScriptRuntimeLifecycle
 
 
@@ -5257,6 +5258,7 @@ class TestMultiAgentOrchestrator:
     async def test_update_config_adopts_a_journal_edit_and_warns_that_it_waits_for_a_restart(
         self,
         tmp_path: Path,
+        journal_store: EventJournalStore,
     ) -> None:
         """A journal edit is adopted, not refused, and the operator is told it is inert until restart.
 
@@ -5279,8 +5281,8 @@ class TestMultiAgentOrchestrator:
         orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths, config=current_config)
         record_opened_event_journal(current_config.event_journal, runtime_paths=runtime_paths)
         plan = ConfigUpdatePlan(new_config=new_config, reply_authorization_changed=True)
-        # The journal this test names is never opened, so nothing holds the approval cards.
-        orchestrator._approval_cards = MagicMock(return_value=None)
+        # The test records the configured journal without opening it.
+        orchestrator._approval_cards = MagicMock(return_value=journal_store.principal("router"))
 
         with (
             patch.object(orchestrator.config_reload, "load_config", return_value=published_config_load(new_config)),

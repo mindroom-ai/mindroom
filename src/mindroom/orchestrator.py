@@ -21,7 +21,9 @@ from mindroom.agent_reply_membership_sync import AgentReplyMembershipSync
 from mindroom.agents import ensure_default_agent_workspaces
 from mindroom.api.app_state import EmbeddedRuntime
 from mindroom.api.startup_probes import serve_startup_probes
+from mindroom.approval.hook_events import ApprovalHookEvents
 from mindroom.approval.manager import approval_card_store, initialize_approval_store
+from mindroom.approval.plugin_decisions import bind_tool_approval_decisions
 from mindroom.approval.recovery import ApprovalRecovery
 from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.approval.transport import ApprovalMatrixTransport
@@ -331,6 +333,7 @@ class _MultiAgentOrchestrator:
         repr=False,
     )
     _hook_lifetime: HookRegistryLifetime = field(init=False, repr=False)
+    _stopping: bool = field(default=False, init=False, repr=False)
     _runtime_shutdown_event: asyncio.Event | None = field(default=None, init=False, repr=False)
     _runtime_ready_event: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
     _computer_runtime: ComputerRuntimeCoordinator = field(init=False, repr=False)
@@ -541,6 +544,7 @@ class _MultiAgentOrchestrator:
             after_reload=self._rooms.publish_room_state,
             config_update_lock=self._config_update_lock,
         )
+        self._approval_hook_events = ApprovalHookEvents(self)
         self._approval_transport = ApprovalMatrixTransport(
             bots=lambda: self.agent_bots,
             room_poster=self.room_poster,
@@ -764,13 +768,16 @@ class _MultiAgentOrchestrator:
 
     def _configure_approval_store_transport(self) -> None:
         """Bind approval transport hooks to the current shared runtime services."""
+        cards = self._approval_cards()
         initialize_approval_store(
             self.runtime_paths,
             transport=self._approval_transport,
-            cards=self._approval_cards(),
+            cards=cards,
             recovery=self._approval_recovery,
             config_getter=lambda: self.config,
         )
+        if not self._stopping:
+            self._approval_hook_events.follow(cards.approvals.signals)
 
     def _running_bots_for_entities(self, entity_names: Iterable[str]) -> list[AgentBot]:
         """Return running bots for the given entity names."""
@@ -1180,8 +1187,9 @@ class _MultiAgentOrchestrator:
             now_ns=time.time_ns(),
         )
 
-    async def _start_runtime(self) -> None:
+    async def _start_runtime(self) -> None:  # noqa: PLR0915 - one ordered startup sequence
         """Run the startup sequence before handing off to the sync loops."""
+        self._stopping = False
         runtime_shutdown_event = self._reset_runtime_shutdown_event()
         self._runtime_ready_event.clear()
         self._approval_recovery.reset_startup_cleanup_gate()
@@ -1254,6 +1262,8 @@ class _MultiAgentOrchestrator:
                 if runtime_shutdown_event.is_set():
                     return
                 self.config_reload.startup_published(config)
+                if not self._stopping:
+                    bind_tool_approval_decisions(self)
                 maintenance_bots = self._running_bots_for_entities(self.agent_bots)
                 self._startup_maintenance.start(
                     maintenance_bots,
@@ -1598,13 +1608,16 @@ class _MultiAgentOrchestrator:
     async def stop(self) -> None:  # noqa: C901, PLR0915 - one ordered shutdown sequence
         """Stop all agent bots."""
         self.running = False
+        self._stopping = True
         self._runtime_ready_event.clear()
         # First, so integration events that arrive from now on are refused instead of reaching stopping bots.
         integration_runtimes = self._unbind_integrations()
+        bind_tool_approval_decisions(None)
         self.fleet.begin_process_shutdown()
         self.agent_cli_registry.close()
         # The runtime's own hooks end now; each bot's end with its stop, after its agent:stopped hooks ran.
         self._hook_lifetime.end()
+        await run_shutdown_step("approval_hook_events", self._approval_hook_events.close())
         if self._runtime_shutdown_event is not None:
             self._runtime_shutdown_event.set()
         self._external_trigger_runtime.unbind()

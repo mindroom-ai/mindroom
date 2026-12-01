@@ -71,14 +71,19 @@ class RecordedApprovalDecision:
     # just offered: a decided call keeps its first decision. None when no card
     # shows the call.
     resolution: dict[str, Any] | None
-    # Whether this attempt is what decided the call.
-    recorded: bool
+    # The decision this attempt committed, after applying the journal's deadline and failure fences.
+    recorded_status: DecisionStatus | None = None
     delivery_id: str | None = None
     card_event_id: str | None = None
     continuation_ready: bool = False
     continuation_entity_name: str | None = None
     continuation_room_id: str | None = None
     source_event_ids: tuple[str, ...] = ()
+
+    @property
+    def recorded(self) -> bool:
+        """Whether this attempt is what decided the call."""
+        return self.recorded_status is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -744,6 +749,24 @@ def card_for_event(
         (principal_id, card_event_id, room_id),
     )
     return None if row is None else _view(row, card_event_id)
+
+
+def card_for_delivery(transaction: Transaction, principal_id: str, *, delivery_id: str) -> ApprovalCardView | None:
+    """Return the card one delivery carries, with the Matrix event that first showed it."""
+    row = transaction.fetchone(
+        f"""
+        SELECT {_VIEW_COLUMNS}, {card_event_of("cards")} AS card_event_id
+        FROM approval_cards AS cards
+        LEFT JOIN matrix_delivery_outbox AS initial
+          ON initial.principal_id = cards.principal_id
+         AND initial.delivery_id = cards.delivery_id
+         AND initial.stage = 'initial'
+        {_VIEW_JOINS}
+        WHERE cards.principal_id = ? AND cards.delivery_id = ?
+        """,  # noqa: S608 - a fixed column list and joins, not input
+        (principal_id, delivery_id),
+    )
+    return None if row is None else _view(row, cast("str | None", row["card_event_id"]))
 
 
 _LIVE_REQUESTS = f"""

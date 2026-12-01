@@ -849,13 +849,14 @@ async def test_live_resolution_logs_room_context_when_terminal_flush_is_deferred
             patch.object(manager, "_worker", return_value=worker),
             patch("mindroom.approval.manager.logger.warning") as warning,
         ):
-            assert not await manager._record_and_flush_resolution(
+            _, flushed = await manager._record_and_flush_resolution(
                 card_view(room_id=room_id),
                 status="denied",
                 reason=None,
                 resolved_by=None,
             )
 
+        assert not flushed
         warning.assert_called_once_with(
             "approval_terminal_delivery_deferred",
             delivery_id="approval-card-1",
