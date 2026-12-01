@@ -292,6 +292,7 @@ class _PreparedCallAgent:
 
     options: CallVoiceAgentOptions
     transcript: CallTranscript
+    config: Config
     execution_identity: ToolExecutionIdentity
     origin_context: CallOriginContext | None
 
@@ -445,6 +446,7 @@ async def maybe_build_call_manager(
     agent_reply_memberships: AgentReplyMembershipIndex,
     response_admission_gate: ResponseAdmissionGate,
     admission_fence: Callable[[], AbstractAsyncContextManager[None]],
+    policy_config_provider: Callable[[], Config] | None = None,
 ) -> CallManager | None:
     """Build a call manager when this agent is configured for voice calls, installing the call extra if needed."""
     if not config.calls.enabled or agent_name not in config.calls.agents:
@@ -476,6 +478,7 @@ async def maybe_build_call_manager(
         agent_reply_memberships=agent_reply_memberships,
         response_admission_gate=response_admission_gate,
         admission_fence=admission_fence,
+        policy_config_provider=policy_config_provider,
     )
 
 
@@ -496,10 +499,12 @@ class CallManager:
         agent_reply_memberships: AgentReplyMembershipIndex,
         response_admission_gate: ResponseAdmissionGate,
         admission_fence: Callable[[], AbstractAsyncContextManager[None]],
+        policy_config_provider: Callable[[], Config] | None = None,
         clock_ms: Callable[[], int] = lambda: int(time.time() * 1000),
     ) -> None:
         self._agent_name = agent_name
         self._config = config
+        self._policy_config_provider = policy_config_provider
         self._call_config: CallProfile = config.calls.resolve_agent_config(agent_name)
         self._client = client
         self._runtime_paths = runtime_paths
@@ -531,7 +536,6 @@ class CallManager:
         # Each room's call in progress, from when its session started until it stopped: its caller and transcript.
         self._live_transcripts: dict[str, tuple[str, CallTranscript]] = {}
         self._shutting_down = False
-        self._allow_mem0_extraction = True
 
     @property
     def active_call_requesters(self) -> tuple[str, ...]:
@@ -833,22 +837,9 @@ class CallManager:
                 requester_ids=sorted(requester_ids),
             )
 
-    def disallow_mem0_extraction(self) -> Callable[[], None]:
-        """Keep call teardown local and return the rollback for a failed reload."""
-        previous = self._allow_mem0_extraction
-        self._allow_mem0_extraction = False
-
-        def restore() -> None:
-            if not self._shutting_down:
-                self._allow_mem0_extraction = previous
-
-        return restore
-
-    async def shutdown(self, *, allow_mem0_extraction: bool = True) -> None:
+    async def shutdown(self) -> None:
         """Leave every active call."""
         self._shutting_down = True
-        if not allow_mem0_extraction:
-            self.disallow_mem0_extraction()
         room_calls = list(self._rooms.values())
         self._rooms.clear()
         starting_calls = [room_call.starting_call for room_call in room_calls if room_call.starting_call is not None]
@@ -1424,9 +1415,10 @@ class CallManager:
                 set_speaking_rate=set_speaking_rate,
                 initial_speaking_rate=_effective_starting_speaking_rate(call_config, logical_call),
             )
+            config = self._config
             transcript = CallTranscript.start(
                 agent_name=self._agent_name,
-                config=self._config,
+                config=config,
                 runtime_paths=self._runtime_paths,
                 execution_identity=tooling.execution_identity,
                 room_id=room_id,
@@ -1453,6 +1445,7 @@ class CallManager:
         return _PreparedCallAgent(
             options=options,
             transcript=transcript,
+            config=config,
             execution_identity=tooling.execution_identity,
             origin_context=origin_context,
         )
@@ -1725,11 +1718,11 @@ class CallManager:
         if (live := self._live_transcripts.get(room_id)) is not None and live[1] is transcript:
             del self._live_transcripts[room_id]
         duration_seconds = transcript.elapsed_seconds()
-        with call_helper_usage(agent.execution_identity, config=self._config, runtime_paths=self._runtime_paths):
+        with call_helper_usage(agent.execution_identity, config=agent.config, runtime_paths=self._runtime_paths):
             await transcript.finalize(
-                config=self._config,
+                config=agent.config,
                 runtime_paths=self._runtime_paths,
-                allow_mem0_extraction=self._allow_mem0_extraction,
+                policy_config_provider=self._policy_config_provider or (lambda: self._config),
             )
         if origin_context is None or self._shutting_down:
             return

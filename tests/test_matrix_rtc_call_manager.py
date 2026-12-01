@@ -10,6 +10,7 @@ import os
 import sys
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from types import MethodType, ModuleType, SimpleNamespace
@@ -115,8 +116,10 @@ from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.registry import build_model_provider
 from mindroom.response_admission import ResponseAdmissionGate, admitted_response_decision
+from mindroom.runtime_shutdown import effective_policy_config, incoming_reload_config
 from mindroom.token_counting.counts import count
 from mindroom.token_counting.families import openai_model_counter
+from mindroom.tool_system.plugins import PluginGeneration, dispose_plugins
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_tool_execution_identity
 from mindroom.usage.stats import collect_admin_usage
 from tests.access_schema_support import refresh_memberships
@@ -519,6 +522,7 @@ def _manager(
     wait_for_admission_or_shutdown: Callable[[], Awaitable[bool]] | None = None,
     bridge_factory: Callable[[str, bool], FakeBridge] | None = None,
     agent_name: str = "helper",
+    policy_config_provider: Callable[[], Config] | None = None,
 ) -> CallManager:
     admission_gate = response_admission_gate or ResponseAdmissionGate()
 
@@ -537,6 +541,7 @@ def _manager(
         get_invited_rooms_by_agent=get_invited_rooms_by_agent or (lambda: invited_rooms_by_agent or {}),
         clock_ms=clock_ms,
         agent_reply_memberships=agent_reply_memberships or AgentReplyMembershipIndex(),
+        policy_config_provider=policy_config_provider,
         **_admission(admission_gate, wait_for_admission_or_shutdown or wait_for_admission),
     )
 
@@ -4120,9 +4125,10 @@ async def test_mem0_call_ended_by_shutdown_flushes_transcript_and_honors_policy(
     client = _client()
     client.room_get_state.return_value = _state_response(_remote_member_event(), _agent_call_state_event())
     bridge = FakeBridge()
+    runtime = _MultiAgentOrchestrator(test_runtime_paths(tmp_path), config=config)
+    memberships = await _grant_room_memberships(config, client, tmp_path) if reload != "none" else None
     incoming = _incoming_mem0_call_config(config, reload)
-    memberships = await _grant_room_memberships(config, client, tmp_path) if incoming is not None else None
-    gate = ResponseAdmissionGate()
+    gate = runtime.response_admission_gate
     manager = _manager(
         client,
         bridge,
@@ -4131,6 +4137,7 @@ async def test_mem0_call_ended_by_shutdown_flushes_transcript_and_honors_policy(
         tool_support=_origin_tool_support(),
         agent_reply_memberships=memberships,
         response_admission_gate=gate,
+        policy_config_provider=lambda: effective_policy_config(runtime, runtime.config),
     )
     await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
     transcript = _record_two_minute_exchange(bridge)
@@ -4138,7 +4145,6 @@ async def test_mem0_call_ended_by_shutdown_flushes_transcript_and_honors_policy(
     if incoming is None:
         await manager.shutdown()
     else:
-        runtime = _MultiAgentOrchestrator(test_runtime_paths(tmp_path), config=config)
         agent_user = AgentMatrixUser(
             agent_name="helper",
             display_name="Helper",
@@ -4148,21 +4154,22 @@ async def test_mem0_call_ended_by_shutdown_flushes_transcript_and_honors_policy(
         bot = AgentBot(agent_user, rooms=[ROOM_ID], orchestrator=runtime)
         bot._call_manager = manager
         runtime.fleet.add(bot.agent_name, bot)
-        quiesce_matrix_ingestion = bot.quiesce_matrix_ingestion
 
         async def quiesce_and_revoke_grant() -> None:
-            await quiesce_matrix_ingestion()
+            await AgentBot.quiesce_matrix_ingestion(bot)
             assert memberships is not None
-            assert manager._allow_mem0_extraction is allow_mem0
             _leave_grant_room(memberships, config)
             await bot.revoke_reply_authorized_calls()
             assert bridge.closed  # Teardown happened before AgentBot.stop().
 
         monkeypatch.setattr(bot, "quiesce_matrix_ingestion", quiesce_and_revoke_grant)
+        monkeypatch.setattr("mindroom.orchestrator.prepare_managed_accounts", AsyncMock())
+        monkeypatch.setattr(runtime.fleet, "create", AsyncMock())
+        monkeypatch.setattr(runtime, "_sync_runtime_support_services", AsyncMock())
         plan = ConfigUpdatePlan(new_config=incoming, restart=frozenset({bot.agent_name}))
         assert gate.close_if_idle()
         try:
-            await runtime._stop_replaced_entities(config, plan)
+            await runtime._apply_config_update_plan(config, plan)
         finally:
             gate.reopen()
     await _drain_background_tasks(manager)
@@ -4179,12 +4186,10 @@ async def test_mem0_call_ended_by_shutdown_flushes_transcript_and_honors_policy(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["remove", "stop"])
-@pytest.mark.parametrize("previous", [True, False], ids=["previously-allowed", "previously-denied"])
 async def test_failed_reload_restores_the_surviving_call_managers_mem0_setting(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     phase: str,
-    previous: bool,
 ) -> None:
     """An uncommitted denial must not affect the still-running call manager, even when reload is cancelled."""
     config = _config()
@@ -4192,33 +4197,86 @@ async def test_failed_reload_restores_the_surviving_call_managers_mem0_setting(
     runtime = _MultiAgentOrchestrator(test_runtime_paths(tmp_path), config=config)
     user = AgentMatrixUser(agent_name="helper", display_name="Helper", user_id=BOT_USER, password=TEST_PASSWORD)
     bot = AgentBot(user, rooms=[ROOM_ID], orchestrator=runtime)
-    manager = _manager(_client(), FakeBridge(), tmp_path, config=config)
+    client = _client()
+    client.room_get_state.return_value = _state_response(_remote_member_event())
+    bridge = FakeBridge()
+    manager = _manager(
+        client,
+        bridge,
+        tmp_path,
+        config=config,
+        policy_config_provider=lambda: effective_policy_config(runtime, runtime.config),
+    )
     bot._call_manager = manager
     runtime.fleet.add(bot.agent_name, bot)
-    if not previous:
-        manager.disallow_mem0_extraction()
+    await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
+    _record_two_minute_exchange(bridge)
+    add_memory = AsyncMock()
+    monkeypatch.setattr("mindroom.matrix_rtc.transcript.add_agent_memory", add_memory)
     incoming = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
-    plan = ConfigUpdatePlan(new_config=incoming, restart=frozenset({bot.agent_name}))
+    plan = ConfigUpdatePlan(new_config=incoming, stop=frozenset({bot.agent_name}), plugin_changes=("demo",))
+    staged = PluginGeneration()
+    monkeypatch.setattr("mindroom.orchestrator.prepare_plugins", lambda *_args: staged)
+    dispose = MagicMock(wraps=dispose_plugins)
+    monkeypatch.setattr("mindroom.orchestrator.dispose_plugins", dispose)
+    phase_started = asyncio.Event()
 
-    async def fail(*_args: object, **_kwargs: object) -> None:
-        assert not manager._allow_mem0_extraction
-        raise asyncio.CancelledError
+    async def block_teardown(*_args: object, **_kwargs: object) -> None:
+        phase_started.set()
+        await asyncio.Future()
 
-    monkeypatch.setattr(runtime.fleet, phase, fail)
-    with pytest.raises(asyncio.CancelledError):
-        await runtime._stop_replaced_entities(config, plan)
+    monkeypatch.setattr(runtime.fleet, phase, block_teardown)
+    reload_task = asyncio.create_task(runtime._apply_config_update_plan(config, plan))
+    try:
+        await asyncio.wait_for(phase_started.wait(), timeout=1)
+        assert effective_policy_config(runtime, runtime.config) is incoming
+    finally:
+        reload_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reload_task
 
+    dispose.assert_called_once_with(staged)
+    assert runtime.config is config
+    assert effective_policy_config(runtime, config) is config
     assert runtime.fleet.bots[bot.agent_name] is bot
     assert bot.call_manager is manager
-    assert manager._allow_mem0_extraction is previous
+    assert not bridge.closed
+    add_memory.assert_not_awaited()
+    await manager.shutdown()
+    assert bridge.closed
+    add_memory.assert_awaited_once()
+    assert "Book the train" in add_memory.await_args.args[0]
+
+
+def test_incoming_reload_config_is_runtime_local(tmp_path: Path) -> None:
+    """One runtime's uncommitted policy never overrides a second runtime's published policy."""
+    first = _MultiAgentOrchestrator(test_runtime_paths(tmp_path / "first"), config=_config())
+    second = _MultiAgentOrchestrator(test_runtime_paths(tmp_path / "second"), config=_config())
+    incoming = first.config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+
+    with incoming_reload_config(first, incoming):
+        assert effective_policy_config(first, first.config) is incoming
+        assert effective_policy_config(second, second.config) is second.config
+
+    assert effective_policy_config(first, first.config) is first.config
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("allow_mem0", [True, False])
-async def test_shutdown_keeps_the_real_file_memory_reference(tmp_path: Path, allow_mem0: bool) -> None:
-    """A file-memory agent always records the relative transcript reference, even on a kill-switch restart."""
+@pytest.mark.parametrize("reload", ["unchanged-trust", "replace-embedder"])
+async def test_late_call_finalization_uses_pinned_config_and_published_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reload: str,
+) -> None:
+    """A late finalizer neither adopts a different backend nor trusts a replaced Mem0 destination."""
     config = _config()
-    config.agents["helper"].memory_backend = "file"
+    config.agents["helper"].memory_backend = "mem0"
+    incoming = _incoming_mem0_call_config(config, reload)
+    assert incoming is not None
+    if reload == "unchanged-trust":
+        incoming.agents["helper"].memory_backend = "none"
+    add_memory = AsyncMock()
+    monkeypatch.setattr("mindroom.matrix_rtc.transcript.add_agent_memory", add_memory)
     client = _client()
     client.room_get_state.return_value = _state_response(_remote_member_event())
     bridge = FakeBridge()
@@ -4226,7 +4284,40 @@ async def test_shutdown_keeps_the_real_file_memory_reference(tmp_path: Path, all
     await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
     transcript = _record_two_minute_exchange(bridge)
 
-    await manager.shutdown(allow_mem0_extraction=allow_mem0)
+    manager.update_config(incoming)
+    await manager.shutdown()
+
+    if reload == "unchanged-trust":
+        add_memory.assert_awaited_once()
+        assert add_memory.await_args.args[2] is config
+    else:
+        add_memory.assert_not_awaited()
+    assert transcript.path.read_text(encoding="utf-8").endswith("Booked\n")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deny_incoming", [False, True])
+async def test_shutdown_keeps_the_real_file_memory_reference(tmp_path: Path, deny_incoming: bool) -> None:
+    """A file-memory agent always records the relative transcript reference, even on a kill-switch restart."""
+    config = _config()
+    config.agents["helper"].memory_backend = "file"
+    client = _client()
+    client.room_get_state.return_value = _state_response(_remote_member_event())
+    bridge = FakeBridge()
+    runtime = _MultiAgentOrchestrator(test_runtime_paths(tmp_path), config=config)
+    manager = _manager(
+        client,
+        bridge,
+        tmp_path,
+        config=config,
+        policy_config_provider=lambda: effective_policy_config(runtime, runtime.config),
+    )
+    await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
+    transcript = _record_two_minute_exchange(bridge)
+
+    incoming = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+    with incoming_reload_config(runtime, incoming) if deny_incoming else nullcontext():
+        await manager.shutdown()
 
     assert transcript.path.read_text(encoding="utf-8").endswith("Booked\n")
     memory = (transcript.reference_root / "MEMORY.md").read_text(encoding="utf-8")

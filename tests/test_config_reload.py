@@ -21,6 +21,7 @@ from structlog.testing import capture_logs
 
 import mindroom.orchestrator as orchestrator_module
 import mindroom.tool_system.plugin_imports as plugin_module
+from mindroom.ai_policy import is_mem0_extraction_allowed
 from mindroom.bot import AgentBot
 from mindroom.config.agent import AgentConfig, RoomConfig, TeamConfig
 from mindroom.config.ai_policy import AIPolicyConfig
@@ -53,7 +54,12 @@ from mindroom.personal_agents import _append_personal_agent_roster_entry
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_sources import Owned, ResponseSources, SourceFate
-from mindroom.runtime_shutdown import SYNC_RESTART_SHUTDOWN
+from mindroom.runtime_shutdown import (
+    CONFIG_RELOAD_SHUTDOWN,
+    ENTITY_REMOVED_SHUTDOWN,
+    SYNC_RESTART_SHUTDOWN,
+    effective_policy_config,
+)
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.tool_system.plugins import PluginGeneration, PluginReloadResult, config_plugins
 from tests.bot_helpers import make_test_agent_bot
@@ -3304,6 +3310,8 @@ async def _reload_with_bots(
     current_config: Config,
     new_config: Config,
     entities: Iterable[str],
+    *,
+    on_bot_stop: Callable[[_MultiAgentOrchestrator], None] | None = None,
 ) -> tuple[_MultiAgentOrchestrator, dict[str, AsyncMock], MagicMock]:
     """Reload a running runtime from one config to another; return it, its first bots, and the whole-index fence."""
     orchestrator = _MultiAgentOrchestrator(runtime_paths_for(current_config), config=current_config)
@@ -3320,6 +3328,9 @@ async def _reload_with_bots(
         )
         for name in entities
     }
+    if on_bot_stop is not None:
+        for bot in bots.values():
+            bot.stop.side_effect = lambda **_: on_bot_stop(orchestrator)
     install_bots(orchestrator, bots)
     with (
         patch.object(orchestrator.config_reload, "load_config", return_value=published_config_load(new_config)),
@@ -3378,7 +3389,7 @@ async def test_replacing_an_agent_unreadies_only_rooms_it_observes() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("blocked_purpose", ["memory", "embedding", "all"])
 async def test_reload_passes_incoming_mem0_denial_to_replaced_and_removed_bots(blocked_purpose: str) -> None:
-    """Teardown happens under the retiring config but receives the incoming Mem0 decision."""
+    """Both removal and restart stop their bots before publication, but see the incoming policy."""
     old = _owner_reload_config(["lobby"])
     new = _owner_reload_config(["lobby"], display_name="Generalist")
     new.agents.pop("other")
@@ -3388,12 +3399,24 @@ async def test_reload_passes_incoming_mem0_denial_to_replaced_and_removed_bots(b
         else AIPolicyConfig.model_validate({"default": "any", "purposes": {blocked_purpose: []}})
     )
 
-    _, bots, _ = await _reload_with_bots(old, new, (ROUTER_AGENT_NAME, "general", "other"))
+    def assert_incoming_policy(runtime: _MultiAgentOrchestrator) -> None:
+        assert runtime.config is old
+        effective = effective_policy_config(runtime, runtime.config)
+        assert effective is new
+        assert not is_mem0_extraction_allowed(old, effective)
 
-    for name in ("general", "other"):
-        bots[name].stop.assert_awaited_once()
-        intent = bots[name].stop.await_args.kwargs["shutdown_intent"]
-        assert not intent.allow_mem0_extraction
+    runtime, bots, _ = await _reload_with_bots(
+        old,
+        new,
+        (ROUTER_AGENT_NAME, "general", "other"),
+        on_bot_stop=assert_incoming_policy,
+    )
+
+    bots["other"].stop.assert_awaited_once_with(shutdown_intent=ENTITY_REMOVED_SHUTDOWN)
+    bots["general"].stop.assert_awaited_once_with(shutdown_intent=CONFIG_RELOAD_SHUTDOWN)
+    assert runtime.config is new
+    assert effective_policy_config(runtime, runtime.config) is runtime.config
+    assert effective_policy_config(runtime, old) is old  # The override did not leak past publication.
 
 
 @pytest.mark.asyncio

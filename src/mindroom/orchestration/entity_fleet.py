@@ -240,7 +240,7 @@ class EntityFleet:
         slots = self._existing(entity_names)
         if not slots:
             return
-        await self._prepare_change(slots, intent)
+        await self._prepare_change(slots)
         bots = [slot.bot for slot in slots.values()]
         cancellations: list[asyncio.CancelledError] = []
         quiesce_results = await _phase(cancellations, *(bot.quiesce_matrix_ingestion() for bot in bots))
@@ -276,12 +276,7 @@ class EntityFleet:
         for name in slots:
             del self._slots[name]
 
-    async def remove(
-        self,
-        entity_names: Iterable[str],
-        *,
-        intent: RuntimeShutdownIntent = ENTITY_REMOVED_SHUTDOWN,
-    ) -> set[str]:
+    async def remove(self, entity_names: Iterable[str]) -> set[str]:
         """Remove entities no longer configured: settle approvals, leave rooms, stop, and end their replies.
 
         Each step that acts on Matrix or the journal runs only for entities whose
@@ -292,7 +287,8 @@ class EntityFleet:
         slots = self._existing(entity_names)
         if not slots:
             return set()
-        await self._prepare_change(slots, intent)
+        await self._prepare_change(slots)
+        intent = ENTITY_REMOVED_SHUTDOWN
         failures: list[BaseException] = []
         cancellations: list[asyncio.CancelledError] = []
         prepare_results = await _phase(
@@ -425,17 +421,7 @@ class EntityFleet:
     def _existing(self, entity_names: Iterable[str]) -> dict[str, _EntitySlot]:
         return {name: self._slots[name] for name in sorted(set(entity_names)) if name in self._slots}
 
-    def disallow_call_mem0_extraction(self, entity_names: Iterable[str]) -> list[Callable[[], None]]:
-        """Fence retiring call managers before any observer teardown can revoke a grant; return their rollbacks."""
-        return [
-            restore
-            for slot in self._existing(entity_names).values()
-            if (restore := slot.bot.disallow_call_mem0_extraction()) is not None
-        ]
-
-    async def _prepare_change(self, slots: dict[str, _EntitySlot], intent: RuntimeShutdownIntent) -> None:
-        if not intent.allow_mem0_extraction:
-            self.disallow_call_mem0_extraction(slots)
+    async def _prepare_change(self, slots: dict[str, _EntitySlot]) -> None:
         for slot in slots.values():
             await cancel_task(slot.retry_task)
             slot.retry_task = None

@@ -14,6 +14,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.calls import CallsConfig, RealtimeCallProfile
 from mindroom.config.main import Config
 from mindroom.matrix_rtc import transcript as transcript_module
@@ -317,18 +318,57 @@ async def test_finalize_removes_credentials_from_the_transcript_sent_to_mem0(
 
 
 @pytest.mark.asyncio
+async def test_finalize_checks_mem0_policy_after_reading_the_transcript(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A policy update during local I/O suppresses extraction without losing the transcript."""
+    config = _config()
+    live_config = config
+    denied = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+    transcript = _transcript(tmp_path, config)
+    transcript.record("user", "Ping", time.time())
+    read = transcript_module.read_regular_file_within_root
+
+    def read_then_deny(root: Path | int, relative_path: str | Path, *, truncate: bool) -> bytes:
+        nonlocal live_config
+        data = read(root, relative_path, truncate=truncate)
+        live_config = denied
+        return data
+
+    monkeypatch.setattr(transcript_module, "read_regular_file_within_root", read_then_deny)
+    add_memory = AsyncMock()
+    monkeypatch.setattr(transcript_module, "add_agent_memory", add_memory)
+
+    await transcript.finalize(
+        config=config,
+        runtime_paths=test_runtime_paths(tmp_path),
+        policy_config_provider=lambda: live_config,
+    )
+
+    assert live_config is denied
+    assert transcript.path.read_text(encoding="utf-8").endswith("**user**: Ping\n")
+    add_memory.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_file_memory_stores_workspace_relative_reference(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """File memory points at the transcript without duplicating its contents."""
+    """File memory points at the transcript without duplicating its contents, even under a deny-all policy."""
     add_memory = AsyncMock()
     monkeypatch.setattr("mindroom.matrix_rtc.transcript.add_agent_memory", add_memory)
     config = _config(memory_backend="file")
     transcript = _transcript(tmp_path, config)
     transcript.record("user", "Ping", time.time())
 
-    await transcript.finalize(config=config, runtime_paths=test_runtime_paths(tmp_path))
+    denied = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+    await transcript.finalize(
+        config=config,
+        runtime_paths=test_runtime_paths(tmp_path),
+        policy_config_provider=lambda: denied,
+    )
 
     memory_content = add_memory.await_args.args[0]
     assert f"Transcript: calls/{transcript.path.name}" in memory_content

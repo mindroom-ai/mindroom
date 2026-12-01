@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from mindroom.ai_policy import is_mem0_extraction_allowed
 from mindroom.config.resolution import memory_backend as agent_memory_backend
 from mindroom.logging_config import get_logger
 from mindroom.matrix_rtc.spoken_turns import spoken_continuation
@@ -25,6 +26,7 @@ from mindroom.path_confinement import open_directory_within_root, open_regular_f
 from mindroom.runtime_resolution import resolve_agent_runtime
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
     from typing import TextIO
 
@@ -252,7 +254,7 @@ class CallTranscript:
         *,
         config: Config,
         runtime_paths: RuntimePaths,
-        allow_mem0_extraction: bool = True,
+        policy_config_provider: Callable[[], Config] | None = None,
     ) -> None:
         """Flush remaining turns and store a memory reference, unless disabled or Mem0 extraction is refused."""
         duration_minutes = max(1, round(self.elapsed_seconds() / 60))
@@ -270,7 +272,7 @@ class CallTranscript:
         if not self._spoken:
             return
         memory_backend = agent_memory_backend(config, self.agent_name)
-        if memory_backend == "none" or (memory_backend == "mem0" and not allow_mem0_extraction):
+        if memory_backend == "none":
             return
         transcript_path = self.path.relative_to(self.reference_root).as_posix()
         summary = (
@@ -288,6 +290,9 @@ class CallTranscript:
                     truncate=True,
                 )
                 memory_content = f"{summary}\n\n{redact_memory_text(transcript.decode('utf-8', errors='replace'))}"
+                effective_config = policy_config_provider() if policy_config_provider is not None else config
+                if not is_mem0_extraction_allowed(config, effective_config):
+                    return
             await add_agent_memory(
                 memory_content,
                 self.agent_name,

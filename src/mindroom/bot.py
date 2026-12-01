@@ -63,6 +63,7 @@ from mindroom.runtime_shutdown import (
     ResponseShutdownTimeoutError,
     RuntimeShutdownIntent,
     ShutdownBudget,
+    effective_policy_config,
     restart_reason_category_for,
 )
 from mindroom.timestamp_formatting import format_timestamp_ms
@@ -1477,10 +1478,6 @@ class AgentBot:
         call_manager = self._call_manager
         return () if call_manager is None else call_manager.active_call_requesters
 
-    def disallow_call_mem0_extraction(self) -> Callable[[], None] | None:
-        """Fence call memory before quiescing can revoke access to an active call."""
-        return None if self._call_manager is None else self._call_manager.disallow_mem0_extraction()
-
     def schedule_pending_invite_reconciliation(self) -> None:
         """Recheck cached invites in the background while this bot accepts work, so its own drain covers the task."""
         if not self._accepting_work or self.client is None:
@@ -1770,6 +1767,7 @@ class AgentBot:
             agent_reply_memberships=self._runtime_view.agent_reply_memberships,
             response_admission_gate=self._runtime_view.response_admission_gate,
             admission_fence=self._runtime_view.admission_fence,
+            policy_config_provider=lambda: effective_policy_config(self.orchestrator, self.config),
         )
 
         call_manager = self._call_manager
@@ -2093,7 +2091,7 @@ class AgentBot:
         self._calls_full_reconcile_pending = False
         self._call_rooms_reconcile_pending = set()
         if call_manager is not None:
-            await call_manager.shutdown(allow_mem0_extraction=shutdown_intent.allow_mem0_extraction)
+            await call_manager.shutdown()
 
         failures: list[BaseException] = []
         await self._release(
