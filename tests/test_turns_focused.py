@@ -112,6 +112,7 @@ from mindroom.journal_dispatch import JournalCallbacks, JournalDispatcher, _rout
 from mindroom.llm.messages import Message
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import build_edit_event_content
+from mindroom.matrix.client_visible_messages import RawRoomEventResponse
 from mindroom.matrix.conversation_reads import ConversationReader  # noqa: TC001
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.large_messages import prepare_large_message
@@ -9975,11 +9976,11 @@ async def test_routed_answer_reads_visible_absent_mentions_without_publishing_th
             "m.new_content": {"msgtype": "m.text", "body": "@revised please check"},
         }
         event.source["unsigned"] = {"m.relations": {"m.replace": edit.source}}
-    read = nio.RoomGetEventResponse()
-    read.event = event
-    client.room_get_event.side_effect = None
-    client.room_get_event.return_value = (
-        nio.RoomGetEventError("Deleted", "M_NOT_FOUND") if case == "missing-source" else read
+    client.access_token = "test-token"  # noqa: S105
+    client._send.return_value = (
+        nio.RoomGetEventError("Deleted", "M_NOT_FOUND")
+        if case == "missing-source"
+        else RawRoomEventResponse.from_dict(event.source, room.room_id)
     )
     context = await receiver.ingress.deps.resolver.extract_dispatch_context(room, routed, thread_id=None)
     assert [agent.full_id for agent in context.all_mentioned_agents] == [_entity_user_id(config, "general")]

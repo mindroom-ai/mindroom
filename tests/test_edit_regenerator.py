@@ -23,6 +23,7 @@ from mindroom.edit_regenerator import EditRegenerator, EditRegeneratorDeps
 from mindroom.entity_resolution import persisted_bot_user_ids
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.ingress import HookIngressPolicy, IngressHookRunner
+from mindroom.matrix.client_visible_messages import RawRoomEventResponse
 from mindroom.matrix.event_info import EventInfo
 from mindroom.message_target import MessageTarget
 from mindroom.response_admission import ResponseAdmissionRefusedError
@@ -522,19 +523,19 @@ async def test_coalesced_edit_rebuilds_combined_prompt(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source", ["thread-history", "room-event", "recorded-prompt"])
+@pytest.mark.parametrize("source", ["thread-history", "room-event", "missing-event"])
 async def test_coalesced_edit_keeps_an_unedited_siblings_absent_mention(
     tmp_path: Path,
     source: str,
 ) -> None:
-    """Regenerating after an untagged sibling changes keeps context from the rest of the living batch."""
+    """Use mentions from readable siblings, not guesses based on their recorded text."""
     first, last = "$first", "$last"
-    sibling_body = "@research compare the figures" if source == "recorded-prompt" else "Ask Build Engineer"
+    sibling_body = "@research compare the figures" if source == "missing-event" else "Ask Build Engineer"
     record = _turn_record(
         source_event_ids=(first, last),
         source_event_prompts={first: sibling_body, last: "Use June"},
         source_event_metadata=_source_metadata(first, last),
-        thread_id=None if source == "room-event" else THREAD_ID,
+        thread_id=THREAD_ID if source == "thread-history" else None,
     )
     harness = _harness(tmp_path, turn_record=record)
     harness.config.agents["research"] = AgentConfig(display_name="Research")
@@ -553,29 +554,37 @@ async def test_coalesced_edit_keeps_an_unedited_siblings_absent_mention(
                 content=mention_content,
             ),
         )
-    elif source == "room-event":
+    else:
         harness.context.thread_history = ()
         client = harness.regenerator.deps.runtime.client
         assert isinstance(client, AsyncMock)
-        read = nio.RoomGetEventResponse()
-        read.event = nio.RoomMessageText.from_dict(
-            {
-                "type": "m.room.message",
-                "event_id": first,
-                "sender": USER_ID,
-                "origin_server_ts": 1_000_000,
-                "content": mention_content,
-            },
+        client.access_token = "test-token"  # noqa: S105
+        client._send.return_value = (
+            RawRoomEventResponse.from_dict(
+                {
+                    "type": "m.room.message",
+                    "event_id": first,
+                    "sender": USER_ID,
+                    "origin_server_ts": 1_000_000,
+                    "content": mention_content,
+                },
+                harness.room.room_id,
+            )
+            if source == "room-event"
+            else nio.RoomGetEventError("Deleted", "M_NOT_FOUND")
         )
-        client.room_get_event.return_value = read
     event, info = _edit_event(original_event_id=last, new_body="Use July instead")
 
     await _handle_edit(harness, event, info)
 
     call = harness.generate_response.await_args
     assert call is not None
-    [note] = call.args[0].transient_enrichment_items
-    assert note.text == "Research was mentioned but is not in this room and cannot see this message."
+    expected = (
+        []
+        if source == "missing-event"
+        else ["Research was mentioned but is not in this room and cannot see this message."]
+    )
+    assert [note.text for note in call.args[0].transient_enrichment_items] == expected
 
 
 @pytest.mark.asyncio

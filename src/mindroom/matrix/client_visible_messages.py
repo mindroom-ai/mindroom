@@ -8,6 +8,8 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, TypeIs
 
 import nio
+from nio.responses import Response, verify
+from nio.schemas import Schemas
 
 from mindroom.constants import STREAM_STATUS_KEY
 from mindroom.entity_resolution import current_internal_sender_ids
@@ -23,6 +25,8 @@ from mindroom.matrix.visible_body import bundled_visible_body_preview, visible_b
 from mindroom.tool_system.events import body_without_tool_markers
 
 if TYPE_CHECKING:
+    from nio.events import BadEventType
+
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
@@ -698,11 +702,28 @@ async def resolve_latest_visible_messages(
     return messages_by_event_id
 
 
+@dataclass
+class RawRoomEventResponse(Response):
+    """A point read that does not let nio replace Megolm events during response handling."""
+
+    event: nio.Event | BadEventType
+
+    @classmethod
+    @verify(Schemas.room_event, nio.RoomGetEventError, pass_arguments=False)
+    def from_dict(cls, parsed_dict: dict[str, Any], room_id: str) -> RawRoomEventResponse | nio.RoomGetEventError:
+        """Keep the original wire event and any bundled relations."""
+        event = nio.Event.parse_event(parsed_dict)
+        if isinstance(event, nio.MegolmEvent):
+            event.room_id = room_id
+        return cls(event)
+
+
 async def read_visible_message(client: nio.AsyncClient, room_id: str, event_id: str) -> ResolvedVisibleMessage | None:
     """Read one optional visible message, folding the same-sender replacement bundled by Matrix."""
     try:
-        response = await client.room_get_event(room_id, event_id)
-        if not isinstance(response, nio.RoomGetEventResponse):
+        method, path = nio.Api.room_get_event(client.access_token, room_id, event_id)
+        response = await client._send(RawRoomEventResponse, method, path, response_data=(room_id,))
+        if not isinstance(response, RawRoomEventResponse):
             return None
         original = response.event.source
         if has_redaction_marker(original) or not (
@@ -723,6 +744,7 @@ async def read_visible_message(client: nio.AsyncClient, room_id: str, event_id: 
 
 __all__ = [
     "EditCandidates",
+    "RawRoomEventResponse",
     "ResolvedVisibleMessage",
     "apply_latest_edits_to_messages",
     "bundled_replacement_body",

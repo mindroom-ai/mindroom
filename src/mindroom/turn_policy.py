@@ -593,10 +593,11 @@ class TurnPolicy:
                 requester_user_id,
                 args_text=command.args.get("args_text", ""),
             )
-            # A saved claim cannot override Desktop's current room-derived target.
-            if desktop_agent != self.deps.agent_name or (mentioned_agents and list(mentioned_agents) != [me]):
-                return False
-            names_me = True
+            if desktop_agent is not None:
+                # A saved claim cannot override Desktop's current room-derived target.
+                if desktop_agent != self.deps.agent_name or (mentioned_agents and list(mentioned_agents) != [me]):
+                    return False
+                names_me = True
         joined = cached_joined_member_ids(room)
         # Device-named selections and matching Desktop commands do not wait for other responders' grants.
         candidates = [

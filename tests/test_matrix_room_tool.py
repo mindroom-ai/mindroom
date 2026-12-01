@@ -24,7 +24,7 @@ from mindroom.custom_tools.attachment_helpers import room_access_allowed
 from mindroom.custom_tools.matrix_room import MatrixRoomTools
 from mindroom.interactive_models import InteractivePrompt, interactive_prompt_content
 from mindroom.matrix import room_thread_reads
-from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+from mindroom.matrix.client_visible_messages import RawRoomEventResponse, ResolvedVisibleMessage, read_visible_message
 from mindroom.matrix.room_history_reads import RoomThreadsPageError
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -2733,6 +2733,48 @@ async def test_threads_plaintext_room_without_latest_reply_skips_latest_event_fa
         ("$plain_title", "your_turn"),
     ]
     ctx.client.room_get_event_relations.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_visible_event_read_folds_an_encrypted_bundled_replacement() -> None:
+    """A raw point read keeps the replacement bundle even though Megolm decryption strips unsigned."""
+    client = make_matrix_client_mock()
+    client.access_token = "test-token"  # noqa: S105
+    room_id, sender = "!room:localhost", "@alice:localhost"
+    edit = _encrypted_wire_event(
+        "$edit",
+        sender=sender,
+        ts=2_000,
+        relates_to={"rel_type": "m.replace", "event_id": "$original"},
+    )
+    original = _encrypted_wire_event(
+        "$original",
+        sender=sender,
+        ts=1_000,
+        unsigned={"m.relations": {"m.replace": edit}},
+    )
+    new_content = {"msgtype": "m.text", "body": "Ask Research", "m.mentions": {"user_ids": ["@research:localhost"]}}
+    decrypt = _install_fake_megolm_decrypt(
+        client,
+        {
+            "$original": {"msgtype": "m.text", "body": "Ask @dev"},
+            "$edit": {"msgtype": "m.text", "body": "* Ask Research", "m.new_content": new_content},
+        },
+    )
+
+    async def send(response_class: type, method: str, path: str, response_data: tuple[str]) -> object:
+        assert method == "GET"
+        assert "/event/" in path
+        assert response_class is RawRoomEventResponse
+        return RawRoomEventResponse.from_dict(original, *response_data)
+
+    client._send.side_effect = send
+    message = await read_visible_message(client, room_id, "$original")
+
+    assert message is not None
+    assert message.content == new_content
+    assert (message.body, message.latest_event_id, message.edited_timestamp) == ("Ask Research", "$edit", 2_000)
+    assert [call.args[0].event_id for call in decrypt.call_args_list] == ["$original", "$edit"]
 
 
 @pytest.mark.asyncio

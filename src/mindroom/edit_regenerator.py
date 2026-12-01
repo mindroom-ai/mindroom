@@ -309,9 +309,12 @@ class EditRegenerator:
         edited_id = record.prompt_source_event_id(edited.source_event_id)
         siblings = [source_id for source_id in edited.live_source_event_ids if source_id != edited_id]
         sources = await latest_visible_sources(self._client(), room.room_id, siblings, context.thread_history)
-        prompts = record.source_event_prompts or {}
-        contents = (sources[key].content if key in sources else {"body": prompts.get(key, "")} for key in siblings)
-        mentions = unjoined_mentions_in_contents(contents, room, self.deps.runtime.config, self.deps.runtime_paths)
+        mentions = unjoined_mentions_in_contents(
+            (source.content for source in sources.values()),
+            room,
+            self.deps.runtime.config,
+            self.deps.runtime_paths,
+        )
         return list(dict.fromkeys((*context.unjoined_mentioned_agents, *mentions)))
 
     async def _request(

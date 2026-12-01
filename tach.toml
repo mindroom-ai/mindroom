@@ -10907,6 +10907,7 @@ from = ["mindroom.matrix.voice_message"]
 
 [[interfaces]]
 expose = [
+    "RawRoomEventResponse",
     "ResolvedVisibleMessage",
     "bundled_replacement_candidates",
     "decrypt_bundled_replacement",
