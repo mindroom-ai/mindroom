@@ -1753,6 +1753,26 @@ async def test_direct_claude_native_compaction_keeps_operator_timeout(tmp_path: 
     assert wire.requests[0].extensions["timeout"]["read"] == 7.0
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"request_params": {"messages": []}},
+        {"request_params": {"extra_body": {"messages": []}}},
+        {"betas": ["compact-2026-01-12"]},
+    ],
+    ids=["raw-messages", "extra-messages", "older-beta"],
+)
+def test_direct_claude_skips_managed_compaction_with_an_incompatible_wire_override(
+    tmp_path: Path,
+    overrides: dict[str, Any],
+) -> None:
+    """MindRoom cannot prove the raw prefix, or negotiate both compaction protocols."""
+    model = route_provider("anthropic", tmp_path, Wire(), extra_kwargs=overrides)
+    assert not model.capabilities.native_compaction_on_demand
+    assert not model.capabilities.native_compaction_client_triggered
+    assert native_settings(model) is None
+
+
 def test_native_compaction_checkpoints_are_bound_to_the_endpoint(tmp_path: Path) -> None:
     """Two Messages endpoints do not share a checkpoint, even for the same Claude ID."""
     wire = Wire(sse_reply([]))

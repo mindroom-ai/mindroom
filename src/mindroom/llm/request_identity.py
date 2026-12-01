@@ -29,7 +29,7 @@ _UNSENT_FIELDS = frozenset({"id", "created_at", "from_history", "metrics"})
 
 
 def cache_routing_digest(model_params: Mapping[str, Any]) -> str | None:
-    """Fingerprint the cache key, session, and retention when the provider uses them."""
+    """Fingerprint authored cache routing, including the upstream selected at a gateway."""
     params = model_params.get("request_params")
     if not isinstance(params, Mapping):
         params = {}
@@ -43,12 +43,15 @@ def cache_routing_digest(model_params: Mapping[str, Any]) -> str | None:
         "prompt_cache_retention",
         params.get("prompt_cache_retention", model_params.get("prompt_cache_retention")),
     )
-    if key is None and session_id is None and extended is None and retention is None:
+    provider_routing = extra.get("provider", params.get("provider"))
+    if key is None and session_id is None and extended is None and retention is None and provider_routing is None:
         return None
     # Keep existing cache-key/session stamps interoperable when the route has no retention setting.
     routing = [key, session_id]
     if extended is not None or retention is not None:
         routing += [extended, retention]
+    if provider_routing is not None:
+        routing.append(provider_routing)
     return hashlib.sha256(stable_serialize(routing).encode("utf-8", "surrogatepass")).hexdigest()
 
 

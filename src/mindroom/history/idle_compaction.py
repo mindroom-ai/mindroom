@@ -210,10 +210,16 @@ def _idle_replay_budget(
     size = fork.sizer.size(fork.request, now=now)
     if size.tokens < threshold:
         return None
+    model = fork.sizer.model
     if not size.cache.is_warm:
         reason = "cache_not_warm"
+    elif (
+        fork.request.native_compaction is not None
+        and model.capabilities.native_compaction_on_demand
+        and (fork.context_window <= 0 or size.tokens > fork.input_limit_tokens)
+    ):
+        reason = "exceeds_context_window"
     else:
-        model = fork.sizer.model
         before = estimate_prompt_visible_history_tokens(
             session=session,
             history_settings=inputs.history_settings,
@@ -321,7 +327,7 @@ async def compact_idle_scope(
                 kind="idle",
                 mode="native",
                 reason="native_checkpoint_unavailable",
-                scope=context.scope.key,
+                scope=owner_scope(session).key,
                 session_id=session.session_id,
                 request_tokens=request_tokens,
                 threshold_tokens=idle_threshold,

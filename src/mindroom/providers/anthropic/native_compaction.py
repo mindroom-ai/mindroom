@@ -9,6 +9,7 @@ The shared selection and route rules live in :mod:`mindroom.native_compaction`.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -27,7 +28,7 @@ from mindroom.providers.anthropic.legacy_stored_turns import current_claude_turn
 from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
 
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import NativeCompactionReplay
@@ -93,11 +94,15 @@ def on_demand_native_compaction_supported(
     endpoint: str | None,
 ) -> bool:
     """Only the direct Messages API supports this beta; its signed replay conflicts with a remaining task budget."""
+    params = settings.request_params or {}
+    sent = (params, params.get("extra_body"))
     task_budget = (settings.effective_output_config() or {}).get("task_budget") or {}
     return (
         route == "anthropic"
         and endpoint == ANTHROPIC_BASE_URL_DEFAULT
         and task_budget.get("remaining") is None
+        and COMPACTION_BETA not in (settings.betas or ())
+        and not any(isinstance(body, Mapping) and "messages" in body for body in sent)
         and native_compaction_supported(route=route, model_id=model_id, settings=settings, endpoint=endpoint)
     )
 

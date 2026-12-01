@@ -143,7 +143,8 @@ async def prepare_native_before_reply(
     trigger, fit_limit, session = plan.trigger_tokens, plan.fit_limit_tokens, context.session
     if session is None or trigger is None or fit_limit is None:
         return None
-    prefix = replace(request, messages=request.messages[: -len(frame.turn.in_request_order())])
+    turn_count = len(frame.turn.in_request_order())
+    prefix = replace(request, messages=request.messages[: len(request.messages) - turn_count])
     if _native_anchor(session, prefix, runs) is None:
         return None
     prefix_size, (_, overhead) = await asyncio.to_thread(
