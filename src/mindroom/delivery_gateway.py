@@ -528,7 +528,7 @@ class MatrixCompactionLifecycle:
     target: MessageTarget
     reply_to_event_id: str | None
 
-    def record_idle(self, pending: PendingIdleCompaction) -> bool:  # noqa: ARG002
+    def record_idle(self, pending: PendingIdleCompaction, on_delivered: Callable[[], Awaitable[None]]) -> bool:  # noqa: ARG002
         """Leave idle compactions for a reply rather than sending a separate notice."""
         return False
 
@@ -1136,9 +1136,17 @@ class DeliveryGateway:
             if write.handle is not None:
                 write.handle.note(row.applied)
 
+        async def send(claimed: MatrixDelivery) -> str:
+            delivered = await self._send_claimed(claimed)
+            if write.handle is not None and claimed.reply_row is not None and not claimed.reply_row.placeholder_only:
+                await write.handle.compactions.mark_delivered(
+                    delivered.content_sent.get(constants.COMPACTIONS_CONTENT_KEY),
+                )
+            return delivered.event_id
+
         try:
             delivery = await self._response_delivery(
-                self._send_claimed_event,
+                send,
                 handoff=self.deps.turn_handoff,
             ).deliver_reply_row(
                 ReplyRowRequest(

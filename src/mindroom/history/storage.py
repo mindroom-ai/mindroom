@@ -279,9 +279,18 @@ def set_pending_idle_compaction(
     *,
     session: ConversationSession,
     pending: PendingIdleCompaction | None,
+    expected_id: str | None = None,
 ) -> None:
-    """Store or clear the idle compaction waiting to be shown, preserving other metadata."""
-    storage.update_metadata(session, partial(with_pending_idle_compaction, pending=pending))
+    """Store or clear the pending entry, matching ``expected_id`` when given."""
+
+    def change(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
+        if expected_id is not None:
+            current = history_scope_state_from_metadata(metadata).pending_idle_compaction
+            if current is None or current.id != expected_id:
+                return metadata
+        return with_pending_idle_compaction(metadata, pending)
+
+    storage.update_metadata(session, change)
 
 
 def update_pruned_tool_outputs(

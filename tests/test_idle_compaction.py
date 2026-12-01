@@ -35,6 +35,7 @@ from mindroom.history.session_context import create_scope_session_storage
 from mindroom.history.storage import latest_summary_row_id, read_scope_state, remove_history_of_redacted_events
 from mindroom.history.summary_fork import clear_fork_frames, remember_fork_frame, warm_frame_key
 from mindroom.history.types import HistoryScope
+from mindroom.hooks import EVENT_COMPACTION_AFTER, CompactionHookContext, HookBindings, HookRegistry, hook
 from mindroom.llm.errors import QUOTA_EXHAUSTED, AuthenticationFailed, ProviderError
 from mindroom.llm.messages import Message
 from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE, FIXED_5M_PROMPT_CACHE
@@ -64,7 +65,7 @@ from tests.conftest import (
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, usage
 from tests.fakes.summary_model import summary_model, summary_steps, summary_turn
-from tests.history_helpers import RecordingCompactionLifecycle, seed_summary, stamp_request_identity
+from tests.history_helpers import RecordingCompactionLifecycle, _plugin, seed_summary, stamp_request_identity
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -92,6 +93,7 @@ class _Bot:
     principal: PrincipalStore
     lifecycle: ResponseLifecycleCoordinator = field(default_factory=ResponseLifecycleCoordinator)
     redactions: dict[str, str | None] = field(default_factory=dict)
+    hooks: HookBindings = field(default_factory=HookBindings)
     client: AsyncMock = field(default_factory=AsyncMock)
     running: bool = True
     accepting_work: bool = True
@@ -153,6 +155,7 @@ class _Bot:
             turn_id=turn_id,
             conversation_reader=make_conversation_reader_mock(),
             relations=make_relation_lookup(),
+            hooks=self.hooks,
         )
 
 
@@ -516,7 +519,42 @@ async def test_idle_completion_logs_usage_and_attempt_attribution(idle_compactio
     assert pending is not None
     assert pending.started_at == (_T0 + 204) * 1000
     assert pending.duration_ms == event["duration_ms"]
-    assert pending.summary_row_id is not None
+    assert pending.summary_row_id == latest_summary_row_id(store, session)
+
+
+@pytest.mark.asyncio
+async def test_idle_compaction_marker_survives_stopping_during_after_hook(idle_compaction_env: _Environment) -> None:
+    """Stopping the worker after the summary commits must not lose its reply entry."""
+    case = idle_compaction_env
+    store = case.seed()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    @hook(EVENT_COMPACTION_AFTER)
+    async def after(ctx: CompactionHookContext) -> None:
+        assert ctx.kind == "idle"
+        entered.set()
+        await release.wait()
+
+    case.bot.hooks = HookBindings(registry=HookRegistry.from_plugins([_plugin("idle-after", [after])]))
+    case.note()
+    case.now += 204
+    await case.service.sync(case.config)
+    try:
+        async with asyncio.timeout(5):
+            await entered.wait()
+            assert _stored(store).summary is not None
+            stop = asyncio.create_task(case.service.stop())
+            await asyncio.sleep(0)  # Let stop issue cancellation before releasing the hook.
+            release.set()
+            await stop
+    finally:
+        release.set()
+        await case.service.stop()
+
+    session = _stored(store)
+    assert session.summary is not None
+    pending = read_scope_state(session).pending_idle_compaction
+    assert pending is not None
     assert pending.summary_row_id == latest_summary_row_id(store, session)
 
 
@@ -526,7 +564,7 @@ async def test_pending_idle_compaction_reaches_only_a_visible_reply_with_the_sam
     idle_compaction_env: _Environment,
     change: str | None,
 ) -> None:
-    """A fresh prep can pick up the stored compaction once, but not after its summary stops being current."""
+    """A fresh prep can attach the stored compaction, but not after its summary stops being current."""
     case = idle_compaction_env
     store = case.seed()
     case.note()
@@ -585,10 +623,7 @@ async def test_pending_idle_compaction_reaches_only_a_visible_reply_with_the_sam
         ]
     else:
         assert recorder.content() is None
-    assert read_scope_state(_stored(store)).pending_idle_compaction is None
-    next_reply = ReplyCompactions()
-    await prepare(compaction_lifecycle=ReplyCompactionLifecycle(next_reply, notice))
-    assert next_reply.content() is None
+    assert read_scope_state(_stored(store)).pending_idle_compaction == (pending if change is None else None)
 
 
 @pytest.mark.asyncio

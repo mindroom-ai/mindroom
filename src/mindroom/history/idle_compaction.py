@@ -242,10 +242,6 @@ def _idle_replay_budget(
     return None
 
 
-async def _identity_complete(outcome: CompactionOutcome) -> CompactionOutcome:
-    return outcome
-
-
 async def compact_idle_scope(
     context: ScopeSessionContext,
     inputs: HistoryPreparationInputs,
@@ -307,26 +303,10 @@ async def compact_idle_scope(
         before_request=before_request,
         clock=clock,
     )
-    outcome = await compact_scope_history(
-        storage=storage,
-        session=session,
-        mode="auto",
-        kind="idle",
-        summarizer=summarizer,
-        available_history_budget=cap,
-        max_summary_tokens=cap,
-        before_tokens=before,
-        replay_window_tokens=plan.replay_window_tokens,
-        threshold_tokens=idle_threshold,
-        progress=None,
-        complete=_identity_complete,
-        model=fork.sizer.model,
-        fork=fork,
-        fork_only=True,
-        require_unmodified_tail=True,
-        guard_commit=guard_commit,
-    )
-    if outcome is not None:
+
+    async def complete(outcome: CompactionOutcome) -> CompactionOutcome:
+        assert session.summary is not None
+        assert session.summary.row_id is not None
         duration_ms = max(0, int((time.monotonic() - started_mono) * 1000))
         pending = PendingIdleCompaction(
             id=uuid4().hex,
@@ -338,15 +318,18 @@ async def compact_idle_scope(
             runs_before=outcome.runs_before,
             compacted_run_count=outcome.compacted_run_count,
             history_budget_tokens=outcome.history_budget_tokens,
-            summary_row_id=session.summary.row_id if session.summary is not None else None,
+            summary_row_id=session.summary.row_id,
         )
 
         def persist(opened: ConversationStore) -> None:
             # The append loaded its own row id. Do not adopt a different summary if the log changed since.
-            if pending.summary_row_id is not None and latest_summary_row_id(opened, session) == pending.summary_row_id:
+            if latest_summary_row_id(opened, session) == pending.summary_row_id:
                 set_pending_idle_compaction(opened, session=session, pending=pending)
 
-        await run_session_storage_operation(lambda: storage, persist)
+        try:
+            await run_session_storage_operation(lambda: storage, persist)
+        except Exception:
+            logger.exception("Could not persist idle compaction reply entry", session_id=session.session_id)
         tok = last_usage.tokens if last_usage is not None else None
         logger.info(
             "Idle compaction completed",
@@ -363,4 +346,23 @@ async def compact_idle_scope(
             cache_age_s=cache_age_s,
             duration_ms=duration_ms,
         )
-    return outcome
+        return outcome
+
+    return await compact_scope_history(
+        storage=storage,
+        session=session,
+        mode="auto",
+        kind="idle",
+        summarizer=summarizer,
+        available_history_budget=cap,
+        max_summary_tokens=cap,
+        before_tokens=before,
+        replay_window_tokens=plan.replay_window_tokens,
+        threshold_tokens=idle_threshold,
+        progress=None,
+        complete=complete,
+        model=fork.sizer.model,
+        fork=fork,
+        require_unmodified_tail=True,
+        guard_commit=guard_commit,
+    )

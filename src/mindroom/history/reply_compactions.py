@@ -10,10 +10,13 @@ from __future__ import annotations
 import copy
 import json
 import time
+from dataclasses import asdict
 from typing import TYPE_CHECKING, Protocol
 from uuid import uuid4
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from mindroom.history.types import (
         CompactionLifecycle,
         CompactionLifecycleFailure,
@@ -59,6 +62,7 @@ class ReplyCompactions:
     def __init__(self) -> None:
         self._entries: list[dict[str, object]] = []
         self._progress: _ReplyProgress | None = None
+        self._on_idle_delivered: dict[str, Callable[[], Awaitable[None]]] = {}
         self.version: int = 0
 
     def bind(self, progress: _ReplyProgress) -> None:
@@ -69,31 +73,36 @@ class ReplyCompactions:
         """Detach the delivery, which no longer shows the reply."""
         self._progress = None
 
-    def record_idle(self, pending: PendingIdleCompaction) -> bool:
+    def record_idle(self, pending: PendingIdleCompaction, on_delivered: Callable[[], Awaitable[None]]) -> bool:
         """Place a completed idle compaction before any reply progress."""
         if any(entry["id"] == pending.id for entry in self._entries):
             return True
         if self._progress is not None and self._progress.has_progress():
             return False
-        entry: dict[str, object] = {
-            "id": pending.id,
-            "phase": "pre_turn",
-            "mode": "idle",
-            "after_tool": 0,
-            "status": "success",
-            "started_at": pending.started_at,
-            "duration_ms": pending.duration_ms,
-            "summary_model": _capped("summary_model", pending.summary_model),
-            "before_tokens": pending.before_tokens,
-            "after_tokens": pending.after_tokens,
-            "runs_before": pending.runs_before,
-            "compacted_run_count": pending.compacted_run_count,
-        }
-        if pending.history_budget_tokens is not None:
-            entry["history_budget_tokens"] = pending.history_budget_tokens
+        entry = asdict(pending)
+        del entry["summary_row_id"]  # Only the store needs to know which summary is current.
+        if pending.history_budget_tokens is None:
+            del entry["history_budget_tokens"]
+        entry.update(
+            phase="pre_turn",
+            mode="idle",
+            after_tool=0,
+            status="success",
+            summary_model=_capped("summary_model", pending.summary_model),
+        )
         self._entries.append(entry)
+        self._on_idle_delivered[pending.id] = on_delivered
         self.version += 1
         return True
+
+    async def mark_delivered(self, entries: object) -> None:
+        """Acknowledge only entries present in this successful write's payload."""
+        if not self._on_idle_delivered or not isinstance(entries, list):
+            return
+        for entry in entries:
+            match entry:
+                case {"id": str(entry_id)} if (notify := self._on_idle_delivered.pop(entry_id, None)) is not None:
+                    await notify()
 
     def start(self, event: CompactionLifecycleStart) -> str:
         """Record a running compaction where the reply stands, and return its id.
@@ -154,9 +163,9 @@ class ReplyCompactionLifecycle:
         self._recorder = recorder
         self._notice = notice
 
-    def record_idle(self, pending: PendingIdleCompaction) -> bool:
+    def record_idle(self, pending: PendingIdleCompaction, on_delivered: Callable[[], Awaitable[None]]) -> bool:
         """Report idle compaction on the reply only."""
-        return self._recorder.record_idle(pending)
+        return self._recorder.record_idle(pending, on_delivered)
 
     async def start(self, event: CompactionLifecycleStart) -> str | None:
         """Send a manual compaction's notice, or record an automatic one on the reply."""

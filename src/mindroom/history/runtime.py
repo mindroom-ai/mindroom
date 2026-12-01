@@ -441,11 +441,16 @@ async def prepare_scope_history(  # noqa: C901
         partial(_prepare_scope_state_for_run, session=session, execution_plan=execution_plan),
     )
     pending = state.pending_idle_compaction
-    if pending is not None and compaction_lifecycle is not None and compaction_lifecycle.record_idle(pending):
-        await run_session_storage_operation(
-            lambda: scope_context.storage,
-            partial(set_pending_idle_compaction, session=session, pending=None),
-        )
+    if pending is not None and compaction_lifecycle is not None:
+        clear = partial(set_pending_idle_compaction, session=session, pending=None, expected_id=pending.id)
+
+        async def on_delivered() -> None:
+            try:
+                await run_session_storage_operation(lambda: scope_context.storage, clear)
+            except Exception:
+                logger.exception("Could not clear delivered idle compaction entry", session_id=session.session_id)
+
+        compaction_lifecycle.record_idle(pending, on_delivered)
     visible_runs = scope_visible_runs(session)
     native_history = configure_native(session=session, runs=visible_runs)
     if state.force_compact_before_next_run and native_history is not None:
@@ -1004,9 +1009,8 @@ def _prepare_scope_state_for_run(
         )
     pending = state.pending_idle_compaction
     if pending is not None and (
-        session.summary is None
-        or (pending.summary_row_id is not None and latest_summary_row_id(storage, session) != pending.summary_row_id)
+        session.summary is None or latest_summary_row_id(storage, session) != pending.summary_row_id
     ):
-        set_pending_idle_compaction(storage, session=session, pending=None)
+        set_pending_idle_compaction(storage, session=session, pending=None, expected_id=pending.id)
         state = replace(state, pending_idle_compaction=None)
     return state

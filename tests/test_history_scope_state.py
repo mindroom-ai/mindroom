@@ -105,18 +105,24 @@ def test_pending_idle_compaction_preserves_other_history_metadata(storage: Conve
         },
     }
     session = seed_session(storage, _session("session-1", metadata=metadata))
-    pending = PendingIdleCompaction("idle-1", 123, 0, "summary-model", 800, 80, 2, 2)
+    pending = PendingIdleCompaction("idle-1", 123, 0, "summary-model", 800, 80, 2, 2, summary_row_id=1)
     set_pending_idle_compaction(storage, session=session, pending=pending)
     reloaded = storage.load_session(session.session_id)
     assert reloaded is not None
     assert read_scope_state(reloaded).pending_idle_compaction == pending
-    set_pending_idle_compaction(storage, session=session, pending=None)
+    replacement = replace(pending, id="idle-2")
+    set_pending_idle_compaction(storage, session=reloaded, pending=replacement)
+    set_pending_idle_compaction(storage, session=session, pending=None, expected_id=pending.id)
+    assert read_scope_state(session).pending_idle_compaction == replacement
+    set_pending_idle_compaction(storage, session=session, pending=None, expected_id=replacement.id)
     assert storage.read_session_metadata(session.session_id) == metadata
 
 
-@pytest.mark.parametrize("invalid", [{"duration_ms": -1}, {"runs_before": True}, {"summary_row_id": "1"}])
+@pytest.mark.parametrize("invalid", [{"duration_ms": -1}, {"runs_before": True}, {"summary_row_id": "1"}, {}])
 def test_malformed_pending_idle_metadata_is_ignored(invalid: dict[str, object]) -> None:
-    pending = asdict(PendingIdleCompaction("idle-1", 123, 0, "summary-model", 800, 80, 2, 2))
+    pending = asdict(PendingIdleCompaction("idle-1", 123, 0, "summary-model", 800, 80, 2, 2, summary_row_id=1))
+    if not invalid:
+        del pending["summary_row_id"]
     state = history_scope_state_from_metadata(
         {
             MINDROOM_HISTORY_METADATA_KEY: {

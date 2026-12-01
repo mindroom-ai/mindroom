@@ -93,7 +93,7 @@ from tests.fakes.summary_model import summary_model
 from tests.fakes.token_counter import fake_token_counter, quarter_tokens
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
     import pytest
 
@@ -250,7 +250,7 @@ class RecordingCompactionLifecycle:
     events: list[object] = field(default_factory=list)
     start_event_id: str | None = "$compaction"
 
-    def record_idle(self, pending: PendingIdleCompaction) -> bool:  # noqa: ARG002
+    def record_idle(self, pending: PendingIdleCompaction, on_delivered: Callable[[], Awaitable[None]]) -> bool:  # noqa: ARG002
         return False
 
     async def start(self, event: CompactionLifecycleStart) -> str | None:

@@ -10,6 +10,7 @@ from mindroom.constants import MINDROOM_HISTORY_METADATA_KEY
 from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
     from datetime import datetime
 
     from mindroom.config.models import CompactionConfig
@@ -164,8 +165,8 @@ class PendingIdleCompaction:
     after_tokens: int
     runs_before: int
     compacted_run_count: int
+    summary_row_id: int
     history_budget_tokens: int | None = None
-    summary_row_id: int | None = None
 
     @classmethod
     def from_metadata(cls, raw: object) -> PendingIdleCompaction | None:
@@ -180,16 +181,17 @@ class PendingIdleCompaction:
                 "after_tokens": int(after),
                 "runs_before": int(runs),
                 "compacted_run_count": int(compacted),
+                "summary_row_id": int(row_id),
             }:
                 counts = (started_at, duration_ms, before, after, runs, compacted)
                 if not entry_id or not model or any(type(n) is not int or n < 0 for n in counts):
                     return None
-                budget, row_id = raw.get("history_budget_tokens"), raw.get("summary_row_id")
+                budget = raw.get("history_budget_tokens")
                 if budget is not None and (type(budget) is not int or budget < 0):
                     return None
-                if row_id is not None and (type(row_id) is not int or row_id <= 0):
+                if type(row_id) is not int or row_id <= 0:
                     return None
-                return cls(entry_id, started_at, duration_ms, model, before, after, runs, compacted, budget, row_id)
+                return cls(entry_id, started_at, duration_ms, model, before, after, runs, compacted, row_id, budget)
         return None
 
 
@@ -437,8 +439,8 @@ class CompactionLifecycleFailure:
 class CompactionLifecycle(Protocol):
     """Report compaction as a notice or on the reply."""
 
-    def record_idle(self, pending: PendingIdleCompaction) -> bool:
-        """Return whether the reply accepted this completed idle compaction."""
+    def record_idle(self, pending: PendingIdleCompaction, on_delivered: Callable[[], Awaitable[None]]) -> bool:
+        """Record onto the reply if possible and invoke ``on_delivered`` once Matrix accepts it."""
 
     async def start(self, event: CompactionLifecycleStart) -> str | None:
         """Report a compaction's start and return a handle its later events carry back, or ``None`` to get none."""

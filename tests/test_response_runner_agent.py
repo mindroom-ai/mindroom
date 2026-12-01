@@ -63,8 +63,13 @@ from mindroom.final_delivery import (
     TurnProgress,
     outcome_label,
 )
-from mindroom.history.storage import with_force_compaction
-from mindroom.history.types import CompactionLifecycleStart, CompactionOutcome, HistoryScope
+from mindroom.history.storage import (
+    latest_summary_row_id,
+    read_scope_state,
+    set_pending_idle_compaction,
+    with_force_compaction,
+)
+from mindroom.history.types import CompactionLifecycleStart, CompactionOutcome, HistoryScope, PendingIdleCompaction
 from mindroom.hooks import (
     EVENT_MESSAGE_AFTER_RESPONSE,
     EVENT_MESSAGE_BEFORE_RESPONSE,
@@ -135,6 +140,7 @@ from tests.conftest import (
     unwrap_extracted_collaborator,
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call
+from tests.history_helpers import seed_summary
 from tests.journal_membership_helpers import admit_room_membership
 from tests.judgment_helpers import install_judgment_post
 from tests.response_attempt_helpers import install_direct_response_admission
@@ -3013,6 +3019,65 @@ class TestAgentBot(AgentBotTestBase):
         assert compaction_notice_kwargs["target"].resolved_thread_id == root_event_id
         assert compaction_notice_kwargs["reply_to_event_id"] == root_event_id
         assert "thread_summary_!test:localhost_$root_event" in scheduled_names
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streamed", [False, True], ids=["collected", "streamed"])
+    async def test_pending_idle_compaction_waits_for_matrix_delivery(
+        self,
+        mock_agent_user: AgentMatrixUser,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        streamed: bool,
+    ) -> None:
+        """A hook-suppressed answer doesn't consume the entry; a Matrix write carrying it does."""
+
+        @hook(EVENT_MESSAGE_BEFORE_RESPONSE)
+        async def suppress_hidden(ctx: BeforeResponseContext) -> None:
+            if ctx.draft.envelope.source_event_id == "$hidden":
+                ctx.draft.suppress = True
+
+        config = self._config_for_storage(tmp_path)
+        bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
+        install_direct_response_admission(bot)
+        bot.client = _make_matrix_client_mock()
+        unique_room_send_responses(bot.client, prefix="$response")
+        _set_knowledge_for_agent(bot, MagicMock(return_value=None))
+        bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins(
+            [_hook_plugin("idle", [suppress_hidden])],
+        )
+        model = ScriptedModel([answer("Hidden answer"), answer("Visible answer"), answer("Later answer")])
+        install_model_providers(monkeypatch, {"default": model})
+
+        scope = HistoryScope("agent", bot.agent_name)
+        storage = bot._conversation_state_writer.create_storage(None, scope=scope)
+        session_id = MessageTarget.resolve("!test:localhost", "$thread", "$hidden").session_id
+        session = ConversationSession(session_id=session_id, kind="agent", owner_id=bot.agent_name)
+        seed_summary(storage, session, scope, "Earlier work summarized")
+        row_id = latest_summary_row_id(storage, session)
+        assert row_id is not None
+        pending = PendingIdleCompaction("idle-entry", 123, 45, "default", 1800, 80, 2, 2, summary_row_id=row_id)
+        set_pending_idle_compaction(storage, session=session, pending=pending)
+
+        async def reply(source: str, *, streaming: bool = False) -> FinalDeliveryOutcome:
+            envelope = request_envelope(reply_to_event_id=source, thread_id="$thread", agent_name=bot.agent_name)
+            request = _response_request(reply_to_event_id=source, thread_id="$thread", response_envelope=envelope)
+            return await _respond(bot, request, streaming=streaming)
+
+        assert (await reply("$hidden")).ending == Suppressed(Suppression.HOOK)
+        assert read_scope_state(storage.load_session(session_id)).pending_idle_compaction == pending
+        bot.client.room_send.reset_mock()
+        assert (await reply("$visible", streaming=streamed)).ending == Completed()
+        assert any(
+            entry["id"] == pending.id
+            for send in bot.client.room_send.await_args_list
+            for entry in send.kwargs["content"].get(COMPACTIONS_CONTENT_KEY, ())
+        )
+        assert read_scope_state(storage.load_session(session_id)).pending_idle_compaction is None
+        bot.client.room_send.reset_mock()
+        assert (await reply("$later")).ending == Completed()
+        assert all(
+            COMPACTIONS_CONTENT_KEY not in send.kwargs["content"] for send in bot.client.room_send.await_args_list
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("streamed", [False, True], ids=["collected", "streamed"])

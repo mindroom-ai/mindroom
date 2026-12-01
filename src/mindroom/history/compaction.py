@@ -238,7 +238,7 @@ def compaction_hooks_registered(*event_names: str) -> bool:
 
 
 @timed("system_prompt_assembly.history_prepare.compaction")
-async def compact_scope_history(
+async def compact_scope_history(  # noqa: C901
     *,
     storage: ConversationStore,
     session: ConversationSession,
@@ -262,8 +262,8 @@ async def compact_scope_history(
 
     ``max_summary_tokens`` is the most history the reply can replay; no chunk whose summary exceeds it, as ``model``'s
     route sizes it, is stored. ``progress`` receives progress after each stored chunk that leaves runs to replay, and
-    ``complete`` receives the outcome after the last stored chunk. ``guard_commit`` gates just the storage append,
-    not the model request or hooks. Idle compaction always requires a warm fork, and propagates summary budget errors.
+    ``complete`` receives the outcome after the last stored chunk. For idle compaction the commit guard covers
+    completion as well as the append, but not the model request or hooks. Idle compaction requires a warm fork.
     """
     scope = owner_scope(session)
     history_settings = summarizer.history_settings
@@ -326,6 +326,15 @@ async def compact_scope_history(
 
     outcome = None
 
+    async def emit_after(committed: CompactionOutcome) -> None:
+        await _emit_compaction_after(
+            committed,
+            scope=scope,
+            transcript=compacted_transcript,
+            kind=kind,
+            workspace_root=resolved_workspace,
+        )
+
     async def report(chunk: SummaryChunk, compacted_run_count: int) -> None:
         nonlocal outcome
         summary_model = chunk.model
@@ -337,29 +346,25 @@ async def compact_scope_history(
             model=summary_model.model.identity.id,
         )
         after_tokens = await asyncio.to_thread(estimate_tokens, session=session)
-        outcome = await _report_committed(
-            CompactionOutcome(
-                mode=mode,
-                session_id=session.session_id,
-                scope=scope.key,
-                summary=chunk.summary,
-                summary_model=summary_model.name,
-                before_tokens=before_tokens,
-                after_tokens=after_tokens,
-                window_tokens=replay_window_tokens or 0,
-                threshold_tokens=threshold_tokens or 0,
-                runs_before=len(visible_runs),
-                runs_after=len(scope_visible_runs(session)),
-                compacted_run_count=compacted_run_count,
-                compacted_at=iso_utc_now(),
-                history_budget_tokens=available_history_budget,
-            ),
-            scope=scope,
-            transcript=compacted_transcript,
-            complete=complete,
-            kind=kind,
-            workspace_root=resolved_workspace,
+        committed = CompactionOutcome(
+            mode=mode,
+            session_id=session.session_id,
+            scope=scope.key,
+            summary=chunk.summary,
+            summary_model=summary_model.name,
+            before_tokens=before_tokens,
+            after_tokens=after_tokens,
+            window_tokens=replay_window_tokens or 0,
+            threshold_tokens=threshold_tokens or 0,
+            runs_before=len(visible_runs),
+            runs_after=len(scope_visible_runs(session)),
+            compacted_run_count=compacted_run_count,
+            compacted_at=iso_utc_now(),
+            history_budget_tokens=available_history_budget,
         )
+        if kind != "idle":
+            await emit_after(committed)
+        outcome = await complete(committed)
 
     try:
         await _rewrite_working_session_for_compaction(
@@ -380,6 +385,8 @@ async def compact_scope_history(
     except ConversationChangedError:
         await run_session_storage_operation(lambda: storage, lambda opened: opened.reload_log(session))
         raise
+    if kind == "idle" and outcome is not None:
+        await emit_after(outcome)
     return outcome
 
 
@@ -423,12 +430,18 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901
                 require_unmodified_tail=require_unmodified_tail,
             ),
         )
-        if not await (append() if guard_commit is None else guard_commit(append)):
-            return False
-        await after_persist(chunk, len(runs) - len(remaining_after), remaining_after)
-        if not remaining_after:
-            await run_coroutine_until_complete(report(chunk, len(runs)))
-        return True
+
+        async def commit() -> bool:
+            if not await append():
+                return False
+            await after_persist(chunk, len(runs) - len(remaining_after), remaining_after)
+            if not remaining_after:
+                await report(chunk, len(runs))
+            return True
+
+        # Shield the final append and completion together, but never shield admission to the idle guard.
+        operation = commit if remaining_after else lambda: run_coroutine_until_complete(commit())
+        return await (operation() if guard_commit is None else guard_commit(operation))
 
     while remaining:
         compacted_run_count = len(runs) - len(remaining)
@@ -472,10 +485,7 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901
             break
         remaining_after = remaining[len(chunk.included_runs) :]
         await before_persist(chunk.included_runs)
-        commit = _write(chunk, basis, remaining_after)
-        if not remaining_after and guard_commit is None:
-            commit = run_coroutine_until_complete(commit)
-        if not await commit:
+        if not await _write(chunk, basis, remaining_after):
             _stop_compaction(ConversationChangedError(), persisted_session.session_id, scope, compacted_run_count)
             break
         last_chunk, previous_summary, remaining = chunk, replayed_summary_text(chunk.summary), remaining_after
@@ -575,29 +585,28 @@ async def compact_running_turn(
             compacted_at=iso_utc_now(),
             history_budget_tokens=available_history_budget,
         )
-        return await _report_committed(
+        await _emit_compaction_after(
             outcome,
             scope=scope,
             transcript=transcript,
-            complete=complete,
             kind="mid_turn",
             hook_mode=hook_mode,
             workspace_root=resolved_workspace,
         )
+        return await complete(outcome)
 
     return await run_coroutine_until_complete(commit_and_report())
 
 
-async def _report_committed(
+async def _emit_compaction_after(
     outcome: CompactionOutcome,
     *,
     scope: HistoryScope,
     transcript: Sequence[TranscriptLine],
-    complete: Callable[[CompactionOutcome], Awaitable[CompactionOutcome]],
     kind: CompactionKind,
     hook_mode: CompactionMode | None = None,
     workspace_root: Path | _UnsetWorkspaceRoot | None = _UNSET_WORKSPACE_ROOT,
-) -> CompactionOutcome:
+) -> None:
     await emit_compaction_hook(
         event_name=EVENT_COMPACTION_AFTER,
         scope=scope,
@@ -613,7 +622,6 @@ async def _report_committed(
         compacted_run_count=outcome.compacted_run_count,
         workspace_root=workspace_root,
     )
-    return await complete(outcome)
 
 
 def iso_utc_now() -> str:
