@@ -1647,7 +1647,10 @@ def test_filter_changes_on_a_grant_without_the_settings_scope_ask_for_a_reconnec
         b'{"error": {"code": 403, "message": "Insufficient Permission", "errors": [{"reason": "insufficientPermissions"}]}}',
     ],
 )
-def test_filter_change_refused_for_its_scope_explains_the_reconnect(runtime_paths: RuntimePaths, content: bytes) -> None:
+def test_filter_change_refused_for_its_scope_explains_the_reconnect(
+    runtime_paths: RuntimePaths,
+    content: bytes,
+) -> None:
     """Google refusing a filter change for its scope tells the user to reconnect Gmail."""
     gmail_tools, service = _filter_tools(runtime_paths)
     response = SimpleNamespace(status=403, reason="Forbidden")

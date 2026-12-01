@@ -57,6 +57,7 @@ shared_worker_opt_in  # Egress OAuth status field reported by the egress APIs (s
 read_only_supported  # Egress service row field reported by the egress APIs (src/mindroom/api/egress_credentials.py)
 acknowledge_approval_bypass  # Request body field that enabling account use requires (src/mindroom/api/egress_status.py)
 inactive_services  # JSON response field consumed by the personal egress page (src/mindroom/api/egress_credentials.py)
+reconnect_to_enable  # JSON response field of an OAuth connection's status (src/mindroom/api/oauth.py)
 scope_agents  # JSON response field consumed by the personal egress page (src/mindroom/api/egress_credentials.py)
 placeholder_names  # JSON response field consumed by the personal egress page (src/mindroom/api/egress_credentials.py)
 shared_agents  # JSON response field consumed by the dashboard Agent Keys panel (src/mindroom/api/egress_broker.py)

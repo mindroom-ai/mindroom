@@ -1243,10 +1243,8 @@ class GmailTools(GoogleApiToolkit):
             return self._get_draft(draft_id or "")
         if action == "list_drafts":
             return self._list_drafts(count, page_token)
-        if action == "list_custom_labels":
-            return self._list_custom_labels()
-        if action == "list_filters":
-            return self._list_filters()
+        if action in ("list_custom_labels", "list_filters"):
+            return self._list_custom_labels() if action == "list_custom_labels" else self._list_filters()
         return json.dumps({"error": f"Unsupported Gmail read action {action!r}."})
 
     def gmail_draft(
@@ -1475,10 +1473,11 @@ class GmailTools(GoogleApiToolkit):
             if wanted
         ]
         label_name = label_name.strip()
-        if not criteria:
-            return json.dumps({"error": "A Gmail filter needs at least one criterion."})
-        if mark_important and never_important:
-            return json.dumps({"error": "Choose at most one of mark_important and never_important."})
-        if not (label_name or add or remove):
-            return json.dumps({"error": "A Gmail filter needs at least one action."})
+        refusals = (
+            (not criteria, "A Gmail filter needs at least one criterion."),
+            (mark_important and never_important, "Choose at most one of mark_important and never_important."),
+            (not (label_name or add or remove), "A Gmail filter needs at least one action."),
+        )
+        if refusal := next((message for refused, message in refusals if refused), None):
+            return json.dumps({"error": refusal})
         return self._write_scope_upgrade_result() or self._create_filter(criteria, label_name, add, remove)
