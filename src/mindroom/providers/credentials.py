@@ -160,11 +160,20 @@ def model_api_key(model_config: ModelConfig, runtime_paths: RuntimePaths) -> str
 def model_uses_own_credential(model_name: str, model_config: ModelConfig, runtime_paths: RuntimePaths) -> bool:
     """Return whether a model authenticates without the provider's shared key.
 
-    Its own credential is a key in config (``own_api_key``), a provider's alternative credential
+    Its own credential is a key in config (``own_api_key``), an auth header override, a provider's alternative credential
     such as Anthropic's ``auth_token``, or the key saved for the model in the dashboard
     (``model:<name>``). Reading the dashboard key raises ``OSError`` or ``ValueError`` when the
     credential store cannot be opened.
     """
+    if provider_route(model_config.provider) == "anthropic":
+        # The direct Anthropic SDK reads these newline-delimited headers from the process environment only.
+        headers = runtime_paths.process_env.get("ANTHROPIC_CUSTOM_HEADERS", "")
+        if any(
+            line.split(":", 1)[0].strip().casefold() in {"x-api-key", "authorization"}
+            for line in headers.splitlines()
+            if ":" in line
+        ):
+            return True
     return bool(
         own_api_key(model_config)
         or uses_alternative_auth(model_config, runtime_paths)

@@ -209,12 +209,12 @@ function changedPaths(
   });
 }
 
-/** The model a provider change saves: no config.yaml key, and only the `extra_kwargs` More settings set at `paths` during the row edit. */
+/** Keep neither the old key nor its trust tags, and only More settings set at `paths` during the edit. */
 function keptOnProviderChange(
   modelConfig: ModelConfigType,
   paths: ConfigPath[],
 ): ModelConfigType {
-  const { api_key: _apiKey, ...kept } = modelConfig;
+  const { api_key: _apiKey, tags: _tags, ...kept } = modelConfig;
   const extraKwargs = modelConfig.extra_kwargs;
   if (extraKwargs) {
     kept.extra_kwargs = paths.reduce<Record<string, unknown>>((next, path) => {

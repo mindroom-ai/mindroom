@@ -551,8 +551,9 @@ class ClaudeAgentTools(Toolkit):
             )
             policy = context.config.ai_policy if (context := get_tool_runtime_context()) is not None else None
             tags = sorted(policy.tool_tags.get("claude_agent", ())) if policy is not None else []
-            # Only the configured model is part of the destination; the reply's model can change in place.
-            fingerprint = sha256(repr((options.env, (self.model or "").strip(), tags)).encode()).hexdigest()
+            # Under policy, only the configured model is part of the destination; the reply's model can change in place.
+            configured_model = (self.model or "").strip() if policy is not None else ""
+            fingerprint = sha256(repr((options.env, configured_model, tags)).encode()).hexdigest()
             session, created = await self._session_manager.get_or_create(session_key, namespace, options, fingerprint)
             if created:
                 session.stderr_lines = stderr_lines

@@ -211,15 +211,15 @@ export function MemoryConfig() {
   const updateEmbedderConfig = (
     updates: Partial<MemorySettings["embedder"]["config"]>,
   ) => {
+    const embedder = {
+      ...memory.embedder,
+      config: { ...memory.embedder.config, ...updates },
+    };
+    if (embedder.config.host !== memory.embedder.config.host)
+      delete embedder.tags;
     updateMemoryConfig({
       ...memory,
-      embedder: {
-        ...memory.embedder,
-        config: {
-          ...memory.embedder.config,
-          ...updates,
-        },
-      },
+      embedder,
     });
   };
 

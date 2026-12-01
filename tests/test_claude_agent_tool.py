@@ -725,6 +725,23 @@ async def test_claude_send_switches_a_reused_session_to_each_reply_model(
 
 
 @pytest.mark.asyncio
+async def test_claude_send_reuses_the_session_after_a_configured_model_edit_without_policy(
+    fake_manager: claude_agent_module._ClaudeSessionManager,  # noqa: ARG001
+) -> None:
+    """A configured-model edit does not retire the SDK process unless policy binds it to the model."""
+    run_context = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None)
+    with _as_agent("general"):
+        for model in ("claude-opus-5-5", "claude-haiku-5-5"):
+            tools = claude_agent_module.ClaudeAgentTools(api_key="sk-test", model=model)
+            await _in_call(run_context, tools.claude_agent_write(action="send", prompt="hello"))
+
+    [client] = _FakeClaudeSDKClient.instances
+    assert client.options.model == "claude-opus-5-5"
+    assert client.set_models == ["claude-haiku-5-5"]
+    assert client.query_models == ["claude-opus-5-5", "claude-haiku-5-5"]
+
+
+@pytest.mark.asyncio
 async def test_claude_send_switches_models_after_claude_code_sends_many_messages_on_its_own(
     fake_manager: claude_agent_module._ClaudeSessionManager,  # noqa: ARG001
     monkeypatch: pytest.MonkeyPatch,

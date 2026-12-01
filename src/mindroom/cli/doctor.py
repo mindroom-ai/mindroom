@@ -42,8 +42,9 @@ from mindroom.matrix.provisioning_env import (
     provisioning_url_from_env,
     registration_token_from_env,
 )
+from mindroom.model_defaults import ANTHROPIC_BASE_URL_DEFAULT
 from mindroom.providers.credentials import model_uses_own_credential, unset_api_key_variable
-from mindroom.providers.key_checks import PROVIDER_KEY_CHECKS
+from mindroom.providers.key_checks import PROVIDER_KEY_CHECKS, model_uses_probe_endpoint
 from mindroom.providers.key_checks import provider_endpoint_variables as _endpoint_variables
 from mindroom.providers.names import provider_route
 from mindroom.providers.ollama.settings import ollama_client_options
@@ -736,6 +737,11 @@ def _check_shared_key(
         _endpoint_settings({"host": model.host, "extra_kwargs": model.extra_kwargs}, f"models.{name}")
         for name, model in _models_reading_shared_key(config, env_key, runtime_paths).items()
         if name in permitted_names
+        and not (
+            require_binding
+            and provider == "anthropic"
+            and not model_uses_probe_endpoint(model, ANTHROPIC_BASE_URL_DEFAULT)
+        )
     ]
     # A missing consumer (empty list) is not evidence of a default endpoint.
     if require_binding and (variables or all(consumer_settings)):

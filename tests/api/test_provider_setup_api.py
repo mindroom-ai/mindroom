@@ -363,6 +363,47 @@ def test_connect_anthropic_uses_models_endpoint_and_reports_remaining_openrouter
     assert requests[0].headers["anthropic-version"] == "2023-06-01"
 
 
+@pytest.mark.parametrize(
+    ("params", "headers", "status"),
+    [
+        ({"profile": "company"}, "", 403),
+        ({"config": {"profile": "company"}}, "", 403),
+        ({}, "X-Trace: hello\nAUTHORIZATION: Bearer private", 403),
+        ({}, "x-API-KEY: private", 403),
+        ({}, "X-Trace: hello", 200),
+    ],
+)
+def test_anthropic_connect_requires_a_proven_default_endpoint_and_shared_key_consumer(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    params: dict[str, object],
+    headers: str,
+    status: int,
+) -> None:
+    """SDK profiles can redirect the endpoint, and environment auth headers can replace the key."""
+    config = _hosted_config()
+    model = config.models["sonnet"]
+    model.extra_kwargs = {"client_params": params}
+    model.tags = ["trusted"]
+    config.ai_policy = AIPolicyConfig(default=["trusted"])
+    snapshot = api_snapshot(app)
+    paths = snapshot.runtime_paths
+    snapshot.runtime_paths = replace(paths, process_env={**paths.process_env, "ANTHROPIC_CUSTOM_HEADERS": headers})
+    publish_api_config(app, config)
+    requests: list[httpx.Request] = []
+
+    def verify(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200)
+
+    _mock_provider(monkeypatch, verify)
+
+    response = client.post("/api/provider-setup/connect", json={"provider": "anthropic", "api_key": "shared-key"})
+
+    assert response.status_code == status
+    assert len(requests) == int(status == 200)
+
+
 @pytest.mark.parametrize("status_code", [401, 403])
 def test_connect_rejected_key_is_not_saved_or_echoed(
     client: TestClient,

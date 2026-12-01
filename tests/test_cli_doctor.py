@@ -28,6 +28,7 @@ from mindroom.cli.doctor import (
     _validate_vertexai_claude_connection,
     doctor,
 )
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.config.models import ModelConfig, RouterConfig
@@ -969,6 +970,47 @@ def test_a_provider_without_a_key_check_gets_one_no_key_check_warning_whatever_i
     output = " ".join(capsys.readouterr().out.split())
     assert f"{provider}: could not validate {env_key} (no key check for this provider)" in output
     assert "not checked" not in output
+
+
+@pytest.mark.parametrize(
+    ("params", "headers", "probes"),
+    [
+        ({"profile": "company"}, "", 0),
+        ({}, "X-Trace: hello\nAUTHORIZATION: Bearer private", 0),
+        ({}, "x-API-KEY: private", 0),
+        ({}, "X-Trace: hello", 1),
+    ],
+)
+def test_doctor_does_not_probe_unbound_anthropic_keys_under_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    params: dict[str, object],
+    headers: str,
+    probes: int,
+) -> None:
+    """An Anthropic model with an unproven endpoint or a header credential cannot authorize the shared-key probe."""
+    runtime_paths = _runtime_with_env(
+        tmp_path,
+        {"ANTHROPIC_API_KEY": "shared"},
+        exported={"ANTHROPIC_CUSTOM_HEADERS": headers},
+    )
+    sent = _record_key_checks(monkeypatch)
+    config = Config(
+        ai_policy=AIPolicyConfig(default=["trusted"]),
+        models={
+            "default": ModelConfig(
+                provider="anthropic",
+                id="test",
+                tags=["trusted"],
+                extra_kwargs={"client_params": params},
+            ),
+        },
+    )
+
+    assert _check_providers(config, runtime_paths) == (probes, 0, 0)
+    assert len(sent) == probes
+    assert ("no permitted destination" in capsys.readouterr().out) == (probes == 0)
 
 
 def test_doctor_skips_an_endpoint_model_when_the_credential_store_is_unreadable(

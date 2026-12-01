@@ -154,10 +154,32 @@ describe("VoiceConfig", () => {
     });
   });
 
+  it("clears the old speech-to-text provider's trust tags on switch", async () => {
+    const config = createConfig();
+    if (!config.voice) throw new Error("Expected voice config");
+    config.voice.stt.tags = ["local"];
+    setMockStore(config);
+    render(<VoiceConfig />);
+
+    fireEvent.click(document.getElementById("stt-provider")!);
+    fireEvent.click(await screen.findByText("OpenAI", { exact: true }));
+
+    expect(mockUpdateConfigValue).toHaveBeenLastCalledWith(["voice"], {
+      ...config.voice,
+      stt: {
+        provider: "openai",
+        model: "whisper-1",
+        host: "http://localhost:8080",
+        api_key: "",
+      },
+    });
+  });
+
   it("normalizes and saves voice settings without rewriting the provider", async () => {
     const config = createConfig();
     if (!config.voice) throw new Error("Expected voice config");
     config.voice.stt.host = "http://localhost:8080/";
+    config.voice.stt.tags = ["local"];
     setMockStore(config);
 
     render(<VoiceConfig />);
@@ -176,6 +198,7 @@ describe("VoiceConfig", () => {
           provider: "openai_compatible",
           model: "whisper-1",
           host: "http://localhost:8080",
+          tags: ["local"],
         },
         intelligence: {
           model: "default",

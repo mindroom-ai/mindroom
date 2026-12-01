@@ -30,6 +30,7 @@ export type ReasoningLevel =
 export interface ModelConfig {
   provider: ProviderType;
   id: string;
+  tags?: string[];
   display_name?: string | null;
   icon?: string | null;
   api?: "responses" | "chat_completions" | null;
@@ -330,6 +331,7 @@ export interface RoomDefaultsConfig {
 export interface VoiceSTTConfig {
   provider: "openai" | "openai_compatible";
   model: string;
+  tags?: string[];
   api_key?: string;
   host?: string;
   extra_kwargs?: Record<string, unknown>;

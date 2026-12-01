@@ -79,11 +79,12 @@ def model_uses_probe_endpoint(
         client = {}
     if not isinstance(client, Mapping):
         return False
-    # Anthropic passes client_params through to its SDK, including an explicit null base_url.
-    if provider_route(model.provider) == "anthropic" and "base_url" in client:
-        authored = client["base_url"]
-    else:
-        authored = client.get("base_url") or settings.get("base_url")
+    authored = client.get("base_url") or settings.get("base_url")
+    if provider_route(model.provider) == "anthropic":
+        if "profile" in client or "config" in client:
+            return False
+        # Anthropic passes client_params through to its SDK, including an explicit null base_url.
+        authored = client.get("base_url", authored)
     endpoint = (runtime_base_url or default_base_url) if authored is None else authored
     return all(
         isinstance(url, str) and url.strip().rstrip("/") == default_base_url

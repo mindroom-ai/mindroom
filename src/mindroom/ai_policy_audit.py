@@ -155,13 +155,17 @@ def _network_or_code(tool: ToolMetadata) -> bool:
     return tool.executes_code or (not tool.requires_room_context and (data or connects))
 
 
-def _room_model_sites(
+def _inherited_reply_models(
     config: Config,
     agent: AgentConfig,
     site: _Site,
     *,
     context: str,
+    primary_suffix: str = "",
 ) -> Iterator[_Site | _Warning]:
+    yield site._replace(name=f"{site.name}{primary_suffix}", target=agent.model)
+    if config.budgets:
+        yield site._replace(name=f"{site.name}.budgets.fallback_model", target=config.budgets.fallback_model)
     unresolved_room_id = False
     for room, ref in config.room_models.items():
         if any(authored_rooms_match(room, own) for own in agent.rooms):
@@ -180,12 +184,17 @@ def _skill_review_sites(config: Config, agent: AgentConfig, site: str, cheap: st
     if not learning.enabled:
         return
     review = f"{site}.skill_learning"
-    yield _Site(f"{review}.model", "memory", learning.model or agent.model)
     if learning.model is not None:
+        yield _Site(f"{review}.model", "memory", learning.model)
         return
     yield _Site(f"{review}.cheap_model", "memory", cheap)
-    yield _Site(f"{review}.budgets.fallback_model", "memory", config.budgets.fallback_model if config.budgets else None)
-    yield from _room_model_sites(config, agent, _Site(review, "memory", None), context="skill-review")
+    yield from _inherited_reply_models(
+        config,
+        agent,
+        _Site(review, "memory", None),
+        context="skill-review",
+        primary_suffix=".model",
+    )
 
 
 def _participation_sites(
@@ -198,12 +207,11 @@ def _participation_sites(
         return
     name = f"{site}.participation"
     if (judge := judgments.participation_judgment(config, settings)) is None:
-        reply = _Site(name, "judgment", agent.model)
+        reply = _Site(name, "judgment", None)
     else:
         yield _judgment(name, judge)
-        reply = _Site(f"{name}.reply_model", "judgment", agent.model, fallback_of=name)
-    yield reply
-    yield from _room_model_sites(config, agent, reply, context="participation")
+        reply = _Site(f"{name}.reply_model", "judgment", None, fallback_of=name)
+    yield from _inherited_reply_models(config, agent, reply, context="participation")
 
 
 def _agent_sites(config: Config) -> Iterator[_Site | _Warning | tuple[str, str]]:

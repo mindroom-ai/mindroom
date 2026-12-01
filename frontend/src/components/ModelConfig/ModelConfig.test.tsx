@@ -62,6 +62,7 @@ describe("ModelConfig", () => {
         anthropic: {
           provider: "anthropic",
           id: "claude-haiku-4-5",
+          tags: ["trusted"],
           pricing: { input: 1, output: 5 },
           reasoning: { levels: ["low", "high"], default: "low" },
         },
@@ -260,6 +261,7 @@ describe("ModelConfig", () => {
         expect.objectContaining({
           provider: "anthropic",
           id: "claude-sonnet-5",
+          tags: ["trusted"],
           // Budget prices are edited on the Budgets page and survive row edits.
           pricing: { input: 1, output: 5 },
           // Reasoning levels are authored in YAML or More settings and survive row edits.
@@ -542,6 +544,12 @@ describe("ModelConfig", () => {
 
   it.each([
     {
+      provider: "ollama",
+      target: /OpenAI/i,
+      saved: "openai",
+      fields: {},
+    },
+    {
       provider: "openai",
       target: /DeepSeek/i,
       saved: "deepseek",
@@ -646,6 +654,7 @@ describe("ModelConfig", () => {
         switched: {
           provider,
           id: "old-model",
+          tags: ["local"],
           display_name: "Switched",
           context_window: 16384,
           ...fields,

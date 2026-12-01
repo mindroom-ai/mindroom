@@ -1444,18 +1444,24 @@ class _MultiAgentOrchestrator:
             is_mem0_extraction_allowed(snapshot, plan.new_config.ai_policy)
             for snapshot in (current_config, plan.new_config)
         )
-        if not allow_mem0:
-            # Removing one entity's observer can revoke a grant on a different entity that's about to restart.
-            self.fleet.disallow_call_mem0_extraction(plan.remove | plan.restart | plan.stop)
-        # Remove first, while these bots can still edit their approval cards and before the owner can kick them.
-        unsettled = await self.fleet.remove(
-            plan.remove,
-            intent=replace(ENTITY_REMOVED_SHUTDOWN, allow_mem0_extraction=allow_mem0),
+        # Removing one entity's observer can revoke a grant on a different entity that's about to restart.
+        restore_mem0 = (
+            [] if allow_mem0 else self.fleet.disallow_call_mem0_extraction(plan.remove | plan.restart | plan.stop)
         )
-        await self.fleet.stop(
-            plan.restart | plan.stop,
-            intent=replace(CONFIG_RELOAD_SHUTDOWN, allow_mem0_extraction=allow_mem0),
-        )
+        try:
+            # Remove first, while these bots can still edit their approval cards and before the owner can kick them.
+            unsettled = await self.fleet.remove(
+                plan.remove,
+                intent=replace(ENTITY_REMOVED_SHUTDOWN, allow_mem0_extraction=allow_mem0),
+            )
+            await self.fleet.stop(
+                plan.restart | plan.stop,
+                intent=replace(CONFIG_RELOAD_SHUTDOWN, allow_mem0_extraction=allow_mem0),
+            )
+        except BaseException:
+            for restore in restore_mem0:
+                restore()
+            raise
         return unsettled
 
     async def _apply_config_update_plan(self, current_config: Config, plan: ConfigUpdatePlan) -> bool:

@@ -833,9 +833,16 @@ class CallManager:
                 requester_ids=sorted(requester_ids),
             )
 
-    def disallow_mem0_extraction(self) -> None:
-        """Keep call teardown local once the incoming config has forbidden extraction."""
+    def disallow_mem0_extraction(self) -> Callable[[], None]:
+        """Keep call teardown local and return the rollback for a failed reload."""
+        previous = self._allow_mem0_extraction
         self._allow_mem0_extraction = False
+
+        def restore() -> None:
+            if not self._shutting_down:
+                self._allow_mem0_extraction = previous
+
+        return restore
 
     async def shutdown(self, *, allow_mem0_extraction: bool = True) -> None:
         """Leave every active call."""

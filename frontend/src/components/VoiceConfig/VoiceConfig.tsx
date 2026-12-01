@@ -117,9 +117,9 @@ export function VoiceConfig() {
   };
 
   const handleSTTChange = (updates: Partial<VoiceConfigType["stt"]>) => {
-    handleVoiceConfigChange({
-      stt: { ...voiceConfig.stt, ...updates },
-    });
+    const stt = { ...voiceConfig.stt, ...updates };
+    if (stt.provider !== voiceConfig.stt.provider) delete stt.tags;
+    handleVoiceConfigChange({ stt });
   };
 
   const handleIntelligenceChange = (

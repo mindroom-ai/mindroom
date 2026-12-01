@@ -4158,6 +4158,42 @@ async def test_mem0_call_ended_by_shutdown_flushes_transcript_and_honors_policy(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["remove", "stop"])
+@pytest.mark.parametrize("previous", [True, False], ids=["previously-allowed", "previously-denied"])
+async def test_failed_reload_restores_the_surviving_call_managers_mem0_setting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+    previous: bool,
+) -> None:
+    """An uncommitted denial must not affect the still-running call manager, even when reload is cancelled."""
+    config = _config()
+    config.agents["helper"].memory_backend = "mem0"
+    runtime = _MultiAgentOrchestrator(test_runtime_paths(tmp_path), config=config)
+    user = AgentMatrixUser(agent_name="helper", display_name="Helper", user_id=BOT_USER, password=TEST_PASSWORD)
+    bot = AgentBot(user, rooms=[ROOM_ID], orchestrator=runtime)
+    manager = _manager(_client(), FakeBridge(), tmp_path, config=config)
+    bot._call_manager = manager
+    runtime.fleet.add(bot.agent_name, bot)
+    if not previous:
+        manager.disallow_mem0_extraction()
+    incoming = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+    plan = ConfigUpdatePlan(new_config=incoming, restart=frozenset({bot.agent_name}))
+
+    async def fail(*_args: object, **_kwargs: object) -> None:
+        assert not manager._allow_mem0_extraction
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(runtime.fleet, phase, fail)
+    with pytest.raises(asyncio.CancelledError):
+        await runtime._stop_replaced_entities(config, plan)
+
+    assert runtime.fleet.bots[bot.agent_name] is bot
+    assert bot.call_manager is manager
+    assert manager._allow_mem0_extraction is previous
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("allow_mem0", [True, False])
 async def test_shutdown_keeps_the_real_file_memory_reference(tmp_path: Path, allow_mem0: bool) -> None:
     """A file-memory agent always records the relative transcript reference, even on a kill-switch restart."""

@@ -614,6 +614,31 @@ def test_audit_classifies_the_reply_model_as_a_participation_judgment_destinatio
 
 
 @pytest.mark.parametrize("has_judge", [False, True])
+def test_audit_checks_budget_fallback_for_adaptive_participation(tmp_path: Path, has_judge: bool) -> None:
+    """The over-budget model needs judgment permission separately from chat permission."""
+    source = _audit_source() | {"budgets": {"fallback_model": "cloud"}}
+    source["agents"]["mind"]["participation"] = {}
+    source["models"]["default"]["tags"].append("judge")
+    source["models"]["cloud"]["tags"] = ["local"]
+    source["ai_policy"]["purposes"] = {"judgment": ["judge"]}
+    if has_judge:
+        source["judgments"] = {"default": {"provider": "typesafe", "tags": ["judge"]}}
+
+    report = _strict_report(_write_config(tmp_path, source), exit_code=int(not has_judge))
+
+    [budget] = [
+        row
+        for row in report["entries"]
+        if row["site"].startswith("agents.mind.participation")
+        and row["site"].endswith(".budgets.fallback_model")
+        and row["destination"] == "models.cloud"
+    ]
+    assert budget["purpose"] == "judgment"
+    assert budget["verdict"] == ("EXCLUDED" if has_judge else "BLOCK")
+    assert report["blocked_primary_count"] == int(not has_judge)
+
+
+@pytest.mark.parametrize("has_judge", [False, True])
 def test_audit_checks_room_model_overrides_for_adaptive_participation(tmp_path: Path, has_judge: bool) -> None:
     """The model used in the agent's room can be blocked for judgment even though chat and its default model are allowed."""
     source = _audit_source() | {"room_models": {"work": "cloud"}}

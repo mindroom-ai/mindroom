@@ -402,28 +402,32 @@ describe("MemoryConfig", () => {
     });
   });
 
-  it("updates host when input changes", async () => {
-    render(<MemoryConfig />);
-
-    const hostInput = document.getElementById("host") as HTMLInputElement;
-    fireEvent.change(hostInput, {
-      target: { value: "http://localhost:9292/v1" },
-    });
-
-    await waitFor(() => {
-      expect(mockUpdateMemoryConfig).toHaveBeenCalledWith(
-        expect.objectContaining({
-          embedder: expect.objectContaining({
+  it.each(["http://localhost:9292/v1", ""])(
+    "updates the base URL to %j and clears the old endpoint's trust tags",
+    (host) => {
+      mockStore({
+        memory: {
+          embedder: {
             provider: "openai",
-            config: expect.objectContaining({
+            tags: ["local"],
+            config: {
               model: "text-embedding-3-small",
-              host: "http://localhost:9292/v1",
-            }),
-          }),
-        }),
-      );
-    });
-  });
+              host: "http://localhost:8080/v1",
+            },
+          },
+        },
+      });
+      render(<MemoryConfig />);
+      fireEvent.change(document.getElementById("host")!, {
+        target: { value: host },
+      });
+
+      expect(mockUpdateMemoryConfig.mock.calls[0][0].embedder).toEqual({
+        provider: "openai",
+        config: { model: "text-embedding-3-small", host },
+      });
+    },
+  );
 
   it("falls back to the default when a numeric field is cleared", () => {
     mockStore({
