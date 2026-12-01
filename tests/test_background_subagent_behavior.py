@@ -42,7 +42,7 @@ from mindroom.tool_jobs.client_cancel import cancel_stopped_reply_jobs
 from mindroom.tool_jobs.control import current_job_id
 from mindroom.tool_jobs.conversation import ConversationKey
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
-from mindroom.tool_jobs.notices import JobNotices, append_turn_start_job_note, job_notice_context
+from mindroom.tool_jobs.notices import JobNotices, job_notice_context, turn_start_job_context_message
 from mindroom.tool_jobs.runtime import _REPLY_STOPPED_REASON, describe_job, register_background_runtime
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
@@ -1449,14 +1449,18 @@ async def test_the_turn_that_started_a_continued_subagent_is_told_it_continues(
             assert await conversation.runtime.ended_jobs(_KEY) == ()
             context = _delegate_runtime_context(conversation.config, conversation.paths, execution_identity=_IDENTITY)
             with tool_runtime_context(replace(context, membership_turn_id="$turn1")), job_notice_context(JobNotices()):
-                [note] = await append_turn_start_job_note(())
-            assert note.text == f"`{job.job_id}` (code subagent) running\n{BACKGROUND_JOBS_CONTINUED_NOTICE}"
+                notice = await turn_start_job_context_message()
+            assert notice is not None
+            assert (
+                f"`{job.job_id}` (code subagent) running\n{BACKGROUND_JOBS_CONTINUED_NOTICE}"
+                in notice.get_content_string()
+            )
             with tool_runtime_context(replace(context, membership_turn_id="$turn2")), job_notice_context(JobNotices()):
-                assert await append_turn_start_job_note(()) == ()
+                assert await turn_start_job_context_message() is None
             # A job whose requester's access is unresolved or gone is named to nobody.
             conversation.allowed = False
             with tool_runtime_context(replace(context, membership_turn_id="$turn1")), job_notice_context(JobNotices()):
-                assert await append_turn_start_job_note(()) == ()
+                assert await turn_start_job_context_message() is None
         finally:
             await conversation.close()
 
@@ -1494,8 +1498,9 @@ async def test_a_job_that_ends_while_the_turn_note_is_read_is_still_named(
         monkeypatch.setattr(runtime, "ended_jobs", ended_then_the_job_ends)
         context = _delegate_runtime_context(conversation.config, conversation.paths, execution_identity=_IDENTITY)
         with tool_runtime_context(replace(context, membership_turn_id="$turn1")), job_notice_context(JobNotices()):
-            [note] = await append_turn_start_job_note(())
-        assert note.text.startswith(f"`{job_id}` (code subagent) ")
+            notice = await turn_start_job_context_message()
+        assert notice is not None
+        assert f"\n`{job_id}` (code subagent) " in notice.get_content_string()
     finally:
         finish.set()
         await conversation.close()

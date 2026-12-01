@@ -25,7 +25,6 @@ from mindroom.tool_jobs.notices import (
     JobNotices,
     _job_notice_text,
     _turn_start_job_note,
-    append_turn_start_job_note,
     job_notice_context,
     turn_start_job_context_message,
 )
@@ -54,6 +53,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_modes import AgentMode
+    from mindroom.llm.messages import Message
     from mindroom.llm.runs import RunRecord
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_jobs.runtime import ToolJobRuntime
@@ -393,23 +393,23 @@ async def test_every_attempt_of_a_reply_opens_with_the_same_note(tmp_path: Path)
         await conversation.end("finished")
 
         @owned_tool_execution(enabled=always_owned)
-        async def blocking() -> list[tuple[EnrichmentItem, ...]]:
-            return [await append_turn_start_job_note(()) for _attempt in range(2)]
+        async def blocking() -> list[Message | None]:
+            return [await turn_start_job_context_message() for _attempt in range(2)]
 
         @owned_tool_execution(enabled=always_owned)
-        async def streaming() -> AsyncIterator[tuple[EnrichmentItem, ...]]:
+        async def streaming() -> AsyncIterator[Message | None]:
             for _attempt in range(2):
-                yield await append_turn_start_job_note(())
+                yield await turn_start_job_context_message()
 
         with tool_runtime_context(conversation.context):
             first, retry = await blocking()
-            streamed = [items async for items in streaming()]
-        assert first == retry
-        assert [item.key for item in first] == ["background_jobs"]
-        assert "`finished`" in first[0].text
-        assert not first[0].persist
-        # Another reply is told again: only collecting the job acknowledges it.
-        assert streamed == [first, first]
+            # Another reply is told again: only collecting the job acknowledges it.
+            streamed_first, streamed_retry = [message async for message in streaming()]
+        assert first is not None
+        assert "`finished`" in first.get_content_string()
+        for message in (retry, streamed_first, streamed_retry):
+            assert message is not None
+            assert message.content == first.content
     finally:
         await conversation.runtime.shutdown()
 

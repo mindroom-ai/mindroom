@@ -118,20 +118,13 @@ async def _turn_start_job_note() -> str | None:
     return notices.start_note
 
 
-async def append_turn_start_job_note(items: Sequence[EnrichmentItem]) -> tuple[EnrichmentItem, ...]:
-    """Add the turn-start job note to the reply's turn context, when jobs ended before it."""
-    note = await _turn_start_job_note()
-    if note is None:
-        return tuple(items)
-    return (*items, EnrichmentItem(key="background_jobs", text=note, cache_policy="volatile", persist=False))
-
-
 async def turn_start_job_context_message() -> Message | None:
     """Build the turn-start background-jobs context message, marked ephemeral so compaction can fold it once seen."""
-    items = await append_turn_start_job_note(())
-    if not items:
+    note = await _turn_start_job_note()
+    if note is None:
         return None
-    content = render_transient_context((render_enrichment_block(list(items)),))
+    item = EnrichmentItem(key="background_jobs", text=note, cache_policy="volatile", persist=False)
+    content = render_transient_context((render_enrichment_block([item]),))
     return Message(
         role="user",
         content=content,
