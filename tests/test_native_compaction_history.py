@@ -1972,40 +1972,62 @@ def test_cache_routing_digest_preserves_stamps_without_an_upstream_constraint() 
         ).hexdigest()
     )
     assert cache_routing_digest({"provider": "openrouter"}) is None
+    client_override = {**retained, "organization": "org-other", "client_params": {"organization": "org-active"}}
+    assert cache_routing_digest(client_override) == cache_routing_digest({**retained, "organization": "org-active"})
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("changed", ["raw-key", "extra-body-key", "retention", "provider-routing"])
+@pytest.mark.parametrize(
+    "changed",
+    ["raw-key", "extra-body-key", "retention", "provider-routing", "effort", "text-format", "org", "client-org"],
+)
 async def test_idle_responses_native_does_not_dispatch_after_cache_routing_reload(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     changed: str,
 ) -> None:
-    """Changes to the effective key or retention make a previously warm Responses prefix unusable."""
+    """A change in the prefix or its routing makes a previously warm Responses request unusable."""
     route = (
         {"model_id": "openai/gpt-6.2-sol", "base_url": "https://openrouter.ai/api/v1"}
         if changed == "provider-routing"
         else {}
     )
-    old: dict[str, Any] = {"prompt_cache_key": "original"}
-    if changed == "provider-routing":
-        old["extra_body"] = {"provider": {"only": ["openai"]}}
-    original = responses_adapter(tmp_path, prompt_cache_retention="24h", request_params=old, **route)
-    new = {
-        "raw-key": {"prompt_cache_key": "reloaded"},
-        "extra-body-key": {**old, "extra_body": {"prompt_cache_key": "reloaded"}},
-        "retention": {**old, "extra_body": {"prompt_cache_retention": "in_memory"}},
-        "provider-routing": {**old, "extra_body": {"provider": {"only": ["azure"]}}},
-    }[changed]
-    reloaded = responses_adapter(tmp_path, prompt_cache_retention="24h", request_params=new, **route)
+    raw = {"prompt_cache_key": "original"}
+    common = {"prompt_cache_retention": "24h", "request_params": raw}
+    options: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
+        "raw-key": ({}, {"request_params": {"prompt_cache_key": "reloaded"}}),
+        "extra-body-key": ({}, {"request_params": {**raw, "extra_body": {"prompt_cache_key": "reloaded"}}}),
+        "retention": ({}, {"request_params": {**raw, "extra_body": {"prompt_cache_retention": "in_memory"}}}),
+        "provider-routing": (
+            {"request_params": {**raw, "extra_body": {"provider": {"only": ["openai"]}}}},
+            {"request_params": {**raw, "extra_body": {"provider": {"only": ["azure"]}}}},
+        ),
+        "effort": ({"reasoning_effort": "low"}, {"reasoning_effort": "high"}),
+        "text-format": (
+            {"request_params": {**raw, "text": {"format": {"type": "text"}}}},
+            {"request_params": {**raw, "extra_body": {"text": {"format": {"type": "json_object"}}}}},
+        ),
+        "org": ({"organization": "org-old"}, {"organization": "org-new"}),
+        "client-org": (
+            {"organization": "org-default", "client_params": {"organization": "org-old"}},
+            {"organization": "org-default", "client_params": {"organization": "org-new"}},
+        ),
+    }
+    old, new = options[changed]
+    original = responses_adapter(tmp_path, **(common | old), **route)
+    reloaded = responses_adapter(tmp_path, **(common | new), **route)
     native = original.native_compaction_settings(threshold=32_000, history_generation="", allow_authored=False)
     assert native is not None
     config, context, warm = _native_scope_fixture(tmp_path, original, native)
     assert context.session is not None
     prefix = replace(warm, messages=tuple(message for run in context.session.runs for message in run.messages))
-    assert original.context_key(prefix) == reloaded.context_key(prefix)
+    if changed in {"effort", "text-format"}:
+        assert original.context_key(prefix) != reloaded.context_key(prefix)
+        assert cache_routing_digest(original.model_params) == cache_routing_digest(reloaded.model_params)
+    else:
+        assert original.context_key(prefix) == reloaded.context_key(prefix)
+        assert cache_routing_digest(original.model_params) != cache_routing_digest(reloaded.model_params)
     assert original.request_tokens(prefix) == reloaded.request_tokens(prefix)
-    assert cache_routing_digest(original.model_params) != cache_routing_digest(reloaded.model_params)
     assert request_sizer(original, config, "default").size(prefix, now=_WARM_AT + 10).cache.is_warm
     assert not request_sizer(reloaded, config, "default").size(prefix, now=_WARM_AT + 10).cache.is_warm
     dispatch = Mock(side_effect=AssertionError("reloaded Responses cache routing must not dispatch"))

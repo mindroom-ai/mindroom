@@ -116,6 +116,23 @@ class ClaudeSettings:
     aws_region: str | None = None
     session: Session | None = field(default=None, metadata=SECRET)
 
+    def authored_default_headers(self) -> Mapping[str, str] | None:
+        """Return the client's authored default headers: ``default_headers``, else the ones in ``client_params``."""
+        if self.default_headers is not None:
+            return self.default_headers
+        return (self.client_params or {}).get("default_headers")
+
+    def authored_beta_options(self) -> tuple[dict[str, str], list[str]]:
+        """Return the request headers without their beta header and all effective authored betas."""
+        params = self.request_params or {}
+        headers, header_betas = _split_beta_header(params.get("extra_headers"))
+        return headers, [
+            *(params.get("betas") or ()),
+            *(self.betas or ()),
+            *header_betas,
+            *_split_beta_header(self.authored_default_headers())[1],
+        ]
+
     def effective_thinking(self) -> Mapping[str, Any] | None:
         """Return the thinking setting after the raw request overrides."""
         return self._after_request_params("thinking", self.thinking)
@@ -141,6 +158,23 @@ class ClaudeSettings:
         """Return one body field as the SDK merges the body: ``extra_body`` over ``request_params`` over the field."""
         request_params = self.request_params or {}
         return (request_params.get("extra_body") or {}).get(name, request_params.get(name, authored))
+
+
+def _split_beta_header(headers: Mapping[str, str] | None) -> tuple[dict[str, str], list[str]]:
+    """Return ``headers`` without ``anthropic-beta`` (in any case) and the betas it names, in order.
+
+    The SDK sends a request's ``betas`` as one ``anthropic-beta`` header, which a request's ``extra_headers`` replace
+    and which replaces the client's default one, so an authored header joins ``betas`` instead; a request then always
+    sends the client default's betas itself.
+    """
+    kept: dict[str, str] = {}
+    betas: list[str] = []
+    for name, value in (headers or {}).items():
+        if name.lower() == "anthropic-beta":
+            betas.extend(beta.strip() for beta in str(value).split(",") if beta.strip())
+        else:
+            kept[name] = value
+    return kept, betas
 
 
 def _default_max_tokens(route: ClaudeRouteKind, model_id: str) -> int:

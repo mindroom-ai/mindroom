@@ -42,7 +42,11 @@ def cache_routing_digest(model_params: Mapping[str, Any]) -> str | None:
     extended = False if model_params.get("extended_cache_time") is False else None
     retention = sent.get("prompt_cache_retention", model_params.get("prompt_cache_retention"))
     provider_routing = sent.get("provider")
-    if key is None and session_id is None and extended is None and retention is None and provider_routing is None:
+    client = model_params.get("client_params")
+    organization = model_params.get("organization")
+    if isinstance(client, Mapping):
+        organization = client.get("organization", organization)
+    if all(part is None for part in (key, session_id, extended, retention, provider_routing, organization)):
         return None
     # Keep existing cache-key/session stamps interoperable when the route has no retention setting.
     routing = [key, session_id]
@@ -50,6 +54,8 @@ def cache_routing_digest(model_params: Mapping[str, Any]) -> str | None:
         routing += [extended, retention]
     if provider_routing is not None:
         routing.append(provider_routing)
+    if organization is not None:
+        routing.append(organization)
     return hashlib.sha256(stable_serialize(routing).encode("utf-8", "surrogatepass")).hexdigest()
 
 

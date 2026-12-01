@@ -88,8 +88,8 @@ def managed_native_compaction_protocol(
     task_budget = (settings.effective_output_config() or {}).get("task_budget") or {}
     if (
         task_budget.get("remaining") is not None
-        or COMPACTION_BETA in (settings.betas or ())
-        or any(isinstance(body, Mapping) and "messages" in body for body in sent)
+        or COMPACTION_BETA in settings.authored_beta_options()[1]
+        or any(isinstance(body, Mapping) and any(key in body for key in ("messages", "thread")) for body in sent)
     ):
         return None
     return ON_DEMAND_COMPACTION_BETA

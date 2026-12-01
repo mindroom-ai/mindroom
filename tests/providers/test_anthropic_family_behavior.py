@@ -1696,12 +1696,22 @@ async def test_warm_claude_compaction_refuses_effective_reply_shaping(tmp_path: 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("owner", ["request_params", "extra_body", "output_config"])
-async def test_remaining_task_budget_stops_replaying_signed_checkpoints_after_reload(
+@pytest.mark.parametrize(
+    ("field", "owner"),
+    [
+        ("output_config", "request_params"),
+        ("output_config", "extra_body"),
+        ("output_config", "top_level"),
+        ("thread", "request_params"),
+        ("thread", "extra_body"),
+    ],
+)
+async def test_incompatible_options_stop_replaying_signed_checkpoints_after_reload(
     tmp_path: Path,
+    field: str,
     owner: str,
 ) -> None:
-    """Signed compaction and task_budget.remaining may not appear on the same direct Messages request."""
+    """Thread selection and a remaining task budget both reject signed checkpoints on replay."""
     wire = Wire(sse_reply([{"type": "text", "text": "Continue."}]))
     native = native_settings(route_provider("anthropic", tmp_path, wire), threshold=8_000)
     assert native is not None
@@ -1718,11 +1728,16 @@ async def test_remaining_task_budget_stops_replaying_signed_checkpoints_after_re
             },
         },
     )
-    output = {"output_config": {"task_budget": {"type": "tokens", "total": 10_000, "remaining": 0}}}
+    value = (
+        {"type": "create"}
+        if field == "thread"
+        else {"task_budget": {"type": "tokens", "total": 10_000, "remaining": 0}}
+    )
+    output = {field: value}
     params = (
         {"request_params": {"extra_body": output}}
         if owner == "extra_body"
-        else (output if owner == "output_config" else {"request_params": output})
+        else (output if owner == "top_level" else {"request_params": output})
     )
     reloaded = route_provider("anthropic", tmp_path, wire, extra_kwargs=params)
     replay = native_settings(reloaded, threshold=8_000)
@@ -1733,7 +1748,7 @@ async def test_remaining_task_budget_stops_replaying_signed_checkpoints_after_re
         ModelRequest(messages=(*_user(), anchor, *_user("Continue")[1:]), native_compaction=replay),
     )
     body = wire.body()
-    assert body["output_config"]["task_budget"]["remaining"] == 0
+    assert body[field] == value
     assert "The canonical answer." in str(body["messages"])
     assert "Checkpoint." not in str(body["messages"])
     assert "context_management" not in body
@@ -1753,24 +1768,43 @@ async def test_direct_claude_native_compaction_keeps_operator_timeout(tmp_path: 
     assert wire.requests[0].extensions["timeout"]["read"] == 7.0
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "overrides",
+    ("overrides", "older_beta"),
     [
-        {"request_params": {"messages": []}},
-        {"request_params": {"extra_body": {"messages": []}}},
-        {"betas": ["compact-2026-01-12"]},
+        pytest.param({"request_params": {"messages": []}}, False, id="raw-messages"),
+        pytest.param({"request_params": {"extra_body": {"messages": []}}}, False, id="extra-messages"),
+        pytest.param({"betas": ["compact-2026-01-12"]}, True, id="authored-beta"),
+        pytest.param({"request_params": {"betas": ["compact-2026-01-12"]}}, True, id="raw-beta"),
+        pytest.param({"default_headers": {"Anthropic-Beta": "compact-2026-01-12"}}, True, id="default-header"),
+        pytest.param(
+            {"request_params": {"extra_headers": {"anthropic-beta": "other-beta, compact-2026-01-12"}}},
+            True,
+            id="request-header",
+        ),
+        pytest.param(
+            {"client_params": {"default_headers": {"ANTHROPIC-BETA": "compact-2026-01-12"}}},
+            True,
+            id="client-default-header",
+        ),
     ],
-    ids=["raw-messages", "extra-messages", "older-beta"],
 )
-def test_direct_claude_skips_managed_compaction_with_an_incompatible_wire_override(
+async def test_direct_claude_skips_managed_compaction_with_an_incompatible_wire_override(
     tmp_path: Path,
     overrides: dict[str, Any],
+    *,
+    older_beta: bool,
 ) -> None:
     """MindRoom cannot prove the raw prefix, or negotiate both compaction protocols."""
-    model = route_provider("anthropic", tmp_path, Wire(), extra_kwargs=overrides)
+    wire = Wire(sse_reply([{"type": "text", "text": "Done."}]))
+    model = route_provider("anthropic", tmp_path, wire, extra_kwargs=overrides)
     assert not model.capabilities.native_compaction_on_demand
     assert not model.capabilities.native_compaction_client_triggered
     assert native_settings(model) is None
+    await claude_turn(model, ModelRequest(messages=_user()))
+    betas = wire.requests[0].headers.get("anthropic-beta", "").split(",")
+    assert ("compact-2026-01-12" in betas) is older_beta
+    assert "compact-2026-09-04" not in betas
 
 
 def test_native_compaction_checkpoints_are_bound_to_the_endpoint(tmp_path: Path) -> None:

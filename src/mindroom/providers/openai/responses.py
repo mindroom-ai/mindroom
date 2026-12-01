@@ -103,7 +103,10 @@ class ResponsesAdapter:
     @property
     def model_params(self) -> dict[str, Any]:
         """The route's JSON-safe, non-secret settings."""
-        return settings_params(self.settings)
+        settings = self.settings
+        # Raw client options may contain credentials; expose only the effective organization.
+        organization = (settings.client_params or {}).get("organization", settings.organization)
+        return settings_params(replace(settings, organization=organization))
 
     @property
     def token_counter(self) -> TokenCounter:
@@ -175,6 +178,11 @@ class ResponsesAdapter:
             static=not start,
         )
         parts.flag(request.native_compaction.route if request.native_compaction is not None else None)
+        reasoning, text = body.get("reasoning"), body.get("text")
+        effort = reasoning.get("effort") if isinstance(reasoning, Mapping) else None
+        output_format = text.get("format") if isinstance(text, Mapping) else None
+        if effort is not None or output_format is not None:
+            parts.flag((effort, output_format))
 
     def _marked(self, failure: ProviderError) -> ProviderError:
         """Mark OpenRouter's rejection of encrypted replay items, as an HTTP 400 or as a failed response's error."""
