@@ -301,9 +301,12 @@ class MindRoomMCPToolkit(Toolkit):
         async def _call_tool(**kwargs: object) -> ToolValue | str:
             return await self._call_tool_with_error_payload(tool.remote_name, dict(kwargs))
 
-        return passthrough_tool(name=tool.function_name, description=tool.description, parameters=tool.input_schema)(
-            _call_tool,
-        )
+        return passthrough_tool(
+            name=tool.function_name,
+            description=tool.description,
+            parameters=tool.input_schema,
+            output_schema=tool.output_schema,
+        )(_call_tool)
 
 
 def _forwarding[T](method: Callable[..., Awaitable[T]]) -> Callable[..., Awaitable[T]]:

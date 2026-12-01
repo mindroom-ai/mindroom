@@ -613,8 +613,8 @@ async def emit_tool_result_transform(
     context: ToolResultTransformContext,
     *,
     rewritable: bool = True,
-) -> str | None:
-    """Run tool:result_transform hooks serially in priority order and return the text they leave, failing closed.
+) -> tuple[str | None, bool]:
+    """Return the checked text (or None if withheld) and whether a result-transform hook ran.
 
     Each hook returns a ``str`` to replace the text the hook before it left, or ``None`` to keep it. One that fails,
     times out, or returns anything else, or a run nested too deeply, stops the chain and withholds the result: None.
@@ -623,12 +623,12 @@ async def emit_tool_result_transform(
     """
     hooks = await _eligible_hooks(registry, EVENT_TOOL_RESULT_TRANSFORM, context)
     if not hooks:
-        return context.result
+        return context.result, False
     log_kwargs = {"tool_name": context.tool_name, "agent_name": context.agent_name}
     depth = _EMIT_DEPTH.get()
     if depth >= _MAX_EMIT_DEPTH:
         logger.warning("Withheld tool result", **log_kwargs, reason="hooks nested too deeply")
-        return None
+        return None, False
     token = _EMIT_DEPTH.set(depth + 1)
     task = asyncio.current_task()
     try:
@@ -649,12 +649,12 @@ async def emit_tool_result_transform(
                     plugin_name=hook.plugin_name,
                     hook_name=hook.hook_name,
                 )
-                return None
+                return None, True
             if value not in (None, text) and not rewritable:
                 logger.info("Kept a control tool result a hook rewrote", **log_kwargs, hook_name=hook.hook_name)
             elif value is not None:
                 text = value
-        return text
+        return text, True
     finally:
         _EMIT_DEPTH.reset(token)
 

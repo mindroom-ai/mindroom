@@ -62,6 +62,7 @@ class ToolFunction:
     compactness or capability gating, so scheduled-call validation still accepts and type-checks them against the
     entrypoint without reopening parameters hidden because an action was disabled.
     ``description`` and ``strict`` are None when the tool never set them, which the wire omits.
+    ``output_schema`` and ``returns`` are discovery metadata only, not part of the provider tool definition.
     ``managed_description``, if set, replaces the description when ``background_after`` is projected.
     ``gate`` says why a call waits before it runs, None for a function whose calls run at once.
     ``stop_after_call`` stops the run after every call of the function, and ``may_stop_run`` marks a function whose
@@ -88,6 +89,8 @@ class ToolFunction:
     registered_toolkit: str | None = None
     description: str | None
     parameters: Mapping[str, Any]
+    output_schema: dict[str, Any] | None = None
+    returns: str | None = None
     managed_description: str | None = None
     nullable_optional_parameters: frozenset[str] = frozenset()
     compat_parameters: frozenset[str] = frozenset()
@@ -183,9 +186,10 @@ async def close_toolkits(closes: list[ToolkitClose]) -> None:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ToolValue:
-    """A finished tool value: the text the model reads and the media the tool produced."""
+    """Presentation text, optional explicit JSON data for programmatic callers, and any media."""
 
     content: str
+    structured_content: object | None = None
     images: tuple[Image, ...] = ()
     audios: tuple[Audio, ...] = ()
     videos: tuple[Video, ...] = ()
@@ -220,6 +224,29 @@ class ToolOutcome(ToolValue):
     counts_as_tool_failure: bool = True
     refused_by: Literal["plugin_hook", "approval"] | None = None
     saved_output: dict[str, object] | None = None
+
+
+def tool_outcome(
+    value: ToolValue,
+    *,
+    stop_after_call: bool = False,
+    is_error: bool,
+    counts_as_tool_failure: bool = True,
+    saved_output: dict[str, object] | None = None,
+) -> ToolOutcome:
+    """Carry the tool value into an outcome, which stops the run or fails as given."""
+    return ToolOutcome(
+        content=value.content,
+        structured_content=value.structured_content,
+        images=value.images,
+        audios=value.audios,
+        videos=value.videos,
+        files=value.files,
+        stop_after_call=stop_after_call,
+        is_error=is_error,
+        counts_as_tool_failure=counts_as_tool_failure,
+        saved_output=saved_output,
+    )
 
 
 def _normalize_file(file: File) -> File:

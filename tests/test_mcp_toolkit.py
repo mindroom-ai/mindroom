@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -228,6 +229,8 @@ def _offered(toolkit: MindRoomMCPToolkit, name: str) -> ToolFunction:
 async def test_mcp_toolkit_registers_async_functions_and_calls_manager() -> None:
     """Expose cached remote tools as async functions backed by the manager."""
     manager = _DummyManager()
+    input_schema = {"type": "object", "properties": {"text": {"type": "string"}}}
+    output_schema = {"type": "object", "properties": {"echoed": {"type": "string"}}}
     toolkit = MindRoomMCPToolkit(
         server_id="demo",
         manager=manager,
@@ -236,13 +239,21 @@ async def test_mcp_toolkit_registers_async_functions_and_calls_manager() -> None
                 remote_name="echo",
                 function_name="demo_echo",
                 description="Echo",
-                input_schema={"type": "object", "properties": {"text": {"type": "string"}}},
-                output_schema=None,
+                input_schema=input_schema,
+                output_schema=output_schema,
             ),
         ),
         call_timeout_seconds=15,
     )
-    result = await toolkit.functions["demo_echo"](text="hello")
+    function = _offered(toolkit, "demo_echo")
+    assert function.output_schema == output_schema
+    assert asdict(function.definition()) == {
+        "name": "demo_echo",
+        "description": "Echo",
+        "parameters": input_schema,
+        "strict": None,
+    }
+    result = await function.entrypoint(text="hello")
     assert result.content == "ok"
     assert manager.calls == [("demo", "echo", {"text": "hello"}, None, None, 15.0)]
 

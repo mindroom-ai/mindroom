@@ -336,6 +336,7 @@ def greeter_tools() -> type[GreeterTools]:
 ```
 
 Each `@tool` method, synchronous or `async`, is a function the model can call, and `@tool(name="...")` offers it under another name.
+With Plugin API `1.48`, `@tool(returns="...")` records a short return-shape hint for programmatic discovery without changing the model's tool schema.
 The model reads its docstring as its description, its `Args:` entries as parameter descriptions, and its annotations as parameter types.
 A `@tool` method receives only the model's arguments, so MindRoom refuses one that takes `agent`, `team`, or `run_context`; read the call through `current_call()` instead.
 Annotations are read when an agent is built, so import the types they name at runtime, not only under `TYPE_CHECKING`.
@@ -347,6 +348,9 @@ A `str` parameter receives the model's string unchanged, and a `Literal[...]` pa
 A parameter with a default, such as `title: str | None = None`, receives a model's `"none"` or `"null"`, in any case, as `None` unless that exact string is one of its choices.
 Other parameters receive a model's `"none"`, `"null"`, `"true"`, or `"false"` string, in any case, as `None` or a boolean.
 To return media alongside text, return a `ToolValue` carrying `Image`, `Audio`, `Video`, or `File` values imported from `mindroom.plugin_api` (a plugin that imports `Image`, `Audio`, `Video`, or `File` states `"mindroom_plugin_api": "1.37"`).
+For structured callers, pass a non-null JSON value as `structured_content` when constructing a `ToolValue`; text callers still receive `content`.
+If a `tool:result_transform` hook checks the text, callers get the checked text and any media, not the separate JSON value.
+Plugins using `returns` or `structured_content` declare `"mindroom_plugin_api": "1.48"` in their manifest.
 
 Assign the tool to agents like any built-in tool:
 

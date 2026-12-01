@@ -8,7 +8,7 @@ import json
 import os
 import socket
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -43,9 +43,9 @@ from mindroom.redaction import REDACTED
 from mindroom.secret_requests import _TemporarySecrets, secret_holder
 from mindroom.tool_system import sandbox_proxy
 from mindroom.tool_system.call_record import recording_tool_calls
-from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
+from mindroom.tool_system.invocation import ToolCallContext, client_tool_result, execute_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
-from mindroom.tool_system.progress import report_tool_progress, tool_progress_reporter
+from mindroom.tool_system.progress import report_tool_progress, structured_tool_result, tool_progress_reporter
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import detached_tool_scope, tool_runtime_context
 from mindroom.tool_system.tool_environment import ToolEnvironment, current_tool_environment
@@ -70,7 +70,7 @@ from tests.test_sandbox_proxy import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from contextlib import AbstractContextManager
     from pathlib import Path
 
@@ -902,13 +902,8 @@ async def test_a_result_never_repeats_a_given_secret(shell: _Shell, given: Calla
     assert outcome.content.count(REDACTED) == 3
 
 
-@pytest.mark.asyncio
-async def test_the_reply_s_record_of_a_call_never_holds_a_given_secret(
-    shell: _Shell,
-    given: Callable[[str, str], None],
-) -> None:
-    """The durable record of a call, which a tool trace and a replay read, gets the result the model gets."""
-    given("PASSPHRASE", "open-sesame-123")
+@contextmanager
+def _recorded_results() -> Iterator[list[object]]:
     recorded: list[object] = []
 
     class _Recorder:
@@ -919,6 +914,18 @@ async def test_the_reply_s_record_of_a_call_never_holds_a_given_secret(
             recorded.append(result)
 
     with recording_tool_calls(_Recorder()):
+        yield recorded
+
+
+@pytest.mark.asyncio
+async def test_the_reply_s_record_of_a_call_never_holds_a_given_secret(
+    shell: _Shell,
+    given: Callable[[str, str], None],
+) -> None:
+    """The durable record of a call, which a tool trace and a replay read, gets the result the model gets."""
+    given("PASSPHRASE", "open-sesame-123")
+
+    with _recorded_results() as recorded:
         outcome = await shell.call(HookRegistry.empty(), {"args": ["bash", "-c", 'echo "$PASSPHRASE"']})
 
     assert not outcome.is_error, outcome.content
@@ -997,20 +1004,12 @@ async def test_a_structured_result_loses_a_given_secret_too(tmp_path: Path, give
     """A result that is a receipt, such as that of output saved to a file, is masked in its texts."""
     given("PASSPHRASE", "open-sesame-123")
     shell = _local_shell(tmp_path)
-    recorded: list[object] = []
-
-    class _Recorder:
-        async def started(self, _tool_name: str, _args: object) -> str:
-            return "call-1"
-
-        async def finished(self, _call_id: str, _tool_name: str, _args: object, result: object) -> None:
-            recorded.append(result)
 
     async def receipt(_call: ToolCall, _call_next: ToolNext) -> object:
         return {"status": "saved", "preview": "raw:open-sesame-123", "lines": ["open-sesame-123", 7]}
 
     function = replace(shell.function, middleware=(receipt,))
-    with recording_tool_calls(_Recorder()):
+    with _recorded_results() as recorded:
         outcome = await shell.call(HookRegistry.empty(), {"args": ["true"]}, function=function)
 
     assert not outcome.is_error, outcome.content
@@ -1022,38 +1021,45 @@ async def test_a_structured_result_loses_a_given_secret_too(tmp_path: Path, give
 @pytest.mark.parametrize(
     "value",
     [
-        ToolValue(content="raw:open-sesame-123"),
+        ToolValue(
+            content="raw:open-sesame-123, PIN: 184627",
+            structured_content={
+                "open-sesame-123": ["raw:open-sesame-123", 184627, {"ok": True, "count": 3}],
+                "rows": [("fixture-pin-123",)],
+            },
+        ),
         ToolOutcome(content="failed with open-sesame-123", is_error=True, stop_after_call=True),
     ],
     ids=["value", "outcome"],
 )
-async def test_a_result_that_carries_media_loses_a_given_secret_in_its_text(
+async def test_a_tool_value_loses_a_given_secret_in_text_and_structured_content(
     tmp_path: Path,
     given: Callable[[str, str], None],
     value: ToolValue,
 ) -> None:
-    """A shell result with media attached, as a command that used the agent CLI returns, is masked in its text."""
+    """ToolValue has no unmasked payload beside its checked presentation text."""
     given("PASSPHRASE", "open-sesame-123")
+    given("PIN", "184627")
+    given("ROW_PIN", "fixture-pin-123")
     shell = _local_shell(tmp_path)
-    recorded: list[object] = []
-
-    class _Recorder:
-        async def started(self, _tool_name: str, _args: object) -> str:
-            return "call-1"
-
-        async def finished(self, _call_id: str, _tool_name: str, _args: object, result: object) -> None:
-            recorded.append(result)
 
     async def answer(_call: ToolCall, _call_next: ToolNext) -> object:
         return value
 
     function = replace(shell.function, middleware=(answer,))
-    with recording_tool_calls(_Recorder()):
+    masked = value.content.replace("open-sesame-123", REDACTED).replace("184627", REDACTED)
+    structured = (
+        None
+        if value.structured_content is None
+        else {REDACTED: [f"raw:{REDACTED}", REDACTED, {"ok": True, "count": 3}], "rows": [[REDACTED]]}
+    )
+    with structured_tool_result(), _recorded_results() as recorded:
         outcome = await shell.call(HookRegistry.empty(), {"args": ["true"]}, function=function)
+        assert client_tool_result(outcome) == (masked if structured is None else structured)
 
-    masked = value.content.replace("open-sesame-123", REDACTED)
-    assert recorded == [replace(value, content=masked)]
+    assert recorded == [replace(value, content=masked, structured_content=structured)]
     assert outcome.content == masked
+    assert outcome.structured_content == structured
     assert outcome.is_error is isinstance(value, ToolOutcome)
 
 
