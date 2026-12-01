@@ -160,6 +160,7 @@ def is_workspace_env_overlay_name_allowed(name: str) -> bool:
 
 
 EnvValueSource = Literal["process_env", "env_file"]
+_EMPTY_ENV_MAPPING: Mapping[str, str] = MappingProxyType({})
 
 
 @dataclass(frozen=True)
@@ -185,8 +186,21 @@ class RuntimePaths:
     env_path: Path
     storage_root: Path
     control_state_root: Path | None = None
-    process_env: Mapping[str, str] = field(default_factory=dict, repr=False)
-    env_file_values: Mapping[str, str] = field(default_factory=dict, repr=False)
+    process_env: Mapping[str, str] = field(default=_EMPTY_ENV_MAPPING, repr=False)
+    env_file_values: Mapping[str, str] = field(default=_EMPTY_ENV_MAPPING, repr=False)
+
+    def __post_init__(self) -> None:
+        """Snapshot both layers, including mapping proxies backed by a caller's mutable dict."""
+        object.__setattr__(
+            self,
+            "process_env",
+            MappingProxyType(dict(self.process_env)) if self.process_env else _EMPTY_ENV_MAPPING,
+        )
+        object.__setattr__(
+            self,
+            "env_file_values",
+            MappingProxyType(dict(self.env_file_values)) if self.env_file_values else _EMPTY_ENV_MAPPING,
+        )
 
     @overload
     def env_value(self, name: str, *, default: str) -> str: ...
