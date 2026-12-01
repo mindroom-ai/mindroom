@@ -1577,8 +1577,10 @@ async def test_acknowledging_a_queued_message_is_one_best_effort_attempt_per_eve
     with capture_logs() as logs:
         await gate.acknowledge_queued(QueuedMessage("$queued", "Later, please"))
         await gate.acknowledge_queued(QueuedMessage("$queued", "Later, please, edited"))
-        await gate.acknowledge_queued(QueuedMessage("$other", "Also later"))
-    assert attempts == ["$queued", "$other"]
+        await gate.acknowledge_queued(QueuedMessage("$route", "Also later", visible_event_ids=("$photo", "$caption")))
+        await gate.acknowledge_queued(QueuedMessage("$route", "Also later, edited", visible_event_ids=("$revised",)))
+        await gate.acknowledge_queued(QueuedMessage("$hidden", None, visible_event_ids=()))
+    assert attempts == ["$queued", "$caption"]
     assert [log["event"] for log in logs] == ["mid_turn_reaction_failed"] * 2
 
 
@@ -1898,7 +1900,7 @@ def test_active_requesters_queue_badge_survives_rebinding_before_release() -> No
 def test_pending_mid_turn_omits_synthetic_rerun_ids() -> None:
     """A rerun waiting for the lock still queues internally but cannot receive a Matrix badge."""
     queue = _Conversation()
-    queue.add_waiting_human_message("rerun:$reaction")
+    queue.add_waiting_human_message("rerun:$reaction", visible_event_ids=())
     assert queue.pending_human_messages == 1
     assert queue.pending_mid_turn_snapshot() == ()
 

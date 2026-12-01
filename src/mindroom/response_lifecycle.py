@@ -345,7 +345,7 @@ class _Conversation:
         requester_id: str | None = None,
         mentions_nobody: bool = False,
         mode: MidTurnMode = MidTurnMode.AUTO,
-        routed_event_ids: tuple[str, ...] = (),
+        visible_event_ids: tuple[str, ...] | None = None,
     ) -> bool:
         if source_event_id in self._pending_messages:
             return False
@@ -356,7 +356,7 @@ class _Conversation:
             requester_id=requester_id,
             mentions_nobody=mentions_nobody,
             mode=mode,
-            routed_event_ids=routed_event_ids,
+            visible_event_ids=visible_event_ids,
         )
         self._pending_messages[source_event_id] = message
         self._remember_requester_message(message)
@@ -686,7 +686,7 @@ class ResponseLifecycleCoordinator:
         *,
         signal_queued_message: bool,
         mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
-        routed_event_ids: tuple[str, ...] = (),
+        visible_event_ids: tuple[str, ...] | None = None,
     ) -> _ResponseLifecycleReservation:
         """Begin one reply's turn on its conversation; a newer human message tells the running reply it waits."""
         conversation = self._conversation_for(response_envelope.target)
@@ -699,7 +699,7 @@ class ResponseLifecycleCoordinator:
                 response_envelope=response_envelope,
                 signal_queued_message=signal_queued_message,
                 mid_turn_mode=mid_turn_mode,
-                routed_event_ids=routed_event_ids,
+                visible_event_ids=visible_event_ids,
             ),
         )
 
@@ -776,7 +776,7 @@ class ResponseLifecycleCoordinator:
         mentions_nobody: bool = False,
         transcript: str | None = None,
         mode: MidTurnMode = MidTurnMode.AUTO,
-        routed_event_ids: tuple[str, ...] = (),
+        visible_event_ids: tuple[str, ...] | None = None,
     ) -> QueuedHumanNoticeReservation | None:
         """Reserve an active-turn notice before queued dispatch owns the follow-up; a voice transcript is judged as text."""
         self._assert_target_matches_envelope(target, response_envelope)
@@ -791,7 +791,7 @@ class ResponseLifecycleCoordinator:
             requester_id=response_envelope.requester_id,
             mentions_nobody=mentions_nobody,
             mode=mode,
-            routed_event_ids=routed_event_ids,
+            visible_event_ids=visible_event_ids,
         ):
             return None
         return QueuedHumanNoticeReservation(conversation, response_envelope.source_event_id)
@@ -803,7 +803,7 @@ class ResponseLifecycleCoordinator:
         response_envelope: MessageEnvelope,
         signal_queued_message: bool,
         mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
-        routed_event_ids: tuple[str, ...] = (),
+        visible_event_ids: tuple[str, ...] | None = None,
     ) -> str | None:
         existing_turn = conversation.begin_response_turn()
         if not (signal_queued_message and existing_turn):
@@ -815,7 +815,7 @@ class ResponseLifecycleCoordinator:
             text=message_text_for_judgment(response_envelope),
             requester_id=response_envelope.requester_id,
             mode=mid_turn_mode,
-            routed_event_ids=routed_event_ids,
+            visible_event_ids=visible_event_ids,
         ):
             return None
         return response_envelope.source_event_id
@@ -859,7 +859,7 @@ class ResponseLifecycleCoordinator:
         mid_turn_gate: MidTurnGate | None = None,
         notices: Sequence[QueuedHumanNoticeReservation] = (),
         mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
-        routed_event_ids: tuple[str, ...] = (),
+        visible_event_ids: tuple[str, ...] | None = None,
         notify_response_finished: bool = True,
     ) -> _LockedResponseResult:
         """Run one locked response operation with shared queued-message bookkeeping.
@@ -878,7 +878,7 @@ class ResponseLifecycleCoordinator:
                     response_envelope,
                     signal_queued_message=signal_queued_message,
                     mid_turn_mode=mid_turn_mode,
-                    routed_event_ids=routed_event_ids,
+                    visible_event_ids=visible_event_ids,
                 )
             else:
                 inherited._consume(self, target)

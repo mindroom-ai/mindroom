@@ -21,6 +21,7 @@ def _docs(data: dict[str, object]) -> LiveDocs:
         tools=tuple(data["tools"]),
         status=data["status"],
         activity=data["activity"],
+        pending_mid_turn=tuple(data.get("pending_mid_turn", ())),
     )
 
 

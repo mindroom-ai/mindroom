@@ -32,8 +32,9 @@ from mindroom.timestamp_formatting import format_timestamp_ms
 from mindroom.turn_policy import ResponseAction
 from mindroom.turn_record import SourceEventMetadata, TurnRecord, canonicalize_turn_record
 from mindroom.turn_store import TurnStore
-from tests.conftest import make_ingress_facts, make_visible_message, request_envelope
+from tests.conftest import make_ingress_facts, make_visible_message, request_envelope, unwrap_extracted_collaborator
 from tests.identity_helpers import entity_ids
+from tests.response_runner_helpers import _bot
 
 if TYPE_CHECKING:
     from collections.abc import Coroutine
@@ -750,6 +751,33 @@ async def test_an_edit_does_not_hold_the_rooms_lane_while_another_reply_holds_th
     harness.generate_response.assert_awaited_once()
     harness.turn_store.record_edit.assert_called_once()
     harness.settle_sources.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_queued_edit_regeneration_shows_the_original_event(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The replacement queues for the response lock, but the badge belongs to the message it edits."""
+    record = _turn_record()
+    harness = _harness(tmp_path, turn_record=record)
+    runner = unwrap_extracted_collaborator(_bot(tmp_path / "runner")._response_runner)
+    monkeypatch.setattr(runner, "_run_locked_turn", AsyncMock(return_value=Owned()))
+    monkeypatch.setattr(harness.runner, "generate_response", runner.generate_response)
+    assert record.conversation_target is not None
+    queue = runner.lifecycle_coordinator._conversation_for(record.conversation_target)
+    event, info = _edit_event()
+
+    queue.begin_response_turn()
+    edit = asyncio.create_task(_handle_edit(harness, event, info))
+    try:
+        async with queue.lock, asyncio.timeout(5):
+            await queue.wait()
+            assert [message.event_id for message in queue.pending_message_snapshot()] == [EDIT_EVENT_ID]
+            assert queue.pending_mid_turn_snapshot() == ({"event_id": ORIGINAL_EVENT_ID, "state": "queued"},)
+    finally:
+        queue.finish_response_turn()
+        await edit
 
 
 @pytest.mark.asyncio

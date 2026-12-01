@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.ai_run_metadata import build_prepared_history_metadata_content, model_payload, with_prior_usage
+from mindroom.ai_runtime import reply_ended_for_follow_up
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.config.resolution import entity_timezone
 from mindroom.error_handling import describe_reply_error, log_reply_error, model_error_labels
@@ -683,6 +684,7 @@ class _TeamTurn:
             status=status,
             prior_usage=prior_usage,
             error_info=error_info,
+            ended_for_follow_up=reply_ended_for_follow_up(),
         )
 
     def resolve_paused(self, attempt: TeamAttempt, record: TeamRunRecord) -> PausedAttempt:

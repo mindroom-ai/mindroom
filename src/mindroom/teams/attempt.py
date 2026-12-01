@@ -11,7 +11,6 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom.ai_run_metadata import build_ai_run_metadata_content
-from mindroom.ai_runtime import reply_ended_for_follow_up
 from mindroom.budgets.pricing import model_prices
 from mindroom.constants import TEAM_MEMBERS_CONTENT_KEY
 from mindroom.history.interrupted_replay import stored_turn_input
@@ -174,6 +173,7 @@ class TeamAttempt:
         status: RunStatus,
         prior_usage: Sequence[RunMetrics] = (),
         error_info: Mapping[str, Any] | None = None,
+        ended_for_follow_up: bool = False,
     ) -> dict[str, Any]:
         """Return the stored run's metadata payload: the leader's identity, the team's usage, and the prepared history.
 
@@ -197,7 +197,7 @@ class TeamAttempt:
             tool_count=len(run_tool_executions(record)),
             prepared_history=self.prepared_history,
             error_info=error_info,
-            ended_for_follow_up=reply_ended_for_follow_up(),
+            ended_for_follow_up=ended_for_follow_up,
         )
         if self.configured_team_name is None:
             content[TEAM_MEMBERS_CONTENT_KEY] = list(self.members.requested_agent_names)

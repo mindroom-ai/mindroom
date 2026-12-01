@@ -1267,24 +1267,33 @@ async def test_forced_compaction_placeholder_check_does_not_block_event_loop(tmp
 
 
 @pytest.mark.asyncio
-async def test_generate_response_sets_queued_signal_for_trusted_router_relay(tmp_path: Path) -> None:
-    """A trusted router relay carrying a human requester should notify the active turn."""
+@pytest.mark.parametrize("route_ids", [(), ("$human", "$caption")], ids=["visible-relay", "hidden-route"])
+async def test_generate_response_sets_queued_signal_for_trusted_router_relay(
+    tmp_path: Path,
+    route_ids: tuple[str, ...],
+) -> None:
+    """A trusted relay notifies the active turn, but a hidden route projects its human sources."""
     bot = _bot(tmp_path)
-    response_envelope = _envelope(
-        sender_id="@mindroom_router:localhost",
-        requester_id="@user:localhost",
-        source_kind=TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
-        origin=message_origin(
-            sender_id="@mindroom_router:localhost",
-            requester_id="@user:localhost",
-            sender_entity_name="router",
-            requester_entity_name=None,
+    source_id = "$route" if route_ids else "$relay"
+    facts = replace(
+        make_ingress_facts(
+            "@mindroom_router:localhost",
+            requester_user_id="@user:localhost",
             source_kind=TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
             original_sender="@user:localhost",
-            trusted_user_relay=True,
+            original_sender_is_human=True,
+            sender_entity_name="router",
         ),
+        routed_event_ids=route_ids,
     )
+    response_envelope = _envelope(source_event_id=source_id, origin=facts.origin)
     response_target = response_envelope.target
+    request = _request(
+        response_envelope,
+        # Pending turn records sort these aliases, independent of the route's order.
+        sources=ResponseSources((source_id,), (source_id,), tuple(sorted(route_ids)) or ("$human",)),
+        prompt_source_event_ids=route_ids,
+    )
     coordinator = unwrap_extracted_collaborator(bot._response_runner)
     lifecycle = coordinator.lifecycle_coordinator
     lifecycle_lock = lifecycle._conversation_for(response_target).lock
@@ -1298,12 +1307,12 @@ async def test_generate_response_sets_queued_signal_for_trusted_router_relay(tmp
             "_run_locked_turn",
             new=AsyncMock(return_value=Owned()),
         ):
-            task = asyncio.create_task(
-                bot._response_runner.generate_response(
-                    _request(response_envelope),
-                ),
-            )
+            task = asyncio.create_task(bot._response_runner.generate_response(request))
             await asyncio.wait_for(queued_signal.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+            assert [message.event_id for message in queued_signal.pending_message_snapshot()] == [source_id]
+            assert queued_signal.pending_mid_turn_snapshot() == tuple(
+                {"event_id": event_id, "state": "queued"} for event_id in route_ids or (source_id,)
+            )
             lifecycle_lock.release()
             assert await task == Owned()
     finally:

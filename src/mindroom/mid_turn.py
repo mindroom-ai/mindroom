@@ -129,12 +129,15 @@ class QueuedMessage:
     mentions_nobody: bool = False
     # The mode it was admitted with; an edit keeps it.
     mode: MidTurnMode = MidTurnMode.AUTO
-    routed_event_ids: tuple[str, ...] = ()
+    # Presentation only: None uses the source if visible, while () shows nothing.
+    visible_event_ids: tuple[str, ...] | None = field(default=None, compare=False)
 
     @property
     def display_event_ids(self) -> tuple[str, ...]:
         """Return visible Matrix IDs for the indicator, omitting hidden routes and synthetic reruns."""
-        return self.routed_event_ids or ((self.event_id,) if self.event_id.startswith("$") else ())
+        if self.visible_event_ids is not None:
+            return self.visible_event_ids
+        return (self.event_id,) if self.event_id.startswith("$") else ()
 
     def _between_people(self, active_requester_id: str | None) -> bool:
         """Return whether someone other than the active requester wrote this message, mentioning nobody."""
@@ -181,11 +184,13 @@ class MidTurnGate:
 
     async def acknowledge_queued(self, message: QueuedMessage) -> None:
         """Attempt one best-effort acknowledgement per message, once its caller accepts that it waits."""
-        if self.on_defer is None or message.event_id in self._acknowledged:
+        event_ids = message.display_event_ids
+        if self.on_defer is None or not event_ids or message.event_id in self._acknowledged:
             return
         self._acknowledged.add(message.event_id)
         try:
-            await self.on_defer(message.event_id)
+            # A route answers the last event it names. Keep one reaction per queued message.
+            await self.on_defer(event_ids[-1])
         except Exception:
             logger.warning("mid_turn_reaction_failed")
 
