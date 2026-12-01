@@ -92,6 +92,7 @@ _UNAVAILABLE = "Tool job is not available in this conversation."
 _JOB_PREFIX_PATTERN = re.compile(r"[a-f0-9]{8,63}")
 _JOB_SUMMARY_MAX_CHARS = 500
 PRE_EXECUTION_APPROVAL_KEY = "pre_execution_approval"
+SOURCE_TURN_KEY = "source_turn"
 # Ended jobs, read or not, are deleted this long after their last change, once their originating turn has finished.
 _ENDED_JOB_RETENTION = timedelta(days=30)
 # A job whose own call returned its result inline is never listed or reported once it ended, so after its turn only a
@@ -208,10 +209,9 @@ class BackgroundJob:
 
 
 def _admitted_operation(job: BackgroundJob) -> tuple[object, ...]:
-    """A reattaching call must match the admitted operation, not its runtime-owned approval phase."""
-    adapter = job.adapter
-    if job.kind == "tool" and PRE_EXECUTION_APPROVAL_KEY in adapter:
-        adapter = {key: value for key, value in adapter.items() if key != PRE_EXECUTION_APPROVAL_KEY}
+    """A reattaching call matches the operation, not the runtime's source turn or approval phase."""
+    ignored = {SOURCE_TURN_KEY, PRE_EXECUTION_APPROVAL_KEY} if job.kind == "tool" else {SOURCE_TURN_KEY}
+    adapter = {key: value for key, value in job.adapter.items() if key not in ignored}
     return (job.tool_name, job.toolkit_name, job.kind, job.source_event_id, job.source_kind, adapter)
 
 
@@ -686,6 +686,7 @@ class ToolJobRuntime:
         authorize_execution: Callable[[ToolExecutionIdentity, JobTool, Mapping[str, Any]], None],
         cancel: _Cleanup,
         continues: _Continues = lambda _job: False,
+        source_turn: Callable[[], dict[str, Any] | None] = lambda: None,
         reply_stopped: Callable[[BackgroundJob], Awaitable[bool]] | None = None,
     ) -> None:
         # Saves land only while this runtime's generation owns the jobs, which its creator takes before recovery.
@@ -695,6 +696,7 @@ class ToolJobRuntime:
         self.authorize_execution = authorize_execution
         self._cancel = cancel
         self._continues = continues
+        self._source_turn = source_turn
         # Reads whether a job's reply recorded a Stop since the job began; the reply's record is a Stop's authority.
         self._reply_stopped = reply_stopped
         self._entries: dict[str, _Entry] = {}
@@ -1172,6 +1174,8 @@ class ToolJobRuntime:
         after it, with no await before the task's creation. A Stop of the job's reply that lands from here on has the
         effect a Stop has on a working job (`cancel_stopped_reply`): the job is refused its next approval.
         """
+        if SOURCE_TURN_KEY in entry.job.adapter:
+            spec.adapter.setdefault(SOURCE_TURN_KEY, entry.job.adapter[SOURCE_TURN_KEY])
         job = _updated(entry.job, adapter=spec.adapter)
         # A job that goes on with the turn that waited for approvals still waits; any other works.
         await self._publish(entry, job if waited_for_approval(job) else replace(job, status="running"))
@@ -1294,7 +1298,10 @@ class ToolJobRuntime:
 
     async def _admit(self, entry: _Entry, operation: _Operation, span_stopped: Callable[[], bool] | None) -> None:
         """Publish accepted ownership, then launch it unless its reply span was stopped; callers finish this first."""
-        await self._publish(entry, entry.job, accepted=True)
+        adapter_patch = None
+        if self._continues(entry.job) and (turn := self._source_turn()) is not None:
+            adapter_patch = {SOURCE_TURN_KEY: turn}
+        await self._publish(entry, entry.job, accepted=True, adapter_patch=adapter_patch)
         self._add_entry(entry)
         if span_stopped is not None and span_stopped():
             await self._request_cancel(entry)

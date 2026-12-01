@@ -42,7 +42,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.tool_jobs.approvals import end_tool_call_approval, prune_job_approvals
 from mindroom.tool_jobs.authorization import locally_allowed, toolkit_offered
-from mindroom.tool_jobs.conversation import ConversationKey, unheld_jobs
+from mindroom.tool_jobs.conversation import ConversationKey, current_source_turn, restored_job_context, unheld_jobs
 from mindroom.tool_jobs.follow_ups import (
     follow_up_jobs,
     held_jobs,
@@ -296,6 +296,7 @@ class ToolJobRuntimeCoordinator:
                 authorize_execution=self._authorize_execution,
                 cancel=self._interrupt,
                 continues=_continues,
+                source_turn=current_source_turn,
                 reply_stopped=self._reply_stopped,
             )
         self._initialized = True
@@ -615,20 +616,23 @@ class ToolJobRuntimeCoordinator:
             context = self._conversation_context(bot, job)
             if context is None:
                 return
-            # The job's task starts in this context, so its child runs in its conversation as a reply's job does.
-            with tool_runtime_context(context):
-                try:
-                    of_run = job.kind == "workflow"
-                    spec = await (continued_workflow_job(job) if of_run else continued_subagent_job(job, runtime))
-                except DelegationPendingError:
-                    # The bot of a run's agent is still starting: a later pass decides.
-                    return
-                except Exception:
-                    logger.exception("Subagent job could not continue after a restart", job_id=job.job_id)
-                    spec = "its continuation could not be prepared"
-                if not isinstance(spec, str):
-                    await runtime.continue_stopped(job.job_id, spec)
-                    return
+            if isinstance(context, str):
+                spec = context
+            else:
+                # The task starts in this context, so its child runs in its conversation as a reply's job does.
+                with tool_runtime_context(context):
+                    try:
+                        of_run = job.kind == "workflow"
+                        spec = await (continued_workflow_job(job) if of_run else continued_subagent_job(job, runtime))
+                    except DelegationPendingError:
+                        # The bot of a run's agent is still starting: a later pass decides.
+                        return
+                    except Exception:
+                        logger.exception("Subagent job could not continue after a restart", job_id=job.job_id)
+                        spec = "its continuation could not be prepared"
+                    if not isinstance(spec, str):
+                        await runtime.continue_stopped(job.job_id, spec)
+                        return
         logger.info("Subagent job ends instead of continuing after a restart", job_id=job.job_id, reason=spec)
         await runtime.continue_stopped(job.job_id, None)
 
@@ -657,8 +661,8 @@ class ToolJobRuntimeCoordinator:
             return "its requester's access stayed unresolved after the bot's first sync"
         return None
 
-    def _conversation_context(self, bot: AgentBot, job: BackgroundJob) -> ToolRuntimeContext | None:
-        """Rebuild the tool context of the conversation a job belongs to, or None while its bot has no Matrix client."""
+    def _conversation_context(self, bot: AgentBot, job: BackgroundJob) -> ToolRuntimeContext | str | None:
+        """Rebuild a job's turn, give a reason it cannot continue, or return None while its bot lacks a context."""
         owner = job.owner
         if owner.room_id is None or owner.session_id is None:
             return None
@@ -676,8 +680,11 @@ class ToolJobRuntimeCoordinator:
         )
         if context is None:
             return None
-        # The job keeps the turn that started it, so a silent schedule's subagent stays silent.
-        return replace(context, membership_turn_id=job.source_event_id, source_kind=job.source_kind)
+        try:
+            return restored_job_context(context, job)
+        except ValueError:
+            logger.warning("Could not restore saved source turn", job_id=job.job_id, exc_info=True)
+            return "its saved source turn is unreadable"
 
     def _known_follow_up_ids(
         self,

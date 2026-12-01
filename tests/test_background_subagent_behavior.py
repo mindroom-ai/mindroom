@@ -12,6 +12,7 @@ import time
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import MagicMock
 
 import pytest
 from structlog.testing import capture_logs
@@ -20,6 +21,7 @@ from mindroom.agent_loop import run as agent_loop_run
 from mindroom.approval import manager as approval_manager
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig
+from mindroom.custom_tools.triggers import _require_script_check_authoring
 from mindroom.delegation import execution as delegation_execution
 from mindroom.delegation import lifecycle as delegation_lifecycle
 from mindroom.delegation import recovery as delegation_recovery
@@ -35,16 +37,17 @@ from mindroom.live_frames.subagents import _run_meta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.orchestration import tool_job_runtime as tool_job_coordinator
 from mindroom.prompts import BACKGROUND_JOBS_CONTINUED_NOTICE, SUBAGENT_RESTART_CONTINUATION_PROMPT
+from mindroom.reactive_triggers.store import ReactiveTriggerStoreError
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import pending_approval_requirements
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.tool_jobs.client_cancel import cancel_stopped_reply_jobs
 from mindroom.tool_jobs.control import current_job_id
-from mindroom.tool_jobs.conversation import ConversationKey
+from mindroom.tool_jobs.conversation import ConversationKey, current_source_turn
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.notices import JobNotices, append_turn_start_job_note, job_notice_context
 from mindroom.tool_jobs.runtime import _REPLY_STOPPED_REASON, describe_job, register_background_runtime
-from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_context
 from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.access_schema_support import with_responder_access
@@ -122,6 +125,7 @@ class _Conversation:
             grant=lambda _job: "allowed" if self.allowed else "denied",
             cancel=settle_stopped_subagent(self.config, self.paths),
             continues=tool_job_coordinator._is_subagent_job,
+            source_turn=current_source_turn,
             reply_stopped=self._reply_stopped,
         )
         register_background_runtime(self.paths, self.runtime)
@@ -178,12 +182,13 @@ class _Conversation:
             await asyncio.gather(*tasks, return_exceptions=True)
             await crashed.close_journal()
 
-    async def reply(self, *steps: list) -> RunRecord:
+    async def reply(self, *steps: list, **source_turn: str | int | None) -> RunRecord:
         """Run one leader reply whose model takes ``steps``; its subagents run as the leader's real children."""
         self.turns += 1
         context = replace(
             _delegate_runtime_context(self.config, self.paths, execution_identity=_IDENTITY),
             membership_turn_id=f"$turn{self.turns}",
+            **source_turn,
         )
         leader = DelegatingLeader(self.config, self.paths, _IDENTITY, self.agents)
         with tool_runtime_context(context):
@@ -421,6 +426,68 @@ async def test_a_subagent_a_restart_stopped_continues_from_its_own_calls_and_its
             assert f"Subagent ID: {handle['subagent_id']}" in result
         finally:
             await conversation.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("origin", "correlation", "refusal"),
+    [
+        (None, "human:123", None),
+        ("job_follow_up", "human:123", "unattended automation"),
+        (None, "workflow:abc", "background script or workflow"),
+    ],
+)
+async def test_a_continued_child_keeps_the_turn_that_delegated_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    origin: str | None,
+    correlation: str,
+    refusal: str | None,
+) -> None:
+    """A restarted child keeps its parent's provenance, including the restrictions on script_check authoring."""
+    started, held = _held_child()
+    seen = []
+
+    async def observe() -> None:
+        context = get_tool_runtime_context()
+        assert context is not None
+        provenance = (
+            context.automation_origin,
+            context.hook_source,
+            context.correlation_id,
+            context.parent_turn_id,
+            context.message_received_depth,
+        )
+        seen.append(provenance)
+        orchestrator = MagicMock()
+        policy_context = replace(context, orchestrator=orchestrator)
+        if refusal is None:
+            assert _require_script_check_authoring(policy_context) is orchestrator.script_runtime.tool_manager
+        else:
+            with pytest.raises(ReactiveTriggerStoreError, match=refusal):
+                _require_script_check_authoring(policy_context)
+
+    config = delegating_config(child_tools=["triggers", "script"])
+    conversation = _Conversation(tmp_path, monkeypatch, config=config)
+    await conversation.open(held, [Await(observe), *answer("Continued")])
+    try:
+        record = await conversation.reply(
+            _delegate("first", background_after=0),
+            answer("Parent free"),
+            automation_origin=origin,
+            hook_source="observer",
+            correlation_id=correlation,
+            turn_id="parent-turn",
+            message_received_depth=2,
+        )
+        job_id = json.loads(str(answer_of(record, "first").content))["job_id"]
+        await asyncio.wait_for(started.wait(), JOB_TEST_TIMEOUT)
+        await conversation.restart()
+        waited = await conversation.runtime.wait(job_id, owner=_IDENTITY, depth=0, timeout=JOB_TEST_TIMEOUT)
+        assert waited.job.status == "completed", waited.job.result
+        assert seen == [(origin, "observer", correlation, "parent-turn", 2)]
+    finally:
+        await conversation.close()
 
 
 @pytest.mark.asyncio

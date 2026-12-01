@@ -14525,11 +14525,17 @@ visibility = [
 ]
 
 [[modules]]
+path = "mindroom.tool_jobs.legacy_source_turn"
+depends_on = ["mindroom.dispatch_source", "mindroom.turn_origin"]
+visibility = ["mindroom.tool_jobs.conversation"]
+
+[[modules]]
 path = "mindroom.tool_jobs.conversation"
 depends_on = [
     "mindroom.reply_lifecycle",
     "mindroom.reply_scope",
     "mindroom.tool_jobs.control",
+    "mindroom.tool_jobs.legacy_source_turn",
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_system.runtime_context",
     "mindroom.dispatch_source",
