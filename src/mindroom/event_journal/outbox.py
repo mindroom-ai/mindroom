@@ -500,10 +500,14 @@ def acknowledge(
 
 def _signal_shown_request_card(transaction: Transaction, principal_id: str, *, delivery_id: str, event_id: str) -> None:
     """Signal the first showing of the request card this delivery carries, while its call is undecided."""
-    card = transaction.fetchone(
+    row = transaction.fetchone(
         """
-        SELECT cards.room_id
+        SELECT cards.room_id, initial.payload_json
         FROM approval_cards AS cards
+        INNER JOIN matrix_delivery_outbox AS initial
+          ON initial.principal_id = cards.principal_id
+         AND initial.delivery_id = cards.delivery_id
+         AND initial.stage = 'initial'
         JOIN approval_calls AS calls
           ON calls.owner_id = cards.owner_id
          AND calls.generation = cards.generation
@@ -512,15 +516,11 @@ def _signal_shown_request_card(transaction: Transaction, principal_id: str, *, d
         """,
         (principal_id, delivery_id),
     )
-    delivery = (
-        None if card is None else load(transaction, principal_id, delivery_id=delivery_id, stage=DeliveryStage.INITIAL)
-    )
-    if card is None or delivery is None:
-        return
-    approval_signals.shown(
-        transaction,
-        approval_signals.ShownCard(delivery_id, event_id, str(card["room_id"]), dict(delivery.payload)),
-    )
+    if row is not None:
+        approval_signals.shown(
+            transaction,
+            approval_signals.ShownCard(delivery_id, event_id, str(row["room_id"]), json.loads(row["payload_json"])),
+        )
 
 
 def record_permanent_failure(

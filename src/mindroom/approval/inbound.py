@@ -30,7 +30,6 @@ if TYPE_CHECKING:
 __all__ = [
     "ApprovalResponsePayload",
     "handle_tool_approval_action",
-    "handle_tool_approval_action_result",
     "handle_tool_approval_response_event",
     "maybe_handle_tool_approval_reply",
     "parse_approval_response_event",
@@ -101,45 +100,6 @@ def parse_approval_response_event(event: nio.UnknownEvent) -> ApprovalResponsePa
 
 
 async def handle_tool_approval_action(
-    *,
-    room: nio.MatrixRoom,
-    sender_id: str,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    orchestrator: OrchestratorRuntime | None,
-    logger: structlog.stdlib.BoundLogger,
-    approval_event_id: str | None,
-    status: Literal["approved", "denied"] | None,
-    reason: str | None,
-    before_consume: Callable[[], Awaitable[None]] | None = None,
-    membership_index: AgentReplyMembershipIndex,
-    auto_approve_seconds: int | None = None,
-    action: Literal["revoke_auto_approval"] | None = None,
-    grant_id: str | None = None,
-    scheduled_scope: str | None = None,
-) -> bool:
-    """Return whether the inbound approval action was consumed."""
-    result = await handle_tool_approval_action_result(
-        room=room,
-        sender_id=sender_id,
-        config=config,
-        runtime_paths=runtime_paths,
-        orchestrator=orchestrator,
-        logger=logger,
-        approval_event_id=approval_event_id,
-        status=status,
-        reason=reason,
-        before_consume=before_consume,
-        membership_index=membership_index,
-        auto_approve_seconds=auto_approve_seconds,
-        action=action,
-        grant_id=grant_id,
-        scheduled_scope=scheduled_scope,
-    )
-    return result.consumed
-
-
-async def handle_tool_approval_action_result(
     *,
     room: nio.MatrixRoom,
     sender_id: str,
@@ -262,16 +222,18 @@ async def maybe_handle_tool_approval_reply(
     relates_to = content.get("m.relates_to") if isinstance(content, dict) else None
     if event_info.is_thread and isinstance(relates_to, dict) and relates_to.get("is_falling_back") is True:
         return False
-    return await handle_tool_approval_action(
-        room=room,
-        sender_id=event.sender,
-        config=config,
-        runtime_paths=runtime_paths,
-        orchestrator=orchestrator,
-        logger=logger,
-        approval_event_id=reply_to_event_id,
-        status="denied",
-        reason=strip_matrix_rich_reply_fallback(event.body),
-        before_consume=before_consume,
-        membership_index=membership_index,
-    )
+    return (
+        await handle_tool_approval_action(
+            room=room,
+            sender_id=event.sender,
+            config=config,
+            runtime_paths=runtime_paths,
+            orchestrator=orchestrator,
+            logger=logger,
+            approval_event_id=reply_to_event_id,
+            status="denied",
+            reason=strip_matrix_rich_reply_fallback(event.body),
+            before_consume=before_consume,
+            membership_index=membership_index,
+        )
+    ).consumed

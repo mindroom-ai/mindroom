@@ -378,6 +378,7 @@ _SIGNATURES = {
         f"({_TOOL_HOOK}, tool_name, arguments, agent_name, room_id, thread_id, requester_id, session_id, result, "
         "error, blocked, duration_ms, message_received_depth, shown)"
     ),
+    "ToolApprovalDecisionResult": "(status)",
     "ToolBeforeCallContext": (
         f"({_TOOL_HOOK}, tool_name, arguments, agent_name, room_id, thread_id, requester_id, session_id, "
         "message_received_depth, shown, declined, decline_reason)"
@@ -428,7 +429,6 @@ _SIGNATURES = {
     "config_plugins": "(config, runtime_paths)",
     "current_call": "()",
     "current_execution_identity": "()",
-    "ToolApprovalDecisionResult": "(status)",
     "current_plugin_context": "(plugin_name)",
     "decide_tool_approval": "(approval_id, *, acting_user_id, approve, auto_approve_minutes, reason)",
     "dump_worker_target": "(target)",
@@ -494,6 +494,7 @@ _ANNOTATION_TYPES = [
 
 # Plugins use the enums through their members, so each member name is pinned in definition order.
 _ENUM_MEMBERS = {
+    "ApprovalOutcome": ["APPROVED", "DENIED", "EXPIRED", "CANCELLED"],
     "SenderKind": ["USER", "MANAGED_ENTITY"],
     "SetupType": ["NONE", "API_KEY", "OAUTH", "SPECIAL"],
     "ToolCategory": [
@@ -538,7 +539,6 @@ _ENUM_MEMBERS = {
         "JOB_FOLLOW_UP",
     ],
     "TurnOutcome": ["COMPLETED", "CANCELLED", "FAILED"],
-    "ApprovalOutcome": ["APPROVED", "DENIED", "EXPIRED", "CANCELLED"],
     "TurnTrust": ["EXTERNAL", "TRUSTED_INTERNAL", "TRUSTED_USER_RELAY"],
 }
 
@@ -691,9 +691,9 @@ _CONSTANTS = {
     "ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND": "active_thread_follow_up",
     "EVENT_AGENT_STARTED": "agent:started",
     "EVENT_AGENT_STOPPED": "agent:stopped",
-    "EVENT_BOT_READY": "bot:ready",
     "EVENT_APPROVAL_DECIDED": "approval:decided",
     "EVENT_APPROVAL_REQUESTED": "approval:requested",
+    "EVENT_BOT_READY": "bot:ready",
     "EVENT_COMPACTION_AFTER": "compaction:after",
     "EVENT_COMPACTION_BEFORE": "compaction:before",
     "EVENT_CONFIG_RELOADED": "config:reloaded",

@@ -294,14 +294,14 @@ Custom events default to 1000 ms.
   `arguments_preview` is the redacted arguments the card shows, as JSON text. `arguments_truncated` means the preview omits part of the arguments, and `approvable` is false if the full arguments could not be shown and the card can only be denied.
   `auto_approve_minutes` lists the [auto-approval](https://docs.mindroom.chat/tool-approval/#auto-approval-for-a-few-minutes) durations the card offers, or `()` when it offers none or cannot be approved.
   `scheduled_for` is the planned run time of a scheduled call as a `datetime`, or `None` for an immediate call.
-  `ctx.decision.outcome` is an `ApprovalOutcome` from `mindroom.plugin_api`: `APPROVED`, `DENIED` (the requester denied it), `EXPIRED` (its `timeout_days` passed), or `CANCELLED` (MindRoom ended it, such as when the reply was stopped, the job cancelled, or the agent left the room), equal to the strings `"approved"`, `"denied"`, `"expired"`, and `"cancelled"`.
+  `ctx.decision.outcome` is an `ApprovalOutcome` from `mindroom.plugin_api`: `APPROVED`, `DENIED` (the requester denied it), `EXPIRED` (its `timeout_days` elapsed or the scheduled call’s run time passed), or `CANCELLED` (MindRoom ended it, such as when the reply was stopped, the job cancelled, or the agent left the room), equal to the strings `"approved"`, `"denied"`, `"expired"`, and `"cancelled"`.
   `decided_by` is the requester for an approval or denial and `None` otherwise, and `created_timed_grant` is true when that approval started auto-approval for a few minutes; calls such a grant approves later post a receipt card instead of a request card and fire neither event.
   MindRoom emits both events once for the card, not once per agent, in the order the cards were shown and decided; `agents` matches the agent that asked and `rooms` the card's room.
   `approval:decided` fires when a card already shown in Matrix is decided, even if `approval:requested` fired before a restart or plugin reload. A card decided before it was shown fires neither event.
   The hooks never delay the call. They share a 256-event in-memory queue; if hooks fall behind during a burst, excess events are dropped with an `approval_hook_emission_dropped` warning.
   Events are not replayed, so a card shown or decided while MindRoom was stopping or restarting may miss its hook.
   `ctx.correlation_id` is `approval:requested:<approval_id>` or `approval:decided:<approval_id>`.
-  API 1.46 reserves the `approval` hook namespace. Plugins using these events declare `"mindroom_plugin_api": "1.46"` in their manifest.
+  Plugins using these events declare `"mindroom_plugin_api": "1.46"` in their manifest.
 - **Terminal run telemetry**: `turn:ended`, `message:after_response`, and `message:cancelled` expose `ctx.run`, a frozen `RunTelemetry` when run facts are available. Nonterminal turn hooks leave it `None`.
   `fallback_from` is the model whose provider chain failed over; `budget_fallback_from` is the model requested before budget substitution. Unknown costs are `None`, not zero.
   `run.provider_calls` lists dispatched provider attempts, including retries, failures, and interruptions. Each `ProviderCall` has an ID, a provider, timing, and that attempt's own reported `TokenCounts` when available.

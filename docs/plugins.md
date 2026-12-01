@@ -2220,9 +2220,13 @@ Before offering an approve button, check `ctx.approval.approvable` and `ctx.appr
 If the preview is truncated but the card is approvable, direct the requester to the Matrix card to review the full arguments.
 If the card is not approvable, offer only a deny button: approving raises `ToolApprovalDecisionRefusedError` without deciding the card, while denying still works.
 
-`await decide_tool_approval(approval_id, *, acting_user_id, approve, auto_approve_minutes=None, reason=None)` records the requester's decision, edits the card, and resumes the paused reply or the background job.
-`approve` must be a `bool`. `auto_approve_minutes`, if given, must be an `int` of 5, 10, or 30 and is only valid with `approve=True`; it starts [auto-approval for that long](tool-approval.md#auto-approval-for-a-few-minutes).
-`reason` must be a `str` or `None` and is only recorded with a denial.
+`await decide_tool_approval(approval_id, *, acting_user_id, approve, auto_approve_minutes=None, reason=None)` records the requester's decision and edits the card.
+It also resumes a waiting reply or background job, or authorizes a scheduled call on approval.
+`approve` must be a `bool`.
+`auto_approve_minutes`, if given, must be an `int` of 5, 10, or 30 and is only valid with `approve=True`; it starts [auto-approval for that long](tool-approval.md#auto-approval-for-a-few-minutes).
+`reason` must be a `str` or `None`.
+A reason is only valid with `approve=False`; passing one with `approve=True` raises `ValueError`.
+Invalid argument types or values raise `TypeError` or `ValueError`.
 It returns a `ToolApprovalDecisionResult` whose `status` is `"decided"` when the requested decision was recorded, `"already_decided"` when the approval was already decided or expired, or `"not_found"` for an unknown or no longer available request card.
 `acting_user_id` must identify the approval's requester, who must currently be a joined member of the card's room and allowed to use its agent there. Otherwise the decision raises `ToolApprovalDecisionRefusedError`.
 A timed approval also raises `ToolApprovalDecisionRefusedError` if the card does not offer it or can no longer start a grant, for example after a configuration change.

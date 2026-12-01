@@ -235,7 +235,7 @@ class _ApprovalStartupSweep:
 
 @dataclass(frozen=True, slots=True)
 class ApprovalActionResult:
-    """One approval-action outcome parsed from a Matrix control event."""
+    """The outcome of one approval action."""
 
     consumed: bool
     error_reason: str | None = None
@@ -867,12 +867,11 @@ class ApprovalManager:
             if decision.delivery_id is not None:
                 await self._flush_card_delivery(decision.delivery_id, decision.card_event_id, room_id=card.room_id)
         self._ensure_deadline_sweep()
-        first = decisions[0] if decisions else None
         return ApprovalActionResult(
             consumed=True,
             thread_id=card.thread_id,
             card_event_id=card_event_id,
-            recorded_status=None if first is None else first.recorded_status,
+            recorded_status=decisions[0].recorded_status if decisions else None,
         )
 
     async def handle_grant_revocation(

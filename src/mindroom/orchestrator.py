@@ -768,16 +768,16 @@ class _MultiAgentOrchestrator:
 
     def _configure_approval_store_transport(self) -> None:
         """Bind approval transport hooks to the current shared runtime services."""
-        manager = initialize_approval_store(
+        cards = self._approval_cards()
+        initialize_approval_store(
             self.runtime_paths,
             transport=self._approval_transport,
-            cards=self._approval_cards(),
+            cards=cards,
             recovery=self._approval_recovery,
             config_getter=lambda: self.config,
         )
         if not self._stopping:
-            if manager.cards is not None:
-                self._approval_hook_events.follow(manager.cards.approvals.signals)
+            self._approval_hook_events.follow(cards.approvals.signals)
             bind_tool_approval_decisions(self)
 
     def _running_bots_for_entities(self, entity_names: Iterable[str]) -> list[AgentBot]:

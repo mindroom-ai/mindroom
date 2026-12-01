@@ -100,36 +100,32 @@ class _HookInvocationResult:
     value: object | None = None
 
 
+_ApprovalContext = ApprovalRequestedContext | ApprovalDecidedContext
+
+
 def _scope_agent_name(context: HookContext) -> str | None:
-    agent_name: str | None = None
     if isinstance(
         context,
         CallHookContext
         | JudgmentCompletedContext
         | ReactionReceivedContext
-        | ApprovalRequestedContext
-        | ApprovalDecidedContext,
+        | _ApprovalContext
+        | CompactionHookContext
+        | SessionHookContext
+        | RoomMemberJoinedContext
+        | RoomMemberLeftContext,
     ):
-        agent_name = context.agent_name
-    else:
-        envelope = message_envelope_for_hook_context(context)
-        if envelope is not None:
-            agent_name = envelope.agent_name
-        elif isinstance(context, AgentLifecycleContext):
-            agent_name = context.entity_name
-        elif isinstance(
-            context,
-            CompactionHookContext | SessionHookContext | RoomMemberJoinedContext | RoomMemberLeftContext,
-        ):
-            agent_name = context.agent_name
-    return agent_name
+        return context.agent_name
+    envelope = message_envelope_for_hook_context(context)
+    if envelope is not None:
+        return envelope.agent_name
+    if isinstance(context, AgentLifecycleContext):
+        return context.entity_name
+    return None
 
 
 def _scope_room_ids(context: HookContext) -> tuple[str, ...]:
-    if isinstance(
-        context,
-        CallHookContext | JudgmentCompletedContext | ApprovalRequestedContext | ApprovalDecidedContext,
-    ):
+    if isinstance(context, CallHookContext | JudgmentCompletedContext | _ApprovalContext):
         return (context.room_id,) if context.room_id else ()
     envelope = message_envelope_for_hook_context(context)
     if envelope is not None:

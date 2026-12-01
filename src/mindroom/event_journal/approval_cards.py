@@ -71,16 +71,19 @@ class RecordedApprovalDecision:
     # just offered: a decided call keeps its first decision. None when no card
     # shows the call.
     resolution: dict[str, Any] | None
-    # Whether this attempt is what decided the call.
-    recorded: bool
+    # The decision this attempt committed, after applying the journal's deadline and failure fences.
+    recorded_status: DecisionStatus | None = None
     delivery_id: str | None = None
     card_event_id: str | None = None
     continuation_ready: bool = False
     continuation_entity_name: str | None = None
     continuation_room_id: str | None = None
     source_event_ids: tuple[str, ...] = ()
-    # The decision this attempt committed, after applying the journal's deadline and failure fences.
-    recorded_status: DecisionStatus | None = None
+
+    @property
+    def recorded(self) -> bool:
+        """Whether this attempt is what decided the call."""
+        return self.recorded_status is not None
 
 
 @dataclass(frozen=True, slots=True)

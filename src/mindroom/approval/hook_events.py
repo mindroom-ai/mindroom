@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.approval.events import card_approvable
 from mindroom.event_journal import TIMEOUT_REASON
+from mindroom.event_journal.approval_signals import DecidedCard
 from mindroom.hooks import (
     EVENT_APPROVAL_DECIDED,
     EVENT_APPROVAL_REQUESTED,
@@ -26,7 +27,7 @@ from mindroom.logging_config import get_logger
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from mindroom.event_journal.approval_signals import ApprovalSignals, DecidedCard, ShownCard
+    from mindroom.event_journal.approval_signals import ApprovalSignals, ShownCard
     from mindroom.runtime_protocols import OrchestratorRuntime
 
 logger = get_logger(__name__)
@@ -45,7 +46,7 @@ class ApprovalHookEvents:
     runtime: OrchestratorRuntime
     _signals: ApprovalSignals | None = field(default=None, init=False, repr=False)
     _stops: tuple[Callable[[], None], ...] = field(default=(), init=False, repr=False)
-    _pending: asyncio.Queue[tuple[str, str, ApprovalRequestInfo | ApprovalDecisionInfo, dict[str, str | None]]] = field(
+    _pending: asyncio.Queue[tuple[str, ApprovalRequestInfo | ApprovalDecisionInfo, dict[str, str | None]]] = field(
         default_factory=lambda: asyncio.Queue(maxsize=_MAX_PENDING_EMISSIONS),
         init=False,
         repr=False,
@@ -60,7 +61,7 @@ class ApprovalHookEvents:
             return
         self._stop_following()
         self._signals = signals
-        self._stops = (signals.follow_shown_cards(self._shown), signals.follow_decided_cards(self._decided))
+        self._stops = (signals.follow_shown_cards(self._on_card), signals.follow_decided_cards(self._on_card))
 
     async def close(self) -> None:
         """Stop following signals and drop emissions not yet run."""
@@ -79,27 +80,18 @@ class ApprovalHookEvents:
         self._stops = ()
         self._signals = None
 
-    def _shown(self, card: ShownCard) -> None:
-        self._enqueue(EVENT_APPROVAL_REQUESTED, card, lambda: _request_info(card))
-
-    def _decided(self, card: DecidedCard) -> None:
+    def _on_card(self, card: ShownCard | DecidedCard) -> None:
         # A card decided before Matrix showed it was never reported as requested.
         card_event_id = card.card_event_id
         if card_event_id is None:
             return
-        self._enqueue(EVENT_APPROVAL_DECIDED, card, lambda: _decision_info(card, card_event_id))
-
-    def _enqueue(
-        self,
-        event_name: str,
-        card: ShownCard | DecidedCard,
-        build: Callable[[], ApprovalRequestInfo | ApprovalDecisionInfo],
-    ) -> None:
+        event_name = EVENT_APPROVAL_DECIDED if isinstance(card, DecidedCard) else EVENT_APPROVAL_REQUESTED
         if self._closed or not self.runtime.service_hook_bindings().registry.has_hooks(event_name):
             return
         approval_id = card.delivery_id
         try:
-            self._pending.put_nowait((event_name, approval_id, build(), _scope(card)))
+            payload = _decision_info(card, card_event_id) if isinstance(card, DecidedCard) else _request_info(card)
+            self._pending.put_nowait((event_name, payload, _scope(card)))
         except asyncio.QueueFull:
             logger.warning("approval_hook_emission_dropped", event_name=event_name, approval_id=approval_id)
             return
@@ -117,9 +109,8 @@ class ApprovalHookEvents:
 
     async def _run(self) -> None:
         while not self._closed:
-            event_name, approval_id, payload, scope = await self._pending.get()
-            if self._closed:
-                break
+            event_name, payload, scope = await self._pending.get()
+            approval_id = payload.approval_id
             try:
                 bindings = self.runtime.service_hook_bindings()
                 if not bindings.registry.has_hooks(event_name):
@@ -161,7 +152,7 @@ def _scope(card: ShownCard | DecidedCard) -> dict[str, str | None]:
 def _request_info(card: ShownCard) -> ApprovalRequestInfo:
     payload = card.payload
     options = payload.get("auto_approve_options", ())
-    approvable = card_approvable(dict(payload))
+    approvable = card_approvable(payload)
     raw_scheduled_for = _optional_str(payload.get("scheduled_for"))
     return ApprovalRequestInfo(
         approval_id=card.delivery_id,

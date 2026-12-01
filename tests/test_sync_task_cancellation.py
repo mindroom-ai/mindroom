@@ -88,6 +88,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from mindroom.config.load_attempt import ConfigLoad
+    from mindroom.event_journal import EventJournalStore
 from mindroom.config.runtime import validate_config_with_runtime
 from tests.conftest import (
     SETTLE_TIMEOUT_SECONDS,
@@ -2376,7 +2377,10 @@ async def test_orchestrator_initialize_registers_router_and_agents_with_the_flee
 
 
 @pytest.mark.asyncio
-async def test_start_runtime_waits_for_shutdown_after_initial_sync_generation_exits(tmp_path: Path) -> None:
+async def test_start_runtime_waits_for_shutdown_after_initial_sync_generation_exits(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+) -> None:
     """A hot-reload restart of the first sync task generation must not end the service."""
     config = MagicMock(
         spec=Config,
@@ -2407,8 +2411,8 @@ async def test_start_runtime_waits_for_shutdown_after_initial_sync_generation_ex
     general_bot.schedule_reply_authorized_call_revocation = MagicMock()
 
     install_bots(orchestrator, {"router": router_bot, "general": general_bot})
-    # The config is a mock, so no Matrix account names the principal that keeps the approval cards.
-    orchestrator._approval_cards = MagicMock(return_value=None)
+    # The mocked config cannot resolve the Matrix account that owns the approval cards.
+    orchestrator._approval_cards = MagicMock(return_value=journal_store.principal("router"))
 
     exited_sync_loops: set[str] = set()
     first_generation_exited = asyncio.Event()
@@ -2449,6 +2453,7 @@ async def test_start_runtime_waits_for_shutdown_after_initial_sync_generation_ex
 @pytest.mark.asyncio
 async def test_start_runtime_publishes_after_every_first_sync_without_waiting_for_room_setup(  # noqa: PLR0915
     tmp_path: Path,
+    journal_store: EventJournalStore,
 ) -> None:
     """Semantic work waits for every started bot's first sync and the grant refresh, not for startup room setup."""
     config = MagicMock(
@@ -2486,8 +2491,8 @@ async def test_start_runtime_publishes_after_every_first_sync_without_waiting_fo
     general_bot.first_sync_complete = False
 
     install_bots(orchestrator, {"router": router_bot, "general": general_bot})
-    # The config is a mock, so no Matrix account names the principal that keeps the approval cards.
-    orchestrator._approval_cards = MagicMock(return_value=None)
+    # The mocked config cannot resolve the Matrix account that owns the approval cards.
+    orchestrator._approval_cards = MagicMock(return_value=journal_store.principal("router"))
 
     setup_started = asyncio.Event()
     setup_can_finish = asyncio.Event()
@@ -2596,14 +2601,15 @@ def _orchestrator_with_membership_startup_bots(
 @pytest.mark.asyncio
 async def test_a_reload_during_startups_first_sync_wait_applies_without_reopening_admission(  # noqa: PLR0915
     tmp_path: Path,
+    journal_store: EventJournalStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Startup's wait holds no apply lock, so a reload applies during it; admission stays closed until startup publishes."""
     orchestrator, router_bot, general_bot = _orchestrator_with_membership_startup_bots(tmp_path, monkeypatch)
     router_bot.first_sync_complete = False
     general_bot.first_sync_complete = False
-    # The config is a mock, so no Matrix account names the principal that keeps the approval cards.
-    orchestrator._approval_cards = MagicMock(return_value=None)
+    # The mocked config cannot resolve the Matrix account that owns the approval cards.
+    orchestrator._approval_cards = MagicMock(return_value=journal_store.principal("router"))
     # Normal initialization completes the passive scan before runtime startup.
     await orchestrator._tool_job_runtime.initialize()
 

@@ -12,7 +12,6 @@ from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
 
 if TYPE_CHECKING:
-    from mindroom.approval.manager import ApprovalActionResult, ApprovalManager
     from mindroom.event_journal import ApprovalCardView
     from mindroom.runtime_protocols import OrchestratorRuntime
 
@@ -22,6 +21,7 @@ type ToolApprovalDecisionStatus = Literal["decided", "already_decided", "not_fou
 
 _AUTO_APPROVE_MINUTES = tuple(seconds // 60 for seconds in AUTO_APPROVE_OPTIONS)
 _REQUESTER_CANNOT_DECIDE = "The requester can no longer decide this approval in its room"
+_STOPPED_MESSAGE = "Tool approvals cannot be decided after MindRoom has stopped"
 _RUNTIME: OrchestratorRuntime | None = None
 
 
@@ -42,7 +42,7 @@ def bind_tool_approval_decisions(runtime: OrchestratorRuntime | None) -> None:
     _RUNTIME = runtime
 
 
-async def decide_tool_approval(  # noqa: C901 - validate the card, requester, and live room before deciding
+async def decide_tool_approval(  # noqa: C901, PLR0912, PLR0915 - validate access, then classify the outcome
     approval_id: str,
     *,
     acting_user_id: str,
@@ -62,7 +62,7 @@ async def decide_tool_approval(  # noqa: C901 - validate the card, requester, an
     # Imported here so plugin_api stays free of the Matrix client at import.
     import nio  # noqa: PLC0415
 
-    from mindroom.approval.inbound import handle_tool_approval_action_result  # noqa: PLC0415
+    from mindroom.approval.inbound import handle_tool_approval_action  # noqa: PLC0415
     from mindroom.approval.manager import get_approval_store  # noqa: PLC0415
     from mindroom.matrix.joined_members import read_joined_members  # noqa: PLC0415
     from mindroom.requester_identity import equivalent_requester_ids, resolve_human_requester_alias  # noqa: PLC0415
@@ -103,8 +103,14 @@ async def decide_tool_approval(  # noqa: C901 - validate the card, requester, an
     requester_ids = equivalent_requester_ids(requester_id, runtime.config, runtime.runtime_paths)
     if requester_ids.isdisjoint(member.user_id for member in members.members):
         raise ToolApprovalDecisionRefusedError(_REQUESTER_CANNOT_DECIDE)
+
+    async def require_live_runtime() -> None:
+        # Shutdown unbinds plugin decisions before it releases the manager used by other work.
+        if _RUNTIME is not runtime or get_approval_store() is not manager or manager.cards is None:
+            raise RuntimeError(_STOPPED_MESSAGE)
+
     requested_status: Literal["approved", "denied"] = "approved" if approve else "denied"
-    result = await handle_tool_approval_action_result(
+    result = await handle_tool_approval_action(
         room=room,
         sender_id=acting_user_id,
         config=runtime.config,
@@ -114,48 +120,30 @@ async def decide_tool_approval(  # noqa: C901 - validate the card, requester, an
         approval_event_id=card.card_event_id,
         status=requested_status,
         reason=reason,
+        before_consume=require_live_runtime,
         membership_index=runtime.agent_reply_memberships,
         auto_approve_seconds=None if auto_approve_minutes is None else auto_approve_minutes * 60,
     )
-    return await _decision_result(
-        manager,
-        approval_id,
-        card.card_event_id,
-        result,
-        requested_status,
-        auto_approve_minutes,
-    )
-
-
-def _card_is_done(card: ApprovalCardView) -> bool:
-    return card.retired or card.decided or (card.expires_at_ns is not None and card.expires_at_ns <= time.time_ns())
-
-
-async def _decision_result(
-    manager: ApprovalManager,
-    approval_id: str,
-    card_event_id: str,
-    result: ApprovalActionResult,
-    requested_status: Literal["approved", "denied"],
-    auto_approve_minutes: int | None,
-) -> ToolApprovalDecisionResult:
-    """Distinguish a recorded decision, another winner, and a refusal while the card remains pending."""
     if result.recorded_status == requested_status:
         return ToolApprovalDecisionResult("decided")
     if result.recorded_status == "expired":
         return ToolApprovalDecisionResult("already_decided")
-    if manager.cards is None:
-        msg = "Tool approvals cannot be decided after MindRoom has stopped"
-        raise RuntimeError(msg)
-    if manager.has_active_in_memory_approval_card(card_event_id):
+    current_manager = get_approval_store()
+    if _RUNTIME is None or current_manager is not manager or current_manager.cards is None:
+        raise RuntimeError(_STOPPED_MESSAGE)
+    if manager.has_active_in_memory_approval_card(card.card_event_id):
         return ToolApprovalDecisionResult("already_decided")
-    updated = await manager.cards.approvals.approval_card_for_delivery(delivery_id=approval_id)
+    updated = await current_manager.cards.approvals.approval_card_for_delivery(delivery_id=approval_id)
     if updated is None or _card_is_done(updated):
         return ToolApprovalDecisionResult("already_decided")
     if auto_approve_minutes is not None and result.consumed:
         msg = "This approval can no longer start auto-approval"
         raise ToolApprovalDecisionRefusedError(msg)
     raise ToolApprovalDecisionRefusedError(_REQUESTER_CANNOT_DECIDE)
+
+
+def _card_is_done(card: ApprovalCardView) -> bool:
+    return card.retired or card.decided or (card.expires_at_ns is not None and card.expires_at_ns <= time.time_ns())
 
 
 def _check_request(*, approve: bool, auto_approve_minutes: int | None, reason: str | None) -> None:
