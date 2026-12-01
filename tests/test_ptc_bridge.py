@@ -23,7 +23,7 @@ import pytest
 
 from mindroom import ai, workflow
 from mindroom.agent_cli.client import AgentCliClient, AgentCliRefusedError
-from mindroom.agent_cli.json_io import MAX_RAW_RESULT_BYTES
+from mindroom.agent_cli.json_io import MAX_LONG_POLL_SECONDS, MAX_RAW_RESULT_BYTES
 from mindroom.agent_cli.main import main
 from mindroom.agent_cli.session import CliTurnOwner
 from mindroom.agent_cli.shell_contract import (
@@ -473,6 +473,35 @@ async def test_raw_byte_budget_is_per_call_and_shared_across_live_windows(
             assert receipt["outcome"] == "é"
 
 
+@pytest.mark.parametrize("submit_status", ["completed", "running"])
+def test_sdk_waited_raw_call_polls_only_if_still_running(cli_client: Mock, submit_status: str) -> None:
+    """A terminal submit receipt can deliver even a referenced result without a status poll."""
+    result = {"report": "x" * (32 * 1024)}
+    completed = {"status": "completed", "result_ref": True}
+    cli_client.operation.return_value = completed if submit_status == "completed" else {"status": submit_status}
+    cli_client.receipt.return_value = completed
+    cli_client.call_result.return_value = result
+
+    assert workflow.tool("test", "mutate", name="example.txt") == result
+    call_id = cli_client.operation.call_args.args[0]["call_id"]
+    cli_client.operation.assert_called_once_with(
+        {
+            "operation": "tools.call",
+            "call_id": call_id,
+            "toolkit": "test",
+            "function": "mutate",
+            "arguments": {"name": "example.txt"},
+            "raw_result": True,
+            "wait": MAX_LONG_POLL_SECONDS,
+        },
+    )
+    if submit_status == "running":
+        cli_client.receipt.assert_called_once_with(call_id, wait=MAX_LONG_POLL_SECONDS)
+    else:
+        cli_client.receipt.assert_not_called()
+    cli_client.call_result.assert_called_once_with(call_id)
+
+
 def test_sdk_distinguishes_a_completed_call_without_a_result_from_failure(cli_client: Mock) -> None:
     """An unavailable result does not make it safe to repeat a call that already ran."""
     cli_client.operation.return_value = {"status": "queued"}
@@ -491,7 +520,7 @@ def test_sdk_distinguishes_a_completed_call_without_a_result_from_failure(cli_cl
     assert (caught.value.call_id, caught.value.status) == (call_id, "completed")
     assert call_id in str(caught.value)
     assert "strict JSON" in str(caught.value)
-    cli_client.receipt.assert_called_once_with(call_id, wait=25)
+    cli_client.receipt.assert_called_once_with(call_id, wait=MAX_LONG_POLL_SECONDS)
     cli_client.call_result.assert_not_called()
 
     cli_client.receipt.return_value = {"status": "failed", "error_kind": None, "outcome": "Tool raised an error"}
@@ -509,7 +538,7 @@ def test_refused_poll_is_indeterminate_and_names_the_submitted_call(cli_client: 
         CliBackend(workflow.ToolError).tool("test", "mutate", {})
     cli_client.operation.assert_called_once()
     call_id = cli_client.operation.call_args.args[0]["call_id"]
-    cli_client.receipt.assert_called_once_with(call_id, wait=25)
+    cli_client.receipt.assert_called_once_with(call_id, wait=MAX_LONG_POLL_SECONDS)
     assert caught.value.kind == "indeterminate"
     assert (caught.value.call_id, caught.value.status) == (call_id, "indeterminate")
     assert call_id in str(caught.value)

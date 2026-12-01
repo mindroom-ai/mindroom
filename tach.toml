@@ -326,6 +326,7 @@ visibility = [
     "mindroom.agent_cli.projection",
     "mindroom.agent_cli.protocol",
     "mindroom.agent_cli.turn",
+    "mindroom.agent_cli.workflow_bridge",
     "mindroom.api.agent_cli",
 ]
 
@@ -3621,7 +3622,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.agent_cli.workflow_bridge"
-depends_on = ["mindroom.agent_cli.client"]
+depends_on = ["mindroom.agent_cli.client", "mindroom.agent_cli.json_io"]
 visibility = ["mindroom.workflow"]
 
 [[modules]]

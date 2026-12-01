@@ -1049,7 +1049,8 @@ class LiveTurnTools(TurnToolBridge):
                 raise CliOperationError(str(exc)) from exc
             self._check_dispatch()
             resolved = binding.key
-            definition = tool_definition(binding.function.definition())
+            function = binding.function
+            definition = tool_definition(function.definition())
             result: dict[str, object] = {
                 "toolkit": resolved.toolkit,
                 "function": resolved.function,
@@ -1057,6 +1058,10 @@ class LiveTurnTools(TurnToolBridge):
                 "input_schema": definition["parameters"],
                 "instructions": list(binding.instructions),
             }
+            if function.output_schema is not None:
+                result["output_schema"] = function.output_schema
+            if function.returns is not None:
+                result["returns"] = function.returns
             document = schema_context_document(result)
             if len(document.encode()) > 32 * 1024:
                 name = self._schema_documents.setdefault(resolved, f"tool-schema-{len(self._schema_documents)}")
