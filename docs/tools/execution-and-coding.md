@@ -599,7 +599,7 @@ second["result"]  # 43
 `batch([(toolkit, function, kwargs), ...], max_concurrent=8)` runs independent calls concurrently and returns one result or error per item, in input order.
 A failed `tool()` call raises `RuntimeError` in the script. The tool returns bounded printed output, the final expression's value if not `None`, and a call summary.
 Intermediate results and derived tool arguments stay out of the model context, reply recovery records, and `tool_calls.jsonl` unless the script prints them, returns them, or raises an uncaught exception containing them. Individual tools may still write to their own application logs.
-The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; those calls enforce their own timeouts.
+The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; any timeout set by the called tool still applies.
 Each script has a maximum of 64 tool calls, subject to the remaining turn budget.
 
 ## [`python_sandbox`]

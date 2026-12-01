@@ -10133,7 +10133,7 @@ For shared CLI call budgets, receipt limits, and shell lifetimes, see [Approvals
 ## Shell-Free Code Mode (`code_mode`)
 
 Unlike `mindroom-agent python`, [`code_mode(code)`](https://docs.mindroom.chat/tools/execution-and-coding/#code_mode) runs each snippet in a fresh Monty sandbox without a shell grant.
-The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; those calls enforce their own timeouts.
+The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; any timeout set by the called tool still applies.
 Discover tools with `list_tools()`, `search_tools()`, or `describe_tool()`, call one with `tool("toolkit.function", **arguments)`, or call several concurrently with `batch()`.
 Each snippet can make up to 64 tool calls within the remaining turn budget, with no direct shell or filesystem access.
 The guest catalog excludes the `shell` and `filesystem` toolkits, approval-gated tools, and tools that wait for human input.
@@ -12694,7 +12694,7 @@ second["result"]  # 43
 `batch([(toolkit, function, kwargs), ...], max_concurrent=8)` runs independent calls concurrently and returns one result or error per item, in input order.
 A failed `tool()` call raises `RuntimeError` in the script. The tool returns bounded printed output, the final expression's value if not `None`, and a call summary.
 Intermediate results and derived tool arguments stay out of the model context, reply recovery records, and `tool_calls.jsonl` unless the script prints them, returns them, or raises an uncaught exception containing them. Individual tools may still write to their own application logs.
-The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; those calls enforce their own timeouts.
+The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; any timeout set by the called tool still applies.
 Each script has a maximum of 64 tool calls, subject to the remaining turn budget.
 
 ## [`python_sandbox`]

@@ -176,7 +176,7 @@ For shared CLI call budgets, receipt limits, and shell lifetimes, see [Approvals
 ## Shell-Free Code Mode (`code_mode`)
 
 Unlike `mindroom-agent python`, [`code_mode(code)`](https://docs.mindroom.chat/tools/execution-and-coding/#code_mode) runs each snippet in a fresh Monty sandbox without a shell grant.
-The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; those calls enforce their own timeouts.
+The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; any timeout set by the called tool still applies.
 Discover tools with `list_tools()`, `search_tools()`, or `describe_tool()`, call one with `tool("toolkit.function", **arguments)`, or call several concurrently with `batch()`.
 Each snippet can make up to 64 tool calls within the remaining turn budget, with no direct shell or filesystem access.
 The guest catalog excludes the `shell` and `filesystem` toolkits, approval-gated tools, and tools that wait for human input.
