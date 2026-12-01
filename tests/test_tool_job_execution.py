@@ -1598,7 +1598,7 @@ async def test_a_call_whose_access_resolves_during_its_wait_returns_its_handle(
         else:
             handle = json.loads(tool_result)
             assert (handle["tool"], handle["access"], handle["summary"]) == ("pay", "pending", None)
-            assert "note" in handle
+            assert 'retrieve a saved result with job(action="wait")' in handle["note"]
         assert "paid" not in tool_result
         [job_id] = runtime._entries
         await wait_for_status(runtime, job_id, "completed")

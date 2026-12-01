@@ -45,7 +45,7 @@ from mindroom.script_runs.reasons import (
     WORKFLOW_TOOL_REMOVED,
 )
 from mindroom.tool_jobs import runtime as job_runtime_module
-from mindroom.tool_jobs.runtime import workflow_job_standing
+from mindroom.tool_jobs.runtime import SOURCE_TURN_KEY, workflow_job_standing
 from mindroom.tool_system.worker_routing import (
     parse_tool_execution_identity_payload,
     serialize_tool_execution_identity,
@@ -1006,6 +1006,24 @@ async def test_call_that_may_have_run_is_not_run_because_a_call_before_it_ran_ag
     with pytest.raises(NodeFailed) as error:
         await stack.result("@1", "tool", _A)
     assert (error.value.kind, stack.counting_tool.lines) == ("indeterminate", ["b", "a", "b"])
+
+
+@pytest.mark.asyncio
+async def test_run_whose_job_has_an_unreadable_source_turn_is_not_replayed(stack: WorkflowStack) -> None:
+    """Recovery stops the run when its job cannot establish the source turn's restrictions."""
+    handle = await _started(stack)
+    await stack.jobs.save_adapter(handle["job_id"], **{SOURCE_TURN_KEY: None})
+    await stack.restart(kill=True)
+    # Settle the old attempt while the job still owns the next one.
+    assert await stack.recover() == []
+    assert stack.store.get_run(stack.run_id).state is WorkflowRunState.STARTING
+
+    await stack.continue_jobs()
+    assert await stack.recover() == []
+    assert (await _ended_job(stack, handle["job_id"])).status == "denied"
+
+    run = stack.store.get_run(stack.run_id)
+    assert (run.state, run.attempt, stack.scripts.launched) == (WorkflowRunState.CANCELLED, 1, [])
 
 
 @pytest.mark.asyncio

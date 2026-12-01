@@ -366,7 +366,7 @@ Enabling background jobs reserves the function name `job`; custom and plugin too
 | `collect` | Return and acknowledge every ended job of the conversation that the caller may see. |
 
 Omit `wait_timeout` to wait until completion instead of polling: MindRoom automatically wakes the caller on a newer user message or blocker.
-A job handle returned while MindRoom is still verifying access omits output and marks `"access": "pending"`.
+`job(action="wait")` and the default job handle withhold output and mark `"access": "pending"` while MindRoom is still verifying access.
 
 Each summary contains at most 500 characters; `summary_truncated` reports whether text was clipped, while `wait` retrieves the complete stored result.
 A running job's `progress` is the last 2,000 characters a tool reported, such as the last lines of a shell command's output or what a subagent is saying and which tools it calls, each as a line such as `Calling run_shell_command (started 14:03:27 UTC)`, so you can tell how long a call has been running.

@@ -63,8 +63,8 @@ from mindroom.response_lifecycle import ResponseLifecycleCoordinator
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.types import ConversationSession
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, THREAD_TAGS_EVENT_TYPE
-from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
-from mindroom.tool_jobs.runtime import BackgroundOutcome, register_background_runtime
+from mindroom.tool_jobs.instances import background_runtime_scope
+from mindroom.tool_jobs.runtime import BackgroundOutcome
 from mindroom.tool_system.runtime_context import require_tool_runtime_context
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
@@ -526,8 +526,6 @@ async def test_ended_unconsumed_job_blocks_idle_compaction(idle_compaction_env: 
     """A conversation with no live work still blocks while an ended job awaits reporting."""
     case = idle_compaction_env
     runtime = await tool_job_runtime(case.paths.storage_root)
-    instance = pin_background_tool_jobs(case.config, case.paths)
-    register_background_runtime(case.paths, runtime)
     blocked, _ = case.bot.idle_blocker(_ROOM, _THREAD)
     owner = case.bot.build_execution_identity(target=_TARGET, user_id=_REQUESTER)
 
@@ -535,16 +533,24 @@ async def test_ended_unconsumed_job_blocks_idle_compaction(idle_compaction_env: 
         return BackgroundOutcome("completed", "saved answer")
 
     try:
-        assert not blocked()
-        await start_job(runtime, "ended", tool_name="example", depth=0, adapter={}, owner=owner, operation=operation)
-        await wait_for_status(runtime, "ended", "completed")
-        assert not runtime.live_jobs()
-        assert blocked()
-        waited = await runtime.wait("ended", owner=owner, depth=0)
-        await runtime.acknowledge_wait("ended", waited.claim)
-        assert not blocked()
+        with background_runtime_scope(case.paths, runtime):
+            assert not blocked()
+            await start_job(
+                runtime,
+                "ended",
+                tool_name="example",
+                depth=0,
+                adapter={},
+                owner=owner,
+                operation=operation,
+            )
+            await wait_for_status(runtime, "ended", "completed")
+            assert not runtime.live_jobs()
+            assert blocked()
+            waited = await runtime.wait("ended", owner=owner, depth=0)
+            await runtime.acknowledge_wait("ended", waited.claim)
+            assert not blocked()
     finally:
-        release_background_tool_jobs(case.paths, instance)
         await runtime.shutdown()
 
 

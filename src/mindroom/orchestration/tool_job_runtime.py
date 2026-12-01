@@ -58,7 +58,6 @@ from mindroom.tool_jobs.runtime import (
     BackgroundOutcome,
     JobAccessError,
     JobGrant,
-    JobSpec,
     ToolJobRuntime,
     is_workflow_node_job,
     parent_channel,
@@ -94,6 +93,10 @@ _ACCESS_WAIT_SECONDS = 600.0
 _REFUSED_NOT_AUTHORIZED = "Tool execution is no longer authorized for this caller."
 _REFUSED_RUNTIME_UNAVAILABLE = "This tool is currently unavailable in the current runtime."
 _REFUSED_PLUGIN_NOT_LOADED = "The plugin that supplied this tool for this turn did not load in the current runtime."
+_UNREADABLE_SOURCE_TURN_REASON = "its saved source turn is unreadable"
+_UNREADABLE_SOURCE_TURN_RESULT = (
+    "This job's saved source turn is unreadable, so it was stopped instead of continuing after a restart."
+)
 
 
 def _caller_refusal_reason(
@@ -590,7 +593,7 @@ class ToolJobRuntimeCoordinator:
         await self._admit_follow_ups(self.runtime)
 
     async def _continue_stopped_jobs(self, runtime: ToolJobRuntime) -> None:
-        """Continue each subagent job a restart stopped, or end it interrupted when it cannot go on.
+        """Continue each subagent or workflow job a restart stopped, or end it when it cannot go on.
 
         One job that fails here is retried on the next pass and does not hold up the others.
         """
@@ -609,32 +612,35 @@ class ToolJobRuntimeCoordinator:
         bot = self._ready_bot(job)
         if bot is None:
             return
-        spec: JobSpec | BackgroundOutcome | str
-        if isinstance(bot, str):
-            spec = bot
-        else:
-            context = self._conversation_context(bot, job)
-            if context is None:
+        context = bot if isinstance(bot, str) else self._conversation_context(bot, job)
+        if context is None:
+            return
+        if isinstance(context, str):
+            logger.info("Subagent job ends instead of continuing after a restart", job_id=job.job_id, reason=context)
+            # An interrupted workflow job would let recovery start another attempt under its owner.
+            outcome = (
+                BackgroundOutcome("denied", _UNREADABLE_SOURCE_TURN_RESULT)
+                if job.kind == "workflow" and context == _UNREADABLE_SOURCE_TURN_REASON
+                else None
+            )
+            await runtime.continue_stopped(job.job_id, outcome)
+            return
+        # The task starts in this context, so its child runs in its conversation as a reply's job does.
+        with tool_runtime_context(context):
+            try:
+                spec = await (
+                    continued_workflow_job(job) if job.kind == "workflow" else continued_subagent_job(job, runtime)
+                )
+            except DelegationPendingError:
+                # The bot of a run's agent is still starting: a later pass decides.
                 return
-            if isinstance(context, str):
-                spec = context
-            else:
-                # The task starts in this context, so its child runs in its conversation as a reply's job does.
-                with tool_runtime_context(context):
-                    try:
-                        of_run = job.kind == "workflow"
-                        spec = await (continued_workflow_job(job) if of_run else continued_subagent_job(job, runtime))
-                    except DelegationPendingError:
-                        # The bot of a run's agent is still starting: a later pass decides.
-                        return
-                    except Exception:
-                        logger.exception("Subagent job could not continue after a restart", job_id=job.job_id)
-                        spec = "its continuation could not be prepared"
-                    if not isinstance(spec, str):
-                        await runtime.continue_stopped(job.job_id, spec)
-                        return
-        logger.info("Subagent job ends instead of continuing after a restart", job_id=job.job_id, reason=spec)
-        await runtime.continue_stopped(job.job_id, None)
+            except Exception:
+                logger.exception("Subagent job could not continue after a restart", job_id=job.job_id)
+                spec = "its continuation could not be prepared"
+            if isinstance(spec, str):
+                logger.info("Subagent job ends instead of continuing after a restart", job_id=job.job_id, reason=spec)
+                spec = None
+            await runtime.continue_stopped(job.job_id, spec)
 
     def _ready_bot(self, job: BackgroundJob) -> AgentBot | str | None:
         """Return the bot a stopped job continues under, why the job ends instead, or None while the job waits.
@@ -684,7 +690,7 @@ class ToolJobRuntimeCoordinator:
             return restored_job_context(context, job)
         except ValueError:
             logger.warning("Could not restore saved source turn", job_id=job.job_id, exc_info=True)
-            return "its saved source turn is unreadable"
+            return _UNREADABLE_SOURCE_TURN_REASON
 
     def _known_follow_up_ids(
         self,

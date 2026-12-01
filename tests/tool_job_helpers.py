@@ -162,26 +162,8 @@ def tool_job_journal(storage_root: Path) -> EventJournalStore:
 class ProcessRuntime(ToolJobRuntime):
     """One process's runtime over its own journal connection, which shutting down closes as the process exit would."""
 
-    def __init__(
-        self,
-        journal: EventJournalStore,
-        *,
-        grant: Callable[[BackgroundJob], JobGrant],
-        authorize_execution: Callable[[ToolExecutionIdentity, JobTool, Mapping[str, Any]], None],
-        cancel: Callable[[BackgroundJob], Awaitable[BackgroundOutcome | None]],
-        continues: Callable[[BackgroundJob], bool] = _never_continues,
-        source_turn: Callable[[], dict[str, Any] | None] = lambda: None,
-        reply_stopped: Callable[[BackgroundJob], Awaitable[bool]] | None = None,
-    ) -> None:
-        super().__init__(
-            journal.tool_jobs(uuid4().hex),
-            grant=grant,
-            authorize_execution=authorize_execution,
-            cancel=cancel,
-            continues=continues,
-            source_turn=source_turn,
-            reply_stopped=reply_stopped,
-        )
+    def __init__(self, journal: EventJournalStore, **options: Any) -> None:  # noqa: ANN401 - Runtime constructor options.
+        super().__init__(journal.tool_jobs(uuid4().hex), **options)
         self._journal = journal
 
     @property

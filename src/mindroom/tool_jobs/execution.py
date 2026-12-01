@@ -56,7 +56,6 @@ from mindroom.tool_jobs.runtime import (
     JobSpec,
     ManagedJobToolkit,
     call_job_id,
-    format_job_handle,
     get_background_runtime,
 )
 from mindroom.tool_jobs.settings import toolkit_is_background_excluded
@@ -139,6 +138,7 @@ def _always_in_reply(function: ToolFunction, toolkit: Toolkit) -> bool:
     return (
         isinstance(toolkit, JobTools | SubagentParentTools | WorkflowPeerTools)
         or function.requires_native_run
+        # Mid-turn compaction acts on the enclosing model loop, never from a detached job.
         or function.registered_toolkit == "compact_context"
         or not function.allow_output_files  # Collecting a job can save its result to the workspace.
         or requires_connect(toolkit)  # A connection opened for one run must finish its calls inside that run.
@@ -567,11 +567,7 @@ async def _run_managed_call(
             pause_on_human_wait=pause_current_active_run,
         )
         if waited.claim is None:
-            result = (
-                job.handle(waited.job)
-                if job.handle is not None
-                else format_job_handle(waited.job, access_pending=waited.access_pending)
-            )
+            result = waited.handle(job.handle)
         else:
             value, payload = await consume_tool_job(
                 runtime,

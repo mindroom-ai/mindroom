@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 from collections import Counter
+from collections.abc import Mapping
 from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
@@ -65,7 +66,7 @@ from mindroom.tool_system.progress import cap_progress, tool_progress_reporter
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, parse_tool_execution_identity_payload
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Sequence
     from contextlib import AbstractContextManager
 
     from mindroom.constants import RuntimePaths
@@ -406,8 +407,8 @@ def _stopped_outcome(*, cancelled: bool, cause: Literal["restart", "shutdown"]) 
 
 
 _ACCESS_PENDING_NOTE = (
-    "MindRoom is still verifying access to this job, so its output is withheld. "
-    "Do not repeat the call or poll; the result is reported in this conversation once access is confirmed."
+    "Access is still being verified. Do not repeat the underlying call or poll; once access is confirmed, "
+    'uncollected results are reported here or you can retrieve a saved result with job(action="wait").'
 )
 
 
@@ -426,6 +427,12 @@ class _JobWait:
     job: BackgroundJob
     claim: JobClaim | None = None
     access_pending: bool = False
+
+    def handle(self, custom: Callable[[BackgroundJob], str] | None = None) -> str:
+        """Render the waited snapshot using the job's custom handle or the default summary."""
+        return (
+            custom(self.job) if custom is not None else format_job_handle(self.job, access_pending=self.access_pending)
+        )
 
 
 @dataclass
@@ -1002,7 +1009,8 @@ class ToolJobRuntime:
                     approval_end_reason=_approval_end_reason(entry, job),
                 )
             # Preserve the exact adapter mapping the live operation owns, but only after the save lands.
-            job.adapter.update(patch)
+            if patch:
+                job.adapter.update(patch)
             self._apply_published(entry, job)
             self.changed.set()
 
@@ -1153,11 +1161,20 @@ class ToolJobRuntime:
         after it, with no await before the task's creation. A Stop of the job's reply that lands from here on has the
         effect a Stop has on a working job (`cancel_stopped_reply`): the job is refused its next approval.
         """
-        if SOURCE_TURN_KEY in entry.job.adapter:
-            spec.adapter.setdefault(SOURCE_TURN_KEY, entry.job.adapter[SOURCE_TURN_KEY])
+        adapter_patch = None
+        if (
+            isinstance(entry.job.adapter, Mapping)
+            and SOURCE_TURN_KEY in entry.job.adapter
+            and SOURCE_TURN_KEY not in spec.adapter
+        ):
+            adapter_patch = {SOURCE_TURN_KEY: entry.job.adapter[SOURCE_TURN_KEY]}
         job = _updated(entry.job, adapter=spec.adapter)
         # A job that goes on with the turn that waited for approvals still waits; any other works.
-        await self._publish(entry, job if waited_for_approval(job) else replace(job, status="running"))
+        await self._publish(
+            entry,
+            job if waited_for_approval(job) else replace(job, status="running"),
+            adapter_patch=adapter_patch,
+        )
         if self._grant(entry.job) == "allowed":
             entry.cancel = spec.cancel
             entry.task = asyncio.create_task(self._run(entry, spec.operation), name=f"tool-job:{entry.job.job_id}")
@@ -1272,7 +1289,7 @@ class ToolJobRuntime:
                     if not reattach or (cold := await self._find_exact_entry(job_id)) is None:
                         raise
                     entry, readable = self._reattach_entry(cold, job, owner, depth)
-            snapshot = await self._snapshot(entry)
+            snapshot = (await self._unclaimed_wait(entry, readable=readable)).job
             return snapshot, self._claim_waited_entry(entry, readable=readable, claim=None)
 
     async def _admit(self, entry: _Entry, operation: _Operation, span_stopped: Callable[[], bool] | None) -> None:
@@ -1536,12 +1553,12 @@ class ToolJobRuntime:
             return job
         return replace(job, progress=entry.progress)
 
-    async def _wait_snapshot(self, entry: _Entry, *, readable: bool) -> BackgroundJob:
+    async def _unclaimed_wait(self, entry: _Entry, *, readable: bool) -> _JobWait:
         job = await self._snapshot(entry)
-        if not readable:
-            job.adapter.pop(PARENT_CHANNEL_KEY, None)
-            return replace(job, result=None, summary_truncated=False, progress=None)
-        return job
+        if readable:
+            return _JobWait(job)
+        job.adapter.pop(PARENT_CHANNEL_KEY, None)
+        return _JobWait(replace(job, result=None, summary_truncated=False, progress=None), access_pending=True)
 
     async def _list_cold_jobs(
         self,
@@ -1666,7 +1683,7 @@ class ToolJobRuntime:
             job_id = entry.job.job_id
             claim = self._claim_waited_entry(entry, readable=readable, claim=claim)
             if claim is None:
-                return _JobWait(await self._wait_snapshot(entry, readable=readable), access_pending=not readable)
+                return await self._unclaimed_wait(entry, readable=readable)
             # A starting call owns its claim before entering this loop, so a blocker in that gap also releases it.
             start_blocker_seq = 0 if already_claimed else latest_blocker_seq(parent_channel(entry.job))
         # A newer human message in the waiting reply's own conversation releases the wait unless the mid-turn judge
@@ -1681,7 +1698,7 @@ class ToolJobRuntime:
                 async with self._lock:
                     _, readable = await self._waited_entry(job_id, owner, depth)
                     if not readable:
-                        return _JobWait(await self._wait_snapshot(entry, readable=False), access_pending=True)
+                        return await self._unclaimed_wait(entry, readable=False)
                     if entry.job.status in TERMINAL_STATUSES:
                         # A released claim can be taken again unless another waiter has claimed the outcome since.
                         claim = self._claim_for(entry, claim)

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
+from collections.abc import Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
@@ -20,65 +21,45 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 
-@dataclass(frozen=True)
-class _SourceTurnProvenance:
-    automation_origin: str | None = None
-    hook_source: str | None = None
-    correlation_id: str | None = None
-    turn_id: str | None = None
-    message_received_depth: int = 0
+_SOURCE_TURN_TEXT = ("automation_origin", "hook_source", "correlation_id", "turn_id")
+_SOURCE_TURN_FIELDS = (*_SOURCE_TURN_TEXT, "message_received_depth")
 
-    def to_payload(self) -> dict[str, Any]:
-        return asdict(self)
 
-    @classmethod
-    def from_payload(cls, payload: object) -> _SourceTurnProvenance:
-        if not isinstance(payload, dict):
-            msg = "Saved source turn must be an object."
+def _validate_source_turn(payload: object) -> dict[str, Any]:
+    if not isinstance(payload, Mapping):
+        msg = "Saved source turn must be an object"
+        raise ValueError(msg)  # noqa: TRY004 - malformed saved fields share one error contract.
+
+    fields: dict[str, Any] = {}
+    for name in _SOURCE_TURN_TEXT:
+        value = payload.get(name)
+        if not isinstance(value, str | None):
+            msg = f"Saved source turn {name} must be a string or null"
             raise ValueError(msg)  # noqa: TRY004 - malformed saved fields share one error contract.
+        fields[name] = value
 
-        def text(field: str) -> str | None:
-            value = payload.get(field)
-            if value is None or isinstance(value, str):
-                return value
-            msg = f"Saved source turn {field} must be text or null."
-            raise ValueError(msg)
-
-        depth = payload.get("message_received_depth", 0)
-        if isinstance(depth, bool) or not isinstance(depth, int) or depth < 0:
-            msg = "Saved source turn message_received_depth must be a non-negative integer."
-            raise ValueError(msg)
-        return cls(text("automation_origin"), text("hook_source"), text("correlation_id"), text("turn_id"), depth)
+    depth = payload.get("message_received_depth", 0)
+    if isinstance(depth, bool) or not isinstance(depth, int) or depth < 0:
+        msg = "Saved source turn message_received_depth must be a non-negative integer"
+        raise ValueError(msg)
+    fields["message_received_depth"] = depth
+    return fields
 
 
 def current_source_turn() -> dict[str, Any] | None:
     """Snapshot the bound turn's provenance for a job that might continue after restart."""
     context = get_tool_runtime_context()
-    if context is None:
-        return None
-    return _SourceTurnProvenance(
-        context.automation_origin,
-        context.hook_source,
-        context.correlation_id,
-        context.turn_id,
-        context.message_received_depth,
-    ).to_payload()
+    return None if context is None else {name: getattr(context, name) for name in _SOURCE_TURN_FIELDS}
 
 
 def restored_job_context(context: ToolRuntimeContext, job: BackgroundJob) -> ToolRuntimeContext:
     """Rebind a rebuilt conversation to the source turn the job continues under."""
+    if not isinstance(job.adapter, Mapping):
+        msg = "Saved source turn adapter must be an object"
+        raise ValueError(msg)  # noqa: TRY004 - malformed saved fields share one error contract.
     payload = job.adapter[SOURCE_TURN_KEY] if SOURCE_TURN_KEY in job.adapter else legacy_source_turn(job)
-    turn = _SourceTurnProvenance.from_payload(payload)
-    return replace(
-        context,
-        membership_turn_id=job.source_event_id,
-        source_kind=job.source_kind,
-        automation_origin=turn.automation_origin,
-        hook_source=turn.hook_source,
-        correlation_id=turn.correlation_id,
-        turn_id=turn.turn_id,
-        message_received_depth=turn.message_received_depth,
-    )
+    fields = _validate_source_turn(payload)
+    return replace(context, membership_turn_id=job.source_event_id, source_kind=job.source_kind, **fields)
 
 
 def current_approval_wait_timeout() -> float | None:

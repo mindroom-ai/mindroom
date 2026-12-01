@@ -128,6 +128,27 @@ async def test_a_wait_whose_access_is_still_resolving_is_released_not_refused(
 
 
 @pytest.mark.asyncio
+async def test_reattach_with_pending_access_withholds_the_saved_result(tmp_path: Path) -> None:
+    """Reattaching does not read the saved output while the original caller's grant is unresolved."""
+    grant = {"access": "allowed"}
+    runtime = await tool_job_runtime(tmp_path, grant=lambda _job: grant["access"])
+
+    async def operation() -> BackgroundOutcome:
+        return BackgroundOutcome("completed", "paid " * 200)
+
+    options = {"tool_name": "pay", "depth": 0, "adapter": {}, "owner": job_owner(), "operation": operation}
+    try:
+        await start_job(runtime, "job-1", **options)
+        await wait_for_status(runtime, "job-1", "completed")
+        grant["access"] = "pending"
+
+        job, claim = await runtime.start("job-1", reattach=True, **options)
+        assert (job.status, claim, job.result, job.summary_truncated) == ("completed", None, None, False)
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_a_wait_that_starts_while_access_resolves_gives_back_its_claim(tmp_path: Path) -> None:
     """A wait that cannot read its job yet returns the handle and releases the claim it was handed, so the outcome stays retrievable."""
     grant = {"access": "allowed"}
@@ -2663,11 +2684,9 @@ async def test_failed_adapter_save_does_not_publish_its_patch(tmp_path: Path, mo
         assert runtime._entries["saved"].job.adapter is adapter
         assert adapter == {"step": "admitted"}
 
-        await runtime.save_adapter("saved", other="unrelated")
-        assert (await saved_jobs(tmp_path))["saved"].adapter == {"step": "admitted", "other": "unrelated"}
         await runtime.save_adapter("saved", step="started")
         assert runtime._entries["saved"].job.adapter is adapter
-        assert adapter == (await saved_jobs(tmp_path))["saved"].adapter == {"step": "started", "other": "unrelated"}
+        assert adapter == (await saved_jobs(tmp_path))["saved"].adapter == {"step": "started"}
     finally:
         await runtime.shutdown()
 

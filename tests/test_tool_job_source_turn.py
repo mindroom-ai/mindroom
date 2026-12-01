@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import asdict, replace
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 import pytest
@@ -12,7 +13,7 @@ from structlog.testing import capture_logs
 
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.orchestration.tool_job_runtime import _continues
-from mindroom.tool_jobs.conversation import _SourceTurnProvenance, current_source_turn, restored_job_context
+from mindroom.tool_jobs.conversation import current_source_turn, restored_job_context
 from mindroom.tool_jobs.runtime import SOURCE_TURN_KEY, BackgroundJob, BackgroundOutcome, JobSpec
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
@@ -38,13 +39,15 @@ _SOURCE = {
     "turn_id": "original-turn",
     "message_received_depth": 3,
 }
+_DEFAULT_SOURCE = dict.fromkeys(_SOURCE) | {"message_received_depth": 0}
 
 
-def test_source_turn_payload_round_trip() -> None:
-    """The five fields round trip, with forward-compatible extras and defaults for absent fields."""
+def test_current_source_turn(tmp_path: Path) -> None:
+    """Capture only the source-turn fields, never the rest of the bound context."""
+    context = replace(_delegate_runtime_context(delegating_config(), _runtime_paths(tmp_path)), **_SOURCE)
     assert current_source_turn() is None
-    assert _SourceTurnProvenance.from_payload({**_SOURCE, "extra": []}).to_payload() == _SOURCE
-    assert _SourceTurnProvenance.from_payload({}) == _SourceTurnProvenance()
+    with tool_runtime_context(context):
+        assert current_source_turn() == _SOURCE
 
 
 @pytest.mark.parametrize(
@@ -59,16 +62,19 @@ def test_source_turn_payload_round_trip() -> None:
         *({"message_received_depth": value} for value in (True, -1, "2", 2.0, None)),
     ],
 )
-def test_invalid_source_turn_payload(payload: object) -> None:
+def test_invalid_source_turn_payload(tmp_path: Path, payload: object) -> None:
     """An explicitly corrupt value never becomes the default for a missing field."""
+    context = _delegate_runtime_context(delegating_config(), _runtime_paths(tmp_path))
+    job = BackgroundJob("stopped", job_owner(), "code", 0, "delegation", adapter={SOURCE_TURN_KEY: payload})
     with pytest.raises(ValueError, match="Saved source turn"):
-        _SourceTurnProvenance.from_payload(payload)
+        restored_job_context(context, job)
 
 
 @pytest.mark.parametrize(
     ("source_id", "kind", "adapter", "provenance"),
     [
-        ("$event", "message", {SOURCE_TURN_KEY: _SOURCE}, _SOURCE),
+        ("$event", "message", {SOURCE_TURN_KEY: MappingProxyType({**_SOURCE, "extra": []})}, _SOURCE),
+        ("job-follow-up:explicit", "message", {SOURCE_TURN_KEY: {}}, {}),
         ("job-follow-up:visible", "message", {}, {"automation_origin": "job_follow_up"}),
         ("job-follow-up:silent", SILENT_SCHEDULE_SOURCE_KIND, {}, {"automation_origin": SILENT_SCHEDULE_SOURCE_KIND}),
         ("$event", "message", {"child": {"workflow_run_id": "old"}}, {"correlation_id": "workflow:old"}),
@@ -83,7 +89,7 @@ def test_restore_source_turn(
     provenance: dict[str, object],
 ) -> None:
     """Saved provenance takes precedence, and old rows restore only what they can establish."""
-    context = _delegate_runtime_context(delegating_config(), _runtime_paths(tmp_path), correlation_id="discard")
+    context = replace(_delegate_runtime_context(delegating_config(), _runtime_paths(tmp_path)), **_SOURCE)
     job = BackgroundJob(
         "stopped",
         context.execution_identity,
@@ -94,13 +100,10 @@ def test_restore_source_turn(
         source_kind=kind,
         adapter=adapter,
     )
-    defaults = _SourceTurnProvenance().to_payload()
-    assert restored_job_context(context, job) == replace(
-        context,
-        membership_turn_id=source_id,
-        source_kind=kind,
-        **(defaults | provenance),
-    )
+    restored = restored_job_context(context, job)
+    assert (restored.membership_turn_id, restored.source_kind) == (source_id, kind)
+    with tool_runtime_context(restored):
+        assert current_source_turn() == (_DEFAULT_SOURCE | provenance)
 
 
 async def _hold() -> BackgroundOutcome:
@@ -165,16 +168,29 @@ async def test_reattach_ignores_source_turn(tmp_path: Path, starts_bound: bool) 
 
 
 @pytest.mark.asyncio
-async def test_source_turn_survives_two_restarts(tmp_path: Path) -> None:
-    """Each continuation retains the original provenance in the new operation's exact mapping."""
+async def test_source_turn_survives_two_restarts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each successful continuation retains the original provenance in the new operation's exact mapping."""
     job = BackgroundJob("stopped", job_owner(), "code", 0, "delegation", adapter={SOURCE_TURN_KEY: _SOURCE})
     await write_saved_job(tmp_path, job.job_id, json.dumps(asdict(job)))
+
+    def fail(_row: dict[str, object], _payload: object) -> None:
+        msg = "relaunch failed"
+        raise OSError(msg)
+
     for step in (1, 2):
         runtime = await tool_job_runtime(tmp_path, continues=_continues)
         try:
             await runtime.recover()
             adapter = {"step": step}
             spec = JobSpec(tool_name="code", kind="delegation", adapter=adapter, operation=_hold)
+
+            with monkeypatch.context() as patches:
+                intercept_job_saves(patches, before=fail)
+                with pytest.raises(OSError, match="relaunch failed"):
+                    await runtime.continue_stopped(job.job_id, spec)
+            assert adapter == {"step": step}
+            assert not runtime.owns_execution(job.job_id, adapter)
+
             await runtime.continue_stopped(job.job_id, spec)
             assert runtime.owns_execution(job.job_id, adapter)
             assert (
@@ -207,5 +223,24 @@ async def test_malformed_turn_ends_job_instead_of_retrying(tmp_path: Path) -> No
         assert (await saved_jobs(tmp_path))[job.job_id].status == "interrupted"
         assert not runtime.awaiting_continuation()
         assert any(log.get("reason") == "its saved source turn is unreadable" for log in logs)
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_non_mapping_adapter_ends_job_instead_of_retrying(tmp_path: Path) -> None:
+    """A corrupt adapter settles durably even though there is no mapping to patch."""
+    config, paths = delegating_config(), _runtime_paths(tmp_path)
+    config.agents["leader"].tools = ["workflow"]
+    context = _delegate_runtime_context(config, paths)
+    job = BackgroundJob("stopped", context.execution_identity, "workflow_write", 0, "workflow")
+    await write_saved_job(tmp_path, job.job_id, json.dumps({**asdict(job), "adapter": None}))
+
+    runtime = await tool_job_runtime(tmp_path, continues=_continues)
+    try:
+        await runtime.recover()
+        await continue_stopped_jobs(runtime, config, paths, context)
+        assert not runtime.awaiting_continuation()
+        assert (await saved_jobs(tmp_path))[job.job_id].status == "denied"
     finally:
         await runtime.shutdown()

@@ -15,12 +15,13 @@ if TYPE_CHECKING:
 # LEGACY_COMPAT: Continuable jobs saved without a source-turn payload.
 # Legacy format: the adapter has no `source_turn`; origin may be inferred from a synthetic `source_event_id` and
 # `source_kind`, and workflow correlation from the delegation child's `workflow_run_id`.
-# Last legacy release: v2026.12.32; the as-yet unreleased replacement saves `source_turn` for new continuable jobs.
+# Last legacy release: v2026.12.35; the as-yet unreleased replacement saves `source_turn` for new continuable jobs.
 # Handling: restore automation and workflow restrictions when the row provides that evidence; other fields default.
 # Coverage: tests/test_tool_job_source_turn.py::test_restore_source_turn.
 def legacy_source_turn(job: BackgroundJob) -> dict[str, Any]:
     """Infer just the provenance the old row can establish."""
     turn: dict[str, Any] = {}
+    # The frozen wire format through v2026.12.35: keep it independent of follow_ups.py.
     if isinstance(job.source_event_id, str) and job.source_event_id.startswith("job-follow-up:"):
         turn["automation_origin"] = (
             SILENT_SCHEDULE_SOURCE_KIND

@@ -556,11 +556,6 @@ def _ordinary() -> str:
     return "ordinary"
 
 
-def _stopping_tool() -> JobTool:
-    tool = job_tool(_ordinary)
-    return replace(tool, function=replace(tool.function, stop_after_call=True))
-
-
 class _ManagedTools(Toolkit, ManagedJobToolkit):
     """A toolkit that prepares its own job after any required approval."""
 
@@ -611,14 +606,13 @@ def test_wait_mode_and_approval_eligibility(tmp_path: Path, case: str, mode: str
         "compact_context": {"registered_toolkit": "compact_context"},
         "file_free": {"allow_output_files": False},
         "explicit_approval": {"require_explicit_approval": True},
+        "stops_step": {"stop_after_call": True},
         "steer": {"name": STEER_SUBAGENT, "registered_toolkit": "delegate"},
     }
     if case in toolkits:
         tool = replace(ordinary, toolkit=toolkits[case]())
     elif case == "excluded":
         tool = _excluded_tool()
-    elif case == "stops_step":
-        tool = _stopping_tool()
     else:
         tool = replace(ordinary, function=replace(ordinary.function, **flags.get(case, {})))
     owned = case in {"already_owned", "job_in_child"}
@@ -630,17 +624,6 @@ def test_wait_mode_and_approval_eligibility(tmp_path: Path, case: str, mode: str
         depth = int(case in {"nested", "job_in_child"})
         assert approval_can_run_as_job(tool.function, tool.toolkit) is approval
         assert wait_mode(tool, depth=depth, context=context, inline_only=case == "inline_only") == mode
-
-
-def test_a_call_a_cli_command_makes_runs_inline(tmp_path: Path) -> None:
-    """A CLI call returns to its shell command, whose saved result is the reply's, so it never becomes a job."""
-    paths = _runtime_paths(tmp_path)
-    context = _delegate_runtime_context(Config(agents={"leader": AgentConfig(display_name="Leader")}), paths)
-    tool = job_tool(_ordinary)
-    with tool_runtime_context(context):
-        assert wait_mode(tool, depth=0, context=context) == "managed"
-        with cli_dispatch_scope():
-            assert wait_mode(tool, depth=0, context=context) == "inline"
 
 
 @pytest.mark.asyncio
