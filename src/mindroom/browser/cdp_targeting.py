@@ -29,12 +29,22 @@ _IFRAME_CONTENT_BOX_ORIGIN_JS = """el => {
 }"""
 
 _SYNC_PAINT_FRAME_JS = """() => new Promise(resolve => {
+  if (document.hidden) { resolve(); return; }
   const timer = setTimeout(resolve, 60);
   requestAnimationFrame(() => requestAnimationFrame(() => {
     clearTimeout(timer);
     resolve();
   }));
 })"""
+
+_SCROLL_IF_HIDDEN_JS = """el => {
+  const doc = el.ownerDocument || document;
+  if (!doc.hidden) return false;
+  if (typeof el.scrollIntoView === 'function') {
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  }
+  return true;
+}"""
 
 _FILL_ELEMENT_JS = """function(val) {
   if (!this.isConnected) {
@@ -204,6 +214,18 @@ def _oopif_frame_chain(frame: Frame) -> list[Frame]:
     return chain
 
 
+async def _scroll_into_view_safe(
+    target_obj: Any,  # noqa: ANN401 - Playwright Locator or ElementHandle
+    *,
+    timeout_s: float = CDP_ACTION_TIMEOUT_SECONDS,
+) -> None:
+    if callable(getattr(target_obj, "evaluate", None)):
+        with suppress(Exception):
+            if await asyncio.wait_for(target_obj.evaluate(_SCROLL_IF_HIDDEN_JS), timeout=timeout_s) is True:
+                return
+    await asyncio.wait_for(target_obj.scroll_into_view_if_needed(), timeout=timeout_s)
+
+
 async def _scroll_frame_chain_into_view(
     frame: Frame,
     *,
@@ -214,7 +236,7 @@ async def _scroll_frame_chain_into_view(
         with suppress(Exception):
             fe = await asyncio.wait_for(ancestor.frame_element(), timeout=timeout_s)
             try:
-                await asyncio.wait_for(fe.scroll_into_view_if_needed(), timeout=timeout_s)
+                await _scroll_into_view_safe(fe, timeout_s=timeout_s)
             finally:
                 with suppress(Exception):
                     await fe.dispose()
@@ -398,7 +420,7 @@ async def _target_center(page: Page, target: ResolvedRef) -> tuple[float, float]
     selector = _require_selector(target)
     locator = page.locator(selector).first
     with suppress(Exception):
-        await locator.scroll_into_view_if_needed()
+        await _scroll_into_view_safe(locator)
     box = await locator.bounding_box()
     if box is None:
         msg = f"Target element {selector!r} has no bounding box"

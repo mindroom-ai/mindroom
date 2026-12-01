@@ -1364,3 +1364,191 @@ async def test_settle_never_passes_zero_timeout_and_act_preserves_receipt_on_sna
     assert kind == "click"
     assert clicked == ["#go"]
     assert extra["snapshotError"] == "renderer busy"
+
+
+def _install_hidden_tab_raf_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[str], list[bool]]:
+    from playwright.async_api import Locator, Page  # noqa: PLC0415
+
+    foreground_calls: list[str] = []
+    fail_on_raf = [True]
+    orig_click, orig_hover, orig_drag = Locator.click, Locator.hover, Page.drag_and_drop
+
+    async def _guarded_click(self: Any, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        if fail_on_raf[0]:
+            msg = "Locator.click must not run while document.hidden is true"
+            raise AssertionError(msg)
+        foreground_calls.append("click")
+        return await orig_click(self, *args, **kwargs)
+
+    async def _guarded_hover(self: Any, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        if fail_on_raf[0]:
+            msg = "Locator.hover must not run while document.hidden is true"
+            raise AssertionError(msg)
+        foreground_calls.append("hover")
+        return await orig_hover(self, *args, **kwargs)
+
+    async def _guarded_drag(self: Any, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        if fail_on_raf[0]:
+            msg = "Page.drag_and_drop must not run while document.hidden is true"
+            raise AssertionError(msg)
+        foreground_calls.append("drag")
+        return await orig_drag(self, *args, **kwargs)
+
+    monkeypatch.setattr(Locator, "click", _guarded_click)
+    monkeypatch.setattr(Locator, "hover", _guarded_hover)
+    monkeypatch.setattr(Page, "drag_and_drop", _guarded_drag)
+    return foreground_calls, fail_on_raf
+
+
+async def _assert_hidden_tab_error_guards(
+    provider: LocalPlaywrightDesktopBrowser,
+    page: Any,  # noqa: ANN401
+    tab_id: str,
+) -> None:
+    for selector, expected in (
+        ("#dis-btn", "not enabled"),
+        ("#aria-dis", "not enabled"),
+        ("#inert-btn", "inert"),
+        ("#none-btn", "not visible"),
+    ):
+        with pytest.raises(PlaywrightBrowserError, match=expected):
+            await provider.execute("act", {"targetId": tab_id, "request": {"kind": "click", "ref": selector}})
+    assert await page.evaluate("() => window.__events.blocked") == 0
+
+    await page.evaluate(
+        """() => {
+          document.getElementById("sr-cb").checked = false;
+          document.getElementById("modal-backdrop").style.display = "block";
+        }""",
+    )
+    for req in (
+        {"kind": "click", "ref": "#ok-btn"},
+        {"kind": "hover", "ref": "#hover-box"},
+        {"kind": "drag", "startRef": "#drag-src", "endRef": "#drag-dst"},
+        {"kind": "click", "ref": "#sr-cb"},
+    ):
+        with pytest.raises(PlaywrightBrowserError, match="intercepts pointer events") as exc_info:
+            await provider.execute("act", {"targetId": tab_id, "request": req})
+        assert "Fresh page snapshot" not in str(exc_info.value)
+    assert await page.evaluate("() => document.getElementById('sr-cb').checked") is False
+
+
+@pytest.mark.asyncio
+async def test_hidden_tab_click_hover_drag_obstruction_errors_and_settle(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Occluded/background tabs dispatch trusted click/hover/drag without rAF hangs while preserving obstruction & disabled guards."""
+    html = """<!doctype html><html><head><title>Hidden Tab Actions</title><style>
+      .sr-only {
+        position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+        overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+      }
+      .opacity-zero { opacity: 0; }
+      #modal-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.4); z-index: 9999; display: none; }
+    </style></head><body>
+      <button id="ok-btn" type="button" style="padding:10px 20px;">Click Me</button>
+      <button id="mod-btn" type="button" style="padding:10px 20px;">Mod Button</button>
+      <button id="dis-btn" type="button" disabled style="padding:10px 20px;">Disabled</button>
+      <div id="aria-dis" role="button" aria-disabled="true" style="display:inline-block;padding:10px;">Aria Disabled</div>
+      <div inert><button id="inert-btn" type="button" style="padding:10px;">Inert Button</button></div>
+      <button id="none-btn" type="button" style="display:none;">Hidden Button</button>
+      <div id="hover-box" style="width:120px;height:40px;margin:8px 0;background:#ddd;">Hover Me</div>
+      <div id="drag-src" style="width:80px;height:40px;display:inline-block;background:#cfe;">Source</div>
+      <div id="drag-dst" style="width:80px;height:40px;display:inline-block;margin-left:40px;background:#fec;">Dest</div>
+      <div>
+        <input id="sr-cb" type="checkbox" class="sr-only" />
+        <label for="sr-cb" style="display:inline-block;padding:8px;">SR Toggle</label>
+        <input id="op-cb" type="checkbox" class="opacity-zero" />
+        <label for="op-cb" style="display:inline-block;padding:8px;">Opacity Toggle</label>
+      </div>
+      <div style="height:1800px;"></div>
+      <button id="far-btn" type="button" style="padding:10px 20px;">Below Fold</button>
+      <div id="modal-backdrop">Modal Overlay</div>
+      <script>
+        window.__events = { clicks: [], dbl: 0, right: 0, hover: 0, drag: [], far: 0, blocked: 0 };
+        document.getElementById("ok-btn").addEventListener("click", (e) => {
+          window.__events.clicks.push({ trusted: e.isTrusted, shift: e.shiftKey });
+        });
+        const modBtn = document.getElementById("mod-btn");
+        modBtn.addEventListener("click", (e) => {
+          window.__events.clicks.push({ id: "mod", trusted: e.isTrusted, shift: e.shiftKey });
+        });
+        modBtn.addEventListener("dblclick", (e) => { if (e.isTrusted) window.__events.dbl += 1; });
+        modBtn.addEventListener("contextmenu", (e) => { e.preventDefault(); if (e.isTrusted) window.__events.right += 1; });
+        for (const id of ["dis-btn", "aria-dis", "inert-btn"]) {
+          document.getElementById(id).addEventListener("click", () => { window.__events.blocked += 1; });
+        }
+        document.getElementById("hover-box").addEventListener("mouseenter", () => { window.__events.hover += 1; });
+        document.getElementById("drag-src").addEventListener("mousedown", () => { window.__events.drag.push("down"); });
+        document.getElementById("drag-dst").addEventListener("mouseup", () => { window.__events.drag.push("up"); });
+        document.getElementById("far-btn").addEventListener("click", (e) => { if (e.isTrusted) window.__events.far += 1; });
+      </script>
+    </body></html>"""
+
+    async with (
+        _loopback_app({"/": html, "/tab2": "<html><title>Tab 2</title><body>Foreground</body></html>"}) as base_url,
+        _local_browser(tmp_path) as provider,
+    ):
+        tab1_id = str((await provider.execute("open", {"targetUrl": f"{base_url}/"})).payload["targetId"])
+        tab2_id = str((await provider.execute("open", {"targetUrl": f"{base_url}/tab2"})).payload["targetId"])
+        await provider.execute("focus", {"targetId": tab2_id})
+        page1 = provider.registry.tabs[tab1_id].page
+
+        await page1.evaluate(
+            """() => {
+              window.__origRaf = window.requestAnimationFrame;
+              Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+              window.requestAnimationFrame = () => 0;
+            }""",
+        )
+        foreground_calls, fail_on_raf = _install_hidden_tab_raf_guards(monkeypatch)
+
+        # 1. Trusted click, modifiers, double-click, right-click, scroll, hover, drag, hidden checkboxes, fast settle.
+        t0 = time.monotonic()
+        await provider.execute("act", {"targetId": tab1_id, "request": {"kind": "click", "ref": "#ok-btn"}})
+        assert time.monotonic() - t0 < 0.65
+        for req in (
+            {"kind": "click", "ref": "#mod-btn", "modifiers": ["Shift"]},
+            {"kind": "click", "ref": "#mod-btn", "doubleClick": True},
+            {"kind": "click", "ref": "#mod-btn", "button": "right"},
+            {"kind": "click", "ref": "#far-btn"},
+            {"kind": "hover", "ref": "#hover-box"},
+            {"kind": "drag", "startRef": "#drag-src", "endRef": "#drag-dst"},
+            {"kind": "click", "ref": "#sr-cb"},
+            {"kind": "click", "ref": "#op-cb"},
+        ):
+            await provider.execute("act", {"targetId": tab1_id, "request": req})
+
+        events = await page1.evaluate("() => window.__events")
+        assert events["clicks"][0] == {"trusted": True, "shift": False}
+        assert {"id": "mod", "trusted": True, "shift": True} in events["clicks"]
+        assert (events["dbl"], events["right"], events["far"]) == (1, 1, 1)
+        assert events["hover"] >= 1
+        assert events["drag"] == ["down", "up"]
+        assert await page1.evaluate(
+            "() => [document.getElementById('sr-cb').checked, document.getElementById('op-cb').checked]",
+        ) == [True, True]
+
+        # 2. Disabled, inert, hidden, and modal-obscured elements raise clear errors without clicking through.
+        await _assert_hidden_tab_error_guards(provider, page1, tab1_id)
+
+        # 3. Restoring foreground visibility (document.hidden === false) preserves normal Playwright actions.
+        await provider.execute("focus", {"targetId": tab1_id})
+        await page1.evaluate(
+            """() => {
+              document.getElementById("modal-backdrop").style.display = "none";
+              Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+              window.requestAnimationFrame = window.__origRaf;
+            }""",
+        )
+        fail_on_raf[0] = False
+        for req in (
+            {"kind": "click", "ref": "#ok-btn"},
+            {"kind": "hover", "ref": "#hover-box"},
+            {"kind": "drag", "startRef": "#drag-src", "endRef": "#drag-dst"},
+        ):
+            await provider.execute("act", {"targetId": tab1_id, "request": req})
+        assert foreground_calls == ["click", "hover", "drag"]

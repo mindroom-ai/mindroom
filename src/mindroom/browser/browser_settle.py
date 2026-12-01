@@ -27,7 +27,15 @@ _DOM_QUIET_JS = """({ quietMs, maxMs }) => new Promise((resolve) => {
     clearTimeout(maxTimer);
     window.removeEventListener("DOMContentLoaded", startObserving);
     if (observer) observer.disconnect();
-    requestAnimationFrame(() => resolve(reason));
+    if (document.hidden) {
+      resolve(reason);
+      return;
+    }
+    const rafTimer = setTimeout(() => resolve(reason), 50);
+    requestAnimationFrame(() => {
+      clearTimeout(rafTimer);
+      resolve(reason);
+    });
   };
   const reset = () => {
     if (done) return;
