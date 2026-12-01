@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import hashlib
 import json
 import math
@@ -72,41 +71,18 @@ _STATE_EXPORT_FEED = f"""\
 def __cm_export():
     import json as __cm_json
     try:
-        __cm_root = state
+        __cm_val = state
     except:
         return b"{{}}"
-    __cm_t = type
-    __cm_d, __cm_l, __cm_s = __cm_t({{}}), __cm_t([]), __cm_t("")
-    __cm_ok = (__cm_s, __cm_t(0), __cm_t(0.0), __cm_t(True), __cm_t(None))
-    if __cm_d is __cm_l or __cm_s is __cm_t(0) or __cm_t(__cm_root) is not __cm_d:
-        return "Code Mode state must be a JSON object (dict)."
-    __cm_stack, __cm_seen, __cm_n = [(__cm_root, 0, None)], {{}}, 0
-    while __cm_stack:
-        __cm_v, __cm_depth, __cm_done = __cm_stack.pop()
-        if __cm_done is not None:
-            __cm_seen.pop(__cm_done, None)
-            continue
-        if (__cm_n := __cm_n + 1) > {_MAX_STATE_BYTES}:
-            return "Code Mode state exceeds maximum size of {_MAX_STATE_BYTES} bytes."
-        if (__cm_vt := __cm_t(__cm_v)) is __cm_d or __cm_vt is __cm_l:
-            if __cm_depth >= {_MAX_STATE_DEPTH}:
-                return "Code Mode state exceeds maximum nesting depth of {_MAX_STATE_DEPTH}."
-            if (__cm_oid := id(__cm_v)) in __cm_seen:
-                return "Code Mode state must not contain circular references."
-            __cm_seen[__cm_oid] = 1
-            __cm_stack.append((None, 0, __cm_oid))
-            if __cm_vt is __cm_d:
-                for __cm_k, __cm_x in __cm_v.items():
-                    if __cm_t(__cm_k) is not __cm_s:
-                        return "Code Mode state dictionary keys must be strings."
-                    __cm_stack.append((__cm_x, __cm_depth + 1, None))
-            else:
-                for __cm_x in __cm_v:
-                    __cm_stack.append((__cm_x, __cm_depth + 1, None))
-        elif __cm_vt not in __cm_ok:
-            return "Code Mode state must contain only finite JSON values."
-    __cm_raw = __cm_json.dumps(__cm_root, allow_nan=False, separators=(",", ":")).encode("utf-8")
-    return "Code Mode state exceeds maximum size of {_MAX_STATE_BYTES} bytes." if __cm_raw[{_MAX_STATE_BYTES}:] else __cm_raw
+    try:
+        __cm_raw = __cm_json.dumps(__cm_val, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    except:
+        return "Code Mode state must be JSON-serializable with finite values."
+    return (
+        "Code Mode state exceeds maximum size of {_MAX_STATE_BYTES} bytes."
+        if __cm_raw[{_MAX_STATE_BYTES}:{_MAX_STATE_BYTES + 1}]
+        else __cm_raw
+    )
 __cm_export()
 """
 _UNAVAILABLE = "Code Mode requires an authenticated native agent run with `code_mode` enabled."
@@ -312,12 +288,23 @@ class _CodeModeSession:
 
     async def snapshot_state(self, *, reset: bool) -> tuple[dict[str, object], int]:
         async with self.state_lock:
-            if reset:
-                self.state.clear()
-                self.state_epoch += 1
-            return copy.deepcopy(self.state), self.state_epoch
+            return ({} if reset else self.state), self.state_epoch
 
-    async def commit_state(self, base: dict[str, object], updated: dict[str, object], epoch: int) -> None:
+    async def commit_state(
+        self,
+        base: dict[str, object],
+        updated: dict[str, object],
+        epoch: int,
+        *,
+        reset: bool,
+    ) -> None:
+        if reset:
+            async with self.state_lock:
+                if self.state_epoch != epoch:
+                    return
+                self.state = updated
+                self.state_epoch += 1
+            return
         changed = {
             k: v
             for k, v in updated.items()
@@ -335,7 +322,7 @@ class _CodeModeSession:
             self.state = merged
 
     async def close(self) -> None:
-        self.state.clear()
+        self.state = {}
         if self.prepared is not None:
             await run_coroutine_until_complete(self.prepared[0].close())
 
@@ -669,7 +656,9 @@ class CodeModeTools(Toolkit):
         describe_tool(toolkit, function=None). The latter returns one schema for a function or a list for a toolkit.
         batch(calls, max_concurrent=8) runs a list of (toolkit, function, kwargs) triples concurrently, returning one
         {"ok": True, "result": ...} or {"ok": False, "error": ...} per item in input order. Failures don't undo other calls.
-        A JSON-serializable `state` dict (up to 64 KiB) persists across calls in one run; pass reset_state=True to clear it.
+        An in-memory JSON-serializable `state` dict (up to 64 KiB) persists across `code_mode` calls within the current
+        execution turn and resets when the turn finishes or pauses for approval (never written to disk/storage).
+        Pass reset_state=True to start a call with an empty dict.
         Media from inner tools (images, audio, video, files; up to 8 items / 20 MiB) attaches natively to the result.
         No direct OS access, shell, or approval-gated tools. Timeout is in seconds (default 30, maximum 120).
         """
@@ -709,7 +698,7 @@ class CodeModeTools(Toolkit):
             error, worker_failed = monty_runtime.bounded_sandbox_text((str(exc),), 2048), exc.worker_failed
         if not error and completed_script:
             try:
-                await code_session.commit_state(base_state, _decode_state(raw_state), base_epoch)
+                await code_session.commit_state(base_state, _decode_state(raw_state), base_epoch, reset=reset_state)
             except _StateError as exc:
                 error = monty_runtime.bounded_sandbox_text((str(exc),), 2048)
         include_media = not worker_failed

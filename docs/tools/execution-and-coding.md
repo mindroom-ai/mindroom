@@ -599,7 +599,7 @@ A failed `tool()` call raises `RuntimeError` in the script. The tool returns bou
 Intermediate results and derived tool arguments stay out of the model context, reply recovery records, and `tool_calls.jsonl` unless the script prints them, returns them, or raises an uncaught exception containing them. Individual tools may still write to their own application logs.
 The timeout defaults to 30 seconds and can be raised to 120. After the deadline, no more guest calls start; cleanup waits for any synchronous host tool already running to finish safely.
 Each script has a maximum of 64 tool calls, subject to the remaining turn budget.
-A run-scoped JSON-serializable `state` dict (up to 64 KiB, max depth 32) persists across `code_mode` calls in the same run; pass `reset_state=True` to clear it before a call, and failed or invalid scripts leave previously committed state untouched.
+An in-memory JSON-serializable `state` dict (up to 64 KiB, max depth 32) persists across `code_mode` calls within the current execution turn and resets when the turn finishes or pauses for approval (never written to disk or storage). Pass `reset_state=True` to start a call with an empty dict; failed, timed-out, or invalid scripts leave previously committed state untouched even when `reset_state=True`.
 Media returned by successful inner tool calls (images, audio, video, and files) is attached natively to the `code_mode` result in deterministic call order, deduplicated and capped at 8 items (10 MiB per item, 20 MiB total, retaining the newest items).
 
 ## [`python_sandbox`]

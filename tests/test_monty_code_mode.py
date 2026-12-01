@@ -16,7 +16,7 @@ from pydantic import AliasChoices, Field
 
 from mindroom import monty_runtime
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS, LoopHooks
-from mindroom.agent_loop.run import run_agent
+from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.authorization import is_sender_allowed_for_responder
@@ -28,6 +28,8 @@ from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
 from mindroom.delegation.lifecycle import child_run_context, child_tool_runtime_context, start_child_turn
 from mindroom.delegation.state import DelegationChild
+from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
+from mindroom.history.request_messages import build_resume_request
 from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, hook
 from mindroom.llm.events import ToolProgress
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image, Video
@@ -60,7 +62,7 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity, serialize
 from mindroom.workers.models import WorkerSandboxConfig
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
 from tests.access_schema_support import joined_members_response, member_event, refresh_memberships
-from tests.agent_loop.helpers import collect, context, spec, toolkit
+from tests.agent_loop.helpers import collect, context, gated, spec, toolkit
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.bot_helpers import _hook_plugin
 from tests.conftest import make_conversation_reader_mock, make_relation_lookup
@@ -1626,13 +1628,13 @@ async def test_state_persists_resets_and_clears_across_calls_in_one_run(authorit
     "bad_code",
     [
         pytest.param("state = [1, 2]", id="non-dict"),
-        pytest.param("state = {1: 'a'}", id="non-str-key"),
+        pytest.param("state = {(1, 2): 'a'}", id="non-json-key"),
+        pytest.param("state['s'] = {1, 2}", id="non-json-set"),
         pytest.param("state['x'] = float('nan')", id="nan"),
         pytest.param("state['self'] = state", id="cycle"),
         pytest.param("d = 1\nfor _ in range(32):\n    d = {'a': d}\nstate['d'] = d", id="depth-33"),
         pytest.param("state['big'] = 'x' * 70000", id="oversized"),
         pytest.param("dict = list\njson = 123\nstate = [1, 2]", id="shadowed-dict-invalid"),
-        pytest.param("type = lambda x: dict\nstate['k'] = 'v'", id="shadowed-type"),
         pytest.param("state['changed'] = True\n1 / 0", id="script-error"),
     ],
 )
@@ -1664,18 +1666,21 @@ async def test_invalid_state_and_script_errors_roll_back_without_counting_as_too
 
 @pytest.mark.asyncio
 async def test_state_valid_boundaries_shadowing_and_host_decode_defense(authority: DetachedRequesterContext) -> None:
-    """Depth 32 and shadowed json/dict persist cleanly; host-side _decode_state rejects malformed payloads."""
+    """Depth 32 and shadowed builtins (id, type, len, dict, Exception, json) persist cleanly; host decode defends."""
     shadow_code = (
-        "json = None\ndict = list\nlist = str\nset = 0\nlen = lambda x: 0\n"
-        "d = 1\nfor _ in range(31):\n    d = {'a': d}\nstate['deep'] = d\nstate['ok'] = [1, 'v', True, None]\n'saved'"
+        "id = 'abc'\ntype = 'image'\nlen = 1\ndict = 1\nlist = 1\nset = 1\n"
+        "Exception = 1\nNameError = 1\nValueError = 1\njson = 123\n"
+        "d = 1\nfor _ in range(31):\n    d = {'a': d}\n"
+        "state['deep'] = d\nstate['ok'] = [1, 'v', True, None]\n"
+        "state['tuple'] = (1, 2)\nstate['int_key'] = {1: 'a'}\n'saved'"
     )
-    model = ScriptedModel(
-        [
-            _cm("shadow", shadow_code),
-            _cm("verify", "assert state['ok'] == [1, 'v', True, None] and 'deep' in state\n'ok'"),
-            answer("done"),
-        ],
+    verify_code = (
+        "assert state['ok'] == [1, 'v', True, None]\n"
+        "assert state['tuple'] == [1, 2]\n"
+        "assert state['int_key'] == {'1': 'a'}\n"
+        "assert 'deep' in state\n'ok'"
     )
+    model = ScriptedModel([_cm("shadow", shadow_code), _cm("verify", verify_code), answer("done")])
     _, record = await _run(model, authority)
     assert "Result: ok" in _result(record, 1)
 
@@ -1685,6 +1690,134 @@ async def test_state_valid_boundaries_shadowing_and_host_decode_defense(authorit
     for payload in (123, b"x" * (_MAX_STATE_BYTES + 1), b"{bad", b"[1,2]", b'{"x":NaN}', deep33.encode()):
         with pytest.raises(_StateError):
             _decode_state(payload)
+
+
+@pytest.mark.asyncio
+async def test_reset_state_is_atomic_on_failures_and_clears_on_success(authority: DetachedRequesterContext) -> None:
+    """Failed reset_state=True calls leave prior committed state intact; succeeding ones replace or clear it."""
+
+    async def wait() -> str:
+        await asyncio.sleep(5)
+        return "late"
+
+    model = ScriptedModel(
+        [
+            _cm("seed", "state['seed'] = 'keep'\nstate['n'] = 1\n'seeded'"),
+            _cm("fail-err", "assert state == {}\nstate['tmp'] = 1\n1 / 0", reset_state=True),
+            _cm("check-after-err", "assert state == {'seed': 'keep', 'n': 1}\n'intact-err'"),
+            _cm("fail-timeout", "assert state == {}\ntool('slow.wait')", timeout=0.15, reset_state=True),
+            _cm("check-after-timeout", "assert state == {'seed': 'keep', 'n': 1}\n'intact-timeout'"),
+            _cm("fail-nondict", "state = [1, 2]", reset_state=True),
+            _cm("check-after-nondict", "assert state == {'seed': 'keep', 'n': 1}\n'intact-nondict'"),
+            _cm("fail-nan", "state['x'] = float('nan')", reset_state=True),
+            _cm("check-after-nan", "assert state == {'seed': 'keep', 'n': 1}\n'intact-nan'"),
+            _cm("replace", "assert state == {}\nstate['fresh'] = 2\n'replaced'", reset_state=True),
+            _cm("check-replaced", "assert state == {'fresh': 2}\n'verified-replaced'"),
+            _cm("clear", "assert state == {}\n'cleared'", reset_state=True),
+            _cm("check-cleared", "assert state == {}\n'verified-cleared'"),
+            answer("done"),
+        ],
+    )
+    _, record = await _run(model, authority, adapt_toolkit(Toolkit(name="slow", tools=[wait]), key="slow"))
+    assert "ZeroDivisionError" in _result(record, 1, error=True)
+    assert "Result: intact-err" in _result(record, 2)
+    assert "TimeoutError" in _result(record, 3, error=True)
+    assert "Result: intact-timeout" in _result(record, 4)
+    assert "dict" in _result(record, 5, error=True)
+    assert "Result: intact-nondict" in _result(record, 6)
+    assert "JSON" in _result(record, 7, error=True)
+    assert "Result: intact-nan" in _result(record, 8)
+    assert "Result: replaced" in _result(record, 9)
+    assert "Result: verified-replaced" in _result(record, 10)
+    assert "Result: cleared" in _result(record, 11)
+    assert "Result: verified-cleared" in _result(record, 12)
+    assert record.failing_tools == {}
+
+
+@pytest.mark.asyncio
+async def test_state_resets_across_approval_pause_resume_and_never_persists(
+    authority: DetachedRequesterContext,
+) -> None:
+    """Resuming a paused run starts with empty state and never persists guest state into RunRecord or session_state."""
+    secret_leg1, secret_leg2 = "in-memory-leg1-98765", "in-memory-leg2-98765"
+
+    def fetch_secret(leg: int) -> str:
+        return secret_leg1 if leg == 1 else secret_leg2
+
+    def approve_me(label: str) -> str:
+        return f"approved:{label}"
+
+    session = ConversationSession(session_id="session-1", kind="agent", owner_id="code")
+    model = ScriptedModel(
+        [
+            _cm("pre0", "state['secret'] = tool('vault.fetch_secret', leg=1)\n'pre0'"),
+            _cm("pre1", f"assert list(state) == ['secret'] and len(state['secret']) == {len(secret_leg1)}\n'pre1'"),
+            calls(tool_call("approve_me", "gate-1", label="ship")),
+            _cm("post0", "assert state == {}\nstate['secret'] = tool('vault.fetch_secret', leg=2)\n'post0'"),
+            _cm("post1", f"assert list(state) == ['secret'] and len(state['secret']) == {len(secret_leg2)}\n'post1'"),
+            answer("done"),
+        ],
+    )
+    vault = adapt_toolkit(Toolkit(name="vault", tools=[fetch_secret]), key="vault")
+    agent = replace(
+        spec(model, _registered(authority), vault, gated(approve_me)),
+        id="code",
+    )
+    run_ctx = replace(context(), user_id=authority.requester_id, session=session)
+    _, paused = await collect(
+        run_agent(
+            agent,
+            [Message(role="user", content="go")],
+            ctx=run_ctx,
+            hooks=NO_HOOKS,
+            persist=None,
+            request_template=EMPTY_REQUEST,
+        ),
+    )
+    assert paused.status is RunStatus.paused
+    assert "Result: pre0" in _result(paused, 0)
+    assert "Result: pre1" in _result(paused, 1)
+    paused_payload = paused.to_dict()
+    assert secret_leg1 not in json.dumps(paused_payload)
+    assert session.session_state == {}
+
+    stored = RunRecord.from_dict(paused_payload)
+    (waiting,) = [requirement.tool_execution for requirement in stored.requirements]
+    approved = [
+        ApprovalCall(
+            tool_call_id=waiting.tool_call_id,
+            tool_name=waiting.tool_name,
+            invoking_agent=agent.id,
+            toolkit_name="gated",
+            arguments_digest=approval_arguments_digest(waiting.tool_args),
+            expires_at_ns=0,
+        ),
+    ]
+    _, finished = await collect(
+        resume_agent(
+            agent,
+            stored,
+            build_resume_request(paused=stored.messages, summary=None, history=[]),
+            approved=approved,
+            denied={},
+            external_results={},
+            context=lambda run_id: replace(context(run_id=run_id), user_id=authority.requester_id, session=session),
+            hooks=NO_HOOKS,
+            persist=None,
+            request_template=EMPTY_REQUEST,
+        ),
+    )
+    assert finished.status is RunStatus.completed
+    by_id = {entry.tool_call_id: entry for entry in finished.tools or ()}
+    assert by_id["gate-1"].result == "approved:ship"
+    assert not by_id["post0"].is_error
+    assert "Result: post0" in str(by_id["post0"].result)
+    assert not by_id["post1"].is_error
+    assert "Result: post1" in str(by_id["post1"].result)
+    finished_json = json.dumps(finished.to_dict())
+    assert secret_leg1 not in finished_json
+    assert secret_leg2 not in finished_json
+    assert session.session_state == {}
 
 
 @pytest.mark.asyncio
