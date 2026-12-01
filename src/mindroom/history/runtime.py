@@ -652,10 +652,6 @@ async def scope_fork_from_warm_frame(
 
 
 def _manual_summary_cap(runs: Sequence[AnyRunRecord], limit: int, identity: ModelIdentity) -> int:
-    return summary_cap_for_runs(runs, limit, identity)
-
-
-def summary_cap_for_runs(runs: Sequence[AnyRunRecord], limit: int, identity: ModelIdentity) -> int:
     """Bound a stored summary to half the usable window and the budget left by the last static prompt."""
     return min(limit // 2, history_budget_for_runs(runs, limit, identity))
 
