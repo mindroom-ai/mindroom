@@ -60,7 +60,7 @@ struct DesktopControlView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("""
-            \((store.status.config.allowedAgentNames ?? []).joined(separator: ", ")) gets your own authority over every app \
+            Agents on the primary controller get your own authority over every app \
             on this Mac and the whole screen, including Terminal and browsers signed in as you, until you turn it off. \
             MindRoom opens at login and turns access on by itself, and the primary screen is added to your saved apps. \
             Revoke turns it off; Stop Access pauses it until you start access again or MindRoom next opens.
@@ -138,7 +138,8 @@ struct DesktopControlView: View {
     }
 
     private var fullControlToggle: some View {
-        VStack(alignment: .leading, spacing: 3) {
+        let canPersist = store.canPersistFullControl
+        return VStack(alignment: .leading, spacing: 3) {
             Toggle("Full control of this Mac", isOn: Binding(
                 get: { store.fullControl },
                 set: { enabled in
@@ -147,11 +148,17 @@ struct DesktopControlView: View {
                     fullControlApproval = store.status.pairingIdentity
                     isFullControlConfirmationPresented = true
                 }
-            )).disabled(store.isBusy || store.hasAccessChanges)
-            Text(store.fullControl && store.loginItemNeedsApproval
-                 ? "Allow MindRoom in System Settings > General > Login Items so full control returns after a restart."
-                 : "Lets your agent see and use every app and the screen whenever MindRoom runs, until you turn it off.")
-                .font(.callout).foregroundStyle(.secondary)
+            )).disabled(store.isBusy || store.hasAccessChanges || !canPersist)
+            Group {
+                if !canPersist {
+                    Text(DesktopControlStore.fullControlKeychainRequirement).font(.caption)
+                } else {
+                    Text(store.fullControl && store.loginItemNeedsApproval
+                         ? "Allow MindRoom in System Settings > General > Login Items so full control returns after a restart."
+                         : "Lets your agent see and use every app and the screen whenever MindRoom runs, until you turn it off.")
+                        .font(.callout)
+                }
+            }.foregroundStyle(.secondary)
         }
     }
 
@@ -461,12 +468,16 @@ struct DesktopControlView: View {
     }
 
     private var savedPairingSummary: String {
-        """
-        Controller: \(store.status.config.controllerUserID ?? "") · \(store.status.config.controllerDeviceID ?? "")
-        Fingerprint: \(store.status.pairing.controllerFingerprint ?? "")
-        Requester: \((store.status.config.allowedRequesterIDs ?? []).joined(separator: ", "))
-        Agent: \((store.status.config.allowedAgentNames ?? []).joined(separator: ", "))
-        """
+        guard let controllers = store.status.effectiveControllers else { return "No valid saved controllers." }
+        return controllers.enumerated().map { index, controller in
+            let label = controllers.count > 1 && index == 0 ? "Controller (primary)" : "Controller"
+            return """
+            \(label): \(controller.userID) · \(controller.deviceID)
+            Fingerprint: \(controller.ed25519)
+            Requester: \(controller.allowedRequesterIDs.joined(separator: ", "))
+            Agent: \(controller.allowedAgentNames.joined(separator: ", "))
+            """
+        }.joined(separator: "\n\n")
     }
 
     private var savedControlSummary: String {

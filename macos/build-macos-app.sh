@@ -20,6 +20,9 @@ Options:
 
 Environment:
   CODESIGN_IDENTITY  Codesign identity to use. Defaults to ad-hoc signing (-).
+  PROVISIONING_PROFILE
+                     Optional macOS provisioning profile for Keychain-backed Full Control.
+                     Requires a matching signing identity.
   APP_VERSION        CFBundleShortVersionString to stamp into the app.
                      Defaults to the current package version when available.
   BUILD_VERSION      CFBundleVersion to stamp into the app. Defaults to
@@ -37,7 +40,7 @@ Environment:
   APPLE_ID           Apple ID email used for notarization.
   APPLE_APP_SPECIFIC_PASSWORD
                      App-specific password used by xcrun notarytool.
-  APPLE_TEAM_ID      Apple Developer Team ID used for notarization.
+  APPLE_TEAM_ID      Apple Developer Team ID used for notarization and profile validation.
 EOF
 }
 
@@ -79,6 +82,7 @@ ICON_SOURCE="$PACKAGE_DIR/Resources/MindRoom.icon"
 ICON_BUILD_DIR="$DIST_DIR/icon-assets"
 ICON_INFO_PLIST="$DIST_DIR/icon-info.plist"
 CODESIGN_IDENTITY=${CODESIGN_IDENTITY:--}
+PROVISIONING_PROFILE=${PROVISIONING_PROFILE:-}
 APP_VERSION=${APP_VERSION:-}
 BUILD_VERSION=${BUILD_VERSION:-${GITHUB_RUN_NUMBER:-}}
 UV_BINARY=${UV_BINARY:-$(command -v uv || true)}
@@ -136,6 +140,62 @@ if [[ "$NOTARIZE" == "1" && "$CREATE_DMG" != true ]]; then
     exit 1
 fi
 
+APP_ENTITLEMENTS="$ENTITLEMENTS_PLIST"
+if [[ -n "$PROVISIONING_PROFILE" ]]; then
+    if [[ ! -f "$PROVISIONING_PROFILE" || "$CODESIGN_IDENTITY" == "-" ]]; then
+        echo "PROVISIONING_PROFILE requires an existing profile file and a non-ad-hoc CODESIGN_IDENTITY." >&2
+        exit 1
+    fi
+    TEMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/mindroom-provisioning.XXXXXX")
+    trap 'rm -rf "$TEMP_DIR"' EXIT
+    security cms -D -i "$PROVISIONING_PROFILE" -o "$TEMP_DIR/profile.plist"
+    APP_ENTITLEMENTS="$TEMP_DIR/MindRoom.entitlements"
+    python3 - "$TEMP_DIR/profile.plist" "$INFO_PLIST" "$ENTITLEMENTS_PLIST" "$APP_ENTITLEMENTS" \
+        "$CODESIGN_IDENTITY" "${APPLE_TEAM_ID:-}" "$NOTARIZE" <<'PY'
+import base64
+from datetime import datetime, timezone
+import hashlib
+from pathlib import Path
+import plistlib
+import re
+import subprocess
+import sys
+
+profile_path, info_path, base_path, output_path, identity, expected_team, notarize = sys.argv[1:]
+profile = plistlib.loads(Path(profile_path).read_bytes())
+expires = profile.get("ExpirationDate")
+if not isinstance(expires, datetime) or expires.replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc):
+    sys.exit("The macOS provisioning profile is expired or has no expiration date.")
+entitlements = profile.get("Entitlements", {})
+team = entitlements.get("com.apple.developer.team-identifier")
+teams = profile.get("TeamIdentifier", [])
+if not isinstance(team, str) or not team or not isinstance(teams, list) or team not in teams or (expected_team and team != expected_team):
+    sys.exit("The macOS provisioning profile does not match the signing team.")
+bundle_id = plistlib.loads(Path(info_path).read_bytes())["CFBundleIdentifier"]
+app_id = f"{team}.{bundle_id}"
+if not bundle_id or "*" in app_id or entitlements.get("com.apple.application-identifier") != app_id:
+    sys.exit("The macOS provisioning profile must authorize the exact application identifier.")
+groups = entitlements.get("keychain-access-groups", [])
+if not isinstance(groups, list) or not (app_id in groups or f"{team}.*" in groups):
+    sys.exit("The macOS provisioning profile does not authorize the app's Keychain access group.")
+if notarize == "1" and "ProvisionedDevices" in profile:
+    sys.exit("Notarization requires a distribution profile, not a development profile.")
+pem = subprocess.check_output(["security", "find-certificate", "-a", "-c", identity, "-p"], timeout=15)
+certificates = re.findall(rb"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", pem, re.S)
+profile_hashes = {hashlib.sha256(cert).digest() for cert in profile.get("DeveloperCertificates", [])}
+if not any(hashlib.sha256(base64.b64decode(cert)).digest() in profile_hashes for cert in certificates):
+    sys.exit("The macOS provisioning profile does not include the signing certificate.")
+
+merged = plistlib.loads(Path(base_path).read_bytes())
+merged.update({
+    "com.apple.application-identifier": app_id,
+    "com.apple.developer.team-identifier": team,
+    "keychain-access-groups": [app_id],
+})
+Path(output_path).write_bytes(plistlib.dumps(merged))
+PY
+fi
+
 codesign_args() {
     printf '%s\0' --force --sign "$CODESIGN_IDENTITY"
     if [[ "$CODESIGN_IDENTITY" != "-" ]]; then
@@ -144,21 +204,25 @@ codesign_args() {
 }
 
 sign_executable() {
-    local target="$1"
     local args=()
     while IFS= read -r -d '' arg; do
         args+=("$arg")
     done < <(codesign_args)
-    codesign "${args[@]}" "$target"
+    codesign "${args[@]}" "$@"
 }
 
-sign_app() {
-    local target="$1"
-    local args=()
-    while IFS= read -r -d '' arg; do
-        args+=("$arg")
-    done < <(codesign_args)
-    codesign --deep --entitlements "$ENTITLEMENTS_PLIST" "${args[@]}" "$target"
+sign_helper_app() {
+    sign_executable --deep --entitlements "$ENTITLEMENTS_PLIST" "$1"
+}
+
+sign_sparkle_framework() {
+    local framework="$1" service
+    for service in "$framework/Versions/Current/XPCServices/"*.xpc; do
+        if [[ -d "$service" ]]; then sign_executable "$service"; fi
+    done
+    sign_executable "$framework/Versions/Current/Autoupdate"
+    sign_executable "$framework/Versions/Current/Updater.app"
+    sign_executable "$framework"
 }
 
 first_find_match() {
@@ -378,12 +442,31 @@ for library in "$APP_DIR/Contents/Resources/llama.cpp/"*.dylib; do
     if [[ ! -L "$library" ]]; then sign_executable "$library"; fi
 done
 sign_executable "$APP_DIR/Contents/Resources/llama.cpp/llama-server"
+sign_sparkle_framework "$APP_DIR/Contents/Frameworks/Sparkle.framework"
 HELPER_INFO="$HELPER_APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $HELPER_VERSION" "$HELPER_INFO"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $HELPER_BUILD_VERSION" "$HELPER_INFO"
-sign_app "$HELPER_APP"
+sign_helper_app "$HELPER_APP"
+if [[ -n "$PROVISIONING_PROFILE" ]]; then
+    cp "$PROVISIONING_PROFILE" "$APP_DIR/Contents/embedded.provisionprofile"
+    chmod 644 "$APP_DIR/Contents/embedded.provisionprofile"
+fi
+sign_executable --entitlements "$APP_ENTITLEMENTS" "$APP_DIR"
+codesign --verify --deep --strict "$APP_DIR"
 "$HELPER_VERIFY_SCRIPT" "$HELPER_APP"
-sign_app "$APP_DIR"
+if [[ -n "$PROVISIONING_PROFILE" ]]; then
+    codesign -d --entitlements - --xml "$APP_DIR" > "$TEMP_DIR/signed.entitlements"
+    python3 - "$APP_ENTITLEMENTS" "$TEMP_DIR/signed.entitlements" <<'PY'
+from pathlib import Path
+import plistlib
+import sys
+
+expected, signed = (plistlib.loads(Path(path).read_bytes()) for path in sys.argv[1:])
+for key in ("com.apple.application-identifier", "com.apple.developer.team-identifier", "keychain-access-groups"):
+    if signed.get(key) != expected[key]:
+        sys.exit(f"Signed MindRoom.app has an unexpected {key} entitlement.")
+PY
+fi
 
 echo "Built $APP_DIR"
 

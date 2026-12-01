@@ -187,6 +187,51 @@ func desktopDurationLabel(_ seconds: Int) -> String {
     "\(seconds / 60)m \(seconds % 60)s"
 }
 
+private struct DesktopPairingIdentity: Encodable {
+    struct Session: Encodable {
+        let homeserver: String
+        let userID: String
+        let deviceID: String
+    }
+
+    struct Controller: Encodable {
+        let userID: String
+        let deviceID: String
+        let ed25519: String
+        let allowedRequesterIDs: [String]
+        let allowedAgentNames: [String]
+
+        init(_ status: DesktopControllerConfigStatus) {
+            userID = status.userID
+            deviceID = status.deviceID
+            ed25519 = status.ed25519
+            allowedRequesterIDs = Self.sortedUnique(status.allowedRequesterIDs)
+            allowedAgentNames = Self.sortedUnique(status.allowedAgentNames)
+        }
+
+        // The helper compares exact strings, whereas Swift String equality folds canonically equivalent Unicode.
+        private static func sortedUnique(_ values: [String]) -> [String] {
+            Set(values.map { Array($0.utf8) }).sorted { $0.lexicographicallyPrecedes($1) }
+                .map { String(decoding: $0, as: UTF8.self) }
+        }
+
+        private var sortFields: [[String]] { [[userID, deviceID, ed25519], allowedRequesterIDs, allowedAgentNames] }
+
+        static func < (lhs: Self, rhs: Self) -> Bool {
+            func precedes(_ left: String, _ right: String) -> Bool { left.utf8.lexicographicallyPrecedes(right.utf8) }
+            for (left, right) in zip(lhs.sortFields, rhs.sortFields) {
+                if left.lexicographicallyPrecedes(right, by: precedes) { return true }
+                if right.lexicographicallyPrecedes(left, by: precedes) { return false }
+            }
+            return false
+        }
+    }
+
+    let version = 1
+    let session: Session
+    let controllers: [Controller]
+}
+
 extension DesktopStatus {
     var hasSavedConnection: Bool {
         config.state == "ready" && config.enabled && pairing.sessionState == .ready
@@ -202,15 +247,43 @@ extension DesktopStatus {
 
     var savedAppIDs: [String] { config.allowedAppIDs ?? [] }
 
+    var effectiveControllers: [DesktopControllerConfigStatus]? {
+        if let controllers = config.controllers {
+            guard !controllers.isEmpty, controllers.allSatisfy({
+                !$0.userID.isEmpty && !$0.deviceID.isEmpty && !$0.ed25519.isEmpty
+            }) else { return nil }
+            return controllers
+        }
+        // Older helpers describe just one controller in the top-level status fields.
+        guard let userID = config.controllerUserID, !userID.isEmpty,
+              let deviceID = config.controllerDeviceID, !deviceID.isEmpty,
+              let ed25519 = pairing.controllerFingerprint, !ed25519.isEmpty else { return nil }
+        return [DesktopControllerConfigStatus(
+            controllerKey: nil, userID: userID, deviceID: deviceID, ed25519: ed25519,
+            allowedRequesterIDs: config.allowedRequesterIDs ?? [], allowedAgentNames: config.allowedAgentNames ?? []
+        )]
+    }
+
     /// Names who holds this Mac's connection; the app remembers full control for exactly this pairing.
     var pairingIdentity: String? {
-        guard hasSavedConnection else { return nil }
-        var parties = [
-            pairing.homeserver, pairing.userID, pairing.deviceID, pairing.controllerFingerprint,
-            config.controllerUserID, config.controllerDeviceID,
-        ].map { $0 ?? "" }
-        parties += (config.allowedRequesterIDs ?? []) + [""] + (config.allowedAgentNames ?? [])
-        return parties.joined(separator: "\u{1F}")
+        guard hasSavedConnection, let controllers = effectiveControllers,
+              let homeserver = pairing.homeserver, !homeserver.isEmpty,
+              let userID = pairing.userID, !userID.isEmpty,
+              let deviceID = pairing.deviceID, !deviceID.isEmpty else { return nil }
+        let sorted = controllers.map(DesktopPairingIdentity.Controller.init).sorted(by: <)
+        let payload = DesktopPairingIdentity(
+            session: .init(homeserver: homeserver, userID: userID, deviceID: deviceID),
+            controllers: sorted.enumerated().compactMap { index, controller in
+                index == 0 || sorted[index - 1] < controller ? controller : nil
+            }
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return (try? encoder.encode(payload)).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    func matchesPairingIdentity(_ identity: String) -> Bool {
+        pairingIdentity?.utf8.elementsEqual(identity.utf8) == true
     }
 
     /// Screen and input permissions matter only for saved apps; folders and shell never need them.
@@ -273,12 +346,12 @@ extension DesktopStatus {
 
     private func shellController(for request: DesktopShellRequest?) -> DesktopControllerConfigStatus? {
         guard let request, !request.controllerKey.isEmpty else { return nil }
-        return config.controllers.first { $0.controllerKey == request.controllerKey }
+        return config.controllers?.first { $0.controllerKey == request.controllerKey }
     }
 
     func controllerLabel(for request: DesktopShellRequest) -> String? {
         guard let controller = shellController(for: request) else { return nil }
-        if config.controllers.count == 1,
+        if config.controllers?.count == 1,
            controller.userID == config.controllerUserID,
            controller.deviceID == config.controllerDeviceID { return nil }
         return desktopSafePreview("\(controller.userID) (\(controller.deviceID))", escapingNonASCII: true)
