@@ -22,6 +22,7 @@ from mindroom.desktop.command_parameters import (
     required_str_parameter,
 )
 from mindroom.desktop.input import PASTE_FORMATS, normalize_click_modifiers, normalize_key_chord
+from mindroom.desktop.os_safety import UserInterruptedError
 from mindroom.desktop.protocol import (
     MAX_BATCH_STEP_WAIT_MS,
     DesktopProtocolError,
@@ -163,6 +164,7 @@ async def execute_fallback_control(
     app_id: str,
     state_id: str,
     allow_window_fallback: bool = False,
+    is_interrupted: Callable[[], bool] | None = None,
 ) -> None:
     """Run one pointer, text, paste, scroll, or key-chord input against the observed app state."""
     parameters = command.parameters
@@ -221,6 +223,7 @@ async def execute_fallback_control(
             end_x=required_int_parameter(parameters, "end_x"),
             end_y=required_int_parameter(parameters, "end_y"),
             duration_ms=required_int_parameter({"duration_ms": 500, **parameters}, "duration_ms"),
+            is_interrupted=is_interrupted,
             **fallback_kwargs,
         )
     elif command.action == "type_text":
@@ -231,10 +234,18 @@ async def execute_fallback_control(
             app_id=app_id,
             state_id=state_id,
             text=required_str_parameter(parameters, "text"),
+            is_interrupted=is_interrupted,
             **target_kwargs,  # ty: ignore[invalid-argument-type]
         )
     elif command.action == "paste":
-        await _execute_paste_fallback(provider, parameters, app_id, state_id, fallback_kwargs)
+        await _execute_paste_fallback(
+            provider,
+            parameters,
+            app_id,
+            state_id,
+            fallback_kwargs,
+            is_interrupted=is_interrupted,
+        )
     elif command.action == "scroll":
         await _execute_scroll_fallback(provider, parameters, app_id, state_id, fallback_kwargs)
     elif command.action == "keypress":
@@ -258,6 +269,8 @@ async def _execute_paste_fallback(
     app_id: str,
     state_id: str,
     fallback_kwargs: dict[str, bool],
+    *,
+    is_interrupted: Callable[[], bool] | None = None,
 ) -> None:
     reject_unexpected_parameters(
         parameters,
@@ -274,6 +287,7 @@ async def _execute_paste_fallback(
         state_id=state_id,
         text=required_str_parameter(parameters, "text"),
         fmt=fmt,
+        is_interrupted=is_interrupted,
         **target_kwargs,  # ty: ignore[invalid-argument-type]
     )
 
@@ -322,16 +336,16 @@ async def _execute_scroll_fallback(
     )
 
 
-async def _execute_batch_wait_for(
-    provider: DesktopProvider,
-    *,
+def _raise_if_interrupted(is_interrupted: Callable[[], bool] | None) -> None:
+    if is_interrupted is not None and is_interrupted():
+        raise UserInterruptedError(input_sent=False)
+
+
+def _parse_batch_wait_for_parameters(
     app_id: str,
     step_parameters: dict[str, object],
     pinned_window_id: int | None,
-    sleep: Callable[[float], Awaitable[None]],
-    monotonic_clock: Callable[[], float],
-    deadline_monotonic: float | None,
-) -> None:
+) -> tuple[str | None, str | None, bool, int, int | None]:
     if app_id == PRIMARY_SCREEN_APP_ID:
         msg = "wait_for requires an application with an accessibility tree; primary-screen is not supported."
         raise DesktopProtocolError(msg)
@@ -348,10 +362,27 @@ async def _execute_batch_wait_for(
         raise DesktopProtocolError(msg)
     step_window_id = optional_int_parameter(step_parameters, "window_id")
     effective_window_id = pinned_window_id if step_window_id is None else step_window_id
+    return text, role, absent, resolved_timeout_ms, effective_window_id
 
+
+async def _execute_batch_wait_for(
+    provider: DesktopProvider,
+    *,
+    app_id: str,
+    step_parameters: dict[str, object],
+    pinned_window_id: int | None,
+    sleep: Callable[[float], Awaitable[None]],
+    monotonic_clock: Callable[[], float],
+    deadline_monotonic: float | None,
+    is_interrupted: Callable[[], bool] | None = None,
+) -> None:
+    text, role, absent, resolved_timeout_ms, effective_window_id = _parse_batch_wait_for_parameters(
+        app_id,
+        step_parameters,
+        pinned_window_id,
+    )
     started_at = monotonic_clock()
-    timeout_seconds = resolved_timeout_ms / 1000.0
-    wait_deadline = started_at + timeout_seconds
+    wait_deadline = started_at + resolved_timeout_ms / 1000.0
     if deadline_monotonic is not None:
         wait_deadline = min(wait_deadline, deadline_monotonic)
     backoff = BoundedBackoff(
@@ -361,6 +392,7 @@ async def _execute_batch_wait_for(
     )
     last_state: AccessibilityState | None = None
     while True:
+        _raise_if_interrupted(is_interrupted)
         if last_state is not None and monotonic_clock() >= wait_deadline:
             break
         polled = await asyncio.to_thread(
@@ -371,6 +403,7 @@ async def _execute_batch_wait_for(
             deadline_monotonic=wait_deadline,
             replace_state_id=None if last_state is None else last_state.state_id,
         )
+        _raise_if_interrupted(is_interrupted)
         last_state = polled
         if matches_wait_condition(last_state, text=text, role=role, absent=absent):
             return
@@ -396,12 +429,15 @@ async def execute_batch_step(
     allow_window_fallback: bool = False,
     prior_mutated: bool = False,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    is_interrupted: Callable[[], bool] | None = None,
     monotonic_clock: Callable[[], float] = time.monotonic,
     deadline_monotonic: float | None = None,
     pinned_window_id: int | None = None,
 ) -> None:
     """Run one pre-validated batch step: semantic action, fallback input, wait_for, or bounded wait."""
     if step_action == "wait":
+        if is_interrupted is not None and is_interrupted():
+            raise UserInterruptedError(input_sent=False)
         await sleep(cast("int", step_parameters["ms"]) / 1000)
         return
     if step_action == "wait_for":
@@ -413,6 +449,7 @@ async def execute_batch_step(
             sleep=sleep,
             monotonic_clock=monotonic_clock,
             deadline_monotonic=deadline_monotonic,
+            is_interrupted=is_interrupted,
         )
         return
     assert state_id is not None
@@ -434,6 +471,7 @@ async def execute_batch_step(
         app_id=app_id,
         state_id=state_id,
         allow_window_fallback=effective_window_fallback,
+        is_interrupted=is_interrupted,
     )
 
 

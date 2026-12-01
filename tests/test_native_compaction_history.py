@@ -1288,7 +1288,12 @@ async def test_direct_claude_idle_only_attaches_to_an_unchanged_answer(
             _save_paused_member_without_moving_tail(db, separate)
         elif race == "summary":
             compact_runs(db, separate, ["earlier"], "A different summary.")
-        return await append()
+        appended = await append()
+        if appended:
+            stored = db.load_session(session.session_id)
+            assert stored is not None
+            assert stored.updated_at == updated_at  # The checkpoint write itself only changes the anchor JSON.
+        return appended
 
     if race == "none":
         with capture_logs() as logs:
@@ -1296,7 +1301,8 @@ async def test_direct_claude_idle_only_attaches_to_an_unchanged_answer(
         _assert_native_idle_completion(outcome, logs)
         stored = db.load_session(session.session_id)
         assert stored is not None
-        assert (stored.updated_at, stored.summary, len(stored.runs)) == (updated_at, None, 2)
+        assert stored.summary is None
+        assert len(stored.runs) == 2
         after = [message.to_dict() for run in stored.runs for message in run.messages]
         expected_basis = replay_basis(None, stored.runs)
         assert after[-1]["provider_data"].pop(AFTER_CHECKPOINT_KEY) == {

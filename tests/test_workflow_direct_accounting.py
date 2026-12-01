@@ -412,7 +412,7 @@ async def test_minimal_workflow_agent_accounts_for_its_direct_cli_delegation(
 
     receipts = []
 
-    async def run_shell_command(args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ARG001, ASYNC109
+    async def run_shell_command(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
         owner = shell_cli_owner(turn.bot.orchestrator.agent_cli_registry)
         call_id = uuid4()
         await owner.operation(

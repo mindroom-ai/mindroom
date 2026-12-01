@@ -8,12 +8,14 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
-from typing import TYPE_CHECKING
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
 import mindroom.workflow as workflow_sdk
 from mindroom.script_runs.launch_contract import ENTRY_ENV, RUN_ID_ENV
+from mindroom.workflow_runs.replay import node_digest
 from tests.workflow_helpers import TOKEN, FakeWorkflowGateway, completed, failed, sdk_env
 
 if TYPE_CHECKING:
@@ -126,14 +128,18 @@ def test_plain_script_refuses_inline_discovery_even_with_cli_token(
 @pytest.mark.usefixtures("in_main")
 def test_keys_count_calls_in_the_root_lane(gateway: FakeWorkflowGateway, sdk: ModuleType) -> None:
     """Each call takes the next index of its lane, and a phase labels the calls after it."""
-    sdk.tool("files", "read", path="a.txt")
+    sdk.tool("files", "read", path="a.txt", label="payload")
     sdk.phase("Check")
     sdk.tool("files", "read", path="b.txt")
     assert [(node["key"], node["kind"], node["meta"].get("phase")) for node in gateway.nodes] == [
         ("@0", "tool", None),
         ("@1", "tool", "Check"),
     ]
-    assert gateway.nodes[0]["args"] == {"toolkit": "files", "function": "read", "arguments": {"path": "a.txt"}}
+    assert gateway.nodes[0]["args"] == {
+        "toolkit": "files",
+        "function": "read",
+        "arguments": {"path": "a.txt", "label": "payload"},
+    }
     assert gateway.nodes[0]["meta"] == {"cached": True}
 
 
@@ -158,8 +164,21 @@ def test_shell_reads_the_exit_status_from_the_receipt_and_sends_the_command_unch
     assert gateway.nodes[0]["args"] == {
         "toolkit": "shell",
         "function": "run_shell_command",
-        "arguments": {"args": "pytest -x  # a trailing comment", "timeout": 3600, "tail": 2000},
+        "arguments": {"args": "pytest -x  # a trailing comment", "kill_after": 3600, "tail": 2000},
     }
+
+
+def test_inline_shell_ignores_display_label(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A name is workflow metadata, not an argument the inline shell tool receives."""
+    monkeypatch.delenv(RUN_ID_ENV, raising=False)
+
+    def receive(toolkit: str, function: str, arguments: dict[str, object]) -> dict[str, object]:
+        assert (toolkit, function) == ("shell", "run_shell_command")
+        assert arguments == {"args": "echo ok", "kill_after": 3600, "tail": 2000}
+        return {"exit_code": 0, "output": "ok"}
+
+    monkeypatch.setattr(workflow_sdk, "_inline_backend", lambda: SimpleNamespace(tool=receive))
+    assert workflow_sdk.shell("echo ok", name="Check").ok
 
 
 @pytest.mark.usefixtures("in_main")
@@ -564,6 +583,181 @@ def test_fan_out_inside_a_lane_opens_lanes_below_it(gateway: FakeWorkflowGateway
     lane = f"/0:{_item('a')}"
     assert (keys["first a"], keys["parallel"]) == (f"{lane}@0", f"{lane}@1")
     assert (keys["left a"], keys["right a"]) == (f"{lane}/1:p0@0", f"{lane}/1:p1@0")
+
+
+@pytest.mark.usefixtures("in_main")
+def test_labels_follow_immediate_lanes_in_nested_fan_outs(gateway: FakeWorkflowGateway, sdk: ModuleType) -> None:
+    """Groups and shell get their immediate branch labels, never a label from an outer lane."""
+    gateway.respond = lambda _request: completed({"exit_code": 0, "output": "ok"})
+    batch = {"id": 42}
+    labels_by_part = {"a": " Part ", "b": None, "c": 7.5, "d": " \t "}
+    parts = list(labels_by_part)
+    labeled = []
+
+    def part_label(part: str) -> str | float | None:
+        labeled.append(part)
+        return labels_by_part[part]
+
+    def _collect_parts() -> list[object]:
+        return sdk.foreach(parts, lambda _: sdk.shell("echo ok"), item_label=part_label)
+
+    def both(_batch: object) -> list[object]:
+        sdk.tool("files", "read", path="a.txt")
+        return sdk.parallel([_collect_parts, lambda: sdk.foreach([False], lambda _: sdk.shell("echo other"))])
+
+    sdk.foreach([batch], both, item_label=lambda _: " Batch ")
+
+    assert labeled == parts
+    outer = f"/0:{_item(batch)}"
+    named, unnamed = f"{outer}/1:p0", f"{outer}/1:p1"
+    leaves = [f"{named}/0:{_item(part)}" for part in parts]
+    other = f"{unnamed}/0:{_item(False)}"
+    assert {node["key"]: node["meta"] for node in gateway.nodes_of_kind("group")} == {
+        "@0": {"cached": True, "members": [outer]},
+        f"{outer}@1": {"cached": True, "members": [named, unnamed], "label": "Batch"},
+        f"{named}@0": {"cached": True, "members": leaves, "label": "collect parts"},
+        f"{unnamed}@0": {"cached": True, "members": [other]},
+    }
+    tools = gateway.nodes_of_kind("tool")
+    labels = {node["key"]: cast("dict[str, object]", node["meta"]).get("label") for node in tools}
+    assert labels == {f"{outer}@0": None, f"{other}@0": None} | dict(
+        zip((f"{lane}@0" for lane in leaves), ["Part · shell", None, "7.5 · shell", None], strict=True),
+    )
+
+
+@pytest.mark.usefixtures("in_main")
+def test_foreach_does_not_promote_inputs_to_labels_by_default(gateway: FakeWorkflowGateway, sdk: ModuleType) -> None:
+    """Both ordinary and private-looking inputs stay out of group and shell display metadata."""
+    gateway.respond = lambda _request: completed({"exit_code": 0, "output": "ok"})
+    items = ["Planning", "(202) 555-0147", "604231", "4111 1111 1111 1111", {"title": "Private draft"}]
+
+    def inspect_item(item: object) -> object:
+        sdk.parallel([])
+        sdk.shell("echo ok")
+        return item
+
+    assert sdk.foreach(items, inspect_item) == items
+    assert all("label" not in cast("dict[str, object]", node["meta"]) for node in gateway.nodes)
+
+
+def test_foreach_labels_unnamed_agents_without_changing_their_requests(
+    gateway: FakeWorkflowGateway,
+    run_source: Callable[[str], None],
+) -> None:
+    """Text and structured agents inherit only display labels; explicit names keep their original wire format."""
+    baseline: dict[str, str] = {}
+    for mode in ("default", "labels", "blank"):
+        gateway.args = mode
+        start = len(gateway.nodes)
+        run_source("""\
+from mindroom.workflow import agent, foreach
+
+def main(mode):
+    def review(item):
+        agent("Plain reply")
+        agent("Structured reply", schema={"type": "object"})
+        agent("Final reply", name=f"review-{item}")
+    options = {} if mode == "default" else {"item_label": lambda item: item.title() if mode == "labels" else " "}
+    foreach(["west", "east"], review, **options)
+""")
+        agents = {node["key"]: node for node in gateway.nodes[start:] if node["kind"] == "agent"}
+        for item in ("west", "east"):
+            name = f"review-{item}"
+            requests = (
+                {"prompt": "Plain reply"},
+                {"prompt": "Structured reply", "schema": {"type": "object"}},
+                {"prompt": "Final reply", "name": name},
+            )
+            for index, expected in enumerate(requests):
+                key = f"/0:{_item(item)}@{index}"
+                args = cast("dict[str, object]", agents[key]["args"])
+                assert args == expected
+                meta: dict[str, object] = {"cached": True}
+                if index == 2:
+                    meta["name"] = name
+                elif mode == "labels":
+                    meta["label"] = item.title()
+                assert agents[key]["meta"] == meta
+                digest = node_digest("agent", args)
+                if mode == "default":
+                    baseline[key] = digest
+                assert digest == baseline[key]
+
+
+@pytest.mark.usefixtures("in_main")
+def test_durable_foreach_rejects_noncallable_item_label(gateway: FakeWorkflowGateway, sdk: ModuleType) -> None:
+    """Bad label callbacks fail before a durable group is registered."""
+    with pytest.raises(sdk.WorkflowError, match=r"item_label.*callable"):
+        sdk.foreach(["left"], str.upper, item_label="not callable")
+    assert gateway.nodes == []
+
+
+def test_inline_foreach_does_not_call_item_label(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Inline fan-out has no display labels and does not evaluate their callbacks."""
+    monkeypatch.delenv(RUN_ID_ENV, raising=False)
+
+    def unused(_item: str) -> str:
+        pytest.fail("Inline foreach must not call item_label.")
+
+    assert workflow_sdk.foreach(["left", "right"], str.upper, item_label=unused) == ["LEFT", "RIGHT"]
+
+
+def test_inline_foreach_rejects_noncallable_item_label(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Inline fan-out validates the callback even though it does not invoke it."""
+    monkeypatch.delenv(RUN_ID_ENV, raising=False)
+    with pytest.raises(workflow_sdk.WorkflowError, match=r"item_label.*callable"):
+        workflow_sdk.foreach(["left"], str.upper, item_label="not callable")
+
+
+@pytest.mark.usefixtures("in_main")
+def test_parallel_discards_all_inferred_labels_on_a_collision(gateway: FakeWorkflowGateway, sdk: ModuleType) -> None:
+    """Even a uniquely named sibling stays unnamed when two inferred labels collide."""
+
+    def collect_parts() -> list[object]:
+        return sdk.foreach([], str)
+
+    def _collect_parts() -> list[object]:
+        return sdk.foreach([], str)
+
+    def other() -> list[object]:
+        return sdk.foreach([], str)
+
+    sdk.parallel([collect_parts, _collect_parts, other])
+    assert all("label" not in cast("dict[str, object]", node["meta"]) for node in gateway.nodes)
+
+
+def test_renaming_labels_keeps_the_same_arguments_and_digests(
+    gateway: FakeWorkflowGateway,
+    run_source: Callable[[str], None],
+) -> None:
+    """Changing explicit or item labels on replay cannot change call identities."""
+    gateway.respond = lambda _request: completed({"exit_code": 0, "output": "ok"})
+    for name in ("Initial", "alias@example.test"):
+        gateway.args = name
+        run_source("""\
+from mindroom.workflow import foreach, parallel, shell
+
+def main(name):
+    def calls(_):
+        shell("echo ok", name=name)
+        shell("echo sample")
+    foreach(["Part"], calls, name=name, item_label=lambda _: name)
+    parallel([], name=name)
+""")
+
+    original_nodes, renamed_nodes = gateway.nodes[:4], gateway.nodes[4:]
+    for name, nodes in (("Initial", original_nodes), ("alias@example.test", renamed_nodes)):
+        metadata = [cast("dict[str, object]", node["meta"]) for node in nodes]
+        assert [meta["label"] for meta in metadata] == [name, name, f"{name} · shell", name]
+        assert metadata[1]["name"] == name
+        assert "name" not in metadata[2]
+    for original, renamed in zip(original_nodes, renamed_nodes, strict=True):
+        assert (original["key"], original["kind"]) == (renamed["key"], renamed["kind"])
+        args = cast("dict[str, object]", original["args"])
+        renamed_args = cast("dict[str, object]", renamed["args"])
+        assert args == renamed_args
+        kind = str(original["kind"])
+        assert node_digest(kind, args) == node_digest(kind, renamed_args)
 
 
 @pytest.mark.usefixtures("in_main")

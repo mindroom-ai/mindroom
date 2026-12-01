@@ -113,7 +113,7 @@ def _validate_args(args: object, tail: object, limit: object, cwd: object) -> tu
     if limit is not None and (
         isinstance(limit, bool) or not isinstance(limit, int | float) or not math.isfinite(limit) or limit <= 0
     ):
-        msg = "timeout must be a positive number of seconds; omit it for the default limit."
+        msg = "kill_after must be a positive number of seconds; omit it for the default limit."
         raise ValueError(msg)
     if cwd is not None and (not isinstance(cwd, str) or not cwd or len(cwd) > 4096):
         msg = "cwd must be a non-empty string of at most 4096 characters."
@@ -485,7 +485,7 @@ async def run_desktop_shell_command(
     *,
     args: str | list[str],
     tail: int,
-    timeout: int | None,  # noqa: ASYNC109
+    kill_after: int | None,
     cwd: str | None,
     context: ToolRuntimeContext | None,
     credential_scope: tuple[str, str] | None,
@@ -502,7 +502,7 @@ async def run_desktop_shell_command(
         return _not_started(context_error, has_output_path=has_output_path)
     assert credential_scope is not None
     try:
-        command_str, tail_lines, timeout_limit, cwd_str = _validate_args(args, tail, timeout, cwd)
+        command_str, tail_lines, timeout_limit, cwd_str = _validate_args(args, tail, kill_after, cwd)
         capture: output_capture.ShellOutputCapture | None = None
         if output_request is not None and output_request.path is not None:
             policy = output_request.policy

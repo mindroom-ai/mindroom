@@ -12,7 +12,7 @@ agent's scope, read or write summary rows directly:
   between the runs by ``seq``; replay is the scope's latest summary row and the
   runs it does not cover, and ``session.summary`` is derived from that row on read
 - the database owner's history state under ``MINDROOM_HISTORY_METADATA_KEY``: whether its next run
-  compacts first and which tool outputs replay as placeholders
+  compacts first, which tool outputs replay as placeholders, and any idle compaction waiting to be shown
 
 Nothing else the summary rows already know is stored: the event ids compacted
 history represents are derived from them when seen ids are read. A metadata change
@@ -44,6 +44,7 @@ from mindroom.history.types import (
     replayed_summary_text,
     with_force_compaction,  # noqa: F401 - re-export the metadata helper
     with_force_compaction_flag,
+    with_pending_idle_compaction,
     with_pruned_tool_outputs,
 )
 from mindroom.session_storage import summary_rows
@@ -54,6 +55,7 @@ from mindroom.session_storage.types import ConversationSession
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 
+    from mindroom.history.types import PendingIdleCompaction
     from mindroom.llm.provider import ModelIdentity
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import MessageMetrics, ProviderCall
@@ -272,6 +274,25 @@ def set_force_compaction(
     storage.update_metadata(session, change)
 
 
+def set_pending_idle_compaction(
+    storage: ConversationStore,
+    *,
+    session: ConversationSession,
+    pending: PendingIdleCompaction | None,
+    expected_id: str | None = None,
+) -> None:
+    """Store or clear the pending entry, matching ``expected_id`` when given."""
+
+    def change(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
+        if expected_id is not None:
+            current = history_scope_state_from_metadata(metadata).pending_idle_compaction
+            if current is None or current.id != expected_id:
+                return metadata
+        return with_pending_idle_compaction(metadata, pending)
+
+    storage.update_metadata(session, change)
+
+
 def update_pruned_tool_outputs(
     storage: ConversationStore,
     *,
@@ -299,6 +320,11 @@ def _latest_summary_row(storage: ConversationStore, session: ConversationSession
     if latest is None:
         return None, None
     return latest.id, replayed_summary_text(latest.summary)
+
+
+def latest_summary_row_id(storage: ConversationStore, session: ConversationSession) -> int | None:
+    """Return the current summary row id for the session's owner."""
+    return _latest_summary_row(storage, session)[0]
 
 
 @dataclass(frozen=True)

@@ -17,13 +17,13 @@ from mindroom.history.compaction import (
     scope_usage_recorder,
 )
 from mindroom.history.native_compaction_hook import native_transcript
-from mindroom.history.replay import current_summary_text
-from mindroom.history.storage import persist_native_after_checkpoint, read_chunk_basis
+from mindroom.history.replay import current_summary_text, scope_visible_runs
+from mindroom.history.storage import latest_summary_row_id, persist_native_after_checkpoint, read_chunk_basis
 from mindroom.history.summary_call import CompactionSummaryIncompleteError, request_native_compaction
 from mindroom.history.summary_fork import SummaryFork, compaction_fork_request, pin_warm_dispatch
 from mindroom.history.summary_message import is_scope_summary
 from mindroom.history.tool_pruning import tier1_min_headroom
-from mindroom.history.types import CompactionOutcome, owner_scope
+from mindroom.history.types import CompactionOutcome, NativeCompactionAnchor, owner_scope
 from mindroom.hooks import EVENT_COMPACTION_BEFORE
 from mindroom.llm.errors import ProviderError, WarmCacheUnavailableError
 from mindroom.llm.runs import RunStatus
@@ -45,14 +45,46 @@ if TYPE_CHECKING:
     from mindroom.history.request_size import RequestFrame, RequestSizer
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.summary_call import SummaryUsageRecorder
-    from mindroom.history.types import CompactionLifecycleProgress, ResolvedHistoryExecutionPlan
+    from mindroom.history.types import CompactionLifecycleProgress, PendingIdleCompaction, ResolvedHistoryExecutionPlan
     from mindroom.hooks import TranscriptLine
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.llm.runs import AnyRunRecord
+    from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
 
 logger = get_logger(__name__)
+
+
+def pending_idle_compaction_is_current(
+    storage: ConversationStore,
+    session: ConversationSession,
+    pending: PendingIdleCompaction,
+) -> bool:
+    """Check whether the stored history still ends at this idle compaction's boundary."""
+    if latest_summary_row_id(storage, session) != pending.summary_row_id:
+        return False
+    if pending.checkpoint_message_id is None:
+        return session.summary is not None
+
+    # A hook may have changed the log since the append. Check the store, not the committing snapshot.
+    latest = storage.load_session(session.session_id)
+    if latest is None:
+        return False
+    message = next(
+        (
+            message
+            for run in reversed(scope_visible_runs(latest))
+            for message in reversed(run.messages)
+            if AFTER_CHECKPOINT_KEY in (message.provider_data or {})
+        ),
+        None,
+    )
+    return (
+        message is not None
+        and message.id == pending.checkpoint_message_id
+        and bool(after_checkpoint_items(message, pending.checkpoint_route))
+    )
 
 
 def native_prefix_overhead(model: ModelProvider, request: ModelRequest) -> tuple[int, int]:
@@ -250,6 +282,8 @@ async def compact_native_scope(  # noqa: C901 - keep the provider call and guard
         runs_after=len(runs),
         compacted_run_count=len(runs),
         compacted_at=iso_utc_now(),
+        history_budget_tokens=plan.limit_tokens if plan.limit_tokens is not None and plan.limit_tokens > 0 else None,
+        native_checkpoint_anchor=NativeCompactionAnchor(answer.id, native.route, basis.based_on),
     )
     transcript: tuple[TranscriptLine, ...] = ()
     if compaction_hooks_registered():
@@ -290,14 +324,17 @@ async def compact_native_scope(  # noqa: C901 - keep the provider call and guard
         except ConversationChangedError:
             await run_session_storage_operation(lambda: storage, lambda opened: opened.reload_log(session))
             raise
-        return await report_committed(
-            outcome,
-            scope=scope,
-            transcript=transcript,
-            kind=kind,
-            workspace_root=workspace,
-            hook_run_count=None,
-            complete=complete,
+        # Once the append succeeds, shutdown or foreground activity cannot skip its completion.
+        return await run_coroutine_until_complete(
+            report_committed(
+                outcome,
+                scope=scope,
+                transcript=transcript,
+                kind=kind,
+                workspace_root=workspace,
+                hook_run_count=None,
+                complete=complete,
+            ),
         )
 
     commit = commit_and_report()

@@ -1090,10 +1090,10 @@ class ResponseRunner:
         target: MessageTarget,
         request: ResponseRequest,
         compactions: ReplyCompactions,
-    ) -> CompactionLifecycle | None:
-        """Build the compaction lifecycle for one response: automatic ones on the reply, manual ones as notices."""
+    ) -> ReplyCompactionLifecycle:
+        """Record idle compactions on replies, and report foreground compaction only on non-quiet turns."""
         if request.quiet or request.participation is not None:
-            return None
+            return ReplyCompactionLifecycle(compactions, None)
         event_id, shows_placeholder = existing_event(request)
         reply_to_event_id = event_id if shows_placeholder else request.reply_to_event_id
         return ReplyCompactionLifecycle(

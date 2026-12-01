@@ -2831,7 +2831,7 @@ def test_cancelling_a_running_request_stops_it_without_blaming_the_worker(
         "tool_name": "shell",
         "function_name": "run_shell_command",
         "args": [["bash", "-c", f"echo $$ > {pid_file}; exec sleep 30"]],
-        "kwargs": {"timeout": 60},
+        "kwargs": {"kill_after": 60},
         "request_id": request_id,
     }
 
@@ -3874,7 +3874,7 @@ def test_sandbox_runner_stops_a_shell_command_past_its_timeout_in_subprocess_mod
             "tool_name": "shell",
             "function_name": "run_shell_command",
             "args": [["bash", "-c", "echo started; sleep 300"]],
-            "kwargs": {"timeout": 1},
+            "kwargs": {"kill_after": 1},
         },
     )
 
@@ -5495,7 +5495,8 @@ def test_dedicated_user_agent_worker_shell_uses_private_base_dir(
     )
 
     assert response.status_code == 200
-    data = response.json()
+    # The stream can send progress lines before the final result.
+    data = json.loads(response.text.splitlines()[-1])
     assert data["ok"] is True
     assert json.loads(_shell_command_output(data["result"])) == {
         "cwd": str(private_workspace),
@@ -8696,7 +8697,7 @@ def test_shell_direct_supervised_dispatch_handles_scope_cancel_and_concurrent_en
             running = pool.submit(
                 post_shell,
                 f"echo $$ > {pid_file}; exec sleep 30",
-                kwargs={"timeout": 60},
+                kwargs={"kill_after": 60},
                 request_id=request_id,
             )
             deadline = time.monotonic() + 20

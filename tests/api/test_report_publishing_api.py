@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import pytest
+
 from mindroom.api import main
 from mindroom.report_publishing.store import PublishableReport, ReportPublishingStore
 from tests.api.conftest import use_trusted_upstream_runtime
@@ -64,7 +66,7 @@ def test_public_static_site_serves_index_and_assets_without_dashboard_auth(test_
     use_trusted_upstream_runtime(test_client.app)
     slug, _storage_root = _publish_static_site(test_client)
 
-    index_response = test_client.get(f"/reports/public/{slug}/")
+    index_response = test_client.get(f"/reports/public/{slug}/?tab=overview")
     script_response = test_client.get(f"/reports/public/{slug}/app.js")
     image_response = test_client.get(f"/reports/public/{slug}/image.png")
 
@@ -90,6 +92,32 @@ def test_public_static_site_redirects_root_without_trailing_slash(test_client: T
 
     assert response.status_code == 301
     assert response.headers["location"] == f"{slug}/"
+
+
+@pytest.mark.parametrize("suffix", ["", "/", "/app.js"])
+@pytest.mark.parametrize(
+    "query",
+    [
+        "loginToken=sample-token",
+        "logintoken=sample-token",
+        "access_token=sample-token",
+        "tab=overview&%4CoginToken",
+    ],
+)
+def test_public_static_site_rejects_credential_query(test_client: TestClient, suffix: str, query: str) -> None:
+    """A credential query cannot reach report content or cause a trailing-slash redirect."""
+    use_trusted_upstream_runtime(test_client.app)
+    slug, _ = _publish_static_site(test_client)
+
+    response = test_client.get(f"/reports/public/{slug}{suffix}?{query}", follow_redirects=False)
+
+    assert response.status_code == 400
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["referrer-policy"] == "no-referrer"
+    assert response.headers["x-robots-tag"] == "noindex, nofollow"
+    assert "location" not in response.headers
+    assert "text/html" not in response.headers["content-type"]
+    assert "sample-token" not in response.text
 
 
 def test_public_static_site_rejects_missing_and_traversal_assets(test_client: TestClient) -> None:
