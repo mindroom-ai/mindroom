@@ -5,7 +5,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from mindroom import reply_lifecycle as rl
+from mindroom.authorization import filter_responders_by_sender_permissions
 from mindroom.constants import (
+    ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY,
     MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY,
     ORIGINAL_SENDER_KEY,
     SILENT_SCHEDULE_NO_REPLY_TOKEN,
@@ -14,6 +16,7 @@ from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.history.interrupted_replay import render_stopped_attempt
 from mindroom.hooks import EnrichmentItem, render_enrichment_block
+from mindroom.managed_room_notice import join_names, responder_display_names
 from mindroom.matrix.client_visible_messages import replace_visible_message
 from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.thread_forks import fork_parent_scopes, fork_reference
@@ -24,11 +27,13 @@ from mindroom.user_turn_time import prefix_user_turn_time
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.bot_runtime_view import BotRuntimeView
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.hooks import MessageEnvelope
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+    from mindroom.matrix.identity import MatrixID
     from mindroom.message_target import MessageTarget
     from mindroom.streaming import UnfinishedStreamedReply
     from mindroom.tool_system.events import ToolTraceEntry
@@ -79,6 +84,38 @@ def _cached_room_display_name(runtime: BotRuntimeView, room_id: str) -> str | No
     if room is None or not room.display_name:
         return None
     return room.display_name
+
+
+def absent_mentioned_entities_item(
+    unjoined_mentioned_agents: Sequence[MatrixID],
+    *,
+    envelope: MessageEnvelope,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    membership_index: AgentReplyMembershipIndex,
+) -> EnrichmentItem | None:
+    """Tell the model about absent mentions the human requester may address outside this room."""
+    if not unjoined_mentioned_agents or not envelope.origin.may_answer_interactive_prompt:
+        return None
+    visible = filter_responders_by_sender_permissions(
+        unjoined_mentioned_agents,
+        envelope.requester_id,
+        config,
+        runtime_paths,
+        membership_index,
+        room_id=None,
+    )
+    if not visible:
+        return None
+    names = responder_display_names(list(dict.fromkeys(visible)), config, runtime_paths)
+    absence = "was mentioned but is" if len(names) == 1 else "were mentioned but are"
+    return EnrichmentItem(
+        key=ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY,
+        text=f"{join_names(names, 'and')} {absence} not in this room and cannot see this message.",
+        cache_policy="volatile",
+        persist=False,
+        minimal_required=True,
+    )
 
 
 def matrix_message_target_item(

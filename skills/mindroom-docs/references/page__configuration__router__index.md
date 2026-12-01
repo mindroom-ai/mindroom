@@ -1,6 +1,6 @@
 # Routing
 
-Routing picks which agent or team answers a message that mentions no one.
+Routing picks which agent or team answers a message when no joined participant or explicit team request already determines who should answer.
 No account needs inviting for it: agents work in any room they are in, and the agent a person talks to posts its own approval cards, voice transcripts and command replies.
 Configure routing under `router:` to choose its model, whose messages are routed, and an optional [judgment backend](https://docs.mindroom.chat/configuration/judgments/#judgment-backends) for responder selection.
 
@@ -36,7 +36,7 @@ The MindRoom account stays in the rooms it already joined.
 
 ## How Routing Works
 
-When a message mentions no agent or team, MindRoom first finds the responders the sender may address in that room.
+When a message is not addressed to a joined participant and does not explicitly request an [ad hoc team](https://docs.mindroom.chat/configuration/teams/#ad-hoc-teams), MindRoom finds the responders the sender may address in that room.
 
 - In configured rooms, candidates are the agents and teams that list the room in `rooms`.
 - In any other room, candidates are the MindRoom agents and teams currently joined to the room.
@@ -60,7 +60,7 @@ A short follow-up usually stays with the last responder; a joint reply is reserv
 If judgment fails or abstains, the most recent eligible responder (including a team) answers, or the last candidate in participation order when there is no prior responder.
 Tag an agent to choose it directly, or tag multiple agents to explicitly form a team.
 If no candidate fits the message, nobody answers; mention an agent or team to get an answer.
-Mentioning an agent or team with `@name` always bypasses routing, but the entity still answers only if it is in the room, listed for that room in its `rooms` when the room is configured, and allowed by its `access`.
+Mentioning a joined agent or team with `@name` bypasses routing, but the entity still answers only if it is listed for that room in its `rooms` when the room is configured and allowed by its `access`.
 An entity invited into a configured room that does not list it posts a note when it joins, and repeats that note instead of answering when it alone is mentioned there: the room's agents are managed in the MindRoom configuration, so talk to the entity in a new room it is invited to.
 A request that mentions several entities gets the same explanation when every entity it cannot use is such an invited, unlisted entity.
 The note speaks only to people the entity's `access` admits and names the room's agents they can ask instead.

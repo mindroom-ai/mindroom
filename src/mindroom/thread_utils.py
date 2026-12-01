@@ -67,6 +67,22 @@ class AgentResponseDecision:
     sender_visible_thread_agents: tuple[MatrixID, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class RoomMentionAnalysis:
+    """Separate mentions that target this room from configured entities proven absent."""
+
+    mentioned_agents: list[MatrixID]
+    unjoined_mentioned_agents: list[MatrixID]
+    raw_mentioned_agents: list[MatrixID]
+    am_i_mentioned: bool
+    has_non_agent_mentions: bool
+
+    @classmethod
+    def empty(cls) -> RoomMentionAnalysis:
+        """Return the facts for a message whose mentions are skipped."""
+        return cls([], [], [], False, False)
+
+
 def should_skip_mentions(content: dict[str, Any] | None) -> bool:
     """Return whether mentions in this message content should be ignored."""
     if not isinstance(content, dict):
@@ -138,30 +154,36 @@ def _listed_or_found_user_ids(
     return []
 
 
-def check_agent_mentioned(
+def _split_room_mentioned_agents(
+    raw_mentioned_agents: Sequence[MatrixID],
+    room: nio.MatrixRoom,
+) -> tuple[list[MatrixID], list[MatrixID]]:
+    """Partition mentions in message order, treating unknown membership as joined."""
+    if not raw_mentioned_agents or not room_membership_is_complete(room):
+        return list(raw_mentioned_agents), []
+    joined = authorization.cached_joined_member_ids(room)
+    live: list[MatrixID] = []
+    unjoined: list[MatrixID] = []
+    for agent in raw_mentioned_agents:
+        (live if agent.full_id in joined else unjoined).append(agent)
+    return live, unjoined
+
+
+def analyze_message_mentions(
     event_source: dict,
     agent_id: MatrixID | None,
     config: Config,
     runtime_paths: RuntimePaths,
     *,
     room: nio.MatrixRoom,
-) -> tuple[list[MatrixID], bool, bool]:
-    """Check if an agent is mentioned in a message.
-
-    Returns (mentioned_agents, am_i_mentioned, has_non_agent_mentions).
-    ``has_non_agent_mentions`` is True when the message explicitly tags a
-    joined participant who is *not* a configured agent and not in
-    ``config.bot_accounts``. While the member cache is unsynced (the
-    authoritative refresh failed) every such mention counts, so a lost
-    membership fetch degrades to silence rather than an interjection.
-    The owner account answers nobody, so a tag of it counts wherever it is.
-    """
+) -> RoomMentionAnalysis:
+    """Resolve managed and human room mentions, failing closed on incomplete membership."""
     raw_content = event_source.get("content", {})
     content = visible_content_from_content(raw_content) if isinstance(raw_content, dict) else {}
     all_mentioned_ids = _extract_mentioned_user_ids(content, config, runtime_paths)
     registry = entity_identity_registry(config, runtime_paths)
-    mentioned_agents = _agents_from_user_ids(all_mentioned_ids, registry)
-    am_i_mentioned = agent_id in mentioned_agents
+    raw = _agents_from_user_ids(all_mentioned_ids, registry)
+    live, unjoined = _split_room_mentioned_agents(raw, room)
     non_agent_mentions = [
         uid
         for uid in all_mentioned_ids
@@ -175,7 +197,20 @@ def check_agent_mentioned(
         )
     )
 
-    return mentioned_agents, am_i_mentioned, has_non_agent_mentions
+    return RoomMentionAnalysis(live, unjoined, raw, agent_id in raw, has_non_agent_mentions)
+
+
+def check_agent_mentioned(
+    event_source: dict,
+    agent_id: MatrixID | None,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    room: nio.MatrixRoom,
+) -> tuple[list[MatrixID], bool, bool]:
+    """Return live managed mentions, explicit self-targeting, and whether a non-agent was mentioned."""
+    analysis = analyze_message_mentions(event_source, agent_id, config, runtime_paths, room=room)
+    return analysis.mentioned_agents, analysis.am_i_mentioned, analysis.has_non_agent_mentions
 
 
 def mentions_owner_alone(content: Mapping[str, Any], config: Config, runtime_paths: RuntimePaths) -> bool:
@@ -504,8 +539,8 @@ def decide_agent_response(
     if am_i_mentioned:
         return AgentResponseDecision(True)
 
-    # Never respond if another managed entity or joined unmanaged participant is explicitly mentioned.
-    if mentioned_agents or has_non_agent_mentions:
+    # Never respond if another joined entity or participant is explicitly mentioned.
+    if _split_room_mentioned_agents(mentioned_agents or (), room)[0] or has_non_agent_mentions:
         return AgentResponseDecision(False, "other_explicit_mention")
 
     # Non-thread messages: auto-respond if we're the only visible responder in the room.

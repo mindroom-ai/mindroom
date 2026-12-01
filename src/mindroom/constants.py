@@ -1143,6 +1143,8 @@ ROUTE_EVENT_TYPE = "io.mindroom.route"
 ROUTE_HAS_MEDIA_KEY = "io.mindroom.route_has_media"
 # Journal-only field outside the normalized message content: which bot may execute a team route.
 ROUTE_TEAM_OWNER_KEY = "io.mindroom.route_team_owner"
+# Journal-only field: visible mentions of entities outside the room the steward routed from.
+ROUTE_ABSENT_MENTIONS_KEY = "io.mindroom.route_absent_mentions"
 # In a route's content: whether its `body`, the steward's prompt for the turn, holds the steward's own message tags.
 ROUTE_PROMPT_STRUCTURED_KEY = "io.mindroom.route_prompt_structured"
 # In a route handed to its responder: the long-text file of a route whose prompt is too long for one event.
@@ -1204,6 +1206,7 @@ RECEIVED_DELEGATIONS_KEY = "mindroom_received_delegations"
 DIRECT_CHILD_RUNS_KEY = "mindroom_direct_child_runs"
 # The id a turn's carried cost is kept under when it was stored as one sum, without the ids above.
 LEGACY_COST_ID = "legacy"
+ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY = "absent_mentioned_entities"
 MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY = "matrix_message_target"
 MATRIX_RESPONSE_EVENT_ID_METADATA_KEY = "matrix_response_event_id"
 # The recovered runs a turn's replay continued, which its answer's message is linked to as well.

@@ -30,16 +30,20 @@ from mindroom.agent_loop.model_loop import NO_HOOKS
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import RunContext
 from mindroom.agent_modes import resolve_agent_mode, set_agent_mode
-from mindroom.config.agent import AgentConfig
+from mindroom.config.agent import AgentConfig, RoomConfig
+from mindroom.config.generated_agents import GeneratedAgentInfo
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig
 from mindroom.constants import primary_records_dir, resolve_runtime_paths
+from mindroom.dispatch_source import HOOK_SOURCE_KIND
+from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import MinimalModeUnavailableError, describe_reply_error
 from mindroom.hooks import EnrichmentItem
 from mindroom.hooks.enrichment import is_transient_context
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import Message, system_text
 from mindroom.memory.functions import MemoryPromptParts
+from mindroom.reply_turn.enrichment import absent_mentioned_entities_item
 from mindroom.run_storage import RunStorage
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -50,7 +54,8 @@ from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_access import ToolKey
-from tests.conftest import install_model_providers, prepare_agent_and_prompt_for_test
+from tests.access_schema_support import membership_index, with_responder_access
+from tests.conftest import install_model_providers, prepare_agent_and_prompt_for_test, request_envelope
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
     ScriptedProvider,
@@ -605,6 +610,7 @@ async def test_unreachable_cli_offers_standard_mode_without_downgrading(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
 async def test_prepared_minimal_prompt_moves_optional_enrichment_to_context(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -612,6 +618,45 @@ async def test_prepared_minimal_prompt_moves_optional_enrichment_to_context(
     """Minimal turns skip eager memory recall while keeping optional enrichment in CLI context."""
     runtime = _runtime_context(tmp_path)
     runtime.config.agents["helper"] = AgentConfig(display_name="Helper", tools=["shell"], memory_backend="file")
+
+    config = runtime.config
+    requester, other = "@alice:localhost", "@bob:localhost"
+    config.rooms["grant"] = RoomConfig()
+    for name in ("calendar", "research", "current", "personal"):
+        config.agents[name] = AgentConfig(display_name=name.title())
+    config.record_generated_agents(
+        {"personal": GeneratedAgentInfo(created=False, allowed_tools=())},
+        added_agents_section=False,
+    )
+    with_responder_access(config, "personal", users=[other])
+    with_responder_access(config, "current", current_room_members=True)
+    with_responder_access(config, "calendar", users=[requester])
+    with_responder_access(config, "research", members_of_rooms=["grant"])
+    persist_entity_accounts(config, runtime.runtime_paths)
+    index = await membership_index(config, {"grant": {requester}})
+    assert index.is_current_room_member(requester, "!grant:example.com", config, runtime.runtime_paths)
+    registry = entity_identity_registry(config, runtime.runtime_paths)
+    mentions = [registry.current_id(name) for name in ("current", "calendar", "research", "personal", "calendar")]
+
+    def absent_note(envelope):
+        return absent_mentioned_entities_item(
+            mentions,
+            envelope=envelope,
+            config=config,
+            runtime_paths=runtime.runtime_paths,
+            membership_index=index,
+        )
+
+    envelope = request_envelope(room_id="!grant:example.com", user_id=requester)
+    note = absent_note(envelope)
+    assert note is not None
+    assert note.text == "Calendar and Research were mentioned but are not in this room and cannot see this message."
+    assert not note.persist
+    assert note.cache_policy == "volatile"
+    assert absent_note(request_envelope(user_id=requester, source_kind=HOOK_SOURCE_KIND)) is None
+    personal_note = absent_note(request_envelope(user_id=other))
+    assert personal_note is not None
+    assert personal_note.text == "Personal was mentioned but is not in this room and cannot see this message."
 
     async def fail_memory_recall(*_args: object, **_kwargs: object) -> MemoryPromptParts:
         msg = "minimal mode must not recall memory automatically"
@@ -623,7 +668,7 @@ async def test_prepared_minimal_prompt_moves_optional_enrichment_to_context(
         agent_mode="minimal",
         transient_enrichment_items=(
             EnrichmentItem(key="plugin", text="optional plugin " * 100),
-            EnrichmentItem(key="required", text="required current target", minimal_required=True),
+            note,
         ),
         system_enrichment_items=(EnrichmentItem(key="system_plugin", text="optional system " * 100),),
     )
@@ -635,9 +680,7 @@ async def test_prepared_minimal_prompt_moves_optional_enrichment_to_context(
         execution_identity=runtime.execution_identity,
     )
     assert "actual current user request" in prepared.prompt_text
-    turn_context = next(
-        message for message in prepared.turn.in_request_order() if "required current target" in str(message.content)
-    )
+    turn_context = next(message for message in prepared.turn.in_request_order() if note.text in str(message.content))
     assert is_transient_context(turn_context.get_content_string())
     assert "optional plugin" not in prepared.prompt_text
     assert prepared.spec.system_messages

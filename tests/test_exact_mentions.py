@@ -34,7 +34,6 @@ from tests.bot_helpers import make_test_agent_bot
 from tests.conftest import (
     TEST_PASSWORD,
     bind_runtime_paths,
-    create_mock_room,
     delivered_matrix_side_effect,
     make_conversation_reader_mock,
     make_matrix_client_mock,
@@ -130,7 +129,7 @@ def _mentioned(config: Config, content: dict[str, Any]) -> list[str]:
         None,
         config,
         runtime_paths_for(config),
-        room=create_mock_room(config=config),
+        room=_room_with(ALPHA, BETA),
     )
     return [agent.full_id for agent in mentioned_agents]
 

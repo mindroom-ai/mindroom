@@ -17,7 +17,7 @@ import pytest
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.config.access import ResponderAccessConfig
-from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
+from mindroom.config.agent import AgentConfig, AgentPrivateConfig, RoomConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.models import RouterConfig
 from mindroom.config.participation import ParticipationConfig
@@ -34,10 +34,15 @@ from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.message_target import MessageTarget
 from mindroom.teams.formation import TeamIntent, TeamMemberStatus, TeamOutcome
 from mindroom.teams.spec import TeamMode
-from mindroom.thread_utils import get_agents_in_thread, get_last_thread_responder, history_mentioned_user_ids
+from mindroom.thread_utils import (
+    analyze_message_mentions,
+    get_agents_in_thread,
+    get_last_thread_responder,
+    history_mentioned_user_ids,
+)
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch, TurnPolicy
-from tests.access_schema_support import refresh_memberships, with_responder_access
+from tests.access_schema_support import membership_index, refresh_memberships, with_responder_access
 from tests.authorization_helpers import (
     make_test_turn_policy_deps,
 )
@@ -49,11 +54,13 @@ from tests.conftest import (
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fakes import ready_runtime
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.config.agent import RoomReplyMode
     from mindroom.event_journal import EventJournalStore
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.identity import MatrixID
@@ -576,8 +583,11 @@ async def test_dm_room_with_multiple_agents_forms_auto_team(config: Config) -> N
     policy = _policy_for(config, "general")
     room = _room_with_members(_SENDER, _entity_id(config, "general").full_id, _entity_id(config, "research").full_id)
 
+    config.agents["absent"] = AgentConfig(display_name="Absent")
+    persist_entity_accounts(config, runtime_paths_for(config))
+    context = replace(_context(), unjoined_mentioned_agents=[_entity_id(config, "absent")])
     with patch("mindroom.turn_policy.is_dm_room", new=AsyncMock(return_value=True)) as is_dm_room:
-        plan = await _plan(policy, room, _dispatch(_context(), agent_name="general"))
+        plan = await _plan(policy, room, _dispatch(context, agent_name="general"))
 
     is_dm_room.assert_awaited_once_with(policy.deps.runtime.client, _ROOM_ID)
     assert plan.kind == "respond"
@@ -1282,3 +1292,130 @@ async def test_owner_leaves_a_thread_to_the_responders_it_names(config: Config, 
         _dispatch(_context(thread_id="$thread:localhost", thread_history=history), agent_name=ROUTER_AGENT_NAME),
     )
     assert (plan.kind == "ignore") is owned
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reply_mode", "thread_id", "entity", "expected"),
+    [
+        ("auto", None, "research", "respond"),
+        ("auto", "$active", "research", "respond"),
+        ("mentions", None, "research", "ignore"),
+        ("mentions", "$active", "research", "respond"),
+        ("auto", None, "panel", "respond"),
+    ],
+)
+async def test_an_absent_mention_follows_the_rooms_ordinary_reply_rules(
+    config: Config,
+    reply_mode: RoomReplyMode,
+    thread_id: str | None,
+    entity: str,
+    expected: str,
+) -> None:
+    """An absent agent or configured team neither blocks the only responder nor opens a mentions-only room."""
+    config.rooms[_ROOM_ID] = RoomConfig(reply_mode=reply_mode)
+    config.teams["panel"] = TeamConfig(display_name="Panel", role="Review", agents=["research"])
+    persist_entity_accounts(config, runtime_paths_for(config))
+    policy = _policy_for(config, "general")
+    room = _room_with_members(_SENDER, policy.deps.matrix_id.full_id)
+    room.members_synced = True
+    event = _text_event(f"What about @{entity}?")
+    analysis = analyze_message_mentions(
+        event.source,
+        policy.deps.matrix_id,
+        config,
+        runtime_paths_for(config),
+        room=room,
+    )
+    assert analysis.unjoined_mentioned_agents == [_entity_id(config, entity)]
+    context = replace(
+        _context(thread_id=thread_id),
+        mentioned_agents=analysis.mentioned_agents,
+        unjoined_mentioned_agents=analysis.unjoined_mentioned_agents,
+        raw_mentioned_agents=analysis.raw_mentioned_agents,
+    )
+    dispatch = _dispatch(context, agent_name="general")
+
+    assert policy.not_for_this_agent(room, event.source, dispatch.target, dispatch.envelope) == (expected == "ignore")
+    plan = await policy.plan_turn(room, dispatch, has_active_response_for_target=lambda _target: thread_id is not None)
+    assert plan.kind == expected
+    if plan.kind == "respond":
+        assert plan.response_action is not None
+        assert plan.response_action.kind == "individual"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("case", ["timeline", "managed", "degraded-thread", "adaptive-thread", "hidden", "unknown"])
+async def test_off_room_team_requests_reject_once_without_disclosing_hidden_agents(config: Config, case: str) -> None:
+    """Two distinct visible tags remain strict; tagging a hidden agent behaves like an unrecognized ID."""
+    config.rooms["grant"] = RoomConfig()
+    for name in ("backup", "dev", "hidden"):
+        config.agents[name] = AgentConfig(display_name=name)
+    for name in ("general", "backup", "dev", "research", ROUTER_AGENT_NAME):
+        with_responder_access(config, name, users=[_SENDER])
+    with_responder_access(config, "hidden", current_room_members=True)
+    persist_entity_accounts(config, runtime_paths_for(config))
+    index = await membership_index(config, {"grant": {_SENDER}})
+    room = _room_with_members(
+        _SENDER,
+        *(_entity_id(config, name).full_id for name in ("general", "backup")),
+        room_id="!grant:example.com",
+    )
+    room.members_synced = True
+    if case == "managed":
+        for name in ("general", "backup", "dev", "research"):
+            config.agents[name].rooms = [room.room_id]
+    assert index.is_current_room_member(_SENDER, room.room_id, config, runtime_paths_for(config))
+    rejects = case not in {"hidden", "unknown"}
+    mention_names = ["research", "dev", "hidden"] if rejects else ["research", case, "research"]
+    event = _text_event("Compare the results")
+    event.source["content"]["m.mentions"] = {
+        "user_ids": [
+            _entity_id(config, name).full_id if name != "unknown" else "@unknown:localhost" for name in mention_names
+        ],
+    }
+    threaded = case.endswith("-thread")
+    if case == "adaptive-thread":
+        config.agents["backup"].participation = ParticipationConfig()
+    history = [
+        make_visible_message(sender="@other:localhost", body="An earlier question", room_id=room.room_id),
+        make_visible_message(sender=_entity_id(config, "backup").full_id, body="Earlier answer", room_id=room.room_id),
+    ]
+
+    for name in ("backup", "general", ROUTER_AGENT_NAME):
+        policy = _policy_for(config, name)
+        policy = replace(policy, deps=replace(policy.deps, agent_reply_memberships=index))
+        analysis = analyze_message_mentions(
+            event.source,
+            policy.deps.matrix_id,
+            config,
+            runtime_paths_for(config),
+            room=room,
+        )
+        context = replace(
+            _context(
+                thread_id="$thread" if threaded else None,
+                thread_history=history if threaded else None,
+                full_history=case != "degraded-thread",
+            ),
+            mentioned_agents=analysis.mentioned_agents,
+            raw_mentioned_agents=analysis.raw_mentioned_agents,
+        )
+        dispatch = _dispatch(context, agent_name=name, room_id=room.room_id)
+        if name != ROUTER_AGENT_NAME:
+            assert policy.not_for_this_agent(room, event.source, dispatch.target, dispatch.envelope) == (
+                rejects and name != "backup"
+            )
+        plan = await policy.plan_turn(room, dispatch, has_active_response_for_target=lambda _target: threaded)
+        if rejects and name == "backup":
+            assert plan.kind == "respond"
+            action = plan.response_action
+            assert action is not None
+            assert action.kind == "reject"
+            assert action.form_team is not None
+            assert action.form_team.requested_members == [_entity_id(config, tag) for tag in ("research", "dev")]
+            assert action.rejection_message is not None
+            assert "hidden" not in action.rejection_message
+        else:
+            assert plan.kind == ("route" if not rejects and name == ROUTER_AGENT_NAME else "ignore")

@@ -108,6 +108,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Iterator, Sequence
     from pathlib import Path
 
+    from mindroom.matrix.identity import MatrixID
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation, _Conversation
 
@@ -951,6 +952,7 @@ class TestAgentBot(AgentBotTestBase):
             *,
             requester_user_id: str,
             extra_content: dict[str, Any] | None = None,
+            unjoined_mentioned_agents: Sequence[MatrixID] = (),
             media_events: list[object] | None = None,
             handled_turn: TurnRecord | None = None,
             prompt_is_structured: bool = False,  # noqa: ARG001
@@ -960,6 +962,7 @@ class TestAgentBot(AgentBotTestBase):
             assert mid_turn_mode is MidTurnMode.AUTO
             assert requester_user_id == "@user:localhost"
             assert extra_content is None
+            assert not unjoined_mentioned_agents
             assert media_events is None
             assert handled_turn is not None
             assert handled_turn.source_event_prompts == {"$voice": "voice prompt", "$text": "hello"}
@@ -1077,9 +1080,9 @@ class TestAgentBot(AgentBotTestBase):
         config = self._config_for_storage(tmp_path)
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
         _wrap_extracted_collaborators(bot)
-        room = MagicMock(spec=nio.MatrixRoom)
-        room.room_id = "!room:localhost"
-        room.canonical_alias = None
+        room = nio.MatrixRoom("!room:localhost", bot.matrix_id.full_id)
+        room.add_member(bot.matrix_id.full_id, None, None)
+        room.members_synced = True
         event = nio.RoomMessageText.from_dict(
             {
                 "event_id": "$relay",
@@ -1691,8 +1694,8 @@ class TestAgentBot(AgentBotTestBase):
         config = self._config_for_storage(tmp_path)
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
         bot.client = _make_matrix_client_mock()
-        room = MagicMock(spec=nio.MatrixRoom)
-        room.room_id = "!room:localhost"
+        room = nio.MatrixRoom("!room:localhost", bot.matrix_id.full_id)
+        room.add_member(bot.matrix_id.full_id, None, None)
         room.members_synced = True
         event = nio.RoomMessageText.from_dict(
             {

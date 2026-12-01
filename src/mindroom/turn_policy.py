@@ -10,6 +10,7 @@ from mindroom.authorization import (
     ReplyMembershipPendingError,
     classify_responder_candidates_from_cached_room,
     configured_responder_entities_for_room,
+    filter_responders_by_sender_permissions,
     get_available_responders_in_room,
     is_sender_allowed_for_agent_reply_in_room,
     is_sender_allowed_for_responder,
@@ -23,7 +24,7 @@ from mindroom.dispatch_source import ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND, Schedu
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.managed_room_notice import managed_room_notice, responder_display_names
-from mindroom.matrix.room_membership import cached_joined_member_ids
+from mindroom.matrix.room_membership import cached_joined_member_ids, room_membership_is_complete
 from mindroom.matrix.rooms import is_dm_room
 from mindroom.mid_turn import MidTurnMode
 from mindroom.responder_availability import filter_materializable_responders
@@ -42,7 +43,7 @@ from mindroom.teams.formation import (
 from mindroom.teams.spec import TeamMode
 from mindroom.thread_utils import (
     AgentResponseDecision,
-    check_agent_mentioned,
+    analyze_message_mentions,
     decide_agent_response,
     get_agents_in_thread,
     has_multiple_non_agent_users_in_thread,
@@ -189,6 +190,7 @@ class TurnPolicy:
             and not context.mentioned_agents
             and not context.am_i_mentioned
             and not context.has_non_agent_mentions
+            and not self._context_team_mentions(context, requester_user_id)[1]
             and has_multiple_non_agent_users_in_thread(
                 context.planning_thread_history,
                 self.deps.runtime.config,
@@ -209,14 +211,29 @@ class TurnPolicy:
             room_id=room_id,
         )
 
-    def _classify_candidates(self, room: nio.MatrixRoom, requester_id: str) -> ResponderCandidatePermissions:
+    def _classify_candidates(
+        self,
+        room: nio.MatrixRoom,
+        requester_id: str,
+        *,
+        joined_only: bool = False,
+    ) -> ResponderCandidatePermissions:
         """Classify the room's responder candidates for one requester from its cached membership."""
-        return classify_responder_candidates_from_cached_room(
+        candidates = classify_responder_candidates_from_cached_room(
             room,
             requester_id,
             self.deps.runtime.config,
             self.deps.runtime_paths,
             self.deps.agent_reply_memberships,
+        )
+        if not joined_only or not room_membership_is_complete(room):
+            return candidates
+        # A managed room can list an agent that hasn't joined; it cannot join or surface an explicit team here.
+        joined = cached_joined_member_ids(room)
+        return replace(
+            candidates,
+            allowed=[agent for agent in candidates.allowed if agent.full_id in joined],
+            pending=[agent for agent in candidates.pending if agent.full_id in joined],
         )
 
     def adaptive_participation(
@@ -470,6 +487,45 @@ class TurnPolicy:
             return None
         return configured_team_action
 
+    def _explicit_team_mentions(
+        self,
+        *,
+        mentioned_agents: Sequence[MatrixID],
+        raw_mentioned_agents: Sequence[MatrixID],
+        requester_user_id: str,
+    ) -> tuple[list[MatrixID], bool]:
+        """Retain off-room mentions only for an explicit request with at least two visible agents."""
+        live_mentions = list(mentioned_agents)
+        if max(len(mentioned_agents), len(raw_mentioned_agents)) < 2:
+            return live_mentions, False
+        config, paths = self.deps.runtime.config, self.deps.runtime_paths
+        live = set(live_mentions)
+        unjoined = [agent for agent in raw_mentioned_agents if agent not in live]
+        ordered_visible = live_mentions
+        if unjoined:
+            visible = live.union(
+                filter_responders_by_sender_permissions(
+                    unjoined,
+                    requester_user_id,
+                    config,
+                    paths,
+                    self.deps.agent_reply_memberships,
+                    room_id=None,
+                ),
+            )
+            ordered_visible = [agent for agent in raw_mentioned_agents if agent in visible]
+        registry = entity_identity_registry(config, paths)
+        distinct_ids = {agent.full_id for agent in ordered_visible}
+        count = sum(registry.current_entity_name_for_user_id(user_id) in config.agents for user_id in distinct_ids)
+        return (ordered_visible, True) if count >= 2 else (live_mentions, False)
+
+    def _context_team_mentions(self, context: MessageContext, requester_id: str) -> tuple[list[MatrixID], bool]:
+        return self._explicit_team_mentions(
+            mentioned_agents=context.mentioned_agents,
+            raw_mentioned_agents=context.all_mentioned_agents,
+            requester_user_id=requester_id,
+        )
+
     async def _decide_team_for_sender(
         self,
         dispatch: PreparedDispatch,
@@ -480,8 +536,9 @@ class TurnPolicy:
     ) -> TeamResolution:
         """Decide team formation using sender-visible candidates without losing explicit intent."""
         context = dispatch.context
+        tagged_agents, _ = self._context_team_mentions(context, dispatch.requester_user_id)
         # Untagged threads are routed by the steward; only current mentions can form a team here.
-        if context.is_thread and not context.mentioned_agents:
+        if context.is_thread and not tagged_agents:
             return TeamResolution.none()
         # Each agent answers its contact room as its owner's contact turn; a team turn would show an unrestricted reply.
         if (
@@ -498,7 +555,7 @@ class TurnPolicy:
             and await is_dm_room(self._client(), room.room_id) is True
         )
         return decide_team_formation(
-            context.mentioned_agents,
+            tagged_agents,
             config=self.deps.runtime.config,
             runtime_paths=self.deps.runtime_paths,
             is_dm_room=is_dm,
@@ -612,7 +669,12 @@ class TurnPolicy:
         ignore = DispatchPlan(kind="ignore")
         context = dispatch.context
         requester_user_id = dispatch.requester_user_id
-        if not self.is_room_steward(room.room_id) or context.mentioned_agents or context.has_non_agent_mentions:
+        if (
+            not self.is_room_steward(room.room_id)
+            or context.mentioned_agents
+            or context.has_non_agent_mentions
+            or self._context_team_mentions(context, requester_user_id)[1]
+        ):
             return ignore
         if context.planning_thread_history_unavailable:
             self.deps.logger.info("Skipping routing: thread policy history unavailable")
@@ -761,21 +823,29 @@ class TurnPolicy:
         """
         if not self.can_reply_to_sender_in_room(envelope.requester_id, target.room_id):
             return True
-        mentioned_agents, am_i_mentioned, has_non_agent_mentions = check_agent_mentioned(
+        analysis = analyze_message_mentions(
             source,
             self.deps.matrix_id,
             self.deps.runtime.config,
             self.deps.runtime_paths,
             room=room,
         )
-        if am_i_mentioned:
+        if (
+            not analysis.mentioned_agents
+            and target.source_thread_id is None
+            and self._reply_mode_requires_mention(target.room_id, envelope, mentions_an_agent=False)
+        ):
+            return True
+        if analysis.am_i_mentioned:
             return False
-        if mentioned_agents or has_non_agent_mentions:
-            # Two or more mentioned agents ask for a team, whose answer one agent surfaces, possibly an unmentioned one.
-            return len(mentioned_agents) < 2 or not self._surfaces_requested_team(room, envelope, mentioned_agents)
-        if target.source_thread_id is not None:
-            return False
-        return self._reply_mode_requires_mention(target.room_id, envelope, mentions_an_agent=False)
+        team_mentions, has_explicit_team = self._explicit_team_mentions(
+            mentioned_agents=analysis.mentioned_agents,
+            raw_mentioned_agents=analysis.raw_mentioned_agents,
+            requester_user_id=envelope.requester_id,
+        )
+        if has_explicit_team:
+            return not self._surfaces_requested_team(room, envelope, team_mentions)
+        return bool(analysis.mentioned_agents or analysis.has_non_agent_mentions)
 
     def _surfaces_requested_team(
         self,
@@ -785,7 +855,7 @@ class TurnPolicy:
     ) -> bool:
         """Return whether this agent surfaces the team these mentioned agents ask for, picked as a turn picks it."""
         availability = self._responder_availability()
-        candidates = self._classify_candidates(room, envelope.requester_id)
+        candidates = self._classify_candidates(room, envelope.requester_id, joined_only=True)
         sender_visible_responders = [*candidates.allowed, *candidates.pending]
         # Two or more tagged agents ask for the same team in any thread or room.
         form_team = decide_team_formation(
@@ -878,7 +948,11 @@ class TurnPolicy:
         requester_user_id = dispatch.requester_user_id
         planning_thread_history = context.planning_thread_history
         availability = self._responder_availability()
-        candidates = self._only_the_contact_answerer(dispatch, self._classify_candidates(room, requester_user_id))
+        _, has_explicit_team_request = self._context_team_mentions(context, requester_user_id)
+        candidates = self._only_the_contact_answerer(
+            dispatch,
+            self._classify_candidates(room, requester_user_id, joined_only=has_explicit_team_request),
+        )
         available_responders_in_room = self._filter_materializable_responders(candidates.allowed, availability)
         pending_responders_in_room = self._filter_materializable_responders(candidates.pending, availability)
         registry = entity_identity_registry(self.deps.runtime.config, self.deps.runtime_paths)
@@ -905,6 +979,7 @@ class TurnPolicy:
             and not context.am_i_mentioned
             and not context.mentioned_agents
             and not context.has_non_agent_mentions
+            and not has_explicit_team_request
         ):
             should_continue_active_thread = (
                 agent_is_responder_candidate

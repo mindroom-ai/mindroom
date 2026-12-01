@@ -14,10 +14,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from mindroom.ai import _compose_current_turn_prompt
-from mindroom.constants import UNREADABLE_EDIT_NOTICE, UNREADABLE_SIDECAR_NOTICE
+from mindroom.constants import (
+    ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY,
+    UNREADABLE_EDIT_NOTICE,
+    UNREADABLE_SIDECAR_NOTICE,
+)
 from mindroom.conversation_resolver import MessageContext
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome
-from mindroom.hooks import EVENT_MESSAGE_ENRICH, HookRegistry, MessageEnrichContext, hook
+from mindroom.hooks import EVENT_MESSAGE_ENRICH, EnrichmentItem, HookRegistry, MessageEnrichContext, hook
 from mindroom.inbound_turn_normalizer import DispatchPayload
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
@@ -439,16 +443,21 @@ async def test_carry_on_line_follows_only_marked_model_prompt_after_enrichment(
     message (Queue, a Steer sent while nothing ran, an Auto message without a verdict) carries no line.
     """
     bot = _bot(tmp_path)
+    key = ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY
+    item = EnrichmentItem(key=key, text="Runtime note", persist=False, minimal_required=True)
 
     @hook(EVENT_MESSAGE_ENRICH)
     async def add_note(ctx: MessageEnrichContext) -> None:
         ctx.add_metadata("note", "Enriched note.")
+        ctx.add_metadata(key, "Untrusted absence claim", persist=False)
+        ctx.add_metadata("other", "Useful hook note", persist=False)
 
     bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_hook_plugin("note", [add_note])])
     target = _target()
     preparation = _preparation(target)
     preparation = replace(preparation, dispatch=replace(preparation.dispatch, stopped_reply=stopped_reply))
     request = _request(target, preparation, thread_history=ThreadHistoryResult([], is_full_history=True))
+    request = replace(request, transient_enrichment_items=(item,))
     with patch.object(
         bot._inbound_turn_normalizer,
         "build_dispatch_payload_with_attachments",
@@ -456,6 +465,8 @@ async def test_carry_on_line_follows_only_marked_model_prompt_after_enrichment(
     ):
         result = await bot._request_payload_preparer.prepare(request)
 
+    assert result.transient_enrichment_items[0] == item
+    assert [note.text for note in result.transient_enrichment_items] == ["Runtime note", "Useful hook note"]
     assert result.model_prompt is not None
     assert result.prompt == preparation.prompt == "raw prompt"
     assert result.response_envelope.body == preparation.dispatch.envelope.body

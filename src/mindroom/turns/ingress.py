@@ -59,6 +59,7 @@ from mindroom.matrix.transport_progress import is_unfinished_reply
 from mindroom.mid_turn import mid_turn_mode
 from mindroom.model_selection import model_selection_names_runtime, model_selection_targets_other_runtime
 from mindroom.thread_utils import (
+    analyze_message_mentions,
     check_agent_mentioned,
     mentions_another_participant,
 )
@@ -496,7 +497,7 @@ class TurnIngress:
             room_id=room.room_id,
             sender=event.sender,
         )
-        mentioned_agents, _am_i_mentioned, _has_non_agent_mentions = check_agent_mentioned(
+        analysis = analyze_message_mentions(
             event.source,
             self.deps.matrix_id,
             self.deps.runtime.config,
@@ -511,7 +512,7 @@ class TurnIngress:
             room,
             requester_user_id,
             command,
-            mentioned_agents,
+            analysis.raw_mentioned_agents,
             source_event_id=event.event_id,
             names_me=model_selection_names_runtime(content, client.user_id),
         ):

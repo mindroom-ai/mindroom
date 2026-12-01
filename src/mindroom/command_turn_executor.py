@@ -317,7 +317,7 @@ class CommandTurnExecutor:
             room,
             dispatch.requester_user_id,
             command,
-            dispatch.context.mentioned_agents,
+            dispatch.context.all_mentioned_agents,
             dispatch.context.planning_thread_history,
             source_event_id=event.event_id,
             names_me=is_model and model_selection_names_runtime(content, client.user_id),

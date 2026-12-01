@@ -226,19 +226,10 @@ async def test_extract_context_with_skip_mentions(tmp_path: Path) -> None:
         },
     )
 
-    # Mock check_agent_mentioned to return that we're mentioned
-    with patch("mindroom.conversation_resolver.check_agent_mentioned") as mock_check:
-        mock_check.return_value = (["email_agent"], True, False)
+    context = await bot._conversation_resolver.extract_message_context(room, event_without_skip, thread_id=None)
 
-        context = await bot._conversation_resolver.extract_message_context(
-            room,
-            event_without_skip,
-            thread_id=None,
-        )
-
-        # Verify mentions were detected
-        assert context.am_i_mentioned is True
-        assert "email_agent" in context.mentioned_agents
+    assert context.am_i_mentioned is True
+    assert context.mentioned_agents == [bot.matrix_id]
 
 
 @pytest.mark.asyncio

@@ -186,6 +186,7 @@ from tests.conftest import (
     test_runtime_paths,
 )
 from tests.fakes.scripted_model import ScriptedModel, answer
+from tests.identity_helpers import persist_entity_accounts
 from tests.journal_helpers import admit_dispatch_event
 from tests.reply_span_helpers import no_reply_jobs
 from tests.runtime_fakes import ReadyRuntime, ready_runtime
@@ -2304,26 +2305,34 @@ async def test_a_late_reply_denial_at_ingress_settles_its_event_inside_the_fence
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("target_absent", [True, False])
 @pytest.mark.parametrize("agent_name", ["general", "research", ROUTER_AGENT_NAME])
 async def test_command_target_not_ready_notice_comes_from_the_commands_owner(
     config: Config,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     agent_name: str,
+    *,
+    target_absent: bool,
 ) -> None:
     """Only the bot a command is aimed at says its conversation is not resolved yet."""
     harness = _build_harness(config, tmp_path, agent_name=agent_name)
-    room = _room_with_members(config, "general", "research", ROUTER_AGENT_NAME)
+    names = ("general", ROUTER_AGENT_NAME) if target_absent else ("general", "research", ROUTER_AGENT_NAME)
+    room = _room_with_members(config, *names)
+    room.members_synced = True
+    event = _text_event("@Research !help" if target_absent else "!help", event_id="$unplaced:localhost")
+    if target_absent:
+        event.source["content"]["m.mentions"] = {"user_ids": [_entity_user_id(config, "research")]}
 
     async def unresolved(*_args: object) -> str | None:
         raise ThreadMembershipLookupError
 
     monkeypatch.setattr(harness.ingress.deps.resolver, "coalescing_thread_id", unresolved)
 
-    outcome = await harness.ingress.handle_text_event(room, _text_event("!help", event_id="$unplaced:localhost"))
+    outcome = await harness.ingress.handle_text_event(room, event)
 
     assert outcome is TurnDispatchOutcome.INTENTIONALLY_IGNORED
-    assert len(harness.gateway.sent) == (agent_name == "general")
+    assert len(harness.gateway.sent) == (agent_name == "general" and not target_absent)
 
 
 @pytest.mark.asyncio
@@ -9906,3 +9915,66 @@ def test_team_route_rejects_malformed_members(config: Config, members: object) -
     content[constants.ROUTE_EVENT_TYPE]["entities"] = members
     with pytest.raises(TypeError, match="distinct Matrix user IDs"):
         _route_as_delivered(config, content, steward=ROUTER_AGENT_NAME)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("joined_before_delivery", [False, True])
+async def test_steward_route_carries_only_visible_absent_mentions(
+    config: Config,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    joined_before_delivery: bool,
+) -> None:
+    """A routed follow-up preserves off-room context, not targets, and rechecks membership before answering."""
+    for name in ("visible", "hidden"):
+        config.agents[name] = AgentConfig(display_name=name.title())
+    for name in ("general", "research", "visible", ROUTER_AGENT_NAME):
+        with_responder_access(config, name, users=[_SENDER])
+    with_responder_access(config, "hidden", current_room_members=True)
+    persist_entity_accounts(config, runtime_paths_for(config))
+    room = _room_with_members(config, "general", "research", ROUTER_AGENT_NAME)
+    room.members_synced = True
+    router = _build_harness(config, tmp_path, agent_name=ROUTER_AGENT_NAME)
+    assert isinstance(router.runtime.orchestrator, ReadyRuntime)
+    router.runtime.orchestrator.steward = ROUTER_AGENT_NAME
+    monkeypatch.setattr(
+        "mindroom.router.relay.suggest_responder_for_message",
+        AsyncMock(return_value=ResponderSelection("general")),
+    )
+    event = _text_event("Please take a look")
+    visible, hidden = (_entity_user_id(config, name) for name in ("visible", "hidden"))
+    event.source["content"]["m.mentions"] = {"user_ids": [visible, hidden, visible]}
+
+    await router.deliver(room, event)
+
+    [content] = router.gateway.routes
+    assert content[constants.ROUTE_EVENT_TYPE]["absent_mentions"] == [visible]
+    assert hidden not in str(content)
+    routed = _route_as_delivered(config, content, steward=ROUTER_AGENT_NAME)
+    if joined_before_delivery:
+        room.add_member(visible, None, None)
+    receiver = _build_harness(config, tmp_path, agent_name="general")
+    context = await receiver.ingress.deps.resolver.extract_dispatch_context(room, routed, thread_id=None)
+    assert [agent.full_id for agent in context.all_mentioned_agents] == [_entity_user_id(config, "general")]
+    await receiver.deliver(room, routed)
+
+    [request] = receiver.runner.requests
+    assert request.response_envelope.mentioned_agents == ("general",)
+    assert [item.text for item in request.transient_enrichment_items] == (
+        [] if joined_before_delivery else ["Visible was mentioned but is not in this room and cannot see this message."]
+    )
+
+
+@pytest.mark.asyncio
+async def test_command_addressed_only_to_an_absent_agent_is_not_run(config: Config, tmp_path: Path) -> None:
+    """A command to an absent agent is not mistaken for a room-wide command by the only joined agent."""
+    harness = _build_harness(config, tmp_path)
+    room = _room_with_members(config, "general")
+    room.members_synced = True
+    event = _text_event("@Research !help")
+    event.source["content"]["m.mentions"] = {"user_ids": [_entity_user_id(config, "research")]}
+    await harness.deliver(room, event)
+    assert harness.gateway.sent == []
+    assert harness.runner.requests == []

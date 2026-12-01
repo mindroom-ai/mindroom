@@ -70,6 +70,7 @@ from mindroom.streaming import (
 )
 from mindroom.streaming import _consume_streaming_chunks as _consume_streaming_chunks_impl
 from mindroom.teams.presentation import TeamStreamPresentation
+from mindroom.thread_utils import RoomMentionAnalysis
 from mindroom.timing import DispatchPipelineTiming
 from mindroom.tool_system.events import (
     CollectedStreamPresentation,
@@ -482,8 +483,9 @@ class TestStreamingBehavior:
         }
 
         # Mock that we're mentioned
-        with patch("mindroom.conversation_resolver.check_agent_mentioned") as mock_check:
-            mock_check.return_value = ([MatrixID.parse("@mindroom_helper:localhost")], True, False)
+        with patch("mindroom.conversation_resolver.analyze_message_mentions") as mock_check:
+            mentioned = [MatrixID.parse("@mindroom_helper:localhost")]
+            mock_check.return_value = RoomMentionAnalysis(mentioned, [], mentioned, True, False)
 
             # Process message with helper bot - it should stream a response
             await helper_bot._on_message(mock_room, user_event)

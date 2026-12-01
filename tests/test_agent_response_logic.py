@@ -1388,7 +1388,7 @@ class TestAgentResponseLogic:
             agent_name="general",
             am_i_mentioned=False,  # GeneralAgent is NOT mentioned
             is_thread=True,
-            room=create_mock_room("!room:localhost", ["calculator", "general", "agent1"], self.config),
+            room=create_mock_room("!room:localhost", ["calculator", "general", "research"], self.config),
             thread_history=thread_history,
             config=self.config,
             runtime_paths=self.runtime_paths,

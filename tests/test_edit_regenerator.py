@@ -12,10 +12,11 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom import reply_lifecycle as rl
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.coalescing.batch import tagged_coalesced_prompt
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
-from mindroom.constants import resolve_runtime_paths
+from mindroom.constants import ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY, resolve_runtime_paths
 from mindroom.conversation_resolver import ConversationResolver, MessageContext
 from mindroom.dispatch_source import EDIT_SOURCE_KIND
 from mindroom.edit_regenerator import EditRegenerator, EditRegeneratorDeps
@@ -28,6 +29,7 @@ from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_sources import Owned, Unclaimed, UnclaimedReason
 from mindroom.teams.formation import TeamIntent, TeamMemberStatus, TeamOutcome, TeamResolution, TeamResolutionMember
 from mindroom.teams.spec import TeamMode
+from mindroom.thread_utils import analyze_message_mentions
 from mindroom.timestamp_formatting import format_timestamp_ms
 from mindroom.turn_policy import ResponseAction
 from mindroom.turn_record import SourceEventMetadata, TurnRecord, canonicalize_turn_record
@@ -60,10 +62,11 @@ RUN_METADATA = {"matrix_event_id": ORIGINAL_EVENT_ID}
 
 @dataclass(frozen=True)
 class _RuntimeStub:
-    """Typed SupportsClientConfig stand-in for direct EditRegenerator tests."""
+    """Typed SupportsClientConfigMemberships stand-in for direct EditRegenerator tests."""
 
     client: nio.AsyncClient | None
     config: Config
+    agent_reply_memberships: AgentReplyMembershipIndex
 
 
 @dataclass
@@ -315,7 +318,11 @@ def _harness(
 
     regenerator = EditRegenerator(
         EditRegeneratorDeps(
-            runtime=_RuntimeStub(client=AsyncMock(spec=nio.AsyncClient), config=config),
+            runtime=_RuntimeStub(
+                client=AsyncMock(spec=nio.AsyncClient),
+                config=config,
+                agent_reply_memberships=AgentReplyMembershipIndex(),
+            ),
             runtime_paths=runtime_paths,
             agent_name=AGENT_NAME,
             resolver=resolver,
@@ -403,6 +410,28 @@ async def test_simple_edit_regenerates_and_records_new_response(tmp_path: Path) 
     assert recorded.response_owner == AGENT_NAME
     assert recorded.history_scope == record.history_scope
     assert recorded.conversation_target == record.conversation_target
+
+
+@pytest.mark.asyncio
+async def test_edit_regeneration_keeps_current_absent_mention_context(tmp_path: Path) -> None:
+    """An edited mention contributes a transient model note to the regenerated answer."""
+    harness = _harness(tmp_path, turn_record=_turn_record())
+    harness.config.agents["research"] = AgentConfig(display_name="Research")
+    research = entity_ids(harness.config, harness.runtime_paths)["research"]
+    harness.room.members_synced = True
+    event, event_info = _edit_event(new_body="Would @research have an answer?")
+    analysis = analyze_message_mentions(event.source, None, harness.config, harness.runtime_paths, room=harness.room)
+    assert analysis.unjoined_mentioned_agents == [research]
+    harness.context.unjoined_mentioned_agents = analysis.unjoined_mentioned_agents
+
+    await _handle_edit(harness, event, event_info)
+
+    call = harness.generate_response.await_args
+    assert call is not None
+    [note] = call.args[0].transient_enrichment_items
+    assert note.key == ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY
+    assert note.text == "Research was mentioned but is not in this room and cannot see this message."
+    assert not note.persist
 
 
 @pytest.mark.asyncio
