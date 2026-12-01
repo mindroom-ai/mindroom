@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import asdict, dataclass, field, replace
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
@@ -24,14 +25,19 @@ from mindroom.constants import AI_RUN_METADATA_KEY, SUBAGENT_COST_RUN_METADATA_K
 from mindroom.delegation.cost import (
     SubagentCost,
     receipts_metadata,
+    received_delegation_ids,
     receiving_subagent_cost,
     stored_receipts,
 )
 from mindroom.delegation.recovery import interrupt_child, read_child_run
 from mindroom.delegation.state import DelegationChild
 from mindroom.event_journal import BackgroundApprovalDecision
+from mindroom.history.turn_recorder import TurnRecorder
+from mindroom.llm.messages import Message
+from mindroom.llm.provider import TurnCompleted
 from mindroom.providers.identity import model_identity
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, TurnSinks, collect_streamed_response_content
+from mindroom.run_telemetry import TurnTelemetry
 from mindroom.teams.envelope import TeamTurnSpec
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
@@ -54,10 +60,14 @@ from tests.delegation_helpers import (
     respond_team,
     resume,
     resume_team,
+    stored_run,
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.identity_helpers import entity_ids
+from tests.providers.gemini_ollama_support import gemini_without_final_usage, priced_gemini_model
+from tests.providers.golden_support import pipeline_provider
 from tests.team_turn_helpers import collect_team_reply
+from tests.test_reply_endings_characterization import _ECHO_TOOL, echo_tool  # noqa: F401 - pytest fixture
 from tests.tool_job_helpers import (
     DELEGATING_REQUESTER,
     JOB_TEST_TIMEOUT,
@@ -128,9 +138,13 @@ class _Conversation:
     runtime: ToolJobRuntime | None = None
     turns: int = 0
 
-    async def open(self, *, mid_tools: tuple[str, ...] = (), **scripts: list) -> None:
+    async def open(self, *, mid_tools: tuple[str, ...] = (), unpriced_leaf: bool = False, **scripts: list) -> None:
         """Script each subagent's turns by agent name."""
         self.config = _config(jobs=self.mode == "job", mid_tools=list(mid_tools))
+        if unpriced_leaf:
+            self.config.models["unpriced"] = ModelConfig(provider="openai", id="unpriced")
+            self.config.agents["leaf"].model = "unpriced"
+
         self.paths = _runtime_paths(self.tmp_path)
         entity_ids(self.config, self.paths)
         if self.mode == "job":
@@ -152,6 +166,7 @@ class _Conversation:
         *steps: list,
         blocking: bool = False,
         run_metadata: dict[str, Any] | None = None,
+        telemetry: TurnTelemetry | None = None,
     ) -> dict[str, Any]:
         """Run one leader reply whose model takes ``steps`` and return the run metadata it publishes.
 
@@ -188,7 +203,10 @@ class _Conversation:
                         ctx,
                         self.paths,
                         self.config,
-                        sinks=TurnSinks(run_metadata_collector=collected),
+                        sinks=TurnSinks(
+                            run_metadata_collector=collected,
+                            turn_recorder=TurnRecorder(telemetry=telemetry),
+                        ),
                     ),
                     presentation=CollectedStreamPresentation(show_tool_calls=False, track_hidden_tools=True),
                 ),
@@ -301,6 +319,78 @@ async def test_a_subagent_s_own_subagents_count_toward_its_cost(conversation: _C
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("conversation", _MODES, indirect=True)
+async def test_partial_child_cost_reaches_the_parent_with_its_known_subtotal(conversation: _Conversation) -> None:
+    """Native, direct, and job handoffs retain both a priced child receipt and its unpriced grandchild marker."""
+    await conversation.open(
+        unpriced_leaf=True,
+        mid=[
+            calls(tool_call("run_subagent", "nested", agent_name="leaf", task="Dig"), metrics=_CHILD_REQUEST),
+            answer("Mid answer", _CHILD_REQUEST),
+        ],
+        leaf=[answer("Leaf answer", _CHILD_REQUEST)],
+    )
+    telemetry = TurnTelemetry(conversation.config, "default", None)
+    await conversation.reply(_delegate("delegate", "mid"), answer("Done", _LEADER_REQUEST), telemetry=telemetry)
+    [mid] = [child for child in conversation.saved_children() if child.child_agent_name == "mid"]
+    assert mid.cost_unknown
+    assert telemetry.run is not None
+    assert telemetry.run.cost_unknown
+    assert telemetry.run.subagents_cost_usd == Decimal(str(2 * _CHILD_USD))
+    parent = stored_run(
+        "leader",
+        "reply1",
+        config=conversation.config,
+        runtime_paths=conversation.paths,
+        identity=_IDENTITY,
+    )
+    assert received_delegation_ids(parent.metadata) == {mid.delegation_id}
+    assert stored_receipts(parent.metadata) == {mid.delegation_id: 2 * _CHILD_USD}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conversation", ["native"], indirect=True)
+async def test_missing_usage_on_a_childs_empty_retry_makes_its_priced_receipt_incomplete(
+    conversation: _Conversation,
+) -> None:
+    """The first dispatch survives only in usage storage, and its missing report follows the retry's known subtotal."""
+    await conversation.open()
+    empty = [TurnCompleted(message=Message(role="assistant"), stop_reason="end")]
+    child = conversation._model("mid", [empty, answer("Retried answer", _CHILD_REQUEST)])
+    conversation.agents.models = {"mid": pipeline_provider(child)}
+    telemetry = TurnTelemetry(conversation.config, "default", None)
+    await conversation.reply(_delegate("delegate", "mid"), answer("Done", _LEADER_REQUEST), telemetry=telemetry)
+
+    assert len(child.requests) == 2
+    [saved] = conversation.saved_children()
+    assert saved.own_cost_unknown
+    assert telemetry.run is not None
+    assert telemetry.run.subagents_cost_usd == Decimal(str(_CHILD_USD))
+    assert telemetry.run.cost_unknown
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conversation", ["native"], indirect=True)
+@pytest.mark.usefixtures("echo_tool")
+async def test_a_child_keeps_provisional_gemini_spend_without_final_usage(conversation: _Conversation) -> None:
+    """The child hands off both the settled first request and the provisional second request after a tool call."""
+    await conversation.open(mid_tools=(_ECHO_TOOL,))
+    model = priced_gemini_model()
+    conversation.config.models["cheap"] = model
+    provider = gemini_without_final_usage(model, conversation.tmp_path / "gemini", with_tool=True)
+    conversation.agents.models = {"mid": provider}
+    telemetry = TurnTelemetry(conversation.config, "default", None)
+    await conversation.reply(_delegate("delegate", "mid"), answer("Done", _LEADER_REQUEST), telemetry=telemetry)
+
+    [child] = conversation.saved_children()
+    assert child.cost_usd == pytest.approx(0.12)
+    assert child.own_cost_unknown
+    assert telemetry.run is not None
+    assert telemetry.run.subagents_cost_usd == pytest.approx(Decimal("0.12"))
+    assert telemetry.run.cost_unknown
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("conversation", ["job"], indirect=True)
 async def test_a_background_subagent_counts_on_the_reply_that_waited_for_its_result(
     conversation: _Conversation,
@@ -313,7 +403,8 @@ async def test_a_background_subagent_counts_on_the_reply_that_waited_for_its_res
         answer("Started", _LEADER_REQUEST),
     )
     assert conversation.runtime is not None
-    [job_id] = list(conversation.runtime._entries)
+    [started_job] = conversation.runtime.retained_jobs()
+    job_id = started_job.job_id
     await asyncio.wait_for(wait_for_status(conversation.runtime, job_id, "completed"), JOB_TEST_TIMEOUT)
     waited = await conversation.reply(
         calls(tool_call("job", "wait", action="wait", job_id=job_id), metrics=_LEADER_REQUEST),
@@ -327,6 +418,44 @@ async def test_a_background_subagent_counts_on_the_reply_that_waited_for_its_res
     assert started["cost"] == {"usd": _LEADER_USD}
     assert waited["cost"] == {"usd": _LEADER_USD, "subagents_usd": f"{_CHILD_USD:g}"}
     assert reread["cost"] == {"usd": _LEADER_USD}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conversation", ["job"], indirect=True)
+async def test_collecting_a_fresh_vetoed_delegation_does_not_make_the_parent_cost_incomplete(
+    conversation: _Conversation,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A managed job vetoed before starting its child returns an error, but accrues no child spend."""
+    await conversation.open(mid=[answer("Unexpected execution", _CHILD_REQUEST)])
+    release = asyncio.Event()
+
+    async def veto(*, before: bool, **_kwargs: object) -> str | None:
+        if not before:
+            return None
+        await release.wait()
+        return "Blocked by policy"
+
+    monkeypatch.setattr("mindroom.delegation.hooks.dispatch_external_tool_hooks", veto)
+    await conversation.reply(_delegate("delegate", "mid", background_after=0), answer("Started", _LEADER_REQUEST))
+    assert conversation.runtime is not None
+    [started_job] = conversation.runtime.retained_jobs()
+    job_id = started_job.job_id
+    release.set()
+    await asyncio.wait_for(wait_for_status(conversation.runtime, job_id, "failed"), JOB_TEST_TIMEOUT)
+    telemetry = TurnTelemetry(conversation.config, "default", None)
+    await conversation.reply(
+        calls(tool_call("job", "wait", action="wait", job_id=job_id), metrics=_LEADER_REQUEST),
+        answer("Done", _LEADER_REQUEST),
+        telemetry=telemetry,
+    )
+    job = conversation.runtime.retained_job(job_id)
+    assert job is not None
+    assert job.consumed
+    assert telemetry.run is not None
+    assert telemetry.run.cost_usd == Decimal(_LEADER_USD)
+    assert telemetry.run.subagents_cost_usd is None
+    assert not telemetry.run.cost_unknown
 
 
 @pytest.mark.asyncio
@@ -364,7 +493,8 @@ async def test_a_subagent_that_waited_for_an_approval_counts_the_subagents_it_ra
                 _delegate("delegate", "mid", background_after=0),
                 answer("Started", _LEADER_REQUEST),
             )
-            [job_id] = list(conversation.runtime._entries)
+            [started_job] = conversation.runtime.retained_jobs()
+            job_id = started_job.job_id
             await asyncio.wait_for(cards.posted.wait(), JOB_TEST_TIMEOUT)
             cards.decision.set_result(BackgroundApprovalDecision("approved", None))
             await asyncio.wait_for(wait_for_status(conversation.runtime, job_id, "completed"), JOB_TEST_TIMEOUT)
@@ -752,13 +882,15 @@ def test_a_child_snapshot_keeps_its_cost_and_one_saved_without_it_reads_as_unkno
         requested_model_name="cheap",
         persona=None,
         cost_usd=0.25,
+        own_cost_unknown=True,
         subagents_cost_usd=0.125,
     )
     snapshot = asdict(child)
 
     assert DelegationChild.from_dict(snapshot) == child
-    del snapshot["cost_usd"], snapshot["subagents_cost_usd"]
+    del snapshot["cost_usd"], snapshot["subagents_cost_usd"], snapshot["own_cost_unknown"]
     legacy = DelegationChild.from_dict(snapshot)
+    assert not legacy.own_cost_unknown
     assert (legacy.cost_usd, legacy.subagents_cost_usd) == (None, None)
 
 

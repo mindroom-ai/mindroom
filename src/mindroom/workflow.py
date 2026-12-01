@@ -36,9 +36,11 @@ from mindroom.script_runs.transport import (
 from mindroom.script_sdk import MindRoomToolCallError, MindRoomTools
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from contextlib import AbstractContextManager
+    from typing import Any
 
-    from mindroom.agent_cli.workflow_bridge import CliBackend
+    from mindroom.agent_cli.workflow_bridge import CallRecorder, CliBackend
 
 __all__ = [
     "AgentError",
@@ -58,6 +60,7 @@ __all__ = [
     "parallel",
     "phase",
     "random",
+    "record_inline_calls",
     "run",
     "run_workflow",
     "search_tools",
@@ -117,7 +120,20 @@ class ToolError(WorkflowError):
     """Tool failures include failed, denied, cancelled, unavailable, and result_unavailable.
 
     For indeterminate calls, check their effects before retrying.
+    Inline `call_id` and `status`, when known, describe the call, not result delivery.
     """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: str = "failed",
+        call_id: str | None = None,
+        status: str | None = None,
+    ) -> None:
+        super().__init__(message, kind=kind)
+        self.call_id = call_id
+        self.status = status
 
 
 class PartialFailure(WorkflowError):  # noqa: N818 - the name the workflow's author catches.
@@ -158,6 +174,7 @@ class _Lane:
     path: str
     next_index: int = 0
     phase: str | None = None
+    branch_label: str | None = None
 
 
 class _Local(threading.local):
@@ -381,12 +398,13 @@ def agent(
     `dedicated_worker`, `resource_profile`, `sandbox`, `mount_dir`, and `mount_read_only` match run_subagent.
     Raises AgentError when the turn fails, is cancelled, is denied, or times out after `timeout` seconds.
     """
-    _current_lane("agent")
+    lane = _current_lane("agent")
     given = _agent_options("agent", locals(), unknown, extra=frozenset({"name", "schema", "timeout"}))
     call = {"prompt": str(prompt), **given}
+    label = lane.branch_label if name is None else None
     if schema is None:
-        return str(_call("agent", call, name=name, timeout=timeout))
-    return _call("agent", {**call, "schema": schema}, name=name, timeout=timeout)
+        return str(_call("agent", call, label=label, name=name, timeout=timeout))
+    return _call("agent", {**call, "schema": schema}, label=label, name=name, timeout=timeout)
 
 
 _SHARED_OPTIONS = (
@@ -485,13 +503,25 @@ def spawn(
     return Session(key, label)
 
 
-def foreach(items: Iterable[object], fn: Callable[..., object], *, max_concurrent: int | None = None) -> list[object]:
+def foreach(
+    items: Iterable[object],
+    fn: Callable[..., object],
+    *,
+    max_concurrent: int | None = None,
+    name: str | None = None,
+    item_label: Callable[[Any], object] | None = None,
+) -> list[object]:
     """Call fn(item) for every item in parallel and return the results in item order.
 
     When calls fail, the others still finish, then PartialFailure is raised.
     Finished items are remembered by value, so adding or reordering items on resume reuses them.
-    Items that are not JSON values are remembered by position.
+    Items that are not JSON values are remembered by position. `name` labels the group in the run view.
+    Items are not used as labels by default. `item_label` labels branches in durable runs only;
+    return only safe display text because labels are visible in the room.
     """
+    if item_label is not None and not callable(item_label):
+        msg = "foreach() item_label must be callable."
+        raise WorkflowError(msg)
     durable = _durable_mode()
     if durable:
         _current_lane()
@@ -504,11 +534,24 @@ def foreach(items: Iterable[object], fn: Callable[..., object], *, max_concurren
         return _inline_fan_out(calls, values, max_concurrent)
     seen: dict[str, int] = {}
     names = [_item_key(item, position, seen) for position, item in enumerate(values)]
-    return _fan_out("foreach", calls, names, values, max_concurrent)
+    labels: list[str | None] = [None] * len(values)
+    if item_label is not None:
+        for position, item in enumerate(values):
+            if (label := item_label(item)) is not None:
+                labels[position] = _clean_label(str(label))
+    return _fan_out("foreach", calls, names, values, max_concurrent, name=name, branch_labels=labels)
 
 
-def parallel(fns: Iterable[Callable[[], object]], *, max_concurrent: int | None = None) -> list[object]:
-    """Call every zero-argument function in parallel and return the results in order; raises PartialFailure like foreach."""
+def parallel(
+    fns: Iterable[Callable[[], object]],
+    *,
+    max_concurrent: int | None = None,
+    name: str | None = None,
+) -> list[object]:
+    """Call each function in parallel; return results in order or raise PartialFailure like foreach.
+
+    `name` labels the group in the run view.
+    """
     durable = _durable_mode()
     if durable:
         _current_lane()
@@ -524,7 +567,23 @@ def parallel(fns: Iterable[Callable[[], object]], *, max_concurrent: int | None 
             raise WorkflowError(_SAME_LOOP_VARIABLE)
     if not durable:
         return _inline_fan_out(calls, None, max_concurrent)
-    return _fan_out("parallel", calls, [f"p{position}" for position in range(len(calls))], None, max_concurrent)
+    names = [f"p{position}" for position in range(len(calls))]
+    labels = _parallel_branch_labels(calls)
+    return _fan_out("parallel", calls, names, None, max_concurrent, name=name, branch_labels=labels)
+
+
+def _clean_label(value: str) -> str | None:
+    return value.strip() or None
+
+
+def _parallel_branch_labels(calls: Sequence[Callable[[], object]]) -> list[str | None]:
+    labels: list[str | None] = []
+    for call in calls:
+        name = getattr(call, "__name__", None)
+        label = name.lstrip("_").replace("_", " ") if isinstance(name, str) and name != "<lambda>" else ""
+        labels.append(_clean_label(label))
+    available = [label for label in labels if label is not None]
+    return labels if len(available) == len(set(available)) else [None] * len(calls)
 
 
 def _item_key(item: object, position: int, seen: dict[str, int]) -> str:
@@ -574,6 +633,9 @@ def _fan_out(
     names: Sequence[str],
     items: list[object] | None,
     max_concurrent: int | None,
+    *,
+    name: str | None,
+    branch_labels: Sequence[str | None],
 ) -> list[object]:
     """Run *calls* each in a lane of its own, at most `max_concurrent` at a time, and return their results in order.
 
@@ -583,10 +645,11 @@ def _fan_out(
     """
     _validate_concurrency(max_concurrent)
     lane, key = _current_lane(), _next_key()
-    members = [f"{lane.path}/{key.rpartition('@')[2]}:{name}" for name in names]
-    positional = items is not None and any(name.startswith("p") for name in names)
+    members = [f"{lane.path}/{key.rpartition('@')[2]}:{member}" for member in names]
+    positional = items is not None and any(member.startswith("p") for member in names)
     args: dict[str, object] = {"op": op, "positional": True} if positional else {"op": op}
-    _submit_group(key, args, lane, members)
+    group_label = str(name) if name is not None else lane.branch_label
+    _submit_group(key, args, lane, members, label=group_label or None)
     if not calls:
         return []
     active = min(len(calls), max_concurrent or _MAX_ACTIVE_LANES, _MAX_ACTIVE_LANES)
@@ -602,7 +665,7 @@ def _fan_out(
             with _lanes_cond:
                 lanes.unstarted -= 1
                 lanes.working += 1
-            work = (position, call, _Lane(members[position], phase=lane.phase))
+            work = (position, call, _Lane(members[position], phase=lane.phase, branch_label=branch_labels[position]))
             threads.append(threading.Thread(target=lanes.run, args=work, daemon=True))
             threads[-1].start()
         for thread in threads:
@@ -736,11 +799,13 @@ def shell(
     mount_dir: str | None = None,
     mount_read_only: bool | None = None,
     workdir: str | None = None,
+    name: str | None = None,
 ) -> ShellResult:
     """Run a command with the owner's shell tool; returns ShellResult(ok, exit_code, output) and never raises on a non-zero exit.
 
     `output` is the last `tail` lines. With cached=False the command runs again on every resume.
     `workdir` changes only this command's starting directory, not the workspace.
+    `name` labels the command in the run view and is ignored outside durable workflows.
     shell() returns at most the last 50 KiB of output; redirect to a file and read it for more.
     """
     extra = {
@@ -755,7 +820,14 @@ def shell(
         )
         if value is not None
     }
-    result = tool("shell", "run_shell_command", cached=cached, args=command, timeout=timeout, tail=tail, **extra)
+    arguments: dict[str, object] = {"args": command, "kill_after": timeout, "tail": tail, **extra}
+    if _durable_mode():
+        authored_name = str(name) if name is not None else None
+        branch_label = _current_lane().branch_label if name is None else None
+        label = f"{branch_label} · shell" if branch_label else authored_name
+        result = _tool_call("shell", "run_shell_command", arguments, cached=cached, label=label, name=authored_name)
+    else:
+        result = tool("shell", "run_shell_command", cached=cached, **arguments)
     if isinstance(result, dict) and type(exit_code := result.get("exit_code")) is int and "output" in result:
         return ShellResult(ok=exit_code == 0, exit_code=exit_code, output=str(result["output"]))
     msg = "The shell call did not report a final exit status; it may have started or continued in the background."
@@ -765,20 +837,55 @@ def shell(
     raise ToolError(msg, kind="indeterminate")
 
 
-def tool(toolkit: str, function: str, /, *, cached: bool = True, **arguments: object) -> object:
-    """Call one of the owner's tools and return its JSON result; `cached` only applies to durable workflows."""
-    if _durable_mode():
-        return _call("tool", {"toolkit": toolkit, "function": function, "arguments": arguments}, cached=cached)
-    if _has_script_entry("script"):
-        try:
-            client = MindRoomTools(structured_shell=True)
-        except RuntimeError as exc:
-            raise ToolError(str(exc), kind="unavailable") from exc
-        try:
-            return client.call(toolkit, function, **arguments)
-        except MindRoomToolCallError as exc:
-            raise ToolError(str(exc), kind=_script_tool_error_kind(exc)) from exc
-    return _inline_backend().tool(toolkit, function, arguments)
+def tool(
+    toolkit: str,
+    function: str | None = None,
+    tool_arguments: Mapping[str, object] | None = None,
+    /,
+    *,
+    cached: bool = True,
+    **arguments: object,
+) -> object:
+    """Call an owner's tool and return its JSON result. Inline only: TOOLKIT.FUNCTION or a single-function TOOLKIT.
+
+    Keyword `cached` controls durable replay and is ignored inline and in background scripts.
+    Use the optional third positional mapping for a tool argument named `cached` in any mode.
+    Other keys cannot be repeated in both the mapping and tool keywords.
+    """
+    mode = "durable" if _durable_mode() else "background" if _has_script_entry("script") else "inline"
+    if tool_arguments is not None:
+        if repeated := arguments.keys() & tool_arguments.keys():
+            msg = f"tool() got duplicate tool arguments: {', '.join(sorted(repeated))}"
+            raise TypeError(msg)
+        arguments = {**tool_arguments, **arguments}
+    if mode == "inline":
+        return _inline_backend().tool(toolkit, function, arguments)
+    if function is None:
+        msg = "tool() requires separate toolkit and function arguments outside inline Python"
+        raise TypeError(msg)
+    if mode == "durable":
+        return _tool_call(toolkit, function, arguments, cached=cached)
+    try:
+        client = MindRoomTools(structured_shell=True)
+    except RuntimeError as exc:
+        raise ToolError(str(exc), kind="unavailable") from exc
+    try:
+        return client.call(toolkit, function, **arguments)
+    except MindRoomToolCallError as exc:
+        raise ToolError(str(exc), kind=_script_tool_error_kind(exc)) from exc
+
+
+def _tool_call(
+    toolkit: str,
+    function: str,
+    arguments: dict[str, object],
+    *,
+    cached: bool,
+    label: str | None = None,
+    name: str | None = None,
+) -> object:
+    request: dict[str, object] = {"toolkit": toolkit, "function": function, "arguments": arguments}
+    return _call("tool", request, cached=cached, label=label, name=name)
 
 
 def _script_tool_error_kind(exc: MindRoomToolCallError) -> str:
@@ -794,6 +901,13 @@ def _script_tool_error_kind(exc: MindRoomToolCallError) -> str:
         "invalid_tool_result": "result_unavailable",
         "result_too_large": "result_unavailable",
     }.get(exc.kind, "failed")
+
+
+def record_inline_calls() -> AbstractContextManager[CallRecorder]:
+    """Install the call recorder for the inline CLI runner, not for durable scripts."""
+    from mindroom.agent_cli.workflow_bridge import record_calls  # noqa: PLC0415 - Only inline runs install this.
+
+    return record_calls()
 
 
 def _inline_backend(*, discovery: bool = False) -> CliBackend:
@@ -898,8 +1012,15 @@ class state:  # noqa: N801 - public SDK namespace matching the spec (`state.get`
         _call("state", {"op": "set", "key": str(key), "value": value})
 
 
-def _submit_group(key: str, args: dict[str, object], lane: _Lane, members: list[str]) -> None:
-    meta: dict[str, object] = {"cached": True, "phase": lane.phase, "members": members}
+def _submit_group(
+    key: str,
+    args: dict[str, object],
+    lane: _Lane,
+    members: list[str],
+    *,
+    label: str | None = None,
+) -> None:
+    meta: dict[str, object] = {"cached": True, "phase": lane.phase, "members": members, "label": label}
     group = _gateway().submit(
         key,
         "group",

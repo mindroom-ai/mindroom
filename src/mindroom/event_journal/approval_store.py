@@ -275,6 +275,10 @@ class ApprovalStore(PrincipalRows):
         """Return the card one Matrix event shows, if it shows one."""
         return await self._read(approval_cards.card_for_event, room_id=room_id, card_event_id=card_event_id)
 
+    async def approval_card_for_delivery(self, *, delivery_id: str) -> ApprovalCardView | None:
+        """Return the card one delivery carries, if it carries one."""
+        return await self._read(approval_cards.card_for_delivery, delivery_id=delivery_id)
+
     async def pending_approval_room_ids(self) -> tuple[str, ...]:
         """Return every current room where this principal still owns a live request card."""
         return await self._read(approval_cards.pending_room_ids)

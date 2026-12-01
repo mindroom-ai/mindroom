@@ -70,7 +70,7 @@ agents:
 | `skills` | list | `[]` | Skill names the agent can use; see [Skills](../skills.md) |
 | `skill_learning` | object | disabled | [Automatic skill learning](../skills.md#settings), separate from `learning` |
 | `instructions` | list | `[]` | Extra lines appended to the system prompt after the role |
-| `minimal_instructions` | list | `[]` | Guidance included on every minimal-mode request; see [Prompt and `minimal_instructions`](../tools/agent-cli.md#prompt-and-minimal_instructions) |
+| `minimal_instructions` | list | `[]` | Guidance included on ordinary minimal-mode requests; see [Prompt and `minimal_instructions`](../tools/agent-cli.md#prompt-and-minimal_instructions) |
 | `rooms` | list | `[]` | Room keys or Matrix room IDs to join; missing managed rooms are created (see [Rooms](../rooms.md#configuration)) |
 | `accept_invites` | bool or list | `true` | `true` accepts every room invitation, `false` or `[]` accepts none, and a list accepts only inviters matching an exact or wildcard Matrix user ID. Rooms joined this way are kept across restarts. Joining a room never grants its members access; see [Authorization](../authorization.md) |
 | `access` | object | `null` | Who may converse with the agent: `current_room_members`, `members_of_rooms`, and `users`. When omitted, members of the agent's own managed `rooms` have access. See [Responder access](../authorization.md#responder-access) |

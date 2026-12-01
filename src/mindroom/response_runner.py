@@ -42,8 +42,7 @@ from mindroom.constants import (
 from mindroom.contacts.turns import contact_kickoff_item, contact_room, contact_turn_instructions, contact_turn_tools
 from mindroom.conversation_resolver import DegradedThreadHistoryError, read_fresh_thread_history
 from mindroom.conversation_state_writer import ReplySession
-from mindroom.delegation.background import carried_job_receipts
-from mindroom.delegation.cost import receipts_metadata
+from mindroom.delegation.background import carried_job_cost
 from mindroom.dispatch_source import is_automation_source_kind
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import log_reply_error, model_error_labels
@@ -133,7 +132,7 @@ from mindroom.response_turn import (
 )
 from mindroom.room_activity.note import with_room_activity_note
 from mindroom.room_tree.note import with_room_tree
-from mindroom.run_telemetry import TurnTelemetry
+from mindroom.run_telemetry import TurnTelemetry, prior_provider_calls
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.scheduling.scheduled_run_records import record_silent_schedule_started_if_needed
 from mindroom.skill_learning.capture import SkillReviewCapture
@@ -1097,10 +1096,10 @@ class ResponseRunner:
         target: MessageTarget,
         request: ResponseRequest,
         compactions: ReplyCompactions,
-    ) -> CompactionLifecycle | None:
-        """Build the compaction lifecycle for one response: automatic ones on the reply, manual ones as notices."""
+    ) -> ReplyCompactionLifecycle:
+        """Record idle compactions on replies, and report foreground compaction only on non-quiet turns."""
         if request.quiet or request.participation is not None:
-            return None
+            return ReplyCompactionLifecycle(compactions, None)
         event_id, shows_placeholder = existing_event(request)
         reply_to_event_id = event_id if shows_placeholder else request.reply_to_event_id
         return ReplyCompactionLifecycle(
@@ -1403,7 +1402,7 @@ class ResponseRunner:
                     else lambda ids: saved_jobs(journal(), delegation_ids=ids)
                 )
                 # The turn's runs name the recovered runs they continue, which its answer links and whose cost it reports.
-                received = receipts_metadata(await carried_job_receipts(turn.ran, load_jobs))
+                received = (await carried_job_cost(turn.ran, load_jobs)).to_metadata()
                 carried = with_prior_usage({CONTINUED_RUNS_METADATA_KEY: turn.attempts, **received}, turn.usage) or {}
                 request = replace(request, matrix_run_metadata={**(request.matrix_run_metadata or {}), **carried})
         return self._with_recorded_interrupted_attempt(request, handle, recorded)
@@ -2183,6 +2182,12 @@ class ResponseRunner:
             turn.runtime.active_model_name,
             turn.runtime.budget_fallback_from,
             routing_metadata=turn.runtime.routing_metadata,
+            earlier_calls=await prior_provider_calls(
+                partial(self.deps.state_writer.create_storage, turn.execution_identity, scope=turn.history_scope),
+                request.response_envelope.target.session_id,
+                request.matrix_run_metadata,
+                include_members=turn.response_kind == "team",
+            ),
         )
         recorder = TurnRecorder(telemetry=telemetry)
         progress = TurnProgress()

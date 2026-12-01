@@ -1481,8 +1481,11 @@ async def test_an_answer_whose_final_write_the_homeserver_refused_twice_is_owed_
     assert (await turn.reply()).state is rl.ReplyState.COMPLETED
     assert not await turn.pending()
     turn.homeserver.fail_completed = 0
-    assert (await turn.bot._delivery_gateway.recover_deliveries()).complete
+    assert (await turn.bot._delivery_gateway.recover_deliveries()).recovered == 1
     assert (turn.homeserver.bodies[-1], turn.homeserver.statuses[-1]) == ("Owed answer.", "completed")
+    # The answer's ACK can start a background redaction that still holds the reply's debt lock.
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=turn.bot._runtime_view)
+    assert (await turn.bot._delivery_gateway.recover_deliveries()).complete
 
 
 async def test_a_before_response_hook_that_suppresses_a_whole_reply_removes_its_placeholder(

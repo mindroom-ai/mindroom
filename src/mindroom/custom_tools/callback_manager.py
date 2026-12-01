@@ -8,7 +8,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from mindroom.callbacks.script import build_callback_script, write_callback_script
+from mindroom.callbacks.script import build_callback_script, prune_orphaned_callback_scripts, write_callback_script
 from mindroom.config.validation import non_empty_stripped
 from mindroom.constants import DEFAULT_MINDROOM_URL
 from mindroom.custom_tools.external_trigger_context import (
@@ -111,11 +111,18 @@ class CallbackManagerTools(Toolkit):
                     label=normalized_label,
                 ),
             )
+            with suppress(ExternalTriggerStoreError, OSError, ValueError):
+                prune_orphaned_callback_scripts(
+                    workspace_root,
+                    _CALLBACKS_DIR,
+                    live_callback_ids=lambda: {item.trigger_id for item in store.list_records()},
+                )
             shell_path = str(shell_workspace_root / script_path.relative_to(workspace_root))
             return custom_tool_payload(
                 "callback_manager",
                 "ok",
                 script_path=shell_path,
+                expires_at=record.expires_at,
                 instruction=f'When finished, run: bash {shlex.quote(shell_path)} "<short result summary>"',
             )
         except (

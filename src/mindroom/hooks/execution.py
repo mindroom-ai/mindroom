@@ -26,6 +26,8 @@ from mindroom.workflow_runs.limits import validate_max_cost_usd
 
 from .context import (
     AgentLifecycleContext,
+    ApprovalDecidedContext,
+    ApprovalRequestedContext,
     BeforeResponseContext,
     CallHookContext,
     CompactionHookContext,
@@ -98,26 +100,32 @@ class _HookInvocationResult:
     value: object | None = None
 
 
+_ApprovalContext = ApprovalRequestedContext | ApprovalDecidedContext
+
+
 def _scope_agent_name(context: HookContext) -> str | None:
-    agent_name: str | None = None
-    if isinstance(context, CallHookContext | JudgmentCompletedContext | ReactionReceivedContext):
-        agent_name = context.agent_name
-    else:
-        envelope = message_envelope_for_hook_context(context)
-        if envelope is not None:
-            agent_name = envelope.agent_name
-        elif isinstance(context, AgentLifecycleContext):
-            agent_name = context.entity_name
-        elif isinstance(
-            context,
-            CompactionHookContext | SessionHookContext | RoomMemberJoinedContext | RoomMemberLeftContext,
-        ):
-            agent_name = context.agent_name
-    return agent_name
+    if isinstance(
+        context,
+        CallHookContext
+        | JudgmentCompletedContext
+        | ReactionReceivedContext
+        | _ApprovalContext
+        | CompactionHookContext
+        | SessionHookContext
+        | RoomMemberJoinedContext
+        | RoomMemberLeftContext,
+    ):
+        return context.agent_name
+    envelope = message_envelope_for_hook_context(context)
+    if envelope is not None:
+        return envelope.agent_name
+    if isinstance(context, AgentLifecycleContext):
+        return context.entity_name
+    return None
 
 
 def _scope_room_ids(context: HookContext) -> tuple[str, ...]:
-    if isinstance(context, CallHookContext | JudgmentCompletedContext):
+    if isinstance(context, CallHookContext | JudgmentCompletedContext | _ApprovalContext):
         return (context.room_id,) if context.room_id else ()
     envelope = message_envelope_for_hook_context(context)
     if envelope is not None:
@@ -327,6 +335,7 @@ async def emit(
     *,
     continue_on_cancelled: bool = False,
     service: bool = False,
+    should_continue: Callable[[], bool] | None = None,
 ) -> None:
     """Run observer hooks serially for one event; ``service`` marks the runtime's own once-per-process ``bot:ready``."""
     depth = _EMIT_DEPTH.get()
@@ -342,6 +351,8 @@ async def emit(
     token = _EMIT_DEPTH.set(depth + 1)
     try:
         for hook in await _eligible_hooks(registry, event_name, context, service=service):
+            if should_continue is not None and not should_continue():
+                break
             hook_context = _bind_hook_context(registry, hook, context)
             try:
                 await _invoke_hook(hook, hook_context)

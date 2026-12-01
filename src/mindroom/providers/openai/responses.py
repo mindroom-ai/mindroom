@@ -65,6 +65,20 @@ __all__ = ["ResponsesAdapter", "recover_sticky_replay"]
 _STICKY_PROVIDER_ERROR = "can only be processed by the provider that created it"
 
 
+def _effective_organization(settings: ResponsesSettings) -> str | None:
+    """Return the configured organization the Responses wire sends, without exposing the header maps."""
+    client = settings.client_params or {}
+    extra = (settings.request_params or {}).get("extra_headers", settings.extra_headers)
+    defaults = client.get("default_headers", settings.default_headers)
+    for headers in (extra, defaults):
+        if isinstance(headers, Mapping):
+            for name, value in reversed(tuple(headers.items())):
+                if name.lower() == "openai-organization":
+                    return value if isinstance(value, str) else None
+    organization = client.get("organization", settings.organization)
+    return organization if isinstance(organization, str) else None
+
+
 def recover_sticky_replay(
     wire: ResponsesWire,
     settings: ResponsesSettings,
@@ -82,7 +96,7 @@ def recover_sticky_replay(
     # ``request_params.extra_body`` replaces the settings' ``extra_body`` (``responses_request_kwargs``).
     extra_body = params.get("extra_body", settings.extra_body) or {}
     sticky = error.code == ENCRYPTED_REPLAY_REJECTED or isinstance(error, RateLimited)
-    if not sticky or "input" in params or "input" in extra_body:
+    if request.overrides.warm_cache_only or not sticky or "input" in params or "input" in extra_body:
         return None
     if not replays_encrypted_state(request_replay(wire, request)):
         return None
@@ -107,7 +121,12 @@ class ResponsesAdapter:
     @property
     def model_params(self) -> dict[str, Any]:
         """The route's JSON-safe, non-secret settings."""
-        return settings_params(self.settings)
+        settings = self.settings
+        organization = _effective_organization(settings)
+        params = settings.request_params
+        if params is not None and "extra_headers" in params:
+            params = {key: value for key, value in params.items() if key != "extra_headers"}
+        return settings_params(replace(settings, organization=organization, request_params=params))
 
     @property
     def token_counter(self) -> TokenCounter:
@@ -171,7 +190,7 @@ class ResponsesAdapter:
         # Each message replays as its own items, so the answer at ``start`` and what follows it render alone, and only
         # a whole request counts the instructions, tools, and settings (``static``).
         chained = request_replay(self.wire, request).previous_response_id is not None
-        rendered = replace(request, portable_replay=True)
+        rendered = replace(request, portable_replay=True, compact_on_demand=False)
         if start:
             rendered = replace(rendered, messages=request.messages[start:])
         body = sdk_request_body(self._request_kwargs(rendered), SDK_OPTION_KEYS)
@@ -184,6 +203,11 @@ class ResponsesAdapter:
             static=not start,
         )
         parts.flag(request.native_compaction.route if request.native_compaction is not None else None)
+        reasoning, text = body.get("reasoning"), body.get("text")
+        effort = reasoning.get("effort") if isinstance(reasoning, Mapping) else None
+        output_format = text.get("format") if isinstance(text, Mapping) else None
+        if effort is not None or output_format is not None:
+            parts.flag((effort, output_format))
 
     def _marked(self, failure: ProviderError) -> ProviderError:
         """Mark OpenRouter's rejection of encrypted replay items, as an HTTP 400 or as a failed response's error."""
@@ -229,6 +253,9 @@ class ResponsesAdapter:
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Send one Responses request and yield its deltas, usage, and finished turn."""
+        if request.compact_on_demand and not self.capabilities.native_compaction_on_demand:
+            msg = "This Responses route does not support on-demand compaction."
+            raise ValueError(msg)
         timer = TurnTimer()
         kwargs = with_request_headers(await asyncio.to_thread(self._request_kwargs, request))
         accumulator = ResponsesStream(
@@ -236,6 +263,7 @@ class ResponsesAdapter:
             store=request_store(self.wire, request),
             portable_replay=request.portable_replay,
             native_compaction=request.native_compaction,
+            compact_on_demand=request.compact_on_demand,
             conversation_digest=await asyncio.to_thread(conversation_digest, request.messages),
             encrypted_replay_reset=self.wire.reset_scope if request.strip_encrypted_replay else None,
         )

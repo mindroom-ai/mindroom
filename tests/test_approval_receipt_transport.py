@@ -821,3 +821,17 @@ async def test_timed_card_offloads_complete_arguments_before_receipt_enrichment(
     assert "full_arguments_url" not in prepared
     assert prepared["approvable"] is True
     assert content_fits_normal_event({**prepared, "approval_provenance": {"evidence": "x" * 4_000}})
+
+
+@pytest.mark.asyncio
+async def test_card_with_unavailable_argument_evidence_is_not_approvable() -> None:
+    """A local failure offloading arguments leaves a card that cannot be approved."""
+    client = AsyncMock(spec=nio.AsyncClient)
+    client.upload.side_effect = nio.LocalProtocolError("local transport detail")
+    preview = {"arguments": {"input": "sample"}, "arguments_truncated": True}
+    content = {**preview, "full_arguments": {"input": "x" * 70_000}, "approvable": True}
+
+    prepared = await _offload_oversized_full_arguments(client, _ROOM, content)
+
+    assert prepared == {**preview, "approvable": False}
+    client.upload.assert_awaited_once()

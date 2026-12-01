@@ -48,6 +48,7 @@ from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.history.run_checkpoint import is_recovered_run, recover_interrupted_turn
 from mindroom.history.storage import new_scope_session
 from mindroom.history.types import HistoryScope
+from mindroom.hooks import EVENT_TURN_ENDED, TurnLifecycleContext, hook
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import RunMetrics, TokenCounts
@@ -80,9 +81,11 @@ from tests.conftest import (
 )
 from tests.delegation_helpers import CostProbeTools, replay_run_metadata
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.providers.golden_support import pipeline_provider
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _envelope, _noop_typing, _target
 from tests.scripted_agent_helpers import registered_toolkit
+from tests.test_turn_lifecycle_events import _publish_hooks
 from tests.tool_job_helpers import (
     JobApprovalCards,
     continue_stopped_jobs,
@@ -101,6 +104,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.response_runner import ResponseRunner
+    from mindroom.run_telemetry import RunTelemetry
     from mindroom.tool_jobs.runtime import ToolJobRuntime
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -252,10 +256,11 @@ async def _run_turn(
     *turns: Any,  # noqa: ANN401
     cut_short: bool = False,
     streamed: bool = True,
+    track_calls: bool = False,
 ) -> ScriptedModel:
     """Run ``response`` on a model scripted with ``turns``, to its answer or, ``cut_short``, a shutdown at ``stall()``."""
     model = _scripted_model(bot, list(turns))
-    install_model_providers(monkeypatch, {"default": model})
+    install_model_providers(monkeypatch, {"default": pipeline_provider(model) if track_calls else model})
     with patch_response_runner_module(
         should_use_streaming=AsyncMock(return_value=streamed),
         typing_indicator=_noop_typing,
@@ -288,6 +293,14 @@ def _recorded_usage_tokens(bot: AgentBot) -> list[tuple[str, int, int]]:
         metrics = data["metrics"]
         result.append((data["run_id"], metrics["input_tokens"], metrics["output_tokens"]))
     return result
+
+
+def _record_ended_runs(bot: AgentBot, seen: list[RunTelemetry | None]) -> None:
+    @hook(EVENT_TURN_ENDED)
+    async def ended(ctx: TurnLifecycleContext) -> None:
+        seen.append(ctx.run)
+
+    _publish_hooks(bot, [ended])
 
 
 def _stored_runs(runner: ResponseRunner, session_id: str) -> list[RunRecord]:
@@ -533,8 +546,10 @@ async def _completed_research_job(
     runtime: ToolJobRuntime,
     owner: ToolExecutionIdentity,
     delegation_id: str = "deleg-1",
+    *,
+    child_usd: float | None = 0.6,
 ) -> str:
-    """Start a subagent job of ``owner`` that completes at once with a child that cost $0.60; return its id."""
+    """Start a subagent job of ``owner`` that completes at once with a settled cost; return its id."""
     child = DelegationChild(
         delegation_id=delegation_id,
         parent_tool_call_id="call-deleg-1",
@@ -550,7 +565,7 @@ async def _completed_research_job(
         subagent_id="a" * 32,
         agent_mode="standard",
         persona=None,
-        cost_usd=0.6,
+        cost_usd=child_usd,
     )
 
     async def finish() -> BackgroundOutcome:
@@ -587,6 +602,7 @@ async def _run_job_turn(
     turn: str,
     *turns: Any,  # noqa: ANN401
     cut_short: bool = False,
+    track_calls: bool = False,
 ) -> dict[str, Any]:
     """Run the user's turn or the job follow-up on a model scripted with ``turns``; return what its reply reports."""
     runner = unwrap_extracted_collaborator(bot._response_runner)
@@ -596,7 +612,7 @@ async def _run_job_turn(
         event = await bot.journal_principal().load_event(_FOLLOW_UP_ID)
         assert event is not None
         response = runner._run_job_follow_up(event)
-    await _run_turn(monkeypatch, bot, response, *turns, cut_short=cut_short)
+    await _run_turn(monkeypatch, bot, response, *turns, cut_short=cut_short, track_calls=track_calls)
     return {} if cut_short else _final_ai_run_metadata(bot)[1]
 
 
@@ -606,8 +622,10 @@ async def _collect_a_job_then_restart(
     crashed: str,
     *,
     acknowledged: bool = False,
+    child_usd: float | None = 0.6,
+    track_calls: bool = False,
 ) -> tuple[AgentBot, ToolJobRuntime, ConversationKey, str]:
-    """Let the ``crashed`` turn collect a completed $0.60 subagent job and stall, then restart; the job runtime stays.
+    """Let the ``crashed`` turn collect a subagent job and stall, then restart; the job runtime stays.
 
     Unless ``acknowledged``, the crash comes between the checkpoint that saved the job's result and its acknowledgement.
     """
@@ -618,7 +636,7 @@ async def _collect_a_job_then_restart(
     runtime: ToolJobRuntime = await tool_job_runtime(bot.runtime_paths.storage_root)
     _serve_jobs(bot, runtime)
     try:
-        job_id = await _completed_research_job(runtime, owner)
+        job_id = await _completed_research_job(runtime, owner, child_usd=child_usd)
         await _admit_user_message(bot, source_event_id="$asks")
         await bot.journal_principal().admit(
             follow_up_event(key, _FOLLOW_UP_ID, sender_id="@mindroom_general:localhost", now_ms=2),
@@ -631,7 +649,15 @@ async def _collect_a_job_then_restart(
                 "acknowledge_waits",
                 AsyncMock(side_effect=OSError("crashed before acknowledgement")),
             )
-        await _run_job_turn(monkeypatch, bot, crashed, _collect("collect-1"), _stall("s1"), cut_short=True)
+        await _run_job_turn(
+            monkeypatch,
+            bot,
+            crashed,
+            _collect("collect-1"),
+            _stall("s1"),
+            cut_short=True,
+            track_calls=track_calls,
+        )
         assert [ended.job_id for ended in await runtime.ended_jobs(key)] == ([] if acknowledged else [job_id])
         monkeypatch.setattr(runtime, "acknowledge_waits", acknowledge)
         await _simulate_restart(bot, "gen-2")
@@ -639,6 +665,36 @@ async def _collect_a_job_then_restart(
         await runtime.shutdown()
         raise
     return bot, runtime, key, job_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("acknowledged", [False, True])
+async def test_replay_reads_attempts_and_keeps_only_owned_unknown_receipts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    acknowledged: bool,
+) -> None:
+    """An unpriced child survives restart only when the replayed turn acknowledged that job."""
+    bot, runtime, _, _ = await _collect_a_job_then_restart(
+        tmp_path,
+        monkeypatch,
+        "user turn",
+        acknowledged=acknowledged,
+        child_usd=None,
+        track_calls=True,
+    )
+    seen = []
+
+    _record_ended_runs(bot, seen)
+    try:
+        await _run_job_turn(monkeypatch, bot, "user turn", answer("Done.", metrics=_REQ_USAGE), track_calls=True)
+        [run] = seen
+        assert run is not None
+        assert run.cost_unknown is acknowledged
+        assert [call.cost_usd for call in run.provider_calls] == [1.2, 1.2, 1.2]
+        assert [call.run_id == run.run_id for call in run.provider_calls] == [False, False, True]
+    finally:
+        await runtime.shutdown()
 
 
 @pytest.mark.asyncio
@@ -1165,20 +1221,30 @@ async def test_billed_empty_response_retried_before_restart_is_counted_exactly_o
     await _admit_user_message(bot, source_event_id=source)
     request = _user_request(source_event_id=source)
 
+    seen = []
+
+    _record_ended_runs(bot, seen)
     # Attempt 1: empty answer ($1.20, no run row) -> retry charges $0.50 ($1.20) + stalls ($1.20) -> restart #1.
     first = (answer("", metrics=_REQ_USAGE), _charge("c1", 0.5), _stall("s1"))
-    await _run_turn(monkeypatch, bot, runner.generate_response(request), *first, cut_short=True)
+    await _run_turn(monkeypatch, bot, runner.generate_response(request), *first, cut_short=True, track_calls=True)
     await _simulate_restart(bot, "gen-2")
 
     if restarts == 2:
         # Attempt 2: charges $0.10 ($1.20) + stalls ($1.20) -> restart #2.
         attempt = runner.generate_response(request)
-        await _run_turn(monkeypatch, bot, attempt, _charge("c2", 0.1), _stall("s2"), cut_short=True)
+        await _run_turn(monkeypatch, bot, attempt, _charge("c2", 0.1), _stall("s2"), cut_short=True, track_calls=True)
         await _simulate_restart(bot, "gen-3")
 
     # Final replay: charges $0.25 ($1.20) + answers ($1.20).
     final = (_charge("cf", 0.25), answer("Done.", metrics=_REQ_USAGE))
-    await _run_turn(monkeypatch, bot, runner.generate_response(request), *final)
+    await _run_turn(monkeypatch, bot, runner.generate_response(request), *final, track_calls=True)
+    report = seen[-1]
+    assert report is not None
+    stored = _stored_runs(runner, request.response_envelope.target.session_id)
+    [empty_call, *other_calls] = report.provider_calls
+    stored_ids = [run.run_id for run in stored]
+    assert empty_call.run_id not in stored_ids  # This dispatch was stored only in the usage ledger.
+    assert [call.run_id for call in other_calls] == [run_id for run_id in stored_ids for _ in range(2)]
 
     _, ai_run = _final_ai_run_metadata(bot)
     if restarts == 1:
@@ -1305,8 +1371,9 @@ async def test_a_continuation_cut_short_before_its_first_checkpoint_hands_on_wha
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A continuation killed during its first request stored no run, and the next one starts from what it started from."""
+    """An uncheckpointed request leaves spend unknown without losing the earlier subtotal."""
     restarts = []
+    seen = []
 
     async def never_answers() -> None:
         CostProbeTools.stalled.set()
@@ -1320,6 +1387,7 @@ async def test_a_continuation_cut_short_before_its_first_checkpoint_hands_on_wha
             runs = quote_identifier(store.names.log_runs)
             with store.transaction(write=True) as connection:
                 connection.execute(f"DELETE FROM {runs} WHERE seq = (SELECT MAX(seq) FROM {runs})")  # noqa: S608
+            _record_ended_runs(bot, seen)
 
     bot, done, ai_run = await _run_subagent_job_with_restarts(
         tmp_path,
@@ -1343,6 +1411,11 @@ async def test_a_continuation_cut_short_before_its_first_checkpoint_hands_on_wha
     # The first turn's two requests ($2.40) and its receipt ($0.50), and the last continuation's request ($1.20).
     assert child.cost_usd == pytest.approx(4.1)
     assert ai_run["cost"] == {"usd": "2.4", "subagents_usd": "4.1"}
+    [report] = seen
+    assert report is not None
+    assert report.subagents_cost_usd is not None
+    assert float(report.subagents_cost_usd) == pytest.approx(4.1)
+    assert report.cost_unknown
 
 
 @pytest.mark.asyncio

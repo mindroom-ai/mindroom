@@ -732,7 +732,6 @@ async def test_a_contact_turn_shows_only_eyes_and_offers_only_its_contacts_tools
     assert context.supports_native_tool_approval is False
     assert context.include_interactive_questions is False
     assert context.allow_no_report_response is True
-    assert context.compaction_lifecycle is None
     [request] = model.requests
     offered = {tool.name for tool in request.tools}
     assert {"matrix_message", "calculate"} <= offered

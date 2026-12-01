@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, cast
 from mindroom.constants import DURABLE_DELIVERY_ID_KEY
 from mindroom.interactive_models import INTERACTIVE_PROMPT_KEY
 
+from . import approval_signals
 from .identity import decode_thread_id, delivery_transaction_id, encode_thread_id, matrix_user_of_principal
 from .membership_state import claim_membership_epoch
 from .models import DeliveryStage, MatrixDelivery, ReplyRowFacts, UnreadableMatrixDelivery
@@ -41,8 +42,8 @@ if TYPE_CHECKING:
 
 _OUTBOX_COLUMNS = """
     delivery_id, stage, event_type, room_id, membership_epoch, thread_id, transaction_id,
-    payload_json, result_json, edits_event_id, acknowledged_event_id, created_at_ns,
-    attempted, retired, permanent_failure_reason, sending_device_id,
+    payload_json, response_intent_json, result_json, edits_event_id, edit_target_pending, acknowledged_event_id,
+    created_at_ns, attempted, retired, permanent_failure_reason, sending_device_id,
     reply_id, span_id, reply_sequence, reply_row_json
 """
 _DELIVERY_STAGE_VALUES = frozenset(item.value for item in DeliveryStage)
@@ -77,19 +78,12 @@ def _delivery_payload_json(
     payload: Mapping[str, object],
 ) -> str:
     """Return the canonical stored Matrix payload, including its identity."""
-    return json.dumps(
-        matrix_delivery_payload(principal_id, delivery_id, stage, payload),
-        ensure_ascii=True,
-        separators=(",", ":"),
-        sort_keys=True,
-    )
+    return _canonical_json(matrix_delivery_payload(principal_id, delivery_id, stage, payload))
 
 
-def _delivery_result_json(result: Mapping[str, object] | None) -> str | None:
-    """Return canonical local result JSON without mixing it into wire content."""
-    if result is None:
-        return None
-    return json.dumps(dict(result), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+def _canonical_json(value: Mapping[str, object]) -> str:
+    """Encode a JSON object deterministically for storage and exact CAS comparisons."""
+    return json.dumps(dict(value), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
 
 
 def _delivery_identity(content: Mapping[str, object] | None) -> tuple[str, str, DeliveryStage] | None:
@@ -136,7 +130,8 @@ def enqueue(
     room_id: str,
     membership_epoch: int,
     thread_id: str | None,
-    payload: Mapping[str, object],
+    payload: Mapping[str, object] | None = None,
+    response_intent: Mapping[str, object] | None = None,
     edits_event_id: str | None,
     result: Mapping[str, object] | None = None,
     edit_target_pending: bool = False,
@@ -147,6 +142,9 @@ def enqueue(
     reply_row: ReplyRowFacts | None = None,
 ) -> str | None:
     """Record delivery intent without changing its durable membership owner."""
+    if (payload is None) == (response_intent is None):
+        msg = "A Matrix delivery requires exactly one of payload or response_intent"
+        raise ValueError(msg)
     if permanent_failure_reason is not None and not permanent_failure_reason:
         msg = "A permanent Matrix delivery failure requires a reason"
         raise ValueError(msg)
@@ -188,16 +186,17 @@ def enqueue(
         """
         INSERT INTO matrix_delivery_outbox (
             principal_id, delivery_id, stage, event_type, room_id, membership_epoch,
-            thread_id, transaction_id, payload_json, result_json, edits_event_id,
+            thread_id, transaction_id, payload_json, response_intent_json, result_json, edits_event_id,
             edit_target_pending, attempted, permanent_failure_reason, created_at_ns,
             reply_id, span_id, reply_sequence, reply_row_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (principal_id, delivery_id, stage) DO UPDATE SET
             room_id = excluded.room_id,
             membership_epoch = excluded.membership_epoch,
             thread_id = excluded.thread_id,
             event_type = excluded.event_type,
             payload_json = excluded.payload_json,
+            response_intent_json = excluded.response_intent_json,
             result_json = excluded.result_json,
             edits_event_id = excluded.edits_event_id,
             edit_target_pending = excluded.edit_target_pending,
@@ -218,8 +217,9 @@ def enqueue(
             membership_epoch,
             encode_thread_id(thread_id),
             transaction_id,
-            _delivery_payload_json(principal_id, delivery_id, stage, payload),
-            _delivery_result_json(result),
+            None if payload is None else _delivery_payload_json(principal_id, delivery_id, stage, payload),
+            None if response_intent is None else _canonical_json(response_intent),
+            None if result is None else _canonical_json(result),
             edits_event_id,
             int(edit_target_pending),
             permanent_failure_reason,
@@ -231,6 +231,64 @@ def enqueue(
         ),
     )
     return transaction_id
+
+
+def materialize_intent(
+    transaction: Transaction,
+    principal_id: str,
+    *,
+    delivery_id: str,
+    stage: DeliveryStage,
+    expected_response_intent: Mapping[str, object],
+    expected_result: Mapping[str, object] | None,
+    payload: Mapping[str, object],
+    result: Mapping[str, object] | None,
+    edits_event_id: str | None = None,
+) -> bool:
+    """Install a wire payload only if the intent and result read before preparation are unchanged."""
+    installed = transaction.fetchone(
+        """
+        UPDATE matrix_delivery_outbox
+        SET payload_json = ?, response_intent_json = NULL, result_json = ?,
+            edits_event_id = COALESCE(?, edits_event_id), edit_target_pending = 0
+        WHERE principal_id = ? AND delivery_id = ? AND stage = ?
+          AND attempted = 0 AND retired = 0 AND acknowledged_event_id IS NULL AND permanent_failure_reason IS NULL
+          AND payload_json IS NULL AND response_intent_json = ? AND result_json IS NOT DISTINCT FROM ?
+          AND (edit_target_pending = 0 OR CAST(? AS TEXT) IS NOT NULL)
+        RETURNING delivery_id
+        """,
+        (
+            _delivery_payload_json(principal_id, delivery_id, stage, payload),
+            None if result is None else _canonical_json(result),
+            edits_event_id,
+            principal_id,
+            delivery_id,
+            stage.value,
+            _canonical_json(expected_response_intent),
+            None if expected_result is None else _canonical_json(expected_result),
+            edits_event_id,
+        ),
+    )
+    return installed is not None
+
+
+def _delete_superseded_initial(transaction: Transaction, principal_id: str, *, delivery_id: str) -> bool:
+    """Withdraw a never-attempted INITIAL if FINAL does not need it to bind a target."""
+    deleted = transaction.fetchone(
+        """
+        DELETE FROM matrix_delivery_outbox
+        WHERE principal_id = ? AND delivery_id = ? AND stage = 'initial' AND attempted = 0
+          AND EXISTS (
+              SELECT 1 FROM matrix_delivery_outbox AS final
+              WHERE final.principal_id = matrix_delivery_outbox.principal_id
+                AND final.delivery_id = matrix_delivery_outbox.delivery_id
+                AND final.stage = 'final' AND final.edit_target_pending = 0
+          )
+        RETURNING delivery_id
+        """,
+        (principal_id, delivery_id),
+    )
+    return deleted is not None
 
 
 def is_attempted(
@@ -311,16 +369,28 @@ def claim(  # noqa: C901, PLR0911
     checks atomic with both claiming and insertion on PostgreSQL as well as
     SQLite.
     """
-    _lock_delivery_stages(transaction, principal_id, delivery_id)
+    if stage is not DeliveryStage.INITIAL:
+        _lock_delivery_stages(transaction, principal_id, delivery_id)
+    # Lock the current row as well: a concurrent enqueue could otherwise replace
+    # its materialized payload with a new response intent before the claim writes.
     current = transaction.fetchone(
         """
-        SELECT attempted, retired, permanent_failure_reason, edits_event_id, edit_target_pending, reply_id
-        FROM matrix_delivery_outbox
+        UPDATE matrix_delivery_outbox SET attempted = attempted
         WHERE principal_id = ? AND delivery_id = ? AND stage = ?
+        RETURNING attempted, retired, permanent_failure_reason, edits_event_id, edit_target_pending, reply_id,
+                  payload_json IS NOT NULL AS materialized
         """,
         (principal_id, delivery_id, stage.value),
     )
     if current is None or bool(current["retired"]) or current["permanent_failure_reason"] is not None:
+        return None
+    if (
+        stage is DeliveryStage.INITIAL
+        and not current["attempted"]
+        and _delete_superseded_initial(transaction, principal_id, delivery_id=delivery_id)
+    ):
+        return None
+    if not current["materialized"]:
         return None
     if current["reply_id"] is not None and bool(current["edit_target_pending"]):
         target = _resolve_reply_edit_target(
@@ -333,23 +403,6 @@ def claim(  # noqa: C901, PLR0911
         if target is None:
             return None
         current = {**current, "edits_event_id": target, "edit_target_pending": 0}
-    if stage is DeliveryStage.INITIAL and not bool(current["attempted"]):
-        final = transaction.fetchone(
-            """
-            SELECT edit_target_pending FROM matrix_delivery_outbox
-            WHERE principal_id = ? AND delivery_id = ? AND stage = ?
-            """,
-            (principal_id, delivery_id, DeliveryStage.FINAL.value),
-        )
-        if final is not None and not bool(final["edit_target_pending"]):
-            transaction.execute(
-                """
-                DELETE FROM matrix_delivery_outbox
-                WHERE principal_id = ? AND delivery_id = ? AND stage = ? AND attempted = 0
-                """,
-                (principal_id, delivery_id, DeliveryStage.INITIAL.value),
-            )
-            return None
     current_edits_event_id = current["edits_event_id"]
     if stage is DeliveryStage.FINAL and bool(current["edit_target_pending"]):
         initial = transaction.fetchone(
@@ -390,16 +443,8 @@ def claim(  # noqa: C901, PLR0911
         """,
         (sending_device_id, principal_id, delivery_id, stage.value),
     )
-    row = transaction.fetchone(
-        f"""
-        SELECT {_OUTBOX_COLUMNS} FROM matrix_delivery_outbox
-        WHERE principal_id = ? AND delivery_id = ? AND stage = ?
-        """,  # noqa: S608 - a fixed column list, not interpolated input
-        (principal_id, delivery_id, stage.value),
-    )
-    if row is None:
-        return None
-    return replace(_delivery(row), attempted=marked is None)
+    delivery = load(transaction, principal_id, delivery_id=delivery_id, stage=stage)
+    return None if delivery is None else replace(delivery, attempted=marked is None)
 
 
 def record_matrix_delivery_device(
@@ -481,6 +526,7 @@ def acknowledge(
             """,
             (event_id, principal_id, delivery_id),
         )
+        _signal_shown_request_card(transaction, principal_id, delivery_id=delivery_id, event_id=event_id)
         # A reply row takes its edit target from its reply when it is claimed.
         transaction.execute(
             """
@@ -496,6 +542,31 @@ def acknowledge(
     return bound is not None
 
 
+def _signal_shown_request_card(transaction: Transaction, principal_id: str, *, delivery_id: str, event_id: str) -> None:
+    """Signal the first showing of the request card this delivery carries, while its call is undecided."""
+    row = transaction.fetchone(
+        """
+        SELECT cards.room_id, initial.payload_json
+        FROM approval_cards AS cards
+        INNER JOIN matrix_delivery_outbox AS initial
+          ON initial.principal_id = cards.principal_id
+         AND initial.delivery_id = cards.delivery_id
+         AND initial.stage = 'initial'
+        JOIN approval_calls AS calls
+          ON calls.owner_id = cards.owner_id
+         AND calls.generation = cards.generation
+         AND calls.tool_call_id = cards.tool_call_id
+        WHERE cards.principal_id = ? AND cards.delivery_id = ? AND cards.kind = 'request' AND calls.decision IS NULL
+        """,
+        (principal_id, delivery_id),
+    )
+    if row is not None:
+        approval_signals.shown(
+            transaction,
+            approval_signals.ShownCard(delivery_id, event_id, str(row["room_id"]), json.loads(row["payload_json"])),
+        )
+
+
 def record_permanent_failure(
     transaction: Transaction,
     principal_id: str,
@@ -503,6 +574,7 @@ def record_permanent_failure(
     delivery_id: str,
     stage: DeliveryStage,
     reason: str,
+    expected_response_intent: Mapping[str, object] | None = None,
 ) -> tuple[tuple[tuple[str, DeliveryStage], ...], str | None]:
     """Stop retrying one refused immutable payload.
 
@@ -512,15 +584,17 @@ def record_permanent_failure(
     if not reason:
         msg = "A permanent Matrix delivery failure requires a reason"
         raise ValueError(msg)
+    intent = None if expected_response_intent is None else _canonical_json(expected_response_intent)
     failed = transaction.fetchone(
         """
         UPDATE matrix_delivery_outbox SET permanent_failure_reason = ?
         WHERE principal_id = ? AND delivery_id = ? AND stage = ?
           AND acknowledged_event_id IS NULL AND retired = 0
           AND permanent_failure_reason IS NULL
+          AND (CAST(? AS TEXT) IS NULL OR (attempted = 0 AND payload_json IS NULL AND response_intent_json = ?))
         RETURNING delivery_id
         """,
-        (reason, principal_id, delivery_id, stage.value),
+        (reason, principal_id, delivery_id, stage.value, intent, intent),
     )
     failed_rows: list[tuple[str, DeliveryStage]] = []
     if failed is not None:
@@ -811,6 +885,28 @@ def load(
     return None if row is None else _delivery(row)
 
 
+def retire_unattempted_intent(
+    transaction: Transaction,
+    principal_id: str,
+    *,
+    delivery_id: str,
+    stage: DeliveryStage,
+    membership_epoch: int,
+) -> bool:
+    """Retire a stale intent only if it still cannot have produced a Matrix event."""
+    retired = transaction.fetchone(
+        """
+        UPDATE matrix_delivery_outbox SET retired = 1
+        WHERE principal_id = ? AND delivery_id = ? AND stage = ? AND membership_epoch = ?
+          AND attempted = 0 AND payload_json IS NULL AND retired = 0
+          AND acknowledged_event_id IS NULL AND permanent_failure_reason IS NULL
+        RETURNING delivery_id
+        """,
+        (principal_id, delivery_id, stage.value, membership_epoch),
+    )
+    return retired is not None
+
+
 def retire(
     transaction: Transaction,
     principal_id: str,
@@ -847,16 +943,18 @@ def retire(
     return replace(delivery, retired=True)
 
 
+def _outbox_json_object(row: Row, column: str) -> dict[str, object] | None:
+    raw = row[column]
+    if raw is None:
+        return None
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        msg = f"Outbox {column} for delivery {row['delivery_id']!r} is not an object"
+        raise TypeError(msg)
+    return value
+
+
 def _delivery(row: Row) -> MatrixDelivery:
-    payload = json.loads(row["payload_json"])
-    if not isinstance(payload, dict):
-        msg = f"Outbox payload for delivery {row['delivery_id']!r} is not an object"
-        raise TypeError(msg)
-    raw_result = cast("str | None", row["result_json"])
-    result = None if raw_result is None else json.loads(raw_result)
-    if result is not None and not isinstance(result, dict):
-        msg = f"Outbox result for delivery {row['delivery_id']!r} is not an object"
-        raise TypeError(msg)
     return MatrixDelivery(
         delivery_id=row["delivery_id"],
         stage=DeliveryStage(row["stage"]),
@@ -865,11 +963,13 @@ def _delivery(row: Row) -> MatrixDelivery:
         membership_epoch=int(row["membership_epoch"]),
         thread_id=decode_thread_id(row["thread_id"]),
         transaction_id=row["transaction_id"],
-        payload=payload,
+        payload=_outbox_json_object(row, "payload_json"),
+        response_intent=_outbox_json_object(row, "response_intent_json"),
         edits_event_id=row["edits_event_id"],
+        edit_target_pending=bool(row["edit_target_pending"]),
         acknowledged_event_id=row["acknowledged_event_id"],
         created_at_ns=int(row["created_at_ns"]),
-        result=result,
+        result=_outbox_json_object(row, "result_json"),
         attempted=bool(row["attempted"]),
         retired=bool(row["retired"]),
         permanent_failure_reason=row["permanent_failure_reason"],
@@ -882,10 +982,7 @@ def _delivery(row: Row) -> MatrixDelivery:
 
 
 def _reply_row_json(facts: ReplyRowFacts) -> str:
-    stored: dict[str, object] = {"placeholder_only": facts.placeholder_only}
-    if facts.new_text is not None:
-        stored["new_text"] = facts.new_text
-    return json.dumps(stored, sort_keys=True, separators=(",", ":"))
+    return _canonical_json({"placeholder_only": facts.placeholder_only})
 
 
 def _reply_row(stored: str) -> ReplyRowFacts:

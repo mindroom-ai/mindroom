@@ -16,7 +16,7 @@ from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.lifecycle import prepare_child_turn
 from mindroom.delegation.sessions import reserve_subagent_turn
 from mindroom.delegation.state import CONTINUE_SUBAGENT, DelegationExecutor, SubagentPersona
-from mindroom.delegation.targets import resolve_follow_up_target, resolve_fresh_target
+from mindroom.delegation.targets import lookup_follow_up_target, resolve_follow_up_target, resolve_fresh_target
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.test_delegation_direct_audit import _identity
@@ -170,6 +170,14 @@ async def test_follow_up_target_resolves_unique_prefix_once_to_full_id(tmp_path:
     await reserve_subagent_turn(retained, owner=owner, runtime_paths=paths)
     prefix = retained.subagent_id[:8]
     common = {"owner": owner, "config": config, "runtime_paths": paths, "depth": 0}
+
+    wrong_id = retained.subagent_id[:-1] + ("0" if retained.subagent_id[-1] != "0" else "1")
+    lookup = await lookup_follow_up_target({"subagent_id": wrong_id, "message": "Again"}, **common)
+    assert lookup.target is None
+    assert lookup.unavailable
+    assert (
+        lookup.refusal == f'Subagent ID is not available in this conversation. Did you mean "{retained.subagent_id}"?'
+    )
 
     target = await resolve_follow_up_target({"subagent_id": prefix, "message": "Again"}, **common)
     assert not isinstance(target, str)

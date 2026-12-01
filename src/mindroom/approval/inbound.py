@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.approval.tool_approval import (
+    ApprovalActionResult,
     MatrixApprovalAction,
     handle_matrix_approval_action,
 )
@@ -115,10 +116,10 @@ async def handle_tool_approval_action(
     action: Literal["revoke_auto_approval"] | None = None,
     grant_id: str | None = None,
     scheduled_scope: str | None = None,
-) -> bool:
+) -> ApprovalActionResult:
     """Resolve one approval action only when the sender still has access."""
     if approval_event_id is None:
-        return False
+        return ApprovalActionResult(consumed=False)
     requester_id = resolve_human_requester_alias(sender_id, config, runtime_paths)
 
     def authorize_responder(entity_name: str) -> bool:
@@ -164,7 +165,7 @@ async def handle_tool_approval_action(
             thread_id=result.thread_id,
             reason=result.error_reason,
         )
-    return result.consumed
+    return result
 
 
 async def handle_tool_approval_response_event(
@@ -221,16 +222,18 @@ async def maybe_handle_tool_approval_reply(
     relates_to = content.get("m.relates_to") if isinstance(content, dict) else None
     if event_info.is_thread and isinstance(relates_to, dict) and relates_to.get("is_falling_back") is True:
         return False
-    return await handle_tool_approval_action(
-        room=room,
-        sender_id=event.sender,
-        config=config,
-        runtime_paths=runtime_paths,
-        orchestrator=orchestrator,
-        logger=logger,
-        approval_event_id=reply_to_event_id,
-        status="denied",
-        reason=strip_matrix_rich_reply_fallback(event.body),
-        before_consume=before_consume,
-        membership_index=membership_index,
-    )
+    return (
+        await handle_tool_approval_action(
+            room=room,
+            sender_id=event.sender,
+            config=config,
+            runtime_paths=runtime_paths,
+            orchestrator=orchestrator,
+            logger=logger,
+            approval_event_id=reply_to_event_id,
+            status="denied",
+            reason=strip_matrix_rich_reply_fallback(event.body),
+            before_consume=before_consume,
+            membership_index=membership_index,
+        )
+    ).consumed

@@ -16,7 +16,7 @@ from mindroom.providers.openai.legacy_response_replay import legacy_tool_search_
 if TYPE_CHECKING:
     from mindroom.llm.messages import Message
 
-__all__ = ["RESPONSE_OUTPUT_KEY", "assistant_replay_items", "recorded_output"]
+__all__ = ["RESPONSE_OUTPUT_KEY", "assistant_replay_items", "recorded_output", "replay_safe_compaction"]
 
 RESPONSE_OUTPUT_KEY = "mindroom_response_output"
 _TOOL_SEARCH_ITEM_TYPES = frozenset({"tool_search_call", "tool_search_output"})
@@ -26,6 +26,15 @@ def recorded_output(message: Message) -> list[dict[str, Any]] | None:
     """Return the ordered output items the response behind ``message`` recorded, or None when it recorded none."""
     items = (message.provider_data or {}).get(RESPONSE_OUTPUT_KEY)
     return items if isinstance(items, list) else None
+
+
+def replay_safe_compaction(item: dict[str, Any]) -> dict[str, Any]:
+    """Keep only the compaction fields the input API accepts, including for previously stored output."""
+    return (
+        {key: value for key, value in item.items() if key in {"type", "id", "encrypted_content"}}
+        if item.get("type") == "compaction"
+        else item
+    )
 
 
 def assistant_replay_items(
@@ -42,7 +51,7 @@ def assistant_replay_items(
     """
     encrypted = encrypted and message.meta.fallback_model is None
     if encrypted and (checkpoint := checkpoint_items(message, native_route)):
-        return checkpoint
+        return [replay_safe_compaction(item) for item in checkpoint]
     calls = _function_call_items(message)
     output = recorded_output(message)
     if output is None:

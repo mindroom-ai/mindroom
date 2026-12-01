@@ -28,7 +28,6 @@ from uuid import uuid4
 import aiohttp
 import nio
 import pytest
-from mcp.types import CallToolResult, TextContent
 from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
 from typer.testing import CliRunner
 
@@ -88,7 +87,28 @@ if TYPE_CHECKING:
     from collections.abc import Buffer
 
     from mindroom.constants import RuntimePaths
-    from mindroom.desktop.playwright_mcp import PlaywrightMCPBrowserProvider
+    from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
+
+
+@pytest.fixture(scope="module")
+def _browser_relay_socket_root() -> object:
+    import tempfile  # noqa: PLC0415
+
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="mr-nh-") as sock_dir:
+        yield Path(sock_dir)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_browser_relay_socket(
+    _browser_relay_socket_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from uuid import uuid4  # noqa: PLC0415
+
+    monkeypatch.setenv(
+        "MINDROOM_BROWSER_RELAY_SOCKET",
+        str(_browser_relay_socket_root / f"{uuid4().hex[:8]}" / "r.sock"),
+    )
 
 
 def _config_payload() -> dict[str, object]:
@@ -750,7 +770,22 @@ async def test_running_bridge_reports_the_session_it_opened_not_a_later_saved_lo
 
 
 def _offline_host(tmp_path: Path, offline: _OfflineMatrix) -> NativeDesktopHost:
-    return _host(tmp_path, runtime_factory=offline.runtime)
+    from mindroom.desktop.browser_extension_hub import BrowserExtensionHub  # noqa: PLC0415
+
+    hub = BrowserExtensionHub()
+    return NativeDesktopHost(
+        runtime_paths(tmp_path),
+        helper_version="1.2.3",
+        dependencies=NativeHostDependencies(
+            runtime_factory=lambda paths, config: NativeBridgeRuntime(
+                paths,
+                config,
+                offline.deps,
+                extension_hub=hub,
+            ),
+            extension_hub=hub,
+        ),
+    )
 
 
 async def _shell_host(
@@ -1014,29 +1049,29 @@ async def test_native_status_lists_handles_and_can_kill_one(
     await host.shutdown()
 
 
-class _LiveExtensionSession:
-    """A started extension session that answers every MCP call until it is closed."""
-
-    running = True
-
-    async def call_tool(self, _name: str, _arguments: dict[str, object]) -> CallToolResult:
-        return CallToolResult(content=[TextContent(type="text", text="- 0: (current) [Example](https://example.org)")])
-
-    async def close(self) -> None:
-        self.running = False
-
-
 @pytest.mark.asyncio
 async def test_native_status_reports_a_remotely_started_browser_session_as_connected(
     offline_runtime_session: _OfflineMatrix,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Status follows the provider's live session, not only the local connect and disconnect buttons."""
+    """Status follows the provider's live session and extension hub state."""
     host, bridge = await _shell_host(tmp_path, offline_runtime_session, monkeypatch, browser=True)
-    browser = cast("PlaywrightMCPBrowserProvider", bridge.browser_provider)
-    monkeypatch.setattr(browser, "_new_session", _LiveExtensionSession)
+    browser = cast("LocalPlaywrightDesktopBrowser", bridge.browser_provider)
+    running = False
+
+    async def fake_execute(action: str, _parameters: dict[str, object]) -> object:
+        nonlocal running
+        if action == "start":
+            running = True
+        elif action == "stop":
+            running = False
+        return SimpleNamespace(payload={"running": running, "status": "ok"}, image=None)
+
+    monkeypatch.setattr(browser, "execute", fake_execute)
+    monkeypatch.setattr(type(browser), "running", property(lambda _self: running))
     assert host.status()["browser"]["extension"] == "disconnected"
+    assert host.status()["browser"]["stable_targeting"] is True
 
     # A lease holder's remote browser start runs on the bridge's provider, not through connect_browser.
     await browser.execute("start", {})
@@ -1045,6 +1080,7 @@ async def test_native_status_reports_a_remotely_started_browser_session_as_conne
     await browser.execute("stop", {})
     assert host.status()["browser"]["extension"] == "disconnected"
     await host.shutdown()
+    await host.extension_hub.stop()
 
 
 class _RecordingOutput(io.BytesIO):
@@ -2204,6 +2240,12 @@ def test_stream_caps_regular_requests_and_preserves_revoke_lane(immediate_action
             finally:
                 self.active -= 1
 
+        def add_status_change_listener(self, _callback: object) -> object:
+            return lambda: None
+
+        async def start_extension_hub(self) -> None:
+            return None
+
         async def shutdown(self) -> None:
             self.release.set()
 
@@ -3072,7 +3114,7 @@ def test_set_browser_config_supports_profile_and_cdp_modes_and_connects_without_
         asyncio.run(host.handle(_request("stop")))
 
     # With Playwright + executable present, profile mode does NOT require npx to report runtime available or connect.
-    monkeypatch.setattr("mindroom.desktop.native_host.shutil.which", lambda _cmd: None)
+    monkeypatch.setattr("mindroom.desktop.local_browser_runtime.shutil.which", lambda _cmd: None)
     assert host.status()["browser"]["runtime"] == "available"
     asyncio.run(host.handle(_request("start")))
     connected = asyncio.run(host.handle(_request("browser_connect")))
@@ -3110,3 +3152,107 @@ def test_set_browser_config_supports_profile_and_cdp_modes_and_connects_without_
     loaded = load_native_config(native_config_path(tmp_path))
     assert loaded.browser.mode == "cdp"
     assert loaded.browser.cdp_url == "http://127.0.0.1:9222"
+
+
+@pytest.mark.asyncio
+async def test_native_host_browser_extension_state_tracks_session_separately_from_live_peer(tmp_path: Path) -> None:
+    """browser.extension reflects provider session state while browser.extension_peer tracks live hub peers."""
+    import struct  # noqa: PLC0415
+    import tempfile  # noqa: PLC0415
+
+    from mindroom.desktop.browser_extension_hub import BrowserExtensionHub  # noqa: PLC0415
+
+    class _BrowserToggleRuntime(FakeRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.browser_connected = False
+
+        async def connect_browser(self) -> None:
+            self.browser_connected = True
+
+        async def disconnect_browser(self) -> None:
+            self.browser_connected = False
+
+        def status(self) -> dict[str, object]:
+            return {**super().status(), "browser_connected": self.browser_connected}
+
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="mr-peer-") as sock_dir:
+        sock_path = Path(sock_dir) / "relay.sock"
+        hub = BrowserExtensionHub(socket_path=sock_path)
+        peer_connected, peer_gone_evt = asyncio.Event(), asyncio.Event()
+        hub.add_active_peer_listener(lambda peer: peer_connected.set() if peer is not None else peer_gone_evt.set())
+        runtime = _BrowserToggleRuntime()
+        host = NativeDesktopHost(
+            runtime_paths(tmp_path),
+            helper_version="1.2.3",
+            dependencies=NativeHostDependencies(
+                runtime_factory=lambda _paths, _config: runtime,
+                extension_hub=hub,
+            ),
+        )
+        await host.start_extension_hub()
+        _reader, writer = await asyncio.open_unix_connection(str(sock_path))
+        try:
+            hello = json.dumps(
+                {
+                    "t": "hello",
+                    "browserName": "Brave",
+                    "userAgent": "Mozilla/5.0 Chrome/135.0.0.0",
+                    "extensionVersion": "1.0.0",
+                    "instanceId": "peer-state-test",
+                    "paused": False,
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+            writer.write(struct.pack("<I", len(hello)) + hello)
+            await writer.drain()
+            await asyncio.wait_for(peer_connected.wait(), timeout=2.0)
+
+            # 1. Browser disabled: live peer is connected, but browser.extension stays disabled.
+            await host.handle(_request("configure", expected_revision=0, config=_config_payload()))
+            disabled_browser = cast("dict[str, Any]", host.status()["browser"])
+            assert disabled_browser["extension"] == "disabled"
+            assert (
+                disabled_browser["extension_peer"]["state"],
+                disabled_browser["extension_peer"]["browser_name"],
+            ) == (
+                "connected",
+                "Brave",
+            )
+
+            # 2. Browser enabled + stopped: live peer is connected, but session is disconnected.
+            await host.handle(
+                _request(
+                    "set_browser_config",
+                    expected_revision=1,
+                    browser={"enabled": True, "mode": "extension"},
+                ),
+            )
+            enabled_stopped = cast("dict[str, Any]", host.status()["browser"])
+            assert enabled_stopped["extension"] == "disconnected"
+            assert enabled_stopped["extension_peer"]["state"] == "connected"
+
+            # 3. Bridge started + browser connected: both extension and extension_peer report connected.
+            await host.handle(_request("start"))
+            await host.handle(_request("browser_connect"))
+            connected = cast("dict[str, Any]", host.status()["browser"])
+            assert connected["extension"] == "connected"
+            assert connected["extension_peer"]["state"] == "connected"
+
+            # 4. Browser disconnected: browser.extension flips to disconnected while live peer stays connected.
+            await host.handle(_request("browser_disconnect"))
+            disconnected = cast("dict[str, Any]", host.status()["browser"])
+            assert disconnected["extension"] == "disconnected"
+            assert disconnected["extension_peer"]["state"] == "connected"
+
+            # 5. Live peer disconnects: extension_peer flips to waiting while browser.extension stays disconnected.
+            writer.close()
+            await writer.wait_closed()
+            await asyncio.wait_for(peer_gone_evt.wait(), timeout=2.0)
+            peer_gone = cast("dict[str, Any]", host.status()["browser"])
+            assert peer_gone["extension"] == "disconnected"
+            assert peer_gone["extension_peer"]["state"] == "waiting"
+        finally:
+            writer.close()
+            await host.shutdown()
+            await hub.stop()

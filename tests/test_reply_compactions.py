@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, replace
 from typing import Any, Literal
+from unittest.mock import AsyncMock
 
 import nio
 import pytest
@@ -22,6 +23,7 @@ from mindroom.history.types import (
     CompactionLifecycleStart,
     CompactionMode,
     CompactionOutcome,
+    PendingIdleCompaction,
 )
 from mindroom.matrix.large_messages import prepare_large_message
 from tests.history_helpers import RecordingCompactionLifecycle
@@ -329,6 +331,47 @@ def test_after_tool_and_phase_read_once_at_start() -> None:
     content = recorder.content()
     assert content is not None
     assert (content[0]["after_tool"], content[0]["phase"]) == (2, "pre_turn")
+
+
+@pytest.mark.asyncio
+async def test_idle_entries_are_idempotent_but_cannot_be_added_after_progress() -> None:
+    """A started reply accepts a repeat of its idle entry, but no new one."""
+    recorder = ReplyCompactions()
+    reply = _Reply()
+    recorder.bind(reply)
+    pending = PendingIdleCompaction(
+        "idle-1",
+        123,
+        456,
+        "m" * 400,
+        800,
+        80,
+        2,
+        2,
+        summary_row_id=1,
+        checkpoint_message_id="anchor",
+        checkpoint_route="route",
+    )
+    clear = AsyncMock()
+    assert not recorder.has_pending_acknowledgments()
+    assert recorder.record_idle(pending, clear)
+    assert recorder.has_pending_acknowledgments()
+    assert recorder.version == 1
+    reply.progressed = True
+    assert recorder.record_idle(pending, clear)
+    assert not recorder.record_idle(replace(pending, id="idle-2"), clear)
+    assert recorder.version == 1
+    content = recorder.content()
+    assert content is not None
+    [entry] = content
+    assert entry["summary_model"] == "m" * 120 + "…"
+    assert {"history_budget_tokens", "summary_row_id", "checkpoint_message_id", "checkpoint_route"}.isdisjoint(entry)
+    await recorder.mark_delivered([{"id": "another-entry"}])
+    clear.assert_not_awaited()
+    await recorder.mark_delivered(content)
+    await recorder.mark_delivered(content)
+    clear.assert_awaited_once()
+    assert not recorder.has_pending_acknowledgments()
 
 
 def test_unbound_recorder_anchors_at_zero() -> None:

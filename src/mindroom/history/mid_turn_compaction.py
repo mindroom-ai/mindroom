@@ -249,6 +249,20 @@ class _Policy:
     sizer: RequestSizer
 
 
+def _mid_turn_trigger(policy: _Policy, request: ModelRequest) -> int | None:
+    """Pre-reply owns the soft trigger until the current turn has an exchange, including on resume."""
+    limit, native = policy.limit, request.native_compaction
+    if (
+        limit is not None
+        and policy.sizer.model.capabilities.native_compaction_client_triggered
+        and native is not None
+        and native.threshold is not None
+        and any(message.role == "assistant" and not message.from_history for message in request.messages)
+    ):
+        return min(limit, native.threshold)
+    return limit
+
+
 async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> None:
     messages = state.messages
     live_request = state.request()
@@ -263,19 +277,22 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
         return
     # Sizing can tokenize the whole request, so it stays off the event loop that serves every room.
     request_size = await asyncio.to_thread(policy.sizer.size, live_request)
-    if not requested and (policy.limit is None or request_size.tokens <= policy.limit):
-        return
-    if (
-        not requested
-        and scope_fold is not None
-        and await _prune_before_fold(
-            policy,
-            state,
-            scope_fold,
-            live_request,
-            request_size,
-            allowed=compaction.allow_tool_output_pruning,
-            pruned_tool_output_version=compaction.pruned_tool_output_version,
+    trigger = _mid_turn_trigger(policy, live_request)
+    if not requested and (
+        trigger is None
+        or request_size.tokens <= trigger
+        or (
+            scope_fold is not None
+            and await _prune_before_fold(
+                policy,
+                state,
+                scope_fold,
+                live_request,
+                request_size,
+                trigger=trigger,
+                allowed=compaction.allow_tool_output_pruning,
+                pruned_tool_output_version=compaction.pruned_tool_output_version,
+            )
         )
     ):
         return
@@ -305,7 +322,11 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
     _require_fit(policy, fold.rewritten_tokens, fold.summary_message)
     if fold.commit is not None:
         await fold.commit()
-    _disable_native_compaction(state, requested=requested)
+    _disable_native_compaction(
+        state,
+        requested=requested,
+        client_triggered=compaction.model.capabilities.native_compaction_client_triggered,
+    )
     if policy.limit is not None and fold.rewritten_tokens > policy.limit:
         # What stays (system prompt, tools, summary, prompt) exceeds the replay window on its own; compacting again
         # would only summarize each new tool result before the model ever saw it.
@@ -323,14 +344,16 @@ async def _prune_before_fold(
     live_request: ModelRequest,
     before: RequestSize,
     *,
+    trigger: int,
     allowed: bool,
     pruned_tool_output_version: int,
 ) -> bool:
     store, session = scope_fold
-    if (
-        policy.limit is None
-        or has_in_turn_fallback(state.messages)
-        or not can_prune_tool_outputs(policy.sizer.model, live_request, session.runs, allowed=allowed)
+    if has_in_turn_fallback(state.messages) or not can_prune_tool_outputs(
+        policy.sizer.model,
+        live_request,
+        session.runs,
+        allowed=allowed,
     ):
         return False
     pruned = read_scope_state(session).pruned_tool_output_map()
@@ -347,7 +370,7 @@ async def _prune_before_fold(
     if not tier1_pruning_avoids_compaction(
         before_tokens=before.tokens,
         effective_after_tokens=trial.tokens,
-        target_tokens=policy.limit,
+        target_tokens=trigger,
         limit_tokens=None,
         allows_prefix_mutation=before.cache.allows_prefix_mutation,
     ):
@@ -387,7 +410,7 @@ def _consume_request(requests: set[HistoryScope] | None, scope: HistoryScope) ->
     return True
 
 
-def _disable_native_compaction(state: LoopState, *, requested: bool) -> None:
+def _disable_native_compaction(state: LoopState, *, requested: bool, client_triggered: bool) -> None:
     if state.request_template.native_compaction is None:
         return
     if requested:
@@ -395,6 +418,8 @@ def _disable_native_compaction(state: LoopState, *, requested: bool) -> None:
             "Mid-turn compaction requested on native compaction route; compacted as text",
             run_id=state.record.run_id,
         )
+    elif client_triggered:
+        logger.info("Client-triggered mid-turn compaction used a text summary", run_id=state.record.run_id)
     else:
         # The provider's own compaction could not keep this request within the window.
         logger.warning(

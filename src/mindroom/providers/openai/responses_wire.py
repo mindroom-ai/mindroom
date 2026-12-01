@@ -24,6 +24,7 @@ from mindroom.llm.messages import EMPTY_META, MessageMeta, media_items, tool_res
 from mindroom.llm.provider import (
     ReasoningDelta,
     StopReason,
+    StreamProgress,
     TextDelta,
     ToolCallReady,
     UsageReported,
@@ -36,7 +37,11 @@ from mindroom.providers.openai.chat_wire import function_definition, sdk_call_kw
 from mindroom.providers.openai.codex_auth import codex_installation_metadata, codex_session_headers
 from mindroom.providers.openai.errors import body_retry_after
 from mindroom.providers.openai.media import responses_file_part, responses_image_part, responses_video_part
-from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY, assistant_replay_items
+from mindroom.providers.openai.response_replay import (
+    RESPONSE_OUTPUT_KEY,
+    assistant_replay_items,
+    replay_safe_compaction,
+)
 from mindroom.providers.openai.schema import strict_response_schema
 from mindroom.providers.openai.settings import CODEX_REJECTED_FIELDS
 from mindroom.providers.openai.tool_ids import reformat_tool_call_ids
@@ -488,6 +493,8 @@ def responses_request_kwargs(
         explicit_breakpoint=wire.explicit_breakpoint,
         provider=provider,
     )
+    if request.compact_on_demand:
+        formatted_input.append({"type": "compaction_trigger"})
     return sdk_call_kwargs({"model": model_id, "input": formatted_input, **params, "stream": True}, "responses")
 
 
@@ -564,6 +571,7 @@ class ResponsesStream:
     native_compaction: NativeCompactionReplay | None
     conversation_digest: str
     encrypted_replay_reset: str | None = None
+    compact_on_demand: bool = False
     parts: ResponsesTurnParts = field(default_factory=ResponsesTurnParts)
     # Whether the response ended, completed or incomplete; a stream that stops before then did not finish the turn.
     ended: bool = False
@@ -606,10 +614,13 @@ class ResponsesStream:
             events.append(ReasoningDelta(text, started_at=self._reasoning_started_at))
         elif event.type == "response.output_item.added" and current.item.type == "function_call":
             self._tool_use = _function_call(current.item)
-        elif event.type == "response.function_call_arguments.delta" and self._tool_use:
+            events.append(StreamProgress(produced_work=True))
+        elif event.type == "response.function_call_arguments.delta" and self._tool_use and current.delta:
             self._tool_use["function"]["arguments"] += current.delta
+            events.append(StreamProgress(produced_work=True))
         elif event.type == "response.output_item.done":
-            events.extend(self._ready_call())
+            ready = self._ready_call()
+            events.extend(ready or ([StreamProgress(produced_work=True)] if current.item.type == "reasoning" else []))
             self._items[current.output_index] = current.item.model_dump(mode="json", exclude_none=True)
         elif event.type in _ENDED_EVENT_TYPES:
             # A call the response ended in the middle of is kept, as the ended response lists it too.
@@ -660,7 +671,11 @@ class ResponsesStream:
         parts.meta = replace(
             parts.meta,
             portable_replay=self.portable_replay,
-            native_compaction=native_checkpoint_state(items, self.native_compaction),
+            native_compaction=native_checkpoint_state(
+                [replay_safe_compaction(item) for item in items],
+                self.native_compaction,
+                on_demand=self.compact_on_demand,
+            ),
         )
         parts.provider_data[RESPONSE_OUTPUT_KEY] = output
 

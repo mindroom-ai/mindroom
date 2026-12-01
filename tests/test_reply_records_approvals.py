@@ -13,9 +13,12 @@ import pytest
 
 from mindroom import interactive
 from mindroom import reply_lifecycle as rl
+from mindroom.approval.failure import read_final
 from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.cancellation import request_task_cancel
+from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
+from mindroom.constants import COMPACTIONS_CONTENT_KEY, STREAM_STATUS_APPROVAL_PENDING, STREAM_STATUS_KEY
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal import (
     ApprovalFailure,
@@ -28,6 +31,8 @@ from mindroom.event_journal import (
 )
 from mindroom.event_journal.approval_signals import PausedReply
 from mindroom.event_journal.replies import ReplyStore
+from mindroom.history.storage import new_scope_session, read_scope_state
+from mindroom.history.types import HistoryScope
 from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookRegistry, ToolBeforeCallContext, hook
 from mindroom.llm.events import ReportedCall, ToolStarted
 from mindroom.llm.runs import RunRequirement, ToolExecution
@@ -53,11 +58,14 @@ from tests.bot_helpers import make_test_agent_bot
 from tests.conftest import (
     SETTLE_TIMEOUT_SECONDS,
     initialize_approval_store_for_test,
+    install_model_providers,
     message_origin,
     patch_response_runner_module,
     publish_hook_plugin,
     unwrap_extracted_collaborator,
 )
+from tests.fakes.scripted_model import ScriptedModel, calls, tool_call
+from tests.history_helpers import seed_pending_idle_compaction
 from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target
 from tests.test_reply_records_turns import (
     _admit_edit,
@@ -281,6 +289,38 @@ async def test_a_pause_waiting_for_a_human_leaves_the_reply_paused(tmp_path: Pat
         assert reply.confirmed_seq == reply.reply_sequence
         assert await _span_kinds(bot) == [(rl.SpanKind.TURN, rl.SpanOutcome.PAUSED)]
         assert _sent_bodies(bot) == ["Thinking...", "Reading document"]
+
+
+async def test_a_collected_approval_pause_carries_and_clears_idle_compaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The substantive pause write is the first reply that can show a pending idle compaction."""
+    async with _approval_bot(tmp_path, requires_human=True) as bot:
+        bot.config.agents[bot.agent_name].tools = ["calculator"]
+        bot.config.background_tool_jobs.enabled = False
+        bot.config.tool_approval = ToolApprovalConfig(
+            rules=[ApprovalRuleConfig(match="calculate", action="require_approval")],
+        )
+        model = ScriptedModel([calls(tool_call("calculate", "add", action="add", a=2, b=3), content="Adding them.")])
+        install_model_providers(monkeypatch, {"default": model})
+        target = _target()
+        scope = HistoryScope("agent", bot.agent_name)
+        storage = bot._conversation_state_writer.create_storage(None, scope=scope)
+        pending = seed_pending_idle_compaction(storage, new_scope_session(session_id=target.session_id, scope=scope))
+
+        with patch_response_runner_module(should_use_streaming=AsyncMock(return_value=False)):
+            await bot._response_runner.generate_response(_plain_request(target))
+
+        assert (await _reply(bot)).state is rl.ReplyState.PAUSED
+        [pause] = [
+            send.kwargs["content"]
+            for send in bot.client.room_send.await_args_list
+            if send.kwargs["content"].get(STREAM_STATUS_KEY) == STREAM_STATUS_APPROVAL_PENDING
+        ]
+        [entry] = pause.get("m.new_content", pause)[COMPACTIONS_CONTENT_KEY]
+        assert (entry["id"], entry["mode"]) == (pending.id, "idle")
+        assert read_scope_state(storage.load_session(target.session_id)).pending_idle_compaction is None
 
 
 async def test_a_handoff_that_fails_after_its_pause_committed_writes_nothing_behind_the_reply(tmp_path: Path) -> None:
@@ -728,6 +768,40 @@ async def test_a_shutdown_during_an_approval_resume_leaves_it_for_replay(tmp_pat
             (rl.SpanKind.APPROVAL_RESUME, rl.SpanOutcome.RELEASED),
         ]
         assert await bot._reply_runtime.store.is_pending("$event")
+
+
+async def test_shutdown_during_approval_final_upload_leaves_it_owed_without_retrying(tmp_path: Path) -> None:
+    """A retiring resume must not restart the sidecar its cancellation just interrupted."""
+    async with _approval_bot(tmp_path, requires_human=False) as bot:
+        principal = bot.journal_principal()
+        uploading = asyncio.Event()
+
+        async def upload(**_kwargs: object) -> None:
+            if uploading.is_set():
+                msg = "retiring runtime tried to upload twice"
+                raise nio.LocalProtocolError(msg)
+            uploading.set()
+            await asyncio.Event().wait()
+
+        bot.client.upload.side_effect = upload
+        resume = AsyncMock(return_value=CompletedApprovalRun("x" * 70_000, {}))
+        response = asyncio.create_task(_respond(bot, resume=resume))
+        try:
+            await asyncio.wait_for(uploading.wait(), timeout=5)
+            claimed = await principal.approvals.approval_continuation_for_source("$event")
+            assert claimed is not None
+            pending, outcome = await read_final(principal, claimed)
+            assert pending is not None
+            assert pending.response_intent is not None
+            assert pending.payload is None
+            assert not pending.attempted
+            assert outcome is rl.SpanOutcome.COMPLETED
+        finally:
+            request_task_cancel(response, process_shutdown=True)
+        await asyncio.wait_for(response, timeout=2)
+        bot.client.upload.assert_awaited_once()
+        assert await read_final(principal, claimed) == (pending, rl.SpanOutcome.COMPLETED)
+        assert await principal.approvals.approval_continuation_for_source("$event") is not None
 
 
 async def test_a_failed_resume_shows_its_failure_and_ends_the_reply(tmp_path: Path) -> None:

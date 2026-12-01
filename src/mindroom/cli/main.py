@@ -339,7 +339,11 @@ async def _run(
     runtime_paths: RuntimePaths | None = None,
 ) -> None:
     """Run the multi-agent system with friendly error handling."""
-    from mindroom.startup_errors import EventJournalLostError, PermanentStartupError  # noqa: PLC0415
+    from mindroom.startup_errors import (  # noqa: PLC0415
+        EventJournalLostError,
+        MatrixSessionPoisonedError,
+        PermanentStartupError,
+    )
 
     if runtime_paths is None:
         # Links, OAuth callbacks, the OpenID audience, and the server Chat finds then name the port the API serves on.
@@ -374,7 +378,7 @@ async def _run(
         )
     except KeyboardInterrupt:
         console.print("\nStopped")
-    except (PermanentStartupError, EventJournalLostError) as exc:
+    except (PermanentStartupError, EventJournalLostError, MatrixSessionPoisonedError) as exc:
         print_literal("[red]Error:[/red] ", exc)
         raise typer.Exit(1) from None
     except OSError as exc:

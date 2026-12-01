@@ -17,6 +17,7 @@ from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -85,7 +86,7 @@ from tests.identity_helpers import entity_ids
 from tests.providers.golden_support import pipeline_provider
 from tests.test_delegation_direct_audit import _identity
 from tests.tool_approval_helpers import gated_functions
-from tests.tool_job_helpers import NewerMessageWaits
+from tests.tool_job_helpers import NewerMessageWaits, job_child
 from tests.usage_helpers import counted_total
 
 if TYPE_CHECKING:
@@ -102,6 +103,27 @@ if TYPE_CHECKING:
     from mindroom.usage.storage import IndependentUsageKind
 
 REQUESTER = "@alice:example.org"
+
+
+@pytest.mark.parametrize("has_feed", [False, True], ids=["no-feed", "failing-usage"])
+def test_live_usage_is_lazy_and_does_not_escape_a_feed_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    has_feed: bool,
+) -> None:
+    """Pricing is only for a live feed, whose publication must not fail the child."""
+    child = job_child()
+    record = RunRecord(run_id=child.run_id, session_id=child.session_id)
+    observation = lifecycle.ChildRunObservation(child, Mock(), running=record)
+    feed = Mock(spec=activity.ActivityFeed) if has_feed else None
+    monkeypatch.setattr(activity.ActivityFeed, "find", lambda _id: feed)
+    price = Mock(side_effect=ValueError("malformed usage"))
+    failure_log = Mock()
+    monkeypatch.setattr(lifecycle, "child_own_usage", price)
+    monkeypatch.setattr(lifecycle, "logger", SimpleNamespace(exception=failure_log))
+
+    lifecycle._publish_usage(observation, Config())
+
+    assert price.call_count == failure_log.call_count == int(has_feed)
 
 
 def _config(paths: RuntimePaths, *, child_tools: Sequence[str] = ("report",), gate_delegation: bool = False) -> Config:

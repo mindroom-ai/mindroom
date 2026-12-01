@@ -44,6 +44,23 @@
       {
         "content": "And for the evening?",
         "role": "user"
+      },
+      {
+        "role": "assistant",
+        "content": "Add a warm layer.",
+        "provider_data": {
+          "claude_blocks": [
+            {
+              "type": "text",
+              "text": "Add a warm layer."
+            }
+          ],
+          "mindroom_native_compaction": {
+            "route": "0fdada2bd4880293abc2ac1480220752889fcd2a6c93919ae837149acad9839e",
+            "threshold": 30000,
+            "checkpoint_prefix": false
+          }
+        }
       }
     ],
     "model_config": {
@@ -53,26 +70,23 @@
     },
     "native_compaction": {
       "history_generation": "",
-      "threshold": 60000
+      "threshold": 30000
     },
     "output_schema": null,
     "portable_replay": true,
     "tool_choice": null,
-    "tools": []
+    "tools": [],
+    "compact_on_demand": true
   },
   "parsed": {
     "message": {
-      "content": "Add a warm layer.",
       "provider_data": {
         "claude_blocks": [
           {
-            "content": "<summary>Alice is packing for a rainy Paris trip and asked about the evening.</summary>",
+            "content": "<summary>Alice is packing for a rainy Paris trip; add a warm layer for the evening.</summary>",
             "encrypted_content": "parity-compaction",
+            "signature": "parity-signed",
             "type": "compaction"
-          },
-          {
-            "text": "Add a warm layer.",
-            "type": "text"
           }
         ],
         "mindroom_model": {
@@ -83,30 +97,29 @@
           "checkpoint_prefix": true,
           "items": [
             {
-              "content": "<summary>Alice is packing for a rainy Paris trip and asked about the evening.</summary>",
+              "content": "<summary>Alice is packing for a rainy Paris trip; add a warm layer for the evening.</summary>",
               "encrypted_content": "parity-compaction",
+              "signature": "parity-signed",
               "type": "compaction"
-            },
-            {
-              "text": "Add a warm layer.",
-              "type": "text"
             }
           ],
-          "route": "7ba1c97e7ce53244967bde7ad22d5a3554eda610705403aacc591a1aadf8a673",
-          "threshold": 60000
+          "route": "0fdada2bd4880293abc2ac1480220752889fcd2a6c93919ae837149acad9839e",
+          "threshold": 30000
         }
       },
       "role": "assistant"
     },
     "metrics": {
+      "cache_read_tokens": 29851,
       "context": {
-        "input_tokens": 420
+        "cache_read_tokens": 29851,
+        "input_tokens": 12
       },
-      "input_tokens": 61420,
-      "output_tokens": 312,
-      "total_tokens": 61732
+      "input_tokens": 12,
+      "output_tokens": 302,
+      "total_tokens": 314
     },
-    "stop_reason": "end"
+    "stop_reason": "compaction"
   },
   "request": {
     "body": {
@@ -126,11 +139,7 @@
           "content": [
             {
               "text": "Pack a light rain jacket and comfortable shoes.",
-              "type": "text",
-              "cache_control": {
-                "type": "ephemeral",
-                "ttl": "1h"
-              }
+              "type": "text"
             }
           ]
         },
@@ -146,21 +155,25 @@
               }
             }
           ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "Add a warm layer.",
+              "cache_control": {
+                "type": "ephemeral",
+                "ttl": "1h"
+              }
+            }
+          ]
         }
       ],
       "model": "claude-sonnet-5-5",
-      "context_management": {
-        "edits": [
-          {
-            "type": "compact_20260112",
-            "trigger": {
-              "type": "input_tokens",
-              "value": 60000
-            },
-            "pause_after_compaction": false,
-            "instructions": "Summarize the conversation for continuation inside <summary></summary> tags. Preserve user requests, decisions, constraints, completed work, and next steps. Do not repeat system instructions. Do not call any tools; respond with text only."
-          }
-        ]
+      "compaction": {
+        "type": "summarize",
+        "instructions": "Summarize the conversation for continuation inside <summary></summary> tags. Preserve user requests, decisions, constraints, completed work, and next steps. Do not repeat system instructions. Do not call any tools; respond with text only."
       },
       "system": [
         {
@@ -177,12 +190,11 @@
         "block_binding": {
           "prefix_mismatch_behavior": "drop_block"
         }
-      },
-      "stream": true
+      }
     },
     "headers": {
       "accept": "application/json",
-      "anthropic-beta": "compact-2026-01-12,thinking-binding-controls-2026-08-01",
+      "anthropic-beta": "compact-2026-09-04,thinking-binding-controls-2026-08-01",
       "anthropic-version": "2026-10-21",
       "content-type": "application/json"
     },
@@ -190,157 +202,41 @@
     "url": "https://api.anthropic.com/v1/messages"
   },
   "response_raw": {
+    "status": 200,
     "headers": {
-      "content-type": "text/event-stream"
+      "content-type": "application/json"
     },
-    "sse": [
-      {
-        "data": {
-          "message": {
-            "content": [],
-            "id": "msg_parity",
-            "model": "claude-sonnet-5-5",
-            "role": "assistant",
-            "stop_reason": null,
-            "stop_sequence": null,
-            "type": "message",
-            "usage": {
-              "cache_creation_input_tokens": 0,
-              "cache_read_input_tokens": 0,
-              "input_tokens": 420,
-              "iterations": [
-                {
-                  "cache_creation_input_tokens": 0,
-                  "cache_read_input_tokens": 0,
-                  "input_tokens": 61000,
-                  "output_tokens": 300,
-                  "type": "compaction"
-                },
-                {
-                  "cache_creation_input_tokens": 0,
-                  "cache_read_input_tokens": 0,
-                  "input_tokens": 420,
-                  "model": "claude-sonnet-5-5",
-                  "output_tokens": 12,
-                  "type": "message"
-                }
-              ],
-              "output_tokens": 1
-            }
-          },
-          "type": "message_start"
-        },
-        "event": "message_start"
-      },
-      {
-        "data": {
-          "content_block": {
-            "content": "",
-            "encrypted_content": "parity-compaction",
-            "type": "compaction"
-          },
-          "index": 0,
-          "type": "content_block_start"
-        },
-        "event": "content_block_start"
-      },
-      {
-        "data": {
-          "delta": {
-            "content": "<summary>Alice is packing for a rainy Paris trip and asked about the evening.</summary>",
-            "encrypted_content": "parity-compaction",
-            "type": "compaction_delta"
-          },
-          "index": 0,
-          "type": "content_block_delta"
-        },
-        "event": "content_block_delta"
-      },
-      {
-        "data": {
-          "index": 0,
-          "type": "content_block_stop"
-        },
-        "event": "content_block_stop"
-      },
-      {
-        "data": {
-          "content_block": {
-            "text": "",
-            "type": "text"
-          },
-          "index": 1,
-          "type": "content_block_start"
-        },
-        "event": "content_block_start"
-      },
-      {
-        "data": {
-          "delta": {
-            "text": "Add a warm",
-            "type": "text_delta"
-          },
-          "index": 1,
-          "type": "content_block_delta"
-        },
-        "event": "content_block_delta"
-      },
-      {
-        "data": {
-          "delta": {
-            "text": " layer.",
-            "type": "text_delta"
-          },
-          "index": 1,
-          "type": "content_block_delta"
-        },
-        "event": "content_block_delta"
-      },
-      {
-        "data": {
-          "index": 1,
-          "type": "content_block_stop"
-        },
-        "event": "content_block_stop"
-      },
-      {
-        "data": {
-          "delta": {
-            "stop_reason": "end_turn",
-            "stop_sequence": null
-          },
-          "type": "message_delta",
-          "usage": {
-            "iterations": [
-              {
-                "cache_creation_input_tokens": 0,
-                "cache_read_input_tokens": 0,
-                "input_tokens": 61000,
-                "output_tokens": 300,
-                "type": "compaction"
-              },
-              {
-                "cache_creation_input_tokens": 0,
-                "cache_read_input_tokens": 0,
-                "input_tokens": 420,
-                "model": "claude-sonnet-5-5",
-                "output_tokens": 12,
-                "type": "message"
-              }
-            ],
-            "output_tokens": 12
+    "json": {
+      "id": "msg_test",
+      "type": "message",
+      "role": "assistant",
+      "model": "claude-sonnet-5-5",
+      "content": [
+        {
+          "type": "compaction",
+          "content": "<summary>Alice is packing for a rainy Paris trip; add a warm layer for the evening.</summary>",
+          "signature": "parity-signed",
+          "encrypted_content": "parity-compaction"
+        }
+      ],
+      "stop_reason": "compaction",
+      "stop_sequence": null,
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+        "iterations": [
+          {
+            "type": "compaction",
+            "input_tokens": 12,
+            "output_tokens": 302,
+            "cache_read_input_tokens": 29851,
+            "cache_creation_input_tokens": 0
           }
-        },
-        "event": "message_delta"
-      },
-      {
-        "data": {
-          "type": "message_stop"
-        },
-        "event": "message_stop"
+        ]
       }
-    ],
-    "status": 200
+    }
   },
   "scenario": "native_compaction"
 }

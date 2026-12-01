@@ -68,6 +68,7 @@ class ProviderError(Exception):
         retry_after_seconds: float | None = None,
         rejected_media: frozenset[str] = frozenset(),
         already_retried: bool = False,
+        explicit_rejection: bool = False,
     ) -> None:
         super().__init__(message)
         self.provider = provider
@@ -77,6 +78,8 @@ class ProviderError(Exception):
         self.retry_after_seconds = retry_after_seconds
         self.rejected_media = rejected_media
         self.already_retried = already_retried
+        # An HTTP or stream rejection is an explicit answer, unlike a lost connection.
+        self.explicit_rejection = explicit_rejection
         self.replay_stripped = False
         # The retry stage's internal budget, typed ``object`` to keep ``providers.pipeline`` out of this module.
         self.retry_budget: object | None = None
@@ -104,7 +107,7 @@ class RateLimited(ProviderError):  # noqa: N818
 
 
 class ProviderUnavailable(ProviderError):  # noqa: N818
-    """The provider or the network failed before a response completed; retryable."""
+    """A retryable provider rejection or loss of transport before the response completed."""
 
     retryable = True
 

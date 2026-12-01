@@ -91,6 +91,7 @@ _IMAGE_MEDIA_TYPES = {
 }
 _STOP_REASONS: dict[str, StopReason] = {
     "end_turn": "end",
+    "compaction": "compaction",
     "stop_sequence": "end",
     "tool_use": "tool_use",
     "max_tokens": "output_limit",

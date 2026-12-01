@@ -8,17 +8,21 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import nullcontext
+from functools import partial
 from html import unescape as html_unescape
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 import nio
+from aiohttp import ClientConnectionError
 
 from mindroom.constants import (
     ACTING_REQUESTER_KEY,
     AI_RUN_METADATA_KEY,
     ATTACHMENT_IDS_KEY,
     CALL_TRANSCRIPT_CONTENT_KEY,
+    EDIT_REPLACEMENT_ONLY_CONTENT_KEYS,
     HOOK_MESSAGE_RECEIVED_DEPTH_KEY,
     HOOK_SOURCE_KEY,
     INLINE_MEDIA_CONTENT_KEY,
@@ -44,11 +48,18 @@ from mindroom.constants import (
 )
 from mindroom.live_frames.frames import utf16_length
 from mindroom.logging_config import get_logger
+from mindroom.matrix.client_session import single_attempt_transport
 from mindroom.matrix.encrypted_event_metadata import encryption_visible_metadata
 from mindroom.matrix.inline_media import copy_referenced_inline_media
-from mindroom.matrix.media import durable_session_closed, prepare_media_upload, upload_content_uri, upload_media_bytes
+from mindroom.matrix.media import (
+    is_retryable_upload_error,
+    prepare_media_upload,
+    transport_closed_for_shutdown,
+    upload_content_uri,
+    upload_http_status,
+    upload_media_bytes,
+)
 from mindroom.matrix.message_builder import markdown_to_html
-from mindroom.matrix.state_failures import is_transient_homeserver_status, response_http_status
 from mindroom.matrix_identifiers import has_agent_username
 from mindroom.tool_system.events import has_placeholder_body, html_block_spans, tool_markers_out_of_text
 
@@ -98,6 +109,7 @@ _SIDECAR_ONLY_MINDROOM_KEYS = frozenset(
         STREAM_VISIBLE_BODY_KEY,
     },
 )
+_EDIT_WRAPPER_EXCLUDED_KEYS = _SIDECAR_ONLY_MINDROOM_KEYS | EDIT_REPLACEMENT_ONLY_CONTENT_KEYS
 _FILE_FALLBACK_KEYS = ("url", "file", "filename", "info")
 _NONTERMINAL_STREAM_PREVIEW_BYTES = 12000
 _PREVIEW_SHRINK_MARGIN = 0.9
@@ -115,19 +127,28 @@ class MatrixEventTooLargeError(ValueError):
     """The complete Matrix event cannot fit even after sidecar preparation."""
 
 
+class MatrixSidecarUploadError(RuntimeError):
+    """A local or transient failure prevented preparing a durable sidecar."""
+
+    def __init__(self) -> None:
+        super().__init__("Failed to upload Matrix message sidecar")
+
+
+def _is_mindroom_passthrough_key(key: str, excluded_keys: frozenset[str]) -> bool:
+    return key.startswith("io.mindroom.") and key not in excluded_keys
+
+
 def _is_passthrough_preview_key(key: object) -> bool:
     """Return whether one source key should stay on the preview event."""
     if not isinstance(key, str):
         return False
 
-    return key in _PASSTHROUGH_CONTENT_KEYS or (
-        key.startswith("io.mindroom.") and key not in _SIDECAR_ONLY_MINDROOM_KEYS
-    )
+    return key in _PASSTHROUGH_CONTENT_KEYS or _is_mindroom_passthrough_key(key, _SIDECAR_ONLY_MINDROOM_KEYS)
 
 
 def _is_passthrough_edit_wrapper_key(key: object) -> bool:
     """Return whether one source key should be mirrored onto the edit wrapper."""
-    return isinstance(key, str) and key.startswith("io.mindroom.") and key not in _SIDECAR_ONLY_MINDROOM_KEYS
+    return isinstance(key, str) and _is_mindroom_passthrough_key(key, _EDIT_WRAPPER_EXCLUDED_KEYS)
 
 
 def _copy_preview_metadata(source_content: dict[str, Any], target_content: dict[str, Any]) -> None:
@@ -506,15 +527,19 @@ def _fit_preview(
         copy_referenced_inline_media(inline_media_source, preview)
         return preview
 
+    limit = len(preview_content["body"].encode("utf-8"))
+    preview = build(limit)
+    used = calculate_event_size(preview)
+    if used <= _MATRIX_EVENT_HARD_LIMIT:
+        return preview
     overhead = calculate_event_size(build(0))
     if overhead > _MATRIX_EVENT_HARD_LIMIT:
         raise MatrixEventTooLargeError(_UNREPRESENTABLE_MESSAGE_ERROR)
     budget = _MATRIX_EVENT_HARD_LIMIT - overhead
-    limit = len(preview_content["body"].encode("utf-8"))
-    preview = build(limit)
-    while (used := calculate_event_size(preview) - overhead) > budget:
-        limit = int(limit * budget / used * _PREVIEW_SHRINK_MARGIN)
+    while used > _MATRIX_EVENT_HARD_LIMIT:
+        limit = int(limit * budget / (used - overhead) * _PREVIEW_SHRINK_MARGIN)
         preview = build(limit)
+        used = calculate_event_size(preview)
     return preview
 
 
@@ -550,21 +575,6 @@ def _ensure_event_fits(
     raise MatrixEventTooLargeError(_UNREPRESENTABLE_MESSAGE_ERROR)
 
 
-def _prefix_by_bytes(text: str, max_bytes: int) -> str:
-    """Return the longest prefix of *text* that fits within *max_bytes* UTF-8."""
-    if len(text.encode("utf-8")) <= max_bytes:
-        return text
-    lo, hi, best = 0, min(len(text), max_bytes), 0
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        if len(text[:mid].encode("utf-8")) <= max_bytes:
-            best = mid
-            lo = mid + 1
-        else:
-            hi = mid - 1
-    return text[:best]
-
-
 _CONTINUATION_INDICATOR = "\n\n[Message continues in attached file]"
 _STREAMING_PREVIEW_TRUNCATION_INDICATOR = "\n\n[Streaming preview truncated]"
 _SIDECAR_UPLOAD_FALLBACK_INDICATOR = "\n\n[Message truncated because the attachment upload failed.]"
@@ -587,7 +597,8 @@ def _create_preview(
         Preview text that fits within the byte limit
 
     """
-    if len(text.encode("utf-8")) <= max_bytes:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
         return text
 
     indicator_bytes = len(continuation_indicator.encode("utf-8"))
@@ -595,40 +606,7 @@ def _create_preview(
     if target_bytes <= 0:
         return continuation_indicator.lstrip()
 
-    return _prefix_by_bytes(text, target_bytes) + continuation_indicator
-
-
-async def _build_file_content(
-    client: nio.AsyncClient,
-    room_id: str,
-    full_content: dict[str, Any],
-    preview_text: str,
-    size_limit: int,
-    *,
-    room_encrypted: bool,
-    durable: bool,
-) -> tuple[str | None, dict[str, Any] | None, dict[str, Any]]:
-    """Upload full original content JSON and build preview ``m.file`` event."""
-    mxc_uri, file_info = await upload_json_sidecar(
-        client,
-        room_id,
-        full_content,
-        room_encrypted=room_encrypted,
-        durable=durable,
-    )
-
-    available = size_limit - _LARGE_MESSAGE_PREVIEW_OVERHEAD_BYTES
-    preview = _create_preview(preview_text, available)
-
-    modified_content: dict[str, Any] = {
-        "msgtype": "m.file",
-        "body": preview,
-        "filename": "message-content.json",
-    }
-    if file_info is not None:
-        modified_content["info"] = file_info
-
-    return mxc_uri, file_info, modified_content
+    return encoded[:target_bytes].decode("utf-8", errors="ignore") + continuation_indicator
 
 
 def _sidecar_upload_has_common_metadata(file_info: dict[str, Any]) -> bool:
@@ -746,12 +724,13 @@ async def upload_json_sidecar(
     *,
     room_encrypted: bool,
     durable: bool = False,
+    raise_on_failure: bool = False,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Upload one JSON payload as an MXC sidecar and return ``(mxc_uri, file_info)``.
 
     ``room_encrypted`` is the authoritative room encryption state and decides whether the upload is encrypted.
-    Returns ``(None, None)`` on failure. A ``durable`` caller freezes the result, so a homeserver that stays
-    down or rate limiting past nio's retry bound is waited out instead of failing the upload.
+    ``durable`` waits out transient homeserver failures. ``raise_on_failure`` makes upload exceptions and
+    retryable refusals raise ``MatrixSidecarUploadError``. Without ``durable``, it also disables nio retries.
     """
     text_bytes = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     try:
@@ -766,71 +745,57 @@ async def upload_json_sidecar(
         logger.exception("Failed to encrypt attachment")
         return None, None
 
+    # nio's inner retry loop would delay unrelated rooms in an outbox recovery pass.
+    scope = single_attempt_transport() if raise_on_failure and not durable else nullcontext()
     try:
-        # nio.upload returns Tuple[Union[UploadResponse, UploadError], Optional[Dict[str, Any]]]
-        upload_result, _encryption_dict = await upload_media_bytes(
-            client,
-            prepared.data,
-            content_type=prepared.content_type,
-            filename=prepared.filename,
-            durable=durable,
-            room_id=room_id,
-        )
-
-        # Check if upload was successful
-        if not isinstance(upload_result, nio.UploadResponse):
-            http_status = response_http_status(upload_result)
-            # Durable uploads wait out 502/503/504 in upload_media_bytes; non-durable sends fall back to an inline or truncated preview.
-            log = logger.warning if not durable and is_transient_homeserver_status(http_status) else logger.error
-            log(
-                "large_message_sidecar_upload_failed",
+        with scope:
+            upload_result, _encryption_dict = await upload_media_bytes(
+                client,
+                prepared.data,
+                content_type=prepared.content_type,
+                filename=prepared.filename,
+                durable=durable,
                 room_id=room_id,
-                error=str(upload_result),
-                http_status=http_status,
             )
-            return None, None
-
-        mxc_uri = upload_content_uri(upload_result)
-        if mxc_uri is None:
-            logger.error("Upload response missing content_uri")
-            return None, None
-
-        file_info["url"] = mxc_uri
-
-    except Exception:
-        log = logger.warning if durable_session_closed(client) else logger.exception
+    except Exception as error:
+        recovering_outage = (
+            raise_on_failure and not durable and isinstance(error, (ClientConnectionError, TimeoutError))
+        )
+        log = logger.warning if recovering_outage or transport_closed_for_shutdown(client) else logger.exception
         log("Failed to upload text")
+        if raise_on_failure:
+            raise MatrixSidecarUploadError from error
         return None, None
-    else:
-        return mxc_uri, file_info
+
+    if not isinstance(upload_result, nio.UploadResponse):
+        retryable = is_retryable_upload_error(upload_result)
+        log = logger.warning if retryable else logger.error
+        log(
+            "large_message_sidecar_upload_failed",
+            room_id=room_id,
+            error=str(upload_result),
+            http_status=upload_http_status(upload_result),
+        )
+        if raise_on_failure and retryable:
+            raise MatrixSidecarUploadError
+        return None, None
+
+    mxc_uri = upload_content_uri(upload_result)
+    if mxc_uri is None:
+        logger.error("Upload response missing content_uri")
+        return None, None
+    file_info["url"] = mxc_uri
+    return mxc_uri, file_info
 
 
-def _build_text_fallback_content(
-    source_content: dict[str, Any],
-    preview_text: str,
-    size_limit: int,
-    *,
-    sidecar_required: bool,
-) -> dict[str, Any]:
-    """Build a text preview when the full-content sidecar is unavailable, unless the message must keep its sidecar."""
-    if sidecar_required:
-        msg = "Large message needs a sidecar, which could not be used"
-        raise MatrixEventTooLargeError(msg)
-    preview_limit = max(0, size_limit - _LARGE_MESSAGE_PREVIEW_OVERHEAD_BYTES)
-    preview_msgtype = "m.notice" if source_content.get("msgtype") == "m.notice" else "m.text"
-    while True:
-        preview_content: dict[str, Any] = {
-            "msgtype": preview_msgtype,
-            "body": _create_preview(
-                preview_text,
-                preview_limit,
-                continuation_indicator=_SIDECAR_UPLOAD_FALLBACK_INDICATOR,
-            ),
-        }
-        _copy_preview_metadata(source_content, preview_content)
-        if calculate_event_size(preview_content) <= size_limit or preview_limit == 0:
-            return preview_content
-        preview_limit = max(0, preview_limit // 2)
+def _text_preview_base(source_content: dict[str, Any], body: str) -> dict[str, Any]:
+    """Build the text and metadata shared by minimum envelopes and fallback previews."""
+    preview: dict[str, Any] = {
+        "msgtype": "m.notice" if source_content.get("msgtype") == "m.notice" else "m.text",
+        "body": body,
+    }
+    _copy_preview_metadata(source_content, preview)
+    return preview
 
 
 def _ensure_minimum_preview_can_fit(
@@ -850,9 +815,7 @@ def _ensure_minimum_preview_can_fit(
     if "body" not in source_content:
         msg = f"Matrix event without text exceeds the event size limit in room {room_id}"
         raise MatrixEventTooLargeError(msg)
-    preview_msgtype = "m.notice" if source_content.get("msgtype") == "m.notice" else "m.text"
-    minimum_preview: dict[str, Any] = {"msgtype": preview_msgtype, "body": ""}
-    _copy_preview_metadata(source_content, minimum_preview)
+    minimum_preview = _text_preview_base(source_content, "")
 
     if is_edit:
         minimum_event = _wrap_large_edit(content, source_content, minimum_preview)
@@ -902,6 +865,59 @@ def _fit_large_message_preview(
         calculate_event_size=calculate_event_size,
         inline_media_source=inline_media_source,
     )
+
+
+def _fit_large_message_text_fallback(
+    content: dict[str, Any],
+    source_content: dict[str, Any],
+    fallback_source: dict[str, Any],
+    fallback_text: str,
+    size_limit: int,
+    *,
+    is_edit: bool,
+    room_encrypted: bool,
+    calculate_event_size: Callable[[dict[str, Any]], int],
+) -> dict[str, Any]:
+    """Prefer a complete answer to a truncated one; keep HTML when completeness is equal."""
+
+    def fit(formatted_body: str | None, *, truncate_to_preview_limit: bool) -> dict[str, Any]:
+        body = fallback_text
+        if truncate_to_preview_limit:
+            body = _create_preview(
+                fallback_text,
+                max(0, size_limit - _LARGE_MESSAGE_PREVIEW_OVERHEAD_BYTES),
+                continuation_indicator=_SIDECAR_UPLOAD_FALLBACK_INDICATOR,
+            )
+        preview = _text_preview_base(source_content, body)
+        if formatted_body is not None:
+            preview.update(format="org.matrix.custom.html", formatted_body=formatted_body)
+        return _fit_large_message_preview(
+            content,
+            source_content,
+            preview,
+            fallback_text,
+            is_edit=is_edit,
+            room_encrypted=room_encrypted,
+            continuation_indicator=_SIDECAR_UPLOAD_FALLBACK_INDICATOR,
+            calculate_event_size=calculate_event_size,
+        )
+
+    def is_complete(fitted: dict[str, Any]) -> bool:
+        visible = fitted["m.new_content"] if is_edit and "m.new_content" in fitted else fitted
+        return visible["body"] == fallback_text
+
+    formatted_body = fallback_source.get("formatted_body")
+    if not isinstance(formatted_body, str):
+        plain = fit(None, truncate_to_preview_limit=False)
+        return plain if is_complete(plain) else fit(None, truncate_to_preview_limit=True)
+    try:
+        rich = fit(formatted_body, truncate_to_preview_limit=False)
+    except MatrixEventTooLargeError:
+        return fit(None, truncate_to_preview_limit=True)
+    if is_complete(rich):
+        return rich
+    plain = fit(None, truncate_to_preview_limit=False)
+    return plain if is_complete(plain) else rich
 
 
 _FINISHED_AI_RUN_STATUSES = frozenset({"completed", "cached"})
@@ -977,7 +993,7 @@ def _last_placed_tool_position(events: list[object], *, require_html: bool) -> t
 def _extract_finished_answer_preview(
     preview_source: dict[str, Any],
     preview_text: str,
-) -> tuple[dict[str, Any], str] | None:
+) -> dict[str, Any] | None:
     """Slice a finished v3 agent reply down to the post-tool-call answer when safe and non-empty."""
     trace = preview_source.get(TOOL_TRACE_CONTENT_KEY)
     events = trace.get("events") if isinstance(trace, dict) else None
@@ -1006,7 +1022,7 @@ def _extract_finished_answer_preview(
         if _has_cross_half_footnotes(head_html, answer_html) or not _has_visible_preview_html(answer_html):
             return None
         updated_source["formatted_body"] = answer_html
-    return updated_source, answer_body
+    return updated_source
 
 
 def _large_message_preview(
@@ -1015,8 +1031,8 @@ def _large_message_preview(
     source_content: dict[str, Any],
     *,
     is_edit: bool,
-) -> tuple[dict[str, Any], str, str]:
-    """Return the layer a preview shows, its text, and the text sent in the preview's place without a sidecar.
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return the preview and fallback layers.
 
     An agent's preview shows its text without its tool markers, as its events that fit are sent. A reply of calls
     alone then shows a placeholder for the calls its sidecar holds. Without a sidecar nothing sent names them, so
@@ -1027,12 +1043,10 @@ def _large_message_preview(
     sent = tool_markers_out_of_text(content) if is_agent else content
     preview_source = sent["m.new_content"] if is_edit and "m.new_content" in sent else sent
     preview_text = preview_source.get("body", "")
-    fallback_text = source_content.get("body", "") if has_placeholder_body(preview_source) else preview_text
+    fallback_source = source_content if has_placeholder_body(preview_source) else preview_source
     if is_agent and isinstance(preview_text, str) and _is_finished_agent_reply(content, source_content):
-        answer_preview = _extract_finished_answer_preview(preview_source, preview_text)
-        if answer_preview is not None:
-            preview_source, preview_text = answer_preview
-    return preview_source, preview_text, fallback_text
+        preview_source = _extract_finished_answer_preview(preview_source, preview_text) or preview_source
+    return preview_source, fallback_source
 
 
 async def prepare_large_message(
@@ -1043,6 +1057,7 @@ async def prepare_large_message(
     room_encrypted: bool,
     prepare_for_encrypted_delivery: bool = False,
     sidecar_required: bool = False,
+    wait_for_upload_outage: bool = True,
 ) -> dict[str, Any]:
     """Check if message is too large and prepare it if needed.
 
@@ -1058,9 +1073,12 @@ async def prepare_large_message(
         content: The message content dictionary
         room_encrypted: Authoritative room encryption state from the delivery boundary
         prepare_for_encrypted_delivery: Encrypt sidecars and fit a durable payload for later encrypted delivery,
-            waiting out a homeserver outage for the sidecar rather than freezing a truncated text
+            waiting out a homeserver outage and raising ``MatrixSidecarUploadError`` on a local upload exception,
+            rather than freezing a truncated text
         sidecar_required: Raise ``MatrixEventTooLargeError`` instead of falling back to a truncated text without
             the content's sidecar-only keys, for a message that must arrive whole or not at all
+        wait_for_upload_outage: Wait out transient upload outages during live durable preparation. Recovery disables
+            this to make one HTTP attempt, then leave the intent owed on a transient failure.
 
     Returns:
         The original content object when no preparation is needed, otherwise
@@ -1083,12 +1101,13 @@ async def prepare_large_message(
     source_content = content["m.new_content"] if is_edit and "m.new_content" in content else content
 
     # The sidecar holds the message as it was built, tool markers in its text, as every reader takes it.
-    preview_source, preview_text, fallback_text = _large_message_preview(
+    preview_source, fallback_source = _large_message_preview(
         client,
         content,
         source_content,
         is_edit=is_edit,
     )
+    preview_text, fallback_text = preview_source.get("body", ""), fallback_source.get("body", "")
     _ensure_minimum_preview_can_fit(
         content,
         source_content,
@@ -1096,19 +1115,27 @@ async def prepare_large_message(
         room_id=room_id,
         calculate_event_size=calculate_delivery_event_size,
     )
+
+    upload_sidecar = partial(
+        upload_json_sidecar,
+        client,
+        room_id,
+        content,
+        room_encrypted=encrypted_delivery_safe,
+        **(
+            {"durable": wait_for_upload_outage, "raise_on_failure": True}
+            if prepare_for_encrypted_delivery
+            else {"durable": False}
+        ),
+    )
+
     if is_edit and _is_nonterminal_stream_content(source_content):
         logger.info(
             "large_streaming_edit_sidecar_upload_started",
             room_id=room_id,
             original_size_bytes=current_size,
         )
-        mxc_uri, file_info = await upload_json_sidecar(
-            client,
-            room_id,
-            content,
-            room_encrypted=encrypted_delivery_safe,
-            durable=prepare_for_encrypted_delivery,
-        )
+        mxc_uri, file_info = await upload_sidecar()
         if not sidecar_upload_is_usable(
             mxc_uri,
             file_info,
@@ -1154,25 +1181,17 @@ async def prepare_large_message(
         is_edit=is_edit,
     )
 
-    mxc_uri, file_info, modified_content = await _build_file_content(
-        client,
-        room_id,
-        content,
-        preview_text,
-        size_limit,
-        room_encrypted=encrypted_delivery_safe,
-        durable=prepare_for_encrypted_delivery,
-    )
-
-    sidecar_usable = sidecar_upload_is_usable(
-        mxc_uri,
-        file_info,
-        room_encrypted=encrypted_delivery_safe,
-    )
-    if sidecar_usable:
-        if source_content.get("msgtype") == "m.notice":
-            # A notice's preview stays a notice, so the push rule that keeps notices quiet still matches it.
-            modified_content["msgtype"] = "m.notice"
+    mxc_uri, file_info = await upload_sidecar()
+    modified_content = None
+    fallback_log = "large_message_sidecar_unavailable_using_text_fallback"
+    if sidecar_upload_is_usable(mxc_uri, file_info, room_encrypted=encrypted_delivery_safe):
+        modified_content = {
+            # Keep notice previews quiet under the existing push rule.
+            "msgtype": "m.notice" if source_content.get("msgtype") == "m.notice" else "m.file",
+            "body": _create_preview(preview_text, size_limit - _LARGE_MESSAGE_PREVIEW_OVERHEAD_BYTES),
+            "filename": "message-content.json",
+            "info": file_info,
+        }
         _copy_preview_metadata(source_content, modified_content)
         _add_sidecar_metadata(
             modified_content,
@@ -1186,60 +1205,43 @@ async def prepare_large_message(
             # the HTML of the text it shows; fitting re-renders it if truncated.
             modified_content["format"] = "org.matrix.custom.html"
             modified_content["formatted_body"] = preview_source["formatted_body"]
-    else:
-        modified_content = _build_text_fallback_content(
-            source_content,
-            fallback_text,
-            size_limit,
-            sidecar_required=sidecar_required,
-        )
+        try:
+            modified_content = _fit_large_message_preview(
+                content,
+                source_content,
+                modified_content,
+                preview_text,
+                is_edit=is_edit,
+                room_encrypted=room_encrypted,
+                continuation_indicator=_CONTINUATION_INDICATOR,
+                calculate_event_size=calculate_delivery_event_size,
+            )
+        except MatrixEventTooLargeError:
+            # The server chooses the final MXC URI, so its exact sidecar envelope cannot be proven before upload.
+            # The empty text envelope was proven above; fall back instead of uploading again on the next attempt.
+            modified_content = None
+            fallback_log = "large_message_sidecar_envelope_too_large_using_text_fallback"
+
+    if modified_content is None:
+        if sidecar_required:
+            msg = "Large message needs a sidecar, which could not be used"
+            raise MatrixEventTooLargeError(msg)
         logger.warning(
-            "large_message_sidecar_unavailable_using_text_fallback",
+            fallback_log,
             room_id=room_id,
             original_size_bytes=current_size,
             is_edit=is_edit,
             has_mxc_uri=bool(mxc_uri),
             has_file_info=bool(file_info),
         )
-
-    try:
-        modified_content = _fit_large_message_preview(
+        modified_content = _fit_large_message_text_fallback(
             content,
             source_content,
-            modified_content,
-            preview_text if sidecar_usable else fallback_text,
-            is_edit=is_edit,
-            room_encrypted=room_encrypted,
-            continuation_indicator=(_CONTINUATION_INDICATOR if sidecar_usable else _SIDECAR_UPLOAD_FALLBACK_INDICATOR),
-            calculate_event_size=calculate_delivery_event_size,
-        )
-    except MatrixEventTooLargeError:
-        if not sidecar_usable:
-            raise
-        # The server chooses the final MXC URI, so its exact sidecar envelope
-        # cannot be proven before upload. The empty text envelope was proven
-        # above; fall back to it instead of failing and uploading again on the
-        # next delivery attempt.
-        text_fallback = _build_text_fallback_content(
-            source_content,
+            fallback_source,
             fallback_text,
             size_limit,
-            sidecar_required=sidecar_required,
-        )
-        logger.warning(
-            "large_message_sidecar_envelope_too_large_using_text_fallback",
-            room_id=room_id,
-            original_size_bytes=current_size,
-            is_edit=is_edit,
-        )
-        modified_content = _fit_large_message_preview(
-            content,
-            source_content,
-            text_fallback,
-            fallback_text,
             is_edit=is_edit,
             room_encrypted=room_encrypted,
-            continuation_indicator=_SIDECAR_UPLOAD_FALLBACK_INDICATOR,
             calculate_event_size=calculate_delivery_event_size,
         )
 

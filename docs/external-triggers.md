@@ -71,7 +71,8 @@ triggers:
 | `max_replay_window_seconds` | int | `3600` | 30 to 3600 | Cap on any direct trigger's replay window. |
 | `default_max_body_bytes` | int | `65536` | 1024 to 262144 | Request body limit for new direct triggers that do not set their own. |
 | `max_body_bytes` | int | `262144` | 1024 to 262144 | Cap on any direct trigger's body limit. |
-| `max_triggers_per_owner` | int | `20` | 1 to 1000 | Direct trigger records one owner may hold, including unused callbacks. |
+| `max_triggers_per_owner` | int | `20` | 1 to 1000 | Direct trigger records one owner may hold, including unused, unexpired callbacks. |
+| `callback_ttl_seconds` | int | `86400` (24 hours) | 60 to 2592000 | Lifetime of a newly minted callback, in seconds. |
 | `max_reactive_triggers_per_owner` | int | `50` | 1 to 1000 | Reactive trigger rules one owner may hold. |
 | `max_fires_per_hour` | int | `60` | 1 to 600 | Cap on the per-rule `max_fires_per_hour` rate limit for reactive triggers. |
 | `admin_users` | list of Matrix IDs | `[]` | | Trigger-only administrators. |
@@ -196,6 +197,7 @@ Use a [shared event source](#shared-external-event-sources) if the system can no
 `triggers_write(action="watch_script", ...)` schedules a short Python `check()` that can call permitted tools and keep JSON `state` across checks and restarts.
 For a continuous stream or socket connection, use a [background script](tools/background-scripts.md) instead.
 When `check()` returns `None`, updated `state` is saved and **zero LLM tokens** are spent; when `check()` returns a `dict`, it enters the reactive trigger pipeline (optional cheap triage, deduplication, rate limits, cooldown, expiry, `once`, and `reopen_on_fire`).
+See [Code Mode](tools/code-mode.md#choose-the-right-python-mode) for a comparison of all Python execution modes.
 
 Set `triggers.script_check_runtime` to choose how new checks run.
 
@@ -321,7 +323,7 @@ Every configured source is served at:
 POST /api/event-sources/{source_id}
 ```
 
-When verification succeeds, MindRoom fans out the normalized event to all enabled, unexpired, authorized matching rules in SQLite and returns `202 Accepted`:
+For an authenticated delivery within the source's allowlists, MindRoom fans out the event to all enabled, unexpired, authorized matching rules and returns `202 Accepted`:
 
 ```json
 {
@@ -331,6 +333,8 @@ When verification succeeds, MindRoom fans out the normalized event to all enable
   "matched_rules": 2
 }
 ```
+
+See [Event source responses](#event-source-responses) for out-of-scope responses with `ignored`.
 
 Verification authenticates the producer only.
 At both `subscribe_event` creation and event fan-out, MindRoom checks that each rule's owner is listed in `subscribers` (or is an administrator) and enforces the source's allowlists.
@@ -465,15 +469,16 @@ Senders use the same `MINDROOM-TRIGGER-V1` signature format and JSON payload sha
 
 | Status | Cause |
 | --- | --- |
-| `202` | Event verified, normalized, and fanned out (`matched_rules` may be `0` if no rule matched or all matching rules already saw `event_id`). |
-| `400` | Malformed JSON, missing required webhook headers/fields, disallowed `kind` on `hmac`, or oversized `event_id`. |
+| `202` | In-scope event processed (`matched_rules` may be `0` if no rule matched or all matching rules already saw `event_id`), or authenticated out-of-scope delivery acknowledged with `matched_rules: 0` and `ignored` set to `event_not_allowed`, `repository_missing`, or `repository_not_allowed`. |
+| `400` | Malformed webhook JSON, missing or malformed required headers or fields, or oversized `event_id`. |
 | `401` | Invalid GitHub/`hmac` HMAC-SHA256 signature or invalid/expired Ed25519 signature. |
-| `403` | GitHub event type or repository is not in `allowed_events` / `allowed_repos`. |
 | `404` | Unknown `source_id`, or `triggers.enabled` / `reactive_enabled` is `false`. |
 | `409` | Reused Ed25519 signature nonce. |
 | `413` | Request body exceeds the source's `max_body_bytes`. |
-| `422` | Invalid Ed25519 JSON payload or `kind` not in `allowed_kinds`. |
+| `422` | Invalid Ed25519 payload, including a missing or empty `message`. |
 | `503` | Webhook secret env var missing/empty, configuration unavailable, or replay/reactive trigger store unavailable. |
+
+MindRoom acknowledges authenticated deliveries outside `allowed_events`, `allowed_repos`, or `allowed_kinds`, and GitHub deliveries without a `repository` (such as organization-level events), with `202` and fires no rules, so senders such as GitHub organization webhooks do not record failed deliveries.
 
 ## Signed Trigger Setup Flow
 
@@ -554,7 +559,9 @@ Triggers never create rooms or make agents join rooms.
 Use `triggers_write(action="watch_pr", repo="owner/repo", number=..., events=..., ...)` for native GitHub PR/CI watching on one open pull request (`events` defaults to `["activity", "ci", "merge", "close"]`, `include_bots=False` to ignore bot activity by default, `reopen_on_fire=True`, `auto_disable_on_close=True`, and `expires_in_hours=720`).
 
 - **Delivery modes (`delivery_mode`):**
-  - **`"webhook"`:** Selected automatically at creation when an authorized shared `github` webhook event source covers `repo` **and** its `allowed_events` covers every requested category (`"pull_request"` always; `"issue_comment"`, `"pull_request_review"`, and `"pull_request_review_comment"` when `"activity"` is watched; at least one of `"check_run"` or `"check_suite"` when `"ci"` is watched). Webhook-backed watches do zero idle polling (`next_poll_at=None`) and wake the ETag REST poller immediately whenever a signed webhook arrives for `repo`. Later revocation fails closed without falling back to periodic polling.
+  - **`"webhook"`:** Selected automatically at creation when an authorized shared `github` webhook event source covers `repo` **and** its `allowed_events` covers every requested category (`"pull_request"` always; `"issue_comment"`, `"pull_request_review"`, and `"pull_request_review_comment"` when `"activity"` is watched; at least one of `"check_run"` or `"check_suite"` when `"ci"` is watched).
+    Webhook-backed watches do not poll while idle and check the PR immediately when an in-scope webhook other than `ping` arrives for `repo`.
+    Later revocation fails closed without falling back to periodic polling.
   - **`"poll"`:** Selected at creation when no covering webhook source exists and `triggers.github_pr_polling_enabled` is `true` (interval clamped to `min_github_pr_poll_interval_seconds..86400`, default `300s`).
 - **CI scope (`"ci"`):** Tracks GitHub Check Runs (fail-fast on failed runs and one all-green notification when every Check Run passes); legacy GitHub Commit Statuses are not tracked.
 - **Auth modes (`auth_mode`):** Uses the watch owner's connected GitHub credentials (`"app"` or `"token"`), falling back to `"anonymous"` only when no owner credentials exist. Unreadable owner credential stores fail closed and never downgrade to anonymous requests.
@@ -659,7 +666,7 @@ A successful non-heartbeat request to a direct trigger (`POST /api/triggers/{tri
 | `401` | `Invalid external trigger signature` | Wrong private key, `key_id` mismatch, missing signature headers, or a timestamp outside the replay window; check the watcher's clock. |
 | `403` | `External trigger owner is not authorized for this target room` | The owner lost access to the target agent in that room. |
 | `403` | `External trigger owner is not joined to the target room` | The owner left the room; rejoin it. |
-| `404` | `External trigger not found` | Unknown, disabled, deleted, or consumed trigger, triggers disabled in policy, or a wrong callback token. |
+| `404` | `External trigger not found` | Unknown, disabled, deleted, consumed, or expired trigger, triggers disabled in policy, or a wrong callback token. |
 | `409` | `External trigger nonce has already been used` | The same signed request was sent twice; sign a new one. |
 | `409` | `External trigger event is already in progress` | Another request with this `event_id` is still being delivered. |
 | `413` | `External trigger body exceeds configured limit` | Shrink the body or raise `max_body_bytes`. |
@@ -718,15 +725,15 @@ agents:
       - callback_manager
 ```
 
-No callback-specific configuration exists.
-Callbacks follow `triggers` and count toward `max_triggers_per_owner` until used or deleted.
+Callbacks expire after `triggers.callback_ttl_seconds` and are removed automatically.
+They stop counting toward `triggers.max_triggers_per_owner` as soon as they expire, are used, or are deleted.
 
 ### Tool Result
 
-`mint_callback(label)` returns a script path and an instruction like this:
+`mint_callback(label)` returns the `script_path`, its expiry time (`expires_at`, in Unix seconds), and an instruction like this:
 
 ```text
-When finished, run: bash /path/to/callback_1234.sh "<short result summary>"
+When finished, run: bash /path/to/callback_0123456789abcdef.sh "<short result summary>"
 ```
 
 The script lives in the agent's workspace, and the path is where the agent's shell finds it in MindRoom, in a dedicated worker, or in a `static_runner` sandbox that mounts the agent workspaces, as the Kubernetes sidecar does.
@@ -734,7 +741,8 @@ The [Docker Compose `static_runner` sandbox](deployment/sandbox-proxy.md#sandbox
 The script needs only Bash and curl.
 It posts the summary to the room and thread where the callback was minted, which wakes the agent.
 After a successful delivery the callback is used up and the script deletes itself; if delivery fails, the script remains so it can be run again.
-Unused callbacks never expire, so delete abandoned ones with `triggers_write(action="delete", trigger_id=...)`.
+Minting a new callback also tries to clean up leftover scripts in the same workspace for callbacks that are no longer usable.
+Legacy callbacks minted before expiry was supported have no `expires_at`; if unused, delete them manually with `triggers_write(action="delete", trigger_id=...)`.
 
 ### Network Access
 

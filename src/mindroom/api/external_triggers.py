@@ -55,11 +55,12 @@ from mindroom.external_triggers.store import (
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_room_admin import get_joined_rooms
 from mindroom.reactive_triggers.external_sources import (
+    EventSourceIgnoredReason,
     ExternalSourceAuthError,
     ExternalSourceBadRequestError,
-    ExternalSourceForbiddenError,
     ExternalSourceReplayError,
     ExternalSourceUnavailableError,
+    IgnoredExternalEvent,
     event_source_replay_store,
     fan_out_external_event,
     verify_and_normalize_ed25519_event,
@@ -679,12 +680,14 @@ class ExternalEventSourceAcceptedResponse(BaseModel):
     source_id: str
     event_id: str
     matched_rules: int
+    ignored: EventSourceIgnoredReason | None = None
 
 
 @event_sources_router.post(
     "/{source_id}",
     status_code=202,
     response_model=ExternalEventSourceAcceptedResponse,
+    response_model_exclude_none=True,
 )
 async def post_external_event_source(
     source_id: str,
@@ -693,26 +696,40 @@ async def post_external_event_source(
     """Authenticate one shared external event source delivery and fan it out to matching rules."""
     config, runtime_paths, source = _request_config_and_event_source(source_id, request)
     body = await _read_bounded_body(request, max_body_bytes=source.max_body_bytes)
-    event = await _verify_and_normalize_event_source(
+    result = await _verify_and_normalize_event_source(
         source_id=source_id,
         source=source,
         request=request,
         body=body,
         runtime_paths=runtime_paths,
     )
+    if isinstance(result, IgnoredExternalEvent):
+        logger.debug(
+            "External event source delivery ignored",
+            source_id=source_id,
+            event_id=result.event_id,
+            reason=result.reason,
+        )
+        return ExternalEventSourceAcceptedResponse(
+            accepted=True,
+            source_id=source_id,
+            event_id=result.event_id,
+            matched_rules=0,
+            ignored=result.reason,
+        )
     matched_rules, pr_nudged = await _fan_out_event_source_firings(
         source_id=source_id,
         source=source,
-        event=event,
+        event=result,
         config=config,
         runtime_paths=runtime_paths,
     )
     if matched_rules > 0 or pr_nudged:
-        notify_reactive_event_loop(request.app, source_id=source_id, event_id=event.event_id)
+        notify_reactive_event_loop(request.app, source_id=source_id, event_id=result.event_id)
     return ExternalEventSourceAcceptedResponse(
         accepted=True,
         source_id=source_id,
-        event_id=event.event_id,
+        event_id=result.event_id,
         matched_rules=matched_rules,
     )
 
@@ -742,7 +759,7 @@ async def _verify_and_normalize_event_source(
     request: Request,
     body: bytes,
     runtime_paths: RuntimePaths,
-) -> TriggerEvent:
+) -> TriggerEvent | IgnoredExternalEvent:
     try:
         if isinstance(source, GitHubEventSourceConfig):
             return verify_and_normalize_github_webhook(
@@ -776,8 +793,6 @@ async def _verify_and_normalize_event_source(
         raise HTTPException(status_code=401, detail=str(exc)) from exc
     except ExternalSourceBadRequestError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-    except ExternalSourceForbiddenError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ExternalSourceReplayError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ExternalSourceUnavailableError as exc:

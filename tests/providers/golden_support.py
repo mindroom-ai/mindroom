@@ -87,6 +87,7 @@ _TIMING_METRIC_KEYS = ("duration", "time_to_first_token")
 # Every golden input key the harness turns into the owned request; a new key fails loudly instead of silently.
 _HANDLED_INPUT_KEYS = frozenset(
     {
+        "compact_on_demand",
         "deferred_tool_search",
         "messages",
         "model_config",
@@ -520,6 +521,7 @@ def golden_request(case_input: dict[str, Any], *, native: NativeHistoryRoute | N
         else DeferredTools(names=frozenset(deferred["tool_names"]), portable=deferred["mode"] == "portable"),
         portable_replay=bool(case_input["portable_replay"]),
         native_compaction=native_compaction,
+        compact_on_demand=bool(case_input.get("compact_on_demand")),
     )
 
 

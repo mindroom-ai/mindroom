@@ -15,7 +15,7 @@ from mindroom.reactive_triggers.models import (
     RoomMessageSourceSpec,
     ThreadTagSourceSpec,
 )
-from mindroom.reactive_triggers.store import ReactiveTriggerStore
+from mindroom.reactive_triggers.store import ReactiveTriggerLimitError, ReactiveTriggerStore
 from mindroom.requester_identity import equivalent_requester_ids
 from mindroom.thread_tags import get_thread_tags
 
@@ -30,6 +30,17 @@ if TYPE_CHECKING:
 
 
 type TriggerRecord = ExternalTriggerRecord | ReactiveTriggerRecord
+
+EXPIRED_TRIGGER_REENABLE_ERROR = "Expired trigger cannot be re-enabled; extend its expiry first."
+
+
+def effective_trigger_state(record: TriggerRecord, *, now: float) -> tuple[bool, str | None]:
+    """Resolve display state without overwriting an explicitly disabled trigger's reason."""
+    if not record.enabled:
+        return False, "manual" if isinstance(record, ExternalTriggerRecord) else record.disabled_reason
+    if record.expires_at is not None and now >= record.expires_at:
+        return False, "expired"
+    return True, None
 
 
 def is_trigger_owner(actor_user_id: str, owner_user_id: str, config: Config, runtime_paths: RuntimePaths) -> bool:
@@ -144,11 +155,14 @@ def set_trigger_enabled_sync(
         return loaded.set_enabled(trigger_id, enabled=enabled, actor_user_id=actor_user_id, config=config)
 
     reactive_store, record = loaded
+    now = time.time()
+    if enabled and record.expires_at is not None and now >= record.expires_at:
+        raise ReactiveTriggerLimitError(EXPIRED_TRIGGER_REENABLE_ERROR)
     if enabled and not record.enabled:
         refresh_reactive_state_on_reenable(
             reactive_store,
             record,
-            now=time.time(),
+            now=now,
             refreshed_tag_present=refreshed_tag_present,
         )
     pol = config.triggers

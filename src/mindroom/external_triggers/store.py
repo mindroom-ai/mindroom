@@ -116,6 +116,12 @@ class ExternalTriggerRecord(BaseModel):
     created_at: int
     updated_at: int
     last_fired_at: int | None = None
+    # LEGACY_COMPAT: Callback records without expiry.
+    # Legacy format: triggers.json callback records omit expires_at.
+    # Last legacy release: v2026.11.785 at implementation; the TTL release first writes expires_at.
+    # Handling: Missing expiry defaults to None, leaving legacy callbacks usable until consumed or deleted.
+    # Coverage: tests/test_external_trigger_store.py::test_legacy_record_without_activity_fields_loads
+    expires_at: int | None = Field(default=None, strict=True, gt=0)
     # LEGACY_COMPAT: Trigger records without heartbeat fields.
     # Legacy format: triggers.json records omit the interval and both heartbeat timestamps.
     # Last legacy release: v2026.11.720 at implementation; the heartbeat release first writes the added fields.
@@ -193,6 +199,15 @@ class ExternalTriggerRecord(BaseModel):
         return self
 
 
+def _is_external_trigger_expired(record: ExternalTriggerRecord, *, now: int | None = None) -> bool:
+    """Return whether the trigger's expiry deadline has passed."""
+    return record.expires_at is not None and (int(time.time()) if now is None else now) >= record.expires_at
+
+
+def _is_expired_single_use(record: ExternalTriggerRecord, *, now: int | None = None) -> bool:
+    return record.delivery_mode == "single_use" and _is_external_trigger_expired(record, now=now)
+
+
 def heartbeat_grace_seconds(interval_seconds: int) -> int:
     """Return the additional time to allow before declaring a trigger quiet."""
     return min(max(30, interval_seconds // 4), 300)
@@ -259,6 +274,15 @@ class _SerializedTriggerRecords(BaseModel):
                 raise ValueError(msg)
         return self
 
+    def drop_expired_single_use(self, *, now: int) -> bool:
+        """Remove expired callbacks in memory and report whether anything changed."""
+        expired = [
+            trigger_id for trigger_id, record in self.triggers.items() if _is_expired_single_use(record, now=now)
+        ]
+        for trigger_id in expired:
+            del self.triggers[trigger_id]
+        return bool(expired)
+
 
 class ExternalTriggerStore:
     """JSON-backed trigger record store under primary control state."""
@@ -279,18 +303,36 @@ class ExternalTriggerStore:
         """Return the on-disk trigger store path."""
         return self._store_path
 
-    def get_record(self, trigger_id: str) -> ExternalTriggerRecord | None:
-        """Return one trigger record by ID, or None if not found."""
+    def get_record(self, trigger_id: str, *, now: int | None = None) -> ExternalTriggerRecord | None:
+        """Return one trigger record by ID, treating expired callbacks as absent."""
         with advisory_file_lock(self._lock_path, exclusive=False):
-            return self._read_records().triggers.get(trigger_id)
+            record = self._read_records().triggers.get(trigger_id)
+            return None if record is None or _is_expired_single_use(record, now=now) else record
 
-    def list_records(self, *, owner_user_id: str | None = None) -> list[ExternalTriggerRecord]:
-        """Return trigger records, optionally filtered by owner."""
+    def list_records(self, *, owner_user_id: str | None = None, now: int | None = None) -> list[ExternalTriggerRecord]:
+        """Return trigger records except expired callbacks, optionally filtered by owner."""
         with advisory_file_lock(self._lock_path, exclusive=False):
-            records = list(self._read_records().triggers.values())
-        if owner_user_id is None:
-            return records
-        return [record for record in records if record.owner_user_id == owner_user_id]
+            records = self._read_records()
+        current_time = int(time.time()) if now is None else now
+        return [
+            record
+            for record in records.triggers.values()
+            if (owner_user_id is None or record.owner_user_id == owner_user_id)
+            and not _is_expired_single_use(record, now=current_time)
+        ]
+
+    def prune_expired_single_use_and_list(self, *, now: int | None = None) -> list[ExternalTriggerRecord]:
+        """Prune expired callbacks and avoid writes that would needlessly drop retained replay scopes."""
+        with advisory_file_lock(self._lock_path, exclusive=False):
+            records = self._read_records()
+            current_time = int(time.time()) if now is None else now
+            if not any(_is_expired_single_use(record, now=current_time) for record in records.triggers.values()):
+                return list(records.triggers.values())
+        with advisory_file_lock(self._lock_path):
+            records = self._read_records()
+            if records.drop_expired_single_use(now=current_time):
+                self._write_records(records)
+            return list(records.triggers.values())
 
     def create_record(
         self,
@@ -381,6 +423,7 @@ class ExternalTriggerStore:
             max_body_bytes=policy.default_max_body_bytes,
             created_at=now,
             updated_at=now,
+            expires_at=now + policy.callback_ttl_seconds,
         )
         return self._insert_record(record, config=config)
 
@@ -389,6 +432,7 @@ class ExternalTriggerStore:
         self._validate_record_against_config(record, config)
         with advisory_file_lock(self._lock_path):
             records = self._read_records()
+            records.drop_expired_single_use(now=int(time.time()))
             if record.trigger_id in records.triggers:
                 msg = f"external trigger already exists: {record.trigger_id}"
                 raise ExternalTriggerStoreError(msg)
@@ -565,7 +609,7 @@ class ExternalTriggerStore:
     def is_current_replay_scope(self, trigger_id: str, replay_scope: str) -> bool:
         """Return whether ``replay_scope`` still authenticates deliveries for ``trigger_id``."""
         record = self.get_record(trigger_id)
-        return record is not None and _replay_scope(record) == replay_scope
+        return record is not None and not _is_external_trigger_expired(record) and _replay_scope(record) == replay_scope
 
     def delivery_snapshot(
         self,
@@ -576,7 +620,7 @@ class ExternalTriggerStore:
     ) -> TriggerDeliverySnapshot | None:
         """Return one delivery snapshot after revalidating against current config."""
         record = self.get_record(trigger_id)
-        if record is None:
+        if record is None or _is_external_trigger_expired(record):
             return None
         try:
             self._validate_record_against_config(record, config)
@@ -620,7 +664,7 @@ class ExternalTriggerStore:
         allow_admin: bool = True,
     ) -> ExternalTriggerRecord:
         record = records.triggers.get(trigger_id)
-        if record is None:
+        if record is None or _is_expired_single_use(record):
             msg = f"external trigger not found: {trigger_id}"
             raise ExternalTriggerStoreError(msg)
         actor_ids = equivalent_requester_ids(actor_user_id, config, self._runtime_paths)

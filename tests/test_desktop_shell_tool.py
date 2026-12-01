@@ -213,8 +213,8 @@ def test_run_desktop_shell_args_schema_prefers_string() -> None:
         ('{"cmd": "ls"}', {}, "'args' must be a shell command string"),
         ("x" * 8193, {}, "8192"),
         ("ls", {"tail": -1}, "tail must be a non-negative integer"),
-        ("ls", {"timeout": 0}, "timeout must be a positive number"),
-        ("ls", {"timeout": -5}, "timeout must be a positive number"),
+        ("ls", {"kill_after": 0}, "kill_after must be a positive number"),
+        ("ls", {"kill_after": -5}, "kill_after must be a positive number"),
         ("ls", {"cwd": ""}, "cwd must be a non-empty string"),
         ("ls", {"cwd": "/" + "a" * 4096}, "4096"),
     ],
@@ -233,6 +233,16 @@ async def test_pre_start_validation_refuses_with_not_started_metadata(
     assert result.startswith("Error:")
     assert expected_error in result
     assert metadata == {"not_started": True}
+    assert recorded == []
+
+
+@pytest.mark.asyncio
+async def test_desktop_shell_rejects_the_removed_argument(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An old call fails validation without sending a request to the desktop."""
+    tool, recorded = _setup_tool(monkeypatch, lambda *_args: _shell_reply())
+    shell_fn = next(fn for fn in adapt_toolkit(tool).functions if fn.name == "run_desktop_shell")
+    with pytest.raises(ValueError, match=r"timeout\n  Unexpected keyword argument"):
+        await shell_fn.entrypoint(args="echo hi", timeout=1)
     assert recorded == []
 
 
@@ -286,7 +296,7 @@ async def test_fast_completion_argv_normalization_cwd_split_stderr_and_tail(monk
 
     # Non-zero exit includes exit code first and preserves ALL stderr regardless of tail.
     with structured_tool_result() as meta2:
-        res2 = await tool.run_desktop_shell("make test", tail=1, timeout=1)
+        res2 = await tool.run_desktop_shell("make test", tail=1, kill_after=1)
     assert res2 == "Exit code 2\nOutput:\npartial\nStderr:\nboom\ndetail"
     assert meta2 == {"exit_code": 2}
     assert recorded[1][0].parameters == {
@@ -417,7 +427,7 @@ async def test_outdated_helper_parameter_rejection_returns_clear_update_error(
 
     tool, recorded = _setup_tool(monkeypatch, reject_outdated)
     with structured_tool_result() as meta:
-        result = await tool.run_desktop_shell("echo hi", timeout=15)
+        result = await tool.run_desktop_shell("echo hi", kill_after=15)
 
     assert isinstance(result, str)
     assert result.startswith("Error:")
@@ -441,7 +451,7 @@ async def test_outdated_helper_parameter_rejection_returns_clear_update_error(
     tool_file, _ = _setup_tool(monkeypatch, reject_outdated)
     fn = next(fn for fn in adapt_toolkit(tool_file).functions if fn.name == "run_desktop_shell")
     receipt = json.loads(
-        await with_output_files(fn, policy).entrypoint(args="echo hi", timeout=15, mindroom_output_path="keep.txt"),
+        await with_output_files(fn, policy).entrypoint(args="echo hi", kill_after=15, mindroom_output_path="keep.txt"),
     )["mindroom_tool_output"]
     assert receipt["status"] == "error"
     assert "update the desktop helper" in receipt["error"]
@@ -549,7 +559,7 @@ async def test_mindroom_output_path_success_failure_timeout_and_truncation(
 
     monkeypatch.setattr(desktop_shell_mod, "shell_call_timeout", lambda _t: 0.05)
     tool4, _ = _setup_tool(monkeypatch, timeout_handler)
-    res_to = json.loads(await _wrapped(tool4)(args="sleep 30", timeout=1, mindroom_output_path="out/timeout.txt"))[
+    res_to = json.loads(await _wrapped(tool4)(args="sleep 30", kill_after=1, mindroom_output_path="out/timeout.txt"))[
         "mindroom_tool_output"
     ]
     assert res_to["status"] == "error"
@@ -600,7 +610,7 @@ async def test_timeout_escalates_from_sigterm_to_sigkill_and_drains_final_output
 
     tool, recorded = _setup_tool(monkeypatch, handler)
     with structured_tool_result() as meta:
-        result = await tool.run_desktop_shell("trap '' TERM; sleep 60", timeout=0.05)
+        result = await tool.run_desktop_shell("trap '' TERM; sleep 60", kill_after=0.05)
 
     assert isinstance(result, str)
     assert result.startswith("Stopped after 0.05s.")
@@ -937,7 +947,7 @@ async def test_unconfirmed_timeout_kill_does_not_report_stopped(
         )
 
     tool, _ = _setup_tool(monkeypatch, still_running)
-    res = await tool.run_desktop_shell("unstoppable", timeout=0.05)
+    res = await tool.run_desktop_shell("unstoppable", kill_after=0.05)
     assert isinstance(res, str)
     assert "Stopped after" not in res
     assert "could not be confirmed" in res
@@ -954,7 +964,11 @@ async def test_unconfirmed_timeout_kill_does_not_report_stopped(
     tool2, _ = _setup_tool(monkeypatch, still_running)
     fn = next(fn for fn in adapt_toolkit(tool2).functions if fn.name == "run_desktop_shell")
     receipt = json.loads(
-        await with_output_files(fn, policy).entrypoint(args="unstoppable", timeout=1, mindroom_output_path="out.txt"),
+        await with_output_files(fn, policy).entrypoint(
+            args="unstoppable",
+            kill_after=1,
+            mindroom_output_path="out.txt",
+        ),
     )["mindroom_tool_output"]
     assert receipt["status"] == "error"
     assert "Stopped after" not in receipt["error"]
@@ -1083,7 +1097,7 @@ async def test_bridge_truncation_notice_on_inline_exit_zero_nonzero_and_timeout(
         )
 
     tool_to, _ = _setup_tool(monkeypatch, timeout_truncated)
-    res_to = await tool_to.run_desktop_shell("noisy-timeout", timeout=0.05)
+    res_to = await tool_to.run_desktop_shell("noisy-timeout", kill_after=0.05)
     assert isinstance(res_to, str)
     assert res_to.startswith(
         "[Desktop shell output exceeded the 10 MiB capture limit; later output was dropped.]\nStopped after 0.05s.",
@@ -1249,7 +1263,7 @@ async def test_helper_enforced_timeout_formats_like_native_and_saves_no_output_f
 
     tool, recorded = _setup_tool(monkeypatch, helper_timeout_handler)
     with structured_tool_result() as meta:
-        res = await tool.run_desktop_shell("sleep 30", timeout=5)
+        res = await tool.run_desktop_shell("sleep 30", kill_after=5)
     assert res == "Stopped after 5s.\nOutput:\nline1\nline2\nline3\nStderr:\nerr1"
     assert meta == {"exit_code": -15}
     assert recorded[0][0].parameters["max_runtime_seconds"] == 5.0
@@ -1280,7 +1294,7 @@ async def test_helper_enforced_timeout_formats_like_native_and_saves_no_output_f
     )
     fn = next(fn for fn in adapt_toolkit(tool_file).functions if fn.name == "run_desktop_shell")
     receipt = json.loads(
-        await with_output_files(fn, policy).entrypoint(args="sleep 30", timeout=5, mindroom_output_path="out.txt"),
+        await with_output_files(fn, policy).entrypoint(args="sleep 30", kill_after=5, mindroom_output_path="out.txt"),
     )["mindroom_tool_output"]
     assert receipt["status"] == "error"
     assert receipt["error"] == "Stopped after 5s. No output file was saved.\nOutput:\npart"

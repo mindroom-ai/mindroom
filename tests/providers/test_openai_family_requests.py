@@ -201,7 +201,7 @@ def test_reasoning_and_hosted_search_replay_ahead_of_their_calls(tmp_path: Path)
     adapter = responses_adapter(tmp_path, store=False)
     second_reasoning = {**_REASONING, "id": "rs_second"}
     second_call = {**_CALL, "id": "fc_second", "call_id": "call_second"}
-    output = [_REASONING, _SEARCH_CALL, _CALL, second_reasoning, second_call]
+    output: list[dict[str, Any]] = [_REASONING, _SEARCH_CALL, _CALL, second_reasoning, second_call]
     assistant = _parsed(adapter, output)
     messages = [
         Message(role="user", content="Look up the status."),
@@ -334,7 +334,7 @@ def test_every_response_records_its_ordered_output(*, store: bool, portable: boo
 
     A cut-off response records it without its reasoning, which may lack the item that must follow it.
     """
-    output = [_REASONING, _SEARCH_CALL, _SEARCH_OUTPUT, _ANSWER, _CALL]
+    output: list[dict[str, Any]] = [_REASONING, _SEARCH_CALL, _SEARCH_OUTPUT, _ANSWER, _CALL]
 
     parts = _streamed(_response(output, status=status), store=store, portable_replay=portable)
 
@@ -407,7 +407,7 @@ def test_a_call_into_a_searched_namespace_replays_with_its_namespace(status: str
             },
         ],
     }
-    output = [_REASONING, _SEARCH_CALL, search_output, {**_CALL, "namespace": "crm"}]
+    output: list[dict[str, Any]] = [_REASONING, _SEARCH_CALL, search_output, {**_CALL, "namespace": "crm"}]
     parts = _streamed(_response(output, status=status), store=False)
     reply = Message(role="assistant", tool_calls=parts.tool_calls, provider_data=parts.provider_data)
 
@@ -612,7 +612,7 @@ def test_claude_blocks_are_not_replayed_to_responses() -> None:
 
 # A tool turn after a hosted tool search as v2026.10.651 stored it (``Message.to_dict``), keyed by how its response
 # ended: on a stored route, on an unstored route without and with reasoning, and cut off by the output limit.
-_V2026_10_651_SEARCH_ITEMS = [
+_V2026_10_651_SEARCH_ITEMS: list[dict[str, Any]] = [
     {
         "id": "tsc_1",
         "arguments": {"queries": ["weather"]},
@@ -1208,7 +1208,13 @@ async def test_a_replay_after_the_prompt_changes_sends_hosted_search_items_witho
 
     The provider rejects a search item's ID sent without the reasoning item that preceded it, stored or not.
     """
-    output = [_STORED_REASONING, _SEARCH_CALL, _SEARCH_OUTPUT, {**_STORED_REASONING, "id": "rs_second"}, _CALL]
+    output: list[dict[str, Any]] = [
+        _STORED_REASONING,
+        _SEARCH_CALL,
+        _SEARCH_OUTPUT,
+        {**_STORED_REASONING, "id": "rs_second"},
+        _CALL,
+    ]
     adapter, sent = _stored_reply_route(tmp_path, output)
     question = Message(role="user", content="Look it up.")
     call = await _reply(adapter, [*_dated_prompt("Monday"), question])
@@ -1308,6 +1314,29 @@ def test_an_authored_replay_policy_turns_native_compaction_off(tmp_path: Path, k
     adapter = responses_adapter(tmp_path, request_params={"extra_body": {key: None}})
 
     assert adapter.native_compaction_settings(threshold=1024, history_generation="", allow_authored=False) is None
+
+
+@pytest.mark.parametrize(
+    ("authored", "on_demand"),
+    [
+        ({"request_params": {"input": []}}, False),
+        ({"extra_body": {"input": []}}, False),
+        ({"request_params": {"extra_body": {"input": []}}}, False),
+        ({"extra_body": {"input": []}, "request_params": {"extra_body": {}}}, True),
+        ({"base_url": CODEX_BASE_URL + "/"}, False),
+    ],
+    ids=["raw-input", "extra-input", "raw-extra-input", "shadowed-input", "codex-endpoint"],
+)
+def test_responses_on_demand_requires_ownership_of_the_input_and_endpoint(
+    tmp_path: Path,
+    authored: dict[str, Any],
+    *,
+    on_demand: bool,
+) -> None:
+    """Only the effective SDK body matters; the Codex endpoint cannot run the on-demand trigger."""
+    model = responses_adapter(tmp_path, **authored)
+    assert model.capabilities.native_compaction
+    assert model.capabilities.native_compaction_on_demand is on_demand
 
 
 @pytest.mark.parametrize("portable", [False, True])

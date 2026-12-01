@@ -17,7 +17,6 @@ import sys
 import termios
 import threading
 import time
-import urllib.request
 from contextlib import ExitStack, contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO, TextIOWrapper
@@ -46,7 +45,7 @@ from mindroom.workers.models import WorkerReadyProgress
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, live_turn_tools_for_test
 from tests.minimal_agent_fixtures import capture_bash_batch
 from tests.test_agent_tool_calls import _catalog, _function, _toolkit
-from tests.workers_run_frames import command_frames
+from tests.workers_run_frames import FakeHTTPResponse, command_frames
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -851,24 +850,24 @@ def test_cli_workers_run_splits_exit_255_unknown_from_exit_125_not_run(
 
     submissions: list[dict[str, object]] = []
 
-    def open_request(_opener, request: urllib.request.Request, *, timeout: float) -> BytesIO:
-        del timeout
-        if request.get_method() == "POST":
-            assert request.data is not None
-            submissions.append(json.loads(request.data))
-            return BytesIO(b'{"status":"running"}')
-        raise TimeoutError
+    def exchange(_client, _connection, route: str, data: bytes | None, *, timeout: float) -> FakeHTTPResponse:
+        if data is None:
+            raise TimeoutError
+        assert route == "/api/agent-cli/operations"
+        submissions.append(json.loads(data))
+        return FakeHTTPResponse(b'{"status":"running"}')
 
     monkeypatch.setattr("mindroom.agent_cli.main.AgentCliClient", AgentCliClient)
     monkeypatch.setenv("MINDROOM_AGENT_CLI_URL", "http://primary:8765")
     monkeypatch.setenv("MINDROOM_AGENT_CLI_TOKEN", "private-capability")
-    monkeypatch.setattr(urllib.request.OpenerDirector, "open", open_request)
+    monkeypatch.setattr(AgentCliClient, "_exchange", exchange)
     monkeypatch.setattr("mindroom.agent_cli.main.time", Clock())
 
     assert main(["workers", "run", "w", "--", "sleep", "30"]) == 255
     out_unknown = capsys.readouterr()
     assert out_unknown.out == ""
-    assert f"(call {submissions[0]['call_id']})" in out_unknown.err
+    [submission] = submissions
+    assert f"(call {submission['call_id']})" in out_unknown.err
     assert "may still be running" in out_unknown.err
 
 

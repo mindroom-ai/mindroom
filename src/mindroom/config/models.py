@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import PurePath, PureWindowsPath
 from typing import Any, Literal, Self, cast
 from urllib.parse import urlsplit
@@ -197,6 +199,9 @@ class BackgroundToolJobsConfig(BaseModel):
     )
 
 
+_DEBUG_POLICY_GENERATIONS = itertools.count(1)
+
+
 class DebugConfig(BaseModel):
     """Debug and diagnostic settings."""
 
@@ -210,6 +215,24 @@ class DebugConfig(BaseModel):
         default=None,
         description="Directory for LLM request logs; defaults to mindroom_data/logs/llm_requests",
     )
+    llm_request_log_retention_days: int = Field(
+        default=14,
+        ge=0,
+        strict=True,
+        description=(
+            "Days of closed daily LLM request logs to keep; past days are zstd-compressed (.jsonl.zst) "
+            "and files older than this many days are deleted (0 keeps compressed closed days indefinitely)"
+        ),
+    )
+
+    @cached_property
+    def llm_request_log_policy_generation(self) -> int:
+        """Monotonic generation of this debug config snapshot for request-log retention ordering."""
+        return next(_DEBUG_POLICY_GENERATIONS)
+
+    def model_post_init(self, _context: object, /) -> None:
+        """Assign the generation at config construction, even when a provider is built later."""
+        _ = self.llm_request_log_policy_generation
 
 
 def _normalize_tool_entry_overrides(
@@ -464,7 +487,10 @@ class IdleCompactionOverrideConfig(BaseModel):
     idle_seconds: int | None = Field(
         default=None,
         ge=1,
-        description="Quiet time in seconds before warm-only idle compaction",
+        description=(
+            "Quiet time override in seconds; explicit null schedules before expiry only on routes "
+            "with a fixed prompt-cache TTL"
+        ),
     )
     threshold_tokens: int | None = Field(default=None, ge=1, description="Idle compaction threshold in tokens")
     threshold_percent: float | None = Field(default=None, gt=0, lt=1, description="Idle threshold as a replay fraction")
@@ -491,7 +517,7 @@ class IdleCompactionConfig(BaseModel):
     idle_seconds: int | None = Field(
         default=None,
         ge=1,
-        description="Quiet time in seconds; null schedules just before the warm cache expires",
+        description="Quiet time in seconds; null schedules before expiry only on routes with a fixed prompt-cache TTL",
     )
     threshold_tokens: int | None = Field(default=None, ge=1, description="Idle compaction threshold in tokens")
     threshold_percent: float | None = Field(default=None, gt=0, lt=1, description="Idle threshold as a replay fraction")
