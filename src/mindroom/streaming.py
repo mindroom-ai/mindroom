@@ -1495,7 +1495,7 @@ class StreamingResponse:
         (no relay, frames switched off, or frames stopped), so the reply keeps showing its reasoning. The first send
         leaves it to frames or the next edit. A still-open segment counts its time so far.
         """
-        extra_content = dict(deepcopy(self.extra_content)) if self.extra_content is not None else {}
+        extra_content = deepcopy(dict(self.extra_content)) if self.extra_content is not None else {}
         self._apply_ai_run_metadata(extra_content, is_final=is_final)
         checkpoint = self.live.checkpoint() if self.live is not None else None
         if checkpoint is not None:

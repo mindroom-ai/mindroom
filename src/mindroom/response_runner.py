@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import ChainMap
 from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -30,6 +31,7 @@ from mindroom.config.judgment_resolution import cold_cache
 from mindroom.config.resolution import entity_timezone, show_reasoning, show_tool_calls
 from mindroom.constants import (
     AI_RUN_METADATA_KEY,
+    ATTACHMENT_IDS_KEY,
     COMPACTIONS_CONTENT_KEY,
     CONTINUED_RUNS_METADATA_KEY,
     HOOK_SOURCE_RUN_METADATA_KEY,
@@ -2423,9 +2425,12 @@ class ResponseRunner:
                         existing_event_id=shown_event_id,
                         adopt_existing_placeholder=_shows_placeholder(request),
                         show_tool_calls=runtime.show_tool_calls,
-                        # The live collector dict: the turn driver fills it at terminal settle, before the stream's
-                        # final edit snapshots extra_content, so the ai_run metadata lands on the wire.
-                        extra_content=merge_response_extra_content(run_metadata_content, request.attachment_ids),
+                        # Keep the collector live until the stream snapshots settled metadata for the final edit.
+                        extra_content=(
+                            ChainMap({ATTACHMENT_IDS_KEY: list(request.attachment_ids)}, run_metadata_content)
+                            if request.attachment_ids
+                            else run_metadata_content
+                        ),
                         tool_trace_collector=tool_trace,
                         compactions=compactions,
                         streaming_cls=turn.streaming_cls,

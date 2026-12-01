@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import replace
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -28,7 +29,9 @@ from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.cold_cache import ColdCacheConfig
 from mindroom.config.models import ModelPricing
 from mindroom.constants import (
+    ACTING_REQUESTER_KEY,
     AI_RUN_METADATA_KEY,
+    ATTACHMENT_IDS_KEY,
     STREAM_STATUS_APPROVAL_PENDING,
     STREAM_STATUS_CANCELLED,
     STREAM_STATUS_COMPLETED,
@@ -315,8 +318,8 @@ async def test_streaming_initial_send_progress_switch_and_final_settled_metadata
 
 
 @pytest.mark.asyncio
-async def test_streaming_final_never_leaves_ai_run_omitted_or_statusless(tmp_path: Path) -> None:
-    """Final streamed edit stamps status=completed when settled metadata is absent or status-less."""
+async def test_streaming_final_snapshots_read_only_metadata_and_stamps_terminal_status(tmp_path: Path) -> None:
+    """Final edits snapshot a read-only mapping and stamp status when settled metadata omits it."""
     config = _config(tmp_path)
     config.defaults.streaming.update_interval = 0.0
     config.defaults.streaming.min_update_interval = 0.0
@@ -347,7 +350,7 @@ async def test_streaming_final_never_leaves_ai_run_omitted_or_statusless(tmp_pat
             config,
             runtime_paths_for(config),
             chunks(),
-            extra_content=dict(extra_content),
+            extra_content=MappingProxyType(extra_content),
             active_model=lambda: model,
             **records.hooks(),
         )
@@ -955,6 +958,8 @@ async def test_terminal_notes_always_carry_terminal_ai_run_status(
 
     cancel_final = turn_cancel.homeserver.writes[-1]
     assert _stream_status(cancel_final) == STREAM_STATUS_CANCELLED
+    assert ACTING_REQUESTER_KEY not in _visible_content(cancel_final)
+    assert ATTACHMENT_IDS_KEY not in _visible_content(cancel_final)
     assert _ai_run(cancel_final) == {
         "version": 1,
         "status": "cancelled",
@@ -1082,7 +1087,7 @@ async def test_approval_pause_resumed_stream_progress_and_final_carry_model_meta
     expected_model = model_payload(turn.bot.config, "default")
     if not stores_model:
         _store_pauses_without_model(turn, monkeypatch)
-    request = _plain_request(_target())
+    request = replace(_plain_request(_target()), attachment_ids=("att_approval",))
     try:
         if team:
             started = turn.runner.generate_team_response_helper(
@@ -1098,6 +1103,7 @@ async def test_approval_pause_resumed_stream_progress_and_final_carry_model_meta
         pause_writes = [w for w in turn.homeserver.writes if _stream_status(w) == STREAM_STATUS_APPROVAL_PENDING]
         assert pause_writes
         _assert_provisional_ai_run(pause_writes[-1], expected_model, expected_tools=expected_tools)
+        assert ATTACHMENT_IDS_KEY not in _visible_content(pause_writes[-1])
 
         continuation = await turn.bot.journal_principal().approvals.approval_continuation_for_source(_SOURCE)
         assert continuation is not None
@@ -1108,9 +1114,12 @@ async def test_approval_pause_resumed_stream_progress_and_final_carry_model_meta
         assert resumed_streaming
         for write in resumed_streaming:
             _assert_provisional_ai_run(write, expected_model, expected_tools=expected_tools)
+            assert _visible_content(write)[ATTACHMENT_IDS_KEY] == ["att_approval"]
 
         final_write = resumed_writes[-1]
         assert _stream_status(final_write) == STREAM_STATUS_COMPLETED
+        assert _visible_content(final_write)[ATTACHMENT_IDS_KEY] == ["att_approval"]
+        assert _visible_content(final_write)[ACTING_REQUESTER_KEY] == _REQUESTER
         final_ai_run = _ai_run(final_write)
         assert final_ai_run is not None
         assert final_ai_run["status"] == "completed"

@@ -29,6 +29,7 @@ from mindroom.config.participation import ParticipationConfig
 from mindroom.config.room_activity import AgentRoomActivityConfig
 from mindroom.constants import (
     ACTING_REQUESTER_KEY,
+    AI_RUN_METADATA_KEY,
     ATTACHMENT_IDS_KEY,
     COMPACTION_NOTICE_CONTENT_KEY,
     COMPACTIONS_CONTENT_KEY,
@@ -37,6 +38,7 @@ from mindroom.constants import (
     STREAM_STATUS_COMPLETED,
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
+    STREAM_STATUS_STREAMING,
     TOOL_TRACE_CONTENT_KEY,
     RuntimePaths,
 )
@@ -101,7 +103,7 @@ from mindroom.response_payload_preparation import (
 )
 from mindroom.response_runner import ResponseRunner
 from mindroom.response_sources import Owned, ResponseSources, Unclaimed, UnclaimedReason
-from mindroom.response_turn import PausedAttempt, ResponsePausedForApproval
+from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, ResponsePausedForApproval
 from mindroom.session_storage.types import ConversationSession
 from mindroom.streaming import PausePresentationError, StreamingDeliveryError
 from mindroom.timing import DispatchPipelineTiming
@@ -153,6 +155,7 @@ from tests.response_runner_helpers import (
     stream_transport,
     streamed_answer,
 )
+from tests.streaming_metadata_helpers import Homeserver, ai_run, stream_status
 from tests.test_event_journal_store import admit
 from tests.test_sandbox_proxy import _FakeResponse, _static_worker_manager_lease, _StreamsFromPost
 from tests.threading_helpers import seed_thread_history
@@ -167,7 +170,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.users import AgentMatrixUser
     from mindroom.post_response_effects import ResponseOutcome
-    from mindroom.response_turn import ResponseTurnContext
+    from mindroom.response_turn import ResponseTurnContext, TurnSinks
     from mindroom.session_storage.store import ConversationStore
     from mindroom.workers.models import ProgressSink
 
@@ -1254,155 +1257,107 @@ class TestAgentBot(AgentBotTestBase):
 
         sent_extra_content = bot.client.room_send.await_args.kwargs["content"]
         assert sent_extra_content[ATTACHMENT_IDS_KEY] == attachment_ids
-        assert sent_extra_content["io.mindroom.ai_run"]["version"] == 1
+        assert sent_extra_content[ACTING_REQUESTER_KEY] == "@user:localhost"
+        assert sent_extra_content[AI_RUN_METADATA_KEY]["version"] == 1
 
     @pytest.mark.asyncio
-    async def test_streamed_agent_reply_includes_attachment_ids_in_response_metadata(
+    async def test_streamed_agent_reply_snapshots_live_metadata_for_each_edit(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
     ) -> None:
-        """Streaming responses should persist attachment IDs in message metadata."""
+        """A progress edit stays provisional while the final edit sees freshly settled run metadata."""
         config = self._config_for_storage(tmp_path)
+        config.defaults.streaming.update_interval = 0.0
+        config.defaults.streaming.min_update_interval = 0.0
+        config.defaults.streaming.max_idle = 0.0
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
+        install_direct_response_admission(bot)
         bot.client = _make_matrix_client_mock()
-        bot.client.rooms = {}
         _set_knowledge_for_agent(bot, MagicMock(return_value=None))
+        homeserver = Homeserver()
+        progress_visible = asyncio.Event()
 
-        captured_collector: dict[str, Any] = {}
+        async def room_send(**kwargs: Any) -> nio.RoomSendResponse:  # noqa: ANN401
+            sent = await homeserver.room_send(**kwargs)
+            if stream_status(kwargs["content"]) == STREAM_STATUS_STREAMING:
+                progress_visible.set()
+            return sent
 
-        def fake_stream_agent_response(*_args: object, **kwargs: object) -> AsyncGenerator[str]:
-            captured_collector.update({"ref": kwargs["sinks"].run_metadata_collector})
+        bot.client.room_send = AsyncMock(side_effect=room_send)
+        model = {"id": "test-model", "provider": "openai", "config": "default", "display_name": "Test"}
+        settled = {"version": 1, "model": model, "status": "completed", "run_id": "run-123"}
+        shadowed = {ACTING_REQUESTER_KEY: "@other:localhost", ATTACHMENT_IDS_KEY: ["other"]}
 
-            async def _gen() -> AsyncGenerator[str]:
-                yield "chunk"
-                # Populate metadata during iteration, matching production ordering
-                # where ai.py populates metadata after streaming completes.
-                kwargs["sinks"].run_metadata_collector["io.mindroom.ai_run"] = {"version": 1}
+        async def fake_stream_agent_response(*_args: object, sinks: TurnSinks, **_kwargs: object) -> AsyncIterator[str]:
+            collector = sinks.run_metadata_collector
+            assert collector == {}
+            collector.update(shadowed)
+            collector[AI_RUN_METADATA_KEY] = {"version": 1, "model": model}
+            yield "Checking attachments"
+            await asyncio.wait_for(progress_visible.wait(), timeout=5)
+            collector[AI_RUN_METADATA_KEY].update(settled)
+            assert {key: collector[key] for key in shadowed} == shadowed
+            yield " — done."
 
-            return _gen()
-
+        room_id, source_id, prompt, user_id = "!test:localhost", "$event456", "Inspect attachments", "@user:localhost"
         attachment_ids = ["att_image", "att_zip"]
-        with (
-            patch(
-                "mindroom.delivery_gateway.send_streaming_response",
-                new_callable=AsyncMock,
-                side_effect=_consuming_send(stream_transport("$response", "chunk")),
-            ) as mock_send_streaming_response,
-            patch_response_runner_module(
-                typing_indicator=_noop_typing_indicator,
-                stream_agent_response=fake_stream_agent_response,
-            ),
+        with patch_response_runner_module(
+            typing_indicator=_noop_typing_indicator,
+            stream_agent_response=fake_stream_agent_response,
         ):
-            await _respond(
+            outcome = await _respond(
                 bot,
                 _response_request(
-                    room_id="!test:localhost",
-                    prompt="Please inspect attachments",
-                    reply_to_event_id="$event456",
+                    room_id=room_id,
+                    prompt=prompt,
+                    reply_to_event_id=source_id,
                     thread_history=[],
-                    user_id="@user:localhost",
+                    user_id=user_id,
                     attachment_ids=attachment_ids,
                     response_envelope=request_envelope(
-                        room_id="!test:localhost",
-                        reply_to_event_id="$event456",
-                        prompt="Please inspect attachments",
-                        user_id="@user:localhost",
+                        room_id=room_id,
+                        reply_to_event_id=source_id,
+                        prompt=prompt,
+                        user_id=user_id,
                         attachment_ids=tuple(attachment_ids),
                     ),
                 ),
                 streaming=True,
             )
 
-        sent_extra_content = mock_send_streaming_response.await_args.kwargs["extra_content"]
-        assert sent_extra_content[ATTACHMENT_IDS_KEY] == attachment_ids
-        # Metadata was populated during generator iteration (not synchronously),
-        # proving the mutable reference is preserved through merge_response_extra_content.
-        assert sent_extra_content["io.mindroom.ai_run"]["version"] == 1
-        # The stream sees the collector's live contents plus the human the reply was written for.
-        assert dict(sent_extra_content) == {**captured_collector["ref"], ACTING_REQUESTER_KEY: "@user:localhost"}
+        assert outcome.ending == Completed()
+        progress = next(write for write in homeserver.writes if stream_status(write) == STREAM_STATUS_STREAMING)
+        final = homeserver.writes[-1]
+        assert stream_status(final) == STREAM_STATUS_COMPLETED
+        provisional = ai_run(progress)
+        assert provisional is not None
+        assert "run_id" not in provisional
+        assert "status" not in provisional
+        assert ai_run(final) == settled
+        for write in (progress, final):
+            assert write["m.new_content"][ATTACHMENT_IDS_KEY] == attachment_ids
+            assert write["m.new_content"][ACTING_REQUESTER_KEY] == user_id
 
-    def test_merge_response_extra_content_preserves_mutable_reference(self) -> None:
-        """merge_response_extra_content must return the SAME dict object when extra_content is provided."""
-        collector: dict[str, Any] = {}
-        result = merge_response_extra_content(collector, None)
-        assert result is collector
-
-    def test_merge_response_extra_content_returns_none_when_both_absent(self) -> None:
-        """merge_response_extra_content returns None when no extra_content and no attachment_ids."""
+    def test_merge_response_extra_content_preserves_empty_metadata_value(self) -> None:
+        """Absent metadata stays absent; explicitly empty metadata returns an independent value."""
+        metadata: dict[str, Any] = {}
+        result = merge_response_extra_content(metadata, None)
+        assert result == {}
+        assert result is not None
+        result[ATTACHMENT_IDS_KEY] = ["att_1"]
+        assert metadata == {}
         assert merge_response_extra_content(None, None) is None
         assert merge_response_extra_content(None, []) is None
 
-    def test_merge_response_extra_content_merges_attachment_ids(self) -> None:
-        """merge_response_extra_content merges attachment_ids into extra_content."""
-        collector: dict[str, Any] = {}
-        result = merge_response_extra_content(collector, ["att_1"])
-        assert result is collector
-        assert result[ATTACHMENT_IDS_KEY] == ["att_1"]
-
-    def test_merge_response_extra_content_creates_dict_for_attachment_ids_only(self) -> None:
-        """merge_response_extra_content creates a dict when only attachment_ids are provided."""
-        result = merge_response_extra_content(None, ["att_1"])
-        assert result is not None
-        assert result[ATTACHMENT_IDS_KEY] == ["att_1"]
-
-    @pytest.mark.asyncio
-    async def test_streaming_metadata_propagation_through_mutable_reference(
-        self,
-        mock_agent_user: AgentMatrixUser,
-        tmp_path: Path,
-    ) -> None:
-        """Metadata populated during generator iteration must appear in extra_content via mutable reference."""
-        config = self._config_for_storage(tmp_path)
-        bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
-        bot.client = _make_matrix_client_mock()
-        bot.client.rooms = {}
-        _set_knowledge_for_agent(bot, MagicMock(return_value=None))
-
-        async def fake_stream_agent_response(*_args: object, **kwargs: object) -> AsyncGenerator[str]:
-            yield "hello"
-            # Populate after first yield, mimicking production ai.py ordering
-            kwargs["sinks"].run_metadata_collector["io.mindroom.ai_run"] = {
-                "version": 1,
-                "model": "test-model",
-                "tokens": {"input": 10, "output": 5},
-            }
-
-        with (
-            patch(
-                "mindroom.delivery_gateway.send_streaming_response",
-                new_callable=AsyncMock,
-                side_effect=_consuming_send(stream_transport("$response", "hello")),
-            ) as mock_send_streaming_response,
-            patch_response_runner_module(
-                typing_indicator=_noop_typing_indicator,
-                stream_agent_response=fake_stream_agent_response,
-            ),
-        ):
-            await _respond(
-                bot,
-                _response_request(
-                    room_id="!test:localhost",
-                    prompt="Hello",
-                    reply_to_event_id="$event789",
-                    thread_history=[],
-                    user_id="@user:localhost",
-                    response_envelope=request_envelope(
-                        room_id="!test:localhost",
-                        reply_to_event_id="$event789",
-                        prompt="Hello",
-                        user_id="@user:localhost",
-                    ),
-                ),
-                streaming=True,
-            )
-
-        sent_extra_content = mock_send_streaming_response.await_args.kwargs["extra_content"]
-        assert sent_extra_content is not None
-        ai_run = sent_extra_content["io.mindroom.ai_run"]
-        assert ai_run["version"] == 1
-        assert ai_run["model"] == "test-model"
-        assert ai_run["tokens"] == {"input": 10, "output": 5}
+    def test_merge_response_extra_content_does_not_mutate_completed_approval_metadata(self) -> None:
+        """Delivery overlays the continuation's attachment IDs without writing into its completed run."""
+        original = {AI_RUN_METADATA_KEY: {"version": 1, "run_id": "run-123"}, ATTACHMENT_IDS_KEY: ["old"]}
+        completed = CompletedApprovalRun(response_text="Done", metadata_content=dict(original))
+        result = merge_response_extra_content(completed.metadata_content, ("att_1",))
+        assert result == {**original, ATTACHMENT_IDS_KEY: ["att_1"]}
+        assert completed.metadata_content == original
+        assert merge_response_extra_content(None, ["att_1"]) == {ATTACHMENT_IDS_KEY: ["att_1"]}
 
     @pytest.mark.asyncio
     async def test_streaming_cancelled_response_preserves_metadata(

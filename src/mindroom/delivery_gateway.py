@@ -139,7 +139,7 @@ from mindroom.streaming import (
 from mindroom.tool_system.events import tool_markers_in_text
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping, Sequence
     from contextlib import AbstractAsyncContextManager
 
     import structlog
@@ -571,7 +571,7 @@ class StreamingDeliveryRequest:
     existing_event_id: str | None = None
     adopt_existing_placeholder: bool = False
     show_tool_calls: bool = False
-    extra_content: dict[str, Any] | None = None
+    extra_content: Mapping[str, Any] | None = None
     tool_trace_collector: list[ToolTraceEntry] | None = None
     # The automatic compactions the reply runs, which its writes carry.
     compactions: ReplyCompactions | None = None
@@ -2314,7 +2314,8 @@ class DeliveryGateway:
             # A live view, because the caller keeps adding run metadata to its dict while the stream runs.
             extra_content=ChainMap(
                 self._acting_requester_content(request.identity),
-                request.extra_content if request.extra_content is not None else {},
+                # ChainMap writes only to its first map, and the streamer only reads the view.
+                cast("MutableMapping[str, Any]", request.extra_content) if request.extra_content is not None else {},
             ),
             tool_trace_collector=request.tool_trace_collector,
             compactions=request.compactions,
