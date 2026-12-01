@@ -1160,14 +1160,37 @@ async def success(
     return _oauth_success_response(provider, _validated_opener_origin(opener_origin, provider, runtime_paths))
 
 
-def _oauth_success_response(provider: OAuthProvider, opener_origin: str | None) -> HTMLResponse:
-    """Render a browser-readable OAuth completion response that also tells the popup's opener."""
+def _oauth_success_response(
+    provider: OAuthProvider,
+    opener_origin: str | None,
+    *,
+    missing_capabilities: tuple[str, ...] = (),
+) -> HTMLResponse:
+    """Render the OAuth outcome, leaving the page open when optional capabilities are missing."""
+    message = f"{provider.display_name} is connected. You can close this window."
+    if missing_capabilities:
+        message = (
+            f"{provider.display_name} is connected, but {', '.join(missing_capabilities)} access was not granted. "
+            "You can close this window and retry to grant it."
+        )
     return _oauth_browser_page(
         f"{provider.display_name} connected",
-        f"{provider.display_name} is connected. You can close this window.",
+        message,
         tone="success",
-        script=_opener_notice_script(_OpenerNotice(provider.id, opener_origin), "connected"),
+        script=_opener_notice_script(
+            _OpenerNotice(provider.id, opener_origin),
+            "connected",
+            auto_close=not missing_capabilities,
+        ),
     )
+
+
+@dataclass(frozen=True)
+class _SingleCallbackOutcome:
+    """What a single-provider sign-in stored and how it started."""
+
+    dashboard_flow: bool
+    missing_capabilities: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1231,11 +1254,8 @@ async def _store_callback_credentials(
     *,
     code: str,
     state: str,
-) -> bool | _GroupCallbackOutcome:
-    """Resolve and store one callback's exact credential target, or each member's for a consent group sign-in.
-
-    Returns a consent group's outcome, else whether the flow started on the dashboard rather than from a chat link.
-    """
+) -> _SingleCallbackOutcome | _GroupCallbackOutcome:
+    """Resolve and store one callback's exact credential target, or each member's for a consent group sign-in."""
     pending = consume_pending_oauth_request(request, provider.id, state)
     if pending.credential_service is not None:
         provider = replace(provider, credential_service=pending.credential_service)
@@ -1275,10 +1295,10 @@ async def _store_callback_credentials(
         target = None
         context = _conversation_context_from_pending_payload(request, provider, runtime_paths, pending.payload)
 
-    async def verify_and_store() -> None:
+    async def verify_and_store() -> dict[str, object]:
         if target is not None:
             await _verify_pending_target_binding(provider, pending.payload, target)
-        await exchange_and_store_oauth_credentials(
+        return await exchange_and_store_oauth_credentials(
             context,
             code,
             pending.code_verifier,
@@ -1287,8 +1307,15 @@ async def _store_callback_credentials(
             include_optional_scopes=pending.include_optional_scopes,
         )
 
-    await run_coroutine_until_complete(verify_and_store())
-    return not conversation_flow
+    published = await run_coroutine_until_complete(verify_and_store())
+    missing_capabilities = ()
+    if pending.include_optional_scopes:
+        missing_capabilities = tuple(
+            capability
+            for scope, capability in provider.optional_scopes.items()
+            if not oauth_credentials_have_scopes(published, (scope,))
+        )
+    return _SingleCallbackOutcome(dashboard_flow=not conversation_flow, missing_capabilities=missing_capabilities)
 
 
 async def _store_group_credentials(
@@ -1319,7 +1346,7 @@ async def _complete_oauth_callback(
     *,
     code: str,
     state: str,
-) -> bool | _GroupCallbackOutcome:
+) -> _SingleCallbackOutcome | _GroupCallbackOutcome:
     """Store callback credentials and map failures to the public OAuth boundary."""
     try:
         return await _store_callback_credentials(
@@ -1402,9 +1429,8 @@ async def _handle_callback(provider_id: str, request: Request, notice: _OpenerNo
     opener_origin = notice.opener_origin if notice is not None else None
     if isinstance(completed, _GroupCallbackOutcome):
         return _group_callback_response(completed, _OpenerNotice(provider.id, opener_origin))
-    dashboard_flow = completed
-    if not dashboard_flow:
-        return _oauth_success_response(provider, opener_origin)
+    if not completed.dashboard_flow or completed.missing_capabilities:
+        return _oauth_success_response(provider, opener_origin, missing_capabilities=completed.missing_capabilities)
     return RedirectResponse(url=_success_redirect_url(provider, runtime_paths, opener_origin))
 
 

@@ -367,11 +367,19 @@ class ScopedOAuthClientMixin:
     def _structured_auth_failure(self, exc: OAuthConnectionRequired) -> str:
         return json.dumps(oauth_connection_required_payload(exc))
 
-    def _ensure_structured_auth(self) -> str | None:
+    def _ensure_structured_auth(self, *, include_optional_scopes: bool = False) -> str | None:
         try:
             self._authenticate()
         except OAuthConnectionRequired as exc:
             self._mark_oauth_connection_required(reason=exc.reason)
+            if include_optional_scopes and exc.reason != OAUTH_RESET_REQUIRED_REASON:
+                # Clear the marker so the outer entrypoint does not replace this link with a default one.
+                self._consume_oauth_connection_required()
+                exc = oauth_connection_required(
+                    self._oauth_credential_context(),
+                    reason=exc.reason,
+                    include_optional_scopes=True,
+                )
             return self._structured_auth_failure(exc)
         return None
 

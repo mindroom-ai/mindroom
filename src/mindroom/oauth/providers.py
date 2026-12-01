@@ -719,11 +719,11 @@ class OAuthProvider:
 
     def _validate_provider_options(self) -> None:
         """Validate provider OAuth options."""
-        if not self.scopes and not self.allow_empty_scopes:
-            msg = f"OAuth provider '{self.id}' must declare at least one scope"
-            raise ValueError(msg)
         if not set(self.optional_scopes).issubset(self.scopes):
             msg = f"OAuth provider '{self.id}' optional scopes must be among its scopes"
+            raise ValueError(msg)
+        if not self.required_scopes and not self.allow_empty_scopes:
+            msg = f"OAuth provider '{self.id}' must declare at least one required scope"
             raise ValueError(msg)
         if self.token_endpoint_auth_method not in _SUPPORTED_TOKEN_ENDPOINT_AUTH_METHODS:
             msg = f"OAuth provider '{self.id}' has unsupported token endpoint auth method"

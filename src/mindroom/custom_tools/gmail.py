@@ -90,7 +90,16 @@ _GMAIL_MODIFY_SCOPES = frozenset(
         "https://www.googleapis.com/auth/gmail.modify",
     },
 )
-_GMAIL_FILTER_READ_SCOPES = _GMAIL_READ_SCOPES | {GOOGLE_GMAIL_SETTINGS_SCOPE}
+_GMAIL_FILTER_WRITE_SCOPES = frozenset(
+    {GOOGLE_GMAIL_SETTINGS_SCOPE, "https://www.googleapis.com/auth/gmail.settings.filters"},
+)
+_GMAIL_FILTER_READ_SCOPES = (
+    _GMAIL_READ_SCOPES
+    | _GMAIL_FILTER_WRITE_SCOPES
+    | {
+        "https://www.googleapis.com/auth/gmail.settings.filters.readonly",
+    }
+)
 _GMAIL_LABEL_SCOPE = "https://www.googleapis.com/auth/gmail.labels"
 _GMAIL_LABEL_READ_SCOPES = _GMAIL_READ_SCOPES | {_GMAIL_LABEL_SCOPE, "https://www.googleapis.com/auth/gmail.metadata"}
 _GMAIL_LABEL_WRITE_SCOPES = _GMAIL_MODIFY_SCOPES | {_GMAIL_LABEL_SCOPE}
@@ -364,6 +373,14 @@ def _filter_view(gmail_filter: dict[str, Any], label_names: dict[str, str]) -> d
     return {"id": gmail_filter.get("id"), "criteria": gmail_filter.get("criteria", {}), "action": action}
 
 
+def _is_insufficient_scope_error(exc: HttpError) -> bool:
+    """Recognize Google's structured insufficient-scope reasons, not arbitrary 403s."""
+    details = exc.error_details if isinstance(exc.error_details, list) else []
+    return exc.resp.status == 403 and any(
+        isinstance(detail, dict) and detail.get("reason") in _SCOPE_ERROR_REASONS for detail in details
+    )
+
+
 def _validate_gmail_scopes(
     registered_names: Collection[str],
     *,
@@ -513,7 +530,7 @@ class GmailTools(GoogleApiToolkit):
         self._send_actions: tuple[str, ...] = tuple(action for enabled, action in send_toggles if enabled)
         self._manage_actions: tuple[str, ...] = tuple(action for enabled, action in manage_toggles if enabled)
         self._filter_actions: tuple[str, ...] = ()
-        if scopes is None or GOOGLE_GMAIL_SETTINGS_SCOPE in self.scopes:
+        if scopes is None or _GMAIL_FILTER_WRITE_SCOPES.intersection(self.scopes):
             self._filter_actions = tuple(
                 action for enabled, action in ((create_filter, "create"), (delete_filter, "delete")) if enabled
             )
@@ -570,7 +587,7 @@ class GmailTools(GoogleApiToolkit):
         if (
             self._provided_credentials is None
             and self._should_fallback_to_original_auth()
-            and GOOGLE_GMAIL_SETTINGS_SCOPE not in self.scopes
+            and not _GMAIL_FILTER_WRITE_SCOPES.intersection(self.scopes)
         ):
             self.functions.pop("gmail_filters", None)
             self._filter_actions = ()
@@ -1069,18 +1086,19 @@ class GmailTools(GoogleApiToolkit):
             filters = service.users().settings().filters().list(userId="me").execute().get("filter", [])
             label_names = {}
             if filters and self._can_read_filter_labels():
-                label_names = {label["id"]: label["name"] for label in self._labels(service)}
+                try:
+                    label_names = {label["id"]: label["name"] for label in self._labels(service)}
+                except HttpError as exc:
+                    if not _is_insufficient_scope_error(exc):
+                        raise
         except HttpError as exc:
             return google_http_error_result("Gmail", "list_filters", exc)
         return json.dumps({"filters": [_filter_view(gmail_filter, label_names) for gmail_filter in filters]})
 
     def _filter_change_error(self, operation: str, exc: HttpError) -> str:
         """Offer an upgrade only when Google rejects the filter write for insufficient scope."""
-        details = exc.error_details if isinstance(exc.error_details, list) else []
         guidance = None
-        if exc.resp.status == 403 and any(
-            isinstance(detail, dict) and detail.get("reason") in _SCOPE_ERROR_REASONS for detail in details
-        ):
+        if _is_insufficient_scope_error(exc):
             if self._provided_credentials is None and not self._should_fallback_to_original_auth():
                 return self._scope_upgrade_result((self._oauth_provider.optional_scopes[GOOGLE_GMAIL_SETTINGS_SCOPE],))
             guidance = "This Gmail credential lacks the gmail.settings.basic permission that filter changes need"
@@ -1522,7 +1540,10 @@ class GmailTools(GoogleApiToolkit):
             )
             if refusal := next((message for refused, message in refusals if refused), None):
                 return json.dumps({"error": refusal})
-        if auth_result := self._ensure_structured_auth() or self._write_scope_upgrade_result():
+        if (
+            auth_result := self._ensure_structured_auth(include_optional_scopes=True)
+            or self._write_scope_upgrade_result()
+        ):
             return auth_result
         return (
             self._delete_filter(filter_id)

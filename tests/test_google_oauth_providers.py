@@ -986,3 +986,12 @@ def test_optional_scopes_must_be_requested() -> None:
     """A provider cannot mark a scope optional that it never requests."""
     with pytest.raises(ValueError, match="optional scopes"):
         replace(google_oauth_provider("google_gmail"), optional_scopes={"https://example.com/unrequested": "Nothing"})
+
+
+def test_optional_scopes_cannot_leave_a_provider_without_required_scopes() -> None:
+    """A provider that defaults to no scopes must explicitly allow an empty request."""
+    provider = google_oauth_provider("google_gmail")
+    optional = dict.fromkeys(provider.scopes, "Optional capability")
+    with pytest.raises(ValueError, match="at least one required scope"):
+        replace(provider, optional_scopes=optional)
+    assert replace(provider, optional_scopes=optional, allow_empty_scopes=True).required_scopes == ()

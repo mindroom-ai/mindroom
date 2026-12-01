@@ -624,7 +624,12 @@ async def _exchange_and_store_oauth_credentials_locked(
         include_optional_scopes=include_optional_scopes,
     )
     safe_result = await _safe_token_result(context.provider, result, context.runtime_paths)
-    published = await _publish_connection_locked(transaction, context.provider, safe_result.token_data)
+    published = await _publish_connection_locked(
+        transaction,
+        context.provider,
+        safe_result.token_data,
+        require_same_identity=include_optional_scopes,
+    )
     if published is None:
         msg = f"The {context.provider.display_name} account did not grant the required permissions. Reconnect and grant them to continue."
         raise OAuthUserFacingError(msg)
@@ -672,6 +677,8 @@ async def _publish_connection_locked(
     transaction: OAuthCredentialTransaction,
     provider: OAuthProvider,
     safe_token_data: dict[str, Any],
+    *,
+    require_same_identity: bool = False,
 ) -> dict[str, Any] | None:
     """Keep an eligible refresh token, then publish and commit only a grant with the required scopes."""
     try:
@@ -681,6 +688,19 @@ async def _publish_connection_locked(
         if not oauth_credentials_have_required_scopes(provider, safe_token_data):
             return None
         raise
+    if (
+        require_same_identity
+        and existing_credentials is not None
+        and (
+            oauth_verified_claim(existing_credentials, "sub") is not None
+            or oauth_verified_claim(existing_credentials, "email") is not None
+        )
+        and not _same_external_identity(existing_credentials, safe_token_data)
+    ):
+        label = oauth_account_label(existing_credentials)
+        account = f"{provider.display_name} account" + (f" ({label})" if label else "")
+        msg = f"Sign in with the connected {account} to add permissions, or disconnect first to switch accounts."
+        raise OAuthUserFacingError(msg)
     token_data = _token_data_preserving_refresh_token(existing_credentials, safe_token_data)
     if not oauth_credentials_have_required_scopes(provider, token_data):
         return None

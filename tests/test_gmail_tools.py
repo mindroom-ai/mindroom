@@ -1536,6 +1536,34 @@ def test_list_filters_names_labels(runtime_paths: RuntimePaths) -> None:
     _filters_resource(service).list.assert_called_once_with(userId="me")
 
 
+@pytest.mark.parametrize("insufficient_scope", [True, False])
+def test_list_filters_only_ignores_scope_errors_from_label_enrichment(
+    runtime_paths: RuntimePaths,
+    insufficient_scope: bool,
+) -> None:
+    """A supplied filter-only credential still lists filters when Gmail refuses to list labels."""
+    gmail_tools = GmailTools(
+        runtime_paths=runtime_paths,
+        credentials_manager=get_runtime_credentials_manager(runtime_paths),
+        creds=GoogleOAuthCredentials(token="supplied-token", scopes=[_GMAIL_SETTINGS_SCOPE]),  # noqa: S106
+    )
+    service = _filter_service(gmail_tools)
+    _filters_resource(service).list.return_value.execute.return_value = {
+        "filter": [{"id": "filter-1", "action": {"addLabelIds": ["Label_1"]}}],
+    }
+    service.users.return_value.labels.return_value.list.return_value.execute.side_effect = HttpError(
+        SimpleNamespace(status=403, reason="Forbidden"),
+        _SCOPE_403 if insufficient_scope else b'{"error": {"code": 403, "message": "Quota exceeded"}}',
+    )
+
+    result = json.loads(gmail_tools.gmail_read(action="list_filters"))
+
+    if insufficient_scope:
+        assert result == {"filters": [{"id": "filter-1", "criteria": {}, "action": {"add_labels": ["Label_1"]}}]}
+    else:
+        assert result == {"error": "Gmail request failed (HTTP 403)"}
+
+
 def test_list_filters_without_filters(runtime_paths: RuntimePaths) -> None:
     """Gmail omits the filter list when an account has none."""
     gmail_tools, service = _filter_tools(runtime_paths)
@@ -1546,17 +1574,28 @@ def test_list_filters_without_filters(runtime_paths: RuntimePaths) -> None:
 
 
 @pytest.mark.parametrize(
-    ("list_filters", "label_scope"),
-    [(None, True), (True, True), (None, False)],
-    ids=["default-toggle", "explicit-toggle", "no-label-scope"],
+    ("filter_scope", "list_filters", "label_scope"),
+    [
+        pytest.param(_GMAIL_SETTINGS_SCOPE, None, True, id="default-toggle"),
+        pytest.param(_GMAIL_SETTINGS_SCOPE, True, True, id="explicit-toggle"),
+        pytest.param(_GMAIL_SETTINGS_SCOPE, None, False, id="no-label-scope"),
+        pytest.param("https://www.googleapis.com/auth/gmail.settings.filters", None, False, id="filters"),
+        pytest.param(
+            "https://www.googleapis.com/auth/gmail.settings.filters.readonly",
+            None,
+            False,
+            id="filters-readonly",
+        ),
+    ],
 )
 def test_list_filters_with_explicit_filter_scopes(
     runtime_paths: RuntimePaths,
+    filter_scope: str,
     list_filters: bool | None,
     label_scope: bool,
 ) -> None:
     """The settings scope lists filters without mailbox access, and label resolution requires its own scope."""
-    scopes = [_GMAIL_SETTINGS_SCOPE]
+    scopes = [filter_scope]
     if label_scope:
         scopes.append("https://www.googleapis.com/auth/gmail.labels")
     gmail_tools, service = _explicit_filter_tools(runtime_paths, scopes, list_filters=list_filters)
@@ -1747,6 +1786,27 @@ def test_delete_filter(runtime_paths: RuntimePaths) -> None:
     _filters_resource(service).delete.assert_called_once_with(userId="me", id="filter-1")
 
 
+def test_first_filter_change_requests_optional_scope_while_read_does_not(runtime_paths: RuntimePaths) -> None:
+    """The first connect link already requests what the pending action needs."""
+    gmail_tools = GmailTools(
+        runtime_paths=runtime_paths,
+        credentials_manager=get_runtime_credentials_manager(runtime_paths),
+    )
+
+    read = json.loads(gmail_tools.gmail_read(action="latest"))
+    change = json.loads(gmail_tools.gmail_filters(action="create", query="invoice", archive=True))
+
+    assert read["oauth_connection_required"] is change["oauth_connection_required"] is True
+    assert (
+        urlparse(read["connect_url"]).path
+        == urlparse(change["connect_url"]).path
+        == "/api/oauth/google_gmail/authorize"
+    )
+    assert not urlparse(read["connect_url"]).query
+    assert parse_qs(urlparse(change["connect_url"]).query) == {"include_optional_scopes": ["true"]}
+    assert change["error"].count(change["connect_url"]) == 1
+
+
 def test_filter_changes_on_a_grant_without_the_settings_scope_ask_for_a_reconnect(runtime_paths: RuntimePaths) -> None:
     """A Gmail grant from before filters keeps reading mail, and filter changes ask for a reconnect before calling Google."""
     gmail_tools, service = _filter_tools(runtime_paths, settings_scope=False)
@@ -1908,6 +1968,18 @@ def test_service_account_env_only_hides_filter_changes_when_used(tmp_path: Path,
 
     assert "gmail_read" in gmail_tools.functions
     assert ("gmail_filters" in gmail_tools.functions) is supplied
+
+
+def test_explicit_filter_write_scope_offers_filter_changes(runtime_paths: RuntimePaths) -> None:
+    """Python callers can opt in with an already-granted filter-only write scope."""
+    gmail_tools = GmailTools(
+        runtime_paths=runtime_paths,
+        credentials_manager=get_runtime_credentials_manager(runtime_paths),
+        scopes=["https://www.googleapis.com/auth/gmail.settings.filters"],
+        include_tools=["gmail_filters"],
+    )
+
+    assert set(gmail_tools.functions) == {"gmail_filters"}
 
 
 @pytest.mark.parametrize("only_filters", [False, True], ids=["default-selection", "include-only-filters"])

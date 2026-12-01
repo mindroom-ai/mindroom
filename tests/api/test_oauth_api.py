@@ -2476,8 +2476,9 @@ def _expect_opener_notice(
     provider_id: str,
     status: str,
     opener_origin: str | None = None,
+    auto_close: bool = True,
 ) -> None:
-    """The page posts its outcome to the recorded opener origin, else its own, never `*`, then closes after a moment.
+    """The page posts its outcome to the recorded opener origin, else its own, never `*`.
 
     On its own origin it posts only to a same-origin opener.
     """
@@ -2487,7 +2488,7 @@ def _expect_opener_notice(
     assert (
         "(mindroomTarget !== window.location.origin || window.opener.location.origin === window.location.origin)"
     ) in response.text
-    assert "window.setTimeout(() => window.close(), 1500);" in response.text
+    assert ("window.setTimeout(() => window.close(), 1500);" in response.text) is auto_close
     assert '"*"' not in response.text
 
 
@@ -2546,7 +2547,10 @@ def test_dashboard_callback_carries_the_opener_origin_to_the_success_page(tmp_pa
                 headers={"Origin": _SPLIT_ORIGIN},
             )
             state = _state_from_auth_url(connected.json()["auth_url"])
-            with patch("mindroom.api.oauth._complete_oauth_callback", return_value=True):
+            with patch(
+                "mindroom.api.oauth._complete_oauth_callback",
+                return_value=oauth_api._SingleCallbackOutcome(dashboard_flow=True),
+            ):
                 redirected = client.get(
                     f"/api/oauth/{provider.id}/callback?code=test-code&state={state}",
                     follow_redirects=False,
@@ -4342,9 +4346,46 @@ def test_dashboard_private_oauth_rejects_unbound_standalone_requester(tmp_path: 
     assert "Not authorized" in response.json()["detail"]
 
 
+def _start_gmail_oauth_flow(
+    client: TestClient,
+    provider: OAuthProvider,
+    paths: constants.RuntimePaths,
+    *,
+    entrypoint: str,
+    upgrade: bool,
+) -> str:
+    """Start Gmail authorization and verify a signed link cannot change the requested scopes."""
+    if entrypoint == "connect":
+        params = {"agent_name": "general", **({"include_optional_scopes": "true"} if upgrade else {})}
+        response = client.post("/api/oauth/google_gmail/connect", params=params)
+        assert response.status_code == 200, response.text
+        return response.json()["auth_url"]
+    target = _oauth_credential_context(provider, paths).worker_target if entrypoint == "signed" else None
+    url = urlparse(
+        oauth_service.oauth_connect_url(provider, paths, worker_target=target, include_optional_scopes=True),
+    )
+    query = parse_qs(url.query)
+    assert query["include_optional_scopes"] == ["true"]
+    if entrypoint == "signed":
+        assert query["connect_token"]
+        tampered = client.get(url.path, params={**query, "include_optional_scopes": "false"})
+        assert tampered.status_code == 400
+    else:
+        query["agent_name"] = ["general"]
+    response = client.get(url.path, params=query, follow_redirects=False)
+    assert response.status_code == 307, response.text
+    return response.headers["location"]
+
+
 @pytest.mark.parametrize(
-    ("entrypoint", "upgrade", "explicit_grant"),
-    [("connect", False, False), ("connect", True, False), ("authorize", True, True), ("signed", True, False)],
+    ("entrypoint", "upgrade", "explicit_grant", "existing_subject"),
+    [
+        pytest.param("connect", False, False, None, id="default"),
+        pytest.param("connect", True, False, None, id="first-connect-with-optional-scope"),
+        pytest.param("authorize", True, True, "new-sub", id="declined-upgrade"),
+        pytest.param("signed", True, False, "new-sub", id="same-account-upgrade"),
+        pytest.param("signed", True, False, "old-sub", id="refuse-account-switch"),
+    ],
 )
 def test_gmail_authorization_and_callback_keep_optional_scopes_opt_in(
     tmp_path: Path,
@@ -4352,8 +4393,9 @@ def test_gmail_authorization_and_callback_keep_optional_scopes_opt_in(
     entrypoint: str,
     upgrade: bool,
     explicit_grant: bool,
+    existing_subject: str | None,
 ) -> None:
-    """Both entry points bind the requested scopes to the callback; an explicit grant always wins."""
+    """Binds the requested scopes and keeps an upgrade on the connected account."""
     paths = _runtime_paths(tmp_path, {constants.OWNER_MATRIX_USER_ID_ENV: "@alice:example.org"})
     payload = _config_payload()
     payload["agents"]["general"]["tools"] = ["gmail"]
@@ -4365,6 +4407,21 @@ def test_gmail_authorization_and_callback_keep_optional_scopes_opt_in(
         "google_gmail_oauth_client",
         {"client_id": "client-id", "client_secret": "client-secret"},
     )
+    email = "alice@gmail.example"
+    if existing_subject is not None:
+        _publish_stored_oauth_credentials(
+            provider,
+            paths,
+            {
+                "client_id": "client-id",
+                "token": "existing-token",
+                "scopes": required_scopes,
+                "_oauth_claims": {"sub": existing_subject, "email": email},
+                "_oauth_claims_verified": True,
+            },
+        )
+    before = _stored_oauth_credentials(provider, paths)
+    assert (before is not None) == (existing_subject is not None)
     token_body = {"access_token": "access-token", "id_token": "verified-id-token"}
     if explicit_grant:
         token_body["scope"] = " ".join(required_scopes)
@@ -4375,31 +4432,14 @@ def test_gmail_authorization_and_callback_keep_optional_scopes_opt_in(
         "AsyncOAuth2Client",
         lambda **kwargs: real_client(transport=transport, **kwargs),
     )
-    monkeypatch.setattr("google.oauth2.id_token.verify_oauth2_token", lambda *_args: {})
+    monkeypatch.setattr(
+        "google.oauth2.id_token.verify_oauth2_token",
+        lambda *_args: {"sub": "new-sub", "email": email},
+    )
 
     with TestClient(app) as client:
         login_with_api_key(client)
-        if entrypoint == "connect":
-            query = {"agent_name": "general", **({"include_optional_scopes": "true"} if upgrade else {})}
-            response = client.post("/api/oauth/google_gmail/connect", params=query)
-            assert response.status_code == 200, response.text
-            auth_url = response.json()["auth_url"]
-        else:
-            target = _oauth_credential_context(provider, paths).worker_target if entrypoint == "signed" else None
-            url = urlparse(
-                oauth_service.oauth_connect_url(provider, paths, worker_target=target, include_optional_scopes=True),
-            )
-            query = parse_qs(url.query)
-            assert query["include_optional_scopes"] == ["true"]
-            if entrypoint == "signed":
-                assert query["connect_token"]
-                tampered = client.get(url.path, params={**query, "include_optional_scopes": "false"})
-                assert tampered.status_code == 400
-            else:
-                query["agent_name"] = ["general"]
-            response = client.get(url.path, params=query, follow_redirects=False)
-            assert response.status_code == 307, response.text
-            auth_url = response.headers["location"]
+        auth_url = _start_gmail_oauth_flow(client, provider, paths, entrypoint=entrypoint, upgrade=upgrade)
         assert parse_qs(urlparse(auth_url).query)["scope"] == [" ".join(requested_scopes)]
         response = client.get(
             "/api/oauth/google_gmail/callback",
@@ -4407,10 +4447,25 @@ def test_gmail_authorization_and_callback_keep_optional_scopes_opt_in(
             follow_redirects=False,
         )
 
-    assert response.status_code == (200 if entrypoint == "signed" else 307), response.text
+        if explicit_grant:
+            status = client.get("/api/oauth/google_gmail/status?agent_name=general")
+            assert status.status_code == 200, status.text
+            assert status.json()["connected"] is True
+            assert status.json()["reconnect_to_enable"] == ["Gmail filters"]
+
     stored = _stored_oauth_credentials(provider, paths)
-    assert stored is not None
-    assert stored["scopes"] == (required_scopes if explicit_grant else requested_scopes)
+    if existing_subject == "old-sub":
+        assert response.status_code == 400, response.text
+        assert f"Sign in with the connected Gmail account ({email}) to add permissions" in _error_detail(response)
+        assert stored == before
+    else:
+        assert response.status_code == (200 if entrypoint == "signed" or explicit_grant else 307), response.text
+        assert stored is not None
+        assert stored["token"] == "access-token"
+        assert stored["scopes"] == (required_scopes if explicit_grant else requested_scopes)
+    if explicit_grant:
+        assert "Gmail is connected, but Gmail filters access was not granted" in response.text
+        _expect_opener_notice(response, provider_id=provider.id, status="connected", auto_close=False)
 
 
 @pytest.mark.parametrize(
