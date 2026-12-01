@@ -350,7 +350,7 @@ async def test_abandoned_model_load_retains_capacity(
     loop = asyncio.get_running_loop()
     judge = ScriptedModel([_decision('{"decision": true}')])
 
-    def load(*_: object) -> ScriptedModel:
+    def load(*_args: object, **_kwargs: object) -> ScriptedModel:
         loop.call_soon_threadsafe(entered.set)
         try:
             assert release.wait(timeout=5)

@@ -5,10 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
+from mindroom.ai_policy import check_tool_allowed
 from mindroom.config.models import EffectiveToolConfig
 from mindroom.config.resolution import agent_policy, agent_tool_facts, expanded_tool_names
 from mindroom.constants import MAX_DELEGATION_DEPTH
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
+from mindroom.tool_system.declarations import is_ai_service_tool
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.settings import (
@@ -91,9 +93,23 @@ class AgentTools:
     def tool_names(self) -> tuple[str, ...]:
         """Every available toolkit the agent's entries name, presets and implied toolkits expanded, initial and deferred.
 
-        An authored tool whose plugin did not load, or one this runtime cannot run, is not offered, yet stays authored.
+        Unavailable or AI-policy-blocked toolkits stay authored but are not offered.
         """
-        return tuple(name for name in self.facts.tool_names if self.tools.available(name))
+        return tuple(name for name in self.facts.tool_names if self._available(name))
+
+    def _available(self, name: str) -> bool:
+        if not self.tools.available(name):
+            return False
+        return (
+            check_tool_allowed(
+                self.config.ai_policy,
+                name,
+                is_ai_service=is_ai_service_tool(name, self.tools.get(name)),
+                site="agent_tools",
+                consequence="omitted",
+            )
+            is None
+        )
 
     def _owner_precedence(self, entry: EffectiveToolConfig) -> tuple[int, int, int]:
         directly_authored = entry.name == (entry.authored_name or entry.name)
@@ -105,7 +121,7 @@ class AgentTools:
         return tuple(
             entry
             for entry in self.facts.authored
-            if self.config.is_tool_preset(entry.name) or self.tools.available(entry.name)
+            if self.config.is_tool_preset(entry.name) or self._available(entry.name)
         )
 
     def _visible_authored(self, attached: set[str]) -> list[EffectiveToolConfig]:
@@ -114,7 +130,7 @@ class AgentTools:
         for authored in self._available_authored():
             owners = visible if not authored.defer or authored.name in attached else hidden_deferred
             for tool_name in expanded_tool_names(self.config, [authored.name], self.facts.disabled):
-                if not self.tools.available(tool_name):
+                if not self._available(tool_name):
                     continue
                 expanded = _expanded_entry(authored, tool_name)
                 current = owners.get(tool_name)

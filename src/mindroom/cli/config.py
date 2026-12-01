@@ -12,8 +12,8 @@ import shutil
 import subprocess
 import textwrap
 from dataclasses import dataclass, replace
-from pathlib import Path  # noqa: TC003
-from typing import TYPE_CHECKING, Any, NamedTuple
+from pathlib import Path
+from typing import TYPE_CHECKING, Annotated, Any, NamedTuple
 
 import typer
 from rich.console import Console
@@ -79,6 +79,7 @@ from mindroom.runtime_env_policy import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
+    from mindroom.ai_policy_audit import AIPolicyAuditReport
     from mindroom.config.main import Config
     from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
@@ -953,8 +954,102 @@ def config_validate(
     rooms = config.get_all_configured_rooms()
     print_literal(f"  Rooms:  {len(rooms)} (", ", ".join(sorted(rooms)) or "none", ")")
 
+    if config.ai_policy is not None:
+        from mindroom.ai_policy_audit import audit_ai_policy  # noqa: PLC0415
+
+        report = audit_ai_policy(config, control_state_root=runtime_paths.control_state_root)
+        for level, finding in report["findings"]:
+            print_literal("[yellow]Warning:[/yellow] " if level == "warning" else "[dim]Info:[/dim] ", finding)
+
     # Check for missing API keys based on configured providers
     check_env_keys(config, runtime_paths=runtime_paths)
+
+
+@config_app.command("ai-policy", rich_help_panel="Inspect")
+def config_ai_policy(
+    path: Path | None = CONFIG_PATH_OPTION,
+    control_state_path: Annotated[
+        Path | None,
+        typer.Option(help="Control-state directory to read for reactive triggers, relative to the config."),
+    ] = None,
+    as_json: bool = typer.Option(False, "--json", help="Print the audit as JSON."),
+    strict: bool = typer.Option(False, "--strict", help="Exit 1 if any active primary destination is blocked."),
+    blocked_only: bool = typer.Option(False, "--blocked-only", help="Show blocked primaries and excluded fallbacks."),
+) -> None:
+    """Audit configured AI destinations offline."""
+    from mindroom.ai_policy_audit import audit_ai_policy  # noqa: PLC0415
+    from mindroom.config.main import CONFIG_LOAD_USER_ERROR_TYPES, Config  # noqa: PLC0415
+    from mindroom.config.personal_agents import expand_personal_agents  # noqa: PLC0415
+    from mindroom.config.yaml_includes import load_yaml_config_source  # noqa: PLC0415
+    from mindroom.reactive_triggers.store import reactive_trigger_db_path  # noqa: PLC0415
+
+    # This command never reads the provider environment file. Respect explicit process path settings.
+    process_env = _config_discovery_env(path)
+    config_path = constants.find_config_path(process_env=process_env)
+    state = process_env.get(constants.CONTROL_STATE_PATH_ENV, "").strip()
+    storage = process_env.get("MINDROOM_STORAGE_PATH", "").strip()
+    if control_state_path is not None or state:
+        control_state_root = config_path.parent / (control_state_path or Path(state)).expanduser()
+    else:
+        control_state_root = Path(storage or config_path.parent / "mindroom_data").expanduser() / "control_state"
+    try:
+        data, _ = load_yaml_config_source(config_path)
+        # Authored config only: don't read a runtime roster, load plugins, or resolve provider settings.
+        expansion = expand_personal_agents(data, None)
+        config = Config.model_validate(expansion.data, context={"suppress_deprecation_warnings": True})
+        config.record_personal_agent_expansion(expansion.instances, expansion.call_templates, expansion.call_agents)
+        report = audit_ai_policy(config, control_state_root=control_state_root, blocked_only=blocked_only)
+    except (*CONFIG_LOAD_USER_ERROR_TYPES, ValueError):
+        _err_console.print("[red]Could not load the config source.[/red] Run `mindroom config validate` for details.")
+        raise typer.Exit(1) from None
+
+    if unknown := sorted(expansion.call_templates.keys() - config.personal_agents.keys()):
+        finding = f"calls.agents: roster not loaded; unverified instances: {', '.join(unknown)}"
+        report["findings"].append(("warning", finding))
+    if (
+        config.triggers.is_reactive_active
+        and not (control_state_path or state)
+        and (config_path.parent / ".env").exists()
+        and not reactive_trigger_db_path(control_state_root).exists()
+    ):
+        report["findings"].append(
+            (
+                "warning",
+                "Reactive trigger state was not found at the default path. The audit did not read .env; "
+                "if storage or control-state paths are configured there, pass --control-state-path.",
+            ),
+        )
+    if as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        _print_ai_policy(report)
+    if strict and report["blocked_primary_count"]:
+        raise typer.Exit(1)
+
+
+def _print_ai_policy(report: AIPolicyAuditReport) -> None:
+    if not report["active"]:
+        console.print("[dim]ai_policy is not configured; all AI destinations are allowed.[/dim]")
+    for title, view in (("Accepted by purpose", report["by_purpose"]), ("Granted by tag", report["by_tag"])):
+        console.print(f"[bold]{title}[/bold]")
+        for key, values in view.items():
+            print_literal("  ", f"{key}: {'any' if values == 'any' else ', '.join(values) or 'none'}")
+    console.print("[bold]Active AI destinations[/bold]")
+    for row in report["entries"]:
+        label = f"{row['site']} ({row['purpose']})"
+        if row["fallback_of"]:
+            label += " fallback"
+        tags = ", ".join(row["tags"]) or "none"
+        print_literal(
+            "  ",
+            f"{label}: {row['destination']} — {row['provider']} / {row['host']} [{tags}] {row['verdict']}",
+        )
+    for level, finding in report["findings"]:
+        print_literal("  ", f"{level}: {finding}")
+    console.print("[bold]Ungoverned egress[/bold]")
+    console.print("ai_policy covers MindRoom AI destinations; use egress_broker / OS firewalls for general egress.")
+    for site, kind in report["ungoverned_egress"].items():
+        print_literal("  ", f"{site} ({kind})")
 
 
 @config_app.command("resolve", rich_help_panel="Inspect")

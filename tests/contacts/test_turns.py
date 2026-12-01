@@ -18,6 +18,7 @@ from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.contacts.flow import ContactActor, announce_acceptance
 from mindroom.contacts.parties import remote_party
 from mindroom.contacts.store import (
@@ -40,6 +41,7 @@ from mindroom.contacts.turns import (
 from mindroom.conversation_resolver import MessageContext
 from mindroom.custom_tools import chat_ui, computer_announcement
 from mindroom.delivery_gateway import ResponseIdentity
+from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.entity_resolution import current_entity_id
 from mindroom.event_journal.models import EventClass, EventKind
@@ -57,6 +59,7 @@ from mindroom.hooks import (
     render_system_enrichment_block,
 )
 from mindroom.hooks.context import ResponseDraft
+from mindroom.llm.media import Audio
 from mindroom.logging_config import get_logger
 from mindroom.matrix.guarded_rooms import guarded_room, send_refused
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
@@ -76,6 +79,7 @@ from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch, TurnPolicy, TurnPolicyDeps
+from mindroom.voice import handler as voice_handler
 from tests.bot_helpers import _hook_plugin, dispatch_reaction_durably, make_test_agent_bot, unique_room_send_responses
 from tests.conftest import (
     SETTLE_TIMEOUT_SECONDS,
@@ -100,7 +104,7 @@ from tests.response_runner_helpers import streamed_answer
 from tests.runtime_fakes import ready_runtime
 from tests.test_generated_agents import BASE, CO_OWNER, OWNER, _load, _personal
 from tests.tool_job_helpers import tool_job_runtime
-from tests.turn_dispatch_helpers import dispatch_test_turn
+from tests.turn_dispatch_helpers import dispatch_test_turn, mentioned_voice_event
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -639,6 +643,61 @@ def _bot(config: Config, paths: RuntimePaths) -> AgentBot:
     unique_room_send_responses(bot.client)
     install_runtime_journal_support(bot)
     return bot
+
+
+@pytest.mark.asyncio
+async def test_voice_policy_notice_skips_contact_room_ingress(tmp_path: Path) -> None:
+    """A contact room must not receive a policy refusal when speech is blocked."""
+    contact_config, paths = _setup(tmp_path)
+    contact_config.voice.enabled = True
+    contact_config.ai_policy = AIPolicyConfig(default=["local"])
+    _contact(paths, _record(requester=DAVE_PERSON))
+    bot = _bot(contact_config, paths)
+    assert bot.client is not None
+    bot_id = bot.client.user_id
+    room = nio.MatrixRoom(CONTACT_ROOM, bot_id)
+    room.add_member(DAVE, DAVE, None)
+    room.add_member(bot_id, bot_id, None)
+    addressed = mentioned_voice_event(room, sender=DAVE, mention=bot_id)
+    assert await bot._turn_ingress.handle_media_event(room, addressed) is TurnDispatchOutcome.DEFERRED
+    await bot._coalescing_gate.drain_all()
+    bot.client.room_send.assert_not_awaited()
+    journal = bot.orchestrator.event_journal_store()
+    assert await journal.room_event_owner(room.room_id, addressed.event_id, "voice_policy_blocked") is None
+
+
+@pytest.mark.asyncio
+async def test_voice_message_waiting_for_approval_in_contact_room_gets_an_hourglass(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With policy off, the voice readiness task can still send its fixed waiting reaction to a contact."""
+    config, paths = _setup(tmp_path)
+    _contact(paths, _record(requester=DAVE_PERSON))
+    bot = _bot(config, paths)
+    assert bot.client is not None
+    bot_id = bot.client.user_id
+    room = nio.MatrixRoom(CONTACT_ROOM, bot_id)
+    room.add_member(DAVE, DAVE, None)
+    room.add_member(bot_id, bot_id, None)
+    event = mentioned_voice_event(room, sender=DAVE, mention=bot_id)
+    monkeypatch.setattr(bot._response_runner.lifecycle_coordinator, "approval_holds", lambda *_: True)
+    monkeypatch.setattr(
+        voice_handler,
+        "_download_audio",
+        AsyncMock(return_value=Audio(content=b"audio", mime_type="audio/ogg")),
+    )
+
+    assert await bot._turn_ingress.handle_media_event(room, event) is TurnDispatchOutcome.DEFERRED
+    await bot._coalescing_gate.drain_all()
+    assert await wait_for_background_tasks(10, owner=bot._turn_ingress.deps.runtime)
+
+    [reaction] = [
+        call.kwargs["content"]
+        for call in bot.client.room_send.await_args_list
+        if call.kwargs.get("message_type") == "m.reaction"
+    ]
+    assert reaction["m.relates_to"] == {"rel_type": "m.annotation", "event_id": event.event_id, "key": "⏳"}
 
 
 def _request(room_id: str) -> ResponseRequest:

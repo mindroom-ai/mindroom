@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.agents import create_agent
 from mindroom.ai import ai_response
@@ -55,7 +56,7 @@ from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.runtime import JobAccessError, register_background_runtime
 from mindroom.tool_system import tool_hooks
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.call_record import recording_tool_calls
+from mindroom.tool_system.call_record import recording_tool_call_summaries, recording_tool_calls
 from mindroom.tool_system.events import format_tool_started_event
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.plugins import config_plugins
@@ -509,6 +510,30 @@ async def test_tool_hook_bridge_records_failures_without_registered_hooks(tmp_pa
     }
     assert "secret" not in records[0]["error_message"]
     assert "secret" not in records[0]["traceback"]
+
+
+@pytest.mark.asyncio
+async def test_tool_hook_middleware_logs_failure_type_in_summary_mode(tmp_path: Path) -> None:
+    """The operator warning shows the exception class without the nested tool's payload."""
+    runtime_paths = test_runtime_paths(tmp_path)
+    bridge = tool_policy(HookRegistry.empty(), runtime_paths=runtime_paths)
+
+    async def explode(text: str) -> str:
+        msg = f"private exception: {text}"
+        raise ValueError(msg)
+
+    with (
+        recording_tool_call_summaries("Code Mode"),
+        capture_logs() as logs,
+        pytest.raises(ValueError, match="private exception"),
+    ):
+        await bridge("explode", explode, {"text": "private input"})
+
+    [warning] = [entry for entry in logs if entry["event"] == "tool_call_failed"]
+    assert warning["error_type"] == "ValueError"
+    assert warning["error_message"] == "Code Mode tool call failed."
+    assert {"arguments", "result", "traceback", "exc_info"}.isdisjoint(warning)
+    assert "private input" not in str(warning)
 
 
 @pytest.mark.asyncio

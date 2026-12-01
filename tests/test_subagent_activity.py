@@ -936,7 +936,7 @@ def _in_room(
     """
     bot = SimpleNamespace(client=room.client)
     # A runtime without spend limits.
-    orchestrator = SimpleNamespace(agent_bots={"leader": bot}, budgets=None)
+    orchestrator = SimpleNamespace(config=runtime.config, agent_bots={"leader": bot}, budgets=None)
     context = replace(runtime, transport_agent_name="leader", orchestrator=orchestrator, tool_calls_shown=shown)
     return context, bot
 

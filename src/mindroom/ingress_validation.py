@@ -45,6 +45,7 @@ from mindroom.turns.facts import IngressFacts
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+    from contextlib import AbstractContextManager
 
     import nio
 
@@ -339,6 +340,11 @@ class IngressValidator:
 
         return True
 
+    def room_send_guard(self, room_id: str) -> AbstractContextManager[None]:
+        """Keep sends into this agent's current or former contact room behind its message policy."""
+        contact = contact_room(self.deps.runtime.config, self.deps.runtime_paths, room_id, self.deps.agent_name)
+        return guarded_room(room_id) if contact is not None else nullcontext()
+
     @asynccontextmanager
     async def admitted_reply_decision(
         self,
@@ -365,8 +371,7 @@ class IngressValidator:
             if self.deps.turn_policy.can_reply_to_sender_in_room(requester_id, room_id) or (
                 or_routed and self.deps.turn_policy.routes_for_sender_in_room(requester_id, room_id)
             ):
-                contact = contact_room(self.deps.runtime.config, self.deps.runtime_paths, room_id, self.deps.agent_name)
-                with guarded_room(room_id) if contact is not None else nullcontext():
+                with self.room_send_guard(room_id):
                     yield True
                 return
             await self.deps.settle_ignored_sources(unanswered)

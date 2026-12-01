@@ -3301,8 +3301,8 @@ async def _judge_a_completed_batch() -> None:
 
 
 @pytest.mark.asyncio
-async def test_explicit_steer_mark_survives_notice_release_and_edit_but_auto_verdict_does_not() -> None:  # noqa: PLR0915
-    """A requester's Steer keeps its bypass through release and edits; a judge's verdict covers only the text it read.
+async def test_explicit_steer_mark_survives_disarm_and_edit_but_auto_verdict_does_not() -> None:  # noqa: PLR0915
+    """A requester's Steer keeps its bypass through disarm and edits; a judge's verdict covers only the text it read.
 
     The kept reason belongs to the follow-up alone: another requester's later reply is not interrupted by it.
     """
@@ -3378,21 +3378,20 @@ async def test_explicit_steer_mark_survives_notice_release_and_edit_but_auto_ver
     assert (steer.stopped_reply, auto.stopped_reply, kept.stopped_reply) == (True, False, True)
     judge.set()
     await asyncio.wait_for(judged.wait(), SETTLE_TIMEOUT_SECONDS)
-    assert queue.stopped_reply_event_ids == {"$steer", "$auto", "$kept"}
+    assert all(entry.stopped_reply for entry in queue._waiting_entries.values())
     assert (steer.stopped_reply, auto.stopped_reply, kept.stopped_reply) == (True, True, True)
 
     # An edit drops a verdict on the old text, but not the requester's explicit choice to Steer.
     edit(steer, "$steer")
     edit(kept, "$kept")
-    assert queue.stopped_reply_event_ids == {"$auto"}
+    assert not any(queue._waiting_entries[event_id].stopped_reply for event_id in ("$steer", "$kept"))
     assert (steer.stopped_reply, kept.stopped_reply) == (True, True)
-    steer.release()
-    auto.release()
+    steer.disarm()
+    auto.disarm()
     assert (steer.stopped_reply, auto.stopped_reply) == (True, True)
     edit(steer, "$steer")
     edit(auto, "$auto")
     assert (steer.stopped_reply, auto.stopped_reply) == (True, False)
-    assert queue.stopped_reply_event_ids == set()
     assert [message.event_id for message in queue.requester_steer_snapshot()] == ["$kept"]
 
     finish.set()
@@ -3412,8 +3411,9 @@ async def test_explicit_steer_mark_survives_notice_release_and_edit_but_auto_ver
     )
     kept.release()
     assert kept.stopped_reply
-    assert queue.stopped_reply_event_ids == set()
-    assert not queue.has_pending_human_messages()
+    steer.release()
+    auto.release()
+    assert queue.pending_mid_turn_snapshot() == ()
 
 
 async def _prepare_split_follow_up_turn(
@@ -3600,11 +3600,11 @@ async def _run_pre_lock_exit_case(
         "cancelled",
     ],
 )
-async def test_pre_lock_early_exits_release_turn_notices_and_queued_follow_ups_release_at_gate_exit(
+async def test_pre_lock_early_exits_close_turn_notices_but_hold_queued_follow_ups(
     tmp_path: Path,
     exit_kind: str,
 ) -> None:
-    """Held-back follow-up notices release on gate exit, while turn notices stay held across prep and release on pre-lock exits."""
+    """Dispatch closes its own notices on pre-lock exits without dropping held follow-up badges."""
     bot = _bot(tmp_path)
     await bot._take_over_replies()
     runner = unwrap_extracted_collaborator(bot._response_runner)
@@ -3633,7 +3633,9 @@ async def test_pre_lock_early_exits_release_turn_notices_and_queued_follow_ups_r
         assert not queued_notice.active
         assert not lifecycle.has_waiting_messages_from(alice_target, "@alice:localhost")
         assert not lifecycle.has_waiting_messages_from(bob_target, "@bob:localhost")
+        assert conversation.pending_mid_turn_snapshot() == ({"event_id": "$bob", "state": "queued"},)
     finally:
+        queued_notice.release()
         assert not conversation.has_pending_human_messages()
 
 
@@ -4046,7 +4048,7 @@ async def test_held_back_message_edited_away_and_back_during_prep_does_not_rearm
         dispatch_task = asyncio.create_task(bot._turn_dispatcher.handle_prepared_turn(turn))
         await asyncio.wait_for(prep_entered.wait(), timeout=2.0)
         try:
-            # Held-back notice is already released on gate exit, so editing away keeps it non-None and inactive.
+            # The held notice is already disarmed, so editing away keeps it non-None and inactive.
             assert not bob_notice.active
             with patch.object(TurnPolicy, "not_for_this_agent", return_value=True):
                 bot._turn_ingress._renew_queued_notice(room, key, bob_pending)
@@ -4067,6 +4069,7 @@ async def test_held_back_message_edited_away_and_back_during_prep_does_not_rearm
             resume_prep.set()
             await asyncio.wait_for(dispatch_task, timeout=2.0)
     assert not conversation.has_pending_human_messages()
+    bob_notice.release()
 
 
 @pytest.mark.asyncio

@@ -929,12 +929,10 @@ async def test_only_the_requesters_denial_skips_the_send(
 async def test_approval_maintenance_prunes_old_bindings_after_their_receipts_retire(
     journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Retention runs with periodic approval maintenance and outlives no delivery it still explains."""
     journal = journal_database()
     manager = _manager(journal, tmp_path, [])
-    monkeypatch.setattr(manager, "_ensure_deadline_sweep", lambda: None)
     cards = journal.principal("router@shared")
 
     try:
@@ -1007,13 +1005,11 @@ async def test_receipt_names_the_account_that_approved_the_card(
 async def test_receipt_that_will_never_be_sent_does_not_block_pruning(
     journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     abandon: str,
 ) -> None:
     """A receipt abandoned before Matrix accepted it, such as after the router left, needs no binding."""
     journal = journal_database()
     manager = _manager(journal, tmp_path, [])
-    monkeypatch.setattr(manager, "_ensure_deadline_sweep", lambda: None)
     try:
         await _armed(manager)
         assert isinstance(await _claim(manager), ScheduledCallClaim)
@@ -1043,12 +1039,10 @@ async def test_receipt_that_will_never_be_sent_does_not_block_pruning(
 async def test_withdrawn_bindings_are_pruned_without_waiting_for_their_send_time(
     journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A far-future call cancelled long ago does not keep its binding until the original send time."""
     journal = journal_database()
     manager = _manager(journal, tmp_path, [])
-    monkeypatch.setattr(manager, "_ensure_deadline_sweep", lambda: None)
     try:
         assert await _schedule(manager, execute_at=datetime.now(UTC) + timedelta(days=3650))
         await manager.withdraw_scheduled_call_approval(_TASK, reason="Schedule cancelled.")

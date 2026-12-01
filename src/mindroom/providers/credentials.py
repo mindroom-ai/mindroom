@@ -6,6 +6,7 @@ that has no key before any request fails.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 from mindroom.config.models import split_model_reference
@@ -22,11 +23,13 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 __all__ = [
+    "anthropic_auth_header_overrides_key",
     "api_key_env_reference",
     "dashboard_api_key",
     "gemini_uses_vertexai",
     "missing_model_api_key_provider",
     "model_api_key",
+    "model_has_auth_header_override",
     "model_uses_own_credential",
     "model_with_dashboard_key",
     "own_api_key",
@@ -43,6 +46,9 @@ _ALTERNATIVE_AUTH_KWARGS: dict[str, tuple[str, ...]] = {
 
 # Routes that authenticate without an API key and ignore a configured one.
 _KEYLESS_ROUTES = frozenset({"bedrock_claude", "claude_code", "codex", "kimi", "synthetic", "vertexai_claude"})
+
+
+_AUTH_HEADERS = frozenset({"authorization", "x-api-key"})
 
 
 def dashboard_api_key(model_name: str, runtime_paths: RuntimePaths) -> str | None:
@@ -157,14 +163,43 @@ def model_api_key(model_config: ModelConfig, runtime_paths: RuntimePaths) -> str
     return get_api_key_for_provider(model_config.provider, runtime_paths=runtime_paths)
 
 
+def anthropic_auth_header_overrides_key(runtime_paths: RuntimePaths) -> bool:
+    """Whether a process header replaces the SDK's X-Api-Key; Authorization is sent alongside it."""
+    headers = runtime_paths.process_env.get("ANTHROPIC_CUSTOM_HEADERS", "")
+    return any(line.split(":", 1)[0].strip().casefold() == "x-api-key" for line in headers.splitlines() if ":" in line)
+
+
+def model_has_auth_header_override(model: ModelConfig) -> bool:
+    """Return whether configured headers can replace the model's provider key."""
+    settings = model.extra_kwargs or {}
+    client = settings.get("client_params") or {}
+    request = settings.get("request_params") or {}
+    layers = (
+        settings.get("default_headers"),
+        settings.get("extra_headers"),
+        client.get("default_headers"),
+        request.get("extra_headers") if isinstance(request, Mapping) else None,
+    )
+    # Anthropic sends a bearer token alongside its key, unlike the OpenAI SDK's Authorization override.
+    auth_headers = {"x-api-key"} if provider_route(model.provider) == "anthropic" else _AUTH_HEADERS
+    return any(
+        any(isinstance(key, str) and key.casefold() in auth_headers for key in headers)
+        if isinstance(headers, Mapping)
+        else bool(headers)
+        for headers in layers
+    )
+
+
 def model_uses_own_credential(model_name: str, model_config: ModelConfig, runtime_paths: RuntimePaths) -> bool:
     """Return whether a model authenticates without the provider's shared key.
 
-    Its own credential is a key in config (``own_api_key``), a provider's alternative credential
+    Its own credential is a key in config (``own_api_key``), an auth header override, a provider's alternative credential
     such as Anthropic's ``auth_token``, or the key saved for the model in the dashboard
     (``model:<name>``). Reading the dashboard key raises ``OSError`` or ``ValueError`` when the
     credential store cannot be opened.
     """
+    if provider_route(model_config.provider) == "anthropic" and anthropic_auth_header_overrides_key(runtime_paths):
+        return True
     return bool(
         own_api_key(model_config)
         or uses_alternative_auth(model_config, runtime_paths)

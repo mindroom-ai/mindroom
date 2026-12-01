@@ -234,6 +234,7 @@ class ApprovalRecovery:
                 return False
             await self._end_cards_without_sender()
             sweep = await manager.recover_cards_on_startup()
+            manager.ensure_deadline_sweep()
         except Exception as exc:
             logger.warning(
                 "tool_approval_startup_recovery_failed",

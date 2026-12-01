@@ -5,7 +5,7 @@ icon: lucide/eye-off
 
 # Privacy Policy
 
-Last updated: 2026-10-11
+Last updated: 2026-12-01
 
 This Privacy Policy explains how MindRoom and related MindRoom clients/services handle information.
 
@@ -15,7 +15,7 @@ This policy applies to:
 
 - MindRoom software running in local, self-hosted, or hosted installations
 - MindRoom services and documentation operated by MindRoom
-- MindRoom client applications (including the iOS app)
+- MindRoom client applications (including the iOS and Android apps)
 
 ## Who Can Access Your Information
 
@@ -60,6 +60,21 @@ MindRoom is built on Matrix.
 - Message content, media, and account data are primarily stored and processed by the Matrix homeserver you choose so chats can work.
 - If you use a third-party or self-hosted homeserver, that server's privacy policy also applies.
 - This is protocol-level message delivery/storage behavior, not hidden background monitoring.
+
+## Push Notifications
+
+Mobile clients use MindRoom's open-source push gateway at `https://push.mindroom.chat/_matrix/push/v1/notify` unless push is disabled or configured to use a self-hosted gateway.
+
+- **Data in transit**: The gateway is a stateless relay with no database; it forwards delivery payloads and device push tokens to Apple Push Notification service (APNs) or Google Firebase Cloud Messaging (FCM), which process notifications under Apple's and Google's respective privacy policies.
+  To render notifications with the default `full` format, the gateway can receive unencrypted event content and details such as room and event IDs, unread counts, and sender or room information; it does not receive plaintext for encrypted messages.
+  The `event_id_only` format, used when iOS registers push after discovering a homeserver's Cloudflare Access advert, omits message content, sender display names, and room names.
+- **Logging and retention**: Starting with the 2026-12-01 logging cutover, HTTP access and per-push delivery logging are disabled, and push payloads are not stored.
+  Unexpected service or upstream dispatch errors may still be logged at `ERROR` level, with best-effort scrubbing of recognized tokens, Matrix identifiers, and IP addresses.
+  Pre-cutover logs age out under existing log and backup retention schedules, but manually retained backups persist until removed.
+- **Aggregate metrics**: Error tracking and request tracing are disabled, and the gateway provides non-public health and usage metrics such as push totals, status codes, and process metrics without exposing device tokens or user identifiers.
+  The metrics include rolling 24-hour and 7-day estimates of distinct device registrations targeted, computed in memory with an ephemeral key discarded on restart.
+
+The [public gateway page](https://push.mindroom.chat/) and [`mindroom-sygnal` source](https://github.com/mindroom-ai/mindroom-sygnal) are available for independent review.
 
 ## Open Source Transparency
 
@@ -139,6 +154,7 @@ The MindRoom software's use and transfer of information received from Google API
 Retention depends on the system component:
 
 - data stored on Matrix homeservers is retained according to the homeserver operator's policies
+- starting with the 2026-12-01 cutover, the MindRoom push gateway (push.mindroom.chat) keeps no HTTP access logs, no per-push delivery logs, and no stored push payloads; scrubbed error logs and ephemeral in-memory aggregate metrics are used for operations, while pre-cutover logs follow existing archive and backup retention
 - local app data remains on your device until you remove it or delete the app
 - runtime sessions, credentials, workspaces, files, and persistent volumes are retained until the installation operator removes them or applies its own retention policy, except where component-specific cleanup applies
 - attachment metadata and eligible managed `incoming_media/` files older than 30 days are pruned opportunistically during new attachment registration

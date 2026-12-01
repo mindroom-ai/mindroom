@@ -5,13 +5,14 @@ from __future__ import annotations
 from collections.abc import Generator  # noqa: TC003
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 
 from mindroom.ai import _memory_conversation, ai_response
 from mindroom.config.agent import AgentConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
@@ -21,10 +22,11 @@ from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope, ScopeSummary
 from mindroom.hooks import render_transient_context
 from mindroom.llm.prompt_cache import PromptCachePolicy
-from mindroom.memory import ConversationRef, MemoryPromptParts, entrypoint_snapshot_path
+from mindroom.memory import ConversationRef, MemoryPromptParts, entrypoint_snapshot_path, search_agent_memories
 from mindroom.providers.identity import model_identity
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
+from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from tests.conftest import install_model_providers, make_turn_context
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
@@ -126,6 +128,45 @@ class TestMemoryIntegration:
         assert transient.is_turn_context is True
 
         # Note: Memory storage now happens at the bot level, not in ai_response
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend", ["mem0", "file"])
+    async def test_turn_replies_when_embedding_policy_blocks_memory_recall(
+        self,
+        backend: Literal["mem0", "file"],
+        model: ScriptedModel,
+        tmp_path: Path,
+        config: Config,
+    ) -> None:
+        """A policy denial reaches the turn as context, not as a failed reply."""
+        config.memory.backend = backend
+        config.memory.search.mode = "semantic"
+        config.ai_policy = AIPolicyConfig(default="any", purposes={"embedding": []})
+        runtime_paths = self._runtime_paths(tmp_path)
+        persist_entity_accounts(config, runtime_paths)
+        query = "Atlas ships Friday"
+        if backend == "file":
+            daily = agent_workspace_root_path(tmp_path, "general") / "memory" / "daily.md"
+            daily.parent.mkdir(parents=True)
+            daily.write_text(f"{query}\n", encoding="utf-8")
+
+        outcome = await search_agent_memories(query, "general", config, runtime_paths)
+        assert outcome.degraded_reason == "memory.embedder is blocked for embedding (accepted tags: none)."
+        assert [hit["memory"] for hit in outcome.results] == ([query] if backend == "file" else [])
+
+        response = await ai_response(
+            replace(make_turn_context("general", session_id="session"), prompt=query),
+            runtime_paths,
+            config,
+        )
+
+        assert response.text == "Test response"
+        [request] = model.requests
+        [notice] = [message.content for message in request.messages if message.is_turn_context]
+        assert isinstance(notice, str)
+        assert f"Semantic memory search is unavailable this turn ({outcome.degraded_reason})" in notice
+        if backend == "file":
+            assert query in notice
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("model")

@@ -531,6 +531,7 @@ class CallManager:
         # Each room's call in progress, from when its session started until it stopped: its caller and transcript.
         self._live_transcripts: dict[str, tuple[str, CallTranscript]] = {}
         self._shutting_down = False
+        self._allow_mem0_extraction = True
 
     @property
     def active_call_requesters(self) -> tuple[str, ...]:
@@ -832,9 +833,22 @@ class CallManager:
                 requester_ids=sorted(requester_ids),
             )
 
-    async def shutdown(self) -> None:
+    def disallow_mem0_extraction(self) -> Callable[[], None]:
+        """Keep call teardown local and return the rollback for a failed reload."""
+        previous = self._allow_mem0_extraction
+        self._allow_mem0_extraction = False
+
+        def restore() -> None:
+            if not self._shutting_down:
+                self._allow_mem0_extraction = previous
+
+        return restore
+
+    async def shutdown(self, *, allow_mem0_extraction: bool = True) -> None:
         """Leave every active call."""
         self._shutting_down = True
+        if not allow_mem0_extraction:
+            self.disallow_mem0_extraction()
         room_calls = list(self._rooms.values())
         self._rooms.clear()
         starting_calls = [room_call.starting_call for room_call in room_calls if room_call.starting_call is not None]
@@ -1245,6 +1259,7 @@ class CallManager:
         backend = resolve_voice_backend(
             call_config,
             self._runtime_paths,
+            ai_policy=self._config.ai_policy,
             agent_name=self._agent_name,
             room_id=room_id,
         )
@@ -1711,7 +1726,11 @@ class CallManager:
             del self._live_transcripts[room_id]
         duration_seconds = transcript.elapsed_seconds()
         with call_helper_usage(agent.execution_identity, config=self._config, runtime_paths=self._runtime_paths):
-            await transcript.finalize(config=self._config, runtime_paths=self._runtime_paths)
+            await transcript.finalize(
+                config=self._config,
+                runtime_paths=self._runtime_paths,
+                allow_mem0_extraction=self._allow_mem0_extraction,
+            )
         if origin_context is None or self._shutting_down:
             return
         task = asyncio.create_task(
@@ -1856,11 +1875,12 @@ class CallManager:
 
     @property
     def voice_backend_available(self) -> bool:
-        """Return whether the configured voice backend has its runtime credentials."""
+        """Return whether the configured voice backend is allowed by AI policy and has its runtime credentials."""
         return (
             resolve_voice_backend(
                 self._call_config,
                 self._runtime_paths,
+                ai_policy=self._config.ai_policy,
                 agent_name=self._agent_name,
                 room_id=None,
                 warn_if_unavailable=False,

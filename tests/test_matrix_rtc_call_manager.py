@@ -27,8 +27,10 @@ from structlog.testing import capture_logs
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.agent_reply_membership_sync import AgentReplyMembershipSync
+from mindroom.bot import AgentBot
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.calls import (
     CallsConfig,
     CascadedCallProfile,
@@ -48,6 +50,7 @@ from mindroom.llm.usage import TokenCounts
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
 from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.matrix.state import MatrixState
+from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix_rtc.call_backends import (
     _resolve_speech_service,
     fetch_sfu_grant,
@@ -107,6 +110,8 @@ from mindroom.matrix_rtc.voice_agent import (
 )
 from mindroom.model_defaults import LOCAL_OPENAI_API_KEY_DEFAULT
 from mindroom.orchestration.call_transcripts_runtime import CallTranscriptsRuntimeCoordinator
+from mindroom.orchestration.config_updates import ConfigUpdatePlan
+from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.registry import build_model_provider
 from mindroom.response_admission import ResponseAdmissionGate, admitted_response_decision
@@ -115,7 +120,7 @@ from mindroom.token_counting.families import openai_model_counter
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_tool_execution_identity
 from mindroom.usage.stats import collect_admin_usage
 from tests.access_schema_support import refresh_memberships
-from tests.conftest import test_runtime_paths
+from tests.conftest import TEST_PASSWORD, test_runtime_paths
 from tests.fakes.token_counter import fake_token_counter
 from tests.matrix_state_helpers import save_matrix_state
 from tests.providers.bare_adapter import bare_adapter
@@ -691,7 +696,7 @@ def _immediate_reconcile_reruns(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture(autouse=True)
 def _stub_join_externals(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        "mindroom.matrix_rtc.call_backends.get_api_key_for_service",
+        "mindroom.credentials.sync.get_api_key_for_service",
         lambda _service, _paths: "sk-test",
     )
 
@@ -1254,7 +1259,7 @@ async def test_manager_selects_live_backend_with_normal_agent_delegate(  # noqa:
         return {"openai_live": "sk-live", "openai": "sk-other"}.get(service)
 
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", fake_tools)
-    monkeypatch.setattr("mindroom.matrix_rtc.call_backends.get_api_key_for_service", get_key)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", get_key)
     client = _client()
     client.room_get_state.return_value = _state_response(_remote_member_event())
     bridge = FakeBridge()
@@ -1330,7 +1335,7 @@ def test_live_backend_requires_its_named_credential(
         services.append(service)
         return "sk-other" if service == "openai" else None
 
-    monkeypatch.setattr("mindroom.matrix_rtc.call_backends.get_api_key_for_service", get_key)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", get_key)
     manager = _manager(_client(), FakeBridge(), tmp_path, _live_config())
 
     assert manager.voice_backend_available is False
@@ -1389,10 +1394,16 @@ def test_fully_local_speech_services_never_resolve_cloud_credentials(
         msg = "cloud credential lookup is forbidden"
         raise AssertionError(msg)
 
-    monkeypatch.setattr("mindroom.matrix_rtc.call_backends.get_api_key_for_service", reject_cloud_lookup)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", reject_cloud_lookup)
     manager = _manager(_client(), FakeBridge(), tmp_path, _cascaded_config(local=True))
 
-    backend = resolve_voice_backend(manager._call_config, manager._runtime_paths, agent_name="helper", room_id=ROOM_ID)
+    backend = resolve_voice_backend(
+        manager._call_config,
+        manager._runtime_paths,
+        ai_policy=None,
+        agent_name="helper",
+        room_id=ROOM_ID,
+    )
     model = bare_adapter(build_model_provider(manager._config, manager._runtime_paths))
     assert isinstance(model, ChatAdapter)
 
@@ -1426,7 +1437,7 @@ def test_each_speech_service_selects_its_own_credential(
 ) -> None:
     """Each cascaded speech leg resolves only its explicitly selected credential, with or without a custom host."""
     lookup = MagicMock(return_value="speech-key")
-    monkeypatch.setattr("mindroom.matrix_rtc.call_backends.get_api_key_for_service", lookup)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", lookup)
     runtime_paths = test_runtime_paths(tmp_path)
 
     service = _resolve_speech_service(
@@ -1450,7 +1461,7 @@ def test_missing_speech_credential_does_not_fall_back(
 ) -> None:
     """A missing named speech credential cannot silently use another service."""
     service_lookup = MagicMock(return_value=None)
-    monkeypatch.setattr("mindroom.matrix_rtc.call_backends.get_api_key_for_service", service_lookup)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", service_lookup)
     runtime_paths = test_runtime_paths(tmp_path)
 
     service = _resolve_speech_service(
@@ -1513,11 +1524,17 @@ def test_call_manager_uses_assigned_realtime_profile(
         ),
     )
     key_lookup = MagicMock(return_value="sk-global")
-    monkeypatch.setattr("mindroom.matrix_rtc.call_backends.get_api_key_for_service", key_lookup)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", key_lookup)
 
     manager = _manager(_client(), FakeBridge(), tmp_path, config)
 
-    backend = resolve_voice_backend(manager._call_config, manager._runtime_paths, agent_name="helper", room_id=ROOM_ID)
+    backend = resolve_voice_backend(
+        manager._call_config,
+        manager._runtime_paths,
+        ai_policy=None,
+        agent_name="helper",
+        room_id=ROOM_ID,
+    )
 
     assert manager._call_config.backend == "realtime"
     assert manager._call_config.model == "gpt-realtime-global"
@@ -2706,7 +2723,7 @@ async def test_manager_uses_reloaded_call_profile_on_next_call(
 
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", fake_tools)
     monkeypatch.setattr(
-        "mindroom.matrix_rtc.call_backends.get_api_key_for_service",
+        "mindroom.credentials.sync.get_api_key_for_service",
         lambda service, _paths: "sk-live" if service == "openai_live" else None,
     )
     client = _client()
@@ -2734,7 +2751,7 @@ async def test_update_config_retries_waiting_caller_after_missing_credential_is_
 ) -> None:
     """Fixing a broken call credential retries a waiting caller blocked by the earlier config failure."""
     monkeypatch.setattr(
-        "mindroom.matrix_rtc.call_backends.get_api_key_for_service",
+        "mindroom.credentials.sync.get_api_key_for_service",
         lambda service, _paths: "sk-openai" if service == "openai" else None,
     )
     room = _room()
@@ -3156,7 +3173,7 @@ async def test_scoped_reconciliation_does_not_join_after_room_leave(tmp_path: Pa
 @pytest.mark.asyncio
 async def test_manager_skips_join_without_openai_key(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Manager skips join without openai key."""
-    monkeypatch.setattr("mindroom.matrix_rtc.call_backends.get_api_key_for_service", lambda _service, _paths: None)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", lambda _service, _paths: None)
     client = _client()
     client.room_get_state.return_value = _state_response(_remote_member_event())
     bridge = FakeBridge()
@@ -3181,7 +3198,7 @@ async def test_manager_reads_key_from_configured_credentials_service(
         requested_services.append(service)
         return "sk-dashboard"
 
-    monkeypatch.setattr("mindroom.matrix_rtc.call_backends.get_api_key_for_service", fake_api_key)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", fake_api_key)
     client = _client()
     client.room_get_state.return_value = _state_response(_remote_member_event())
     bridge = FakeBridge()
@@ -3420,7 +3437,7 @@ def test_voice_backend_availability_requires_runtime_credentials(
 ) -> None:
     """Presence readiness is false when the realtime backend cannot authenticate."""
     monkeypatch.setattr(
-        "mindroom.matrix_rtc.call_backends.get_api_key_for_service",
+        "mindroom.credentials.sync.get_api_key_for_service",
         lambda _service, _paths: None,
     )
     manager = _manager(_client(), FakeBridge(), tmp_path, _config(credentials_service="openai-realtime"))
@@ -3430,7 +3447,13 @@ def test_voice_backend_availability_requires_runtime_credentials(
         warning.assert_not_called()
 
         assert (
-            resolve_voice_backend(manager._call_config, manager._runtime_paths, agent_name="helper", room_id=ROOM_ID)
+            resolve_voice_backend(
+                manager._call_config,
+                manager._runtime_paths,
+                ai_policy=None,
+                agent_name="helper",
+                room_id=ROOM_ID,
+            )
             is None
         )
         warning.assert_called_once_with(
@@ -3452,11 +3475,17 @@ def test_realtime_backend_uses_configured_credential_service(
         selected_services.append(service)
         return "sk-realtime"
 
-    monkeypatch.setattr("mindroom.matrix_rtc.call_backends.get_api_key_for_service", lookup)
+    monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", lookup)
     config = _config(credentials_service="openai-realtime")
     manager = _manager(_client(), FakeBridge(), tmp_path, config)
 
-    backend = resolve_voice_backend(manager._call_config, manager._runtime_paths, agent_name="helper", room_id=ROOM_ID)
+    backend = resolve_voice_backend(
+        manager._call_config,
+        manager._runtime_paths,
+        ai_policy=None,
+        agent_name="helper",
+        room_id=ROOM_ID,
+    )
 
     assert backend is not None
     assert backend.realtime_api_key == "sk-realtime"
@@ -3469,12 +3498,18 @@ def test_realtime_backend_defaults_to_openai_credential_service(
 ) -> None:
     """Existing installs keep using the shared OpenAI credential by default."""
     monkeypatch.setattr(
-        "mindroom.matrix_rtc.call_backends.get_api_key_for_service",
+        "mindroom.credentials.sync.get_api_key_for_service",
         lambda service, _paths: "sk-shared" if service == "openai" else None,
     )
     manager = _manager(_client(), FakeBridge(), tmp_path)
 
-    backend = resolve_voice_backend(manager._call_config, manager._runtime_paths, agent_name="helper", room_id=ROOM_ID)
+    backend = resolve_voice_backend(
+        manager._call_config,
+        manager._runtime_paths,
+        ai_policy=None,
+        agent_name="helper",
+        room_id=ROOM_ID,
+    )
 
     assert backend is not None
     assert backend.realtime_api_key == "sk-shared"
@@ -3904,7 +3939,7 @@ def _patch_call_writeback(
     return post, access
 
 
-def _record_two_minute_exchange(bridge: FakeBridge) -> None:
+def _record_two_minute_exchange(bridge: FakeBridge) -> CallTranscript:
     """Record one spoken exchange in the live call and backdate its start by two minutes."""
     assert bridge.agent_options is not None
     on_turn = bridge.agent_options.on_conversation_turn
@@ -3915,6 +3950,7 @@ def _record_two_minute_exchange(bridge: FakeBridge) -> None:
     started = transcript.started_at.timestamp()
     on_turn("user", "Book the train", started + 5.5)
     on_turn("assistant", "Booked", started + 11.5)
+    return transcript
 
 
 class _SlowStartBridge(FakeBridge):
@@ -4045,25 +4081,157 @@ async def test_call_transcript_memory_is_charged_to_the_callers_call(
     await manager.shutdown()
 
 
+def _incoming_mem0_call_config(config: Config, reload: str) -> Config | None:
+    if reload == "none":
+        return None
+    if reload == "deny-all":
+        return config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+    config.ai_policy = AIPolicyConfig(default="any", purposes={"memory": ["trusted"], "embedding": ["trusted"]})
+    config.memory = MemoryConfig.model_validate(
+        {
+            "embedder": {"tags": ["trusted"], "config": {"host": "https://old-embedder.example.test"}},
+            "llm": {"provider": "ollama", "tags": ["trusted"]},
+        },
+    )
+    incoming = config.model_copy(deep=True)
+    if reload == "replace-embedder":
+        incoming.memory.embedder.config.host = "https://new-embedder.example.test"
+    elif reload == "replace-llm":
+        assert incoming.memory.llm is not None
+        incoming.memory.llm.config["host"] = "https://new-llm.example.test"
+    return incoming
+
+
 @pytest.mark.asyncio
-async def test_call_ended_by_shutdown_posts_nothing(
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("reload", ["none", "deny-all", "replace-embedder", "replace-llm", "unchanged-trust"])
+async def test_mem0_call_ended_by_shutdown_flushes_transcript_and_honors_policy(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    reload: str,
 ) -> None:
-    """A call that ends because MindRoom shuts down posts no transcript."""
+    """Shutdown saves the transcript, but incoming trust cannot authorize extraction at a replaced endpoint."""
+    allow_mem0 = reload in {"none", "unchanged-trust"}
     post, _ = _patch_call_writeback(monkeypatch)
+    add_memory = AsyncMock()
+    monkeypatch.setattr("mindroom.matrix_rtc.transcript.add_agent_memory", add_memory)
+    config = _config()
+    config.agents["helper"].memory_backend = "mem0"
     client = _client()
     client.room_get_state.return_value = _state_response(_remote_member_event(), _agent_call_state_event())
     bridge = FakeBridge()
-    manager = _manager(client, bridge, tmp_path, tool_support=_origin_tool_support())
+    incoming = _incoming_mem0_call_config(config, reload)
+    memberships = await _grant_room_memberships(config, client, tmp_path) if incoming is not None else None
+    gate = ResponseAdmissionGate()
+    manager = _manager(
+        client,
+        bridge,
+        tmp_path,
+        config=config,
+        tool_support=_origin_tool_support(),
+        agent_reply_memberships=memberships,
+        response_admission_gate=gate,
+    )
     await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
-    _record_two_minute_exchange(bridge)
+    transcript = _record_two_minute_exchange(bridge)
 
-    await manager.shutdown()
+    if incoming is None:
+        await manager.shutdown()
+    else:
+        runtime = _MultiAgentOrchestrator(test_runtime_paths(tmp_path), config=config)
+        agent_user = AgentMatrixUser(
+            agent_name="helper",
+            display_name="Helper",
+            user_id=BOT_USER,
+            password=TEST_PASSWORD,
+        )
+        bot = AgentBot(agent_user, rooms=[ROOM_ID], orchestrator=runtime)
+        bot._call_manager = manager
+        runtime.fleet.add(bot.agent_name, bot)
+        quiesce_matrix_ingestion = bot.quiesce_matrix_ingestion
+
+        async def quiesce_and_revoke_grant() -> None:
+            await quiesce_matrix_ingestion()
+            assert memberships is not None
+            assert manager._allow_mem0_extraction is allow_mem0
+            _leave_grant_room(memberships, config)
+            await bot.revoke_reply_authorized_calls()
+            assert bridge.closed  # Teardown happened before AgentBot.stop().
+
+        monkeypatch.setattr(bot, "quiesce_matrix_ingestion", quiesce_and_revoke_grant)
+        plan = ConfigUpdatePlan(new_config=incoming, restart=frozenset({bot.agent_name}))
+        assert gate.close_if_idle()
+        try:
+            await runtime._stop_replaced_entities(config, plan)
+        finally:
+            gate.reopen()
     await _drain_background_tasks(manager)
 
     assert bridge.closed is True
     post.assert_not_awaited()
+    assert add_memory.await_count == int(allow_mem0)
+    if allow_mem0:
+        assert "Book the train" in add_memory.await_args.args[0]
+    text = transcript.path.read_text(encoding="utf-8")
+    assert "Book the train\n" in text
+    assert text.endswith("Booked\n")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["remove", "stop"])
+@pytest.mark.parametrize("previous", [True, False], ids=["previously-allowed", "previously-denied"])
+async def test_failed_reload_restores_the_surviving_call_managers_mem0_setting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+    previous: bool,
+) -> None:
+    """An uncommitted denial must not affect the still-running call manager, even when reload is cancelled."""
+    config = _config()
+    config.agents["helper"].memory_backend = "mem0"
+    runtime = _MultiAgentOrchestrator(test_runtime_paths(tmp_path), config=config)
+    user = AgentMatrixUser(agent_name="helper", display_name="Helper", user_id=BOT_USER, password=TEST_PASSWORD)
+    bot = AgentBot(user, rooms=[ROOM_ID], orchestrator=runtime)
+    manager = _manager(_client(), FakeBridge(), tmp_path, config=config)
+    bot._call_manager = manager
+    runtime.fleet.add(bot.agent_name, bot)
+    if not previous:
+        manager.disallow_mem0_extraction()
+    incoming = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+    plan = ConfigUpdatePlan(new_config=incoming, restart=frozenset({bot.agent_name}))
+
+    async def fail(*_args: object, **_kwargs: object) -> None:
+        assert not manager._allow_mem0_extraction
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(runtime.fleet, phase, fail)
+    with pytest.raises(asyncio.CancelledError):
+        await runtime._stop_replaced_entities(config, plan)
+
+    assert runtime.fleet.bots[bot.agent_name] is bot
+    assert bot.call_manager is manager
+    assert manager._allow_mem0_extraction is previous
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allow_mem0", [True, False])
+async def test_shutdown_keeps_the_real_file_memory_reference(tmp_path: Path, allow_mem0: bool) -> None:
+    """A file-memory agent always records the relative transcript reference, even on a kill-switch restart."""
+    config = _config()
+    config.agents["helper"].memory_backend = "file"
+    client = _client()
+    client.room_get_state.return_value = _state_response(_remote_member_event())
+    bridge = FakeBridge()
+    manager = _manager(client, bridge, tmp_path, config=config)
+    await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
+    transcript = _record_two_minute_exchange(bridge)
+
+    await manager.shutdown(allow_mem0_extraction=allow_mem0)
+
+    assert transcript.path.read_text(encoding="utf-8").endswith("Booked\n")
+    memory = (transcript.reference_root / "MEMORY.md").read_text(encoding="utf-8")
+    assert f"Transcript: calls/{transcript.path.name}" in memory
+    assert "Book the train" not in memory
 
 
 @pytest.mark.asyncio
@@ -7731,7 +7899,7 @@ async def test_manager_wires_profile_speed_custom_voice_and_speaking_rate_callba
 
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", fake_tools)
     monkeypatch.setattr(
-        "mindroom.matrix_rtc.call_backends.get_api_key_for_service",
+        "mindroom.credentials.sync.get_api_key_for_service",
         lambda _service, _runtime_paths: "sk-test",
     )
     config = _config()
@@ -7825,7 +7993,7 @@ async def test_manager_reconnect_preserves_mid_call_speaking_rate(
 
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", fake_tools)
     monkeypatch.setattr(
-        "mindroom.matrix_rtc.call_backends.get_api_key_for_service",
+        "mindroom.credentials.sync.get_api_key_for_service",
         lambda _service, _runtime_paths: "sk-test",
     )
     config = _config()

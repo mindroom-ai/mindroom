@@ -21,6 +21,7 @@ from claude_agent_sdk import RateLimitEvent, RateLimitInfo
 from structlog.testing import capture_logs
 
 from mindroom.config.agent import AgentConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import resolve_primary_runtime_paths
@@ -562,6 +563,124 @@ async def test_codex_openrouter_and_payg_probes_and_gateway_guard(
     assert by_id["google:default"].plan == "Pay-as-you-go"
     assert by_id["google:default"].windows == ()
     assert by_id["openrouter:custom"].plan == "Pay-as-you-go"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("base_url", "should_probe"),
+    [
+        ("https://openrouter.ai:8443/api/v1", False),
+        ("https://openrouter.ai:bad/api/v1", False),
+        ("https://openrouter.ai:4\t43/api/v1", False),
+        ("https://www.openrouter.ai/api/v1", False),
+        ("https://OpenRouter.ai:443/api/v1", True),
+    ],
+)
+async def test_openrouter_limits_only_probe_the_default_authority(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    base_url: str,
+    should_probe: bool,
+) -> None:
+    """A key configured for a different authority is never sent to OpenRouter's default key endpoint."""
+    requests: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return httpx.Response(200, json={"data": {"limit": None}})
+
+    _mock_httpx(monkeypatch, handle)
+    monkeypatch.setattr(provider_limits, "collect_admin_daily_usage_with_entities", lambda **_kw: _empty_daily_usage())
+    model = ModelConfig(provider="openrouter", id="test-model", api_key="test-key", extra_kwargs={"base_url": base_url})
+    await get_provider_usage_snapshot(
+        config=Config(models={"default": model}),
+        runtime_paths=test_runtime_paths(tmp_path),
+        now=FIXED_NOW,
+    )
+
+    assert requests == ([provider_probes.OPENROUTER_KEY_URL] if should_probe else [])
+
+
+@pytest.mark.asyncio
+async def test_ai_policy_reload_blocks_provider_limit_probes_but_keeps_attributed_usage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cached limit check cannot survive a kill switch; local 7-day usage still belongs to its account."""
+    config = Config(models={"default": ModelConfig(provider="openrouter", id="test-model", api_key="test-key")})
+    paths = test_runtime_paths(tmp_path)
+    totals = TokenCounts(input_tokens=100, output_tokens=23, total_tokens=123)
+    row = UsageDailyBreakdownRow(
+        date="2026-11-23",
+        totals=totals,
+        run_count=1,
+        model_breakdown=(UsageModelBreakdownRow("OpenRouter", "test-model", totals, 1),),
+    )
+    monkeypatch.setattr(
+        provider_limits,
+        "collect_admin_daily_usage_with_entities",
+        lambda **_kw: _empty_daily_usage((row,)),
+    )
+    calls: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        return httpx.Response(200, json={"data": {"limit": 50.0, "limit_remaining": 30.0}})
+
+    _mock_httpx(monkeypatch, handle)
+    before = await get_provider_usage_snapshot(config=config, runtime_paths=paths, now=FIXED_NOW)
+    assert before.accounts[0].windows
+    assert calls == [provider_probes.OPENROUTER_KEY_URL]
+
+    blocked = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+    after = await get_provider_usage_snapshot(config=blocked, runtime_paths=paths, now=FIXED_NOW)
+
+    assert calls == [provider_probes.OPENROUTER_KEY_URL]
+    [account] = after.accounts
+    assert account.windows == ()
+    assert account.unavailable_reason == "unsupported"
+    assert account.tokens_7d == before.accounts[0].tokens_7d == 123
+    assert after.daily_7d == before.daily_7d
+    assert not after.partial
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("settings", "allowed"),
+    [
+        ({"base_url": "http://127.0.0.1:4000"}, False),
+        ({"client_params": {"base_url": "http://127.0.0.1:4000"}}, False),
+        ({"base_url": "https://chatgpt.com/backend-api/codex/"}, True),
+        ({"base_url": "https://ChatGPT.com:443/backend-api/codex/"}, True),
+        ({"base_url": "https://chatgpt.com:8443/backend-api/codex"}, False),
+        ({"base_url": "https://chatgpt.com:bad/backend-api/codex"}, False),
+        ({"base_url": "https://chatgpt.com:443/backend-api/other"}, False),
+        ({"base_url": "https://chatgpt.com:443/backend-api/codex?"}, False),
+    ],
+)
+async def test_policy_checks_the_codex_endpoint_before_probing_limits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settings: dict[str, Any],
+    allowed: bool,
+) -> None:
+    """Permission for a loopback Codex model is not permission to contact ChatGPT for the same account."""
+    config = Config(
+        ai_policy=AIPolicyConfig(default=["local"]),
+        models={"default": ModelConfig(provider="codex", id="test", tags=["local"], extra_kwargs=settings)},
+    )
+    probe = AsyncMock(return_value=provider_probes.ProbeResult(succeeded=True))
+    monkeypatch.setattr(provider_limits, "probe_codex", probe)
+
+    snapshot = await get_provider_usage_snapshot(
+        config=config,
+        runtime_paths=test_runtime_paths(tmp_path),
+        now=FIXED_NOW,
+    )
+
+    assert probe.await_count == int(allowed)
+    [account] = snapshot.accounts
+    assert account.unavailable_reason == (None if allowed else "unsupported")
 
 
 @pytest.mark.asyncio

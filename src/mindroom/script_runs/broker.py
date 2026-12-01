@@ -748,8 +748,7 @@ class ScriptToolBroker:
                     error["not_started"] = True
                 return await self._publish_async(call, state=ScriptCallState.FAILED, error=error, metadata=metadata)
             exit_code = (metadata or {}).get("exit_code") if structured_shell else None
-            with structured_tool_result(enabled=structured):
-                value = _strict_json_result(result.value, exit_code=exit_code)
+            value = _strict_json_result(result.value, structured=structured, exit_code=exit_code)
             return await self._publish_async(call, state=ScriptCallState.COMPLETED, result=value, metadata=metadata)
         except asyncio.CancelledError:
             raise
@@ -1213,8 +1212,8 @@ def _shell_exit_completes(
     return not structured or type(code) is int
 
 
-def _strict_json_result(result: object, *, exit_code: object = None) -> object:
-    normalized = to_json_compatible(client_tool_result(result))
+def _strict_json_result(result: object, *, structured: bool, exit_code: object = None) -> object:
+    normalized = to_json_compatible(client_tool_result(result, structured=structured))
     if type(exit_code) is int:
         normalized = {"output": normalized, "exit_code": exit_code}
     try:

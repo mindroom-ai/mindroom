@@ -7,8 +7,9 @@ from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
+from mindroom.config.ai_policy import AITags  # noqa: TC001 - Pydantic needs the runtime type
 from mindroom.config.schema_hints import dashboard_hint
-from mindroom.config.validation import CredentialServiceName  # noqa: TC001
+from mindroom.config.validation import CredentialServiceName, validate_assigned_call_profiles
 from mindroom.config.voice import SpeechServiceConfig  # noqa: TC001 - Pydantic needs the runtime model
 
 REALTIME_SPEAKING_RATE_BOUNDS: tuple[float, float] = (0.25, 1.5)
@@ -46,6 +47,7 @@ class LiveCustomVoice(BaseModel):
 class RealtimeCallProfile(_CallProfileBase):
     """One OpenAI realtime speech-to-speech call profile."""
 
+    tags: AITags = Field(default_factory=list, description="AI policy tags for this realtime call backend")
     backend: Literal["realtime"] = Field(description="OpenAI realtime speech-to-speech session")
     model: str = Field(description="OpenAI realtime speech-to-speech model")
     credentials_service: CredentialServiceName = Field(
@@ -64,6 +66,7 @@ class RealtimeCallProfile(_CallProfileBase):
 class LiveCallProfile(_CallProfileBase):
     """One OpenAI Live voice session delegating tasks to a normal agent."""
 
+    tags: AITags = Field(default_factory=list, description="AI policy tags for this live call backend")
     backend: Literal["live"] = Field(description="OpenAI Live voice session that delegates tasks to the agent")
     model: str = Field(description="OpenAI Live speech-to-speech model")
     credentials_service: CredentialServiceName = Field(
@@ -194,8 +197,5 @@ class CallsConfig(BaseModel):
     @model_validator(mode="after")
     def _validate_agent_profiles(self) -> Self:
         """Require every calls-enabled agent to select a defined profile."""
-        missing_profiles = sorted({profile for profile in self.agents.values() if profile not in self.profiles})
-        if missing_profiles:
-            msg = "calls.agents references unknown profile(s): " + ", ".join(missing_profiles)
-            raise ValueError(msg)
+        validate_assigned_call_profiles(self.agents.values(), self.profiles)
         return self

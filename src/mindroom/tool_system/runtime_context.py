@@ -27,7 +27,7 @@ from mindroom.tool_system.context_scope import (
     current_budget_monitor,  # noqa: F401
     current_requester_id,  # noqa: F401
     detached_requester_context,
-    get_detached_requester_context,  # noqa: F401
+    get_detached_requester_context,
     get_tool_runtime_context,
 )
 from mindroom.tool_system.context_scope import tool_runtime_context as _bind_tool_runtime_context
@@ -599,6 +599,34 @@ class CallOutputStream:
 
 
 _CALL_OUTPUT_STREAM: ContextVar[CallOutputStream | None] = ContextVar("call_output_stream", default=None)
+
+
+_LIVE_CONFIG_PROVIDER: ContextVar[Callable[[], Config | None] | None] = ContextVar(
+    "live_config_provider",
+    default=None,
+)
+
+
+@contextmanager
+def live_config_context(provider: Callable[[], Config | None] | None) -> Iterator[None]:
+    """Bind live config for a request without establishing requester authority."""
+    token = _LIVE_CONFIG_PROVIDER.set(provider)
+    try:
+        yield
+    finally:
+        _LIVE_CONFIG_PROVIDER.reset(token)
+
+
+def live_runtime_config() -> Config | None:
+    """Return this conversation or detached request's current runtime config, if available."""
+    if (context := get_tool_runtime_context()) is not None:
+        if context.config_provider is None and context.orchestrator is not None:
+            return context.orchestrator.config
+        return context.current_config
+    if (detached := get_detached_requester_context()) is not None:
+        return detached.config_provider()
+    provider = _LIVE_CONFIG_PROVIDER.get()
+    return provider() if provider is not None else None
 
 
 def require_tool_runtime_context() -> ToolRuntimeContext:

@@ -54,6 +54,7 @@ import {
   setPathValue,
   type ConfigPath,
 } from "@/lib/configSchema";
+import { withoutStaleDestinationTags } from "@/lib/destinationTags";
 import { cn } from "@/lib/utils";
 import { useUnsavedDraft } from "@/hooks/useUnsavedDraft";
 import { ProviderLogo } from "./ProviderLogos";
@@ -180,7 +181,7 @@ function keySourceLabel(key: KeyStatus | null): string {
     : label;
 }
 
-function getOpenAIBaseUrl(modelConfig: {
+function getModelBaseUrl(modelConfig: {
   extra_kwargs?: Record<string, unknown>;
 }): string | null {
   const extraKwargs = modelConfig.extra_kwargs;
@@ -209,7 +210,7 @@ function changedPaths(
   });
 }
 
-/** The model a provider change saves: no config.yaml key, and only the `extra_kwargs` More settings set at `paths` during the row edit. */
+/** Keep neither the old key nor unedited More settings when the provider changes. */
 function keptOnProviderChange(
   modelConfig: ModelConfigType,
   paths: ConfigPath[],
@@ -1002,7 +1003,10 @@ export function ModelConfig() {
     }
 
     // Replace the model so fields the row cleared are removed.
-    updateConfigValue(["models", targetModelName], nextModelConfig);
+    updateConfigValue(
+      ["models", targetModelName],
+      withoutStaleDestinationTags(originalModelConfig, nextModelConfig),
+    );
     if (renamed) {
       deleteModel(originalModelName);
     }
@@ -1152,9 +1156,7 @@ export function ModelConfig() {
         providerKeys,
       );
       const openAIBaseUrl =
-        modelConfig.provider === "openai"
-          ? getOpenAIBaseUrl(modelConfig)
-          : null;
+        modelConfig.provider === "openai" ? getModelBaseUrl(modelConfig) : null;
 
       return {
         modelName,
@@ -1975,12 +1977,20 @@ export function ModelConfig() {
               path={["models", editingRowId]}
               exclude={modelEditorFields(rowDraft.provider)}
               onFieldChange={(key, next) => {
+                const model = models[editingRowId];
                 if (key === "extra_kwargs") {
                   const changed = changedPaths(
-                    models[editingRowId].extra_kwargs ?? {},
+                    model.extra_kwargs ?? {},
                     isPlainObject(next) ? next : {},
                   );
                   setPathsSetInEdit((current) => [...current, ...changed]);
+                }
+                // Save All Changes can commit More settings without saving the row first.
+                const edited = setPathValue(model, [key], next);
+                const updated = withoutStaleDestinationTags(model, edited);
+                if (updated !== edited) {
+                  updateConfigValue(["models", editingRowId], updated);
+                  return;
                 }
                 updateConfigValue(["models", editingRowId, key], next);
               }}

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 import mindroom.knowledge.index_reader as index_reader_module
+from mindroom.config.memory import MemoryConfig
 from mindroom.knowledge.index_metadata import new_publication, save_publication
 from mindroom.knowledge.index_reader import PublishedIndexReader
 from mindroom.knowledge.indexing_config import IndexingSettings
@@ -77,7 +78,7 @@ def _reader(tmp_path: Path, embedder: _Embedder) -> PublishedIndexReader:
             published_revision=None,
         ),
     )
-    return PublishedIndexReader(tmp_path, embedder, settings)
+    return PublishedIndexReader(tmp_path, embedder, settings, memory_config=MemoryConfig())
 
 
 @pytest.mark.asyncio

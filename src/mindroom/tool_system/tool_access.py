@@ -16,6 +16,8 @@ from jsonschema.exceptions import ValidationError
 from pydantic import ValidationError as PydanticValidationError
 from referencing import Registry
 
+from mindroom.logging_config import get_logger
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Sequence
     from collections.abc import Set as AbstractSet
@@ -23,8 +25,10 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ToolSpec
     from mindroom.tool_system.tool_function import ToolFunction
 
+logger = get_logger(__name__)
 
 _VALIDATION_MESSAGE_LIMIT = 256
+_VALIDATION_MESSAGE_PREFIX = "Invalid tool arguments: "
 _PROPERTY_PREVIEW_LIMIT = 48
 
 
@@ -32,7 +36,7 @@ class InvalidToolArgumentsError(ValueError):
     """An argument validation failure with a bounded, caller-safe message."""
 
     def __init__(self, detail: str = "") -> None:
-        message = f"Invalid tool arguments: {detail}" if detail else "Invalid tool arguments"
+        message = f"{_VALIDATION_MESSAGE_PREFIX}{detail}" if detail else "Invalid tool arguments"
         if len(message) > _VALIDATION_MESSAGE_LIMIT:
             message = f"{message[: _VALIDATION_MESSAGE_LIMIT - 3]}..."
         super().__init__(message)
@@ -148,6 +152,36 @@ def _unexpected_property_detail(schema: Mapping[str, Any], arguments: Mapping[st
     return f"{path}: additional properties are not allowed"
 
 
+def _enum_validation_detail(path: str, values: object) -> str:
+    fallback = f"{path}: expected an allowed enum value"
+    if not isinstance(values, list | tuple) or not values:
+        return fallback
+    for value in values:
+        if (
+            (value is not None and not isinstance(value, str | int | float | bool))
+            or (isinstance(value, str) and len(value) > _PROPERTY_PREVIEW_LIMIT)
+            or (isinstance(value, float) and not math.isfinite(value))
+        ):
+            return fallback
+
+    detail = f"{path}: expected one of "
+    limit = _VALIDATION_MESSAGE_LIMIT - len(_VALIDATION_MESSAGE_PREFIX)
+    suffix = ", ..."
+    preview = fallback
+    for index, value in enumerate(values):
+        try:
+            token = json.dumps(value)
+        except ValueError:  # An integer can exceed Python's string conversion limit.
+            return preview
+        entry = f", {token}" if index else token
+        if len(detail) + len(entry) > limit:
+            return preview
+        detail += entry
+        if len(detail) + len(suffix) <= limit:
+            preview = detail + suffix
+    return detail
+
+
 def _validation_detail(error: ValidationError) -> str:
     # ValidationError.message and str(error) can contain instance values and whole subschemas.
     path = _argument_path(error)
@@ -168,7 +202,7 @@ def _validation_detail(error: ValidationError) -> str:
         if isinstance(expected, list) and expected:
             return f"{path}: expected {' or '.join(expected)}"
     if error.validator == "enum":
-        return f"{path}: expected an allowed enum value"
+        return _enum_validation_detail(path, error.validator_value)
     return f"{path}: value does not match the schema"
 
 
@@ -194,8 +228,9 @@ def validate_tool_arguments(
         Draft202012Validator(validation_schema, registry=Registry()).validate(arguments)
     except ValidationError as exc:
         raise InvalidToolArgumentsError(_validation_detail(exc)) from None
-    except Exception:  # Malformed schemas and blocked references must remain opaque.
-        raise InvalidToolArgumentsError from None
+    except Exception as exc:  # Malformed schemas and blocked references must remain opaque to callers.
+        logger.warning("tool_argument_schema_error", error_type=type(exc).__name__)
+        raise InvalidToolArgumentsError from exc
 
 
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")

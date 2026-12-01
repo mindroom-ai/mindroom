@@ -34,6 +34,7 @@ from mindroom.agent_policy import (
 )
 from mindroom.config.access import OwnerPlaceholderUserIds, RoomDefaultsConfig
 from mindroom.config.agent import AgentConfig, RoomConfig, TeamConfig  # noqa: TC001
+from mindroom.config.ai_policy import AIPolicyConfig  # noqa: TC001 - Pydantic needs the runtime model
 from mindroom.config.approval import ToolApprovalConfig
 from mindroom.config.auth import AuthorizationConfig
 from mindroom.config.budgets import BudgetsConfig  # noqa: TC001
@@ -395,6 +396,7 @@ class Config(BaseModel):
         default_factory=dict,
         description="Knowledge base configurations keyed by base ID",
     )
+    ai_policy: AIPolicyConfig | None = Field(default=None, description="Allowed destinations for outbound AI requests")
     reranker: RerankerConfig | None = Field(
         default=None,
         description=(

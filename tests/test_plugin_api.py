@@ -424,7 +424,7 @@ _SIGNATURES = {
     "atlassian_connection_oauth_provider": "(connection)",
     "automation": "(name, *, requires_file_memory)",
     "automation_threads": "(runtime_paths)",
-    "build_model_provider": "(config, runtime_paths, model_name, *, execution_identity)",
+    "build_model_provider": "(config, runtime_paths, model_name, *, execution_identity, purpose)",
     "build_oauth_connect_instruction": "(provider, connect_url)",
     "complete_prompt": "(provider, prompt, *, instructions, schema, overrides, run_id)",
     "config_plugins": "(config, runtime_paths)",
@@ -462,7 +462,8 @@ _SIGNATURES = {
     "register_google_workspace_tools": "(workspace)",
     "register_tool_with_metadata": (
         "(*, name, display_name, description, category, status, setup_type, default_execution_target, "
-        "requires_primary_runtime, consumes_workspace_paths, file_access, executes_code, requires_room_context, "
+        "requires_primary_runtime, consumes_workspace_paths, file_access, executes_code, ai_service_tool, "
+        "requires_room_context, "
         "requires_conversation, icon, icon_color, config_fields, agent_override_fields, authored_override_validator, "
         "dependencies, auth_provider, oauth_fallback_fields, docs_url, helper_text, function_names, workspace_writers, "
         "approval_aliases, action_scoped_grants, retired_functions, worker_inert_agent_functions, "
@@ -809,7 +810,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 48), "7529f45e2bffde29fe50a64cb8f7a9fda9168be47209b153157e2ae9a7e422a8")
+_PINNED_VERSION = ((1, 49), "f5649d77ebed3a0cdb0bb7581fb06ba859042248e5e781d2df525e44613c1611")
 
 
 def _is_enum(obj: object) -> bool:

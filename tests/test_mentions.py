@@ -201,6 +201,13 @@ class TestMentionParsing:
             assert body[:limit] == filler + mention[:kept_length]
             assert resolve_mentioned_user_ids_from_text(body, config, runtime_paths) == expected_user_ids
 
+    def test_resolving_mentions_in_inline_code_keeps_only_whole_single_backtick_mentions(self) -> None:
+        """Inbound resolution uses the same inline code rules as outbound formatting."""
+        config = _make_config(_default_runtime_paths())
+        text = "`skip @bob:example.org and @email` but ask `@calculator` and `@alice:example.org`"
+        user_ids = resolve_mentioned_user_ids_from_text(text, config, _runtime_paths_for(config))
+        assert user_ids == ["@actual_calculator:localhost", "@alice:example.org"]
+
     def test_parse_multiple_mentions(self) -> None:
         """Test parsing multiple agent mentions."""
         config = _make_config(_default_runtime_paths())
@@ -615,6 +622,83 @@ class TestMentionParsing:
         ]
         assert "https://matrix.to/#/@alice:example.org" not in content["formatted_body"]
         assert content["formatted_body"].count("https://matrix.to/#/@actual_code:localhost") == 1
+
+    def test_format_message_keeps_matrix_ids_in_inline_code_literal(self) -> None:
+        """Matrix IDs and agent aliases inside a longer inline code span stay literal and do not mention."""
+        config = _make_config(_default_runtime_paths())
+        text = 'Set `users: {"@alice:example.org": 100}` and ``ask `@calculator` `` then ping @bob:example.org.'
+
+        content = _format_message_with_mentions(config, text)
+
+        assert content["body"] == text
+        assert content["m.mentions"]["user_ids"] == ["@bob:example.org"]
+        assert "https://matrix.to/#/@alice:example.org" not in content["formatted_body"]
+        assert "actual_calculator" not in content["formatted_body"]
+        assert '<code>users: {"@alice:example.org": 100}</code>' in content["formatted_body"].replace("&quot;", '"')
+
+    def test_room_scoping_and_inline_code_mention_rules_apply_together(self) -> None:
+        """Only an allowed alias outside protected code expands, including a whole single-backtick mention."""
+        config = _make_config(_default_runtime_paths())
+        literal = "skip @actual_calculator:localhost and @calculator"
+        text = f"`{literal}`; leave `@code` and @code alone; ask `@calculator`."
+        content = _format_message_with_mentions(config, text, allowed_entity_names={"calculator"})
+
+        assert content["body"] == text.replace("ask `@calculator`", "ask @actual_calculator:localhost")
+        assert content["m.mentions"] == {"user_ids": ["@actual_calculator:localhost"]}
+        assert f"<code>{literal}</code>" in content["formatted_body"]
+        assert "<code>@code</code>" in content["formatted_body"]
+        assert "@actual_code:localhost" not in content["formatted_body"]
+
+    @pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+    def test_inline_code_spans_cross_single_but_not_blank_lines(self, newline: str) -> None:
+        """A blank line ends the paragraph and a single line ending does not."""
+        config = _make_config(_default_runtime_paths())
+        for separator in (newline * 2, newline + " \t" + newline):
+            content = _format_message_with_mentions(config, f"Use `{separator}ping @alice:example.org and `x`")
+            assert content["m.mentions"]["user_ids"] == ["@alice:example.org"]
+        content = _format_message_with_mentions(config, f"Use `ping{newline}@alice:example.org`")
+        assert "m.mentions" not in content
+        assert "<code>ping @alice:example.org</code>" in content["formatted_body"]
+
+    @pytest.mark.parametrize(
+        ("text", "user_id", "code"),
+        [
+            ("Use ` then ask @alice:example.org", "@alice:example.org", ()),
+            ("Literal \\`, ask @alice:example.org and `x`", "@alice:example.org", ("x",)),
+            ("\\`@alice:example.org`", "@alice:example.org", ()),
+            ("`foo`@alice:example.org`bar`", "@alice:example.org", ("foo", "bar")),
+            ("````@alice:example.org`\nstill prose", "@alice:example.org", ()),
+            ("`@calculator`", "@actual_calculator:localhost", ()),
+            ("``@alice:example.org``", None, ("@alice:example.org",)),
+            ("` @alice:example.org `", None, ("@alice:example.org",)),
+            ("`@alice:example.org.`", None, ("@alice:example.org.",)),
+            ("`path\\` @alice:example.org `x`", "@alice:example.org", ("path\\", "x")),
+        ],
+    )
+    def test_format_message_inline_code_mentions(self, text: str, user_id: str | None, code: tuple[str, ...]) -> None:
+        """Unwrap only actual single-backtick spans containing exactly one mention."""
+        content = _format_message_with_mentions(_make_config(_default_runtime_paths()), text)
+        html = content["formatted_body"]
+        assert content.get("m.mentions") == ({"user_ids": [user_id]} if user_id else None)
+        assert "<pre><code" not in html
+        assert "](https://matrix.to/#/" not in html
+        assert all(f"<code>{fragment}</code>" in html for fragment in code)
+        if user_id:
+            assert f'<a href="https://matrix.to/#/{user_id}">' in html
+        else:
+            assert content["body"] == text
+            assert "https://matrix.to/#/" not in html
+
+    @pytest.mark.parametrize("suffix", [None, " ", " `"], ids=["unmatched-runs", "no-backticks", "with-backtick"])
+    def test_inline_code_scan_stays_within_a_cpu_budget(self, suffix: str | None) -> None:
+        """Many unmatched backtick runs or backslashes cost a linear scan."""
+        prefix = (
+            " ".join("`" * length for length in range(1, 2_000)) + " " if suffix is None else "\\" * 65_000 + suffix
+        )
+        text = prefix + "@alice:example.org"
+        with cpu_budget(0.5):
+            tokens = mentions_module._scan_mention_tokens(text)
+        assert [token.explicit_user_id for token in tokens] == ["@alice:example.org"]
 
     def test_format_message_rejects_invalid_backtick_fence_opener(self) -> None:
         """Backticks in a backtick fence info string should leave later prose outside code."""
