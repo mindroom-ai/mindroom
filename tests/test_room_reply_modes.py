@@ -1794,7 +1794,7 @@ async def test_a_waiting_message_records_whether_it_mentions_anyone_and_an_edit_
 async def test_editing_a_waiting_message_handed_to_a_later_turn_asks_the_running_response_nothing(
     tmp_path: Path,
 ) -> None:
-    """A waiting message whose notice a split-off turn already released stays released when its sender edits it.
+    """A waiting message whose notice a split-off turn disarmed stays disarmed when its sender edits it.
 
     Another requester's turn that the queue split off now holds the conversation, and this message waits for that turn
     to end; asking it to wrap up would hand its unfinished work to the next requester's turn.
@@ -1813,7 +1813,7 @@ async def test_editing_a_waiting_message_handed_to_a_later_turn_asks_the_running
             if pending.event.event_id == "$follow-up"
         ]
         assert pending.notice is not None
-        pending.notice.release()
+        pending.notice.disarm()
         assert not running.has_pending_human_messages()
 
         edit = {
@@ -1825,8 +1825,42 @@ async def test_editing_a_waiting_message_handed_to_a_later_turn_asks_the_running
 
 
 @pytest.mark.asyncio
+async def test_waiting_badges_follow_admission_order_across_hold_back_and_edits(tmp_path: Path) -> None:
+    """Gate FIFO does not put held or newly edited follow-ups ahead of earlier lock waiters."""
+    research = AgentConfig(display_name="Research", rooms=[ROOM_ID])
+    async with _general_answering_in_its_thread(tmp_path, research=research) as (bot, room, paths, running):
+        running.add_waiting_human_message("$first-lock-waiter")
+        await bot._turn_ingress.handle_text_event(room, _in_thread(paths, "$held", "look here", "general"))
+        await _queued(bot, "$held")
+        (held,) = bot._coalescing_gate.queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
+        assert held.notice is not None
+        held.notice.disarm()
+
+        await bot._turn_ingress.handle_text_event(room, _in_thread(paths, "$edited", "check this", "research"))
+        await _queued(bot, "$edited")
+        running.add_waiting_human_message("$later-lock-waiter")
+        edit = {
+            "m.new_content": {
+                "body": "check this",
+                "msgtype": "m.text",
+                "m.mentions": {"user_ids": [_mention_id(paths, "general")]},
+            },
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$edited"},
+        }
+        await bot._turn_ingress.handle_text_event(room, _text_message(paths, "$edit", "* check this", **edit))
+
+        target = MessageTarget.resolve(ROOM_ID, THREAD_ID, "$running")
+        snapshot = bot._response_runner.lifecycle_coordinator.pending_mid_turn_callback(target)
+        assert snapshot is not None
+        assert snapshot() == tuple(
+            {"event_id": event_id, "state": "queued"}
+            for event_id in ("$first-lock-waiter", "$held", "$later-lock-waiter", "$edited")
+        )
+
+
+@pytest.mark.asyncio
 async def test_a_routed_waiting_message_shows_live_under_its_visible_sources(tmp_path: Path) -> None:
-    """A steward's hidden route never becomes a badge target, even after its notice is released."""
+    """A steward's hidden route never becomes a badge target, even after its notice is disarmed."""
     research = AgentConfig(display_name="Research", rooms=[ROOM_ID])
     async with _general_answering_in_its_thread(tmp_path, research=research) as (bot, room, paths, running):
         room.add_member(OTHER_HUMAN, "Bob", None)
@@ -1862,33 +1896,34 @@ async def test_a_routed_waiting_message_shows_live_under_its_visible_sources(tmp
 
         (pending,) = bot._coalescing_gate.queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
         assert pending.notice is not None
-        pending.notice.release()
+        pending.notice.disarm()
         assert running.pending_message_snapshot() == ()
         assert snapshot() == visible
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("released_by_split", [True, False], ids=["released-by-a-split", "still-waiting"])
-async def test_editing_a_waiting_message_away_from_general_and_back_keeps_a_released_notice_released(
+@pytest.mark.parametrize("disarmed_by_split", [True, False], ids=["held-by-a-split", "still-signaling"])
+async def test_editing_a_waiting_message_away_from_general_and_back_does_not_rearm_a_held_notice(
     tmp_path: Path,
     *,
-    released_by_split: bool,
+    disarmed_by_split: bool,
 ) -> None:
-    """A message whose notice a split-off turn released stays released through an edit to research and back.
+    """A held notice stays disarmed through an edit to research and back.
 
     Otherwise the edit back would ask the next requester's running turn to wrap up. A message that still waits for
     general's running response, edited to research and back, waits for it again.
     """
     research = AgentConfig(display_name="Research", rooms=[ROOM_ID])
     async with _general_answering_in_its_thread(tmp_path, research=research) as (bot, room, paths, running):
-        running.bind_active_requester(OTHER_HUMAN)
+        running.bind_active_requester(SENDER)
         await bot._turn_ingress.handle_text_event(room, _in_thread(paths, "$follow-up", "look at this", "general"))
         await _queued(bot, "$follow-up")
         (pending,) = bot._coalescing_gate.queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
         notice = pending.notice
         assert notice is not None
-        if released_by_split:
-            notice.release()
+        if disarmed_by_split:
+            notice.disarm()
+        running.bind_active_requester(OTHER_HUMAN)
 
         target = MessageTarget.resolve(ROOM_ID, THREAD_ID, "$running")
         snapshot = bot._response_runner.lifecycle_coordinator.pending_mid_turn_callback(target)
@@ -1907,10 +1942,17 @@ async def test_editing_a_waiting_message_away_from_general_and_back_keeps_a_rele
             }
             await bot._turn_ingress.handle_text_event(room, _text_message(paths, edit_id, "* look at this", **edit))
             assert snapshot() == (queued if assignee == "general" else ())
-            if released_by_split:
+            if disarmed_by_split:
                 assert pending.notice is notice
                 assert not notice.active
-        assert running.has_pending_human_messages() is (not released_by_split)
+            elif assignee == "research":
+                assert pending.notice is None
+                assert not notice.active
+            else:
+                assert pending.notice is not None
+                assert pending.notice is not notice
+                assert pending.notice.active
+        assert running.has_pending_human_messages() is (not disarmed_by_split)
 
 
 @pytest.mark.asyncio
@@ -1993,7 +2035,7 @@ async def test_a_voice_message_waits_for_generals_running_response_once_transcri
 
         (pending,) = bot._coalescing_gate.queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
         assert pending.notice is not None
-        pending.notice.release()
+        pending.notice.disarm()
         running.bind_active_requester(ADMIN)
         assert running.pending_message_snapshot() == ()
         assert snapshot() == expected
