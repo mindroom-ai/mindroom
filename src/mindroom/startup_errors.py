@@ -9,3 +9,7 @@ class PermanentStartupError(ValueError):
 
 class EventJournalLostError(RuntimeError):
     """Raised after a runtime lost its event journal's lock session or a journal connection; a supervisor restarts it."""
+
+
+class MatrixSessionPoisonedError(RuntimeError):
+    """Raised after a bot's durable Matrix sync session became poisoned; a supervisor restarts the runtime."""

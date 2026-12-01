@@ -96,7 +96,7 @@ from mindroom.runtime_state import (
 )
 from mindroom.scheduling.runtime import ScheduledTaskRuntime
 from mindroom.skill_learning.runner import SkillReviewRunner
-from mindroom.startup_errors import EventJournalLostError, PermanentStartupError
+from mindroom.startup_errors import EventJournalLostError, MatrixSessionPoisonedError, PermanentStartupError
 from mindroom.startup_maintenance import StartupMaintenanceController
 from mindroom.token_counting.families import start_loading_o200k
 from mindroom.tool_system.plugin_imports import PluginValidationError
@@ -291,6 +291,7 @@ class _MultiAgentOrchestrator:
     # The config startup loaded, then each one a reload publishes; every bot reads it here.
     config: Config
     api_enabled: bool = True
+    on_session_poisoned: Callable[[str], None] | None = None
     fleet: EntityFleet = field(init=False)
     scheduled_tasks: ScheduledTaskRuntime = field(init=False)
     thread_snooze: ThreadSnoozeRuntimeCoordinator = field(init=False)
@@ -366,6 +367,7 @@ class _MultiAgentOrchestrator:
                 setup_rooms_after_retry=self._setup_rooms_after_retry,
                 reconcile_removed=self._reconcile_removed_entities,
                 end_replies=self._end_entity_replies,
+                on_session_poisoned=self._handle_session_poisoned,
             ),
         )
         self.scheduled_tasks = ScheduledTaskRuntime(
@@ -885,6 +887,13 @@ class _MultiAgentOrchestrator:
     def observe_room_activity(self, room_id: str) -> None:
         """Let thread exports know that a bot admitted a conversation event in one room."""
         self._thread_export_runner.mark_room_activity(room_id)
+
+    def _handle_session_poisoned(self, bot: AgentBot) -> None:
+        """Report poisoning only for a bot still owned by the live runtime."""
+        if not self.running or self.fleet.bots.get(bot.agent_name) is not bot:
+            return
+        if self.on_session_poisoned is not None:
+            self.on_session_poisoned(bot.agent_name)
 
     async def _entities_changing(self, entity_names: set[str]) -> None:
         """Withdraw capabilities bound to these entities before any of them stops."""
@@ -2114,7 +2123,7 @@ async def main(
         release_file_lock(runtime_lock)
 
 
-async def _run_runtime(  # noqa: PLR0915
+async def _run_runtime(  # noqa: C901, PLR0915
     log_level: str,
     runtime_paths: RuntimePaths,
     *,
@@ -2127,6 +2136,7 @@ async def _run_runtime(  # noqa: PLR0915
     auxiliary_tasks: list[asyncio.Task] = []
     shutdown_requested = asyncio.Event()
     journal_lost = asyncio.Event()
+    poisoned_session_agent: str | None = None
     api_server = _EmbeddedApiServerContext(host=api_host, port=api_port)
     orchestrator_task: asyncio.Task[None] | None = None
     shutdown_wait_task: asyncio.Task[bool] | None = None
@@ -2134,6 +2144,13 @@ async def _run_runtime(  # noqa: PLR0915
     stall_detector: EventLoopStallDetector | None = None
     # Holds the binding of the applied config as the one source dedicated workers launch from.
     worker_launch_binding = ExitStack()
+
+    def request_poisoned_session_shutdown(agent_name: str) -> None:
+        nonlocal poisoned_session_agent
+        if poisoned_session_agent is None and not shutdown_requested.is_set():
+            logger.error("matrix_session_poisoned", agent=agent_name)
+            poisoned_session_agent = agent_name
+            shutdown_requested.set()
 
     try:
         # Drop any stale worker manager before startup work builds the active runtime.
@@ -2168,7 +2185,12 @@ async def _run_runtime(  # noqa: PLR0915
             await migrate_team_memory(runtime_paths, startup_config)
 
         logger.info("Starting orchestrator...")
-        orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths, config=startup_config, api_enabled=api)
+        orchestrator = _MultiAgentOrchestrator(
+            runtime_paths=runtime_paths,
+            config=startup_config,
+            api_enabled=api,
+            on_session_poisoned=request_poisoned_session_shutdown,
+        )
         # Before the config watcher starts, so it covers every included file while startup waits.
         orchestrator.config_reload.record_load_sources(startup_config.source_files, loaded=True)
         config_reload = orchestrator.config_reload
@@ -2246,3 +2268,7 @@ async def _run_runtime(  # noqa: PLR0915
         # Exiting with a failure lets a supervisor that restarts only on failure bring the runtime back.
         msg = "MindRoom stopped because it lost its event journal's lock session or one of its database connections"
         raise EventJournalLostError(msg)
+    if poisoned_session_agent is not None:
+        # A failure exit lets a supervisor restart the runtime with a fresh Matrix session.
+        msg = f"MindRoom stopped because {poisoned_session_agent}'s Matrix durable sync session was poisoned"
+        raise MatrixSessionPoisonedError(msg)

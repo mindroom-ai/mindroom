@@ -100,7 +100,7 @@ from mindroom.runtime_state import (
     set_api_server_address,
     set_runtime_ready,
 )
-from mindroom.startup_errors import EventJournalLostError, PermanentStartupError
+from mindroom.startup_errors import EventJournalLostError, MatrixSessionPoisonedError, PermanentStartupError
 from mindroom.tailnet_ssh.links import GatewayStatus
 from mindroom.tool_jobs.runtime import ToolJobRuntime, get_background_runtime
 from mindroom.tool_system import plugins as plugins_module
@@ -359,7 +359,8 @@ async def test_entity_removal_recovers_original_final_before_bot_cleanup(tmp_pat
 
     sync_running = asyncio.Event()
 
-    async def receive(_bot: object) -> None:
+    async def receive(_bot: object, *, on_session_poisoned: object = None) -> None:
+        del on_session_poisoned
         sync_running.set()
         try:
             await asyncio.Event().wait()
@@ -483,6 +484,29 @@ async def test_a_runtime_that_loses_its_journal_stops() -> None:
     assert shutdown_requested.is_set()
     assert journal_lost.is_set()
     assert orchestrator.event_journal_still_usable.await_count == 2
+
+
+def test_orchestrator_ignores_poison_from_a_stale_bot_or_after_stopping(tmp_path: Path) -> None:
+    """Only the current bot of a running orchestrator can request poison shutdown."""
+    notified = MagicMock()
+    orchestrator = _MultiAgentOrchestrator(
+        runtime_paths=orchestrator_runtime_paths(tmp_path),
+        config=Config(),
+        on_session_poisoned=notified,
+    )
+    current = MagicMock(spec=AgentBot, agent_name="code")
+    stale = MagicMock(spec=AgentBot, agent_name="code")
+    install_bots(orchestrator, {"code": current})
+
+    orchestrator.running = True
+    orchestrator._handle_session_poisoned(stale)
+    orchestrator.running = False
+    orchestrator._handle_session_poisoned(current)
+    notified.assert_not_called()
+
+    orchestrator.running = True
+    orchestrator._handle_session_poisoned(current)
+    notified.assert_called_once_with("code")
 
 
 @pytest.mark.asyncio
@@ -752,6 +776,51 @@ class TestAgentBot(AgentBotTestBase):
             )
 
         mock_orchestrator.stop.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("shutdown_first", [False, True], ids=["poison-first", "shutdown-first"])
+    async def test_orchestrator_main_stops_after_a_poisoned_session(self, tmp_path: Path, shutdown_first: bool) -> None:
+        """The first poison causes a failure after cleanup, unless shutdown was already requested."""
+
+        def start_auxiliary_tasks(
+            _orchestrator: _MultiAgentOrchestrator,
+            _runtime_paths: RuntimePaths,
+            shutdown_requested: asyncio.Event,
+            _journal_lost: asyncio.Event,
+        ) -> list[asyncio.Task]:
+            if shutdown_first:
+                shutdown_requested.set()
+            return []
+
+        async def start(orchestrator: _MultiAgentOrchestrator) -> None:
+            report_poison = orchestrator.on_session_poisoned
+            assert report_poison is not None
+            report_poison("code")
+            report_poison("other")
+            await asyncio.Event().wait()
+
+        expected_exit = (
+            nullcontext()
+            if shutdown_first
+            else pytest.raises(
+                MatrixSessionPoisonedError,
+                match="MindRoom stopped because code's Matrix durable sync session was poisoned",
+            )
+        )
+        with (
+            patch("mindroom.orchestrator.setup_logging"),
+            _startup_config_loaded(),
+            patch.object(_MultiAgentOrchestrator, "start", new=start),
+            patch.object(_MultiAgentOrchestrator, "stop", new_callable=AsyncMock) as stop,
+            patch("mindroom.orchestrator._start_auxiliary_tasks", new=start_auxiliary_tasks),
+            expected_exit,
+        ):
+            await asyncio.wait_for(
+                main(log_level="INFO", runtime_paths=self._runtime_paths(tmp_path), api=False),
+                timeout=10,
+            )
+
+        stop.assert_awaited_once_with()
 
     @pytest.mark.asyncio
     async def test_orchestrator_main_reraises_permanent_startup_error(self, tmp_path: Path) -> None:
@@ -3425,7 +3494,8 @@ class TestMultiAgentOrchestrator:
             startup_recovered.set()
             return _ApprovalStartupSweep(discarded=2, failed=0)
 
-        async def _sync_forever_with_restart(started_bot: object) -> None:
+        async def _sync_forever_with_restart(started_bot: object, *, on_session_poisoned: object = None) -> None:
+            del on_session_poisoned
             await cast("Any", started_bot)._on_sync_response(MagicMock(spec=nio.SyncResponse))
 
         with (
