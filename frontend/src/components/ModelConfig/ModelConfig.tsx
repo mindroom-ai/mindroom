@@ -195,6 +195,18 @@ function getModelBaseUrl(modelConfig: {
   return trimmed || null;
 }
 
+function modelBaseUrlChanged(
+  before: ModelConfigType,
+  after: ModelConfigType,
+): boolean {
+  // The SDK can take its endpoint from client_params instead of the row's Base URL.
+  const path: ConfigPath = ["extra_kwargs", "client_params", "base_url"];
+  return (
+    getModelBaseUrl(before) !== getModelBaseUrl(after) ||
+    (getPathValue(before, path) ?? null) !== (getPathValue(after, path) ?? null)
+  );
+}
+
 /** The paths of the leaf values that differ between two `extra_kwargs` maps. */
 function changedPaths(
   previous: Record<string, unknown>,
@@ -991,9 +1003,7 @@ export function ModelConfig() {
     } else {
       delete nextModelConfig.extra_kwargs;
     }
-    if (
-      getModelBaseUrl(nextModelConfig) !== getModelBaseUrl(originalModelConfig)
-    ) {
+    if (modelBaseUrlChanged(originalModelConfig, nextModelConfig)) {
       delete nextModelConfig.tags;
     }
     if (normalizedContextWindow != null) {
@@ -1992,7 +2002,7 @@ export function ModelConfig() {
                   if (
                     model.tags &&
                     ((updated.host ?? null) !== (model.host ?? null) ||
-                      getModelBaseUrl(updated) !== getModelBaseUrl(model))
+                      modelBaseUrlChanged(model, updated))
                   ) {
                     delete updated.tags;
                     updateConfigValue(["models", editingRowId], updated);

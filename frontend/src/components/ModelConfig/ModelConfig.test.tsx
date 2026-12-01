@@ -1481,6 +1481,72 @@ describe("ModelConfig", () => {
       );
     });
 
+    it.each([
+      ["changes", { base_url: "https://gateway.example/v1" }, false],
+      ["clears", {}, false],
+      ["keeps", { base_url: "http://trusted:9292/v1", timeout: 20 }, true],
+    ] as const)(
+      "%s the client_params Base URL before Save All Changes",
+      async (_action, clientParams, preservesTags) => {
+        const model = mockStore.config.models.openai_local;
+        addModels({
+          openai_local: {
+            ...model,
+            extra_kwargs: {
+              ...model.extra_kwargs,
+              client_params: { base_url: "http://trusted:9292/v1" },
+            },
+            tags: ["local"],
+          },
+        });
+        vi.mocked(useConfigSchema).mockReturnValue({
+          schema: configSchema as JsonSchema,
+          error: null,
+          retry: vi.fn(),
+        });
+        render(<ModelConfig />);
+        editRow("openai_local");
+        fireEvent.click(
+          screen.getByRole("button", {
+            name: /More settings for openai_local/,
+          }),
+        );
+        fireEvent.click(
+          screen.getByRole("button", { name: "Show extra kwargs" }),
+        );
+        const editor = screen.getByLabelText("Extra kwargs YAML");
+        const extraKwargs = {
+          ...model.extra_kwargs,
+          client_params: clientParams,
+        };
+        fireEvent.change(editor, {
+          target: { value: JSON.stringify(extraKwargs) },
+        });
+        fireEvent.blur(editor);
+        fireEvent.click(
+          screen.getByRole("button", { name: "Save All Changes" }),
+        );
+
+        await waitFor(() =>
+          expect(mockStore.saveConfig).toHaveBeenCalledOnce(),
+        );
+        expect(mockStore.updateConfigValue).toHaveBeenCalledBefore(
+          mockStore.saveConfig,
+        );
+        if (preservesTags) {
+          expect(mockStore.updateConfigValue).toHaveBeenLastCalledWith(
+            ["models", "openai_local", "extra_kwargs"],
+            extraKwargs,
+          );
+        } else {
+          expect(mockStore.updateConfigValue).toHaveBeenLastCalledWith(
+            ["models", "openai_local"],
+            { ...model, extra_kwargs: extraKwargs },
+          );
+        }
+      },
+    );
+
     it("clears Ollama trust tags when saving a changed Host in More settings", async () => {
       const model = {
         ...mockStore.config.models.default,

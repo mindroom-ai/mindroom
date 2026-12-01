@@ -865,8 +865,9 @@ function UnionEditor({
     const selected = index >= 0 ? node.variants[index] : null;
     // Discriminated variants are objects; keep fields both variants define
     // the same way, such as timeout_seconds, but not a free-form model ID that
-    // would become a configured model name.
+    // would become a configured model name or trust tags for the old destination.
     const switchVariant = (next: number) => {
+      if (next === index) return;
       const source = index >= 0 ? variantNodes[index] : null;
       const target = variantNodes[next];
       const sameField = (key: string) => {
@@ -884,7 +885,9 @@ function UnionEditor({
       };
       const shared = Object.entries(
         isPlainObject(effective) ? effective : {},
-      ).filter(([key]) => key !== discriminator && sameField(key));
+      ).filter(
+        ([key]) => key !== discriminator && key !== "tags" && sameField(key),
+      );
       onChange({
         ...(initialValue(target, root, references) as Record<string, unknown>),
         ...Object.fromEntries(shared),

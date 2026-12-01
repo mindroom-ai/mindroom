@@ -330,6 +330,36 @@ describe("forms rendered from the real configuration schema", () => {
     expect(screen.getByText("Field required")).toBeInTheDocument();
   });
 
+  it("preserves judgment tags on field edits but not on a provider switch", () => {
+    useConfigStore.setState((state) => ({
+      config: setPathValue(state.config, ["judgments", "default"], {
+        provider: "typesafe",
+        tags: ["trusted"],
+        timeout_seconds: 3,
+      }),
+    }));
+    render(<Settings />);
+    fireEvent.click(screen.getByRole("button", { name: "Judgments" }));
+    const saved = () => useConfigStore.getState().config?.judgments?.default;
+    const timeout = screen.getByDisplayValue("3");
+    fireEvent.change(timeout, { target: { value: "4" } });
+    expect(saved()).toEqual({
+      provider: "typesafe",
+      timeout_seconds: 4,
+      tags: ["trusted"],
+    });
+
+    const type = screen.getByRole("combobox", { name: "default type" });
+    const option = within(type).getByRole<HTMLOptionElement>("option", {
+      name: "OpenAI decisions",
+    });
+    fireEvent.change(type, { target: { value: option.value } });
+    expect(saved()).toEqual({
+      provider: "openai_decisions",
+      timeout_seconds: 4,
+    });
+  });
+
   it("shows a plugin automation entry with its name and keeps it through an edit", () => {
     const changes: unknown[] = [];
     const entry = {
