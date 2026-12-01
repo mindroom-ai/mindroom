@@ -934,14 +934,15 @@ def _totals(entries: Iterable[dict[str, Any]]) -> UsageTotals:
         "output_tokens": 0,
         "tool_calls": 0,
         "cost_usd": 0.0,
-        "cost_unknown": False,
     }
+    cost_unknown = False
     for entry in entries:
         for name in ("input_tokens", "output_tokens", "tool_calls"):
             totals[name] += entry.get(name) or 0
         if (cost := entry.get("cost_usd")) is not None:
             totals["cost_usd"] += cost
-        totals["cost_unknown"] |= cost is None or entry.get("cost_unknown") is True
+        cost_unknown |= cost is None or entry.get("cost_unknown") is True
+    totals["cost_unknown"] = cost_unknown
     return totals
 
 

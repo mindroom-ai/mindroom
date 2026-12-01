@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from mindroom.agent_modes import AgentMode
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.delegation.cost import SubagentCost
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.runs import RunRecord, RunRequirement
     from mindroom.llm.usage import RunMetrics
@@ -505,7 +506,7 @@ class _DelegationJobBuilder(Protocol):
         refresh_scheduler: KnowledgeRefreshScheduler | None,
         prompt: str | None = None,
         paused: tuple[RunRecord, Sequence[Sequence[str]]] | None = None,
-        receipts: Mapping[str, float] | None = None,
+        carried_cost: SubagentCost | None = None,
     ) -> JobSpec | str:
         """Return the job or explain why the prepared call cannot run."""
         ...
