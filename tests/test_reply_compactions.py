@@ -22,6 +22,7 @@ from mindroom.history.types import (
     CompactionLifecycleStart,
     CompactionMode,
     CompactionOutcome,
+    PendingIdleCompaction,
 )
 from mindroom.matrix.large_messages import prepare_large_message
 from tests.history_helpers import RecordingCompactionLifecycle
@@ -329,6 +330,25 @@ def test_after_tool_and_phase_read_once_at_start() -> None:
     content = recorder.content()
     assert content is not None
     assert (content[0]["after_tool"], content[0]["phase"]) == (2, "pre_turn")
+
+
+def test_idle_entries_are_idempotent_but_cannot_be_added_after_progress() -> None:
+    """A started reply accepts a repeat of its idle entry, but no new one."""
+    recorder = ReplyCompactions()
+    reply = _Reply()
+    recorder.bind(reply)
+    pending = PendingIdleCompaction("idle-1", 123, 456, "m" * 400, 800, 80, 2, 2)
+    assert recorder.record_idle(pending)
+    assert recorder.version == 1
+    reply.progressed = True
+    assert recorder.record_idle(pending)
+    assert not recorder.record_idle(replace(pending, id="idle-2"))
+    assert recorder.version == 1
+    content = recorder.content()
+    assert content is not None
+    [entry] = content
+    assert entry["summary_model"] == "m" * 120 + "…"
+    assert "history_budget_tokens" not in entry
 
 
 def test_unbound_recorder_anchors_at_zero() -> None:

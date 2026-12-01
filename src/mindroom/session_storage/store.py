@@ -1297,13 +1297,13 @@ def _replay_summary(
 ) -> ScopeSummary | None:
     """Return the text of the owner scope's latest summary row, which the session replays; a barrier has none."""
     latest = connection.execute(
-        f"SELECT summary, created_at FROM {summaries} WHERE session_id = ? AND scope_key = ? "  # noqa: S608
+        f"SELECT summary, created_at, id FROM {summaries} WHERE session_id = ? AND scope_key = ? "  # noqa: S608
         "ORDER BY id DESC LIMIT 1",
         (session_id, owner_scope),
     ).fetchone()
     if latest is None or latest[0] is None:
         return None
-    return ScopeSummary(text=latest[0], updated_at=datetime.fromtimestamp(latest[1], UTC))
+    return ScopeSummary(text=latest[0], updated_at=datetime.fromtimestamp(latest[1], UTC), row_id=latest[2])
 
 
 def source_event_ids(metadata: object) -> set[str]:

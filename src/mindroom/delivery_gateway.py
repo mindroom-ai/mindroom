@@ -152,6 +152,7 @@ if TYPE_CHECKING:
         CompactionLifecycleProgress,
         CompactionLifecycleStart,
         CompactionOutcome,
+        PendingIdleCompaction,
     )
     from mindroom.hooks import MessageEnvelope
     from mindroom.response_lifecycle import ResponseHookService
@@ -526,6 +527,10 @@ class MatrixCompactionLifecycle:
     delivery_gateway: DeliveryGateway
     target: MessageTarget
     reply_to_event_id: str | None
+
+    def record_idle(self, pending: PendingIdleCompaction) -> bool:  # noqa: ARG002
+        """Leave idle compactions for a reply rather than sending a separate notice."""
+        return False
 
     async def start(self, event: CompactionLifecycleStart) -> str | None:
         """Send the initial visible lifecycle notice."""

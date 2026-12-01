@@ -100,7 +100,7 @@ if TYPE_CHECKING:
     from mindroom.history.request_messages import TurnMessages
     from mindroom.history.session_runs import DueConversation
     from mindroom.history.summary_call import SummaryUsageRecorder
-    from mindroom.history.types import ScopeSummary
+    from mindroom.history.types import PendingIdleCompaction, ScopeSummary
     from mindroom.llm.provider import ModelProvider
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.store import ConversationStore
@@ -249,6 +249,9 @@ class RecordingCompactionLifecycle:
 
     events: list[object] = field(default_factory=list)
     start_event_id: str | None = "$compaction"
+
+    def record_idle(self, pending: PendingIdleCompaction) -> bool:  # noqa: ARG002
+        return False
 
     async def start(self, event: CompactionLifecycleStart) -> str | None:
         self.events.append(event)

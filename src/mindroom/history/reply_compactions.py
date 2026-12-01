@@ -20,6 +20,7 @@ if TYPE_CHECKING:
         CompactionLifecycleProgress,
         CompactionLifecycleStart,
         CompactionOutcome,
+        PendingIdleCompaction,
     )
 
 # Every later write of the reply repeats the entry, so a provider's long error or a long model alias must not crowd
@@ -67,6 +68,32 @@ class ReplyCompactions:
     def unbind(self) -> None:
         """Detach the delivery, which no longer shows the reply."""
         self._progress = None
+
+    def record_idle(self, pending: PendingIdleCompaction) -> bool:
+        """Place a completed idle compaction before any reply progress."""
+        if any(entry["id"] == pending.id for entry in self._entries):
+            return True
+        if self._progress is not None and self._progress.has_progress():
+            return False
+        entry: dict[str, object] = {
+            "id": pending.id,
+            "phase": "pre_turn",
+            "mode": "idle",
+            "after_tool": 0,
+            "status": "success",
+            "started_at": pending.started_at,
+            "duration_ms": pending.duration_ms,
+            "summary_model": _capped("summary_model", pending.summary_model),
+            "before_tokens": pending.before_tokens,
+            "after_tokens": pending.after_tokens,
+            "runs_before": pending.runs_before,
+            "compacted_run_count": pending.compacted_run_count,
+        }
+        if pending.history_budget_tokens is not None:
+            entry["history_budget_tokens"] = pending.history_budget_tokens
+        self._entries.append(entry)
+        self.version += 1
+        return True
 
     def start(self, event: CompactionLifecycleStart) -> str:
         """Record a running compaction where the reply stands, and return its id.
@@ -126,6 +153,10 @@ class ReplyCompactionLifecycle:
     def __init__(self, recorder: ReplyCompactions, notice: CompactionLifecycle) -> None:
         self._recorder = recorder
         self._notice = notice
+
+    def record_idle(self, pending: PendingIdleCompaction) -> bool:
+        """Report idle compaction on the reply only."""
+        return self._recorder.record_idle(pending)
 
     async def start(self, event: CompactionLifecycleStart) -> str | None:
         """Send a manual compaction's notice, or record an automatic one on the reply."""

@@ -30,7 +30,9 @@ from mindroom.config.models import (
 from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.event_journal import EventClass, EventKind, InboundEvent
 from mindroom.history.idle_compaction import idle_compaction_window, resolve_idle_prompt_cache_policy
+from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
 from mindroom.history.session_context import create_scope_session_storage
+from mindroom.history.storage import latest_summary_row_id, read_scope_state, remove_history_of_redacted_events
 from mindroom.history.summary_fork import clear_fork_frames, remember_fork_frame, warm_frame_key
 from mindroom.history.types import HistoryScope
 from mindroom.llm.errors import QUOTA_EXHAUSTED, AuthenticationFailed, ProviderError
@@ -56,12 +58,13 @@ from tests.conftest import (
     install_model_providers,
     make_conversation_reader_mock,
     make_relation_lookup,
+    prepare_history_for_run_for_test,
     seed_session,
     test_runtime_paths,
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, usage
 from tests.fakes.summary_model import summary_model, summary_steps, summary_turn
-from tests.history_helpers import stamp_request_identity
+from tests.history_helpers import RecordingCompactionLifecycle, seed_summary, stamp_request_identity
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -507,7 +510,85 @@ async def test_idle_completion_logs_usage_and_attempt_attribution(idle_compactio
     assert (event["idle_elapsed_s"], event["cache_age_s"]) == (204.0, 204.0)
     assert isinstance(event["duration_ms"], int)
     assert event["duration_ms"] >= 0
-    assert _stored(store).summary is not None
+    session = _stored(store)
+    assert session.summary is not None
+    pending = read_scope_state(session).pending_idle_compaction
+    assert pending is not None
+    assert pending.started_at == (_T0 + 204) * 1000
+    assert pending.duration_ms == event["duration_ms"]
+    assert pending.summary_row_id is not None
+    assert pending.summary_row_id == latest_summary_row_id(store, session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [None, "redacted", "replaced"])
+async def test_pending_idle_compaction_reaches_only_a_visible_reply_with_the_same_summary(
+    idle_compaction_env: _Environment,
+    change: str | None,
+) -> None:
+    """A fresh prep can pick up the stored compaction once, but not after its summary stops being current."""
+    case = idle_compaction_env
+    store = case.seed()
+    case.note()
+    case.now += 204
+    await case.due()
+    session = _stored(store)
+    pending = read_scope_state(session).pending_idle_compaction
+    assert session.summary is not None
+    assert pending is not None
+
+    prepare = partial(
+        prepare_history_for_run_for_test,
+        agent_name="agent",
+        full_prompt="What's next?",
+        session_id=_SESSION,
+        runtime_paths=case.paths,
+        config=case.config,
+        execution_identity=None,
+        model=case.model,
+        storage=store,
+    )
+    await prepare()  # Quiet turns have no lifecycle.
+    assert read_scope_state(_stored(store)).pending_idle_compaction == pending
+
+    if change == "redacted":
+
+        async def redactions(events: tuple[str, ...]) -> dict[str, str | None]:
+            return dict.fromkeys(event for event in events if event == "$event-warm")
+
+        assert await remove_history_of_redacted_events(store, session, redactions) == ["$event-warm"]
+        assert session.summary is None
+    elif change == "replaced":
+        # Even a new row with the same text is no longer the summary this idle attempt committed.
+        seed_summary(store, session, HistoryScope("agent", "agent"), session.summary.text)
+
+    recorder, notice = ReplyCompactions(), RecordingCompactionLifecycle()
+    await prepare(compaction_lifecycle=ReplyCompactionLifecycle(recorder, notice))
+    assert not notice.events
+    if change is None:
+        assert recorder.content() == [
+            {
+                "id": pending.id,
+                "phase": "pre_turn",
+                "mode": "idle",
+                "after_tool": 0,
+                "status": "success",
+                "started_at": pending.started_at,
+                "duration_ms": pending.duration_ms,
+                "summary_model": pending.summary_model,
+                "before_tokens": pending.before_tokens,
+                "after_tokens": pending.after_tokens,
+                "runs_before": 1,
+                "compacted_run_count": 1,
+                "history_budget_tokens": pending.history_budget_tokens,
+            },
+        ]
+    else:
+        assert recorder.content() is None
+    assert read_scope_state(_stored(store)).pending_idle_compaction is None
+    next_reply = ReplyCompactions()
+    await prepare(compaction_lifecycle=ReplyCompactionLifecycle(next_reply, notice))
+    assert next_reply.content() is None
 
 
 @pytest.mark.asyncio

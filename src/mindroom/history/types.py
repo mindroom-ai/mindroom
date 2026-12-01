@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, cast
 
 from mindroom.constants import MINDROOM_HISTORY_METADATA_KEY
@@ -21,6 +21,7 @@ COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS = 1_000
 # Fields of the owner's history state, left out of the stored value at their defaults.
 _FORCE_COMPACTION = "force_compact_before_next_run"
 _PRUNED_OUTPUTS = "pruned_tool_outputs"
+_PENDING_IDLE_COMPACTION = "pending_idle_compaction"
 
 _ScopeKind = Literal["agent", "team"]
 _HistoryMode = Literal["all", "runs", "messages"]
@@ -143,11 +144,53 @@ class ScopeSummary:
 
     text: str
     updated_at: datetime
+    row_id: int | None = None
 
 
 def replayed_summary_text(text: str | None) -> str | None:
     """Return a stored summary as replay reads it: stripped, or None when it is missing or blank."""
     return (text or "").strip() or None
+
+
+@dataclass(frozen=True)
+class PendingIdleCompaction:
+    """Completed idle compaction waiting to be shown on a reply."""
+
+    id: str
+    started_at: int
+    duration_ms: int
+    summary_model: str
+    before_tokens: int
+    after_tokens: int
+    runs_before: int
+    compacted_run_count: int
+    history_budget_tokens: int | None = None
+    summary_row_id: int | None = None
+
+    @classmethod
+    def from_metadata(cls, raw: object) -> PendingIdleCompaction | None:
+        """Read a pending entry, ignoring malformed or incomplete metadata."""
+        match raw:
+            case {
+                "id": str(entry_id),
+                "started_at": int(started_at),
+                "duration_ms": int(duration_ms),
+                "summary_model": str(model),
+                "before_tokens": int(before),
+                "after_tokens": int(after),
+                "runs_before": int(runs),
+                "compacted_run_count": int(compacted),
+            }:
+                counts = (started_at, duration_ms, before, after, runs, compacted)
+                if not entry_id or not model or any(type(n) is not int or n < 0 for n in counts):
+                    return None
+                budget, row_id = raw.get("history_budget_tokens"), raw.get("summary_row_id")
+                if budget is not None and (type(budget) is not int or budget < 0):
+                    return None
+                if row_id is not None and (type(row_id) is not int or row_id <= 0):
+                    return None
+                return cls(entry_id, started_at, duration_ms, model, before, after, runs, compacted, budget, row_id)
+        return None
 
 
 @dataclass(frozen=True)
@@ -160,6 +203,7 @@ class HistoryScopeState:
 
     force_compact_before_next_run: bool = False
     pruned_tool_outputs: tuple[tuple[str, int], ...] = ()
+    pending_idle_compaction: PendingIdleCompaction | None = None
 
     def pruned_tool_output_map(self) -> dict[str, int]:
         """Return the replay-only tool result marks and the renderer version each chose."""
@@ -187,6 +231,7 @@ def history_scope_state_from_metadata(metadata: dict[str, Any] | None) -> Histor
     return HistoryScopeState(
         force_compact_before_next_run=state.get(_FORCE_COMPACTION) is True,
         pruned_tool_outputs=pruned,
+        pending_idle_compaction=PendingIdleCompaction.from_metadata(state.get(_PENDING_IDLE_COMPACTION)),
     )
 
 
@@ -220,8 +265,20 @@ def with_pruned_tool_outputs(metadata: dict[str, Any] | None, pruned: Mapping[st
     return _with_history_state(metadata, _PRUNED_OUTPUTS, dict(pruned))
 
 
+def with_pending_idle_compaction(
+    metadata: dict[str, Any] | None,
+    pending: PendingIdleCompaction | None,
+) -> dict[str, Any]:
+    """Copy the session metadata with the pending entry set or removed."""
+    return _with_history_state(metadata, _PENDING_IDLE_COMPACTION, None if pending is None else asdict(pending))
+
+
 def _with_history_state(metadata: dict[str, Any] | None, key: str, value: object) -> dict[str, Any]:
-    state = {name: stored for name, stored in {**_history_state(metadata), key: value}.items() if stored}
+    state = dict(_history_state(metadata))
+    if value:
+        state[key] = value
+    else:
+        state.pop(key, None)
     session_metadata = dict(metadata or {})
     if state:
         session_metadata[MINDROOM_HISTORY_METADATA_KEY] = state
@@ -378,7 +435,10 @@ class CompactionLifecycleFailure:
 
 
 class CompactionLifecycle(Protocol):
-    """Interface that reports a foreground compaction's lifecycle, as a notice or on the reply, in order."""
+    """Report compaction as a notice or on the reply."""
+
+    def record_idle(self, pending: PendingIdleCompaction) -> bool:
+        """Return whether the reply accepted this completed idle compaction."""
 
     async def start(self, event: CompactionLifecycleStart) -> str | None:
         """Report a compaction's start and return a handle its later events carry back, or ``None`` to get none."""

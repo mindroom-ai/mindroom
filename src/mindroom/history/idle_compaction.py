@@ -6,15 +6,16 @@ import asyncio
 import json
 import time
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.history.compaction import compact_scope_history, scope_usage_recorder
 from mindroom.history.replay import estimate_prompt_visible_history_tokens, estimate_summary_tokens, scope_visible_runs
 from mindroom.history.runtime import scope_fork_from_warm_frame, summary_cap_for_runs
-from mindroom.history.storage import read_scope_state
+from mindroom.history.storage import latest_summary_row_id, read_scope_state, set_pending_idle_compaction
 from mindroom.history.summarizer import Summarizer, SummaryModel
 from mindroom.history.tool_pruning import tier1_min_headroom
-from mindroom.history.types import owner_scope
+from mindroom.history.types import PendingIdleCompaction, owner_scope
 from mindroom.llm.prompt_cache import prompt_activity_window
 from mindroom.llm.provider import answering_identity
 from mindroom.llm.runs import RunStatus
@@ -23,6 +24,7 @@ from mindroom.model_usage import message_context_tokens
 from mindroom.native_compaction import native_checkpoint_id
 from mindroom.providers.identity import model_identity
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
+from mindroom.session_storage.lanes import run_session_storage_operation
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -38,6 +40,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelIdentity, ModelProvider
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import MessageMetrics, ProviderCall
+    from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
 
 
@@ -324,6 +327,26 @@ async def compact_idle_scope(
         guard_commit=guard_commit,
     )
     if outcome is not None:
+        duration_ms = max(0, int((time.monotonic() - started_mono) * 1000))
+        pending = PendingIdleCompaction(
+            id=uuid4().hex,
+            started_at=int(started_wall * 1000),
+            duration_ms=duration_ms,
+            summary_model=outcome.summary_model,
+            before_tokens=outcome.before_tokens,
+            after_tokens=outcome.after_tokens,
+            runs_before=outcome.runs_before,
+            compacted_run_count=outcome.compacted_run_count,
+            history_budget_tokens=outcome.history_budget_tokens,
+            summary_row_id=session.summary.row_id if session.summary is not None else None,
+        )
+
+        def persist(opened: ConversationStore) -> None:
+            # The append loaded its own row id. Do not adopt a different summary if the log changed since.
+            if pending.summary_row_id is not None and latest_summary_row_id(opened, session) == pending.summary_row_id:
+                set_pending_idle_compaction(opened, session=session, pending=pending)
+
+        await run_session_storage_operation(lambda: storage, persist)
         tok = last_usage.tokens if last_usage is not None else None
         logger.info(
             "Idle compaction completed",
@@ -338,6 +361,6 @@ async def compact_idle_scope(
             cache_read_tokens=tok.cache_read_tokens if tok is not None else None,
             idle_elapsed_s=idle_elapsed_s,
             cache_age_s=cache_age_s,
-            duration_ms=int((time.monotonic() - started_mono) * 1000),
+            duration_ms=duration_ms,
         )
     return outcome
