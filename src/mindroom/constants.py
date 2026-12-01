@@ -1230,6 +1230,7 @@ INLINE_MEDIA_CONTENT_KEY = "io.mindroom.inline_media"
 THREAD_SUMMARY_CONTENT_KEY = "io.mindroom.thread_summary"
 # Marks a notice that asks its reader to reply in its thread, so clients show it as a conversation, not a status.
 CONVERSATION_CONTENT_KEY = "io.mindroom.conversation"
+# The row names its call in its content, and so does the transcript message.
 CALL_CONTENT_KEY = "io.mindroom.call"
 ROOM_THREAD_MODE_EVENT_TYPE = "io.mindroom.thread_mode"
 # A finished call's duration and spoken turns by sender ID, on its transcript message.

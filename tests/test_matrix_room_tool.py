@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import tempfile
-from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -50,6 +49,7 @@ from tests.scheduling_helpers import persist_schedule_writer
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from contextlib import AbstractContextManager
 
 _NEXT_BATCH_PAGE_TOKEN = "next_batch"  # noqa: S105
 _THREAD_PAGE_TOKEN = "tok123"  # noqa: S105
@@ -1869,23 +1869,16 @@ def _pages(pages: dict[str, object]) -> AsyncMock:
         result = pages.get(room_id, ([], None))
         if isinstance(result, Exception):
             raise result
-        if paginate:
-            return result
         assert isinstance(result, tuple)
         roots, token = result
-        return roots, None, token is not None
+        return roots, token if paginate else None, token is not None
 
     return AsyncMock(side_effect=page)
 
 
-@contextmanager
-def _mock_room_pages(pages: AsyncMock) -> Iterator[None]:
-    """Script both paginated and one-shot room listings with the same wire results."""
-    with (
-        patch(_MOCK_TARGET, new=pages),
-        patch("mindroom.matrix.room_thread_reads._get_room_threads_listing", new=pages),
-    ):
-        yield
+def _mock_room_pages(pages: AsyncMock) -> AbstractContextManager[AsyncMock]:
+    """Script paginated and one-shot room listings at their shared reader."""
+    return patch("mindroom.matrix.room_thread_reads._get_room_threads_listing", new=pages)
 
 
 def _read_rooms(mock: AsyncMock) -> set[str]:
@@ -1914,7 +1907,6 @@ async def test_workflow_thread_listing_reuses_state_and_masks_cross_room_standal
     ctx = _all_rooms_context()
     client = ctx.client
     client.access_token = "test-token"  # noqa: S105
-    client.olm = MagicMock()
     client.room_get_state.side_effect = lambda room_id: nio.RoomGetStateResponse(
         room_id=room_id,
         events=[{"type": ROOM_THREAD_MODE_EVENT_TYPE, "state_key": "", "content": {"mode": mode}}],
@@ -1922,18 +1914,12 @@ async def test_workflow_thread_listing_reuses_state_and_masks_cross_room_standal
     native = {**_thread_event("$native", reply_count=1).source, "room_id": ctx.room_id, "content": {}}
     native["unsigned"]["m.relations"]["m.thread"]["latest_event"] = {"origin_server_ts": 1200}
     here = _thread_event("$alert", body="An unresolved alert", ts=2000).source
-    there = {
-        **_thread_event("$encrypted", ts=3000).source,
-        "type": "m.room.encrypted",
-        "content": {
-            "algorithm": "m.megolm.v1.aes-sha2",
-            "sender_key": "test-key",
-            "device_id": "TEST",
-            "session_id": "test-session",
-            "ciphertext": "test-ciphertext",
-        },
-    }
-    client.decrypt_event = MagicMock(return_value=_thread_event("$encrypted", body="PRIVATE", ts=3000))
+    there = _encrypted_wire_event("$encrypted", sender="@alice:localhost", ts=3000)
+    _install_fake_megolm_decrypt(
+        client,
+        {"$encrypted": {"msgtype": "m.text", "body": "PRIVATE"}},
+        expected_room_ids={"!shared:localhost"},
+    )
 
     async def send(response_class: type, _method: str, path: str, response_data: tuple[str]) -> object:
         (room_id,) = response_data

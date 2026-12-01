@@ -353,6 +353,12 @@ def _decrypt_wire_event_source(
     return decrypted.source if decrypted is not None and isinstance(decrypted.source, dict) else None
 
 
+def has_redaction_marker(source: Mapping[str, Any]) -> bool:
+    """Recognize a Matrix redaction marker on a wire event or in its unsigned metadata."""
+    unsigned = source.get("unsigned")
+    return "redacted_because" in source or (isinstance(unsigned, dict) and "redacted_because" in unsigned)
+
+
 def decrypt_bundled_replacement(
     client: nio.AsyncClient,
     raw_source: Mapping[str, Any],
@@ -363,12 +369,10 @@ def decrypt_bundled_replacement(
 ) -> tuple[dict[str, Any] | None, bool]:
     """Return ``(edit_source, unreadable)`` for the newest same-sender bundled ``m.replace`` edit."""
     for candidate in bundled_replacement_candidates(raw_source):
-        unsigned = candidate.get("unsigned")
         if (
             candidate.get("sender") != sender
             or (room_id is not None and candidate.get("room_id", room_id) != room_id)
-            or "redacted_because" in candidate
-            or (isinstance(unsigned, dict) and "redacted_because" in unsigned)
+            or has_redaction_marker(candidate)
         ):
             continue
         resolved = _decrypt_wire_event_source(client, candidate, room_id)
@@ -703,6 +707,7 @@ __all__ = [
     "decrypt_bundled_replacement",
     "decrypt_event_with_edit",
     "extract_visible_edit_body",
+    "has_redaction_marker",
     "is_visible_room_message",
     "message_preview",
     "replace_visible_message",

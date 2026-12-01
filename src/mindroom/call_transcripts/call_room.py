@@ -29,7 +29,6 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-# The row names its call in its content, and so does the transcript message.
 _CALL_NOTES_CONTENT_KEY = "io.mindroom.call_notes"
 _ROW_BODY = "Call started"
 # What reading or sending through the client can raise: a network failure, a stopped client, an unreadable answer.

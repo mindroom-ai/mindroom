@@ -287,7 +287,6 @@ async def _top_up_standalone(
             if (
                 isinstance(event, nio.Event)
                 and event.event_id not in candidates.consumed
-                and event.event_id not in candidates.native
                 and event.event_id not in candidates.fetched_events
                 and is_standalone_thread_root(client, room_id, event)
             ):
@@ -339,8 +338,6 @@ async def _read_buffered_page(
     has_more = bool(candidates.standalone) or not threads_done or not messages.done
     if not paginate or not has_more:
         return roots, None, has_more
-    if not candidates.standalone and threads_limit is None and messages.done and threads_token is not None:
-        return roots, threads_token, True
     cursor = replace(
         state,
         standalone=tuple(candidates.standalone.items()),

@@ -19,8 +19,9 @@ is a claim: it neither moves a message that was read nor places one that was rec
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
+import nio
 import pytest
 
 from mindroom.matrix.client_visible_messages import (
@@ -28,6 +29,7 @@ from mindroom.matrix.client_visible_messages import (
     ResolvedVisibleMessage,
     apply_latest_edits_to_messages,
     bundled_replacement_candidates,
+    decrypt_bundled_replacement,
     is_visible_room_message,
 )
 from mindroom.matrix.conversation_reads import ConversationReader, complete_thread_history
@@ -624,6 +626,28 @@ class TestBundledReplacementPrecedence:
         candidates = bundled_replacement_candidates(self._bundled(under_unsigned=under_unsigned))
 
         assert [candidate["event_id"] for candidate in candidates[:2]] == ["$newest", "$stale"]
+
+
+def test_decrypt_bundled_replacement_ignores_redacted_and_wrong_room_edits() -> None:
+    """Neither a redacted candidate nor a same-sender edit from another room can replace the root."""
+    client = Mock(spec=nio.AsyncClient)
+    sender, room_id, root = "@alice:example.org", "!room:example.org", "$root"
+    edit = {
+        "type": "m.room.message",
+        "sender": sender,
+        "room_id": room_id,
+        "content": {
+            "m.relates_to": {"rel_type": "m.replace", "event_id": root},
+            "m.new_content": {"msgtype": "m.text", "body": "Visible edit"},
+        },
+    }
+    bundle = {
+        **edit,
+        "latest_event": {**edit, "unsigned": {"redacted_because": {}}},
+        "event": {**edit, "room_id": "!different:example.org"},
+    }
+    source = {"unsigned": {"m.relations": {"m.replace": bundle}}}
+    assert decrypt_bundled_replacement(client, source, sender=sender, event_id=root, room_id=room_id) == (bundle, False)
 
 
 class TestTheProjectionShowsWhatTheRoomPublished:

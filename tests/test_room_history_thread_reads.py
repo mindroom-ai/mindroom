@@ -151,7 +151,14 @@ async def test_standalone_classification_uses_relations_redactions_and_trusted_n
         _message("fake-call", msgtype="m.notice", **{CALL_CONTENT_KEY: {"call_id": ""}}),
         {**conversation, "event_id": "$foreign", "sender": "@mindroom_alerts:elsewhere.org"},
         {**conversation, "event_id": "$non-agent", "sender": "@alice:example.org"},
-        {**accepted[-1], "event_id": "$different-author", "sender": "@mindroom_other:example.org"},
+        {
+            **edited(
+                _message("different-author", msgtype="m.notice"),
+                msgtype="m.notice",
+                **{CONVERSATION_CONTENT_KEY: True},
+            ),
+            "sender": "@mindroom_other:example.org",
+        },
         {**_message("redacted"), "unsigned": {"redacted_because": {}}},
         {**_message("stripped"), "redacted_because": {}, "content": {}},
         _native("bundled", 9),
@@ -332,19 +339,7 @@ async def test_native_root_continuation_uses_threads_ignore_filtering(ignored_se
     if ignored_sender:
         native["content"] = {}
     not_a_root = {**_message("stripped-message", 40), "content": {}}
-    point_read = (
-        {"errcode": "M_SENDER_IGNORED", "error": "Sender ignored"}
-        if ignored_sender
-        else {
-            **native,
-            "unsigned": {"m.relations": {"m.thread": {"count": 2, "latest_event": {"origin_server_ts": 25}}}},
-        }
-    )
-    client = _matrix(
-        {None: {"chunk": [native]}},
-        {None: _page(not_a_root, _message("alert", 30))},
-        events={"$native": point_read},
-    )
+    client = _matrix({None: {"chunk": [native]}}, {None: _page(not_a_root, _message("alert", 30))})
 
     roots, cursor = await get_room_threads_page(client, _ROOM, limit=1)
     assert [root.event_id for root in roots] == ["$alert"]
@@ -513,22 +508,58 @@ async def test_mode_read_keeps_structured_errors(errcode: str) -> None:
         await get_room_threads_page(client, _ROOM, limit=5)
 
 
-async def test_exhausted_message_stream_hands_off_to_raw_threads_token() -> None:
-    """Once buffers drain, native-only continuation does not rely on the cursor cache."""
+async def test_thread_mode_does_not_reemit_native_roots_when_limit_shrinks() -> None:
+    """The homeserver can order B first even though ignored replies leave it least active in the listing."""
+    a, b, c, d = (_native(name, ts) for name, ts in (("A", 80), ("B", 10), ("C", 70), ("D", 60)))
+    native: dict[str | None, dict[str, Any]] = {
+        None: {"chunk": [b, a], "next_batch": "c"},
+        "c": {"chunk": [c, d]},
+    }
+    client = _matrix(native, {None: _page(_message("alert", 100))})
+    cursor = None
+    pages = []
+    for index, limit in enumerate((2, 2, 1, 1, 1)):
+        if index == 3:
+            # Back at the later native page with limit=1, the homeserver splits C and D.
+            native.update({"c": {"chunk": [c], "next_batch": "d"}, "d": {"chunk": [d]}})
+        roots, cursor = await get_room_threads_page(client, _ROOM, limit=limit, page_token=cursor)
+        if roots:
+            pages.append([root.event_id for root in roots])
+        if cursor is None:
+            break
+    assert pages == [["$alert", "$A"], ["$C", "$D"], ["$B"]]
+    assert cursor is None
+
+
+async def test_listing_without_access_token_errors_before_sending_requests() -> None:
+    """Unauthenticated thread-mode discovery reports the same structured error as native listing."""
+    client = nio.AsyncClient("https://example.org", _AGENT)
+    try:
+        with pytest.raises(RoomThreadsPageError, match="Matrix client access token is required"):
+            await get_room_threads_page(client, _ROOM, limit=1)
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("include_standalone", [False, True])
+async def test_only_native_listing_uses_raw_threads_tokens(include_standalone: bool) -> None:
+    """Combined listings retain deduplication after history ends; native-only reads keep direct Matrix tokens."""
     legacy = "legacy"
     client = _matrix(
         {None: {"chunk": [_native("first", 8)], "next_batch": legacy}, legacy: {"chunk": [_native("old", 3)]}},
         {None: _page(_message("alert", 9))},
     )
-    roots, cursor = await get_room_threads_page(client, _ROOM, limit=1, include_standalone_roots=True)
-    assert [root.event_id for root in roots] == ["$alert"]
+    roots, cursor = await get_room_threads_page(client, _ROOM, limit=1, include_standalone_roots=include_standalone)
+    if include_standalone:
+        assert [root.event_id for root in roots] == ["$alert"]
+        assert cursor is not None
+        roots, cursor = await get_room_threads_page(client, _ROOM, limit=1, page_token=cursor)
+    assert [root.event_id for root in roots] == ["$first"]
     assert cursor is not None
-    assert cursor.startswith("mr_threads_v1:")
-    roots, cursor = await get_room_threads_page(client, _ROOM, limit=1, page_token=cursor)
-    assert ([root.event_id for root in roots], cursor) == (["$first"], legacy)
+    assert cursor.startswith("mr_threads_v1:") if include_standalone else cursor == legacy
     roots, cursor = await get_room_threads_page(client, _ROOM, limit=1, page_token=cursor)
     assert ([root.event_id for root in roots], cursor) == (["$old"], None)
-    assert client._send.await_count == 4
+    assert client._send.await_count == (4 if include_standalone else 2)
     client.room_get_state_event.assert_not_awaited()
 
 

@@ -162,7 +162,7 @@ class _RoomThreadTagsSnapshot:
 
     tag_state: dict[str, ThreadTagsState]
     observed_thread_root_ids: frozenset[str]
-    room_thread_mode: str | None = None
+    room_thread_mode: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -706,15 +706,6 @@ async def _get_room_thread_tags_snapshot(
     )
 
 
-async def _get_room_thread_tags_states(
-    client: nio.AsyncClient,
-    room_id: str,
-) -> dict[str, ThreadTagsState]:
-    """Fetch all current thread-tag state for one room."""
-    snapshot = await _get_room_thread_tags_snapshot(client, room_id)
-    return snapshot.tag_state
-
-
 async def _assert_thread_tags_write_allowed(
     client: nio.AsyncClient,
     room_id: str,
@@ -807,11 +798,7 @@ async def get_thread_tags(
     if normalized_thread_root_id is None:
         return None
 
-    states = await _get_room_thread_tags_states(
-        client,
-        room_id,
-    )
-    return states.get(normalized_thread_root_id)
+    return (await _get_room_thread_tags_snapshot(client, room_id)).tag_state.get(normalized_thread_root_id)
 
 
 async def set_thread_tag(
@@ -1164,51 +1151,20 @@ async def list_tagged_threads(
     normalized_exclude_tag = normalize_tag_name(exclude_tag) if exclude_tag is not None else None
 
     snapshot = await _get_room_thread_tags_snapshot(client, room_id)
-    tagged_threads = snapshot.tag_state
-    filtered_tagged_threads = {
-        thread_root_id: state
-        for thread_root_id, state in tagged_threads.items()
-        if _thread_tags_match_filters(
-            state.tags,
-            tag=normalized_tag,
-            include_tag=normalized_include_tag,
-            exclude_tag=normalized_exclude_tag,
+    candidates = snapshot.tag_state
+    truncated = False
+    if include_untagged and normalized_tag is None and normalized_include_tag is None:
+        thread_root_ids, truncated = await enumerate_room_thread_root_ids(
+            client,
+            room_id,
+            include_standalone_roots=snapshot.room_thread_mode != "room",
         )
-    }
-    if not include_untagged:
-        return ThreadTagsListing(
-            tag_state=filtered_tagged_threads,
-            include_untagged=False,
-            truncated=False,
-        )
-
-    if normalized_tag is not None or normalized_include_tag is not None:
-        return ThreadTagsListing(
-            tag_state=filtered_tagged_threads,
-            include_untagged=True,
-            truncated=False,
-        )
-
-    thread_root_ids, truncated = await enumerate_room_thread_root_ids(
-        client,
-        room_id,
-        include_standalone_roots=snapshot.room_thread_mode != "room",
-    )
-    merged_threads: dict[str, ThreadTagsState] = {}
-    for thread_root_id in thread_root_ids:
-        merged_threads[thread_root_id] = tagged_threads.get(
-            thread_root_id,
-            _empty_thread_tags_state(room_id, thread_root_id),
-        )
-
-    for thread_root_id, state in tagged_threads.items():
-        if thread_root_id not in merged_threads:
-            merged_threads[thread_root_id] = state
+        candidates = {root_id: _empty_thread_tags_state(room_id, root_id) for root_id in thread_root_ids} | candidates
 
     return ThreadTagsListing(
         tag_state={
             thread_root_id: state
-            for thread_root_id, state in merged_threads.items()
+            for thread_root_id, state in candidates.items()
             if _thread_tags_match_filters(
                 state.tags,
                 tag=normalized_tag,
@@ -1216,6 +1172,6 @@ async def list_tagged_threads(
                 exclude_tag=normalized_exclude_tag,
             )
         },
-        include_untagged=True,
+        include_untagged=include_untagged,
         truncated=truncated,
     )

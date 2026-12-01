@@ -13,7 +13,7 @@ from nio.responses import Response, RoomThreadsError, RoomThreadsResponse, verif
 from nio.schemas import Schemas
 
 from mindroom.constants import CALL_CONTENT_KEY, CONVERSATION_CONTENT_KEY, ROOM_THREAD_MODE_EVENT_TYPE
-from mindroom.matrix.client_visible_messages import decrypt_bundled_replacement
+from mindroom.matrix.client_visible_messages import decrypt_bundled_replacement, has_redaction_marker
 from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.state_failures import StateFailure, state_failure
@@ -75,11 +75,7 @@ def _bundled_thread(source: Mapping[str, Any]) -> dict[str, Any]:
     return _object(_object(_object(source.get("unsigned")).get("m.relations")).get("m.thread"))
 
 
-def _has_redaction_marker(source: Mapping[str, Any]) -> bool:
-    return "redacted_because" in source or "redacted_because" in _object(source.get("unsigned"))
-
-
-def has_bundled_thread_replies(source: Mapping[str, Any]) -> bool:
+def _has_bundled_thread_replies(source: Mapping[str, Any]) -> bool:
     """Report whether the server bundled replies to this root."""
     bundle = _bundled_thread(source)
     return (_matrix_int(bundle.get("count")) or 0) > 0 or isinstance(bundle.get("latest_event"), dict)
@@ -131,6 +127,8 @@ def room_thread_mode_from_state_events(events: Iterable[Mapping[str, Any]]) -> s
 
 async def read_room_thread_mode(client: nio.AsyncClient, room_id: str) -> str | None:
     """Read just the room mode; only M_NOT_FOUND means it is absent."""
+    if not client.access_token:
+        raise RoomThreadsPageError(response="Matrix client access token is required for room thread pagination.")
     try:
         response = await client.room_get_state_event(room_id, ROOM_THREAD_MODE_EVENT_TYPE, state_key="")
     except (ClientError, TimeoutError) as exc:
@@ -195,7 +193,7 @@ class _RawRoomEventResponse(Response):
         return cls(event)
 
 
-async def raw_room_event(client: nio.AsyncClient, room_id: str, event_id: str) -> nio.Event | BadEventType | None:
+async def _raw_room_event(client: nio.AsyncClient, room_id: str, event_id: str) -> nio.Event | BadEventType | None:
     """Fetch an event with current redactions, edits, and reply metadata; skip missing or ignored events."""
     method, path = nio.Api.room_get_event(client.access_token, room_id, event_id)
     try:
@@ -217,13 +215,13 @@ async def refresh_buffered_standalone_roots(
 
     async def read(event_id: str) -> ThreadRootEvent | None:
         async with reads:
-            event = await raw_room_event(client, room_id, event_id)
+            event = await _raw_room_event(client, room_id, event_id)
         if not is_thread_root_event(event) or event.event_id != event_id:
             return None
         if (
             not isinstance(event, nio.RedactedEvent)
-            and not _has_redaction_marker(event.source)
-            and (has_bundled_thread_replies(event.source) or is_standalone_thread_root(client, room_id, event))
+            and not has_redaction_marker(event.source)
+            and (_has_bundled_thread_replies(event.source) or is_standalone_thread_root(client, room_id, event))
         ):
             return event
         return None
@@ -252,13 +250,11 @@ def is_standalone_thread_root(client: nio.AsyncClient, room_id: str, event: nio.
         or (_matrix_int(event.server_timestamp) or 0) <= 0
         or not isinstance(source := event.source, dict)
         or not _object(source.get("content"))
-        or _has_redaction_marker(source)
+        or has_redaction_marker(source)
         or not EventInfo.from_event(source).can_be_thread_root
     ):
         return False
-    if has_bundled_thread_replies(source) or (
-        isinstance(event, nio.MegolmEvent) and getattr(client, "olm", None) is None
-    ):
+    if _has_bundled_thread_replies(source):
         return False
     clear = readable_event(client, event)
     if (
