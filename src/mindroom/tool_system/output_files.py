@@ -627,6 +627,11 @@ def _wrap_finalized_outcome(result: object, finalized: object) -> object:
     return finalized
 
 
+def skips_explicit_output_redirect(result: object) -> bool:
+    """Keep tool failures out of the requested artifact, but allow output such as a failed shell command's log."""
+    return isinstance(result, ToolOutcome) and result.is_error and result.counts_as_tool_failure
+
+
 def finalize_tool_output_file(
     request: ToolOutputFileRequest,
     result: object,
@@ -636,6 +641,8 @@ def finalize_tool_output_file(
     """Apply the shared explicit redirect or large-result policy after execution."""
     if isinstance(result, ToolOutputFileHandled):
         return result.result
+    if request.path is not None and skips_explicit_output_redirect(result):
+        request = replace(request, path=None)
     serialized = (
         _serialize_tool_output(result) if request.path is not None else _auto_save_payload(result, request.policy)
     )
@@ -654,7 +661,9 @@ async def _finalize_tool_output_file_async(request: ToolOutputFileRequest, resul
     if isinstance(result, ToolOutputFileHandled):
         return result.result
     if request.path is not None:
-        return await asyncio.to_thread(finalize_tool_output_file, request, result)
+        if not skips_explicit_output_redirect(result):
+            return await asyncio.to_thread(finalize_tool_output_file, request, result)
+        request = replace(request, path=None)
     if (serialized := _auto_save_payload(result, request.policy)) is None:
         return result
     finalized = await asyncio.to_thread(_publish_serialized, request, serialized, result)

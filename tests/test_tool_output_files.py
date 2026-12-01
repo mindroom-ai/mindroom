@@ -1393,6 +1393,51 @@ async def test_async_tool_explicit_output_path_prepares_and_redirects_off_event_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(("oversized", "existing"), [(False, False), (False, True), (True, True)])
+async def test_tool_failure_skips_explicit_output_path(
+    tmp_path: Path,
+    asynchronous: bool,
+    oversized: bool,
+    existing: bool,
+) -> None:
+    policy = ToolOutputFilePolicy(workspace_root=tmp_path, max_bytes=10_000, auto_save_threshold_bytes=50)
+    payload = "Tool failed." + (" Detail." * policy.auto_save_threshold_bytes if oversized else "")
+    failure = ToolOutcome(content=payload, is_error=True, counts_as_tool_failure=True, stop_after_call=True)
+
+    def fail() -> ToolOutcome:
+        return failure
+
+    async def fail_async() -> ToolOutcome:
+        return failure
+
+    target = tmp_path / "report.txt"
+    if existing:
+        target.write_text("original artifact")
+    function = _with_output_files(fail_async if asynchronous else fail, policy)
+    value = function.entrypoint(mindroom_output_path="report.txt")
+    result = await value if asynchronous else value
+    if oversized:
+        assert isinstance(result, ToolOutcome)
+        assert result.is_error
+        assert result.counts_as_tool_failure
+        assert result.stop_after_call
+        receipt = _receipt(result.saved_output)
+        assert receipt["status"] == "saved_to_file"
+        assert receipt["auto_saved"] is True
+        assert "Tool failed." in str(receipt["preview"])
+        path = cast("str", receipt["path"])
+        assert path.startswith("mindroom_tool_outputs/")
+        assert (tmp_path / path).read_text() == payload
+    else:
+        assert result is failure
+    if existing:
+        assert target.read_text() == "original artifact"
+    else:
+        assert not target.exists()
+
+
+@pytest.mark.asyncio
 async def test_async_tool_error_outcome_saves_off_loop_and_preserves_tool_outcome(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

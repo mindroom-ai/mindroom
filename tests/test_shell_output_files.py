@@ -123,7 +123,7 @@ async def test_output_ownership_is_independent_of_message_wording(
     monkeypatch: pytest.MonkeyPatch,
     start_fails: bool,
 ) -> None:
-    """Changing a run's display text cannot skip an error file or overwrite captured output."""
+    """Changing a run's display text cannot redirect a tool failure or overwrite captured output."""
     display_message = "Unable to start this command." if start_fails else "Error: this is only display text."
     execute = (
         shell_module.run_command_via_supervisor
@@ -141,7 +141,7 @@ async def test_output_ownership_is_independent_of_message_wording(
     monkeypatch.setattr(shell_module, execute.__name__, reword(execute))
     destination = tmp_path / "wording.txt"
     destination.write_text("previous contents")
-    await _run(
+    result = await _run(
         shell_toolkit,
         {
             "args": [str(tmp_path / "missing-command")] if start_fails else "printf complete",
@@ -149,8 +149,12 @@ async def test_output_ownership_is_independent_of_message_wording(
         },
     )
 
-    # The saved file holds the output alone, with no cwd line before it.
-    assert destination.read_text() == (display_message if start_fails else "complete")
+    if start_fails:
+        assert isinstance(result.result, ToolOutcome)
+        assert result.result.content == display_message
+        assert destination.read_text() == "previous contents"
+    else:
+        assert destination.read_text() == "complete"
 
 
 @pytest.mark.asyncio
@@ -656,14 +660,17 @@ async def test_spool_creation_failure_returns_shell_error(tmp_path: Path, monkey
 
 
 @pytest.mark.asyncio
-async def test_spawn_error_preserves_generic_redirection(shell_toolkit: Toolkit, tmp_path: Path) -> None:
-    """A command that cannot start still redirects its ordinary shell error result."""
+async def test_spawn_error_stays_inline(shell_toolkit: Toolkit, tmp_path: Path) -> None:
+    """An actual shell tool failure stays inline; only command output is redirected."""
     result = await _run(
         shell_toolkit,
         {"args": [str(tmp_path / "missing-command")], "mindroom_output_path": "error.txt"},
     )
-    assert "saved_to_file" in str(result.result)
-    assert "Error:" in (tmp_path / "error.txt").read_text()
+    assert isinstance(result.result, ToolOutcome)
+    assert result.result.is_error
+    assert result.result.counts_as_tool_failure
+    assert result.result.content.startswith("Error:")
+    assert not (tmp_path / "error.txt").exists()
 
 
 @pytest.mark.asyncio

@@ -658,8 +658,10 @@ def _prepare_delegation_output(
     return json.dumps(request) if isinstance(request, dict) else request
 
 
-def _finalize_delegation_output(result: str, request: ToolOutputFileRequest | None) -> str:
+def _finalize_delegation_output(result: str, request: ToolOutputFileRequest | None, *, failed: bool = False) -> str:
     """Apply the shared file policy once and keep the child's result text-serializable."""
+    if failed and request is not None and request.path is not None:
+        request = replace(request, path=None)
     formatted = finalize_tool_output_file(request, result) if request is not None else result
     return formatted if isinstance(formatted, str) else json.dumps(formatted)
 
@@ -668,10 +670,14 @@ def _finalize_managed_delegation_output(
     text: str,
     request: ToolOutputFileRequest | None,
     job: BackgroundJob | None,
+    *,
+    failed: bool,
 ) -> str:
     """Save the handoff with any file, but grant it only when a caller reads the job."""
     if request is None:
         return text
+    if failed and request.path is not None:
+        request = replace(request, path=None)
     state = parent_channel(job) if job is not None else ParentChannelState()
     handoff = parent_channel_result(replace(state, delivered_seq=0), text, grant=False)
     finalized = finalize_tool_output_file(request, handoff)
@@ -938,7 +944,12 @@ def delegation_call_job(
             )
             raise
         if child.workflow_run_id is None:
-            result = _finalize_managed_delegation_output(text, output_request, runtime.retained_job(job_id))
+            result = _finalize_managed_delegation_output(
+                text,
+                output_request,
+                runtime.retained_job(job_id),
+                failed=status != "completed",
+            )
         elif (
             status == "completed"
             and output_request is not None
@@ -1299,9 +1310,14 @@ async def advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         receipt = await finish_child_turn(child, config=config, runtime_paths=runtime_paths)
     # The turn the parent call's answer reaches receives what the child cost.
     receive_subagent_cost(child.delegation_id, child.cost_usd)
+    failed = child.status != "completed"
     result = resolve_result(
-        _finalize_delegation_output(parent_channel_result(channel, _child_result_text(child, receipt)), output_request),
-        failed=child.status != "completed",
+        _finalize_delegation_output(
+            parent_channel_result(channel, _child_result_text(child, receipt)),
+            output_request,
+            failed=failed,
+        ),
+        failed=failed,
     )
     await after_delegation(
         hook_state,
