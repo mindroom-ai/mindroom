@@ -343,7 +343,8 @@ async def test_headless_delegates_to_minimal_child(
     config["models"] = _header_config("chat")["models"]
     config["agents"]["helper"] = {"display_name": "Helper", "tools": ["shell", "file"]}
     workdir = tmp_path / "work"
-    workdir.mkdir()
+    command_dir = workdir / "build dir"
+    command_dir.mkdir(parents=True)
     arguments = {"agent_name": "helper", "task": "write a note", "title": "Write note", "minimal": True}
     delegate = (
         ("bash", {"command": _cli("delegate.run_subagent", **arguments), "timeout": 25})
@@ -356,7 +357,11 @@ async def test_headless_delegates_to_minimal_child(
         delegate,
         (
             "bash",
-            {"command": _cli("file.write_file", path="child.txt", content="from child") + " && pwd", "timeout": 15},
+            {
+                "command": _cli("file.write_file", path="child.txt", content="from child") + " && pwd -P",
+                "timeout": 15,
+                "workdir": command_dir.name,
+            },
         ),
         "child done",
         "lead done",
@@ -377,7 +382,7 @@ async def test_headless_delegates_to_minimal_child(
     child_run = _sent_run(child_first)[1]
     assert child_run not in ("", "lead")
     assert _sent_run(child_first) == _sent_run(child_last) == ("helper", child_run, "-", "1")
-    assert str(workdir).encode() in child_last.content
+    assert str(command_dir.resolve()).encode() in child_last.content
     assert b"child done" in last.content
     assert (workdir / "child.txt").read_text() == "from child"
 

@@ -10261,7 +10261,10 @@ Run such a script as a [background job](https://docs.mindroom.chat/tools/agent-o
 
 CLI calls follow the agent's existing approval rules and interactive questions, and an approval applies to the exact tool and arguments shown.
 Each Bash command starts a fresh shell: workspace files persist, but shell variables and directory changes do not carry over.
-By default a minimal-mode Bash command (including in a minimal subagent) waits at most 120 seconds in the foreground: values of `timeout` <= 120 stop the command inline with its output so far, while an omitted `timeout` or value > 120 moves the command to the background after 120 seconds with a live `.mindroom/shell/` log and stops it automatically when `timeout` expires or when the turn ends.
+Use `bash(command=..., workdir=...)` to change directories for one call; relative paths start at the default command directory, as with [`run_shell_command`](https://docs.mindroom.chat/tools/execution-and-coding/#shell).
+Omit `tail` to let large output spill to a file when storage is writable.
+Omit `timeout` unless the command may hang: it stops the command, not just the wait.
+A minimal-mode Bash command still running after 120 seconds moves to the background with a live `.mindroom/shell/` log and stops when `timeout` expires or when the turn ends.
 To keep work running past the end of the turn, start it detached (`nohup cmd > out.log 2>&1 &`) and read its log in later commands.
 Shell commands can run in parallel, and each keeps its own calls and media.
 A command can submit new `mindroom-agent` calls only while its Bash call is running or its earlier calls are finishing; when a Bash command moves to the background, any already-admitted `mindroom-agent` calls still settle before the Bash call returns, and no new CLI calls are admitted after handoff (later submissions are rejected rather than queued).
@@ -11885,7 +11888,8 @@ The `desktop` toolkit exposes `run_desktop_shell(args, tail=100, timeout=None, c
 
 - `args` takes a shell command string or an argv list of strings (converted with POSIX shell quoting), up to 8,192 characters, and runs via `/bin/sh -c` in optional absolute `cwd` (defaulting to the local home directory).
 - `tail` returns the last `tail` lines of stdout then stderr (all stderr on non-zero exit), matching `run_shell_command`.
-- `timeout` stops the remote command after N seconds and returns output so far; calls without `background_after` wait up to 120 seconds inline and then continue as a managed `job` (with live progress updates and `job cancel` stopping the remote command).
+- `timeout` stops the remote command after N seconds and returns output so far; omit it unless the command may hang or an unmanaged call needs more than its default 120 seconds.
+- When `background_after` is offered, the call waits up to that many seconds (120 by default), then continues as a managed job with live progress and cancellation via `job(action="cancel")`.
 - `mindroom_output_path` saves the full command output into a workspace file on completion (stopped or truncated commands save no file).
 
 `run_desktop_shell` automatically tracks long-running commands, transfers large output over encrypted attachments, and recovers uncertain replies without re-running the command.
@@ -12171,9 +12175,13 @@ Pass `workdir` to start a single call in a different existing directory: relativ
 With `mindroom_output_path`, the complete output is saved to that file instead, and the receipt includes `exit_code` whenever the command exits non-zero or is killed, such as by the OOM killer, even when no file is saved; a command stopped at its `timeout` reports the stop instead.
 A successful command saves its stdout alone, and when it also printed to stderr, the receipt gives its size as `stderr_bytes`; add `2>&1` to the command to save that text too.
 
-By default a shell call waits at most 120 seconds in the foreground.
-A command with `timeout` <= 120 that is still running after `timeout` seconds is stopped together with the processes it started, and the tool returns its output so far after `Stopped after <timeout>s.`.
-When `timeout` is omitted or > 120 and the command is still running after 120 seconds, a call that runs as a [background job](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) (with `background_after` unset) returns a job handle while the command continues until completion, its `timeout`, or job cancellation; any other turn-scoped call (including subagent calls, minimal-mode turns, and turns with background jobs off) moves the command to the background, streams ongoing stdout and stderr into a bounded live log file under `.mindroom/shell/` ending with the exit status, returns its PID, log path, and wait/stop commands, and stops the process group automatically when `timeout` (if set) expires or when the turn ends.
+`timeout` stops the command and its process group after N seconds and returns output so far after `Stopped after <timeout>s.`.
+For managed jobs or for turn-scoped calls outside the [local sandbox](#workers-vs-local-os-sandbox), omit `timeout` unless the command may hang.
+A [managed job](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) that is still running when `background_after` elapses (120 seconds by default) returns a job handle and continues until completion, `timeout`, or cancellation.
+Outside a managed job or local sandbox, a turn-scoped shell call still running at 120 seconds moves to the background if `timeout` is omitted or above 120 seconds.
+The handoff returns the PID and a path to the bounded live log of both streams, normally under `.mindroom/shell/`; the command stops when `timeout` expires or the turn ends.
+The returned `Wait:` command waits up to 110 seconds for the background process, then prints the last 200 lines of its log, even from a different `workdir`.
+With neither a turn scope nor an enclosing managed job, there is no handoff and omitting `timeout` stops the command at 120 seconds; set `timeout` above 120 seconds for longer commands.
 A managed top-level job still saves `mindroom_output_path` when it completes; a command stopped at its timeout or backgrounded in the current turn does not save an explicit redirect.
 An inline timeout can still auto-save large output captured before the stop.
 While a job's command runs, `job(action="list")` shows the last lines of its output, and cancelling the job stops the command.
@@ -12206,7 +12214,8 @@ Sandboxed commands do not inherit the agent CLI grant, plugin environment change
 On Linux, `full` shares the host network namespace.
 On macOS there is no kernel PID namespace, so detached children can outlive the command but remain inside Seatbelt.
 On macOS, write scratch files under the private `$TMPDIR`; literal `/tmp` is not remapped.
-Local sandboxed commands stay in the foreground of their tool call; set `timeout` for long commands rather than detaching them.
+Local sandboxed commands stay in the foreground of their tool call and should not be detached.
+Without a managed job, or inside a delegated subagent, they stop at `timeout` or after 120 seconds if it is omitted, so set `timeout` above 120 seconds when a command needs longer.
 A Git worktree whose `.git` file points outside the sandbox's readable paths cannot use that external gitdir.
 Host files in read-only system paths such as `/etc` may still be readable if they are outside MindRoom's config and storage and are not referenced by its file-backed credential settings.
 If a sandbox root is refused because it contains a configured credential file, move the credential outside the workspace, thread workdir, and shared directories.
@@ -12239,7 +12248,7 @@ agents:
 ```python
 run_shell_command("git status --short", tail=50, workdir="projects/site")
 run_shell_command(["git", "status", "--short"], tail=50)
-run_shell_command(["bash", "-lc", "make test"], timeout=900)
+run_shell_command(["bash", "-lc", "make test"])
 run_shell_command("nohup npm run dev > dev.log 2>&1 &")
 ```
 
@@ -12318,8 +12327,8 @@ agents:
 ```
 
 ```python
-run_shell_command("bash e2e/shard.sh 0 2", worker="e2e-0", resource_profile="large", timeout=3600, background_after=0)
-run_shell_command("bash e2e/shard.sh 1 2", worker="e2e-1", resource_profile="large", timeout=3600, background_after=0)
+run_shell_command("bash e2e/shard.sh 0 2", worker="e2e-0", resource_profile="large", background_after=0)
+run_shell_command("bash e2e/shard.sh 1 2", worker="e2e-1", resource_profile="large", background_after=0)
 ```
 
 - `worker` is a name of 1 to 32 lowercase letters, digits, or hyphens that starts with a letter or digit.
@@ -17366,7 +17375,7 @@ These files are audit exports that MindRoom never reads, so editing or deleting 
 
 Background jobs are on by default; set the root option `background_tool_jobs.enabled: false` and restart to turn them off.
 Hot reload saves a changed `enabled` or `exclude_toolkits` setting and reports that a restart is required; `approval_wait_timeout` applies to calls made after the reload.
-With the option off, tools run as they always do, without the generic `background_after` argument or the `job` function; shell calls with `timeout` <= 120 stop inline at `timeout`, while untimed calls or calls with `timeout` > 120 move to the background after 120 seconds with a live log and stop automatically when `timeout` expires or when the turn ends.
+With the option off, tools run without the generic `background_after` argument or the `job` function.
 Turning the option off leaves unfinished jobs untouched; after it is turned back on and MindRoom restarts, they are handled as after any restart.
 An approval that needed a job fails when it resumes while the option is off.
 
@@ -17395,7 +17404,7 @@ A tool's own argument named `background_after` remains its native argument.
 Adding `delegate` excludes both fresh subagent calls and follow-up turns, while existing jobs and their child approvals retain their accepted execution owner.
 
 A shell command that runs as a top-level job has no time limit unless the call sets `timeout`: `background_after` decides how long the reply waits, 120 seconds when the call leaves it unset, the command appears in the jobs bar and `!jobs`, and cancelling its job stops the command as its `timeout` would.
-A shell call inside a turn without a managed shell job—including subagent calls (standard or minimal), a minimal-mode agent's own reply, or turns with `shell` in `exclude_toolkits` or background jobs off—waits at most 120 seconds in the foreground: values of `timeout` <= 120 stop inline, while omitted `timeout` or values > 120 move the command to the background with a live `.mindroom/shell/` log and stop it automatically when `timeout` expires or when the turn ends (calls outside any turn scope still stop after `timeout`, 120 seconds by default).
+For shell calls in subagent or minimal-mode replies, with `shell` excluded, or with jobs off, see [turn-scoped shell commands](https://docs.mindroom.chat/tools/execution-and-coding/#shell).
 A command that never exits, such as a server, keeps its job running until it is cancelled; start it detached (`nohup cmd > server.log 2>&1 &`) to keep it running after its call.
 Tools that run long in a [worker](https://docs.mindroom.chat/deployment/sandbox-proxy/) are not limited by the worker's request timeouts while they run as a job, except browser calls: a `browser` call stops after its own 120-second limit, and a `browser_mcp` call after the worker's request timeouts, 120 seconds by default.
 
@@ -17459,9 +17468,11 @@ Enabling background jobs reserves the function name `job`; custom and plugin too
 | Action | Behavior |
 | --- | --- |
 | `list` | Discover accessible jobs, active first, with their status, saved summaries, the latest progress of running jobs, bounded pagination, and retained terminal outcomes, including collected ones. A call that returned its result before its wait ended never became a job and is not listed, unless its reply could not be saved. |
-| `wait` | Retrieve one job's original result, including supported structured data and media, using the same optional waiting budget; accepts a full job ID or a unique prefix of at least 8 lowercase hex characters. A wait that times out returns the job's latest progress. |
+| `wait` | Retrieve one job's original result, including supported structured data and media; accepts a full job ID or a unique prefix of at least 8 lowercase hex characters. A finite `wait_timeout` returns the job's latest progress if the budget expires. |
 | `cancel` | Ask one job to stop and return at once; accepts a full job ID or a unique prefix of at least 8 lowercase hex characters. The next notice reports how it ended. |
 | `collect` | Return and acknowledge every ended job of the conversation that the caller may see. |
+
+Omit `wait_timeout` to wait until completion instead of polling: MindRoom automatically wakes the caller on a newer user message or blocker.
 
 Each summary contains at most 500 characters; `summary_truncated` reports whether text was clipped, while `wait` retrieves the complete stored result.
 A running job's `progress` is the last 2,000 characters a tool reported, such as the last lines of a shell command's output or what a subagent is saying and which tools it calls, each as a line such as `Calling run_shell_command (started 14:03:27 UTC)`, so you can tell how long a call has been running.

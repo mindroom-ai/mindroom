@@ -352,7 +352,8 @@ The `desktop` toolkit exposes `run_desktop_shell(args, tail=100, timeout=None, c
 
 - `args` takes a shell command string or an argv list of strings (converted with POSIX shell quoting), up to 8,192 characters, and runs via `/bin/sh -c` in optional absolute `cwd` (defaulting to the local home directory).
 - `tail` returns the last `tail` lines of stdout then stderr (all stderr on non-zero exit), matching `run_shell_command`.
-- `timeout` stops the remote command after N seconds and returns output so far; calls without `background_after` wait up to 120 seconds inline and then continue as a managed `job` (with live progress updates and `job cancel` stopping the remote command).
+- `timeout` stops the remote command after N seconds and returns output so far; omit it unless the command may hang or an unmanaged call needs more than its default 120 seconds.
+- When `background_after` is offered, the call waits up to that many seconds (120 by default), then continues as a managed job with live progress and cancellation via `job(action="cancel")`.
 - `mindroom_output_path` saves the full command output into a workspace file on completion (stopped or truncated commands save no file).
 
 `run_desktop_shell` automatically tracks long-running commands, transfers large output over encrypted attachments, and recovers uncertain replies without re-running the command.
