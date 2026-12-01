@@ -11,7 +11,7 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from typing import TYPE_CHECKING, Any, TypedDict, cast
+from typing import TYPE_CHECKING, Any, cast
 from uuid import NAMESPACE_OID, uuid5
 
 from mindroom.delegation.state import RUN_SUBAGENT, SubagentPersona
@@ -50,7 +50,7 @@ from mindroom.workflow_runs.agent_nodes import (
     works,
 )
 from mindroom.workflow_runs.faults import hold
-from mindroom.workflow_runs.graph import node_label
+from mindroom.workflow_runs.graph import FAN_OUT_OPS, is_shell_command, node_label
 from mindroom.workflow_runs.interactions import asked, close_card, validate_question_options, wait_inbox
 from mindroom.workflow_runs.limits import fits_ceiling
 from mindroom.workflow_runs.models import (
@@ -136,16 +136,8 @@ class _ShellExecutionPlan:
 
     arguments: dict[str, object]
     owner_id: str | None = None
-    run_scoped: bool = False
     prelocked: dict[str, LockedWorkerSpec] | None = None
     sandbox: bool = False
-
-
-class _ReuseStamp(TypedDict, total=False):
-    label: str
-    name: str | None
-    phase: str | None
-    members: tuple[str, ...] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,6 +172,19 @@ def _tool_grant(request: dict[str, object]) -> tuple[ScriptToolGrant, dict[str, 
 
 def _request_label(kind: str, args: dict[str, object], label: object) -> str:
     return node_label(kind, args, label or args.get("name"))
+
+
+def _attempt_label(saved: WorkflowNode, meta: Mapping[str, object]) -> str:
+    """Refresh attempt-owned labels even when absent; other calls require a nonblank authored label."""
+    label, op = meta.get("label"), saved.request.get("op")
+    if (
+        saved.kind == "agent"
+        or is_shell_command(saved.kind, saved.request)
+        or (saved.kind == "group" and isinstance(op, str) and op in FAN_OUT_OPS)
+        or (label.strip() if isinstance(label, str) else label)
+    ):
+        return _request_label(saved.kind, saved.request, label)
+    return saved.label
 
 
 def _timeout(meta: dict[str, object]) -> float | None:
@@ -346,11 +351,10 @@ async def _resolve_saved(
         return saved, None, receipt(await asked(engine, run, saved, epoch))
     live, handle = False, None
     if saved.state in LIVE_NODE_STATES:
-        current = saved
         # Reconciling a matching agent can start a schema-correction job before the node is restamped.
         if saved.kind == "agent" and saved.digest == digest:
-            current = replace(saved, label=_request_label(saved.kind, saved.request, request.meta.get("label")))
-        live, handle = await reconcile(engine, run, current, epoch), saved.handle
+            saved = replace(saved, label=_attempt_label(saved, request.meta))
+        live, handle = await reconcile(engine, run, saved, epoch), saved.handle
         saved = cast("WorkflowNode", engine.store.get_node(run.run_id, request.key))
     cached = request.meta.get("cached") is not False
     action = decide(saved, digest, cached=cached)
@@ -390,24 +394,13 @@ async def _reuse_saved(
     action: str,
 ) -> NodeReceipt:
     """Adopt a saved node for this attempt (`hit`, `attach`, or `raise_indeterminate`)."""
-    extra: _ReuseStamp = {}
-    shell = saved.kind == "tool" and (saved.request.get("toolkit"), saved.request.get("function")) == (
-        _SHELL_COMMAND.toolkit_name,
-        _SHELL_COMMAND.function_name,
-    )
-    # Agent, shell, and fan-out labels belong to this attempt, even when no label is authored now.
-    fan_out = saved.kind == "group" and saved.request.get("op") in ("foreach", "parallel")
-    authoritative = shell or saved.kind == "agent" or fan_out
+    extra: dict[str, object] = {}
     can_relabel = action != "raise_indeterminate"
-    authored_label = meta.get("label")
-    if (
-        can_relabel
-        and (authoritative or authored_label)
-        and (label := _request_label(saved.kind, saved.request, authored_label)) != saved.label
-        and (authoritative or label)
-    ):
+    label = _attempt_label(saved, meta) if can_relabel else saved.label
+    if label != saved.label:
         extra["label"] = label
-    if can_relabel and shell and (name := cast("str | None", meta.get("name"))) != saved.name:
+    name = meta.get("name")
+    if can_relabel and is_shell_command(saved.kind, saved.request) and name != saved.name:
         extra["name"] = name
     if (phase := cast("str | None", meta.get("phase"))) != saved.phase:
         extra["phase"] = phase
@@ -416,6 +409,7 @@ async def _reuse_saved(
     await engine.stamp(
         saved,
         epoch,
+        ignore=False,
         dirty_after=regrouped,
         attempt=run.attempt,
         stale=False,
@@ -427,11 +421,10 @@ async def _reuse_saved(
     if action == "attach":
         if saved.kind == "ask":
             await asked(engine, run, saved, epoch)
-        elif saved.kind == "sleep":
-            if _sleep_remaining(saved) <= 0:
-                return receipt(await _wake_sleep(engine, saved, epoch))
-        else:
-            wait_for_agent(engine, run, replace(saved, label=extra.get("label", saved.label)), epoch)
+        elif saved.kind != "sleep":
+            wait_for_agent(engine, run, replace(saved, label=label), epoch)
+        elif _sleep_remaining(saved) <= 0:
+            return receipt(await _wake_sleep(engine, saved, epoch))
         await engine.restate(run.run_id)
     return replace(receipt(saved), cached=action == "hit")
 
@@ -481,10 +474,8 @@ def _prepare_shell_worker(
     arguments: dict[str, object],
     *,
     commit: bool,
-) -> _ShellExecutionPlan | None:
+) -> _ShellExecutionPlan:
     """Validate and optionally lock one workflow shell call's worker/sandbox plan before broker dispatch."""
-    if not _has_shell_worker_options(arguments):
-        return None
     worker, resource_profile = arguments.get("worker"), arguments.get("resource_profile")
     runtime_paths, config = context.runtime_paths, context.current_config
     sandbox_config, sandbox_specified = parse_named_worker_sandbox(
@@ -554,8 +545,7 @@ def _prepare_shell_worker(
     return _ShellExecutionPlan(
         arguments,
         f"workflow:{node.run_id}",
-        True,
-        {worker_name: (locked_profile, locked_sandbox)},
+        prelocked={worker_name: (locked_profile, locked_sandbox)},
         sandbox=locked_sandbox is not None,
     )
 
@@ -992,7 +982,7 @@ async def _dispatch_tool(
                 await asyncio.to_thread(engine.store.put_node, refused, run.epoch, dirty_after=True)
             engine.drop_slot(run.run_id, node.key)
             return receipt(cast("WorkflowNode", engine.store.get_node(run.run_id, node.key)))
-        if shell_plan is not None and shell_plan.run_scoped:
+        if shell_plan is not None and shell_plan.prelocked is not None:
             run_resources = engine.worker_resources(node.run_id)
     call_id = _broker_call_id(node)
     # Saved before the dispatch, so a crash after the tool ran reads the broker's receipt for this call.
@@ -1070,7 +1060,7 @@ async def _broker_outcome(
 
     if shell_plan is None or shell_plan.owner_id is None:
         return await _run()
-    if shell_plan.run_scoped:
+    if shell_plan.prelocked is not None:
         assert run_resources is not None
         with (
             bind_execution_resources(run_resources, response=True, jobs_enabled=False),

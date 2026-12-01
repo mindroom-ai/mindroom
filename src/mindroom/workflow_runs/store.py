@@ -541,23 +541,12 @@ class WorkflowRunStore:
         if max_chars <= 0:
             return {}
         sql = (
-            (
-                "SELECT key, CAST(result_json AS BLOB) AS result_blob "
-                "FROM workflow_nodes "
-                "WHERE run_id = ? AND stale = 0 AND state = 'completed' "
-                "AND kind IN ('agent', 'turn', 'tool') AND result_file IS NULL "
-                "AND octet_length(result_json) <= ? AND result_json != 'null' "
-                "ORDER BY seq"
-            )
-            if sqlite3.sqlite_version_info >= _OCTET_LENGTH_VERSION
-            else (
-                "SELECT key, CAST(result_json AS BLOB) AS result_blob "
-                "FROM workflow_nodes "
-                "WHERE run_id = ? AND stale = 0 AND state = 'completed' "
-                "AND kind IN ('agent', 'turn', 'tool') AND result_file IS NULL "
-                "AND length(CAST(result_json AS BLOB)) <= ? AND result_json != 'null' "
-                "ORDER BY seq"
-            )
+            "SELECT key, CAST(result_json AS BLOB) AS result_blob "  # noqa: S608 - fixed column name
+            "FROM workflow_nodes "
+            "WHERE run_id = ? AND stale = 0 AND state = 'completed' "
+            "AND kind IN ('agent', 'turn', 'tool') AND result_file IS NULL "
+            f"AND {_byte_len_sql('result_json')} <= ? AND result_json != 'null' "
+            "ORDER BY seq"
         )
         with self.read_connection() as connection:
             rows = connection.execute(sql, (run_id, _MAX_PREVIEW_JSON_BYTES)).fetchall()
@@ -1096,17 +1085,20 @@ def _select_run_worker(connection: sqlite3.Connection, run_id: str, worker_name:
     return None if row is None else WorkflowRunWorker(*row)
 
 
+def _byte_len_sql(column: str) -> str:
+    """Return a native SQLite byte count for a fixed column name."""
+    if sqlite3.sqlite_version_info >= _OCTET_LENGTH_VERSION:
+        return f"octet_length({column})"
+    return f"length(CAST({column} AS BLOB))"
+
+
 # A light read keeps only the group's operation and a bounded member list from potentially large inputs/results.
-_MEMBERS_BYTES = (
-    "octet_length(members_json)"
-    if sqlite3.sqlite_version_info >= _OCTET_LENGTH_VERSION
-    else "length(CAST(members_json AS BLOB))"
-)
 _LIGHT = {
     "request_json": "json_object('op', json_extract(request_json, '$.op'))",
     "result_json": "'null'",
     "members_json": (
-        f"CASE WHEN kind = 'group' AND {_MEMBERS_BYTES} <= {_MAX_LIGHT_MEMBERS_BYTES} THEN members_json ELSE 'null' END"
+        f"CASE WHEN kind = 'group' AND {_byte_len_sql('members_json')} <= {_MAX_LIGHT_MEMBERS_BYTES} "
+        "THEN members_json ELSE 'null' END"
     ),
 }
 _LIGHT_COLUMNS = ", ".join(

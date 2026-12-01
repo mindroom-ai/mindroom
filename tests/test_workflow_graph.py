@@ -180,6 +180,23 @@ def test_shell_label_shows_only_a_safe_executable(command: object, expected: str
     assert node_label("tool", args, "Score samples") == "Score samples"
 
 
+@pytest.mark.parametrize(
+    ("kind", "args", "expected"),
+    [
+        ("agent", {"prompt": "Research tides.\nCite sources."}, "Research tides."),
+        (
+            "tool",
+            {"toolkit": "shell", "function": "run_shell_command", "arguments": {"args": ["python3", "sample.py"]}},
+            "Shell · python3",
+        ),
+    ],
+    ids=["agent", "shell"],
+)
+def test_whitespace_name_uses_fallback_label(kind: str, args: dict[str, object], expected: str) -> None:
+    """A blank name must not hide the prompt or safe shell summary."""
+    assert node_label(kind, args, " \t\n") == expected
+
+
 def test_row_shows_a_name_as_it_shows_a_label() -> None:
     """A row's name is what a person reads, as its label is: without a credential and in 80 characters at most."""
     named = [_node(1, name="reader api_key=sk-inventedinventedinvented1234"), _node(2, name="x" * 500), _node(3)]
@@ -391,6 +408,24 @@ def test_sibling_order_without_stored_members(op: str, unknown_lane: str) -> Non
     assert "order" not in unknown_node
     assert numbered_group["order"] == [2, 3]
     assert numbered_node["order"] == [0, 4]
+
+
+@pytest.mark.parametrize(
+    ("members", "expected"),
+    [(("/0:p1", "/0:p0"), [0, 0]), (None, [1, 0])],
+    ids=["declared", "fallback"],
+)
+def test_nested_workflow_group_uses_caller_lane_for_order(members: tuple[str, ...] | None, expected: list[int]) -> None:
+    """A nested run orders by its caller's branch but displays under the exact caller node."""
+    caller = _node(2, "/0:p1@2")
+    nodes = [
+        _group(1, "@0", "parallel", members=members),
+        caller,
+        _group(3, f"{caller.key}/wf-{'b' * 32}", "workflow", lane=caller.key),
+    ]
+    nested = graph_rows(nodes, {}, [], []).groups[1]
+    assert nested["parent"] == "n2"
+    assert nested.get("order") == expected
 
 
 def test_compact_rows_keep_only_meaningful_metadata() -> None:

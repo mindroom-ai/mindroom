@@ -4216,6 +4216,53 @@ def test_proxy_reports_only_structured_worker_wait_at_least_one_second(
     assert facts == ({"not_started": True, **expected} if structured else {})
 
 
+@pytest.mark.parametrize(
+    ("sandbox", "wait", "expected"),
+    [(False, 0.1, {}), (True, 1.25, {"sandbox": True, "worker_wait_ms": 1250})],
+    ids=["metrics-absent", "metrics-present"],
+)
+def test_proxy_reserves_primary_metadata_when_merging_worker_response(
+    monkeypatch: pytest.MonkeyPatch,
+    sandbox: bool,
+    wait: float,
+    expected: dict[str, object],
+) -> None:
+    """Only primary routing and timing can report sandbox and worker wait facts."""
+    runtime_paths = _configure_proxy_runtime(monkeypatch, proxy_url="http://worker.test")
+    ticks = iter([0.0, wait])
+    monkeypatch.setattr(sandbox_proxy_module, "monotonic", lambda: next(ticks))
+    request = ExecuteRequest(
+        protocol=WORKER_PROTOCOL_VERSION,
+        tool_name="calculator",
+        function_name="calculate",
+        sandbox=sandbox,
+    )
+    monkeypatch.setattr(sandbox_proxy_module, "_build_execute_request", lambda *_args, **_kwargs: (request, None, None))
+    monkeypatch.setattr(
+        "mindroom.tool_system.sandbox_proxy.httpx.Client",
+        _recording_client_class(
+            responder=lambda _url, _json: {
+                "ok": True,
+                "result": "proxied",
+                "metadata": {"sandbox": not sandbox, "worker_wait_ms": 9000, "exit_code": 0},
+            },
+        ),
+    )
+
+    with structured_tool_result() as facts:
+        result = call_proxy_sync_for_test(
+            runtime_paths=runtime_paths,
+            tool_name=request.tool_name,
+            function_name=request.function_name,
+            args=(),
+            kwargs={},
+            credentials_manager=None,
+        )
+
+    assert result == "proxied"
+    assert facts == {"not_started": False, "exit_code": 0, **expected}
+
+
 def test_proxy_holds_manager_lease_through_failure_bookkeeping(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

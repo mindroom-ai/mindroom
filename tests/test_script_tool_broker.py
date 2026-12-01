@@ -1289,6 +1289,42 @@ async def test_script_broker_reports_why_a_call_failed(
 
 
 @pytest.mark.asyncio
+async def test_script_broker_persists_tool_failure_with_only_json_safe_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Invalid optional facts do not erase a failed tool receipt or its not-started marker."""
+
+    class FailingCalculator(_Calculator):
+        def add(self, a: int, b: int) -> int:
+            del a, b
+            report_tool_metadata(not_started=True, timing=float("nan"), nested=[float("nan")], detail=object())
+            msg = "Calculator unavailable."
+            raise RuntimeError(msg)
+
+    _replace_calculator_toolkit(monkeypatch, FailingCalculator)
+    broker, _ = _broker(tmp_path, events=[], workflow_run_id="workflow-1")
+    request = _request()
+
+    receipt = await broker.execute_for_workflow(
+        broker.store.get_run(request.run_id),
+        call_id=request.call_id,
+        grant=request.grant,
+        arguments=request.arguments,
+    )
+
+    assert receipt.state is ScriptCallState.FAILED
+    assert receipt.error == {
+        "kind": "tool_failure",
+        "message": "Calculator unavailable.",
+        "retryable": False,
+        "not_started": True,
+    }
+    assert receipt.metadata == {"not_started": True}
+    assert broker.store.get_call(request.run_id, request.call_id) == receipt
+
+
+@pytest.mark.asyncio
 async def test_script_broker_persists_rejection_without_invalid_metadata(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

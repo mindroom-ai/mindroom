@@ -174,8 +174,7 @@ def _question_content(
     The card shows the first *chars* characters of the question and the start of a long answer; the call keeps
     both whole. A closed edit may also clip its repeated options to fit one encrypted event.
     """
-    given = node.request.get("options")
-    raw_options = [str(option) for option in given] if isinstance(given, list | tuple) else []
+    raw_options = _options(node)
     return {
         "run": run.run_id,
         "node": f"n{node.seq}",

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from threading import Event
@@ -743,23 +743,13 @@ class ScriptToolBroker:
                     "message": sanitize_failure_text(result.failure_text),
                     "retryable": False,
                 }
-                if metadata and metadata.get("not_started"):
+                if metadata is not None and metadata.get("not_started") is True:
                     # The call's own word that it never left for its tool: all that makes a workflow run it again.
                     error["not_started"] = True
-                return await self._publish_async(
-                    call,
-                    state=ScriptCallState.FAILED,
-                    error=error,
-                    metadata=metadata or None,
-                )
+                return await self._publish_async(call, state=ScriptCallState.FAILED, error=error, metadata=metadata)
             exit_code = (metadata or {}).get("exit_code") if structured_shell else None
             value = _strict_json_result(result.value, exit_code=exit_code)
-            return await self._publish_async(
-                call,
-                state=ScriptCallState.COMPLETED,
-                result=value,
-                metadata=metadata or None,
-            )
+            return await self._publish_async(call, state=ScriptCallState.COMPLETED, result=value, metadata=metadata)
         except asyncio.CancelledError:
             raise
         except _CurrentGrantRevokedError:
@@ -770,7 +760,7 @@ class ScriptToolBroker:
                 call,
                 state=ScriptCallState.FAILED,
                 error=_INVALID_RESULT_ERROR,
-                metadata=metadata or None,
+                metadata=metadata,
             )
         except (TypeError, ValueError) as exc:
             self._mark_script_check_tool_denied(run.run_id, when=isinstance(exc, _AuthorityMismatchError))
@@ -789,7 +779,7 @@ class ScriptToolBroker:
                     call,
                     state=ScriptCallState.INDETERMINATE,
                     error=_INDETERMINATE_ERROR,
-                    metadata=metadata or None,
+                    metadata=metadata,
                 )
             return await self._publish_async(
                 call,
@@ -973,7 +963,7 @@ class ScriptToolBroker:
                 state=state,
                 result=result,
                 error=error,
-                metadata=metadata,
+                metadata=_json_safe_metadata(metadata),
             )
         except ScriptReceiptTooLargeError:
             return self._publish_or_indeterminate(call, state=ScriptCallState.FAILED, error=_RESULT_TOO_LARGE_ERROR)
@@ -1236,6 +1226,16 @@ def _strict_json_result(result: object, *, exit_code: object = None) -> object:
     except (TypeError, ValueError) as exc:
         raise _InvalidToolResultError from exc
     return normalized
+
+
+def _json_safe_metadata(metadata: dict[str, object] | None) -> dict[str, object] | None:
+    """Validate each fact with the store's JSON encoding so one bad fact cannot lose the receipt."""
+    safe: dict[str, object] = {}
+    for key, value in (metadata or {}).items():
+        with suppress(TypeError, ValueError, RecursionError):
+            json.dumps({key: value}, allow_nan=False)
+            safe[key] = value
+    return safe or None
 
 
 def _acquire_response_resource_ref() -> ExecutionResourceReference | None:

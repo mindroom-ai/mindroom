@@ -99,6 +99,7 @@ _SIDECAR_ONLY_MINDROOM_KEYS = frozenset(
         STREAM_VISIBLE_BODY_KEY,
     },
 )
+_EDIT_WRAPPER_EXCLUDED_KEYS = _SIDECAR_ONLY_MINDROOM_KEYS | EDIT_REPLACEMENT_ONLY_CONTENT_KEYS
 _FILE_FALLBACK_KEYS = ("url", "file", "filename", "info")
 _NONTERMINAL_STREAM_PREVIEW_BYTES = 12000
 _PREVIEW_SHRINK_MARGIN = 0.9
@@ -116,24 +117,21 @@ class MatrixEventTooLargeError(ValueError):
     """The complete Matrix event cannot fit even after sidecar preparation."""
 
 
+def _is_mindroom_passthrough_key(key: str, excluded_keys: frozenset[str]) -> bool:
+    return key.startswith("io.mindroom.") and key not in excluded_keys
+
+
 def _is_passthrough_preview_key(key: object) -> bool:
     """Return whether one source key should stay on the preview event."""
     if not isinstance(key, str):
         return False
 
-    return key in _PASSTHROUGH_CONTENT_KEYS or (
-        key.startswith("io.mindroom.") and key not in _SIDECAR_ONLY_MINDROOM_KEYS
-    )
+    return key in _PASSTHROUGH_CONTENT_KEYS or _is_mindroom_passthrough_key(key, _SIDECAR_ONLY_MINDROOM_KEYS)
 
 
 def _is_passthrough_edit_wrapper_key(key: object) -> bool:
     """Return whether one source key should be mirrored onto the edit wrapper."""
-    return (
-        isinstance(key, str)
-        and key.startswith("io.mindroom.")
-        and key not in _SIDECAR_ONLY_MINDROOM_KEYS
-        and key not in EDIT_REPLACEMENT_ONLY_CONTENT_KEYS
-    )
+    return isinstance(key, str) and _is_mindroom_passthrough_key(key, _EDIT_WRAPPER_EXCLUDED_KEYS)
 
 
 def _copy_preview_metadata(source_content: dict[str, Any], target_content: dict[str, Any]) -> None:

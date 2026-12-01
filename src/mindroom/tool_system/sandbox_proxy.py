@@ -11,7 +11,7 @@ import inspect
 import math
 import secrets
 import weakref
-from contextlib import suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from time import monotonic
@@ -36,7 +36,7 @@ from mindroom.tool_system.dedicated_threads import WORKER_PROXY_CALL_EXECUTOR
 from mindroom.tool_system.media_transport import decode_media_result, is_media_result_envelope
 from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT, normalize_output_path_argument
 from mindroom.tool_system.placement import primary_owns_tool_settings, sandbox_proxy_config
-from mindroom.tool_system.progress import report_tool_metadata, structured_result_requested
+from mindroom.tool_system.progress import report_tool_metadata, structured_result_requested, structured_tool_result
 from mindroom.tool_system.runtime_context import (
     WorkerProgressEvent,
     WorkerProgressPump,
@@ -97,7 +97,7 @@ from mindroom.workers.protocol import (
 from mindroom.workers.runtime import lease_primary_worker_manager, worker_config_snapshot
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterator
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -949,6 +949,19 @@ def _build_execute_request(
     return request, worker_handle, admitted_sandbox
 
 
+@contextmanager
+def _forward_worker_metadata() -> Iterator[None]:
+    """Forward the worker exchange's facts, except those only the primary can report."""
+    metadata: dict[str, object] = {}
+    try:
+        with structured_tool_result() as metadata:
+            yield
+    finally:
+        for key in ("worker_wait_ms", "sandbox"):
+            metadata.pop(key, None)
+        report_tool_metadata(**metadata)
+
+
 def _call_proxy_sync(  # noqa: C901
     *,
     stand_ins: WorkerStandIns,
@@ -1000,7 +1013,7 @@ def _call_proxy_sync(  # noqa: C901
         finally:
             if started_at is not None and (wait_ms := round((monotonic() - started_at) * 1000)) >= 1000:
                 report_tool_metadata(worker_wait_ms=wait_ms)
-        if structured and request.sandbox:
+        if request.sandbox:
             report_tool_metadata(sandbox=True)
         # A CLI call that asked for its command's raw output (`workers run`) gets it as frames while it runs.
         stream = get_call_output_stream() if tool_name == "shell" else None
@@ -1023,47 +1036,49 @@ def _call_proxy_sync(  # noqa: C901
                     frame = {**frame, "header": header}
                 stream.put(frame)
 
-        result = execute_worker_proxy_request(
-            config=worker_proxy_client_config(
-                proxy_config,
-                runtime_paths,
-                request_budget_seconds=max(
-                    shell_request_budget_seconds(
-                        tool_name,
-                        function_name,
-                        wire_kwargs,
-                        auto_background=shell_scope is not None,
+        scrape_budget = trafilatura_request_budget_seconds(tool_name, function_name, args=wire_args, kwargs=wire_kwargs)
+        with _forward_worker_metadata() if structured else nullcontext():
+            result = execute_worker_proxy_request(
+                config=worker_proxy_client_config(
+                    proxy_config,
+                    runtime_paths,
+                    request_budget_seconds=max(
+                        shell_request_budget_seconds(
+                            tool_name,
+                            function_name,
+                            wire_kwargs,
+                            auto_background=shell_scope is not None,
+                        ),
+                        browser_request_budget_seconds(tool_name, function_name),
+                        scrape_budget,
                     ),
-                    browser_request_budget_seconds(tool_name, function_name),
-                    trafilatura_request_budget_seconds(tool_name, function_name, args=wire_args, kwargs=wire_kwargs),
                 ),
-            ),
-            request=request,
-            credentials_manager=None if request.sandbox else stand_ins.credentials_manager,
-            worker_target=stand_ins.worker_target,
-            worker_handle=worker_handle,
-            worker_manager=worker_manager,
-            client_factory=httpx.Client,
-            # Leased tool settings come from the primary stores the dashboard saves them to.
-            primary_built_service=functools.partial(
-                primary_owns_tool_settings,
-                tools=stand_ins.tools,
-                runtime_paths=runtime_paths,
-            ),
-            worker_grantable_credentials=(
-                None
-                if request.sandbox
-                else (
-                    stand_ins.runtime_config.get_worker_grantable_credentials()
-                    if stand_ins.runtime_config is not None
-                    else None
-                )
-            ),
-            cancellation=cancellation,
-            stream=stream,
-            on_frame=on_frame,
-            shell_scope=shell_scope,
-        )
+                request=request,
+                credentials_manager=None if request.sandbox else stand_ins.credentials_manager,
+                worker_target=stand_ins.worker_target,
+                worker_handle=worker_handle,
+                worker_manager=worker_manager,
+                client_factory=httpx.Client,
+                # Leased tool settings come from the primary stores the dashboard saves them to.
+                primary_built_service=functools.partial(
+                    primary_owns_tool_settings,
+                    tools=stand_ins.tools,
+                    runtime_paths=runtime_paths,
+                ),
+                worker_grantable_credentials=(
+                    None
+                    if request.sandbox
+                    else (
+                        stand_ins.runtime_config.get_worker_grantable_credentials()
+                        if stand_ins.runtime_config is not None
+                        else None
+                    )
+                ),
+                cancellation=cancellation,
+                stream=stream,
+                on_frame=on_frame,
+                shell_scope=shell_scope,
+            )
         # Deferred: it loads the attachment store and the provider registry, which the slim tool registry must not.
         from mindroom.tool_system.media_attachments import finalize_tool_media  # noqa: PLC0415
 

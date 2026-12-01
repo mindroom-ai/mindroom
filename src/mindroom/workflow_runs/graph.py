@@ -36,6 +36,7 @@ _USAGE = ("input_tokens", "output_tokens", "tool_calls", "cost_usd")
 # A call that was cancelled or may have run is counted with the failed ones wherever calls are counted by status.
 _AS_FAILED = frozenset({WorkflowNodeState.FAILED, WorkflowNodeState.CANCELLED, WorkflowNodeState.INDETERMINATE})
 AGENT_KINDS = frozenset({"agent", "turn"})
+FAN_OUT_OPS = frozenset({"foreach", "parallel"})
 _PREVIEW_KINDS = frozenset({"agent", "turn", "tool"})
 _GROUP_LABEL_DELIMITER = re.compile(r" *(?:[\u2013\u2014/·|-] *|: +)| +")
 _SHELL_SETUP = frozenset({"set", "export", "cd", "mkdir", "mktemp", "echo", "base64", "cat"})
@@ -121,14 +122,20 @@ def _shell_executable(arguments: object) -> str | None:
     return None
 
 
+def is_shell_command(kind: str, request: Mapping[str, Any]) -> bool:
+    """Return whether the request calls the shell command tool."""
+    return kind == "tool" and (request.get("toolkit"), request.get("function")) == ("shell", "run_shell_command")
+
+
 def node_label(kind: str, args: Mapping[str, object], name: object = None) -> str:
     """Return what a call is shown as: its name, else the first line of its prompt or question.
 
     A call with neither is named by its function, operation, or shell executable. Its label goes into the call's job,
     the room and the run's view, so it is redacted and cut to 80 characters.
     """
+    name = name.strip() if isinstance(name, str) else name
     text: object
-    if not name and kind == "tool" and (args.get("toolkit"), args.get("function")) == ("shell", "run_shell_command"):
+    if not name and is_shell_command(kind, args):
         exe = _shell_executable(args.get("arguments"))
         text = f"Shell · {exe}" if exe else "Shell"
     else:
@@ -213,13 +220,12 @@ def _natural_number(value: object) -> int | None:
 
 
 def _fallback_branch(lane: str, group: WorkflowNode | None) -> int | None:
-    if group is None or (op := group.request.get("op")) not in ("foreach", "parallel"):
+    if group is None or not isinstance(op := group.request.get("op"), str) or op not in FAN_OUT_OPS:
         return 0
-    if op == "parallel" or group.members is None:
-        _, separator, suffix = lane.rpartition(":p")
-        if separator:
-            return _natural_number(suffix)
-    return None
+    if op != "parallel" and group.members is not None:
+        return None
+    _, separator, suffix = lane.rpartition(":p")
+    return _natural_number(suffix) if separator else None
 
 
 def _compact(row: _Row) -> _Row:
@@ -251,13 +257,13 @@ def _shared_name_prefix(names: Sequence[str]) -> str | None:
         common.intersection_update(child_boundaries)
         if not common:
             return None
-    return shared[: max(common, default=0)] or None
+    return shared[: max(common)] or None
 
 
 def _group_label(node: WorkflowNode, kind: str, names: Sequence[str]) -> str | None:
     label = node.label.strip()
     if not label or label in (kind, "group"):
-        label = _shared_name_prefix(names) if kind in ("parallel", "foreach") else None
+        label = _shared_name_prefix(names) if kind in FAN_OUT_OPS else None
     return redact_sensitive_text(label, max_length=_NAME_CHARS) if label else None
 
 
@@ -278,35 +284,35 @@ def graph_rows(
     one, how many calls of that run are in each state. A call's error is cut to 200 characters.
     """
     current = [node for node in nodes if not node.stale]
-    ids = {node.key: f"n{node.seq}" for node in current}
+    ids: dict[str | None, str] = {node.key: f"n{node.seq}" for node in current}
     phases = list(dict.fromkeys(node.phase for node in current if node.phase))
-    phase_index = {phase: i for i, phase in enumerate(phases)}
+    phase_index: dict[str | None, int] = {phase: i for i, phase in enumerate(phases)}
     group_nodes = {node.key: node for node in current if node.kind == "group"}
     member_index = {key: {lane: i for i, lane in enumerate(node.members or ())} for key, node in group_nodes.items()}
     child_names = _child_names_by_group(current)
 
-    def _sibling_order(node: WorkflowNode, parent: str) -> list[int] | None:
-        branch = member_index.get(parent, {}).get(node.lane)
-        if branch is None:
-            branch = _fallback_branch(node.lane, group_nodes.get(parent))
-        return [branch, node.idx] if branch is not None else None
+    def _sibling_order(lane: str, idx: int, parent: str | None) -> list[int] | None:
+        key = parent or ""
+        if (branch := member_index.get(key, {}).get(lane)) is None:
+            branch = _fallback_branch(lane, group_nodes.get(key))
+        return [branch, idx] if branch is not None else None
 
     groups: dict[str, _Row] = {}
     for node in group_nodes.values():
         kind = str(node.request.get("op") or "group")
-        parent = parent_group(node.lane)
         # A nested run displays under its caller, but lane order still comes from its enclosing group.
-        under = node.lane if kind == "workflow" else parent
+        lane = node.lane.partition("@")[0] if kind == "workflow" else node.lane
+        parent = parent_group(lane)
         groups[node.key] = _compact(
             {
                 "id": ids[node.key],
                 "kind": kind,
-                "order": _sibling_order(node, parent or ""),
+                "order": _sibling_order(lane, node.idx, parent),
                 "total": 0,
                 "done": 0,
                 "failed": 0,
-                "phase": phase_index.get(node.phase) if node.phase else None,
-                "parent": ids.get(under or ""),
+                "phase": phase_index.get(node.phase),
+                "parent": ids.get(node.lane if kind == "workflow" else parent),
                 "label": _group_label(node, kind, child_names.get(node.key, ())),
                 "branches": len(node.members) if node.members else None,
             },
@@ -317,9 +323,8 @@ def graph_rows(
             group["total"] += number
             group["done"] += number * (state == "completed")
             group["failed"] += number * (state == "failed")
-            key = parent_group(current_lane[key])
+            key = parent_group(group_nodes[key].lane)
 
-    current_lane = {node.key: node.lane for node in current}
     session_turns = Counter(node.session_key for node in current if node.kind == "turn" and node.session_key)
     rows: list[_Row] = []
     for node in current:
@@ -344,10 +349,10 @@ def graph_rows(
             "kind": node.kind,
             "label": node.label,
             "name": redact_sensitive_text(node.name, max_length=_NAME_CHARS) if node.name else None,
-            "phase": phase_index.get(node.phase) if node.phase else None,
-            "group": ids[parent] if parent is not None and parent in groups else None,
+            "phase": phase_index.get(node.phase),
+            "group": ids[parent] if parent in groups else None,
             "status": state.value,
-            "order": _sibling_order(node, parent or ""),
+            "order": _sibling_order(node.lane, node.idx, parent),
             "waiting_on": node.waiting_on,
             "agent": links.get("agent"),
             "model": links.get("model"),
@@ -360,7 +365,7 @@ def graph_rows(
             "cached": node.cached or None,
             "error": None if message is None else redact_sensitive_text(message, max_length=_TEXT_CHARS),
             "usage": usage if node.kind in AGENT_KINDS or node.kind == "session" or any(usage.values()) else None,
-            "sandbox": True if links.get("sandbox") == "true" else None,
+            "sandbox": (links.get("sandbox") == "true") or None,
             "worker_wait_ms": wait_ms if wait_ms >= 1000 else None,
         }
         if (

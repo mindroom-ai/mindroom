@@ -523,7 +523,7 @@ def foreach(
     if item_label is not None:
         for position, item in enumerate(values):
             if (label := item_label(item)) is not None:
-                labels[position] = str(label).strip() or None
+                labels[position] = _clean_label(str(label))
     return _fan_out("foreach", calls, names, values, max_concurrent, name=name, branch_labels=labels)
 
 
@@ -557,12 +557,16 @@ def parallel(
     return _fan_out("parallel", calls, names, None, max_concurrent, name=name, branch_labels=labels)
 
 
+def _clean_label(value: str) -> str | None:
+    return value.strip() or None
+
+
 def _parallel_branch_labels(calls: Sequence[Callable[[], object]]) -> list[str | None]:
     labels: list[str | None] = []
     for call in calls:
         name = getattr(call, "__name__", None)
-        label = name.lstrip("_").replace("_", " ").strip() if isinstance(name, str) and name != "<lambda>" else ""
-        labels.append(label or None)
+        label = name.lstrip("_").replace("_", " ") if isinstance(name, str) and name != "<lambda>" else ""
+        labels.append(_clean_label(label))
     available = [label for label in labels if label is not None]
     return labels if len(available) == len(set(available)) else [None] * len(calls)
 
@@ -626,8 +630,8 @@ def _fan_out(
     """
     _validate_concurrency(max_concurrent)
     lane, key = _current_lane(), _next_key()
-    members = [f"{lane.path}/{key.rpartition('@')[2]}:{name}" for name in names]
-    positional = items is not None and any(name.startswith("p") for name in names)
+    members = [f"{lane.path}/{key.rpartition('@')[2]}:{member}" for member in names]
+    positional = items is not None and any(member.startswith("p") for member in names)
     args: dict[str, object] = {"op": op, "positional": True} if positional else {"op": op}
     group_label = str(name) if name is not None else lane.branch_label
     _submit_group(key, args, lane, members, label=group_label or None)
@@ -804,9 +808,8 @@ def shell(
     arguments: dict[str, object] = {"args": command, "timeout": timeout, "tail": tail, **extra}
     if _durable_mode():
         authored_name = str(name) if name is not None else None
-        label = authored_name
-        if label is None and (branch_label := _current_lane().branch_label):
-            label = f"{branch_label} · shell"
+        branch_label = _current_lane().branch_label if name is None else None
+        label = f"{branch_label} · shell" if branch_label else authored_name
         result = _tool_call("shell", "run_shell_command", arguments, cached=cached, label=label, name=authored_name)
     else:
         result = tool("shell", "run_shell_command", cached=cached, **arguments)
@@ -844,13 +847,8 @@ def _tool_call(
     label: str | None = None,
     name: str | None = None,
 ) -> object:
-    return _call(
-        "tool",
-        {"toolkit": toolkit, "function": function, "arguments": arguments},
-        cached=cached,
-        label=label,
-        name=name,
-    )
+    request: dict[str, object] = {"toolkit": toolkit, "function": function, "arguments": arguments}
+    return _call("tool", request, cached=cached, label=label, name=name)
 
 
 def _script_tool_error_kind(exc: MindRoomToolCallError) -> str:
