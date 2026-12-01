@@ -471,6 +471,7 @@ async def test_discovery_and_dispatch_share_the_filtered_surface(authority: Deta
         *(f"{item.registered_toolkit or 'agent'}.{item.name}" for item in blocked.functions),
         "agent.job",
         "code_mode.code_mode",
+        "desktop.typo",
     ]
 
     def desktop_read() -> str:
@@ -495,7 +496,9 @@ for qualified in {keys!r}:
     owner, name = qualified.split('.')
     refusal(lambda: describe_tool(owner, name), 'describe offered a hidden tool')
     refusal(lambda: describe_tool(qualified), 'qualified describe offered a hidden tool')
-    refusal(lambda: tool(qualified), 'a hidden tool ran')
+    error = refusal(lambda: tool(qualified), 'a hidden tool ran')
+    if owner == 'desktop':
+        assert error == "This tool is not available to Code Mode in this run; available functions in 'desktop': desktop_read."
 'filtered'
 """,
         authority,
@@ -510,6 +513,26 @@ for qualified in {keys!r}:
     footer = result.splitlines()[-1]
     assert f"unavailable failed x{len(keys)}" in footer
     assert not any(key in footer for key in keys)
+
+
+@pytest.mark.asyncio
+async def test_unavailable_tool_hints_list_sorted_functions_in_tool_and_batch(
+    authority: DetachedRequesterContext,
+) -> None:
+    """A typo in an available toolkit gets the same scoped hint through either helper."""
+    data = _data()
+    result = await _script_result(
+        f"""{_REFUSAL}
+expected = "This tool is not available to Code Mode in this run; available functions in 'data': read, total."
+assert refusal(lambda: tool('data', 'typo'), 'typo accepted') == expected
+assert batch([('data', 'typo', {{}})]) == [{{'ok': False, 'error': expected}}]
+'hint checked'
+""",
+        authority,
+        replace(data, functions=data.functions[::-1]),
+    )
+    assert "Result: hint checked" in result
+    assert "unavailable failed x2" in result.splitlines()[-1]
 
 
 @pytest.mark.asyncio
@@ -778,26 +801,34 @@ async def test_calls_and_discovery_recheck_authority(authority: DetachedRequeste
     def should_not_run() -> None:
         pytest.fail("a revoked tool ran")
 
+    def run_shell_command() -> None:
+        pytest.fail("a blocked tool ran")
+
     identity = current_execution_identity()
     assert identity is not None
     detached = replace(authority, config_provider=lambda: current)
     data = adapt_toolkit(Toolkit(name="data", tools=[reload_config, should_not_run]), key="data")
+    shell = adapt_toolkit(Toolkit(name="shell", tools=[run_shell_command]), key="shell")
     with detached_authority_scope(detached, identity):
         result = await _script_result(
             f"""{_REFUSAL}
 assert len(list_tools()) == 2
+expected = "This tool is not available to Code Mode in this run. Use list_tools() or search_tools() to see available tools."
+for qualified in ('unknown.typo', 'shell.run_shell_command'):
+    assert refusal(lambda: tool(qualified), 'an unavailable tool ran') == expected
 assert tool('data.reload_config')
 assert list_tools() == []
 assert search_tools('reload') == []
 assert describe_tool('data') == []
-refusal(lambda: tool('data.should_not_run'), 'dispatch used stale authority')
+assert refusal(lambda: tool('data.should_not_run'), 'dispatch used stale authority') == expected
 'revoked'
 """,
             detached,
             data,
+            shell,
         )
     assert "Result: revoked" in result
-    assert "unavailable failed x1" in result.splitlines()[-1]
+    assert "unavailable failed x3" in result.splitlines()[-1]
     assert "data.should_not_run" not in result
 
 
@@ -1133,6 +1164,9 @@ assert list_tools(limit=1)[0]['function'] == 'read'
 assert search_tools('data', limit=1)[0]['function'] == 'read'
 assert len(describe_tool('data')) == 2
 refusal(lambda: describe_tool('data', 'filtered'), 'runtime-filtered schema exposed')
+expected = "This tool is not available to Code Mode in this run; available functions in 'data': read, revoke."
+for qualified in ('data.filtered', 'data.typo'):
+    assert refusal(lambda: tool(qualified), 'an unavailable tool ran') == expected
 revoked = tool('data.revoke', value=tool('data.read'))
 assert revoked
 assert list_tools() == []
@@ -1489,8 +1523,9 @@ assert 'Ordinary private ' + 'failure detail from integration' in error
     ninth = f"""\
 {_REFUSAL}
 assert len(list_tools()) == 1
-error = refusal(lambda: tool('data.fail', value='blocked'), 'guest breaker did not refuse')
-assert 'not available to Code Mode' in error
+expected = "This tool is not available to Code Mode in this run; available functions in 'data': seed."
+assert refusal(lambda: tool('data.fail', value='blocked'), 'guest breaker did not refuse') == expected
+assert refusal(lambda: tool('data.typo'), 'typo accepted') == expected
 'guest refused'
 """
     model = ScriptedModel(

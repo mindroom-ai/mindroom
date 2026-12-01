@@ -268,6 +268,14 @@ class _ScriptCalls:
             return False
         return True
 
+    async def _available_functions(self, toolkit: str) -> list[str]:
+        names = [
+            binding.key.function
+            for binding in self.catalog.bindings()
+            if binding.key.toolkit == toolkit and await self._available(binding)
+        ]
+        return sorted(names)
+
     async def _invoke(self, index: int, toolkit: object, function: object, arguments: object) -> object:
         self.calls[index] = "invalid", "failed"
         key = ToolKey(_name(toolkit), _name(function))
@@ -317,7 +325,14 @@ class _ScriptCalls:
                         break
         except (PermissionError, UnknownToolError):
             self.calls[index] = "unavailable", "failed"
-            failure = "This tool is not available to Code Mode in this run."
+            # Unknown and refused calls must expose the same live-authorized surface.
+            if available := await self._available_functions(key.toolkit):
+                failure = f"This tool is not available to Code Mode in this run; available functions in {key.toolkit!r}: {', '.join(available)}."
+            else:
+                failure = (
+                    "This tool is not available to Code Mode in this run. "
+                    "Use list_tools() or search_tools() to see available tools."
+                )
         except Exception as exc:
             # Host exceptions may contain credentials or guest payloads.
             logger.warning(
@@ -473,7 +488,7 @@ class CodeModeTools(Toolkit):
     async def code_mode(self, code: str, timeout: StrictFloat | None = None) -> ToolOutcome:  # noqa: ASYNC109
         """Compose offered tools and process their results in sandboxed Python. Only prints and the final value are shown.
 
-        Call tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs). Failed calls raise RuntimeError.
+        Call tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs); action-dispatched <toolkit>(action=...) tools repeat toolkit as function. Failed calls raise RuntimeError.
         Tools may return structured dicts or lists, or JSON strings you can parse with json.loads(...) when needed.
         Discover callable tools with list_tools(limit=100, offset=0), search_tools(query, toolkit=None, limit=20), and
         describe_tool(toolkit, function=None). The latter returns one schema for a function or a list for a toolkit.
