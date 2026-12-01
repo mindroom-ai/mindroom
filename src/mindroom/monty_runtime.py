@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import re
 import site
 import sys
 import sysconfig
@@ -23,7 +24,7 @@ if TYPE_CHECKING:
 
 
 _MAX_SOURCE_BYTES = 65_536
-MAX_SANDBOX_REPR_BYTES = 65_536
+_MAX_REPR_BYTES = 65_536
 _MAX_REPR_DEPTH = 12
 _MAX_INT_BITS = int(sys.int_info.default_max_str_digits * math.log2(10))
 _CONTAINER_DELIMITERS: dict[type[object], tuple[str, str]] = {
@@ -35,16 +36,65 @@ _CONTAINER_DELIMITERS: dict[type[object], tuple[str, str]] = {
 _TRUNCATED = "... (truncated)"
 
 
-def bounded_sandbox_text(parts: Iterable[str], limit: int) -> str:
+def bounded_sandbox_text(parts: Iterable[str], limit: int, *, truncated: bool = False) -> str:
     """Join text up to a UTF-8 byte budget, marking any truncation."""
+    limit = max(0, limit)
     body = bytearray()
     for part in parts:
         remaining = limit - len(body)
         encoded = part[: remaining + 1].encode("utf-8", errors="replace")
         body.extend(encoded[:remaining])
         if len(encoded) > remaining:
-            return body[: limit - len(_TRUNCATED)].decode("utf-8", errors="ignore") + _TRUNCATED
+            truncated = True
+            break
+    if truncated:
+        marker = _TRUNCATED[:limit]
+        return body[: limit - len(marker)].decode("utf-8", errors="ignore") + marker
     return body.decode("utf-8")
+
+
+def format_sandbox_output(
+    stdout: str,
+    value: object,
+    limit: int,
+    *,
+    stdout_truncated: bool = False,
+    label_result: bool = False,
+) -> str:
+    """Split a UTF-8 budget between printed output and the result, rolling over unused space."""
+    if value is None:
+        return bounded_sandbox_text((stdout,), limit, truncated=stdout_truncated)
+
+    has_stdout = bool(stdout) or stdout_truncated
+    separator = "Result: " if has_stdout or label_result else ""
+    available = limit - len(separator)
+    if available < 0:
+        return bounded_sandbox_text((separator,), limit)
+    result = (
+        bounded_sandbox_text((value,), available)
+        if type(value) is str
+        else bounded_sandbox_text(_sandbox_repr_parts(value), min(available, _MAX_REPR_BYTES))
+    )
+    if not has_stdout:
+        return separator + result
+
+    # Guarantee stdout half the space, or more if the result doesn't need its full share.
+    result_bytes = len(result.encode("utf-8"))
+    stdout_limit = max(available // 2, available - result_bytes)
+    # An existing newline separates the result only if it will survive truncation.
+    if (
+        stdout_truncated
+        or not stdout.endswith("\n")
+        or len(stdout[: stdout_limit + 1].encode("utf-8", errors="replace")) > stdout_limit
+    ):
+        separator = "\n" + separator
+        available -= 1
+        if available < 0:
+            return bounded_sandbox_text((separator,), limit)
+        stdout_limit = max(available // 2, available - result_bytes)
+    stdout = bounded_sandbox_text((stdout,), stdout_limit, truncated=stdout_truncated)
+    result = bounded_sandbox_text((result,), available - len(stdout.encode("utf-8")))
+    return stdout + separator + result
 
 
 def _int_repr(value: int) -> str:
@@ -71,7 +121,7 @@ def _atom_repr(value: object) -> str | None:
     if (type(value) is datetime or type(value) is time) and (value.tzinfo is None or type(value.tzinfo) is timezone):
         return value.isoformat()
     if type(value) is str or type(value) is bytes:
-        value = value[: MAX_SANDBOX_REPR_BYTES + 1]
+        value = value[: _MAX_REPR_BYTES + 1]
     atoms = (str, bytes, bool, float, complex, timedelta, type(None))
     return repr(value) if any(type(value) is atom for atom in atoms) else None
 
@@ -100,11 +150,11 @@ def _leaf_repr_parts(value: object, depth: int) -> Iterator[str]:
             yield ", "
         yield name
         yield "="
-        yield from sandbox_repr_parts(item, depth + 1)
+        yield from _sandbox_repr_parts(item, depth + 1)
     yield ")"
 
 
-def sandbox_repr_parts(value: object, depth: int = 0) -> Iterator[str]:
+def _sandbox_repr_parts(value: object, depth: int = 0) -> Iterator[str]:
     """Yield the safe display representation of a Monty guest value in bounded pieces."""
     # Do not invoke repr on containers or Monty proxies. A byte budget bounds traversal of wide containers
     # and repeated references; the depth limit handles cycles.
@@ -115,9 +165,9 @@ def sandbox_repr_parts(value: object, depth: int = 0) -> Iterator[str]:
         for index, (key, item) in enumerate(value.items()):
             if index:
                 yield ", "
-            yield from sandbox_repr_parts(key, depth + 1)
+            yield from _sandbox_repr_parts(key, depth + 1)
             yield ": "
-            yield from sandbox_repr_parts(item, depth + 1)
+            yield from _sandbox_repr_parts(item, depth + 1)
         yield "}"
     elif type(value) is list or type(value) is tuple or type(value) is set or type(value) is frozenset:
         if not value and (type(value) is set or type(value) is frozenset):
@@ -128,7 +178,7 @@ def sandbox_repr_parts(value: object, depth: int = 0) -> Iterator[str]:
         for index, item in enumerate(value):
             if index:
                 yield ", "
-            yield from sandbox_repr_parts(item, depth + 1)
+            yield from _sandbox_repr_parts(item, depth + 1)
         if type(value) is tuple and len(value) == 1:
             yield ","
         yield closing
@@ -205,9 +255,21 @@ def _sandbox_slots() -> asyncio.Semaphore:
 class MontyExecutionError(Exception):
     """A model-safe display message and whether the worker itself failed."""
 
-    def __init__(self, message: str, *, worker_failed: bool = False) -> None:
+    def __init__(self, message: str, *, summary: str | None = None, worker_failed: bool = False) -> None:
         super().__init__(message)
+        self._summary = summary
         self.worker_failed = worker_failed
+
+    def bounded_message(self, limit: int) -> str:
+        """Keep the exception summary alongside the first frames when a traceback is cut."""
+        message = str(self)
+        bounded = bounded_sandbox_text((message,), limit)
+        if self._summary is None or message in (self._summary, bounded):
+            return bounded
+        trace = message.removesuffix(self._summary).removesuffix("\n")
+        summary = bounded_sandbox_text((self._summary,), limit // 2)
+        head = bounded_sandbox_text((trace,), limit - len(summary.encode("utf-8")) - 1)
+        return "\n".join(part for part in (head, summary) if part)
 
 
 @asynccontextmanager
@@ -218,7 +280,6 @@ async def monty_checkout(
     *,
     timeout_grace: float = 0.0,
     os_policy: monty.OSPolicy | None = None,
-    show_traceback: bool = False,
 ) -> AsyncIterator[monty.AsyncMontySession]:
     """Check out one disposable sandbox, translating worker errors but not a missing installation."""
     import pydantic_monty as monty  # noqa: PLC0415 - optional extra
@@ -260,16 +321,22 @@ async def monty_checkout(
         ):
             yield session
     except (monty.MontySyntaxError, monty.MontyRuntimeError) as exc:
-        if show_traceback:
-            # Monty labels the single script feed as REPL input regardless of the checkout's script name.
-            message = exc.display(format="traceback").replace(
-                '\n  File "<python-input-0>", line ',
-                '\n  File "main.py", line ',
-            )
-        else:
-            detail = exc.exception()
-            message = timeout if isinstance(detail, TimeoutError) else f"{type(detail).__name__}: {detail}"
-        raise MontyExecutionError(message) from None
+        detail = exc.exception()
+        if isinstance(detail, TimeoutError) and not exc.traceback():
+            raise MontyExecutionError(timeout) from None
+        # Monty 1.7 attaches frames to heap-limit failures too and exposes no separate resource flag.
+        if isinstance(detail, MemoryError) and re.fullmatch(
+            r"memory limit exceeded: [0-9]+ bytes > [0-9]+ bytes",
+            str(detail),
+        ):
+            message = f"{type(detail).__name__}: {detail}"
+            raise MontyExecutionError(message) from None
+        # Monty labels the single script feed as REPL input regardless of the checkout's script name.
+        message = exc.display(format="traceback").replace(
+            '\n  File "<python-input-0>", line ',
+            '\n  File "main.py", line ',
+        )
+        raise MontyExecutionError(message, summary=exc.display(format="type-msg")) from None
     except monty.MontyCrashedError as exc:
         raise MontyExecutionError(timeout if exc.timed_out else worker_error, worker_failed=not exc.timed_out) from None
     except TimeoutError:

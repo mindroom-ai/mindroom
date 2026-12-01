@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from itertools import chain
-
 from pydantic import StrictFloat  # noqa: TC002 - tool validation uses this annotation at runtime.
 
 from mindroom import monty_runtime
@@ -72,7 +70,6 @@ class PythonSandboxTools(Toolkit):
                 effective_timeout,
                 self.max_memory_bytes,
                 timeout_grace=6.0,
-                show_traceback=True,
                 os_policy={
                     "datetime": "system",
                     "timezone": "utc",
@@ -85,23 +82,18 @@ class PythonSandboxTools(Toolkit):
         except FileNotFoundError:
             return self._error(_MISSING_BINARY_ERROR, counts_as_tool_failure=True)
         except monty_runtime.MontyExecutionError as exc:
-            return self._error(str(exc), collector.output, counts_as_tool_failure=exc.worker_failed)
+            stdout = collector.output
+            limit = self.max_output_bytes // 2 if stdout else self.max_output_bytes
+            return self._error(exc.bounded_message(limit), stdout, counts_as_tool_failure=exc.worker_failed)
         return self._output(collector.output, value)
 
     def _output(self, stdout: str, value: object) -> str:
-        if value is None:
-            return monty_runtime.bounded_sandbox_text((stdout or "(no output)",), self.max_output_bytes)
-        prefix = stdout + ("" if stdout.endswith("\n") else "\n") + "Result: " if stdout else ""
-        if type(value) is str:
-            return monty_runtime.bounded_sandbox_text((prefix, value), self.max_output_bytes)
-        limit = min(self.max_output_bytes, len(prefix.encode("utf-8")) + monty_runtime.MAX_SANDBOX_REPR_BYTES)
-        return monty_runtime.bounded_sandbox_text(chain((prefix,), monty_runtime.sandbox_repr_parts(value)), limit)
+        if not stdout and value is None:
+            return "(no output)"
+        return monty_runtime.format_sandbox_output(stdout, value, self.max_output_bytes)
 
     def _error(self, message: str, stdout: str = "", *, counts_as_tool_failure: bool = False) -> ToolOutcome:
-        parts = (message,)
-        if stdout:
-            message = monty_runtime.bounded_sandbox_text(parts, self.max_output_bytes // 2)
-            parts = (message, "\n\nPartial output:\n", stdout)
+        parts = (message, "\n\nPartial output:\n", stdout) if stdout else (message,)
         return ToolOutcome(
             content=monty_runtime.bounded_sandbox_text(parts, self.max_output_bytes),
             is_error=True,

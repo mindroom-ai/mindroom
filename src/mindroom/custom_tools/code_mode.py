@@ -19,6 +19,7 @@ from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
 from mindroom.approval.tool_owners import authorize_prepared_tool_call
 from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
 from mindroom.custom_tools.job import is_job_function
 from mindroom.delegation.state import is_delegate_toolkit_function
 from mindroom.logging_config import get_logger
@@ -57,7 +58,6 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 _MAX_CALLS = 64
-_MAX_OUTPUT_BYTES = 65_536
 _UNAVAILABLE = "Code Mode requires an authenticated native agent run with `code_mode` enabled."
 _BLOCKED_TOOLKITS = {
     "dynamic_tools",
@@ -220,11 +220,16 @@ class _ScriptCalls:
         self.calls: list[tuple[str, str]] = []
         self.refused = 0
         self.stdout = bytearray()
+        self.stdout_truncated = False
 
     def collect_print(self, _stream: str, text: str) -> None:
         """Keep a bounded stdout prefix without aborting the script at the output limit."""
-        if remaining := _MAX_OUTPUT_BYTES - len(self.stdout):
-            self.stdout.extend(text[:remaining].encode("utf-8", errors="replace")[:remaining])
+        if self.stdout_truncated:
+            return
+        remaining = DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES - len(self.stdout)
+        encoded = text[: remaining + 1].encode("utf-8", errors="replace")
+        self.stdout.extend(encoded[:remaining])
+        self.stdout_truncated = len(encoded) > remaining
 
     def _reserve(self, count: int) -> int:
         first = len(self.calls)
@@ -326,7 +331,7 @@ class _ScriptCalls:
 
     async def tool(self, /, *args: object, **kwargs: object) -> object:
         index = self._reserve(1)
-        if len(args) == 1 and isinstance(args[0], str):
+        if len(args) == 1 and isinstance(args[0], str) and "." in args[0]:
             toolkit, _, function = args[0].rpartition(".")
         elif len(args) == 2:
             toolkit, function = args
@@ -357,21 +362,38 @@ class _ScriptCalls:
             tasks = [group.create_task(item(index, call)) for index, call in enumerate(calls, first)]
         return [task.result() for task in tasks]
 
-    async def list_tools(self, limit: int = 100) -> list[dict[str, object]]:
-        return await self.search_tools("", limit=limit)
+    async def list_tools(self, limit: int = 100, offset: int = 0) -> list[dict[str, object]]:
+        if type(offset) is not int or offset < 0:
+            msg = "Expected a non-negative integer offset."
+            raise RuntimeError(msg)
+        return await self._search_tools("", None, _limit(limit, 100), offset=offset)
 
     async def search_tools(self, query: str, toolkit: str | None = None, limit: int = 20) -> list[dict[str, object]]:
         if not isinstance(query, str) or len(query) > 256:
             msg = "Expected a search query of at most 256 characters."
             raise RuntimeError(msg)
         toolkit = None if toolkit is None else _name(toolkit)
-        limit = _limit(limit, 100)
+        return await self._search_tools(query, toolkit, _limit(limit, 100))
+
+    async def _search_tools(
+        self,
+        query: str,
+        toolkit: str | None,
+        limit: int,
+        *,
+        offset: int = 0,
+    ) -> list[dict[str, object]]:
         # Match text before doing live authorization, and stop as soon as enough visible results are found.
         rows = [row for row in self.catalog.metadata() if toolkit is None or row["toolkit"] == toolkit]
+        if offset >= len(rows):
+            return []
         visible = []
         for row in search_tool_metadata(rows, query, len(rows)):
             binding = await self.catalog.bind(ToolKey(str(row["toolkit"]), str(row["function"])))
             if await self._available(binding):
+                if offset:
+                    offset -= 1
+                    continue
                 visible.append(row)
                 if len(visible) == limit:
                     break
@@ -435,15 +457,6 @@ async def _drive(snapshot: monty.AsyncSnapshot, calls: _ScriptCalls) -> object:
     return await monty_runtime.drive_monty(snapshot, reply, unsupported=unsupported)
 
 
-def _body_parts(error: str, stdout: bytearray, value: object) -> Iterator[str]:
-    if error:
-        yield f"{error}\n\n"
-    yield stdout.decode("utf-8", errors="ignore")
-    if value is not None:
-        yield "\nResult: "
-        yield from (value,) if isinstance(value, str) else monty_runtime.sandbox_repr_parts(value)
-
-
 class CodeModeTools(Toolkit):
     """Compose the native agent's tools in a disposable, in-memory Monty interpreter."""
 
@@ -462,7 +475,7 @@ class CodeModeTools(Toolkit):
 
         Call tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs). Failed calls raise RuntimeError.
         Tools may return structured dicts or lists, or JSON strings you can parse with json.loads(...) when needed.
-        Discover callable tools with list_tools(limit=100), search_tools(query, toolkit=None, limit=20), and
+        Discover callable tools with list_tools(limit=100, offset=0), search_tools(query, toolkit=None, limit=20), and
         describe_tool(toolkit, function=None). The latter returns one schema for a function or a list for a toolkit.
         batch(calls, max_concurrent=8) runs a list of (toolkit, function, kwargs) triples concurrently, returning one
         {"ok": True, "result": ...} or {"ok": False, "error": ...} per item in input order. Failures don't undo other calls.
@@ -497,14 +510,20 @@ class CodeModeTools(Toolkit):
                 is_error=True,
             )
         except monty_runtime.MontyExecutionError as exc:
-            error, worker_failed = monty_runtime.bounded_sandbox_text((str(exc),), 2048), exc.worker_failed
+            error, worker_failed = exc.bounded_message(2048), exc.worker_failed
         summary = monty_runtime.bounded_sandbox_text((calls.summary(),), 4096)
-        body = monty_runtime.bounded_sandbox_text(
-            _body_parts(error, calls.stdout, value),
-            _MAX_OUTPUT_BYTES - len(summary.encode("utf-8")) - 2,
+        budget = DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES - len(summary.encode("utf-8")) - 2
+        if error:
+            budget -= len(error.encode("utf-8")) + 2
+        body = monty_runtime.format_sandbox_output(
+            calls.stdout.decode("utf-8", errors="ignore"),
+            value,
+            budget,
+            stdout_truncated=calls.stdout_truncated,
+            label_result=True,
         )
         return ToolOutcome(
-            content=f"{body}\n\n{summary}" if body else summary,
+            content="\n\n".join(part for part in (error, body, summary) if part),
             is_error=bool(error),
             counts_as_tool_failure=worker_failed,
         )
