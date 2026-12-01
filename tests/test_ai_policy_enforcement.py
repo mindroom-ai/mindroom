@@ -18,6 +18,7 @@ import mindroom.knowledge.rerank as rerank_module
 import mindroom.memory.config as memory_module
 import mindroom.providers.claude_code.builder as claude_builder
 import mindroom.providers.github_copilot.builder as copilot_builder
+from mindroom.ai import ai_response
 from mindroom.ai_policy import AIPolicyError
 from mindroom.avatar_generation import _generate_missing_avatars
 from mindroom.background_tasks import wait_for_background_tasks
@@ -55,6 +56,9 @@ from mindroom.reactive_triggers.models import (
     TriggerTargetSpec,
 )
 from mindroom.reactive_triggers.triage import TriageOutcome, evaluate_triage
+from mindroom.reply_turn.request import ResponseRequest
+from mindroom.response_runner import _participation_for_request
+from mindroom.response_sources import ResponseSources
 from mindroom.token_counting import families
 from mindroom.tool_system import dependencies, metadata, tool_hooks
 from mindroom.tool_system.agent_tools import resolve_agent_tools
@@ -65,10 +69,11 @@ from mindroom.tool_system.tool_function import ToolFunction
 from mindroom.voice import handler as voice_handler
 from tests.agent_tool_helpers import call_entrypoint, toolkit_offers
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import bind_runtime_paths, test_runtime_paths
+from tests.conftest import bind_runtime_paths, make_turn_context, request_envelope, test_runtime_paths
 from tests.contacts.test_turns import CONTACT_ROOM, DAVE, DAVE_PERSON, _bot, _contact, _record
 from tests.contacts.test_turns import _setup as _setup_contacts
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
+from tests.identity_helpers import persist_entity_accounts
 from tests.providers.bare_adapter import drain
 from tests.test_turns_focused import _build_harness, _entity_user_id, _room_with_members
 
@@ -398,6 +403,54 @@ async def test_triage_preserves_probability_policy_block(runtime_paths: RuntimeP
         act=False,
         failure="policy_blocked",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_judge", [False, True])
+async def test_adaptive_participation_cannot_use_chat_permission_for_judgment(
+    runtime_paths: RuntimePaths,
+    forbid_outbound_network: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    has_judge: bool,
+) -> None:
+    """The real reply loop ends quietly, including after a separate judgment is denied."""
+    config = Config.model_validate(
+        {
+            "models": {"default": {"provider": "openai", "id": "test", "tags": ["local"]}},
+            "agents": {"helper": {"display_name": "Helper", "participation": {}}},
+            "judgments": {"default": {"provider": "typesafe"}} if has_judge else {},
+            "ai_policy": {"default": ["local"], "purposes": {"judgment": []}},
+            "memory": "none",
+        },
+    )
+    persist_entity_accounts(config, runtime_paths)
+    reply = ScriptedModel([answer('{"action":"respond","reason":"Useful help"}'), answer("Should not be sent")])
+    build = Mock(return_value=reply)
+    monkeypatch.setattr(registry, "_build_adapter", build)
+    envelope = request_envelope(agent_name="helper", thread_id="$thread")
+    request = ResponseRequest(
+        thread_history=(),
+        prompt="Can anyone help with this?",
+        response_envelope=envelope,
+        sources=ResponseSources((envelope.source_event_id,), (envelope.source_event_id,)),
+        participation=config.agents["helper"].participation,
+    )
+    gate = _participation_for_request(request, config, runtime_paths)
+    assert gate is not None
+    ctx = replace(make_turn_context("helper", thread_id="$thread"), participation=gate, prompt=request.prompt)
+
+    with capture_logs() as logs:
+        result = await ai_response(ctx, runtime_paths, config)
+
+    build.assert_called_once()  # The chat provider was allowed to build; the fallback judgment provider was not.
+    assert not result.text
+    assert gate.is_silent
+    assert not gate.is_declined
+    assert gate.decision is not None
+    assert gate.decision.reason == "policy_blocked", logs
+    assert reply.requests == []
+    assert forbid_outbound_network == []
+    assert not any(log["event"] == "Participation decision failed" for log in logs)
 
 
 @pytest.mark.asyncio

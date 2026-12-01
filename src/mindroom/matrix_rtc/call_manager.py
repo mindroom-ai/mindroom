@@ -531,6 +531,7 @@ class CallManager:
         # Each room's call in progress, from when its session started until it stopped: its caller and transcript.
         self._live_transcripts: dict[str, tuple[str, CallTranscript]] = {}
         self._shutting_down = False
+        self._allow_mem0_extraction = True
 
     @property
     def active_call_requesters(self) -> tuple[str, ...]:
@@ -832,9 +833,10 @@ class CallManager:
                 requester_ids=sorted(requester_ids),
             )
 
-    async def shutdown(self) -> None:
+    async def shutdown(self, *, allow_mem0_extraction: bool = True) -> None:
         """Leave every active call."""
         self._shutting_down = True
+        self._allow_mem0_extraction &= allow_mem0_extraction
         room_calls = list(self._rooms.values())
         self._rooms.clear()
         starting_calls = [room_call.starting_call for room_call in room_calls if room_call.starting_call is not None]
@@ -1715,7 +1717,7 @@ class CallManager:
             await transcript.finalize(
                 config=self._config,
                 runtime_paths=self._runtime_paths,
-                store_memory=not self._shutting_down,
+                allow_mem0_extraction=self._allow_mem0_extraction,
             )
         if origin_context is None or self._shutting_down:
             return

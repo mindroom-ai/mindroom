@@ -2072,7 +2072,7 @@ class AgentBot:
         self._calls_full_reconcile_pending = False
         self._call_rooms_reconcile_pending = set()
         if call_manager is not None:
-            await call_manager.shutdown()
+            await call_manager.shutdown(allow_mem0_extraction=shutdown_intent.allow_mem0_extraction)
 
         failures: list[BaseException] = []
         await self._release(

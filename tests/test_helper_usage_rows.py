@@ -43,7 +43,7 @@ from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.storage import read_scope_state, with_force_compaction
 from mindroom.history.types import HistoryScope
 from mindroom.knowledge.chunk_context import chunk_contexts
-from mindroom.knowledge_graph.clients import MindRoomLLMClient
+from mindroom.knowledge_graph.store import _import_graphiti
 from mindroom.knowledge_graph.usage import UsageTarget, usage_target
 from mindroom.llm.messages import Message, MessageMeta
 from mindroom.llm.provider import ModelIdentity, TurnCompleted
@@ -273,6 +273,10 @@ async def _memory_auto_flush(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
 
 
 async def _knowledge_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    # Graphiti reads a developer .env at import unless it is imported through the runtime's guard.
+    _import_graphiti()
+    from mindroom.knowledge_graph.clients import MindRoomLLMClient  # noqa: PLC0415 - after the guarded import
+
     config, paths, _owner, _context = _conversation(tmp_path)
     config.knowledge_graph.model = "default"
     _scripted(monkeypatch, json.dumps({"names": ["Alice"]}))

@@ -27,8 +27,10 @@ from structlog.testing import capture_logs
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.agent_reply_membership_sync import AgentReplyMembershipSync
+from mindroom.bot import AgentBot
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.calls import (
     CallsConfig,
     CascadedCallProfile,
@@ -48,6 +50,7 @@ from mindroom.llm.usage import TokenCounts
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
 from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.matrix.state import MatrixState
+from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix_rtc.call_backends import (
     _resolve_speech_service,
     fetch_sfu_grant,
@@ -107,6 +110,8 @@ from mindroom.matrix_rtc.voice_agent import (
 )
 from mindroom.model_defaults import LOCAL_OPENAI_API_KEY_DEFAULT
 from mindroom.orchestration.call_transcripts_runtime import CallTranscriptsRuntimeCoordinator
+from mindroom.orchestration.config_updates import ConfigUpdatePlan
+from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.registry import build_model_provider
 from mindroom.response_admission import ResponseAdmissionGate, admitted_response_decision
@@ -115,7 +120,7 @@ from mindroom.token_counting.families import openai_model_counter
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_tool_execution_identity
 from mindroom.usage.stats import collect_admin_usage
 from tests.access_schema_support import refresh_memberships
-from tests.conftest import test_runtime_paths
+from tests.conftest import TEST_PASSWORD, test_runtime_paths
 from tests.fakes.token_counter import fake_token_counter
 from tests.matrix_state_helpers import save_matrix_state
 from tests.providers.bare_adapter import bare_adapter
@@ -3934,7 +3939,7 @@ def _patch_call_writeback(
     return post, access
 
 
-def _record_two_minute_exchange(bridge: FakeBridge) -> None:
+def _record_two_minute_exchange(bridge: FakeBridge) -> CallTranscript:
     """Record one spoken exchange in the live call and backdate its start by two minutes."""
     assert bridge.agent_options is not None
     on_turn = bridge.agent_options.on_conversation_turn
@@ -3945,6 +3950,7 @@ def _record_two_minute_exchange(bridge: FakeBridge) -> None:
     started = transcript.started_at.timestamp()
     on_turn("user", "Book the train", started + 5.5)
     on_turn("assistant", "Booked", started + 11.5)
+    return transcript
 
 
 class _SlowStartBridge(FakeBridge):
@@ -4076,11 +4082,13 @@ async def test_call_transcript_memory_is_charged_to_the_callers_call(
 
 
 @pytest.mark.asyncio
-async def test_mem0_call_ended_by_shutdown_only_flushes_local_transcript(
+@pytest.mark.parametrize("allow_mem0", [True, False], ids=["ordinary-shutdown", "kill-switch-reload"])
+async def test_mem0_call_ended_by_shutdown_flushes_transcript_and_honors_policy(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    allow_mem0: bool,
 ) -> None:
-    """Shutdown saves the transcript locally without starting memory extraction or posting to the origin."""
+    """Shutdown saves the transcript and preserves extraction when the incoming policy does not forbid it."""
     post, _ = _patch_call_writeback(monkeypatch)
     add_memory = AsyncMock()
     monkeypatch.setattr("mindroom.matrix_rtc.transcript.add_agent_memory", add_memory)
@@ -4091,18 +4099,58 @@ async def test_mem0_call_ended_by_shutdown_only_flushes_local_transcript(
     bridge = FakeBridge()
     manager = _manager(client, bridge, tmp_path, config=config, tool_support=_origin_tool_support())
     await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
-    _record_two_minute_exchange(bridge)
+    transcript = _record_two_minute_exchange(bridge)
 
-    await manager.shutdown()
+    if allow_mem0:
+        await manager.shutdown()
+    else:
+        runtime = _MultiAgentOrchestrator(test_runtime_paths(tmp_path), config=config)
+        agent_user = AgentMatrixUser(
+            agent_name="helper",
+            display_name="Helper",
+            user_id=BOT_USER,
+            password=TEST_PASSWORD,
+        )
+        bot = AgentBot(agent_user, rooms=[ROOM_ID], orchestrator=runtime)
+        bot._call_manager = manager
+        runtime.fleet.add(bot.agent_name, bot)
+        incoming = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+        plan = ConfigUpdatePlan(new_config=incoming, restart=frozenset({bot.agent_name}))
+        await runtime._stop_replaced_entities(config, plan)
+        assert runtime.config is config  # Its new policy has not been published yet.
     await _drain_background_tasks(manager)
 
     assert bridge.closed is True
     post.assert_not_awaited()
-    add_memory.assert_not_called()
-    [transcript] = (test_runtime_paths(tmp_path).storage_root / "calls" / "helper").glob("*.md")
-    text = transcript.read_text(encoding="utf-8")
+    if allow_mem0:
+        add_memory.assert_awaited_once()
+        assert "Book the train" in add_memory.await_args.args[0]
+    else:
+        add_memory.assert_not_called()
+    text = transcript.path.read_text(encoding="utf-8")
     assert "Book the train\n" in text
     assert text.endswith("Booked\n")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allow_mem0", [True, False])
+async def test_shutdown_keeps_the_real_file_memory_reference(tmp_path: Path, allow_mem0: bool) -> None:
+    """A file-memory agent always records the relative transcript reference, even on a kill-switch restart."""
+    config = _config()
+    config.agents["helper"].memory_backend = "file"
+    client = _client()
+    client.room_get_state.return_value = _state_response(_remote_member_event())
+    bridge = FakeBridge()
+    manager = _manager(client, bridge, tmp_path, config=config)
+    await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
+    transcript = _record_two_minute_exchange(bridge)
+
+    await manager.shutdown(allow_mem0_extraction=allow_mem0)
+
+    assert transcript.path.read_text(encoding="utf-8").endswith("Booked\n")
+    memory = (transcript.reference_root / "MEMORY.md").read_text(encoding="utf-8")
+    assert f"Transcript: calls/{transcript.path.name}" in memory
+    assert "Book the train" not in memory
 
 
 @pytest.mark.asyncio

@@ -44,6 +44,7 @@ from mindroom.llm.provider import DeferredTools
 from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.memory import stamp_entrypoint_snapshot
 from mindroom.participation_hook import participation_hook
+from mindroom.providers import registry as provider_registry
 from mindroom.skill_learning.capture import capture_final_request
 from mindroom.tool_jobs.consumption import acknowledge_saved_run
 from mindroom.tool_jobs.execution import agent_tool_middleware, job_definitions_hook
@@ -79,6 +80,7 @@ if TYPE_CHECKING:
     from mindroom.teams.members import BuiltTeam
     from mindroom.tool_jobs.execution import JobActor
     from mindroom.tool_system.invocation import ToolMiddleware
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -110,6 +112,7 @@ class HookTurn:
     on_usage_updated: TurnProgressHook | None = None
     allow_tool_output_pruning: bool = True
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION
+    execution_identity: ToolExecutionIdentity | None = None
 
 
 def offered_tool_output_version(spec: AgentSpec) -> int:
@@ -241,7 +244,20 @@ def _loop_hooks(
     if job_definitions is not None:
         before_request.append(job_definitions_hook(job_definitions))
     if participation is not None:
-        before_request.append(participation_hook(participation, model))
+
+        async def judgment_model() -> ModelProvider:
+            return await asyncio.to_thread(
+                provider_registry.build_model_provider,
+                turn.config,
+                turn.runtime_paths,
+                turn.model_name,
+                execution_identity=turn.execution_identity,
+                purpose="judgment",
+            )
+
+        before_request.append(
+            participation_hook(participation, model, judgment_model=judgment_model if turn.config.ai_policy else None),
+        )
     before_request.append(approval_receipt_hook)
     before_request.append(_prune_in_turn_tool_images_hook(model))
     before_request.extend(before_compaction)

@@ -8,7 +8,7 @@ import time
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, ExitStack, suppress
 from contextvars import Context
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, NoReturn, cast, overload
 from uuid import uuid4
@@ -19,6 +19,7 @@ from mindroom.agent_cli.session import TurnToolRegistry
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex, RefreshOutcome
 from mindroom.agent_reply_membership_sync import AgentReplyMembershipSync
 from mindroom.agents import ensure_default_agent_workspaces
+from mindroom.ai_policy import is_mem0_extraction_allowed
 from mindroom.api.app_state import EmbeddedRuntime
 from mindroom.api.startup_probes import serve_startup_probes
 from mindroom.approval.manager import approval_card_store, initialize_approval_store
@@ -80,6 +81,7 @@ from mindroom.response_activity import ActiveResponseIdentity
 from mindroom.response_admission import ResponseAdmissionGate
 from mindroom.runtime_shutdown import (
     CONFIG_RELOAD_SHUTDOWN,
+    ENTITY_REMOVED_SHUTDOWN,
     ORDERLY_SHUTDOWN,
     gather_shutdown_phase,
     run_process_shutdown_closers,
@@ -1436,6 +1438,23 @@ class _MultiAgentOrchestrator:
         self._bind_trigger_runtimes()
         await self._emit_config_reloaded(plan, changed_entities)
 
+    async def _stop_replaced_entities(self, current_config: Config, plan: ConfigUpdatePlan) -> set[str]:
+        # A stopped call still uses its retiring config. The incoming policy must allow both snapshots.
+        allow_mem0 = all(
+            is_mem0_extraction_allowed(snapshot, plan.new_config.ai_policy)
+            for snapshot in (current_config, plan.new_config)
+        )
+        # Remove first, while these bots can still edit their approval cards and before the owner can kick them.
+        unsettled = await self.fleet.remove(
+            plan.remove,
+            intent=replace(ENTITY_REMOVED_SHUTDOWN, allow_mem0_extraction=allow_mem0),
+        )
+        await self.fleet.stop(
+            plan.restart | plan.stop,
+            intent=replace(CONFIG_RELOAD_SHUTDOWN, allow_mem0_extraction=allow_mem0),
+        )
+        return unsettled
+
     async def _apply_config_update_plan(self, current_config: Config, plan: ConfigUpdatePlan) -> bool:
         """Apply one computed config update plan: stop what changes, publish the new config, then start."""
         new_config = plan.new_config
@@ -1453,10 +1472,7 @@ class _MultiAgentOrchestrator:
             async with self._paused_startup_maintenance() as will_replay_startup_maintenance:
                 staged = self._stage_plugins(plan)
                 try:
-                    # Removal first, while the removed entities' bots still edit their approval cards
-                    # and before the owner account's orphan cleanup could kick the removed accounts.
-                    unsettled_removals = await self.fleet.remove(plan.remove)
-                    await self.fleet.stop(plan.restart | plan.stop, intent=CONFIG_RELOAD_SHUTDOWN)
+                    unsettled_removals = await self._stop_replaced_entities(current_config, plan)
                 except BaseException:
                     if staged is not None:
                         dispose_plugins(staged.generation)

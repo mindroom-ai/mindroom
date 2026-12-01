@@ -1634,6 +1634,7 @@ depends_on = [
     "mindroom.llm",
     "mindroom.memory",
     "mindroom.participation_hook",
+    "mindroom.providers.registry",
     "mindroom.skill_learning.capture",
     "mindroom.tool_jobs.consumption",
     "mindroom.tool_jobs.execution",
@@ -5408,6 +5409,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.orchestrator"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.orchestration.idle_compaction_runtime",
     "mindroom.api.app_state",
     "mindroom.agent_cli.session",
@@ -12492,6 +12494,7 @@ visibility = ["mindroom.participation_hook", "mindroom.response_runner", "mindro
 [[modules]]
 path = "mindroom.participation_hook"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.history.conversation_text",
     "mindroom.agent_loop",
     "mindroom.history.message_content",
@@ -14410,6 +14413,7 @@ visibility = ["mindroom.usage.provider_limits"]
 [[modules]]
 path = "mindroom.usage.provider_limits"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.usage.limit_store",
     "mindroom.usage.provider_accounts",
     "mindroom.usage.provider_analytics",

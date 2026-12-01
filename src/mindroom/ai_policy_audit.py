@@ -15,7 +15,7 @@ from mindroom.config.knowledge import KnowledgeRerankerConfig
 from mindroom.config.models import fallback_references
 from mindroom.config.resolution import memory_backend, memory_search, team_memory_backend
 from mindroom.embeddings.embedder_health import semantic_embedder_configured
-from mindroom.matrix_identifiers import authored_rooms_match, is_managed_room_key
+from mindroom.matrix_identifiers import authored_rooms_match
 from mindroom.providers.names import provider_route
 from mindroom.reactive_triggers.store import active_triage_judgments
 from mindroom.tool_system.declarations import SetupType, ToolCategory, ToolFileAccess, is_ai_service_tool
@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from mindroom.config.judgment import JudgmentConfig
     from mindroom.config.main import Config
     from mindroom.config.models import CompactionConfig, ModelConfig
+    from mindroom.config.participation import ParticipationConfig
     from mindroom.config.voice import SpeechServiceConfig
     from mindroom.tool_system.declarations import ToolMetadata
 
@@ -46,6 +47,7 @@ class _Site(NamedTuple):
     purpose: AIPurpose
     target: str | _Target | None
     fallback_model: str | None = None
+    fallback_of: str | None = None
 
 
 class _Warning(NamedTuple):
@@ -112,7 +114,7 @@ def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any]]:
         elif i:
             verdict = "EXCLUDED"
         else:
-            verdict = "BLOCK"
+            verdict = "EXCLUDED" if use.fallback_of else "BLOCK"
             primary_blocked = True
         yield {
             "site": site,
@@ -123,7 +125,7 @@ def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any]]:
             "tags": tags,
             "verdict": verdict,
             "hint": error.hint if error else None,
-            "fallback_of": use.name if i else None,
+            "fallback_of": use.fallback_of or (use.name if i else None),
         }
 
 
@@ -167,13 +169,29 @@ def _skill_review_sites(config: Config, agent: AgentConfig, site: str, cheap: st
     for room, ref in config.room_models.items():
         if any(authored_rooms_match(room, own) for own in agent.rooms):
             yield _Site(f"{review}.room_models.{room}", "memory", ref)
-        elif room.startswith("!"):
+        elif any(room.startswith("!") != own.startswith("!") for own in agent.rooms):
             unresolved_room_id = True
-    if unresolved_room_id and any(is_managed_room_key(room) for room in agent.rooms):
+    if unresolved_room_id:
         yield _Warning(
-            f"{review}: offline audit cannot resolve opaque room IDs in room_models against this agent's "
-            "managed room names for inherited skill-review destinations.",
+            f"{review}: offline audit cannot match opaque room IDs to aliases or managed room names between "
+            "room_models and this agent's rooms for inherited skill-review destinations.",
         )
+
+
+def _participation_sites(
+    config: Config,
+    site: str,
+    settings: ParticipationConfig | None,
+    reply_model: str,
+) -> Iterator[_Site]:
+    if settings is None:
+        return
+    name = f"{site}.participation"
+    if (judge := judgments.participation_judgment(config, settings)) is None:
+        yield _Site(name, "judgment", reply_model)
+    else:
+        yield _judgment(name, judge)
+        yield _Site(f"{name}.reply_model", "judgment", reply_model, fallback_of=name)
 
 
 def _agent_sites(config: Config) -> Iterator[_Site | _Warning | tuple[str, str]]:
@@ -195,8 +213,8 @@ def _agent_sites(config: Config) -> Iterator[_Site | _Warning | tuple[str, str]]
             yield _Site(f"{site}.memory.auto_flush", "memory", agent.model)
         yield _Site(f"{site}.cheap_model", "chat", cheap)
         participation, mid_turn = judgments.participation(config, name), judgments.mid_turn(config, name)
+        yield from _participation_sites(config, site, participation, agent.model)
         for feature, judge in (
-            ("participation", judgments.participation_judgment(config, participation) if participation else None),
             ("mid_turn", judgments.mid_turn_judgment(config, mid_turn) if mid_turn else None),
             ("cold_cache", judgments.cold_cache_judgment(config, *cold_cache) if cold_cache else None),
             ("contacts", judgments.contacts_judgment(config, name)),
@@ -309,7 +327,7 @@ def _memory_sites(config: Config) -> Iterator[_Site]:
             yield _Site(f"knowledge_bases.{name}.chunk_context_model", "memory", base.chunk_context_model)
     if (rerank := config.reranker) and (
         any(
-            memory_backend(config, name) == "file" and memory_search(config, name).uses_reranker(rerank.provider)
+            memory_backend(config, name) == "file" and memory_search(config, name).mode == "semantic"
             for name in config.agents
         )
         or any(base.mode == "semantic" for base in config.knowledge_bases.values())

@@ -21,6 +21,7 @@ from claude_agent_sdk import RateLimitEvent, RateLimitInfo
 from structlog.testing import capture_logs
 
 from mindroom.config.agent import AgentConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import resolve_primary_runtime_paths
@@ -559,6 +560,49 @@ async def test_codex_openrouter_and_payg_probes_and_gateway_guard(
     assert by_id["google:default"].plan == "Pay-as-you-go"
     assert by_id["google:default"].windows == ()
     assert by_id["openrouter:custom"].plan == "Pay-as-you-go"
+
+
+@pytest.mark.asyncio
+async def test_ai_policy_reload_blocks_provider_limit_probes_but_keeps_attributed_usage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cached limit check cannot survive a kill switch; local 7-day usage still belongs to its account."""
+    config = Config(models={"default": ModelConfig(provider="openrouter", id="test-model", api_key="test-key")})
+    paths = test_runtime_paths(tmp_path)
+    totals = TokenCounts(input_tokens=100, output_tokens=23, total_tokens=123)
+    row = UsageDailyBreakdownRow(
+        date="2026-11-23",
+        totals=totals,
+        run_count=1,
+        model_breakdown=(UsageModelBreakdownRow("OpenRouter", "test-model", totals, 1),),
+    )
+    monkeypatch.setattr(
+        provider_limits,
+        "collect_admin_daily_usage_with_entities",
+        lambda **_kw: _empty_daily_usage((row,)),
+    )
+    calls: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        return httpx.Response(200, json={"data": {"limit": 50.0, "limit_remaining": 30.0}})
+
+    _mock_httpx(monkeypatch, handle)
+    before = await get_provider_usage_snapshot(config=config, runtime_paths=paths, now=FIXED_NOW)
+    assert before.accounts[0].windows
+    assert calls == [provider_probes.OPENROUTER_KEY_URL]
+
+    blocked = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+    after = await get_provider_usage_snapshot(config=blocked, runtime_paths=paths, now=FIXED_NOW)
+
+    assert calls == [provider_probes.OPENROUTER_KEY_URL]
+    [account] = after.accounts
+    assert account.windows == ()
+    assert account.unavailable_reason == "unsupported"
+    assert account.tokens_7d == before.accounts[0].tokens_7d == 123
+    assert after.daily_7d == before.daily_7d
+    assert not after.partial
 
 
 @pytest.mark.asyncio

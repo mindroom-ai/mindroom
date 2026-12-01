@@ -23,6 +23,7 @@ import mindroom.orchestrator as orchestrator_module
 import mindroom.tool_system.plugin_imports as plugin_module
 from mindroom.bot import AgentBot
 from mindroom.config.agent import AgentConfig, RoomConfig, TeamConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.calls import CallsConfig, CascadedCallProfile, LiveCallProfile, RealtimeCallProfile
 from mindroom.config.knowledge import KnowledgeBaseConfig
@@ -3372,6 +3373,27 @@ async def test_replacing_an_agent_unreadies_only_rooms_it_observes() -> None:
     assert set(orchestrator.agent_bots) == {ROUTER_AGENT_NAME, "other"}
     bots[ROUTER_AGENT_NAME].stop.assert_not_awaited()
     fence_every_room.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked_purpose", ["memory", "embedding", "all"])
+async def test_reload_passes_incoming_mem0_denial_to_replaced_and_removed_bots(blocked_purpose: str) -> None:
+    """Teardown happens under the retiring config but receives the incoming Mem0 decision."""
+    old = _owner_reload_config(["lobby"])
+    new = _owner_reload_config(["lobby"], display_name="Generalist")
+    new.agents.pop("other")
+    new.ai_policy = (
+        AIPolicyConfig(default=[])
+        if blocked_purpose == "all"
+        else AIPolicyConfig.model_validate({"default": "any", "purposes": {blocked_purpose: []}})
+    )
+
+    _, bots, _ = await _reload_with_bots(old, new, (ROUTER_AGENT_NAME, "general", "other"))
+
+    for name in ("general", "other"):
+        bots[name].stop.assert_awaited_once()
+        intent = bots[name].stop.await_args.kwargs["shutdown_intent"]
+        assert not intent.allow_mem0_extraction
 
 
 @pytest.mark.asyncio

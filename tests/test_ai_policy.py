@@ -556,7 +556,7 @@ def test_strict_ignores_dormant_reranker(tmp_path: Path) -> None:
     [
         pytest.param({"memory": {"backend": "mem0"}}, False, id="mem0-only"),
         pytest.param({"knowledge_bases": {"docs": {"mode": "files"}}}, False, id="files-only"),
-        pytest.param({"memory": {"backend": "file", "search": {"mode": "semantic"}}}, False, id="cohere-opt-in"),
+        pytest.param({"memory": {"backend": "file", "search": {"mode": "keyword"}}}, False, id="keyword-file-memory"),
         pytest.param(
             {"memory": {"backend": "file", "search": {"mode": "semantic", "rerank": True}}},
             True,
@@ -570,10 +570,9 @@ def test_strict_ignores_dormant_reranker(tmp_path: Path) -> None:
         pytest.param(
             {
                 "memory": {"backend": "file", "search": {"mode": "semantic", "rerank": False}},
-                "reranker": {"provider": "typesafe"},
             },
-            False,
-            id="file-memory-opt-out",
+            True,
+            id="file-memory-overlay-still-reranks",
         ),
     ],
 )
@@ -590,23 +589,50 @@ def test_strict_counts_only_active_reranker_consumers(
     assert rows == (["BLOCK"] if active else [])
 
 
+@pytest.mark.parametrize("has_judge", [False, True])
+def test_audit_classifies_the_reply_model_as_a_participation_judgment_destination(
+    tmp_path: Path,
+    has_judge: bool,
+) -> None:
+    """A standalone reply-model check is primary; an external judge's optional fallback is not."""
+    source = _audit_source()
+    source["ai_policy"]["purposes"] = {"judgment": ["judge"]}
+    source["agents"]["mind"]["participation"] = {}
+    source["judgments"] = {"default": {"provider": "typesafe", "tags": ["judge"]}} if has_judge else {}
+
+    report = _strict_report(_write_config(tmp_path, source), exit_code=int(not has_judge))
+
+    [reply, *other] = [
+        row
+        for row in report["entries"]
+        if row["site"].startswith("agents.mind.participation") and row["destination"] == "models.default"
+    ]
+    assert not other
+    assert reply["purpose"] == "judgment"
+    assert reply["verdict"] == ("EXCLUDED" if has_judge else "BLOCK")
+    assert reply["fallback_of"] == ("agents.mind.participation" if has_judge else None)
+
+
 @pytest.mark.parametrize(
-    ("rooms", "learning", "warns"),
+    ("rooms", "override", "learning", "warns"),
     [
-        (["lobby"], {"enabled": True}, True),
-        (["lobby", "!opaque:example.org"], {"enabled": True}, False),
-        (["#lobby:example.org"], {"enabled": True}, False),
-        (["lobby"], {"enabled": True, "model": "default"}, False),
-        (["lobby"], {"enabled": False}, False),
+        (["lobby"], "!opaque:hs", {"enabled": True}, True),
+        (["lobby", "!opaque:hs"], "!opaque:hs", {"enabled": True}, False),
+        (["#work:hs"], "!opaque:hs", {"enabled": True}, True),
+        (["!opaque:hs"], "#work:hs", {"enabled": True}, True),
+        (["!opaque:hs"], "!different:hs", {"enabled": True}, False),
+        (["lobby"], "!opaque:hs", {"enabled": True, "model": "default"}, False),
+        (["lobby"], "!opaque:hs", {"enabled": False}, False),
     ],
 )
 def test_audit_warns_about_opaque_room_overrides_for_inherited_skill_reviews(
     rooms: list[str],
+    override: str,
     learning: dict[str, object],
     warns: bool,
 ) -> None:
-    """An offline audit cannot match an opaque runtime room ID to a managed room name."""
-    source = _audit_source() | {"room_models": {"!opaque:example.org": "cloud"}}
+    """An offline audit cannot join opaque IDs to aliases or managed room names in either direction."""
+    source = _audit_source() | {"room_models": {override: "cloud"}}
     source["agents"]["mind"].update(rooms=rooms, skill_learning=learning)
     report = audit_ai_policy(Config.model_validate(source))
     warnings = [(level, message) for level, message in report["findings"] if "opaque room IDs" in message]
@@ -1036,13 +1062,18 @@ def test_strict_only_counts_judgments_used_by_persisted_active_triage(
     ]
 
 
+@pytest.mark.parametrize("storage_from_env", [False, True])
 def test_offline_audit_warns_about_dotenv_path_and_accepts_explicit_state_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    storage_from_env: bool,
 ) -> None:
     """The audit does not read .env but can inspect state at a config-relative CLI override."""
     monkeypatch.delenv("MINDROOM_CONTROL_STATE_PATH", raising=False)
-    monkeypatch.delenv("MINDROOM_STORAGE_PATH", raising=False)
+    if storage_from_env:
+        monkeypatch.setenv("MINDROOM_STORAGE_PATH", str(tmp_path / "env-storage"))
+    else:
+        monkeypatch.delenv("MINDROOM_STORAGE_PATH", raising=False)
     (tmp_path / ".env").write_text("MINDROOM_CONTROL_STATE_PATH=custom-state\n", encoding="utf-8")
     state_path = tmp_path / "custom-state"
     paths = replace(test_runtime_paths(tmp_path), control_state_root=state_path)

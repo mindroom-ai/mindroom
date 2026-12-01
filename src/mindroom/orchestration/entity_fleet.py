@@ -272,7 +272,12 @@ class EntityFleet:
         for name in slots:
             del self._slots[name]
 
-    async def remove(self, entity_names: Iterable[str]) -> set[str]:
+    async def remove(
+        self,
+        entity_names: Iterable[str],
+        *,
+        intent: RuntimeShutdownIntent = ENTITY_REMOVED_SHUTDOWN,
+    ) -> set[str]:
         """Remove entities no longer configured: settle approvals, leave rooms, stop, and end their replies.
 
         Each step that acts on Matrix or the journal runs only for entities whose
@@ -284,7 +289,6 @@ class EntityFleet:
         if not slots:
             return set()
         await self._prepare_change(slots)
-        intent = ENTITY_REMOVED_SHUTDOWN
         failures: list[BaseException] = []
         cancellations: list[asyncio.CancelledError] = []
         prepare_results = await _phase(

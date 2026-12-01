@@ -262,6 +262,42 @@ def test_connect_refuses_without_an_allowed_default_endpoint(
     assert _credentials(client).load_credentials(provider) is None
 
 
+@pytest.mark.parametrize("own_key", ["inline", "client_params", "dashboard"])
+def test_connect_does_not_use_a_public_model_with_its_own_key_to_probe_a_shared_proxy_key(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    own_key: str,
+) -> None:
+    """The private proxy is the only consumer of the pasted shared key, not the public model."""
+    config = _hosted_config()
+    proxy = config.models["default"]
+    proxy.provider = "openai"
+    proxy.tags = ["trusted"]
+    proxy.extra_kwargs = {"base_url": "https://proxy.example/v1"}
+    public = proxy.model_copy(update={"extra_kwargs": None})
+    if own_key == "inline":
+        public.api_key = "public-key"
+    elif own_key == "client_params":
+        public.extra_kwargs = {"client_params": {"api_key": "public-key"}}
+    else:
+        _credentials(client).save_credentials("model:public", {"api_key": "public-key", "_source": "ui"})
+    config.models["public"] = public
+    config.ai_policy = AIPolicyConfig(default=["trusted"])
+    publish_api_config(app, config)
+    checks: list[str] = []
+
+    def verify(request: httpx.Request) -> httpx.Response:
+        checks.append(str(request.url))
+        return httpx.Response(200)
+
+    _mock_provider(monkeypatch, verify)
+    response = client.post("/api/provider-setup/connect", json={"provider": "openai", "api_key": "proxy-key"})
+
+    assert response.status_code == 403
+    assert checks == []
+    assert _credentials(client).load_credentials("openai") is None
+
+
 def test_connect_anthropic_uses_models_endpoint_and_reports_remaining_openrouter_models(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,

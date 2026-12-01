@@ -17,7 +17,7 @@ from mindroom.ai_policy import is_model_allowed
 from mindroom.api import config_lifecycle
 from mindroom.api.credentials import save_dashboard_api_key
 from mindroom.logging_config import get_logger
-from mindroom.providers.credentials import missing_model_api_key_provider
+from mindroom.providers.credentials import missing_model_api_key_provider, model_uses_own_credential
 from mindroom.providers.key_checks import PROVIDER_KEY_CHECKS
 from mindroom.providers.names import provider_route
 
@@ -106,15 +106,19 @@ def _can_verify_provider_key(config: Config, runtime_paths: RuntimePaths, provid
         return True
     if (variable := _ENDPOINT_VARIABLES.get(provider)) and runtime_paths.first_env_value((variable,)):
         return False
-    return any(
-        provider_route(model.provider) == provider
-        and _uses_default_endpoint(model)
-        and (
-            is_model_allowed(config.ai_policy, config.models, name, purpose="chat")
-            or is_model_allowed(config.ai_policy, config.models, name, purpose="routing")
+    try:
+        return any(
+            provider_route(model.provider) == provider
+            and _uses_default_endpoint(model)
+            and (
+                is_model_allowed(config.ai_policy, config.models, name, purpose="chat")
+                or is_model_allowed(config.ai_policy, config.models, name, purpose="routing")
+            )
+            and not model_uses_own_credential(name, model, runtime_paths)
+            for name, model in config.models.items()
         )
-        for name, model in config.models.items()
-    )
+    except (OSError, ValueError):
+        return False  # As in doctor, an unreadable credential store cannot prove a model uses the shared key.
 
 
 async def _verify_provider_key(provider: _ConnectableProvider, api_key: str) -> None:

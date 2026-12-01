@@ -20,6 +20,7 @@ __all__ = [
     "allowed_tags",
     "check_tags_allowed",
     "check_tool_allowed",
+    "is_mem0_extraction_allowed",
     "is_model_allowed",
     "model_tags",
     "require_embedder_allowed",
@@ -117,6 +118,21 @@ def require_embedder_allowed(config: Config) -> None:
         purpose="embedding",
         destination="memory.embedder",
         tags=config.memory.embedder.tags,
+    )
+
+
+def is_mem0_extraction_allowed(config: Config, policy: AIPolicyConfig | None) -> bool:
+    """Check both Mem0 extraction destinations against the supplied policy, without running them."""
+    llm_tags = config.memory.llm.tags if config.memory.llm is not None else ()
+    return (
+        check_tags_allowed(policy, purpose="memory", destination="memory.llm", tags=llm_tags) is None
+        and check_tags_allowed(
+            policy,
+            purpose="embedding",
+            destination="memory.embedder",
+            tags=config.memory.embedder.tags,
+        )
+        is None
     )
 
 

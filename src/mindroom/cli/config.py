@@ -1009,7 +1009,7 @@ def config_ai_policy(
         report["findings"].append(("warning", finding))
     if (
         config.triggers.is_reactive_active
-        and not (control_state_path or state or storage)
+        and not (control_state_path or state)
         and (config_path.parent / ".env").exists()
         and not reactive_trigger_db_path(control_state_root).exists()
     ):
