@@ -481,8 +481,8 @@ def _make_fake_relay_with_announced_tab() -> tuple[Any, Any, Any, list[tuple[str
 
 
 @pytest.mark.asyncio
-async def test_extension_cdp_relay_root_virtual_sessions_and_tab_detach_cleanup() -> None:
-    """Root Target.attachToTarget on announced tabs mints virtual sessions that detach cleanly without detaching the tab."""
+async def test_extension_cdp_relay_root_attach_preserves_primary_and_browser_session_mints_virtual() -> None:
+    """Root attachToTarget keeps primary sessionId; browser-session attachToTarget mints virtual sessions with clean detach/cleanup."""
     from mindroom.desktop.browser_extension_hub import ExtensionRPCError  # noqa: PLC0415
 
     relay, peer, session, rpc_calls = _make_fake_relay_with_announced_tab()
@@ -490,37 +490,45 @@ async def test_extension_cdp_relay_root_virtual_sessions_and_tab_detach_cleanup(
     assert session.announced is True
     relay._pending_events.clear()
 
-    # Direct root Target.attachToTarget on an already-announced tab mints a distinct virtual sessionId.
-    vsid = (await relay._handle_root_command("Target.attachToTarget", {"targetId": "t-7", "flatten": True}))[
-        "sessionId"
-    ]
+    # 1. Root Target.attachToTarget on an already-announced tab returns the primary sessionId without duplicate root events.
+    root_attached = await relay._handle_root_command("Target.attachToTarget", {"targetId": "t-7", "flatten": True})
+    assert root_attached == {"sessionId": session.session_id}
+    assert list(relay._pending_events) == []
+
+    # 2. Browser-session Target.attachToTarget mints a distinct virtual sessionId scoped to browser_sid.
+    browser_sid = (await relay._handle_root_command("Target.attachToBrowserTarget", {}))["sessionId"]
+    vsid = (
+        await relay._handle_session_command(browser_sid, "Target.attachToTarget", {"targetId": "t-7", "flatten": True})
+    )["sessionId"]
     assert vsid != session.session_id
     attached_ev = relay._pending_events.popleft()
+    assert attached_ev["sessionId"] == browser_sid
     assert attached_ev["method"] == "Target.attachedToTarget"
     assert attached_ev["params"]["sessionId"] == vsid
     assert attached_ev["params"]["targetInfo"]["attached"] is True
 
-    # Commands on the virtual session route to chrome tab 7 WITHOUT forwarding virtual sessionId to debugger.sendCommand.
+    # Commands on the virtual session route to chrome tab 7 WITHOUT passing virtual sessionId to debugger.sendCommand.
     assert (await relay._handle_session_command(vsid, "Target.getTargetInfo", {}))["targetInfo"]["targetId"] == "t-7"
     assert rpc_calls == []
     await relay._handle_session_command(vsid, "Page.getFrameTree", {})
     assert rpc_calls[-1] == ("debugger.sendCommand", {"tabId": 7, "method": "Page.getFrameTree", "params": {}})
 
-    # Detaching the virtual session emits Target.detachedFromTarget without calling tabs.detach or breaking primary session.
+    # Detaching the virtual session emits scoped Target.detachedFromTarget without calling tabs.detach or breaking primary session.
     relay._pending_events.clear()
-    await relay._handle_root_command("Target.detachFromTarget", {"sessionId": vsid})
+    await relay._handle_session_command(browser_sid, "Target.detachFromTarget", {"sessionId": vsid})
     assert relay._pending_events.popleft() == {
         "method": "Target.detachedFromTarget",
         "params": {"sessionId": vsid, "targetId": "t-7"},
+        "sessionId": browser_sid,
     }
     assert not any(method == "tabs.detach" for method, _ in rpc_calls)
     await relay._handle_session_command(session.session_id, "Runtime.evaluate", {"expression": "1+1"})
     assert rpc_calls[-1][1]["tabId"] == 7
 
-    # Tab debugger detach cleans up any remaining virtual sessions and emits detached events for both virtual and primary.
-    vsid2 = (await relay._handle_root_command("Target.attachToTarget", {"targetId": "t-7", "flatten": True}))[
-        "sessionId"
-    ]
+    # 3. Tab debugger detach cleans up remaining virtual sessions and emits detached events for both virtual and primary.
+    vsid2 = (
+        await relay._handle_session_command(browser_sid, "Target.attachToTarget", {"targetId": "t-7", "flatten": True})
+    )["sessionId"]
     relay._pending_events.clear()
     relay._on_peer_event(peer, "chrome.debugger.onDetach", [{"tabId": 7}, "target_closed"])
     detached_sids = [
@@ -533,28 +541,12 @@ async def test_extension_cdp_relay_root_virtual_sessions_and_tab_detach_cleanup(
 
 
 @pytest.mark.asyncio
-async def test_extension_cdp_relay_browser_session_and_oopif_virtual_sessions() -> None:
-    """Browser-session attachToTarget scopes events to browser_sid and routes OOPIF virtual sessions to real child IDs."""
-    relay, _peer, session, rpc_calls = _make_fake_relay_with_announced_tab()
+async def test_extension_cdp_relay_oopif_virtual_sessions_and_browser_session_detach() -> None:
+    """OOPIF virtual sessions route to real Chrome child sessionIds and browser-session detach cleans up its children."""
+    relay, _peer, _session, rpc_calls = _make_fake_relay_with_announced_tab()
     await relay._handle_root_command("Target.setAutoAttach", {"autoAttach": True, "flatten": True})
     browser_sid = (await relay._handle_root_command("Target.attachToBrowserTarget", {}))["sessionId"]
-    relay._pending_events.clear()
 
-    # Tab virtual session via browser_sid emits Target.attachedToTarget scoped to browser_sid (not root).
-    vsid_tab = (
-        await relay._handle_session_command(
-            browser_sid,
-            "Target.attachToTarget",
-            {"targetId": "t-7", "flatten": True},
-        )
-    )["sessionId"]
-    assert vsid_tab != session.session_id
-    scoped_ev = relay._pending_events.popleft()
-    assert scoped_ev["sessionId"] == browser_sid
-    assert scoped_ev["method"] == "Target.attachedToTarget"
-    assert scoped_ev["params"]["sessionId"] == vsid_tab
-
-    # OOPIF child target virtual session routes to real Chrome child sessionId and detaches cleanly without detaching child.
     relay._handle_debugger_event(
         {"tabId": 7},
         "Target.attachedToTarget",
@@ -577,6 +569,8 @@ async def test_extension_cdp_relay_browser_session_and_oopif_virtual_sessions() 
         "debugger.sendCommand",
         {"tabId": 7, "method": "DOM.getBoxModel", "params": {"backendNodeId": 5}, "sessionId": "real-child-1"},
     )
+
+    # Detaching the OOPIF virtual session preserves the real Chrome child session.
     relay._pending_events.clear()
     await relay._handle_session_command(browser_sid, "Target.detachFromTarget", {"sessionId": vsid_oopif})
     assert relay._pending_events.popleft() == {
@@ -584,7 +578,19 @@ async def test_extension_cdp_relay_browser_session_and_oopif_virtual_sessions() 
         "params": {"sessionId": vsid_oopif, "targetId": "oopif-1"},
         "sessionId": browser_sid,
     }
-    assert "real-child-1" in relay._child_session_to_tab
+    assert "real-child-1" in relay._child_sessions
+
+    # Detaching browser_sid from root cleans up any still-attached virtual sessions under it.
+    vsid_tab = (
+        await relay._handle_session_command(browser_sid, "Target.attachToTarget", {"targetId": "t-7", "flatten": True})
+    )["sessionId"]
+    relay._pending_events.clear()
+    await relay._handle_root_command("Target.detachFromTarget", {"sessionId": browser_sid})
+    detached = [(ev.get("sessionId"), ev["params"]["sessionId"]) for ev in relay._pending_events]
+    assert (browser_sid, vsid_tab) in detached
+    assert (None, browser_sid) in detached
+    assert vsid_tab not in relay._virtual_sessions
+    assert browser_sid not in relay._browser_sessions
 
 
 @pytest.mark.asyncio

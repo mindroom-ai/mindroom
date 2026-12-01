@@ -7,6 +7,14 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+from mindroom.browser.page_forms import (
+    dispatch_mouse_click,
+    resilient_click,
+    resilient_drag,
+    resilient_hover,
+    scroll_into_view_safe,
+)
+
 if TYPE_CHECKING:
     import weakref
     from collections.abc import AsyncIterator, Mapping, Sequence
@@ -36,15 +44,6 @@ _SYNC_PAINT_FRAME_JS = """() => new Promise(resolve => {
     resolve();
   }));
 })"""
-
-_SCROLL_IF_HIDDEN_JS = """el => {
-  const doc = el.ownerDocument || document;
-  if (!doc.hidden) return false;
-  if (typeof el.scrollIntoView === 'function') {
-    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-  }
-  return true;
-}"""
 
 _FILL_ELEMENT_JS = """function(val) {
   if (!this.isConnected) {
@@ -214,18 +213,6 @@ def _oopif_frame_chain(frame: Frame) -> list[Frame]:
     return chain
 
 
-async def _scroll_into_view_safe(
-    target_obj: Any,  # noqa: ANN401 - Playwright Locator or ElementHandle
-    *,
-    timeout_s: float = CDP_ACTION_TIMEOUT_SECONDS,
-) -> None:
-    if callable(getattr(target_obj, "evaluate", None)):
-        with suppress(Exception):
-            if await asyncio.wait_for(target_obj.evaluate(_SCROLL_IF_HIDDEN_JS), timeout=timeout_s) is True:
-                return
-    await asyncio.wait_for(target_obj.scroll_into_view_if_needed(), timeout=timeout_s)
-
-
 async def _scroll_frame_chain_into_view(
     frame: Frame,
     *,
@@ -236,7 +223,7 @@ async def _scroll_frame_chain_into_view(
         with suppress(Exception):
             fe = await asyncio.wait_for(ancestor.frame_element(), timeout=timeout_s)
             try:
-                await _scroll_into_view_safe(fe, timeout_s=timeout_s)
+                await scroll_into_view_safe(fe, timeout_s=timeout_s)
             finally:
                 with suppress(Exception):
                     await fe.dispose()
@@ -358,16 +345,7 @@ async def _cdp_click(
                 "function() { if (!this.isConnected) throw new Error('Element is not attached to the DOM'); this.click(); }",
             )
             return
-    held: list[str] = []
-    try:
-        for mod in modifiers:
-            await page.keyboard.down(mod)
-            held.append(mod)
-        await page.mouse.click(cx, cy, button=button, click_count=click_count)
-    finally:
-        for mod in reversed(held):
-            with suppress(Exception):
-                await page.keyboard.up(mod)
+    await dispatch_mouse_click(page, cx, cy, button=button, click_count=click_count, modifiers=modifiers)
 
 
 async def _cdp_hover(page: Page, target: ResolvedRef) -> None:
@@ -420,7 +398,7 @@ async def _target_center(page: Page, target: ResolvedRef) -> tuple[float, float]
     selector = _require_selector(target)
     locator = page.locator(selector).first
     with suppress(Exception):
-        await _scroll_into_view_safe(locator)
+        await scroll_into_view_safe(locator)
     box = await locator.bounding_box()
     if box is None:
         msg = f"Target element {selector!r} has no bounding box"
@@ -431,10 +409,18 @@ async def _target_center(page: Page, target: ResolvedRef) -> tuple[float, float]
 async def _cdp_drag(page: Page, start: ResolvedRef, end: ResolvedRef) -> None:
     sx, sy = await _target_center(page, start)
     ex, ey = await _target_center(page, end)
-    await page.mouse.move(sx, sy)
-    await page.mouse.down()
-    await page.mouse.move(ex, ey, steps=5)
-    await page.mouse.up()
+    pressed = False
+    try:
+        await page.mouse.move(sx, sy)
+        await page.mouse.down()
+        pressed = True
+        await page.mouse.move(ex, ey, steps=5)
+        await page.mouse.up()
+        pressed = False
+    finally:
+        if pressed:
+            with suppress(Exception):
+                await page.mouse.up()
 
 
 async def _cdp_select(page: Page, target: ResolvedRef, values: list[str]) -> None:
@@ -513,7 +499,7 @@ async def dispatch_click(page: Page, target: ResolvedRef, request: Mapping[str, 
             modifiers=modifiers,
         )
         return
-    await page.locator(_require_selector(target)).first.click(**click_kwargs)
+    await resilient_click(page, _require_selector(target), click_kwargs=click_kwargs)
 
 
 async def dispatch_type(page: Page, target: ResolvedRef, *, text: str, slowly: bool, submit: bool) -> None:
@@ -535,7 +521,7 @@ async def dispatch_hover(page: Page, target: ResolvedRef) -> None:
     if target.needs_cdp_targeting:
         await _cdp_hover(page, target)
         return
-    await page.locator(_require_selector(target)).first.hover()
+    await resilient_hover(page, _require_selector(target))
 
 
 async def dispatch_drag(page: Page, start: ResolvedRef, end: ResolvedRef) -> None:
@@ -543,7 +529,7 @@ async def dispatch_drag(page: Page, start: ResolvedRef, end: ResolvedRef) -> Non
     if start.needs_cdp_targeting or end.needs_cdp_targeting:
         await _cdp_drag(page, start, end)
         return
-    await page.drag_and_drop(_require_selector(start), _require_selector(end))
+    await resilient_drag(page, _require_selector(start), _require_selector(end))
 
 
 async def dispatch_select(page: Page, target: ResolvedRef, values: list[str]) -> None:

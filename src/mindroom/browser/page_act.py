@@ -24,13 +24,7 @@ from mindroom.browser.page_act_schema import (
     step_raw_refs,
     validate_act_request,
 )
-from mindroom.browser.page_forms import (
-    resilient_click,
-    resilient_drag,
-    resilient_fill,
-    resilient_hover,
-    resilient_select,
-)
+from mindroom.browser.page_forms import resilient_click, resilient_fill, resilient_select
 from mindroom.browser.page_snapshot import (
     DEFAULT_TIMEOUT_MS,
     BrowserTabState,
@@ -141,31 +135,6 @@ async def _dispatch_fill_act(tab: BrowserTabState, request: Mapping[str, Any]) -
     return {"fields": updated}
 
 
-async def _dispatch_hover_act(tab: BrowserTabState, request: Mapping[str, Any]) -> dict[str, Any]:
-    target = resolve_ref(tab, clean_str(request.get("ref")))
-    assert target is not None
-    if target.needs_cdp_targeting:
-        await dispatch_hover(tab.page, target)
-    else:
-        assert target.selector is not None
-        await resilient_hover(tab.page, target.selector)
-    return {}
-
-
-async def _dispatch_drag_act(tab: BrowserTabState, request: Mapping[str, Any]) -> dict[str, Any]:
-    start = resolve_ref(tab, clean_str(request.get("startRef")))
-    end = resolve_ref(tab, clean_str(request.get("endRef")))
-    assert start is not None
-    assert end is not None
-    if start.needs_cdp_targeting or end.needs_cdp_targeting:
-        await dispatch_drag(tab.page, start, end)
-    else:
-        assert start.selector is not None
-        assert end.selector is not None
-        await resilient_drag(tab.page, start.selector, end.selector)
-    return {}
-
-
 async def _dispatch_single_act(  # noqa: C901, PLR0911, PLR0912
     tab: BrowserTabState,
     kind: str,
@@ -183,9 +152,17 @@ async def _dispatch_single_act(  # noqa: C901, PLR0911, PLR0912
         await tab.page.keyboard.press(key)
         return {"key": key}
     if kind == "hover":
-        return await _dispatch_hover_act(tab, request)
+        target = resolve_ref(tab, clean_str(request.get("ref")))
+        assert target is not None
+        await dispatch_hover(tab.page, target)
+        return {}
     if kind == "drag":
-        return await _dispatch_drag_act(tab, request)
+        start = resolve_ref(tab, clean_str(request.get("startRef")))
+        end = resolve_ref(tab, clean_str(request.get("endRef")))
+        assert start is not None
+        assert end is not None
+        await dispatch_drag(tab.page, start, end)
+        return {}
     if kind == "select":
         target = resolve_ref(tab, clean_str(request.get("ref")))
         values = request.get("values")

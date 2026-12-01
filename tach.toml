@@ -18577,6 +18577,7 @@ visibility = [
 path = "mindroom.browser.page_forms"
 depends_on = []
 visibility = [
+    "mindroom.browser.cdp_targeting",
     "mindroom.browser.page_act",
 ]
 
@@ -18616,7 +18617,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.browser.cdp_targeting"
-depends_on = []
+depends_on = ["mindroom.browser.page_forms"]
 visibility = [
     "mindroom.browser.page_act",
     "mindroom.browser.page_snapshot",

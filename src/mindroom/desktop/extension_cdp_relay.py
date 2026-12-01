@@ -44,7 +44,7 @@ class _TabSession:
 
 
 @dataclass(frozen=True, slots=True)
-class _ChildTarget:
+class _ChildSession:
     chrome_tab_id: int
     session_id: str
     target_id: str
@@ -55,7 +55,7 @@ class _ChildTarget:
 class _VirtualSession:
     chrome_tab_id: int
     target_id: str
-    parent_session_id: str | None = None
+    parent_session_id: str
     child_session_id: str | None = None
 
 
@@ -93,8 +93,7 @@ class ExtensionCDPRelay:
         self._tab_sessions: dict[int, _TabSession] = {}
         self._session_to_tab: dict[str, int] = {}
         self._target_to_tab: dict[str, int] = {}
-        self._child_session_to_tab: dict[str, int] = {}
-        self._child_targets: dict[str, _ChildTarget] = {}
+        self._child_sessions: dict[str, _ChildSession] = {}
         self._browser_sessions: set[str] = set()
         self._virtual_sessions: dict[str, _VirtualSession] = {}
         self._pending_events: deque[dict[str, Any]] = deque()
@@ -171,8 +170,7 @@ class ExtensionCDPRelay:
             self._tab_sessions,
             self._session_to_tab,
             self._target_to_tab,
-            self._child_session_to_tab,
-            self._child_targets,
+            self._child_sessions,
             self._virtual_sessions,
         ):
             mapping.clear()
@@ -298,9 +296,7 @@ class ExtensionCDPRelay:
         target_id: str | None = None,
         parent_session_id: str | None = None,
     ) -> None:
-        params: dict[str, Any] = {"sessionId": session_id}
-        if target_id is not None:
-            params["targetId"] = target_id
+        params: dict[str, Any] = {"sessionId": session_id, **({"targetId": target_id} if target_id else {})}
         event: dict[str, Any] = {"method": "Target.detachedFromTarget", "params": params}
         if parent_session_id is not None:
             event["sessionId"] = parent_session_id
@@ -312,27 +308,27 @@ class ExtensionCDPRelay:
         target_id: str,
         target_info: dict[str, Any],
         *,
-        parent_session_id: str | None = None,
+        parent_session_id: str,
         child_session_id: str | None = None,
     ) -> str:
         virtual_sid = f"ext-vsession-{uuid4().hex[:12]}"
         self._virtual_sessions[virtual_sid] = _VirtualSession(
-            chrome_tab_id=chrome_tab_id,
-            target_id=target_id,
-            parent_session_id=parent_session_id,
-            child_session_id=child_session_id,
+            chrome_tab_id,
+            target_id,
+            parent_session_id,
+            child_session_id,
         )
-        event: dict[str, Any] = {
-            "method": "Target.attachedToTarget",
-            "params": {
-                "sessionId": virtual_sid,
-                "targetInfo": {**target_info, "attached": True},
-                "waitingForDebugger": False,
+        self._enqueue_ws_event(
+            {
+                "method": "Target.attachedToTarget",
+                "sessionId": parent_session_id,
+                "params": {
+                    "sessionId": virtual_sid,
+                    "targetInfo": {**target_info, "attached": True},
+                    "waitingForDebugger": False,
+                },
             },
-        }
-        if parent_session_id is not None:
-            event["sessionId"] = parent_session_id
-        self._enqueue_ws_event(event)
+        )
         return virtual_sid
 
     def _detach_virtual_sessions(self, predicate: Callable[[_VirtualSession], bool]) -> None:
@@ -341,20 +337,21 @@ class ExtensionCDPRelay:
             self._emit_detached(vsid, target_id=virtual.target_id, parent_session_id=virtual.parent_session_id)
 
     def _cleanup_child_session(self, child_sid: str) -> None:
-        self._child_session_to_tab.pop(child_sid, None)
-        for tid in [tid for tid, child in self._child_targets.items() if child.session_id == child_sid]:
-            self._child_targets.pop(tid, None)
+        self._child_sessions.pop(child_sid, None)
         self._detach_virtual_sessions(lambda virtual: virtual.child_session_id == child_sid)
+
+    def _child_for_target(self, target_id: object) -> _ChildSession | None:
+        if not isinstance(target_id, str) or not target_id:
+            return None
+        return next((child for child in self._child_sessions.values() if child.target_id == target_id), None)
 
     def _cleanup_and_detach_tab(self, chrome_tab_id: int) -> None:
         if (session := self._tab_sessions.pop(chrome_tab_id, None)) is None:
             return
         self._session_to_tab.pop(session.session_id, None)
         self._target_to_tab.pop(session.target_id, None)
-        for child_sid in [sid for sid, tid in self._child_session_to_tab.items() if tid == chrome_tab_id]:
-            self._child_session_to_tab.pop(child_sid, None)
-        for child_tid in [tid for tid, child in self._child_targets.items() if child.chrome_tab_id == chrome_tab_id]:
-            self._child_targets.pop(child_tid, None)
+        for child_sid in [sid for sid, child in self._child_sessions.items() if child.chrome_tab_id == chrome_tab_id]:
+            self._child_sessions.pop(child_sid, None)
         self._detach_virtual_sessions(lambda virtual: virtual.chrome_tab_id == chrome_tab_id)
         if session.announced:
             session.announced = False
@@ -401,21 +398,6 @@ class ExtensionCDPRelay:
     def _tab_id_for_target(self, target_id: object) -> int | None:
         return self._target_to_tab.get(target_id) if isinstance(target_id, str) else None
 
-    def _cdp_get_version(self) -> dict[str, Any]:
-        raw_ua = self._peer.user_agent or ""
-        match = _CHROME_VERSION_RE.search(raw_ua)
-        product = f"Chrome/{match.group(1)}" if match else _DEFAULT_CHROME_PRODUCT
-        ua = raw_ua.replace("HeadlessChrome/", "Chrome/").replace("Headless", "").strip() or f"Mozilla/5.0 {product}"
-        return {"protocolVersion": "1.3", "product": product, "revision": "0", "userAgent": ua, "jsVersion": ""}
-
-    def _cdp_get_target_info(self, raw_tid: object) -> dict[str, Any]:
-        tid = self._tab_id_for_target(raw_tid)
-        if tid is not None and (session := self._tab_sessions.get(tid)) is not None:
-            return {"targetInfo": session.target_info}
-        if isinstance(raw_tid, str) and (child := self._child_targets.get(raw_tid)) is not None:
-            return {"targetInfo": child.target_info}
-        return {"targetInfo": _BROWSER_TARGET_INFO}
-
     async def _handle_root_command(
         self,
         method: str,
@@ -424,11 +406,13 @@ class ExtensionCDPRelay:
         parent_session_id: str | None = None,
     ) -> dict[str, Any]:
         if method == "Browser.getVersion":
-            return self._cdp_get_version()
-        if method == "Target.attachToBrowserTarget":
-            browser_sid = f"ext-bsession-{uuid4().hex[:12]}"
-            self._browser_sessions.add(browser_sid)
-            return {"sessionId": browser_sid}
+            raw_ua = self._peer.user_agent or ""
+            match = _CHROME_VERSION_RE.search(raw_ua)
+            product = f"Chrome/{match.group(1)}" if match else _DEFAULT_CHROME_PRODUCT
+            ua = (
+                raw_ua.replace("HeadlessChrome/", "Chrome/").replace("Headless", "").strip() or f"Mozilla/5.0 {product}"
+            )
+            return {"protocolVersion": "1.3", "product": product, "revision": "0", "userAgent": ua, "jsVersion": ""}
         if method == "Target.setAutoAttach":
             if parent_session_id is None:
                 async with self._attach_gate:
@@ -436,10 +420,19 @@ class ExtensionCDPRelay:
                     for session in list(self._tab_sessions.values()):
                         self._emit_attached(session)
             return {}
-        if method in {"Target.setDiscoverTargets", "Browser.setDownloadBehavior", "Target.getBrowserContexts"}:
-            return {"browserContextIds": []} if method == "Target.getBrowserContexts" else {}
+        if method in {"Target.setDiscoverTargets", "Browser.setDownloadBehavior"}:
+            return {}
+        if method == "Target.getBrowserContexts":
+            return {"browserContextIds": []}
         if method == "Target.getTargetInfo":
-            return self._cdp_get_target_info(params.get("targetId"))
+            raw_tid = params.get("targetId")
+            tid = self._tab_id_for_target(raw_tid)
+            session = self._tab_sessions.get(tid) if tid is not None else None
+            child = self._child_for_target(raw_tid) if session is None else None
+            info = (
+                session.target_info if session is not None else (child.target_info if child else _BROWSER_TARGET_INFO)
+            )
+            return {"targetInfo": info}
         if method in {"Target.createBrowserContext", "Target.disposeBrowserContext"}:
             msg = "Browser contexts cannot be created or disposed in extension mode."
             raise ExtensionRPCError(msg, code=-32000)
@@ -464,16 +457,19 @@ class ExtensionCDPRelay:
         parent_session_id: str | None = None,
     ) -> dict[str, Any]:
         sid, tid = params.get("sessionId"), params.get("targetId")
-        if isinstance(sid, str):
-            if (virtual := self._virtual_sessions.pop(sid, None)) is not None:
-                self._emit_detached(sid, target_id=virtual.target_id, parent_session_id=virtual.parent_session_id)
-                return {}
-            if parent_session_id is None and sid in self._browser_sessions:
-                self._browser_sessions.discard(sid)
-                self._detach_virtual_sessions(lambda virtual: virtual.parent_session_id == sid)
-                self._emit_detached(sid)
-                return {}
         if parent_session_id is not None:
+            if (
+                isinstance(sid, str)
+                and (virtual := self._virtual_sessions.get(sid)) is not None
+                and virtual.parent_session_id == parent_session_id
+            ):
+                self._virtual_sessions.pop(sid, None)
+                self._emit_detached(sid, target_id=virtual.target_id, parent_session_id=virtual.parent_session_id)
+            return {}
+        if isinstance(sid, str) and sid in self._browser_sessions:
+            self._browser_sessions.discard(sid)
+            self._detach_virtual_sessions(lambda virtual: virtual.parent_session_id == sid)
+            self._emit_detached(sid)
             return {}
         tab_id = (self._session_to_tab.get(sid) if isinstance(sid, str) else None) or self._tab_id_for_target(tid)
         if tab_id is not None:
@@ -499,25 +495,25 @@ class ExtensionCDPRelay:
         if tab_id is not None:
             async with self._attach_gate:
                 if (session := self._tab_sessions.get(tab_id)) is not None:
-                    if parent_session_id is None and not session.announced:
+                    if parent_session_id is None:
                         self._emit_attached(session)
                         return {"sessionId": session.session_id}
-                    virtual_sid = self._attach_virtual_session(
+                    vsid = self._attach_virtual_session(
                         tab_id,
                         session.target_id,
                         session.target_info,
                         parent_session_id=parent_session_id,
                     )
-                    return {"sessionId": virtual_sid}
-        if isinstance(target_id, str) and (child := self._child_targets.get(target_id)) is not None:
-            virtual_sid = self._attach_virtual_session(
+                    return {"sessionId": vsid}
+        if parent_session_id is not None and (child := self._child_for_target(target_id)) is not None:
+            vsid = self._attach_virtual_session(
                 child.chrome_tab_id,
                 child.target_id,
                 child.target_info,
                 parent_session_id=parent_session_id,
                 child_session_id=child.session_id,
             )
-            return {"sessionId": virtual_sid}
+            return {"sessionId": vsid}
         msg = f"Target not found: {target_id!r}"
         raise ExtensionRPCError(msg, code=-32000)
 
@@ -528,6 +524,10 @@ class ExtensionCDPRelay:
         *,
         parent_session_id: str | None = None,
     ) -> dict[str, Any]:
+        if method == "Target.attachToBrowserTarget":
+            browser_sid = f"ext-bsession-{uuid4().hex[:12]}"
+            self._browser_sessions.add(browser_sid)
+            return {"sessionId": browser_sid}
         if method == "Target.createTarget":
             return await self._cdp_create_target(params)
         if method == "Target.detachFromTarget":
@@ -556,8 +556,8 @@ class ExtensionCDPRelay:
             return virtual.chrome_tab_id, virtual.child_session_id
         if (chrome_tab_id := self._session_to_tab.get(session_id)) is not None:
             return chrome_tab_id, None
-        if (chrome_tab_id := self._child_session_to_tab.get(session_id)) is not None:
-            return chrome_tab_id, session_id
+        if (child := self._child_sessions.get(session_id)) is not None:
+            return child.chrome_tab_id, session_id
         msg = "Session with given id not found"
         raise ExtensionRPCError(msg, code=-32001)
 
@@ -629,15 +629,11 @@ class ExtensionCDPRelay:
         outbound_sid = source_sid if isinstance(source_sid, str) and source_sid else session.session_id
         child_sid = cdp_params.get("sessionId")
         if cdp_method == "Target.attachedToTarget" and isinstance(child_sid, str) and child_sid:
-            self._child_session_to_tab[child_sid] = session.chrome_tab_id
             raw_info = cdp_params.get("targetInfo")
-            if isinstance(raw_info, dict) and isinstance(child_tid := raw_info.get("targetId"), str) and child_tid:
-                self._child_targets[child_tid] = _ChildTarget(
-                    chrome_tab_id=session.chrome_tab_id,
-                    session_id=child_sid,
-                    target_id=child_tid,
-                    target_info=dict(raw_info),
-                )
+            target_info = dict(raw_info) if isinstance(raw_info, dict) else {}
+            raw_tid = target_info.get("targetId")
+            child_tid = raw_tid if isinstance(raw_tid, str) else ""
+            self._child_sessions[child_sid] = _ChildSession(session.chrome_tab_id, child_sid, child_tid, target_info)
         elif cdp_method == "Target.detachedFromTarget" and isinstance(child_sid, str):
             self._cleanup_child_session(child_sid)
         self._enqueue_ws_event({"method": cdp_method, "params": cdp_params, "sessionId": outbound_sid})
