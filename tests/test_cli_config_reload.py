@@ -52,14 +52,16 @@ def test_operator_key_uses_proxies_only_over_https(
     assert routed_through_proxy == [expected_proxy]
 
 
-@pytest.mark.parametrize("source", ["- item\n", "42\n"])
+@pytest.mark.parametrize("source", ["[]\n", "- item\n", "42\n"])
 def test_non_mapping_source_returns_json_error(tmp_path: Path, source: str) -> None:
-    """Nonempty scalar/list YAML roots must not escape the CLI error boundary."""
+    """Non-mapping roots produce a specific diagnostic, even for an empty list."""
     path = tmp_path / "config.yaml"
     path.write_text(source)
     result = runner.invoke(app, ["config", "check-applied", "--path", str(path), "--json"])
     assert result.exit_code == 2
-    assert json.loads(result.stdout)["status"] == "unavailable"
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "unavailable"
+    assert "must be a YAML mapping" in payload["detail"]
 
 
 @pytest.mark.parametrize("command", ["fingerprint", "check-applied"])

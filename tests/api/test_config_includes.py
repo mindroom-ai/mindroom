@@ -391,6 +391,7 @@ class TestEmptyDirectoryIncludes:
         pytest.param(None, id="valid"),
         pytest.param("agents: !include missing.yaml\n", id="missing-file"),
         pytest.param("agents: !include broken.yaml\n", id="malformed-child"),
+        pytest.param("!include list.yaml\n", id="included-list-root"),
         pytest.param("agents: !include_dir_merge_named missing/\n", id="missing-directory"),
         pytest.param(
             "teams: !include_dir_merge_named entries/\ndefaults: [broken\n",
@@ -421,6 +422,7 @@ def test_structured_writes_recheck_includes_before_watcher_reload(
     payload["timezone"] = "Europe/Amsterdam"
     if failing_source is not None:
         runtime_paths.config_path.with_name("broken.yaml").write_text("operator: [broken\n", encoding="utf-8")
+        runtime_paths.config_path.with_name("list.yaml").write_text("- a\n", encoding="utf-8")
         runtime_paths.config_path.write_text(failing_source, encoding="utf-8")
         with pytest.raises(yaml.YAMLError):
             load_config(runtime_paths)
@@ -443,6 +445,7 @@ def test_structured_writes_recheck_includes_before_watcher_reload(
     "broken_source",
     [
         pytest.param("agents: [broken\n", id="plain"),
+        pytest.param("[]\n", id="non-mapping-root"),
         pytest.param("# agents: !include missing.yaml\nagents: [broken\n", id="comment"),
         pytest.param("timezone: '!include missing.yaml'\nagents: [broken\n", id="single-quoted"),
         pytest.param('timezone: "!expand missing.yaml"\nagents: [broken\n', id="double-quoted"),
@@ -871,6 +874,24 @@ class TestRawSourceWithIncludes:
 
         assert exc_info.value.status_code == 422
         assert api_snapshot(split_app).runtime_paths.config_path.read_text(encoding="utf-8") == top_before
+
+    @pytest.mark.parametrize("source", ["false", "0", "[]", '""', "- a", '"text"', "42", "!include list.yaml"])
+    def test_raw_replace_rejects_non_mapping_roots(self, split_app: FastAPI, source: str) -> None:
+        """An invalid root returns 422 without writing or publishing the new source."""
+        before = api_snapshot(split_app)
+        path = before.runtime_paths.config_path
+        original = path.read_bytes()
+        child = path.with_name("list.yaml")
+        child.write_bytes(b"- a\n")
+
+        with pytest.raises(HTTPException) as exc_info:
+            save_raw_config(request_for(split_app), source)
+
+        assert exc_info.value.status_code == 422
+        assert "must be a YAML mapping" in str(exc_info.value.detail)
+        assert path.read_bytes() == original
+        assert child.read_bytes() == b"- a\n"
+        assert api_snapshot(split_app) is before
 
     def test_raw_replace_rejects_access_migration_with_include(self, split_app: FastAPI) -> None:
         """The raw editor must reject rather than persist a legacy split configuration."""

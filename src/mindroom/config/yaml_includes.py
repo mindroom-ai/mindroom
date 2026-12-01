@@ -41,7 +41,7 @@ _YAML_SUFFIXES = (".yaml", ".yml")
 
 
 class ConfigIncludeError(yaml.YAMLError):
-    """User-facing error raised when resolving config ``!include`` tags fails."""
+    """User-facing error for an invalid config YAML root or ``!include`` tag."""
 
 
 class _IncludeLoader(SafeLoader):  # ty: ignore[unsupported-base] - both safe loader variants have the same interface
@@ -451,7 +451,14 @@ def load_yaml_config_source_with_digests(
     except (yaml.YAMLError, OSError, UnicodeError) as exc:
         attach_partial_source_files(exc, frozenset(files_read))
         raise
-    return cast("dict[str, Any]", data or {}), files_read, uses_includes
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        msg = f"Configuration root in '{top.name}' must be a YAML mapping, got {type(data).__name__}"
+        exc = ConfigIncludeError(msg)
+        attach_partial_source_files(exc, frozenset(files_read), uses_includes=uses_includes)
+        raise exc
+    return data, files_read, uses_includes
 
 
 def load_yaml_config_source(path: Path) -> tuple[dict[str, Any], frozenset[Path]]:
