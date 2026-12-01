@@ -269,7 +269,7 @@ class MemoryTools(Toolkit):
             await add_agent_memory(
                 content,
                 self._agent_name,
-                config,
+                self._live_policy_config(),
                 self._runtime_paths,
                 metadata={"source": "explicit_tool"},
                 execution_identity=self._execution_identity,

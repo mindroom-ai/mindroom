@@ -159,13 +159,9 @@ def model_api_key(model_config: ModelConfig, runtime_paths: RuntimePaths) -> str
 
 
 def anthropic_auth_header_overrides_key(runtime_paths: RuntimePaths) -> bool:
-    """Whether the direct Anthropic SDK reads a replacement credential from process headers."""
+    """Whether a process header replaces the SDK's X-Api-Key; Authorization is sent alongside it."""
     headers = runtime_paths.process_env.get("ANTHROPIC_CUSTOM_HEADERS", "")
-    return any(
-        line.split(":", 1)[0].strip().casefold() in {"x-api-key", "authorization"}
-        for line in headers.splitlines()
-        if ":" in line
-    )
+    return any(line.split(":", 1)[0].strip().casefold() == "x-api-key" for line in headers.splitlines() if ":" in line)
 
 
 def model_uses_own_credential(model_name: str, model_config: ModelConfig, runtime_paths: RuntimePaths) -> bool:

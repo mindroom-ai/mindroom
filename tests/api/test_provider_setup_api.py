@@ -364,13 +364,15 @@ def test_connect_anthropic_uses_models_endpoint_and_reports_remaining_openrouter
 
 
 @pytest.mark.parametrize(
-    ("params", "headers", "status"),
+    ("params", "headers", "model_headers", "status"),
     [
-        ({"profile": "company"}, "", 403),
-        ({"config": {"profile": "company"}}, "", 403),
-        ({}, "X-Trace: hello\nAUTHORIZATION: Bearer private", 403),
-        ({}, "x-API-KEY: private", 403),
-        ({}, "X-Trace: hello", 200),
+        ({"profile": "company"}, "", {}, 403),
+        ({"config": {"profile": "company"}}, "", {}, 403),
+        ({}, "X-Trace: hello\nAUTHORIZATION: Bearer private", {}, 200),
+        ({}, "x-API-KEY: private", {}, 403),
+        ({}, "X-Trace: hello", {}, 200),
+        ({}, "", {"Authorization": "Bearer private"}, 200),
+        ({}, "", {"X-Api-Key": "private"}, 403),
     ],
 )
 def test_anthropic_connect_requires_a_proven_default_endpoint_and_shared_key_consumer(
@@ -378,12 +380,13 @@ def test_anthropic_connect_requires_a_proven_default_endpoint_and_shared_key_con
     monkeypatch: pytest.MonkeyPatch,
     params: dict[str, object],
     headers: str,
+    model_headers: dict[str, str],
     status: int,
 ) -> None:
-    """SDK profiles can redirect the endpoint, and environment auth headers can replace the key."""
+    """SDK profiles can redirect the endpoint, and only X-Api-Key in either header source replaces the shared key."""
     config = _hosted_config()
     model = config.models["sonnet"]
-    model.extra_kwargs = {"client_params": params}
+    model.extra_kwargs = {"client_params": params, "default_headers": model_headers}
     model.tags = ["trusted"]
     config.ai_policy = AIPolicyConfig(default=["trusted"])
     snapshot = api_snapshot(app)

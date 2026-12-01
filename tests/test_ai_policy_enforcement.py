@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import socket
 from dataclasses import replace
 from typing import TYPE_CHECKING, Never
@@ -13,6 +14,7 @@ import nio
 import pytest
 from structlog.testing import capture_logs
 
+import mindroom.custom_tools.memory as memory_tool_module
 import mindroom.embeddings.signatures as embedder_signatures
 import mindroom.knowledge.rerank as rerank_module
 import mindroom.memory._file_backend as file_memory_module
@@ -48,6 +50,7 @@ from mindroom.llm.media import Audio
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, TurnCompleted
 from mindroom.matrix_rtc import call_backends
+from mindroom.memory import MemorySearchOutcome
 from mindroom.message_target import MessageTarget
 from mindroom.providers import registry
 from mindroom.reactive_triggers.models import (
@@ -944,6 +947,49 @@ async def test_retained_memory_tool_checks_live_mem0_policy(
     assert retained.memory.embedder.config.host == config.memory.embedder.config.host
     assert retained.ai_policy is live.ai_policy
     assert forbid_outbound_network == ["ensure_optional_deps"]
+
+
+@pytest.mark.asyncio
+async def test_memory_add_rechecks_live_policy_after_similar_lookup(
+    runtime_paths: RuntimePaths,
+    forbid_outbound_network: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reload during the similar-memory search must stop the later Mem0 extraction."""
+    config = Config.model_validate(
+        {
+            "agents": {"agent": {"display_name": "Agent"}},
+            "ai_policy": {"default": ["trusted"]},
+            "memory": {
+                "backend": "mem0",
+                "embedder": {"tags": ["trusted"]},
+                "llm": {"provider": "openai", "tags": ["trusted"]},
+            },
+        },
+    )
+    live = config
+    context = _retained_tool_context(config, runtime_paths, lambda: live)
+    toolkit = MemoryTools("agent", config, runtime_paths, context.execution_identity)
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    async def paused_search(*_args: object, **_kwargs: object) -> MemorySearchOutcome:
+        started.set()
+        await resume.wait()
+        return MemorySearchOutcome(results=[])
+
+    monkeypatch.setattr(memory_tool_module, "search_agent_memories", paused_search)
+    prepare = Mock(wraps=memory_module._get_memory_config)
+    monkeypatch.setattr(memory_module, "_get_memory_config", prepare)
+    with tool_runtime_context(context):
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            result = tasks.create_task(toolkit.memory(action="add", content="notes"))
+            await started.wait()
+            live = config.model_copy(update={"ai_policy": AIPolicyConfig(default=["trusted"], purposes={"memory": []})})
+            resume.set()
+
+    assert "memory.llm is blocked for memory" in result.result()
+    prepare.assert_not_called()
+    assert forbid_outbound_network == []
 
 
 @pytest.mark.asyncio

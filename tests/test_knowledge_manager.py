@@ -146,8 +146,11 @@ from mindroom.logging_config import subprocess_logging_env
 from mindroom.memory_scope_ids import agent_scope_user_id
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.runtime_resolution import resolve_agent_runtime
+from mindroom.tool_system.runtime_context import DetachedRequesterContext, detached_requester_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
+from tests.agent_tool_helpers import call_entrypoint
 from tests.api.conftest import publish_api_config
+from tests.authorization_helpers import isolated_membership_index
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.cpu_budget_helpers import cpu_budget
 from tests.knowledge_test_support import (
@@ -677,6 +680,60 @@ def _published_result_index(
         status=RefreshStatus(),
         availability=KnowledgeAvailability.READY,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["deny-embedding", "revoke-tags", "change-endpoint"])
+async def test_retained_knowledge_search_rechecks_live_embedder_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """A retained search tool cannot send a query to an embedder the current config no longer allows."""
+    paths = test_runtime_paths(tmp_path)
+    config = Config.model_validate(
+        {
+            "agents": {"agent": {"display_name": "Agent", "knowledge_bases": ["docs"]}},
+            "knowledge_bases": {"docs": {"path": str(tmp_path / "docs")}},
+            "ai_policy": {"default": ["trusted"]},
+            "memory": {"embedder": {"tags": ["trusted"]}},
+        },
+    )
+    published = _published_result_index("docs", runtime_paths=paths)
+    assert published.reader is not None
+    embed = AsyncMock(wraps=published.reader.embedder.aembed)
+    monkeypatch.setattr(published.reader.embedder, "aembed", embed)
+    monkeypatch.setattr(knowledge_utils, "get_published_index", lambda *_a, **_kw: published)
+    knowledge = resolve_agent_knowledge_access("agent", config, paths).knowledge
+    assert knowledge is not None
+    search = knowledge.search_function(memory_search_available=False)
+    assert "result from docs" in str(await call_entrypoint(search, query="docs"))
+    embed.assert_awaited_once()
+    embed.reset_mock()
+
+    live = config.model_copy(deep=True)
+    assert live.ai_policy is not None
+    match change:
+        case "deny-embedding":
+            live.ai_policy.purposes["embedding"] = []
+        case "revoke-tags":
+            live.memory.embedder.tags.clear()
+        case "change-endpoint":
+            live.memory.embedder.config.host = "https://new-embedder.example.test"
+    authority = DetachedRequesterContext(
+        "@user:example.org",
+        config,
+        paths,
+        isolated_membership_index(),
+        lambda: live,
+        None,
+    )
+
+    with detached_requester_context(authority):
+        result = await call_entrypoint(search, query="private query")
+
+    assert result == "Error searching knowledge base: AIPolicyError"
+    embed.assert_not_called()
 
 
 @pytest.mark.asyncio

@@ -105,8 +105,10 @@ def _has_auth_header_override(model: ModelConfig) -> bool:
         client.get("default_headers"),
         request.get("extra_headers") if isinstance(request, Mapping) else None,
     )
+    # Anthropic sends a bearer token alongside its key, unlike the OpenAI SDK's Authorization override.
+    auth_headers = {"x-api-key"} if provider_route(model.provider) == "anthropic" else _AUTH_HEADERS
     return any(
-        any(isinstance(key, str) and key.casefold() in _AUTH_HEADERS for key in headers)
+        any(isinstance(key, str) and key.casefold() in auth_headers for key in headers)
         if isinstance(headers, Mapping)
         else bool(headers)
         for headers in layers

@@ -976,7 +976,7 @@ def test_a_provider_without_a_key_check_gets_one_no_key_check_warning_whatever_i
     ("params", "headers", "probes"),
     [
         ({"profile": "company"}, "", 0),
-        ({}, "X-Trace: hello\nAUTHORIZATION: Bearer private", 0),
+        ({}, "X-Trace: hello\nAUTHORIZATION: Bearer private", 1),
         ({}, "x-API-KEY: private", 0),
         ({}, "X-Trace: hello", 1),
     ],
@@ -1011,6 +1011,26 @@ def test_doctor_does_not_probe_unbound_anthropic_keys_under_policy(
     assert _check_providers(config, runtime_paths) == (probes, 0, 0)
     assert len(sent) == probes
     assert ("no permitted destination" in capsys.readouterr().out) == (probes == 0)
+
+
+def test_doctor_does_not_probe_an_anthropic_gateway_key_with_bearer_header_and_no_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The gateway receives both headers; its key must not go to the public Anthropic API."""
+    paths = _runtime_with_env(
+        tmp_path,
+        {"ANTHROPIC_API_KEY": "gateway-key"},
+        {"ANTHROPIC_CUSTOM_HEADERS": "Authorization: Bearer gw-token"},
+    )
+    sent = _record_key_checks(monkeypatch)
+    config = Config(
+        models={"default": ModelConfig(provider="anthropic", id="test", extra_kwargs={"base_url": _GATEWAY})},
+    )
+
+    assert config.ai_policy is None
+    assert _check_providers(config, paths) == (0, 0, 1)
+    assert sent == []
 
 
 def test_doctor_skips_an_endpoint_model_when_the_credential_store_is_unreadable(
@@ -1658,28 +1678,34 @@ def test_memory_llm_key_is_checked_at_the_provider_s_own_api_without_endpoint_se
 
 
 @pytest.mark.parametrize(
-    "headers",
-    ["X-Api-Key: replacement", "anthropic-beta: test\nAuthorization: Bearer replacement"],
+    ("headers", "overrides_key"),
+    [("X-Api-Key: replacement", True), ("anthropic-beta: test\nAuthorization: Bearer replacement", False)],
 )
 @pytest.mark.parametrize("inline", [False, True], ids=["shared-key", "inline-key"])
-def test_memory_llm_anthropic_auth_header_skips_key_probe(
+def test_memory_llm_anthropic_only_key_header_replaces_key(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     headers: str,
     inline: bool,
+    overrides_key: bool,
 ) -> None:
-    """Mem0 uses the header credential, so doctor does not send either key to the public API."""
+    """An explicit X-Api-Key replaces the configured key, but a bearer token coexists with it."""
     paths = _runtime_with_env(tmp_path, {"ANTHROPIC_API_KEY": "sk-shared"}, {"ANTHROPIC_CUSTOM_HEADERS": headers})
     sent = _record_key_checks(monkeypatch)
     llm_config = {"model": "m", **({"api_key": "sk-inline"} if inline else {})}
     config = Config(memory={"backend": "mem0", "llm": {"provider": "anthropic", "config": llm_config}})
 
-    assert _check_memory_llm(config, paths) == (0, 0, 1)
-    assert sent == []
-    output = " ".join(capsys.readouterr().out.split())
-    assert "API key not checked" in output
-    assert "ANTHROPIC_CUSTOM_HEADERS" in output
+    assert _check_memory_llm(config, paths) == ((0, 0, 1) if overrides_key else (1, 0, 0))
+    if overrides_key:
+        assert sent == []
+        output = " ".join(capsys.readouterr().out.split())
+        assert "API key not checked" in output
+        assert "ANTHROPIC_CUSTOM_HEADERS" in output
+    else:
+        [(url, request_headers)] = sent
+        assert url == "https://api.anthropic.com/v1/models"
+        assert request_headers["x-api-key"] == ("sk-inline" if inline else "sk-shared")
 
 
 def test_memory_llm_lines_name_a_model_that_looks_like_markup_as_written(

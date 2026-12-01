@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING
 
-from mindroom.ai_policy import retained_destination
+from mindroom.ai_policy import require_tags_allowed, retained_destination
 from mindroom.config.resolution import agent_knowledge_base_ids
 from mindroom.embeddings.errors import extract_classified_embedder_detail
 from mindroom.knowledge.availability import KnowledgeAvailability
@@ -38,6 +38,8 @@ if TYPE_CHECKING:
     from mindroom.config.knowledge import RerankerConfig
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.knowledge.index_reader import PublishedIndexReader
+    from mindroom.knowledge.read_protocol import SearchHit
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.knowledge.rerank import Reranker
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -213,6 +215,20 @@ async def _resolve_base_knowledge_async(
     )
 
 
+@dataclass(frozen=True)
+class _PolicyCheckedIndex:
+    """A published semantic reader whose pinned embedder still needs permission at query time."""
+
+    reader: PublishedIndexReader
+    config: Config
+
+    async def asearch(self, query: str, *, limit: int) -> list[SearchHit]:
+        if (live := live_runtime_config()) is not None and live.ai_policy is not None:
+            embedder = retained_destination(self.config.memory.embedder, live.memory.embedder)
+            require_tags_allowed(live.ai_policy, purpose="embedding", destination="memory.embedder", tags=embedder.tags)
+        return await self.reader.asearch(query, limit=limit)
+
+
 def _finish_base_knowledge_resolution(
     base_id: str,
     *,
@@ -236,7 +252,10 @@ def _finish_base_knowledge_resolution(
         lookup = lookup.while_refreshing()
     availability = ready_index_effective_availability(lookup, config, wall_now=wall_now)
     source = (
-        KnowledgeSource(description=_knowledge_source_description(base_id, config), index=lookup.reader)
+        KnowledgeSource(
+            description=_knowledge_source_description(base_id, config),
+            index=_PolicyCheckedIndex(lookup.reader, config),
+        )
         if lookup.reader is not None
         else None
     )
