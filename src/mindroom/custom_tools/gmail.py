@@ -166,10 +166,6 @@ _FILTER_ACTION_FIELDS: dict[str, str] = {
 }
 # Google's reasons for a token that lacks the scope a request needs.
 _SCOPE_ERROR_REASONS = frozenset({"ACCESS_TOKEN_SCOPE_INSUFFICIENT", "insufficientPermissions"})
-_FILTER_SCOPE_GUIDANCE = (
-    "This Gmail connection lacks the gmail.settings.basic permission that filter changes need. "
-    "Reconnect Gmail to grant it, then retry"
-)
 _SIMPLE_LABEL_MUTATIONS: dict[str, tuple[dict[str, list[str]], str, str]] = {
     "mark_read": ({"removeLabelIds": ["UNREAD"]}, "Email {id} marked as read.", "marking as read"),
     "mark_unread": ({"addLabelIds": ["UNREAD"]}, "Email {id} marked as unread.", "marking as unread"),
@@ -364,13 +360,19 @@ def _filter_view(gmail_filter: dict[str, Any], label_names: dict[str, str]) -> d
     return {"id": gmail_filter.get("id"), "criteria": gmail_filter.get("criteria", {}), "action": action}
 
 
-def _filter_change_error(operation: str, exc: HttpError) -> str:
+def _filter_change_error(operation: str, exc: HttpError, *, managed_oauth: bool) -> str:
     """Explain a refused filter change, naming the filter permission only when Google says the token lacks it."""
     details = exc.error_details if isinstance(exc.error_details, list) else []
     lacks_scope = exc.resp.status == 403 and any(
         isinstance(detail, dict) and detail.get("reason") in _SCOPE_ERROR_REASONS for detail in details
     )
-    return google_http_error_result("Gmail", operation, exc, guidance=_FILTER_SCOPE_GUIDANCE if lacks_scope else None)
+    guidance = None
+    if lacks_scope:
+        credential = "connection" if managed_oauth else "credential"
+        guidance = f"This Gmail {credential} lacks the gmail.settings.basic permission that filter changes need"
+        if managed_oauth:
+            guidance += ". Reconnect Gmail to grant it, then retry"
+    return google_http_error_result("Gmail", operation, exc, guidance=guidance)
 
 
 def _validate_gmail_scopes(
@@ -411,6 +413,7 @@ class GmailTools(GoogleApiToolkit):
     _oauth_tool_name = "gmail"
     _google_api_name = "gmail"
     _google_api_version = "v1"
+    _oauth_validate_before_auth = ("gmail_filters",)
     _require_delegated_user_for_service_account: ClassVar[bool] = True
 
     default_scopes: ClassVar[list[str]] = [
@@ -458,7 +461,7 @@ class GmailTools(GoogleApiToolkit):
         get_draft: bool | None = True,
         list_drafts: bool | None = True,
         update_draft: bool | None = True,
-        list_filters: bool | None = True,
+        list_filters: bool | None = None,
         create_filter: bool | None = True,
         delete_filter: bool | None = True,
         include_tools: Sequence[str] | None = None,
@@ -475,6 +478,8 @@ class GmailTools(GoogleApiToolkit):
         self.include_html = include_html
         self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
         self._custom_instructions = instructions
+        if list_filters is None:
+            list_filters = bool(_GMAIL_READ_SCOPES.intersection(self.scopes))
 
         read_toggles: tuple[tuple[bool | None, str], ...] = (
             (get_latest_emails, "latest"),
@@ -514,9 +519,11 @@ class GmailTools(GoogleApiToolkit):
         self._draft_actions: tuple[str, ...] = tuple(action for enabled, action in draft_toggles if enabled)
         self._send_actions: tuple[str, ...] = tuple(action for enabled, action in send_toggles if enabled)
         self._manage_actions: tuple[str, ...] = tuple(action for enabled, action in manage_toggles if enabled)
-        self._filter_actions: tuple[str, ...] = tuple(
-            action for enabled, action in ((create_filter, "create"), (delete_filter, "delete")) if enabled
-        )
+        self._filter_actions: tuple[str, ...] = ()
+        if scopes is None or GOOGLE_GMAIL_SETTINGS_SCOPE in self.scopes:
+            self._filter_actions = tuple(
+                action for enabled, action in ((create_filter, "create"), (delete_filter, "delete")) if enabled
+            )
 
         selected: list[Callable[..., str]] = []
         if self._read_actions:
@@ -567,8 +574,13 @@ class GmailTools(GoogleApiToolkit):
             scopes=self.scopes,
         )
         # A service account gets only the scopes it asks for, and by default it never asks for gmail.settings.basic.
-        if self._should_fallback_to_original_auth() and GOOGLE_GMAIL_SETTINGS_SCOPE not in self.scopes:
+        if (
+            self._provided_credentials is None
+            and self._should_fallback_to_original_auth()
+            and GOOGLE_GMAIL_SETTINGS_SCOPE not in self.scopes
+        ):
             self.functions.pop("gmail_filters", None)
+            self._filter_actions = ()
 
     def _service_account_scopes(self) -> tuple[str, ...]:
         """Return Gmail service-account scopes, honoring explicit constructor scopes."""
@@ -577,7 +589,7 @@ class GmailTools(GoogleApiToolkit):
     def offered_function(self, function: ToolFunction) -> ToolFunction:
         """Restrict Gmail action enums and parameters to enabled actions, and confirm each filter change."""
         if matches_google_function(function.name, "gmail_filters"):
-            # A filter acts on all future mail, so a human confirms each change whatever the approval rules say.
+            # A filter acts on all future mail, so approval rules alone cannot skip confirmation.
             confirmed = replace(function, gate=ToolGate.CONFIRM)
             return restrict_actions(confirmed, self._filter_actions, action_fields=_FILTER_ACTION_FIELDS)
         restrictions: tuple[tuple[str, tuple[str, ...], dict[str, str]], ...] = (
@@ -1071,16 +1083,23 @@ class GmailTools(GoogleApiToolkit):
             try:
                 labels = self._labels(service)
                 label_names = {label["id"]: label["name"] for label in labels}
+                label_key = label_name.lower()
                 # Only user labels: a system label such as TRASH or SPAM would let a filter do more than it says.
                 label_id = next(
                     (
                         label["id"]
                         for label in labels
-                        if label.get("type") == "user" and label["name"].lower() == label_name.lower()
+                        if label.get("type") == "user" and label["name"].lower() == label_key
                     ),
                     None,
                 )
                 if label_id is None:
+                    if any(
+                        label.get("type") != "user" and label_key in (label["name"].lower(), label["id"].lower())
+                        for label in labels
+                    ):
+                        msg = f"Cannot use system label '{label_name}' in a filter; only user-created labels are supported."
+                        return json.dumps({"error": msg})
                     label_id = self._create_label(service, label_name)
                     label_names[label_id] = label_name
             except HttpError as exc:
@@ -1096,7 +1115,11 @@ class GmailTools(GoogleApiToolkit):
                 .execute()
             )
         except HttpError as exc:
-            return _filter_change_error("create_filter", exc)
+            return _filter_change_error(
+                "create_filter",
+                exc,
+                managed_oauth=self._provided_credentials is None and not self._should_fallback_to_original_auth(),
+            )
         return json.dumps(_filter_view(created, label_names))
 
     def _delete_filter(self, filter_id: str) -> str:
@@ -1104,7 +1127,11 @@ class GmailTools(GoogleApiToolkit):
         try:
             service.users().settings().filters().delete(userId="me", id=filter_id).execute()
         except HttpError as exc:
-            return _filter_change_error("delete_filter", exc)
+            return _filter_change_error(
+                "delete_filter",
+                exc,
+                managed_oauth=self._provided_credentials is None and not self._should_fallback_to_original_auth(),
+            )
         return json.dumps({"deleted": filter_id})
 
     def _remove_label(self, query: str, label_name: str, count: int) -> str:
@@ -1450,23 +1477,19 @@ class GmailTools(GoogleApiToolkit):
         """Create or delete Gmail filters, which act on all future incoming mail; filters never forward.
 
         - `create`: act on mail matching every given criterion (`from_address`, `to_address`, `subject`, Gmail `query`, `negated_query`, `has_attachment`): add `label_name` (created if missing), `archive`, `mark_as_read`, `star`, `mark_important`, or `never_important`
-        - `delete`: delete `filter_id` from `gmail_read(action='list_filters')`
+        - `delete`: delete `filter_id` from `list_filters` in this account
         """
         if action not in self._filter_actions:
             return json.dumps({"error": f"Gmail filter action {action!r} is disabled."})
-        if action == "delete":
-            resolved_filter_id = filter_id.strip() if filter_id else ""
-            if not resolved_filter_id:
-                return json.dumps({"error": "filter_id is required for Gmail filter action 'delete'."})
-            return self._write_scope_upgrade_result() or self._delete_filter(resolved_filter_id)
+        filter_id = filter_id.strip() if filter_id else ""
         criteria: dict[str, object] = {
             key: value
             for key, value in (
-                ("from", from_address),
-                ("to", to_address),
-                ("subject", subject),
-                ("query", query),
-                ("negatedQuery", negated_query),
+                ("from", from_address.strip()),
+                ("to", to_address.strip()),
+                ("subject", subject.strip()),
+                ("query", query.strip()),
+                ("negatedQuery", negated_query.strip()),
                 ("hasAttachment", has_attachment),
             )
             if value
@@ -1478,11 +1501,25 @@ class GmailTools(GoogleApiToolkit):
             if wanted
         ]
         label_name = label_name.strip()
-        refusals = (
-            (not criteria, "A Gmail filter needs at least one criterion."),
-            (mark_important and never_important, "Choose at most one of mark_important and never_important."),
-            (not (label_name or add or remove), "A Gmail filter needs at least one action."),
+        has_effect = bool(label_name or add or remove)
+        if action == "delete":
+            if criteria or has_effect:
+                return json.dumps({"error": "Gmail filter action 'delete' only accepts filter_id."})
+            if not filter_id:
+                return json.dumps({"error": "filter_id is required for Gmail filter action 'delete'."})
+        else:
+            refusals = (
+                (bool(filter_id), "Gmail filters cannot be updated in place; delete and recreate the filter instead."),
+                (not criteria, "A Gmail filter needs at least one criterion."),
+                (mark_important and never_important, "Choose at most one of mark_important and never_important."),
+                (not has_effect, "A Gmail filter needs at least one action."),
+            )
+            if refusal := next((message for refused, message in refusals if refused), None):
+                return json.dumps({"error": refusal})
+        if auth_result := self._ensure_structured_auth() or self._write_scope_upgrade_result():
+            return auth_result
+        return (
+            self._delete_filter(filter_id)
+            if action == "delete"
+            else self._create_filter(criteria, label_name, add, remove)
         )
-        if refusal := next((message for refused, message in refusals if refused), None):
-            return json.dumps({"error": refusal})
-        return self._write_scope_upgrade_result() or self._create_filter(criteria, label_name, add, remove)

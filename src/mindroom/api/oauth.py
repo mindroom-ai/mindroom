@@ -1310,7 +1310,7 @@ async def _complete_oauth_callback(
         raise
     except OAuthCredentialConflictError:
         raise
-    except OAuthClaimValidationError as exc:
+    except (OAuthClaimValidationError, OAuthUserFacingError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except OAuthProviderError as exc:
         logger.warning(

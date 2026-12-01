@@ -6722,7 +6722,7 @@
       },
       {
         "name": "gmail_filters",
-        "description": "Create or delete Gmail filters, which act on all future incoming mail; filters never forward.\n- `create`: act on mail matching every given criterion (`from_address`, `to_address`, `subject`, Gmail `query`, `negated_query`, `has_attachment`): add `label_name` (created if missing), `archive`, `mark_as_read`, `star`, `mark_important`, or `never_important`\n- `delete`: delete `filter_id` from `gmail_read(action='list_filters')`",
+        "description": "Create or delete Gmail filters, which act on all future incoming mail; filters never forward.\n- `create`: act on mail matching every given criterion (`from_address`, `to_address`, `subject`, Gmail `query`, `negated_query`, `has_attachment`): add `label_name` (created if missing), `archive`, `mark_as_read`, `star`, `mark_important`, or `never_important`\n- `delete`: delete `filter_id` from `list_filters` in this account",
         "parameters": {
           "type": "object",
           "properties": {

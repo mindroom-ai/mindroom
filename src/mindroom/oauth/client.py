@@ -205,14 +205,20 @@ class ScopedOAuthClientMixin:
         """Keep ``auth_method``, an authentication method of the toolkit's class, bound to it as its fallback."""
         self._original_auth = MethodType(auth_method, self)
 
-    def _oauth_entrypoint(self, entrypoint: Callable[..., object]) -> Callable[..., object]:
+    def _oauth_entrypoint(self, entrypoint: Callable[..., object], *, authenticate: bool) -> Callable[..., object]:
         """Return ``entrypoint`` called through the OAuth call policy, with its signature for schema derivation."""
 
         @wraps(entrypoint)
         def oauth_entrypoint(*args: object, **kwargs: object) -> object:
             lock = self._provided_credentials_lock if self._provided_credentials is not None else nullcontext()
             with lock, self._oauth_entrypoint_scope() as outermost:
-                return self._run_scoped_oauth_entrypoint(entrypoint, args, kwargs, outermost=outermost)
+                return self._run_scoped_oauth_entrypoint(
+                    entrypoint,
+                    args,
+                    kwargs,
+                    outermost=outermost,
+                    authenticate=authenticate,
+                )
 
         return oauth_entrypoint
 
@@ -240,10 +246,11 @@ class ScopedOAuthClientMixin:
         kwargs: dict[str, object],
         *,
         outermost: bool,
+        authenticate: bool,
     ) -> object:
         """Run one entrypoint and translate shared auth state at its outer boundary."""
         try:
-            if result := self._ensure_structured_auth():
+            if authenticate and (result := self._ensure_structured_auth()):
                 return result
             result = entrypoint(*args, **kwargs)
         except RefreshError:
@@ -493,7 +500,7 @@ class ScopedOAuthClientMixin:
             state.last_failure = _GoogleRefreshFailure.MISSING
             self._raise_google_refresh_failure(state.last_failure)
         refreshed = self._raw_credentials_from_token_data(result.credentials)
-        if not refreshed.valid:
+        if not refreshed.valid or not self._stored_credentials_have_required_scopes(result.credentials):
             state.last_failure = _GoogleRefreshFailure.MISSING
             self._raise_google_refresh_failure(state.last_failure)
         credentials.token = refreshed.token
@@ -533,6 +540,8 @@ class ScopedOAuthClientMixin:
             self.service = None
         elif failure is _GoogleRefreshFailure.MISSING:
             self._mark_oauth_connection_required()
+            self.creds = None
+            self.service = None
         raise _SanitizedGoogleRefreshError(_SANITIZED_GOOGLE_REFRESH_ERROR_MESSAGE) from None
 
     def _refresh_google_token_data(
@@ -570,7 +579,7 @@ class ScopedOAuthClientMixin:
         if credentials.refresh_token:
             refreshed["refresh_token"] = credentials.refresh_token
         # Google may answer with a narrower grant; keep the stored scopes only when it names none.
-        if credentials.granted_scopes is not None:
+        if credentials.granted_scopes:
             refreshed["scopes"] = list(credentials.granted_scopes)
             refreshed.pop("scope", None)
         return refreshed
@@ -607,7 +616,18 @@ class ScopedOAuthClientMixin:
             or not self._stored_credentials_have_required_scopes(token_data)
         ):
             return None
-        return self._structured_auth_failure(self._connection_required(reason=OAUTH_MISSING_WRITE_SCOPE_REASON))
+        missing_capabilities = tuple(
+            capability
+            for scope, capability in self._oauth_provider.optional_scopes.items()
+            if not oauth_credentials_have_scopes(token_data, (scope,))
+        )
+        return self._structured_auth_failure(
+            oauth_connection_required(
+                self._oauth_credential_context(),
+                reason=OAUTH_MISSING_WRITE_SCOPE_REASON,
+                missing_capabilities=missing_capabilities,
+            ),
+        )
 
     def _should_fallback_to_original_auth(self) -> bool:
         """Return whether the tool should defer to its original auth flow."""

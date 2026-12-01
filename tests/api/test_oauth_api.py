@@ -50,7 +50,7 @@ from mindroom.oauth import reset_execution as oauth_reset_execution
 from mindroom.oauth import service as oauth_service
 from mindroom.oauth.credential_binding import oauth_credential_binding, oauth_credential_binding_payload
 from mindroom.oauth.credential_lifecycle import OAuthCredentialConflictError, oauth_credentials_satisfy_identity_policy
-from mindroom.oauth.google import google_oauth_provider
+from mindroom.oauth.google import GOOGLE_GMAIL_SETTINGS_SCOPE, google_oauth_provider
 from mindroom.oauth.providers import (
     RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY,
     OAuthCallbackRefusedError,
@@ -4339,6 +4339,64 @@ def test_dashboard_private_oauth_rejects_unbound_standalone_requester(tmp_path: 
 
     assert response.status_code == 403
     assert "Not authorized" in response.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    ("missing_scope", "expected_status"),
+    [("https://www.googleapis.com/auth/gmail.modify", 400), (GOOGLE_GMAIL_SETTINGS_SCOPE, 307)],
+    ids=["required-mailbox-scope", "optional-filter-scope"],
+)
+def test_single_gmail_callback_requires_mailbox_scope_but_not_filters(
+    tmp_path: Path,
+    missing_scope: str,
+    expected_status: int,
+) -> None:
+    """Only an acceptable new grant can replace an existing Gmail connection."""
+    runtime_paths = _runtime_paths(tmp_path, {constants.OWNER_MATRIX_USER_ID_ENV: "@alice:example.org"})
+    payload = _config_payload()
+    payload["agents"]["general"]["tools"] = ["gmail"]
+    api_app = _make_test_app(runtime_paths, payload)
+    gmail = google_oauth_provider("google_gmail")
+    granted_scopes = [scope for scope in gmail.scopes if scope != missing_scope]
+
+    def exchange(*_args: object) -> OAuthTokenResult:
+        return OAuthTokenResult(token_data={"token": "new-access-token", "scopes": granted_scopes})
+
+    provider = replace(gmail, token_exchanger=exchange)
+    get_runtime_credentials_manager(runtime_paths).save_credentials(
+        "google_gmail_oauth_client",
+        {"client_id": "client-id", "client_secret": "client-secret"},
+    )
+    _publish_stored_oauth_credentials(
+        provider,
+        runtime_paths,
+        {"client_id": "client-id", "token": "old-access-token", "scopes": list(provider.scopes)},
+    )
+    before = _stored_oauth_credentials(provider, runtime_paths)
+    assert before is not None
+
+    with (
+        patch("mindroom.api.oauth.snapshot_oauth_providers", return_value={provider.id: provider}),
+        TestClient(api_app) as client,
+    ):
+        login_with_api_key(client)
+        connect_response = client.post("/api/oauth/google_gmail/connect?agent_name=general")
+        state = _state_from_auth_url(connect_response.json()["auth_url"])
+        callback = client.get(f"/api/oauth/google_gmail/callback?code=test-code&state={state}", follow_redirects=False)
+        status = client.get("/api/oauth/google_gmail/status?agent_name=general")
+
+    assert callback.status_code == expected_status
+    after = _stored_oauth_credentials(provider, runtime_paths)
+    if expected_status == 400:
+        assert "did not grant the required permissions" in _error_detail(callback)
+        assert after == before
+    else:
+        assert after is not None
+        assert after["token"] == "new-access-token"
+        assert after["scopes"] == granted_scopes
+        assert status.status_code == 200
+        assert status.json()["connected"] is True
+        assert status.json()["reconnect_to_enable"] == ["Gmail filters"]
 
 
 def test_callback_preserves_old_refresh_token_when_provider_omits_new_one(tmp_path: Path) -> None:

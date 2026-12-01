@@ -48,7 +48,8 @@ MindRoom requests only the scopes needed for the operations it exposes to agents
   It does not allow permanent deletion that bypasses the trash, and MindRoom does not request the full `mail.google.com` scope.
 - `gmail.settings.basic` lets an agent create and delete Gmail filters.
   It also authorizes other basic mail settings, such as the vacation responder, IMAP and POP access, and display language, but the `gmail` tool changes only filters.
-  It does not authorize forwarding addresses, automatic forwarding, or delegates, which need `gmail.settings.sharing`, and a filter MindRoom creates cannot forward mail.
+  Direct Gmail API calls, including those made with Agent Keys, can use this scope to create filters that forward to an already-verified forwarding address; MindRoom's `gmail` tool never sets forwarding on filters.
+  Adding forwarding addresses, setting account-wide automatic forwarding, and managing delegates require `gmail.settings.sharing`.
   The scope is optional: a Gmail connection made before MindRoom requested it, or one where the user unticked it on Google's consent screen, stays connected and keeps reading, sending, and organizing mail, and its status lists `Gmail filters` under `reconnect_to_enable`.
   Until the user reconnects, filter changes reply with a reconnect link instead of changing filters.
   A custom Google Cloud OAuth client needs `gmail.settings.basic` among the consent screen's scopes, and because it is a restricted scope, a verified app needs its verification updated for it.
@@ -115,23 +116,24 @@ For non-interactive deployments, seed the shared client at startup with a [crede
 ## Service Account
 
 To use a Google Workspace service account instead of per-user OAuth, set `GOOGLE_SERVICE_ACCOUNT_FILE` to the service-account key file path in the environment or the config-adjacent `.env`; a relative path resolves from the config directory.
-Set `GOOGLE_DELEGATED_USER` to the account to impersonate through domain-wide delegation, and authorize the service account's client ID for the scopes in the [Providers](#providers) table in the Google Workspace Admin console.
-A service account's Gmail access requests only the mailbox scopes, never `gmail.settings.basic`, so the `gmail` tool offers no filter changes through it.
+Set `GOOGLE_DELEGATED_USER` to the account to impersonate through domain-wide delegation, and authorize the service account's client ID in the Google Workspace Admin console for the relevant scopes in the [Providers](#providers) table, except for Gmail as described below.
+For Gmail, authorize `gmail.readonly`, `gmail.modify`, and `gmail.compose` by default; `gmail_filters` is not offered unless you explicitly include `gmail.settings.basic` in the tool's `scopes` and authorize it for delegation.
 The service account then serves every Google tool on this page instead of stored user connections, and the dashboard shows these services as connected.
 Without `GOOGLE_DELEGATED_USER`, Google Cloud tools run as the service account itself, so grant it the IAM roles the tool needs, such as BigQuery Data Viewer and BigQuery Job User for `google_bigquery`.
 With `GOOGLE_DELEGATED_USER` set, Google Cloud tools also run as the impersonated user, so IAM is evaluated for that user rather than for the service account, and domain-wide delegation must authorize `https://www.googleapis.com/auth/cloud-platform.read-only`.
 
 ## Production Verification Follow-up
 
-Google classifies the `documents`, `tasks`, and `cloud-platform.read-only` scopes as sensitive and the `drive` scope as restricted.
-Until Google approves a sensitive scope on your production project, users can see an unverified-app warning and test-user limits still apply, so do not enable that provider for general users before approval.
+Google classifies the `documents`, `tasks`, and `cloud-platform.read-only` scopes as sensitive and `drive` and `gmail.settings.basic` as restricted.
+Until Google approves a new sensitive or restricted scope on your production project, users can see an unverified-app warning, be subject to test-user limits, or be blocked, so do not enable that provider for general users before approval.
+On an already-verified custom or production client, **Connect all** requests `gmail.settings.basic` when it includes Gmail, so the warning or block can affect the whole sign-in until Google verifies the added scope.
 A project whose consent screen is **Internal** to your Google Workspace organization does not need verification.
-To add the Docs, Tasks, or Google Cloud provider to a project whose consent screen is already in verification:
+To add a sensitive or restricted scope to a project whose consent screen is already in verification:
 
 1. Do not add the new scope to the production consent configuration while another verification submission is under review, unless you intend to change that submission.
 2. Validate the integration in a separate Google Cloud testing project with test users: enable the API, add the scope, and register the callback.
 3. After the production review completes, add the API and scope to the production project's Data Access configuration.
-4. Submit the sensitive-scope verification follow-up with a scope justification and an end-to-end demo.
+4. Submit the verification follow-up with a scope justification and an end-to-end demo.
 
 ## Account Restrictions
 

@@ -1096,7 +1096,6 @@ _NO_MAILBOX_READS = {
     "get_thread": False,
     "search_threads": False,
     "list_custom_labels": False,
-    "list_filters": False,
 }
 
 
@@ -1177,6 +1176,16 @@ def test_gmail_compose_and_send_scopes_reject_unauthorized_reads(
             creds=write_capable_creds,
             include_tools=["gmail_read"],
             scopes=["https://www.googleapis.com/auth/gmail.compose"],
+        )
+
+    with pytest.raises(ValueError, match="email reading operations"):
+        GmailTools(
+            runtime_paths=runtime_paths,
+            credentials_manager=mock_credentials_manager,
+            include_tools=["gmail_read"],
+            scopes=["https://www.googleapis.com/auth/gmail.compose"],
+            list_filters=True,
+            **_NO_MAILBOX_READS,
         )
 
     with pytest.raises(ValueError, match="draft reading operations"):
@@ -1522,7 +1531,9 @@ def test_create_filter_labels_by_name_and_archives(runtime_paths: RuntimePaths) 
     result = json.loads(
         gmail_tools.gmail_filters(
             action="create",
-            from_address="news@example.com",
+            filter_id=" ",
+            from_address=" news@example.com ",
+            query=" ",
             label_name="receipts",
             archive=True,
             mark_as_read=True,
@@ -1582,34 +1593,46 @@ def test_create_filter_creates_a_missing_label(runtime_paths: RuntimePaths) -> N
     )
 
 
-def test_create_filter_never_adds_a_system_label_by_name(runtime_paths: RuntimePaths) -> None:
-    """A label name matching a system label such as TRASH asks Gmail for a user label, never the system one."""
+@pytest.mark.parametrize("label_name", ["trash", "deleted mail"])
+def test_create_filter_rejects_system_label_names_and_ids(runtime_paths: RuntimePaths, label_name: str) -> None:
+    """Neither the system label's name nor its ID can trigger any creation."""
     gmail_tools, service = _filter_tools(runtime_paths)
     labels = service.users.return_value.labels.return_value
-    labels.list.return_value.execute.return_value["labels"].append({"id": "TRASH", "name": "TRASH", "type": "system"})
-    labels.create.return_value.execute.side_effect = HttpError(
-        SimpleNamespace(status=400, reason="Bad Request"),
-        b'{"error": {"code": 400, "message": "Invalid label name"}}',
+    labels.list.return_value.execute.return_value["labels"].append(
+        {"id": "TRASH", "name": "Deleted Mail", "type": "system"},
     )
 
-    result = json.loads(gmail_tools.gmail_filters(action="create", query="x", label_name="trash"))
+    result = json.loads(gmail_tools.gmail_filters(action="create", query="x", label_name=label_name))
 
-    assert "label" in result["error"]
-    labels.create.assert_called_once()
+    assert "only user-created labels" in result["error"]
+    labels.create.assert_not_called()
     _filters_resource(service).create.assert_not_called()
+    _filters_resource(service).delete.assert_not_called()
 
 
 @pytest.mark.parametrize(
     ("action", "kwargs", "error"),
     [
-        ("create", {"label_name": "Receipts"}, "at least one criterion"),
+        (
+            "create",
+            {
+                **dict.fromkeys(("from_address", "to_address", "subject", "query", "negated_query"), " \t"),
+                "archive": True,
+            },
+            "at least one criterion",
+        ),
         ("create", {"query": "from:a@example.com"}, "at least one action"),
         (
             "create",
             {"query": "from:a@example.com", "mark_important": True, "never_important": True},
             "mark_important and never_important",
         ),
+        ("create", {"filter_id": " filter-1 ", "query": "x", "archive": True}, "cannot be updated in place"),
         ("delete", {}, "filter_id is required"),
+        ("delete", {"filter_id": "filter-1", "subject": "x"}, "only accepts filter_id"),
+        ("delete", {"filter_id": "filter-1", "label_name": "Travel"}, "only accepts filter_id"),
+        ("delete", {"filter_id": "filter-1", "has_attachment": True}, "only accepts filter_id"),
+        ("delete", {"filter_id": "filter-1", "star": True}, "only accepts filter_id"),
     ],
 )
 def test_filter_changes_reject_incomplete_or_contradictory_requests(
@@ -1618,21 +1641,24 @@ def test_filter_changes_reject_incomplete_or_contradictory_requests(
     kwargs: dict[str, object],
     error: str,
 ) -> None:
-    """A filter needs a criterion and an action, not both importance flags, and a delete names its filter."""
-    gmail_tools, service = _filter_tools(runtime_paths)
+    """Invalid filter changes fail before authentication or any API calls."""
+    gmail_tools = GmailTools(
+        runtime_paths=runtime_paths,
+        credentials_manager=get_runtime_credentials_manager(runtime_paths),
+    )
+    service = gmail_tools.service = MagicMock()
 
     result = json.loads(gmail_tools.gmail_filters(action=action, **kwargs))
 
     assert error in result["error"]
-    _filters_resource(service).create.assert_not_called()
-    _filters_resource(service).delete.assert_not_called()
+    service.users.assert_not_called()
 
 
 def test_delete_filter(runtime_paths: RuntimePaths) -> None:
     """Deleting a filter names it by ID."""
     gmail_tools, service = _filter_tools(runtime_paths)
 
-    result = json.loads(gmail_tools.gmail_filters(action="delete", filter_id="filter-1"))
+    result = json.loads(gmail_tools.gmail_filters(action="delete", filter_id=" filter-1 ", query="  ", label_name=" "))
 
     assert result == {"deleted": "filter-1"}
     _filters_resource(service).delete.assert_called_once_with(userId="me", id="filter-1")
@@ -1652,6 +1678,8 @@ def test_filter_changes_on_a_grant_without_the_settings_scope_ask_for_a_reconnec
         assert result["oauth_connection_required"] is True
         assert result["provider"] == "google_gmail"
         assert result["reason"] == "missing_write_scope"
+        assert "Gmail filters" in result["error"]
+        assert "grant write access" not in result["error"]
         assert "/api/oauth/google_gmail/authorize" in result["connect_url"]
     _filters_resource(service).create.assert_not_called()
     _filters_resource(service).delete.assert_not_called()
@@ -1677,6 +1705,25 @@ def test_filter_change_refused_for_its_scope_explains_the_reconnect(
 
     assert "gmail.settings.basic" in result["error"]
     assert "Reconnect Gmail" in result["error"]
+
+
+def test_filter_scope_error_with_supplied_credentials_does_not_suggest_reconnect(runtime_paths: RuntimePaths) -> None:
+    """The caller must replace a supplied credential rather than reconnecting through MindRoom."""
+    gmail_tools = GmailTools(
+        runtime_paths=runtime_paths,
+        credentials_manager=get_runtime_credentials_manager(runtime_paths),
+        creds=GoogleOAuthCredentials(token="supplied-token"),  # noqa: S106
+    )
+    service = gmail_tools.service = MagicMock()
+    _filters_resource(service).delete.return_value.execute.side_effect = HttpError(
+        SimpleNamespace(status=403, reason="Forbidden"),
+        _SCOPE_403,
+    )
+
+    result = json.loads(gmail_tools.gmail_filters(action="delete", filter_id="filter-1"))
+
+    assert "This Gmail credential lacks the gmail.settings.basic permission" in result["error"]
+    assert "Reconnect" not in result["error"]
 
 
 def test_unrelated_403_on_a_filter_change_does_not_suggest_reconnecting(runtime_paths: RuntimePaths) -> None:
@@ -1756,8 +1803,9 @@ def test_filter_actions_follow_their_toggles(runtime_paths: RuntimePaths) -> Non
     assert "list_filters" not in toolkit_offers(neither, "gmail_read").parameters["properties"]["action"]["enum"]
 
 
-def test_service_account_mode_offers_no_filter_changes(tmp_path: Path) -> None:
-    """A service account gets only the mailbox scopes, so filter changes are not offered there."""
+@pytest.mark.parametrize("supplied", [False, True], ids=["service-account", "supplied-credentials"])
+def test_service_account_env_only_hides_filter_changes_when_used(tmp_path: Path, supplied: bool) -> None:
+    """By default a service account gets only mailbox scopes, but supplied credentials take precedence."""
     runtime_paths = resolve_runtime_paths(
         storage_path=tmp_path,
         process_env={
@@ -1766,10 +1814,29 @@ def test_service_account_mode_offers_no_filter_changes(tmp_path: Path) -> None:
         },
     )
 
-    gmail_tools = GmailTools(runtime_paths=runtime_paths, credentials_manager=CredentialsManager(tmp_path / "creds"))
+    gmail_tools = GmailTools(
+        runtime_paths=runtime_paths,
+        credentials_manager=CredentialsManager(tmp_path / "creds"),
+        creds=GoogleOAuthCredentials(token="supplied-token") if supplied else None,  # noqa: S106
+    )
 
     assert "gmail_read" in gmail_tools.functions
-    assert "gmail_filters" not in gmail_tools.functions
+    assert ("gmail_filters" in gmail_tools.functions) is supplied
+
+
+@pytest.mark.parametrize("only_filters", [False, True], ids=["default-selection", "include-only-filters"])
+def test_explicit_readonly_scopes_never_offer_filter_changes(runtime_paths: RuntimePaths, only_filters: bool) -> None:
+    """Explicit scopes limit registration even when the supplied credential grants broader access."""
+    gmail_tools = GmailTools(
+        runtime_paths=runtime_paths,
+        credentials_manager=get_runtime_credentials_manager(runtime_paths),
+        creds=GoogleOAuthCredentials(token="supplied-token", scopes=GmailTools._oauth_provider.scopes),  # noqa: S106
+        scopes=["https://www.googleapis.com/auth/gmail.readonly"],
+        include_tools=["gmail_filters"] if only_filters else None,
+        exclude_tools=["gmail_draft", "gmail_send", "gmail_manage"],
+    )
+
+    assert set(gmail_tools.functions) == (set() if only_filters else {"gmail_read"})
 
 
 def test_gmail_metadata_advertises_filter_function() -> None:
@@ -1819,9 +1886,45 @@ def test_refresh_that_narrows_the_grant_keeps_mail_and_asks_to_reconnect_for_fil
     assert result["reason"] == "missing_write_scope"
 
 
+def test_lazy_refresh_missing_mailbox_scope_stops_gmail_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    runtime_paths: RuntimePaths,
+) -> None:
+    """A live Gmail 401 must not be retried with a refreshed grant that lost the mailbox scope."""
+    gmail_tools, service = _filter_tools(runtime_paths)
+
+    def refresh(credentials: GoogleOAuthCredentials, _request: object) -> None:
+        credentials.token = "refreshed-token"  # noqa: S105
+        credentials.expiry = datetime(2100, 1, 1)  # noqa: DTZ001
+        credentials._granted_scopes = [scope for scope in credentials.scopes if not scope.endswith("/gmail.modify")]
+
+    monkeypatch.setattr(GoogleOAuthCredentials, "refresh", refresh)
+    http = gmail_tools._google_authorized_http(gmail_tools.creds)
+    request = http.http.request = Mock(
+        side_effect=[(SimpleNamespace(status=401), b""), (SimpleNamespace(status=200), b"{}")],
+    )
+
+    def list_filters() -> dict[str, object]:
+        _, content = http.request("https://gmail.googleapis.com/gmail/v1/users/me/settings/filters")
+        return json.loads(content)
+
+    _filters_resource(service).list.return_value.execute.side_effect = list_filters
+
+    result = json.loads(gmail_tools.gmail_read(action="list_filters"))
+
+    assert result["oauth_connection_required"] is True
+    assert result["provider"] == "google_gmail"
+    assert gmail_tools.creds is None
+    assert gmail_tools.service is None
+    assert json.loads(gmail_tools.gmail_read(action="list_filters"))["oauth_connection_required"] is True
+    request.assert_called_once()
+
+
+@pytest.mark.parametrize("granted_scopes", [None, []], ids=["omitted", "empty"])
 def test_refresh_without_granted_scopes_keeps_the_stored_scopes(
     monkeypatch: pytest.MonkeyPatch,
     runtime_paths: RuntimePaths,
+    granted_scopes: list[str] | None,
 ) -> None:
     """A refresh response that names no scopes leaves the stored grant as it was."""
     manager = get_runtime_credentials_manager(runtime_paths)
@@ -1844,6 +1947,7 @@ def test_refresh_without_granted_scopes_keeps_the_stored_scopes(
     def refresh(credentials: GoogleOAuthCredentials, _request: object) -> None:
         credentials.token = "refreshed-token"  # noqa: S105
         credentials.expiry = datetime(2100, 1, 1)  # noqa: DTZ001
+        credentials._granted_scopes = granted_scopes
 
     monkeypatch.setattr(GoogleOAuthCredentials, "refresh", refresh)
     gmail_tools = GmailTools(runtime_paths=runtime_paths, credentials_manager=manager)

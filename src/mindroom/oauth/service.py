@@ -331,6 +331,7 @@ def oauth_connection_required(
     *,
     reason: str | None = None,
     retry_safe: bool = True,
+    missing_capabilities: tuple[str, ...] = (),
 ) -> OAuthConnectionRequired:
     """Build one canonical connect or reconnect error for a credential scope."""
     if reason == OAUTH_RESET_REQUIRED_REASON:
@@ -352,6 +353,11 @@ def oauth_connection_required(
     )
     if reason in {OAUTH_ACCESS_REJECTED_REASON, OAUTH_REFRESH_REJECTED_REASON}:
         instruction = build_oauth_reconnect_instruction(context.provider, connect_url, retry_safe=retry_safe)
+    elif reason == OAUTH_MISSING_WRITE_SCOPE_REASON and missing_capabilities:
+        instruction = (
+            f"{context.provider.display_name} reconnect required to enable {', '.join(missing_capabilities)}. "
+            f"Reconnect with this MindRoom link, then retry: {connect_url}"
+        )
     elif reason == OAUTH_MISSING_WRITE_SCOPE_REASON:
         instruction = (
             f"{context.provider.display_name} reconnect required to grant write access. "

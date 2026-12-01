@@ -33,6 +33,7 @@ from mindroom.oauth.providers import (
     OAuthTokenEndpointChangedError,
     OAuthTokenResponseBodyError,
     OAuthTokenResult,
+    OAuthUserFacingError,
     is_terminal_oauth_refresh_error_code,
 )
 from mindroom.requester_identity import resolve_human_requester_alias
@@ -617,6 +618,9 @@ async def _exchange_and_store_oauth_credentials_locked(
         token_url=token_url,
     )
     safe_result = await _safe_token_result(context.provider, result, context.runtime_paths)
+    if not oauth_credentials_have_required_scopes(context.provider, safe_result.token_data):
+        msg = f"The {context.provider.display_name} account did not grant the required permissions. Reconnect and grant them to continue."
+        raise OAuthUserFacingError(msg)
     return await _publish_connection_locked(transaction, safe_result.token_data)
 
 
