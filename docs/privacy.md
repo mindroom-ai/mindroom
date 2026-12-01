@@ -75,24 +75,28 @@ What the homeserver sends to the gateway depends on the push format:
   For end-to-end encrypted rooms, it sends the encrypted event payload, not the message plaintext, and includes a cleartext ring hint for incoming calls.
   For unencrypted rooms, it sends the message event body so the gateway can format and truncate a notification preview before forwarding it.
 
-The gateway uses no database and temporarily buffers HTTP requests in RAM-backed storage (`/tmp` on `tmpfs`), so payloads are processed in memory and not stored on disk.
+The gateway uses no database and keeps temporary HTTP request buffers in RAM-backed storage (`/tmp` on `tmpfs`), not on disk.
 It sends the device push token and a delivery payload to Apple Push Notification service (APNs) for iOS or Google Firebase Cloud Messaging (FCM) for Android.
 Depending on the format, the delivery payload can include the routing tag, room and event IDs, unread counts, the sender's Matrix user ID and display name, the room name, and alert text such as an unencrypted message preview or an incoming call alert.
 MindRoom's APNs and FCM pushkins omit encrypted event payloads from outgoing notifications.
-If the Android FCM pushkin falls back to stock Sygnal `GcmPushkin` after an initialization error at startup, the stock pushkin copies ciphertext fields from encrypted events into the FCM data payload, never the message plaintext.
+If the Android FCM pushkin falls back to stock Sygnal `GcmPushkin` after a startup initialization error, Sygnal copies string-valued event content fields into the FCM data payload, truncating them to a per-field size limit.
+For encrypted events, this can include ciphertext, but never the message plaintext.
+For unencrypted events, the fallback can send message fields such as `body`, `formatted_body`, and media `url` in full when they fit the limit, rather than just a shortened preview.
 Apple and Google process these notifications under their own privacy policies.
 
-- **Logging and retention**: For pushes processed since the 2026-12-01 logging cutover, the gateway retains no push payloads, device push tokens, or Matrix identifiers on disk.
+- **Logging and retention**: For pushes processed since the 2026-12-01 logging cutover, the gateway does not store push payloads or keep separate records of device push tokens or Matrix identifiers.
   HTTP access logging is disabled at both the reverse proxy and the gateway, and `X-Forwarded-For` request logging is off.
   Per-push delivery logging is disabled, including routine APNs per-notification failures from `aioapns`.
-  Unexpected service exceptions and permanent upstream FCM dispatch errors may still be logged at `ERROR` level through an automated identifier-scrubbing filter.
+  Unexpected service exceptions and permanent upstream FCM dispatch errors may still be logged at `ERROR` level.
   For permanent FCM dispatch errors, the log includes status and error codes but no device push tokens or raw response bodies.
-  The filter uses regular expressions as an additional safeguard to remove device push tokens, Matrix room, event, user, and alias IDs, bearer tokens, and IP addresses from error output.
+  As a defense-in-depth measure, an automated filter uses regular expressions to scrub recognized device push tokens, bearer tokens, Matrix room, event, user, and alias IDs, and IP addresses from these logs on a best-effort basis.
+  The filter can miss identifiers in unexpected error traces.
   Archived systemd journals and scheduled ZFS snapshots containing pre-cutover logs age out automatically on their normal rotation schedules.
   Manually held or named snapshots on backup storage remain until manually deleted.
 - **Aggregate activity and operational metrics**: OpenTracing and Sentry are disabled.
-  The gateway exposes localhost-only Prometheus metrics to the operator without device tokens or user identifiers.
-  These include push dispatch counts by platform and kind, counts by HTTP, APNs, and FCM status code, standard process and timing metrics, and rolling 24-hour and 7-day estimates of distinct device registrations targeted by pushes.
+  Prometheus metrics for the operator are published only on the host loopback interface (`127.0.0.1`) and not exposed publicly.
+  The metrics do not expose device tokens or user identifiers.
+  They include push dispatch counts by platform and kind, counts by HTTP, APNs, and FCM status code, standard process and timing metrics, and rolling 24-hour and 7-day estimates of distinct device registrations targeted by pushes.
   The estimates do not confirm delivery.
   The gateway uses bounded in-memory tracking per platform and a random HMAC key held only in RAM and discarded on restart.
 
@@ -176,7 +180,8 @@ The MindRoom software's use and transfer of information received from Google API
 Retention depends on the system component:
 
 - data stored on Matrix homeservers is retained according to the homeserver operator's policies
-- for pushes processed since the 2026-12-01 logging cutover, the MindRoom push notification gateway (push.mindroom.chat) retains no HTTP access logs, per-push delivery logs, push payloads, device push tokens, or Matrix identifiers on disk; estimates of distinct device registrations targeted by pushes are computed in memory and reset on restart
+- for pushes processed since the 2026-12-01 logging cutover, the MindRoom push notification gateway (push.mindroom.chat) retains no HTTP access or per-push delivery logs and does not store push payloads; estimates of distinct device registrations targeted by pushes are computed in memory and reset on restart
+- a best-effort filter scrubs recognized tokens, Matrix identifiers, and IP addresses from `ERROR`-level push gateway service logs as defense in depth, but unexpected error traces may still contain values it does not recognize
 - archived systemd journals and scheduled ZFS snapshots containing pre-cutover push gateway logs age out automatically on their normal rotation schedules; manually held or named snapshots on backup storage remain until manually deleted
 - local app data remains on your device until you remove it or delete the app
 - runtime sessions, credentials, workspaces, files, and persistent volumes are retained until the installation operator removes them or applies its own retention policy, except where component-specific cleanup applies
