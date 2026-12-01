@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
 
 _MAX_SOURCE_BYTES = 65_536
-MAX_SANDBOX_REPR_BYTES = 65_536
+_MAX_REPR_BYTES = 65_536
 _MAX_REPR_DEPTH = 12
 _MAX_INT_BITS = int(sys.int_info.default_max_str_digits * math.log2(10))
 _CONTAINER_DELIMITERS: dict[type[object], tuple[str, str]] = {
@@ -35,16 +35,56 @@ _CONTAINER_DELIMITERS: dict[type[object], tuple[str, str]] = {
 _TRUNCATED = "... (truncated)"
 
 
-def bounded_sandbox_text(parts: Iterable[str], limit: int) -> str:
+def bounded_sandbox_text(parts: Iterable[str], limit: int, *, truncated: bool = False) -> str:
     """Join text up to a UTF-8 byte budget, marking any truncation."""
+    limit = max(0, limit)
     body = bytearray()
     for part in parts:
         remaining = limit - len(body)
         encoded = part[: remaining + 1].encode("utf-8", errors="replace")
         body.extend(encoded[:remaining])
         if len(encoded) > remaining:
-            return body[: limit - len(_TRUNCATED)].decode("utf-8", errors="ignore") + _TRUNCATED
+            truncated = True
+            break
+    if truncated:
+        marker = _TRUNCATED[:limit]
+        return body[: limit - len(marker)].decode("utf-8", errors="ignore") + marker
     return body.decode("utf-8")
+
+
+def format_sandbox_output(
+    stdout: str,
+    value: object,
+    limit: int,
+    *,
+    stdout_truncated: bool = False,
+    label_result: bool = False,
+) -> str:
+    """Split a UTF-8 budget between printed output and the result, rolling over unused space."""
+    if value is None:
+        return bounded_sandbox_text((stdout,), limit, truncated=stdout_truncated)
+
+    has_stdout = bool(stdout) or stdout_truncated
+    separator = "\nResult: " if has_stdout else "Result: " if label_result else ""
+    available = limit - len(separator)
+    if available < 0:
+        return bounded_sandbox_text((separator,), limit)
+    result = (
+        bounded_sandbox_text((value,), available)
+        if type(value) is str
+        else bounded_sandbox_text(sandbox_repr_parts(value), min(available, _MAX_REPR_BYTES))
+    )
+    if not has_stdout:
+        return separator + result
+
+    # Guarantee stdout half the space, or more if the result doesn't need its full share.
+    stdout_limit = max(available // 2, available - len(result.encode("utf-8")))
+    stdout = bounded_sandbox_text((stdout,), stdout_limit, truncated=stdout_truncated)
+    if stdout.endswith("\n"):
+        separator = separator[1:]
+        available += 1
+    result = bounded_sandbox_text((result,), available - len(stdout.encode("utf-8")))
+    return stdout + separator + result
 
 
 def _int_repr(value: int) -> str:
@@ -71,7 +111,7 @@ def _atom_repr(value: object) -> str | None:
     if (type(value) is datetime or type(value) is time) and (value.tzinfo is None or type(value.tzinfo) is timezone):
         return value.isoformat()
     if type(value) is str or type(value) is bytes:
-        value = value[: MAX_SANDBOX_REPR_BYTES + 1]
+        value = value[: _MAX_REPR_BYTES + 1]
     atoms = (str, bytes, bool, float, complex, timedelta, type(None))
     return repr(value) if any(type(value) is atom for atom in atoms) else None
 
@@ -260,15 +300,17 @@ async def monty_checkout(
         ):
             yield session
     except (monty.MontySyntaxError, monty.MontyRuntimeError) as exc:
-        if show_traceback:
+        detail = exc.exception()
+        if isinstance(detail, TimeoutError):
+            message = timeout
+        elif show_traceback and not isinstance(detail, MemoryError):
             # Monty labels the single script feed as REPL input regardless of the checkout's script name.
             message = exc.display(format="traceback").replace(
                 '\n  File "<python-input-0>", line ',
                 '\n  File "main.py", line ',
             )
         else:
-            detail = exc.exception()
-            message = timeout if isinstance(detail, TimeoutError) else f"{type(detail).__name__}: {detail}"
+            message = f"{type(detail).__name__}: {detail}"
         raise MontyExecutionError(message) from None
     except monty.MontyCrashedError as exc:
         raise MontyExecutionError(timeout if exc.timed_out else worker_error, worker_failed=not exc.timed_out) from None

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from itertools import chain
-
 from pydantic import StrictFloat  # noqa: TC002 - tool validation uses this annotation at runtime.
 
 from mindroom import monty_runtime
@@ -89,13 +87,9 @@ class PythonSandboxTools(Toolkit):
         return self._output(collector.output, value)
 
     def _output(self, stdout: str, value: object) -> str:
-        if value is None:
-            return monty_runtime.bounded_sandbox_text((stdout or "(no output)",), self.max_output_bytes)
-        prefix = stdout + ("" if stdout.endswith("\n") else "\n") + "Result: " if stdout else ""
-        if type(value) is str:
-            return monty_runtime.bounded_sandbox_text((prefix, value), self.max_output_bytes)
-        limit = min(self.max_output_bytes, len(prefix.encode("utf-8")) + monty_runtime.MAX_SANDBOX_REPR_BYTES)
-        return monty_runtime.bounded_sandbox_text(chain((prefix,), monty_runtime.sandbox_repr_parts(value)), limit)
+        if not stdout and value is None:
+            return "(no output)"
+        return monty_runtime.format_sandbox_output(stdout, value, self.max_output_bytes)
 
     def _error(self, message: str, stdout: str = "", *, counts_as_tool_failure: bool = False) -> ToolOutcome:
         parts = (message,)

@@ -17995,6 +17995,7 @@ depends_on = [
     "mindroom.agent_loop",
     "mindroom.approval.tool_owners",
     "mindroom.background_tasks",
+    "mindroom.constants",
     "mindroom.custom_tools.job",
     "mindroom.delegation.state",
     "mindroom.logging_config",

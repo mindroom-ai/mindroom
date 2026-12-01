@@ -346,7 +346,7 @@ async def test_timeout_is_clamped_to_operator_limit() -> None:
     run = toolkit_functions(sandbox)["python_sandbox"]
     async with asyncio.timeout(8):
         result = await run("while True:\n    pass", timeout=60)
-    assert "TimeoutError" in _error(result)
+    assert _error(result) == "TimeoutError: Python Sandbox reached its time limit."
 
 
 @pytest.mark.asyncio
@@ -379,7 +379,8 @@ async def test_sandbox_traceback(code: str, source: str, exception: str, printed
 async def test_excessive_prints_trip_collector_limit() -> None:
     """An over-cap print triggers a sandbox error instead of returning unbounded output."""
     result = _error(await PythonSandboxTools(max_output_bytes=1024).python_sandbox("print('x' * 2048)"))
-    assert "MemoryError" in result
+    assert result.startswith("MemoryError:")
+    assert "Traceback" not in result
     assert len(result.encode("utf-8")) <= 1024
 
 
@@ -403,6 +404,40 @@ async def test_combined_output_is_capped_in_utf8_bytes(code: str) -> None:
     assert result.startswith("prefix\nResult: ")
     assert result.endswith("... (truncated)")
     assert 1019 <= len(result.encode("utf-8")) <= 1024
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected_stdout_chars", "expected_value"),
+    [("42", 499, "42"), ("'x' * 1000", 246, "x" * 493 + "... (truncated)")],
+    ids=["small-result", "large-result"],
+)
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty")
+async def test_result_keeps_its_share_when_stdout_is_large(
+    expression: str,
+    expected_stdout_chars: int,
+    expected_value: str,
+) -> None:
+    """Collected stdout below its own cap does not push the result out of the combined budget."""
+    result = await PythonSandboxTools(max_output_bytes=1024).python_sandbox(f"print('é' * 511)\n{expression}")
+    assert isinstance(result, str)
+    stdout, value = result.split("\nResult: ")
+    assert stdout == "é" * expected_stdout_chars + "... (truncated)"
+    assert value == expected_value
+
+
+@pytest.mark.parametrize("limit", [0, 1, 8, 9, 10, 14])
+def test_sandbox_output_fits_tiny_byte_limits(limit: int) -> None:
+    """Neither a label nor a truncation marker can overflow a tiny UTF-8 budget."""
+    assert len(monty_runtime.bounded_sandbox_text(("🙂" * 16,), limit).encode("utf-8")) <= limit
+    assert len(monty_runtime.format_sandbox_output("🙂", "é", limit).encode("utf-8")) <= limit
+
+
+def test_sandbox_output_marks_already_truncated_stdout() -> None:
+    """Mark lost prints even if the supplied prefix leaves plenty of room for the result."""
+    assert monty_runtime.format_sandbox_output("prefix", 42, 128, stdout_truncated=True) == (
+        "prefix... (truncated)\nResult: 42"
+    )
 
 
 @pytest.mark.parametrize(
