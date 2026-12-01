@@ -76,17 +76,18 @@ def _fingerprint(path: Path) -> str:
     from mindroom.config.legacy_access import access_config_needs_migration  # noqa: PLC0415
     from mindroom.config.main import CONFIG_LOAD_USER_ERROR_TYPES  # noqa: PLC0415
     from mindroom.config.yaml_includes import (  # noqa: PLC0415
-        ConfigIncludeError,
+        ConfigRootTypeError,
         load_yaml_config_source_with_digests,
         source_files_fingerprint,
     )
 
     try:
         data, digests, _uses_includes = load_yaml_config_source_with_digests(path)
-    except ConfigIncludeError as exc:
-        msg = f"Cannot fingerprint config: {exc}"
+    except ConfigRootTypeError as exc:
+        msg = "Config YAML must contain a mapping."
         raise ValueError(msg) from exc
     except CONFIG_LOAD_USER_ERROR_TYPES as exc:
+        # Parse and include errors can quote authored values.
         msg = "Cannot fingerprint config; check its YAML and include paths."
         raise ValueError(msg) from exc
     if access_config_needs_migration(data):

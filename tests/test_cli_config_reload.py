@@ -53,15 +53,36 @@ def test_operator_key_uses_proxies_only_over_https(
 
 
 @pytest.mark.parametrize("source", ["[]\n", "- item\n", "42\n"])
-def test_non_mapping_source_returns_json_error(tmp_path: Path, source: str) -> None:
+def test_non_mapping_source_reports_mapping_error(tmp_path: Path, source: str) -> None:
     """Non-mapping roots produce a specific diagnostic, even for an empty list."""
     path = tmp_path / "config.yaml"
     path.write_text(source)
-    result = runner.invoke(app, ["config", "check-applied", "--path", str(path), "--json"])
-    assert result.exit_code == 2
-    payload = json.loads(result.stdout)
-    assert payload["status"] == "unavailable"
-    assert "must be a YAML mapping" in payload["detail"]
+    message = "Config YAML must contain a mapping."
+    fingerprint = runner.invoke(app, ["config", "fingerprint", "--path", str(path)])
+    assert fingerprint.exit_code == 2
+    assert fingerprint.stderr.strip() == message
+
+    check = runner.invoke(app, ["config", "check-applied", "--path", str(path), "--json"])
+    assert check.exit_code == 2
+    assert json.loads(check.stdout) == {"status": "unavailable", "detail": message}
+
+
+def test_include_errors_do_not_echo_authored_arguments(tmp_path: Path) -> None:
+    """A literal accidentally written as an include argument stays out of CLI diagnostics."""
+    path = tmp_path / "config.yaml"
+    literal = "SECRET_LITERAL_VALUE"
+    path.write_text(f"api_key: !include_text {literal}\n", encoding="utf-8")
+    message = "Cannot fingerprint config; check its YAML and include paths."
+
+    fingerprint = runner.invoke(app, ["config", "fingerprint", "--path", str(path)])
+    check = runner.invoke(app, ["config", "check-applied", "--path", str(path), "--json"])
+
+    assert fingerprint.exit_code == 2
+    assert literal not in fingerprint.output
+    assert fingerprint.stderr.strip() == message
+    assert check.exit_code == 2
+    assert literal not in check.output
+    assert json.loads(check.stdout) == {"status": "unavailable", "detail": message}
 
 
 @pytest.mark.parametrize("command", ["fingerprint", "check-applied"])

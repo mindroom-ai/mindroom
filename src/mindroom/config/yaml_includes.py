@@ -45,6 +45,10 @@ class ConfigIncludeError(yaml.YAMLError):
     """User-facing error for an invalid config YAML root or ``!include`` tag."""
 
 
+class ConfigRootTypeError(ConfigIncludeError):
+    """User-facing error when the top-level config YAML document is not a mapping."""
+
+
 class _IncludeLoader(SafeLoader):  # ty: ignore[unsupported-base] - both safe loader variants have the same interface
     """SafeLoader that resolves include tags relative to the file being parsed."""
 
@@ -484,7 +488,7 @@ def load_yaml_config_source_with_digests(
         data = {}
     if not isinstance(data, dict):
         msg = f"Configuration root in '{top.name}' must be a YAML mapping, got {type(data).__name__}"
-        exc = ConfigIncludeError(msg)
+        exc = ConfigRootTypeError(msg)
         attach_partial_source_files(
             exc,
             frozenset(files_read),
