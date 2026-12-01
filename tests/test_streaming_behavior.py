@@ -35,6 +35,8 @@ from mindroom.history.interrupted_replay import (
     _render_interrupted_replay_content,
 )
 from mindroom.hooks import MessageEnvelope
+from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY
+from mindroom.live_frames.publisher import LivePublisher
 from mindroom.llm.events import TextDelta, ToolCompleted, ToolStarted
 from mindroom.llm.runs import RunRequirement, ToolExecution
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, build_edit_event_content, edit_message_result
@@ -58,6 +60,7 @@ from mindroom.streaming import (
     ProgressPermission,
     ReplacementStreamingResponse,
     StreamingDeliveryError,
+    StreamingPresentation,
     StreamingResponse,
     _DeliveryRequest,
     _drive_stream_delivery,
@@ -103,7 +106,7 @@ from tests.response_attempt_helpers import install_direct_response_admission
 from tests.streaming_helpers import FakeReplyRecords, reply_hooks
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 
     from mindroom.bot import AgentBot
     from mindroom.response_turn import ResponseTurnContext
@@ -3177,54 +3180,100 @@ class TestStreamingBehavior:
         assert not outcome.failed
 
     @pytest.mark.asyncio
-    async def test_send_or_edit_message_commits_frozen_preawait_snapshot(self) -> None:
-        """Successful delivery should commit the exact pre-await stream state, not later buffered mutations."""
-        mock_client = _make_matrix_client_mock()
-        runtime_paths = runtime_paths_for(self.config)
-        target = MessageTarget.resolve(
-            room_id="!test:localhost",
-            thread_id=None,
-            reply_to_event_id="$original_123",
-            room_mode=True,
-        )
-        streaming = StreamingResponse(
-            target=target,
-            config=self.config,
-            runtime_paths=runtime_paths,
-            latest_thread_event_id=None,
-            show_tool_calls=True,
-            extra_content=None,
-            **reply_hooks(),
-        )
-        streaming.event_id = "$thinking_123"
-        streaming._warmup_state.apply_event(
-            WorkerProgressEvent(
-                tool_name="shell",
-                function_name="run",
-                progress=WorkerReadyProgress(
-                    phase="cold_start",
-                    worker_key="worker-a",
-                    backend_name="kubernetes",
-                    elapsed_seconds=1.0,
-                ),
-            ),
-        )
+    @pytest.mark.parametrize("accepted", [True, False], ids=["landed", "failed"])
+    async def test_progress_checkpoint_tracks_the_edit_that_landed(self, *, accepted: bool) -> None:
+        """While edit A waits for Matrix, buffered B cannot change A's checkpoint or watermark."""
+        client = _make_matrix_client_mock()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        records = FakeReplyRecords()
+        visible: list[tuple[str, int]] = []
+        sent_entry = _call("search_web")
+        sent_state = {"steps": ["A"]}
 
-        async def record_edit(
+        def note_visible(body: str, _trace: Sequence[ToolTraceEntry]) -> None:
+            assert records.writes[-1].kind == "progress_delivered"
+            assert streaming.committed_presentation().rendered_response_text == body
+            visible.append((body, streaming._committed_live_seq))
+
+        streaming = StreamingResponse(
+            target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
+            config=self.config,
+            runtime_paths=runtime_paths_for(self.config),
+            event_id="$existing",
+            placeholder_progress_sent=True,
+            visible_progress_callback=note_visible,
+            **records.hooks(),
+        )
+        live = LivePublisher(client=client, room_id=streaming.room_id, seq=7)
+        streaming.live = live
+        streaming.presentation_state = sent_state
+        streaming.append_tool_trace(sent_entry)
+        streaming._update("A")
+
+        async def blocked_edit(
             _client: object,
             _room_id: str,
             _event_id: str,
-            _new_content: dict[str, object],
-            _new_text: str,
+            content: dict[str, Any],
+            body: str,
             **_kwargs: object,
-        ) -> DeliveredMatrixEvent:
-            streaming.accumulated_text = "hello"
-            return DeliveredMatrixEvent(event_id="$edit", content_sent={})
+        ) -> DeliveredMatrixEvent | None:
+            assert body == "A"
+            assert content[LIVE_CHECKPOINT_KEY] == {"sid": live.publisher_id, "seq": 7}
+            entered.set()
+            await release.wait()
+            return DeliveredMatrixEvent(event_id="$edit", content_sent=content) if accepted else None
 
-        with patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)):
-            await streaming._send_or_edit_message(mock_client, allow_empty_progress=True)
+        with patch("mindroom.streaming.edit_message_result", new=blocked_edit):
+            delivery = asyncio.create_task(streaming._send_or_edit_message(client))
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=5)
+                assert visible == []
+                streaming._update(" then B")
+                streaming.append_tool_trace(_call("lookup"))
+                streaming.presentation_state = {"steps": ["A", "B"]}
+                live.seq = 8
+            finally:
+                release.set()
+                landed = await delivery
 
-        assert streaming._last_delivered_text == ""
+        assert landed is accepted
+        outcome = streaming._committed_outcome(None)
+        assert outcome.rendered_body == ("A" if accepted else "Thinking...")
+        assert outcome.visible_body_state == ("visible_body" if accepted else "placeholder_only")
+        assert streaming._committed_live_seq == (7 if accepted else -1)
+        assert visible == ([("A", -1)] if accepted else [])
+        assert streaming.accumulated_text == "A then B"
+        assert streaming.chars_since_last_update == len(" then B" if accepted else "A then B")
+        assert streaming.has_uncommitted_presentation()
+        with pytest.raises(RuntimeError, match="suspension presentation was not acknowledged"):
+            streaming.require_committed_presentation()
+        # Neither the captured write-ahead trace nor the caller's state aliases the checkpoint.
+        records.writes[0].progress.tool_trace[0].tool_name = "changed after delivery"
+        sent_state["steps"].append("changed after delivery")
+        assert streaming.committed_presentation() == (
+            StreamingPresentation("A", "A", (sent_entry,), {"steps": ["A"]}) if accepted else StreamingPresentation("")
+        )
+
+    @pytest.mark.asyncio
+    async def test_empty_progress_completes_capture_without_a_write(self) -> None:
+        """A boundary requesting capture of an empty buffer cannot strand the stream consumer."""
+        client = _make_matrix_client_mock()
+        records = FakeReplyRecords()
+        streaming = StreamingResponse(
+            target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
+            config=self.config,
+            runtime_paths=runtime_paths_for(self.config),
+            **records.hooks(),
+        )
+        streaming._update(" \n")
+        completion = asyncio.get_running_loop().create_future()
+        assert await streaming._send_or_edit_message(client, capture_completions=(completion,))
+        assert completion.done()
+        assert completion.result() is None
+        assert records.writes == []
+        assert streaming._acknowledged_progress is None
 
     @pytest.mark.asyncio
     async def test_drive_stream_delivery_preserves_oldest_prior_delta_at_for_idle_flush(self) -> None:

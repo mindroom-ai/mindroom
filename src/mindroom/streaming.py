@@ -301,7 +301,6 @@ class _CommittedDeliveryState:
     rendered_body: str
     visible_body_state: Literal["placeholder_only", "visible_body"]
     interactive_metadata: interactive.InteractiveMetadata | None
-    stream_status: str
     # The text before the final transform reshaped it, when it did.
     untransformed_text: str | None = None
     tool_trace_version: int = 0
@@ -550,7 +549,6 @@ def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _Pr
                 "placeholder_only" if canonical_visible_body == _PROGRESS_PLACEHOLDER else "visible_body"
             ),
             interactive_metadata=interactive_metadata,
-            stream_status=snapshot.stream_status,
             untransformed_text=snapshot.untransformed_text,
             tool_trace_version=snapshot.tool_trace_version,
             ai_run_version=snapshot.ai_run_version,
@@ -705,23 +703,9 @@ class StreamingResponse:
         init=False,
         repr=False,
     )
-    _last_delivered_text: str = field(default="", init=False, repr=False)
-    _last_delivered_tool_trace: list[ToolTraceEntry] = field(default_factory=list, init=False, repr=False)
-    _last_delivered_presentation_state: dict[str, object] | None = field(default=None, init=False, repr=False)
+    _acknowledged_progress: _CommittedDeliveryState | None = field(default=None, init=False, repr=False)
     _matched_presentation_state: tuple[dict[str, object] | None, dict[str, object] | None] | None = field(
         default=None,
-        init=False,
-        repr=False,
-    )
-    _last_placeholder_progress_sent: bool = field(default=False, init=False, repr=False)
-    _last_committed_rendered_body: str | None = field(default=None, init=False, repr=False)
-    _last_committed_interactive_metadata: interactive.InteractiveMetadata | None = field(
-        default=None,
-        init=False,
-        repr=False,
-    )
-    _last_committed_visible_body_state: Literal["none", "placeholder_only", "visible_body"] = field(
-        default="none",
         init=False,
         repr=False,
     )
@@ -740,8 +724,6 @@ class StreamingResponse:
     # The latest output each running tool call reported, by call ID; only live frames show it.
     tool_progress: dict[str, str] = field(default_factory=dict, init=False, repr=False)
     _tool_trace_version: int = field(default=0, init=False, repr=False)
-    _last_delivered_tool_trace_version: int = field(default=0, init=False, repr=False)
-    _last_delivered_ai_run_version: tuple[int, str | None] | None = field(default=None, init=False, repr=False)
     _tool_progress_version: int = field(default=0, init=False, repr=False)
     _live_tool_cache: list[tuple[tuple[object, ...], dict[str, object]]] = field(
         default_factory=list,
@@ -774,11 +756,17 @@ class StreamingResponse:
         if self.resumed_text or self.resumed_tool_trace:
             # The stopped attempt's part is already visible in Matrix, so a failed
             # edit rolls back to it, and no terminal path treats it as a placeholder.
-            self.accumulated_text = self._last_delivered_text = self.resumed_text
-            self.tool_trace = list(self.resumed_tool_trace)
-            self._last_delivered_tool_trace = list(self.resumed_tool_trace)
-            self._last_committed_rendered_body = self.resumed_text.rstrip()
-            self._last_committed_visible_body_state = "visible_body"
+            self.accumulated_text = self.resumed_text
+            self.tool_trace = deepcopy(list(self.resumed_tool_trace))
+            self._acknowledged_progress = _CommittedDeliveryState(
+                accumulated_text=self.resumed_text,
+                tool_trace=deepcopy(self.tool_trace),
+                presentation_state=None,
+                placeholder_progress_sent=False,
+                rendered_body=self.resumed_text.rstrip(),
+                visible_body_state="visible_body",
+                interactive_metadata=None,
+            )
 
     def _update(self, new_chunk: str) -> None:
         """Append new chunk to accumulated text."""
@@ -1168,10 +1156,11 @@ class StreamingResponse:
             self.event_id is not None and self.placeholder_progress_sent and not self.accumulated_text.strip()
         )
         self._place_final_only_continuation(self.canonical_final_body_candidate)
+        ack = self._acknowledged_progress
         if (
             not self.accumulated_text.strip()
             and canonical_final_body_candidate is not None
-            and self._last_committed_visible_body_state != "visible_body"
+            and (ack is None or ack.visible_body_state != "visible_body")
         ):
             return self._committed_outcome(canonical_final_body_candidate)
         if not self.accumulated_text.strip() and not has_placeholder:
@@ -1239,6 +1228,7 @@ class StreamingResponse:
             allow_empty_progress=allow_empty_progress,
         )
         if prepared_delivery is None:
+            _complete_capture_completions(capture_completions)
             return True
 
         return await self._send_prepared_delivery(
@@ -1577,16 +1567,14 @@ class StreamingResponse:
         return await asyncio.to_thread(_prepare_delivery_from_snapshot, snapshot)
 
     def _mark_delivery_committed(self, committed_state: _CommittedDeliveryState) -> None:
-        """Snapshot the last non-terminal text/tool-trace state that actually reached Matrix."""
-        self._last_delivered_text = committed_state.accumulated_text
-        self._last_delivered_tool_trace = deepcopy(committed_state.tool_trace)
-        self._last_delivered_tool_trace_version = committed_state.tool_trace_version
-        self._last_delivered_ai_run_version = committed_state.ai_run_version
-        self._last_delivered_presentation_state = deepcopy(committed_state.presentation_state)
-        self._last_placeholder_progress_sent = committed_state.placeholder_progress_sent
-        self._last_committed_rendered_body = committed_state.rendered_body
-        self._last_committed_visible_body_state = committed_state.visible_body_state
-        self._last_committed_interactive_metadata = committed_state.interactive_metadata
+        """Own the last non-terminal progress that actually reached Matrix."""
+        self._acknowledged_progress = replace(
+            committed_state,
+            tool_trace=deepcopy(committed_state.tool_trace),
+            presentation_state=deepcopy(committed_state.presentation_state),
+            # Only the latest publication and the edit in flight need the opaque provenance.
+            progress_provenance=None,
+        )
         self.placeholder_progress_sent = committed_state.placeholder_progress_sent
         if self.visible_progress_callback is not None:
             # Hidden tool calls leave no markers, so the text keeps its marker-shaped lines.
@@ -1600,11 +1588,11 @@ class StreamingResponse:
         failed: bool = False,
     ) -> StreamTransportOutcome:
         """Report what definitely reached Matrix, for a terminal update that was skipped or did not land."""
+        ack = self._acknowledged_progress
         rendered_body: str | None = None
         visible_body_state: Literal["none", "placeholder_only", "visible_body"] = "none"
-        if self._last_committed_visible_body_state != "none":
-            rendered_body = self._last_committed_rendered_body
-            visible_body_state = self._last_committed_visible_body_state
+        if ack is not None:
+            rendered_body, visible_body_state = ack.rendered_body, ack.visible_body_state
         elif self.event_id is not None and self.placeholder_progress_sent:
             rendered_body, visible_body_state = _PROGRESS_PLACEHOLDER, "placeholder_only"
         return StreamTransportOutcome(
@@ -1613,51 +1601,52 @@ class StreamingResponse:
             visible_body_state=visible_body_state,
             canonical_final_body_candidate=canonical_final_body_candidate,
             failed=failed,
-            interactive_metadata=self._last_committed_interactive_metadata,
+            interactive_metadata=ack.interactive_metadata if ack is not None else None,
         )
 
     def restore_last_delivered_state(self) -> None:
         """Discard buffered state that never reached Matrix after a delivery failure."""
-        self.accumulated_text = self._last_delivered_text
-        self.tool_trace = deepcopy(self._last_delivered_tool_trace)
-        self.presentation_state = deepcopy(self._last_delivered_presentation_state)
+        ack = self._acknowledged_progress
+        self.accumulated_text = ack.accumulated_text if ack is not None else ""
+        self.tool_trace = deepcopy(ack.tool_trace) if ack is not None else []
+        self.presentation_state = deepcopy(ack.presentation_state) if ack is not None else None
         self.chars_since_last_update = 0
-        self.placeholder_progress_sent = self._last_placeholder_progress_sent
+        self.placeholder_progress_sent = ack.placeholder_progress_sent if ack is not None else False
         self._tool_trace_version += 1
-        self._last_delivered_tool_trace_version = self._tool_trace_version
+        if ack is not None:
+            self._acknowledged_progress = replace(ack, tool_trace_version=self._tool_trace_version)
 
     def has_uncommitted_ai_run(self) -> bool:
         """Return whether live provisional ``io.mindroom.ai_run`` metrics changed since the last committed edit."""
+        ack = self._acknowledged_progress
         return (
             self.event_id is not None
             and self._shows_stream
             and self.ai_run_progress is not None
             and self.ai_run_progress.has_metrics()
-            and self.ai_run_progress.snapshot_version() != self._last_delivered_ai_run_version
+            and (ack is None or self.ai_run_progress.snapshot_version() != ack.ai_run_version)
         )
 
     def has_uncommitted_presentation(self) -> bool:
         """Return whether buffered ordered presentation state has not reached Matrix."""
-        text_changed = self.accumulated_text != self._last_delivered_text and _normalize_stream_accumulated_text(
+        ack = self._acknowledged_progress
+        delivered_text = ack.accumulated_text if ack is not None else ""
+        if self.accumulated_text != delivered_text and _normalize_stream_accumulated_text(
             self.accumulated_text,
-        ) != _normalize_stream_accumulated_text(self._last_delivered_text)
-        if text_changed:
+        ) != _normalize_stream_accumulated_text(delivered_text):
             return True
-        if self.presentation_state is not self._last_delivered_presentation_state:
+        delivered_state = ack.presentation_state if ack is not None else None
+        if self.presentation_state is not delivered_state:
             matched = self._matched_presentation_state
-            if (
-                matched is None
-                or self.presentation_state is not matched[0]
-                or self._last_delivered_presentation_state is not matched[1]
-            ):
-                if self.presentation_state != self._last_delivered_presentation_state:
+            if matched is None or self.presentation_state is not matched[0] or delivered_state is not matched[1]:
+                if self.presentation_state != delivered_state:
                     return True
-                self._matched_presentation_state = (self.presentation_state, self._last_delivered_presentation_state)
-        if self._tool_trace_version == self._last_delivered_tool_trace_version and len(self.tool_trace) == len(
-            self._last_delivered_tool_trace,
-        ):
+                self._matched_presentation_state = (self.presentation_state, delivered_state)
+        if ack is None:
+            return bool(self.tool_trace)
+        if self._tool_trace_version == ack.tool_trace_version and len(self.tool_trace) == len(ack.tool_trace):
             return False
-        return not _tool_traces_match(self.tool_trace, self._last_delivered_tool_trace)
+        return not _tool_traces_match(self.tool_trace, ack.tool_trace)
 
     async def record_live_presentation(self) -> None:
         """Record what live frames showed past the last progress edit, once a stream that ends early stopped them.
@@ -1691,12 +1680,15 @@ class StreamingResponse:
 
     def committed_presentation(self) -> StreamingPresentation:
         """Return the text and trace carried by the latest successful update."""
-        response_text = _normalize_stream_accumulated_text(self._last_delivered_text).rstrip()
+        ack = self._acknowledged_progress
+        if ack is None:
+            return StreamingPresentation(response_text="")
+        response_text = ack.accumulated_text.rstrip()
         return StreamingPresentation(
             response_text=response_text,
-            rendered_response_text=self._last_committed_rendered_body if response_text else None,
-            tool_trace=tuple(deepcopy(self._last_delivered_tool_trace)),
-            state=deepcopy(self._last_delivered_presentation_state),
+            rendered_response_text=ack.rendered_body if response_text else None,
+            tool_trace=tuple(deepcopy(ack.tool_trace)),
+            state=deepcopy(ack.presentation_state),
         )
 
     def _resolve_stream_status(self, *, is_final: bool) -> str:

@@ -49,6 +49,7 @@ from mindroom.streaming import (
     ReplacementStreamingResponse,
     StreamingDeliveryError,
     StreamingLifecycleSuspensionError,
+    StreamingPresentation,
     StreamingResponse,
     UnfinishedStreamedReply,
     _tool_traces_match,
@@ -1610,34 +1611,33 @@ async def test_stopping_a_resumed_stream_keeps_the_stopped_text(config: Config) 
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("fake_clock")
 async def test_a_failed_first_resumed_edit_keeps_the_stopped_text(config: Config) -> None:
-    """A rollback after a failed edit returns to what Matrix shows, which includes the stopped attempt."""
-    gateway = _FakeGateway()
-    edits = 0
+    """A resumed reply has an acknowledged body even before its first new edit lands."""
+    client = make_matrix_client_mock(user_id="@mindroom_helper:localhost")
+    streaming = StreamingResponse(
+        target=MessageTarget.resolve("!test:localhost", "$thread", "$source"),
+        config=config,
+        runtime_paths=runtime_paths_for(config),
+        event_id="$reply",
+        resumed_text=_RESUMED_PREFIX,
+        resumed_tool_trace=_STOPPED_TRACE,
+        **reply_hooks(),
+    )
+    streaming._update("The second half")
+    streaming.append_tool_trace(ToolTraceEntry("tool_call_started", "lookup"))
+    with patch("mindroom.streaming.edit_message_result", return_value=None):
+        assert not await streaming._send_or_edit_message(client)
 
-    async def edit_failing_first(*args: object, **kwargs: object) -> DeliveredMatrixEvent | None:
-        nonlocal edits
-        edits += 1
-        if edits == 1:
-            return None
-        return await gateway.edit(*args, **kwargs)  # type: ignore[arg-type]
-
-    async def failing_continuation() -> AsyncIterator[object]:
-        yield TextDelta("The second")
-        message = "Provider failed"
-        raise RuntimeError(message)
-
-    trace: list[ToolTraceEntry] = []
-    with (
-        patch("mindroom.streaming.edit_message_result", new=edit_failing_first),
-        pytest.raises(StreamingDeliveryError),
-    ):
-        await _run_resumed_stream(config, failing_continuation(), hooks=gateway.hooks(), tool_trace_collector=trace)
-
-    # Nothing landed, so the reply still shows the stopped attempt, whose tool calls the failed stream reports.
-    assert gateway.ops == []
-    assert [entry.tool_name for entry in trace] == ["counter"]
+    streaming.restore_last_delivered_state()
+    assert streaming.accumulated_text == _RESUMED_PREFIX
+    assert streaming.tool_trace == list(_STOPPED_TRACE)
+    assert streaming.chars_since_last_update == 0
+    assert not streaming.has_uncommitted_presentation()
+    assert streaming.committed_presentation() == StreamingPresentation(
+        _RESUMED_PREFIX.rstrip(),
+        _RESUMED_PREFIX.rstrip(),
+        _STOPPED_TRACE,
+    )
 
 
 @pytest.mark.asyncio
