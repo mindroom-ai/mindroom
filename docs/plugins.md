@@ -336,6 +336,7 @@ def greeter_tools() -> type[GreeterTools]:
 ```
 
 Each `@tool` method, synchronous or `async`, is a function the model can call, and `@tool(name="...")` offers it under another name.
+With Plugin API `1.48`, `@tool(returns="...")` records a short return-shape hint for programmatic discovery without changing the model's tool schema.
 The model reads its docstring as its description, its `Args:` entries as parameter descriptions, and its annotations as parameter types.
 A `@tool` method receives only the model's arguments, so MindRoom refuses one that takes `agent`, `team`, or `run_context`; read the call through `current_call()` instead.
 Annotations are read when an agent is built, so import the types they name at runtime, not only under `TYPE_CHECKING`.
@@ -347,6 +348,9 @@ A `str` parameter receives the model's string unchanged, and a `Literal[...]` pa
 A parameter with a default, such as `title: str | None = None`, receives a model's `"none"` or `"null"`, in any case, as `None` unless that exact string is one of its choices.
 Other parameters receive a model's `"none"`, `"null"`, `"true"`, or `"false"` string, in any case, as `None` or a boolean.
 To return media alongside text, return a `ToolValue` carrying `Image`, `Audio`, `Video`, or `File` values imported from `mindroom.plugin_api` (a plugin that imports `Image`, `Audio`, `Video`, or `File` states `"mindroom_plugin_api": "1.37"`).
+For structured callers, pass a non-null JSON value as `structured_content` when constructing a `ToolValue`; text callers still receive `content`.
+If a `tool:result_transform` hook checks the text, callers get the checked text and any media, not the separate JSON value.
+Plugins using `returns` or `structured_content` declare `"mindroom_plugin_api": "1.48"` in their manifest.
 
 Assign the tool to agents like any built-in tool:
 
@@ -390,7 +394,7 @@ See [Security Posture](architecture/security-posture.md#file-access) for how eac
 | `setup_type` | `SetupType` | `NONE` | `NONE`, `API_KEY`, `OAUTH`, or `SPECIAL`; which setup flow the dashboard shows |
 | `config_fields` | list of `ConfigField` | `None` | Constructor parameters configurable through the dashboard (see [ConfigField](#configfield)) |
 | `agent_override_fields` | list of `ConfigField` | `None` | Constructor parameters an agent can set in its own `tools:` entry but `defaults.tools` cannot |
-| `ai_service_tool` | bool | `False` | Whether the tool calls an external AI service and must follow `ai_policy`; plugins setting this field need `"mindroom_plugin_api": "1.48"` |
+| `ai_service_tool` | bool | `False` | Whether the tool calls an external AI service and must follow `ai_policy`; plugins setting this field need `"mindroom_plugin_api": "1.49"` |
 | `dependencies` | list of strings | `None` | Python packages the tool requires (see [Dependencies](#dependencies)) |
 | `docs_url` | string | `None` | Link to external documentation |
 | `icon` | string | `None` | Dashboard icon name, such as `"FaGoogle"` or `"Home"` |

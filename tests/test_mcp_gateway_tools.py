@@ -420,7 +420,12 @@ async def test_advertised_delegation_reports_missing_requester_authorization(con
         function="run_subagent",
         arguments={"agent_name": "personal", "task": "Review the plan", "title": "Plan review"},
     )
-    assert result == {"result": "Cannot delegate to 'personal': requester authorization is unavailable."}
+    assert result == {
+        "error": {
+            "code": "tool_failed",
+            "message": "Cannot delegate to 'personal': requester authorization is unavailable.",
+        },
+    }
 
 
 @pytest.mark.asyncio

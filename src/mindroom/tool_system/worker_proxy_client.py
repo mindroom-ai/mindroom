@@ -33,7 +33,7 @@ from mindroom.tool_system.progress import (
     report_tool_progress,
     structured_result_requested,
 )
-from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
+from mindroom.tool_system.tool_function import ToolOutcome, ToolValue, tool_outcome
 from mindroom.workers.in_flight import acquire_worker_in_flight
 from mindroom.workers.models import WorkerHandle, normalize_sandbox_runner_api_root, worker_api_endpoint
 from mindroom.workers.protocol import (
@@ -621,12 +621,8 @@ def _worker_error_outcome(result: object, *, counts_as_tool_failure: bool = True
     """Reconstruct a failed ``ToolOutcome`` from a worker's ``ExecuteResponse(is_error=True)`` payload."""
     decoded = decode_media_result(result) if is_media_result_envelope(result) else result
     value = decoded if isinstance(decoded, ToolValue) else ToolValue(content=str(decoded))
-    return ToolOutcome(
-        content=value.content,
-        images=value.images,
-        audios=value.audios,
-        videos=value.videos,
-        files=value.files,
+    return tool_outcome(
+        value,
         is_error=True,
         counts_as_tool_failure=counts_as_tool_failure,
         saved_output=saved_output_envelope(decoded),

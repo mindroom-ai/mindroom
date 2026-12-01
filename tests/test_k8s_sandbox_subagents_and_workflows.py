@@ -115,7 +115,12 @@ from mindroom.workflow_runs.peers import NodeRef, PeerUnreachableError, send
 from mindroom.workflow_runs.store import SupersededAttemptError
 from tests.access_schema_support import with_responder_access
 from tests.conftest import bind_runtime_paths
-from tests.delegation_helpers import ScriptedAgents, _delegate_runtime_context, default_delegation_executor
+from tests.delegation_helpers import (
+    ScriptedAgents,
+    _delegate_runtime_context,
+    default_delegation_executor,
+    direct_failure_text,
+)
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.test_kubernetes_worker_backend import _backend, _named_backend, _named_spec
 from tests.test_kubernetes_worker_backend import _spec as _k8s_spec
@@ -746,13 +751,13 @@ async def test_child_placement_reserve_scope_and_continuation_fail_closed_on_san
         patch.setattr(cfg.agents["leader"], "delegate_to", ["helper"])
         patch.setattr(delegation_workers, "resolve_worker_sandbox_mount", mount_resolver)
         denied = await tools.continue_subagent(subagent_id=done_child.subagent_id, message="follow up")
-    assert denied == "Cannot delegate to 'leader'. Allowed subagents: helper."
+    assert direct_failure_text(denied) == "Cannot delegate to 'leader'. Allowed subagents: helper."
     mount_resolver.assert_not_called()
 
     (ws / "repo").rmdir()
     with tool_runtime_context(ctx):
         cont_res = await tools.continue_subagent(subagent_id=done_child.subagent_id, message="follow up")
-    assert "does not exist" in cont_res
+    assert "does not exist" in direct_failure_text(cont_res)
 
 
 @pytest.mark.asyncio
@@ -1411,10 +1416,11 @@ async def test_user_scoped_sandbox_mounts_only_the_self_copy_workspace(
             with tool_runtime_context(context):
                 result = await tools.run_subagent(task="Run checks", mount_dir="repo")
             if not preserves_inodes:
-                assert "runtimeClassPreservesInodes=true" in result
+                assert "runtimeClassPreservesInodes=true" in direct_failure_text(result)
                 assert seen == apps.created_bodies == []
                 await stack.engine.close()
                 return
+            assert isinstance(result, str)
             assert "child-ok" in result
         else:
             await stack.open_jobs()
@@ -1742,14 +1748,15 @@ async def test_non_matrix_and_detached_delegate_hides_and_refuses_minimal_while_
             sandbox=True,
             minimal=True,
         )
-        assert "Cannot delegate: minimal mode requires an active Matrix conversation context" in refused_explicit
+        refusal = "Cannot delegate: minimal mode requires an active Matrix conversation context"
+        assert refusal in direct_failure_text(refused_explicit)
 
         refused_profile = await detached_tools.run_subagent(
             task="Try minimal profile",
             sandbox=True,
             profile="min_only",
         )
-        assert "Cannot delegate: minimal mode requires an active Matrix conversation context" in refused_profile
+        assert refusal in direct_failure_text(refused_profile)
 
         native_refused = await resolve_delegation_target(
             ToolExecution(
@@ -1776,6 +1783,7 @@ async def test_non_matrix_and_detached_delegate_hides_and_refuses_minimal_while_
             agent_name="helper",
             sandbox=True,
         )
+        assert isinstance(ok_result, str)
         assert "standard sandbox ok" in ok_result
         assert len(helper_model.requests) == 1
 

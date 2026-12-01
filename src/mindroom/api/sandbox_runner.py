@@ -115,7 +115,7 @@ from mindroom.tool_system.progress import (
 from mindroom.tool_system.registry import ToolRegistry, builtin_tool_registry
 from mindroom.tool_system.sandbox_proxy import decode_attachment_save_bytes, to_json_compatible
 from mindroom.tool_system.tool_environment import ToolEnvironment, collected_tool_environment
-from mindroom.tool_system.tool_function import ToolOutcome
+from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.tool_system.toolkits import requires_connect, toolkit_function
 from mindroom.tool_system.worker_media import serialize_worker_tool_result
 from mindroom.tool_system.worker_proxy_client import EXECUTE_KEEPALIVE_SECONDS
@@ -1391,13 +1391,18 @@ async def _invoke_resolved_entrypoint(
                 track_tool_output_writes(enabled=prepared.track_output_writes) as output_writes,
             ):
                 result = await _run_toolkit_entrypoint(toolkit, entrypoint, prepared.args, prepared.kwargs)
+            if not prepared.structured_result and isinstance(result, ToolValue):
+                result = replace(result, structured_content=None)
             is_error = False
             counts_as_tool_failure = True
             if isinstance(result, ToolOutcome):
                 is_error = result.is_error
                 counts_as_tool_failure = result.counts_as_tool_failure
                 if not any(result.media()):
-                    result = result.saved_output if result.saved_output is not None else result.content
+                    if result.saved_output is not None:
+                        result = result.saved_output
+                    elif result.structured_content is None:
+                        result = result.content
             result = await asyncio.to_thread(serialize_worker_tool_result, result)
         except OAuthConnectionRequired as exc:
             return _oauth_connection_required_response(prepared, exc)

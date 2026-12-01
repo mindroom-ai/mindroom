@@ -56,7 +56,13 @@ from mindroom.tool_system.events import ToolTraceEntry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, serialize_tool_execution_identity
 from tests.conftest import make_turn_context
-from tests.delegation_helpers import ScriptedAgents, _delegate_runtime_context, _runtime_paths, native_delegation_config
+from tests.delegation_helpers import (
+    ScriptedAgents,
+    _delegate_runtime_context,
+    _runtime_paths,
+    direct_failure_text,
+    native_delegation_config,
+)
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.identity_helpers import entity_ids
 from tests.subagent_activity_helpers import FrameRoom, make_snapshot
@@ -1389,7 +1395,7 @@ async def test_a_direct_child_that_settles_no_outcome_ends_failed_with_why(
     ):
         result = await tools.run_subagent(agent_name="child", task="Do the work")
 
-    assert "example-secret" not in result
+    assert "example-secret" not in direct_failure_text(result)
     last = await seen.wait_for_status("failed")
     assert last is seen.snapshots[-1]
     assert (last.source, last.agent_name, last.result_preview) == ("delegate", "child", reason)

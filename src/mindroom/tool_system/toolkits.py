@@ -33,6 +33,8 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+_UNMARKED = authoring.ToolMark(name=None, description=None)
+
 # Parameter names that MindRoom never injects and refuses on tool functions so models cannot spoof call identity.
 _RESERVED_FRAMEWORK_NAMES = frozenset(
     {"agent", "team", "run_context", "_agno_agent", "_agno_team", "_agno_run_context"},
@@ -205,24 +207,25 @@ def _adapt_function(
             " read the call through current_call() instead"
         )
         raise ValueError(msg)
-    mark = authoring.tool_mark(function)
-    authored = None if mark is None else mark.parameters
+    mark = authoring.tool_mark(function) or _UNMARKED
+    authored = mark.parameters
     derived = authored is None
-    description = None if mark is None else mark.description
-    offer_background_after = None if mark is None else mark.offer_background_after
-    offer_output_path = None if mark is None else mark.offer_output_path
+    offer_background_after = mark.offer_background_after
+    offer_output_path = mark.offer_output_path
     offered = toolkit.offered_function(
         ToolFunction(
             name=name,
-            description=description or (tool_description(function) if derived else None),
+            description=mark.description or (tool_description(function) if derived else None),
             parameters=tool_parameters(function) if authored is None else deepcopy(authored),
+            output_schema=deepcopy(mark.output_schema),
+            returns=mark.returns,
             nullable_optional_parameters=nullable_optional_parameters(function) if authored is None else frozenset(),
             offer_background_after=toolkit.offer_background_after
             if offer_background_after is None
             else offer_background_after,
             offer_output_path=toolkit.offer_output_path if offer_output_path is None else offer_output_path,
             allow_output_files=toolkit.allow_output_files,
-            read_only=mark is not None and mark.read_only,
+            read_only=mark.read_only,
             entrypoint=validated_entrypoint(function) if derived else function,
         ),
     )

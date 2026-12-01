@@ -16,7 +16,8 @@ from mindroom.tool_system.tool_access import (
     tool_definition,
     validate_tool_arguments,
 )
-from mindroom.tool_system.toolkits import adapt_callable
+from mindroom.tool_system.toolkits import adapt_callable, toolkit_function
+from mindroom.tools.website import website_tools
 
 
 def test_adapted_schema_is_a_copy_that_leaves_the_function_unchanged() -> None:
@@ -49,6 +50,14 @@ def test_a_tool_definition_shows_the_model_its_name_description_and_schema_only(
 
     assert definition == {"name": "list", "description": "", "parameters": parameters}
     assert definition["parameters"] is not parameters
+
+
+def test_website_return_hint_is_discovery_metadata_only() -> None:
+    """An authored hint describes the existing JSON-text return, not the provider tool definition."""
+    function = toolkit_function(website_tools()(), "website_read_url")
+    assert function is not None
+    assert function.returns == "JSON string: list of {name, meta_data: {url, chunk, chunk_size}, content}."
+    assert "returns" not in tool_definition(function.definition())
 
 
 def test_search_tool_metadata_recalls_either_word_and_ranks_relevance() -> None:

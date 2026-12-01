@@ -38,7 +38,7 @@ from mindroom.script_runs.models import (
 from mindroom.script_runs.reasons import RUNTIME_RESTARTED
 from mindroom.script_runs.store import mint_script_capability
 from mindroom.tool_system.invocation import CallResult
-from mindroom.tool_system.tool_function import ToolOutcome
+from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.tool_system.worker_routing import agent_workspace_root_path, serialize_tool_execution_identity
 from mindroom.workers.runtime import idle_worker_cleanup_owner
 from mindroom.workflow_runs import agent_nodes
@@ -275,6 +275,16 @@ async def test_redelivered_request_in_the_same_attempt_returns_the_same_node_and
 
     assert (failed.state, failed.error and failed.error["kind"]) == ("indeterminate", "indeterminate")
     assert (again.id, again.state, stack.counting_tool.calls) == (first.id, "indeterminate", 1)
+
+
+@pytest.mark.asyncio
+async def test_tool_node_saves_the_explicit_structured_result(stack: WorkflowStack) -> None:
+    """The workflow sees and durably saves the data rather than the tool's presentation text."""
+    payload = {"items": [{"found": True}]}
+    stack.counting_tool.answers = [ToolValue(content="Found one item.", structured_content=payload)]
+
+    assert await stack.result("@0", "tool", tool_args("counter", "answer")) == payload
+    assert _broker_call(stack).result == payload
 
 
 @pytest.mark.asyncio

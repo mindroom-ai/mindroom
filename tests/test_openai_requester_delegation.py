@@ -30,7 +30,7 @@ from tests.access_schema_support import membership_index
 from tests.api.conftest import publish_api_config
 from tests.budget_helpers import budget_monitor_with_spend
 from tests.conftest import bind_runtime_paths, completed_ai_response_mock, completing
-from tests.delegation_helpers import default_delegation_executor
+from tests.delegation_helpers import default_delegation_executor, direct_failure_text
 from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fakes import bind_test_embedded_runtime, openai_compat_app
 
@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.response_turn import ResponseTurnContext
+    from mindroom.tool_system.tool_function import ToolOutcome
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 
@@ -69,6 +70,11 @@ def _delegate_tools(
         delegation_depth=delegation_depth,
         delegation_executor=default_delegation_executor(),
     )
+
+
+def _reply_text(result: str | ToolOutcome) -> str:
+    """Project the tool result to text for a stub AI response that returns it directly."""
+    return result if isinstance(result, str) else direct_failure_text(result)
 
 
 @pytest.fixture
@@ -137,7 +143,7 @@ def test_mapped_request_delegates_with_canonical_identity(api: _ApiHarness, stre
         (identity,) = config_lifecycle.app_state(api.client.app).openai_responses
         assert (identity.responder, identity.requester_id) == ("leader", "@alice:example.org")
         tool = _delegate_tools(api, execution_identity)
-        return await tool.run_subagent(agent_name="specialist", task="help")
+        return _reply_text(await tool.run_subagent(agent_name="specialist", task="help"))
 
     async def streaming(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> AsyncIterator[TextDelta]:
         yield TextDelta("Working: ")
@@ -184,7 +190,7 @@ def test_mapped_request_delegates_on_the_fallback_once_over_budget(api: _ApiHarn
         execution_identity = ctx.execution_identity
         assert execution_identity is not None
         tool = _delegate_tools(api, execution_identity)
-        return await tool.run_subagent(agent_name="specialist", task="help")
+        return _reply_text(await tool.run_subagent(agent_name="specialist", task="help"))
 
     with (
         patch.object(openai_compat, "ai_response", side_effect=completing(delegate)),
@@ -208,7 +214,7 @@ def test_delegation_fails_closed(api: _ApiHarness, key: str, target: str) -> Non
         execution_identity = ctx.execution_identity
         assert execution_identity is not None
         tool = _delegate_tools(api, execution_identity)
-        return await tool.run_subagent(agent_name=target, task="help")
+        return _reply_text(await tool.run_subagent(agent_name=target, task="help"))
 
     with (
         patch.object(openai_compat, "ai_response", side_effect=completing(delegate)),
@@ -308,7 +314,7 @@ def test_nested_delegation_retains_authority_and_denies_forbidden_target(api: _A
         execution_identity = ctx.execution_identity
         assert execution_identity is not None
         tool = _delegate_tools(api, execution_identity)
-        return await tool.run_subagent(agent_name="specialist", task="help")
+        return _reply_text(await tool.run_subagent(agent_name="specialist", task="help"))
 
     async def child(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> TurnResult:
         execution_identity = ctx.execution_identity
@@ -316,7 +322,7 @@ def test_nested_delegation_retains_authority_and_denies_forbidden_target(api: _A
         assert ctx.requester_id == "@alice:example.org"
         assert execution_identity.agent_name == "specialist"
         tool = _delegate_tools(api, execution_identity, "specialist", delegation_depth=1)
-        return TurnResult(await tool.run_subagent(agent_name="forbidden", task="help"))
+        return TurnResult(direct_failure_text(await tool.run_subagent(agent_name="forbidden", task="help")))
 
     with (
         patch.object(openai_compat, "ai_response", side_effect=completing(parent)),
@@ -349,7 +355,7 @@ def test_delegation_rechecks_current_authorization(api: _ApiHarness, policy: str
         if policy == "replace_runtime":
             snapshot.runtime_paths = resolve_runtime_paths(config_path=tmp_path / "replaced.yaml", process_env={})
         tool = _delegate_tools(api, execution_identity)
-        return await tool.run_subagent(agent_name="specialist", task="help")
+        return _reply_text(await tool.run_subagent(agent_name="specialist", task="help"))
 
     with (
         patch.object(openai_compat, "ai_response", side_effect=completing(parent)),
@@ -375,7 +381,7 @@ def test_delegation_rechecks_current_caller_allowlist(api: _ApiHarness) -> None:
         replacement.agents["leader"].delegate_to = []
         config_lifecycle.require_api_state(api.client.app).snapshot.runtime_config = replacement
         tool = _delegate_tools(api, execution_identity)
-        return await tool.run_subagent(agent_name="specialist", task="help")
+        return _reply_text(await tool.run_subagent(agent_name="specialist", task="help"))
 
     with (
         patch.object(openai_compat, "ai_response", side_effect=completing(parent)),

@@ -12080,6 +12080,7 @@ It is the working directory (`base_dir`) of `filesystem` and `shell`, and genera
 Supported tools also take an optional `mindroom_output_path` argument.
 Set it to a workspace-relative file path to save the tool's full output to that file and return a short receipt to the model instead.
 The path must name a file inside the workspace; absolute paths, `..`, paths that start with `~` or contain `$` or `%`, symlinks, and paths inside a `.git` directory are refused.
+Failures reported as tool errors stay inline unless oversized, in which case they auto-save without writing to `mindroom_output_path`; a shell command that exits nonzero still saves its output to the requested path.
 Without `mindroom_output_path`, outputs larger than `defaults.tool_output_auto_save_threshold_bytes` (integer, at least 1, default `51200`, which is 50 KiB) are saved under `mindroom_tool_outputs/` in the workspace, and the model receives the path, size, format, a preview, and a note to read the file in parts, because reading it whole would only save it again.
 Later auto-saves sweep generated files in `mindroom_tool_outputs/` older than 24 hours and normally retain at most 128; use `mindroom_output_path` for files you need to keep.
 `MINDROOM_TOOL_OUTPUT_REDIRECT_MAX_BYTES` sets the largest output either kind of save writes (default 64 MiB).
@@ -17502,10 +17503,10 @@ Job access requires the original requester, conversation, and current local tool
 A team member sees only its own jobs.
 Changing a tool's authored settings, other than for MCP tools, cancels its still-running jobs and blocks access to their saved results until the settings match again.
 Include/exclude filters remain checked per function.
-Output redirection and automatic output saving apply to the completed child result, while released waits return the job handle directly.
+Output redirection applies to completed child results, while released waits return the job handle directly.
+Subagent failures stay inline unless oversized, in which case they auto-save without writing to `mindroom_output_path`.
 `job(action="list")` rediscovers handles after compaction, later turns, and a restart.
-An agent's `job` tool also accepts `mindroom_output_path`: `wait` saves the returned result.
-Large supported results use the same configured automatic file-saving policy as other tools.
+An agent's `job` tool also accepts `mindroom_output_path` for `wait`, following the [same output rules as other tools](https://docs.mindroom.chat/tools/execution-and-coding/#workspace-and-tool-output-files).
 Redirecting a stored result does not rerun the original tool or change its saved output.
 Removing a toolkit, changing its execution scope, the agent's `file_access`, or its provenance, or excluding a function revokes access.
 
@@ -20321,6 +20322,7 @@ def greeter_tools() -> type[GreeterTools]:
 ```
 
 Each `@tool` method, synchronous or `async`, is a function the model can call, and `@tool(name="...")` offers it under another name.
+With Plugin API `1.48`, `@tool(returns="...")` records a short return-shape hint for programmatic discovery without changing the model's tool schema.
 The model reads its docstring as its description, its `Args:` entries as parameter descriptions, and its annotations as parameter types.
 A `@tool` method receives only the model's arguments, so MindRoom refuses one that takes `agent`, `team`, or `run_context`; read the call through `current_call()` instead.
 Annotations are read when an agent is built, so import the types they name at runtime, not only under `TYPE_CHECKING`.
@@ -20332,6 +20334,9 @@ A `str` parameter receives the model's string unchanged, and a `Literal[...]` pa
 A parameter with a default, such as `title: str | None = None`, receives a model's `"none"` or `"null"`, in any case, as `None` unless that exact string is one of its choices.
 Other parameters receive a model's `"none"`, `"null"`, `"true"`, or `"false"` string, in any case, as `None` or a boolean.
 To return media alongside text, return a `ToolValue` carrying `Image`, `Audio`, `Video`, or `File` values imported from `mindroom.plugin_api` (a plugin that imports `Image`, `Audio`, `Video`, or `File` states `"mindroom_plugin_api": "1.37"`).
+For structured callers, pass a non-null JSON value as `structured_content` when constructing a `ToolValue`; text callers still receive `content`.
+If a `tool:result_transform` hook checks the text, callers get the checked text and any media, not the separate JSON value.
+Plugins using `returns` or `structured_content` declare `"mindroom_plugin_api": "1.48"` in their manifest.
 
 Assign the tool to agents like any built-in tool:
 
@@ -20375,7 +20380,7 @@ See [Security Posture](https://docs.mindroom.chat/architecture/security-posture/
 | `setup_type` | `SetupType` | `NONE` | `NONE`, `API_KEY`, `OAUTH`, or `SPECIAL`; which setup flow the dashboard shows |
 | `config_fields` | list of `ConfigField` | `None` | Constructor parameters configurable through the dashboard (see [ConfigField](#configfield)) |
 | `agent_override_fields` | list of `ConfigField` | `None` | Constructor parameters an agent can set in its own `tools:` entry but `defaults.tools` cannot |
-| `ai_service_tool` | bool | `False` | Whether the tool calls an external AI service and must follow `ai_policy`; plugins setting this field need `"mindroom_plugin_api": "1.48"` |
+| `ai_service_tool` | bool | `False` | Whether the tool calls an external AI service and must follow `ai_policy`; plugins setting this field need `"mindroom_plugin_api": "1.49"` |
 | `dependencies` | list of strings | `None` | Python packages the tool requires (see [Dependencies](#dependencies)) |
 | `docs_url` | string | `None` | Link to external documentation |
 | `icon` | string | `None` | Dashboard icon name, such as `"FaGoogle"` or `"Home"` |

@@ -7,9 +7,11 @@ import json
 from ast import literal_eval
 from dataclasses import replace
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import pytest
 
+import mindroom.delegation.execution as delegation_execution
 from mindroom.approval import manager as approval_manager
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.approval import ApprovalRuleConfig
@@ -18,6 +20,7 @@ from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.delegation.state import DelegationState
 from mindroom.event_journal import BackgroundApprovalDecision
+from mindroom.llm.errors import ProviderError
 from mindroom.llm.runs import RunStatus
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
 from mindroom.runtime_resolution import resolve_agent_runtime
@@ -214,6 +217,81 @@ async def test_native_delegation_obeys_output_file_policy(  # noqa: C901, PLR091
         release.set()
         if runtime is not None:
             await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("execution", ["inline", "foreground", "detached"])
+@pytest.mark.parametrize(("oversized", "initial_report"), [(False, None), (False, "original"), (True, "original")])
+async def test_failed_subagent_skips_explicit_output_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    execution: str,
+    oversized: bool,
+    initial_report: str | None,
+) -> None:
+    """Child failures remain visible to the parent and its hook, never in the requested report."""
+    detached = execution == "detached"
+    paths, identity = _runtime_paths(tmp_path), _identity()
+    config = delegating_config(jobs=execution != "inline")
+    report = agent_workspace_root_path(tmp_path, "leader") / "report.txt"
+    if initial_report is not None:
+        report.parent.mkdir(parents=True)
+        report.write_text(initial_report)
+    message = "Report generation failed."
+    release = asyncio.Event()
+
+    async def fail() -> None:
+        if detached:
+            await release.wait()
+        error = message.ljust(config.defaults.tool_output_auto_save_threshold_bytes + 1, ".") if oversized else message
+        raise ProviderError(error, provider="Synthetic")
+
+    agents = ScriptedAgents({"code": ScriptedModel([[Await(fail)]])})
+    agents.install(monkeypatch)
+    leader = DelegatingLeader(config, paths, identity, agents)
+    after = AsyncMock(wraps=delegation_execution.after_delegation)
+    monkeypatch.setattr(delegation_execution, "after_delegation", after)
+    runtime = await tool_job_runtime(tmp_path)
+    instance = pin_background_tool_jobs(config, paths)
+    register_background_runtime(paths, runtime)
+    try:
+        with tool_runtime_context(turn_tool_context(config, paths, identity)):
+            call = tool_call(
+                "run_subagent",
+                "report",
+                agent_name="code",
+                task="Write report",
+                mindroom_output_path="report.txt",
+                **({"background_after": 0} if detached else {}),
+            )
+            result = await leader.reply(calls(call), answer("Parent done"))
+            if detached:
+                handle = json.loads(str(answer_of(result, "report").content))
+                release.set()
+                wait = tool_call(
+                    "job",
+                    "report",
+                    action="wait",
+                    job_id=handle["job_id"],
+                    mindroom_output_path="report.txt",
+                )
+                result = await leader.reply(calls(wait), answer("Parent done"), run_id="read-run")
+        [delegation] = result.tools or []
+        assert delegation.is_error is True
+        model_result = str(answer_of(result, "report").content)
+        assert model_result == after.await_args.kwargs["result"]
+        if oversized:
+            receipt = json.loads(model_result)["mindroom_tool_output"]
+            assert (receipt["status"], receipt["auto_saved"]) == ("saved_to_file", True)
+            assert receipt["path"].startswith("mindroom_tool_outputs/")
+            assert message in receipt["preview"]
+            model_result = (report.parent / receipt["path"]).read_text()
+        assert message in model_result
+        assert "Subagent ID: " in model_result
+        assert (report.read_text() if report.exists() else None) == initial_report
+    finally:
+        await runtime.shutdown()
+        release_background_tool_jobs(paths, instance)
 
 
 @pytest.mark.asyncio

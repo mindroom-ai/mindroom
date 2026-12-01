@@ -44,10 +44,11 @@ def test_payload_round_trips_every_field_with_exact_types() -> None:
         value=[
             ToolValue(
                 content="picture",
+                structured_content={"a": 1},
                 images=(Image(content=b"\x00\xff", metadata={"source": {"pages": [2, 3]}}),),
                 files=(File(url="https://f.test/a"),),
             ),
-            {"structured_content": {"a": 1}, "pairs": [(1, "two"), ([], (3,))]},
+            {"pairs": [(1, "two"), ([], (3,))]},
         ],
         state_delta={"counter": {"before_present": True, "before": 1, "present": True, "value": 2}},
         error="partial failure",

@@ -27,6 +27,7 @@ from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
     default_delegation_executor,
+    direct_failure_text,
     native_delegation_config,
     respond,
 )
@@ -440,7 +441,7 @@ async def test_a_direct_child_runs_placed_in_its_own_worker(tmp_path: Path) -> N
             dedicated_worker=True,
         )
 
-    assert result.startswith("done")
+    assert direct_failure_text(result).startswith("done")
     [placement] = seen
     assert placement is not None
     assert placement.resource_profile is None
