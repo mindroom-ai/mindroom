@@ -21,6 +21,7 @@ from mindroom.llm.media import canonical_mime_type
 from mindroom.logging_config import get_logger
 from mindroom.matrix.encrypted_file import encrypted_file_content
 from mindroom.matrix.event_info import EventInfo
+from mindroom.matrix.state_failures import response_http_status
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
 
 logger = get_logger(__name__)
@@ -334,14 +335,28 @@ def prepare_media_upload(
     )
 
 
-def durable_session_closed(client: nio.AsyncClient) -> bool:
-    """Return whether nio has fenced requests while closing or after closing a durable sync session.
-
-    A poisoned session that is not closing still counts as a failure.
-    """
+def transport_closed_for_shutdown(client: nio.AsyncClient) -> bool:
+    """Distinguish a deliberate shutdown fence or closing durable session from a poisoned client."""
     session = getattr(client, "_durable_session", None)
-    return session is not None and (
-        getattr(session, "closing", False) is True or getattr(session, "closed", False) is True
+    return (
+        session is not None
+        and (getattr(session, "closing", False) is True or getattr(session, "closed", False) is True)
+    ) or getattr(client, "process_shutdown_transport_fenced", False) is True
+
+
+def upload_http_status(response: nio.UploadError) -> int | None:
+    """Recover the HTTP status even when a proxy sent no Matrix error body."""
+    status = response_http_status(response)
+    if status is None:
+        raw_status = getattr(response.transport_response, "status", None)
+        status = raw_status if isinstance(raw_status, int) else None
+    return status
+
+
+def is_retryable_upload_error(response: object) -> TypeGuard[nio.UploadError]:
+    """Match rate limits and gateway outages for live uploads and outbox recovery."""
+    return isinstance(response, nio.UploadError) and (
+        response.status_code == "M_LIMIT_EXCEEDED" or upload_http_status(response) in _DURABLE_UPLOAD_RETRY_STATUSES
     )
 
 
@@ -379,13 +394,9 @@ async def upload_media_bytes(
             if not durable:
                 return result
             response = result[0]
-            status = getattr(response.transport_response, "status", None)
-            if not (
-                isinstance(response, nio.UploadError)
-                and (response.status_code == "M_LIMIT_EXCEEDED" or status in _DURABLE_UPLOAD_RETRY_STATUSES)
-            ):
+            if not is_retryable_upload_error(response):
                 return result
-            error_type = response.status_code or f"HTTP {status}"
+            error_type = response.status_code or f"HTTP {upload_http_status(response)}"
         logger.warning("matrix_upload_waiting_for_homeserver", room_id=room_id, error_type=error_type)
         await asyncio.sleep(_DURABLE_UPLOAD_RETRY_SECONDS)
 

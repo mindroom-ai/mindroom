@@ -1047,8 +1047,10 @@ class ApprovalContinuationRunner:
                         recorder=recorder,
                     )
                 except (asyncio.CancelledError, Exception):
+                    # The shielded read runs in a task without this resume's shutdown tag.
+                    recover = not current_task_is_process_shutdown()
                     delivery, _span_outcome = await run_coroutine_until_complete(
-                        self._read_final(claimed, recover=True),
+                        self._read_final(claimed, recover=recover),
                     )
                     if delivery is None:
                         raise
@@ -1116,6 +1118,7 @@ class ApprovalContinuationRunner:
             msg = "Approval final delivery is not acknowledged"
             raise RuntimeError(msg)
         event_id = delivery.edits_event_id or acknowledged_event_id
+        assert delivery.payload is not None
         payload = dict(delivery.payload)
         nested = payload.get("m.new_content")
         visible = cast("dict[str, Any]", nested) if isinstance(nested, dict) else payload
@@ -1534,7 +1537,7 @@ class ApprovalContinuationRunner:
             if not process_shutdown:
                 await run_coroutine_until_complete(self._end_live_resume_span())
             step = await run_coroutine_until_complete(
-                self._end_resume(claimed, Resumed("cancelled", failure), target=target),
+                self._end_resume(claimed, Resumed("cancelled", failure), target=target, recover=not process_shutdown),
             )
             if isinstance(step, Fence):
                 raise
@@ -1558,9 +1561,10 @@ class ApprovalContinuationRunner:
                     provider=provider,
                 ).to_wire()
             failure = ApprovalFailure(ApprovalFailureKind.ERROR, str(error) or None, error_info=error_info)
-            if not current_task_is_process_shutdown():
+            process_shutdown = current_task_is_process_shutdown()
+            if not process_shutdown:
                 await self._end_live_resume_span()
-            await self._end_resume(claimed, Resumed("raised", failure), target=target)
+            await self._end_resume(claimed, Resumed("raised", failure), target=target, recover=not process_shutdown)
             return False
         return isinstance(ending, AwaitingApproval | Owed)
 
@@ -1570,10 +1574,11 @@ class ApprovalContinuationRunner:
         trigger: Resumed,
         *,
         target: MessageTarget,
+        recover: bool = True,
     ) -> Step:
-        """Recover the answer a raised or cancelled resume froze, or fence its observed claim; return the step run."""
+        """Read (and optionally recover) the resume's FINAL, or fence its observed claim; return the step run."""
         try:
-            step = next_step(await self._facts(claimed, recover=True), trigger)
+            step = next_step(await self._facts(claimed, recover=recover), trigger)
             if isinstance(step, Finish):
                 await self._run_step(claimed, step, target=target)
                 return step

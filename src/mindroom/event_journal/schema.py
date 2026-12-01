@@ -60,7 +60,15 @@ POSTGRES_DIALECT = SchemaDialect(
 )
 
 
-OUTBOX_TABLE = """
+OUTBOX_PAYLOAD_OR_INTENT_CHECK = """
+    CONSTRAINT matrix_delivery_outbox_payload_or_intent_check CHECK (
+        (payload_json IS NOT NULL AND response_intent_json IS NULL)
+        OR (payload_json IS NULL AND response_intent_json IS NOT NULL AND attempted = 0)
+    )
+"""
+
+
+OUTBOX_TABLE = f"""
     CREATE TABLE IF NOT EXISTS matrix_delivery_outbox (
         principal_id TEXT NOT NULL,
         delivery_id TEXT NOT NULL,
@@ -70,7 +78,8 @@ OUTBOX_TABLE = """
         membership_epoch BIGINT NOT NULL,
         thread_id TEXT NOT NULL,
         transaction_id TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
+        payload_json TEXT,
+        response_intent_json TEXT,
         -- Local semantic facts needed after acknowledgement. These are not
         -- Matrix event content and are never sent by the delivery worker.
         result_json TEXT,
@@ -97,7 +106,8 @@ OUTBOX_TABLE = """
         -- What a reply row's acknowledgement and late edit target need, kept
         -- apart from result_json, which the outbox's other readers treat as an answer.
         reply_row_json TEXT,
-        PRIMARY KEY (principal_id, delivery_id, stage)
+        PRIMARY KEY (principal_id, delivery_id, stage),
+        {OUTBOX_PAYLOAD_OR_INTENT_CHECK}
     )
 """
 

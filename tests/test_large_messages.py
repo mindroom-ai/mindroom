@@ -3,7 +3,7 @@
 import copy
 import json
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import aiohttp
@@ -44,8 +44,10 @@ from mindroom.matrix.large_messages import (
     _SIDECAR_UPLOAD_FALLBACK_INDICATOR,
     EDIT_MESSAGE_SIZE_LIMIT,
     MatrixEventTooLargeError,
+    MatrixSidecarUploadError,
     _calculate_delivery_event_size,
     _create_preview,
+    _largest_fitting_limit,
     _oversized_nonterminal_streaming_edit_next_allowed_at,
     calculate_event_size,
     is_edit_message,
@@ -56,7 +58,7 @@ from mindroom.matrix.large_messages import (
 from mindroom.matrix.media import parse_matrix_media_event_source
 from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.matrix.message_content import extract_and_resolve_message
-from mindroom.tool_system.events import _TOOL_TRACE_KEY
+from mindroom.tool_system.events import _TOOL_TRACE_KEY, tool_markers_out_of_text
 from tests.conftest import TEST_ACCESS_TOKEN, FakeMediaResponse, make_matrix_client_mock, serve_media_download
 
 _SIDECAR_UPLOAD_FALLBACK_TEXT = _SIDECAR_UPLOAD_FALLBACK_INDICATOR.strip()
@@ -508,6 +510,29 @@ async def test_prepare_large_message_upload_failure_falls_back_to_text() -> None
     _assert_text_sidecar_fallback(result, "upload failure ")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming_edit", [False, True])
+@pytest.mark.parametrize(
+    "error",
+    [nio.LocalProtocolError("durable sync session is poisoned"), _MatrixTransportShutdownError()],
+)
+async def test_poisoned_client_aborts_durable_sidecar_preparation(streaming_edit: bool, error: Exception) -> None:
+    """Neither a final message nor a progress edit freezes a preview after a local upload exception."""
+    client = _UploadClient(error)
+    message = _large_text_content("sample ")
+    content = _oversized_edit_content("$reply", message["body"]) if streaming_edit else message
+
+    with pytest.raises(MatrixSidecarUploadError, match=r"^Failed to upload Matrix message sidecar$") as raised:
+        await prepare_large_message(
+            client,
+            "!room:server",
+            content,
+            room_encrypted=False,
+            prepare_for_encrypted_delivery=True,
+        )
+    assert raised.value.__cause__ is error
+
+
 def _bare_upload_error(status: int) -> nio.UploadError:
     """Return an upload failure as nio parses a proxy's answer that carries no Matrix errcode."""
     error = nio.UploadResponse.from_dict({})
@@ -529,7 +554,6 @@ def _bare_upload_error(status: int) -> nio.UploadError:
         (_bare_upload_error(504), "HTTP 504", True),
         (_bare_upload_error(500), None, False),
         (_bare_upload_error(507), None, False),
-        (_MatrixTransportShutdownError(), None, False),
     ],
 )
 @pytest.mark.parametrize("durable", [True, False])
@@ -542,7 +566,7 @@ async def test_durable_preparation_waits_out_an_outage_instead_of_freezing_a_tru
 ) -> None:
     """A payload frozen for later delivery keeps its sidecar when uploads fail past nio's retry bound, then recover.
 
-    A server error and the shutdown fence end the wait at once.
+    A non-retryable server error falls back to text.
     """
     waits: list[float] = []
 
@@ -565,7 +589,6 @@ async def test_durable_preparation_waits_out_an_outage_instead_of_freezing_a_tru
 
     client.upload = upload  # type: ignore[method-assign]
     content = _large_text_content("durable ")
-
     with capture_logs() as logs:
         result = await prepare_large_message(
             client,
@@ -594,15 +617,21 @@ async def test_durable_preparation_waits_out_an_outage_instead_of_freezing_a_tru
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("case", "log_level"),
-    [("stopped", "warning"), ("poisoned", "error"), ("logged_out", "error")],
+    ("case", "log_level", "cause"),
+    [
+        ("stopped", "warning", nio.LocalProtocolError),
+        ("poisoned", "error", nio.LocalProtocolError),
+        ("logged_out", "error", nio.LocalProtocolError),
+        ("shutdown_fenced", "warning", _MatrixTransportShutdownError),
+    ],
 )
 async def test_sidecar_upload_refused_by_a_stopped_owner_logs_at_warning(
     tmp_path: Path,
     case: str,
     log_level: str,
+    cause: type[Exception],
 ) -> None:
-    """A stopping bot's closed sync session refuses its client's upload; that logs at warning without a traceback.
+    """A closing session or a shutdown transport fence logs its refusal at warning without a traceback.
 
     A session poisoned by a failure, and a client that never logged in, refuse with the same ``LocalProtocolError``
     and still log at error.
@@ -616,16 +645,77 @@ async def test_sidecar_upload_refused_by_a_stopped_owner_logs_at_warning(
         await session.close()
     if case == "poisoned":
         client._dispose()
+    if case == "shutdown_fenced":
+        client.begin_process_shutdown_transport_fence()
 
-    with capture_logs() as logs:
-        result = await upload_json_sidecar(client, "!room:server", {"body": "full"}, room_encrypted=False, durable=True)
-
-    if session is not None:
-        await session.close()
-    assert result == (None, None)
+    try:
+        with capture_logs() as logs:
+            assert await upload_json_sidecar(
+                client,
+                "!room:server",
+                {"body": "full"},
+                room_encrypted=False,
+                durable=True,
+            ) == (
+                None,
+                None,
+            )
+            with pytest.raises(MatrixSidecarUploadError) as raised:
+                await upload_json_sidecar(
+                    client,
+                    "!room:server",
+                    {"body": "full"},
+                    room_encrypted=False,
+                    durable=True,
+                    raise_on_failure=True,
+                )
+    finally:
+        if session is not None:
+            await session.close()
+    assert isinstance(raised.value.__cause__, cause)
     assert [(log["event"], log["log_level"], "exc_info" in log) for log in logs] == [
         ("Failed to upload text", log_level, log_level == "error"),
-    ]
+    ] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        TimeoutError("socket read stalled"),
+        aiohttp.ClientConnectionError("connection reset"),
+        nio.UploadError("rate-limited", http_status=429),
+        nio.UploadError("unavailable", http_status=503),
+    ],
+    ids=["socket-timeout", "connection", "http-429", "http-503"],
+)
+async def test_nonwaiting_sidecar_reports_transient_upload_failure_without_waiting(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Exception | nio.UploadError,
+) -> None:
+    """A socket stall or transient refusal leaves preparation retryable without an outage loop."""
+    client = _UploadClient(failure)
+    upload = AsyncMock(wraps=client.upload)
+    monkeypatch.setattr(client, "upload", upload)
+    sleep = AsyncMock(side_effect=AssertionError("nonwaiting upload entered the outage sleep loop"))
+    with (
+        capture_logs() as logs,
+        patch("mindroom.matrix.media.asyncio.sleep", sleep),
+        pytest.raises(MatrixSidecarUploadError) as raised,
+    ):
+        await prepare_large_message(
+            client,
+            "!room:server",
+            _large_text_content("Sample "),
+            room_encrypted=False,
+            prepare_for_encrypted_delivery=True,
+            wait_for_upload_outage=False,
+        )
+    assert raised.value.__cause__ is (failure if isinstance(failure, Exception) else None)
+    upload.assert_awaited_once()
+    sleep.assert_not_awaited()
+    assert logs[-1]["log_level"] == "warning"
+    assert "exc_info" not in logs[-1]
 
 
 @pytest.mark.asyncio
@@ -845,7 +935,7 @@ async def test_prepare_streaming_edit_encrypted_incomplete_file_metadata_omits_s
 
 @pytest.mark.asyncio
 async def test_prepare_edit_message_upload_failure_falls_back_to_text() -> None:
-    """Edit fallback should stay textual and fit inside the Matrix hard limit."""
+    """The whole replacement can survive even when only a short outer fallback fits."""
     client = _UploadClient(RuntimeError("upload failed"))
     text = "edit fallback " + ("y" * 50000)
     relates_to = {"rel_type": "m.replace", "event_id": "$abc"}
@@ -865,8 +955,8 @@ async def test_prepare_edit_message_upload_failure_falls_back_to_text() -> None:
     inner = result["m.new_content"]
     assert inner["msgtype"] == "m.text"
     assert inner["m.relates_to"] == relates_to
-    assert inner["body"].startswith("edit fallback ")
-    assert _SIDECAR_UPLOAD_FALLBACK_TEXT in inner["body"]
+    assert inner["body"] == text
+    assert _SIDECAR_UPLOAD_FALLBACK_TEXT in result["body"]
     assert "m.file" not in inner.values()
     assert "filename" not in inner
     assert "info" not in inner
@@ -912,7 +1002,8 @@ async def test_prepare_nonterminal_streaming_edit_double_fallback_preserves_noti
     inner = result["m.new_content"]
     assert inner["msgtype"] == "m.notice"
     assert inner[STREAM_STATUS_KEY] == STREAM_STATUS_STREAMING
-    assert _SIDECAR_UPLOAD_FALLBACK_TEXT in inner["body"]
+    assert inner["body"] == text
+    assert _SIDECAR_UPLOAD_FALLBACK_TEXT in result["body"]
     assert calculate_event_size(result) <= _MATRIX_EVENT_HARD_LIMIT
 
 
@@ -1222,9 +1313,13 @@ async def test_tool_trace_stays_inline_when_only_a_duplicate_would_exceed_edit_l
 
 
 @pytest.mark.asyncio
-async def test_prepare_terminal_edit_preview_keeps_the_rendered_answer_when_only_the_tool_trace_is_large() -> None:
-    """A reply pushed over the limit by its tool trace still renders in full before the sidecar loads."""
-    client = _UploadClient(nio.UploadResponse("mxc://server/trace-heavy-final-edit"))
+@pytest.mark.parametrize("is_edit", [False, True])
+@pytest.mark.parametrize("upload_succeeds", [True, False])
+async def test_trace_heavy_message_keeps_its_original_html(is_edit: bool, upload_succeeds: bool) -> None:
+    """When only the tool trace is too large, the text and original HTML still fit with or without a sidecar."""
+    client = _UploadClient(
+        nio.UploadResponse("mxc://server/trace-heavy-reply") if upload_succeeds else _bare_upload_error(507),
+    )
     markers = "\n\n".join(f"🔧 `matrix_read_room_recent` [{index}]" for index in range(1, 82))
     text = f"{markers}\n\nAsked @mindroom_code:localhost. All **healthy**:\n\n| Service | Status |\n|---|---|\n| `auth_gateway` | ok |"
     pill = '<a href="https://matrix.to/#/@mindroom_code:localhost">@mindroom_code:localhost</a>'
@@ -1236,25 +1331,31 @@ async def test_prepare_terminal_edit_preview_keeps_the_rendered_answer_when_only
             for _ in range(81)
         ],
     }
-    edit_content = {
-        "body": f"* {text}",
+    message = {
+        "body": text,
         "format": "org.matrix.custom.html",
         "formatted_body": formatted_body,
-        "m.new_content": {
-            "body": text,
-            "format": "org.matrix.custom.html",
-            "formatted_body": formatted_body,
-            "msgtype": "m.text",
-            _TOOL_TRACE_KEY: tool_trace,
-        },
-        "m.relates_to": {"rel_type": "m.replace", "event_id": "$target"},
         "msgtype": "m.text",
+        _TOOL_TRACE_KEY: tool_trace,
     }
+    content = (
+        {
+            **message,
+            "body": f"* {text}",
+            "m.new_content": message,
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$target"},
+        }
+        if is_edit
+        else message
+    )
 
-    result = await prepare_large_message(client, "!room:server", edit_content, room_encrypted=False)
+    with patch("mindroom.matrix.large_messages.markdown_to_html") as render:
+        result = await prepare_large_message(client, "!room:server", content, room_encrypted=False)
 
-    inner = result["m.new_content"]
-    assert inner["msgtype"] == "m.file"
+    render.assert_not_called()
+    inner = result["m.new_content"] if is_edit else result
+    assert inner["msgtype"] == ("m.file" if upload_succeeds else "m.text")
+    assert ("io.mindroom.long_text" in inner) is upload_succeeds
     assert inner["body"] == text
     assert inner["format"] == "org.matrix.custom.html"
     # The reply's own HTML, pill included, not a re-render of its body.
@@ -1268,12 +1369,16 @@ async def test_prepare_terminal_edit_preview_keeps_the_rendered_answer_when_only
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_edit", [False, True])
 @pytest.mark.parametrize("room_encrypted", [False, True])
+@pytest.mark.parametrize("upload_succeeds", [True, False])
 async def test_prepare_large_message_preview_html_follows_the_truncated_text(
     room_encrypted: bool,
     is_edit: bool,
+    upload_succeeds: bool,
 ) -> None:
     """A truncated preview renders exactly the text it shows and still fits the event limit."""
-    client = _UploadClient(nio.UploadResponse("mxc://server/truncated-rich-preview"))
+    client = _UploadClient(
+        nio.UploadResponse("mxc://server/truncated-rich-preview") if upload_succeeds else _bare_upload_error(413),
+    )
     text = "Some **bold** words and a `code` span.\n\n" * 3000
     message = {
         "body": text,
@@ -1295,7 +1400,8 @@ async def test_prepare_large_message_preview_html_follows_the_truncated_text(
     result = await prepare_large_message(client, "!room:server", content, room_encrypted=room_encrypted)
 
     preview = result["m.new_content"] if is_edit else result
-    assert preview["body"].endswith("[Message continues in attached file]")
+    indicator = "[Message continues in attached file]" if upload_succeeds else _SIDECAR_UPLOAD_FALLBACK_TEXT
+    assert preview["body"].endswith(indicator)
     assert preview["format"] == "org.matrix.custom.html"
     assert preview["formatted_body"] == markdown_to_html(preview["body"])
 
@@ -1305,10 +1411,121 @@ async def test_prepare_large_message_preview_html_follows_the_truncated_text(
         return calculate_event_size(event)
 
     assert size(result) <= _MATRIX_EVENT_HARD_LIMIT
-    # The shrink keeps most of the room: a quarter more text would not fit, even with no outer fallback.
+    # A preview one quarter longer would not fit, even if its outer fallback were empty.
     longer_body = _create_preview(text, int(len(preview["body"].encode("utf-8")) * 1.25))
     longer = {**preview, "body": longer_body, "formatted_body": markdown_to_html(longer_body)}
     assert size({**result, "body": "", "m.new_content": longer} if is_edit else longer) > _MATRIX_EVENT_HARD_LIMIT
+
+
+@pytest.mark.asyncio
+async def test_encrypted_rich_edit_fallback_keeps_all_text_that_fits_on_wire() -> None:
+    """Refusing a sidecar must not truncate an edit that only exceeded the soft edit limit."""
+    room_id = "!room:server"
+    client = _UploadClient(_bare_upload_error(507))
+    text = "| Sample | Result |\n|---|---|\n| A | **ok** |\n\n" + "x" * 14_900
+    html = markdown_to_html(text)
+    message = {"body": text, "msgtype": "m.text", "format": "org.matrix.custom.html", "formatted_body": html}
+    edit = {
+        "msgtype": "m.text",
+        "body": f"* {text}",
+        "m.new_content": message,
+        "m.relates_to": {"rel_type": "m.replace", "event_id": "$target"},
+    }
+    assert calculate_event_size(edit) > EDIT_MESSAGE_SIZE_LIMIT
+    assert _actual_encrypted_event_size(edit, room_id=room_id) <= _MATRIX_EVENT_HARD_LIMIT
+
+    with patch("mindroom.matrix.large_messages.markdown_to_html") as render:
+        result = await prepare_large_message(
+            client,
+            room_id,
+            edit,
+            room_encrypted=True,
+            prepare_for_encrypted_delivery=True,
+        )
+
+    render.assert_not_called()
+    assert result["body"] == edit["body"]
+    assert result["m.new_content"]["body"] == text
+    assert result["m.new_content"]["format"] == "org.matrix.custom.html"
+    assert result["m.new_content"]["formatted_body"] == html
+    assert "io.mindroom.long_text" not in result["m.new_content"]
+    assert _actual_encrypted_event_size(result, room_id=room_id) <= _MATRIX_EVENT_HARD_LIMIT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("table_rows", "has_html"),
+    [
+        pytest.param(220, True, id="table-edit"),
+        pytest.param(350, True, id="table-edit-above-preview-cap"),
+        pytest.param(350, False, id="unformatted-edit-above-preview-cap"),
+        pytest.param(None, True, id="report"),
+    ],
+)
+async def test_refused_sidecar_keeps_complete_plain_text_when_it_fits(table_rows: int | None, has_html: bool) -> None:
+    """Without a sidecar, the whole answer beats truncated HTML or the soft preview cap."""
+    room_id = "!room:server"
+    if table_rows is not None:
+        header = "| A | B | C | D | E | F |\n|---|---|---|---|---|---|\n"
+        final_row = "| **last** | **row** | `test` | **check** | **next** | **end** |\n"
+        body = header + "| **one** | **two** | `test` | **check** | **next** | **end** |\n" * table_rows + final_row
+    else:
+        body = "Sample **check**: `test` is **ready**.\n\n" * 650
+    is_edit = table_rows is not None
+    plain = {"msgtype": "m.text", "body": body}
+    rich = {**plain, "format": "org.matrix.custom.html", "formatted_body": markdown_to_html(body)}
+    if is_edit:
+        wrapper = {
+            "body": f"* {body}",
+            "msgtype": "m.text",
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$target"},
+        }
+        plain = {**wrapper, "m.new_content": plain}
+        rich = {**wrapper, "m.new_content": rich}
+    rich_minimum = {**rich, "body": ""} if is_edit else rich
+    assert _actual_encrypted_event_size(rich_minimum, room_id=room_id) > _MATRIX_EVENT_HARD_LIMIT
+    assert _actual_encrypted_event_size(plain, room_id=room_id) < _MATRIX_EVENT_HARD_LIMIT
+
+    content = rich if has_html else plain
+    result = await prepare_large_message(_UploadClient(_bare_upload_error(507)), room_id, content, room_encrypted=True)
+
+    assert result["body"] == plain["body"]
+    inner = result["m.new_content"] if is_edit else result
+    assert inner["body"] == body
+    assert "format" not in inner
+    assert "formatted_body" not in inner
+    assert _actual_encrypted_event_size(result, room_id=room_id) <= _MATRIX_EVENT_HARD_LIMIT
+
+
+@pytest.mark.asyncio
+async def test_encrypted_fallback_drops_html_if_only_the_plain_envelope_fits() -> None:
+    """Metadata can fit with HTML before encryption, but leave no room for HTML on the wire."""
+    client = _UploadClient(_bare_upload_error(507))
+    room_id = "!room:server"
+    key = "io.mindroom.required_metadata"
+    plain = {"msgtype": "m.text", "body": ""}
+
+    def encrypted_size(content: dict[str, object]) -> int:
+        return _calculate_delivery_event_size(content, room_id=room_id, room_encrypted=True, device_id=client.device_id)
+
+    metadata_limit = _largest_fitting_limit(
+        _MATRIX_EVENT_HARD_LIMIT,
+        lambda length: encrypted_size({**plain, key: "m" * length}) <= _MATRIX_EVENT_HARD_LIMIT,
+    )
+    metadata = "m" * metadata_limit
+    plain[key] = metadata
+    rich = {**plain, "format": "org.matrix.custom.html", "formatted_body": ""}
+    assert calculate_event_size(rich) <= _NORMAL_MESSAGE_LIMIT
+    assert encrypted_size(plain) <= _MATRIX_EVENT_HARD_LIMIT < encrypted_size(rich)
+
+    content = {**rich, "body": "**sample**", "formatted_body": "<p><strong>sample</strong></p>"}
+    result = await prepare_large_message(client, room_id, content, room_encrypted=True)
+
+    assert result[key] == metadata
+    assert result["msgtype"] == "m.text"
+    assert "format" not in result
+    assert "formatted_body" not in result
+    assert _actual_encrypted_event_size(result, room_id=room_id) <= _MATRIX_EVENT_HARD_LIMIT
 
 
 @pytest.mark.asyncio
@@ -1960,25 +2177,35 @@ async def test_prepare_finished_agent_oversized_answer_truncates_from_answer_sta
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure_mode", ["upload_error", "envelope_overflow"])
 async def test_prepare_finished_agent_sidecar_fallbacks_preserve_pre_tool_work(failure_mode: str) -> None:
-    """Without a usable sidecar, fallbacks must start from byte 0 so pre-tool work is never lost."""
-    content = _agent_tool_reply(answer="Short final answer.")
-    if failure_mode == "upload_error":
-        client = _UploadClient(nio.UploadError("upload failed"), user_id=_AGENT_USER_ID)
-        result = await prepare_large_message(client, "!room:server", content, room_encrypted=False)
-    else:
-        huge_uri = f"mxc://server/{'x' * 70_000}"
+    """A trace-heavy final edit without a sidecar shows both sides of the last tool call, with its original HTML."""
+    pill = '<a href="https://matrix.to/#/@mindroom_helper:localhost">@mindroom_helper:localhost</a>'
+    content = _agent_tool_reply(
+        work="Sample preparation.",
+        answer="Asked @mindroom_helper:localhost.\n\n| Sample | Result |\n|---|---|\n| A | **ok** |",
+        pill=pill,
+    )
+    content["m.new_content"][_TOOL_TRACE_KEY]["events"][0]["result_preview"] = "r" * 70_000
+    expected = tool_markers_out_of_text(content)["m.new_content"]
+    upload_response = (
+        _bare_upload_error(500)
+        if failure_mode == "upload_error"
+        else nio.UploadResponse(f"mxc://server/{'x' * 70_000}")
+    )
+    client = _UploadClient(upload_response, user_id=_AGENT_USER_ID)
 
-        async def upload_overflow(*_args: object, **_kwargs: object) -> tuple[str, dict[str, object]]:
-            return huge_uri, {"url": huge_uri, "mimetype": "application/json", "size": 70_000}
+    result = await prepare_large_message(client, "!room:server", content, room_encrypted=False)
 
-        client = _UploadClient(nio.UploadResponse("mxc://server/unused"), user_id=_AGENT_USER_ID)
-        with patch("mindroom.matrix.large_messages.upload_json_sidecar", new=upload_overflow):
-            result = await prepare_large_message(client, "!room:server", content, room_encrypted=False)
-
-    assert "io.mindroom.long_text" not in result["m.new_content"]
-    assert result["m.new_content"]["body"].startswith("Investigating workspace state.")
-    assert result["body"].startswith("* Investigating workspace state.")
-    assert _SIDECAR_UPLOAD_FALLBACK_TEXT in result["m.new_content"]["body"]
+    preview = result["m.new_content"]
+    assert "io.mindroom.long_text" not in preview
+    assert _TOOL_TRACE_KEY not in preview
+    assert preview["body"] == expected["body"]
+    assert preview["body"].startswith("Sample preparation.")
+    assert "🔧" not in preview["body"]
+    assert result["body"] == f"* {preview['body']}"
+    assert preview["format"] == "org.matrix.custom.html"
+    assert preview["formatted_body"] == expected["formatted_body"]
+    assert pill in preview["formatted_body"]
+    assert "<table>" in preview["formatted_body"]
 
 
 @pytest.mark.asyncio

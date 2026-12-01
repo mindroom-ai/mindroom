@@ -1079,6 +1079,7 @@ async def test_removed_owner_cleanup_sends_terminal_notice_before_releasing_sour
         principal_id="router@localhost",
         membership_epoch=AsyncMock(return_value=0),
         approvals=MagicMock(enqueue_unavailable_approval_notice=AsyncMock(side_effect=enqueue_notice)),
+        load_matrix_delivery=AsyncMock(side_effect=claim_notice),
         claim_matrix_delivery=AsyncMock(side_effect=claim_notice),
         record_matrix_delivery_device=AsyncMock(),
         acknowledge_matrix_delivery=AsyncMock(

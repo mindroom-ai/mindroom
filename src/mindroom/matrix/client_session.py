@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import ssl as ssl_module
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
@@ -25,13 +26,15 @@ from mindroom.startup_errors import PermanentStartupError
 from mindroom.tls_trust import verifying_ssl_context
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Mapping
+    from collections.abc import AsyncGenerator, Iterator, Mapping
     from pathlib import Path
 
     from nio.client.async_client import AsyncDataT
 
 
 logger = get_logger(__name__)
+
+_SINGLE_ATTEMPT_TRANSPORT: ContextVar[bool] = ContextVar("matrix_single_attempt_transport", default=False)
 
 _PERMANENT_MATRIX_STARTUP_ERROR_CODES = frozenset(
     {
@@ -90,11 +93,32 @@ class _RoomStateResponse(nio.RoomGetStateResponse):
         return cls([event for event in parsed_dict if _is_state_event(event)], room_id)
 
 
+@contextmanager
+def single_attempt_transport() -> Iterator[None]:
+    """Disable nio retries in this task without changing request timeouts or the shared config."""
+    token = _SINGLE_ATTEMPT_TRANSPORT.set(True)
+    try:
+        yield
+    finally:
+        _SINGLE_ATTEMPT_TRANSPORT.reset(token)
+
+
 class MindRoomAsyncClient(nio.AsyncClient):
     """Matrix client for MindRoom-specific encrypted event behavior."""
 
     _process_shutdown_transport_fenced = False
     _transport_failure_logged = False
+
+    @property
+    def config(self) -> nio.AsyncClientConfig:
+        """Return nio's config with task-local retry limits during single-attempt requests."""
+        if _SINGLE_ATTEMPT_TRANSPORT.get():
+            return replace(self._config, max_limit_exceeded=0, max_timeouts=0)
+        return self._config
+
+    @config.setter
+    def config(self, value: nio.AsyncClientConfig) -> None:
+        self._config = value
 
     @property
     def process_shutdown_transport_fenced(self) -> bool:
@@ -352,4 +376,5 @@ __all__ = [
     "olm_store_dir",
     "olm_store_exists",
     "require_runtime_paths_arg",
+    "single_attempt_transport",
 ]
