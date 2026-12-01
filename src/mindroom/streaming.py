@@ -1751,6 +1751,8 @@ class StreamingResponse:
                 display_text,
                 transient_failure_recoverable=True,
             )
+            if delivered is not None and self.compactions is not None and not progress.placeholder_only:
+                await self.compactions.mark_delivered(delivered.content_sent.get(COMPACTIONS_CONTENT_KEY))
         return delivered is not None
 
     async def _direct_transport_allowed(self) -> bool:

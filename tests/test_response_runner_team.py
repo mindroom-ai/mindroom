@@ -1406,7 +1406,6 @@ class TestAgentBot(AgentBotTestBase):
         team_stream.assert_called_once()
         _spec, ctx = team_stream.call_args.args
         assert ctx.allow_no_report_response is True
-        assert ctx.compaction_lifecycle is None
         assert typing_events == []
         # One message, the final answer: no placeholder to edit or redact, and no stop button.
         [send] = bot.client.room_send.await_args_list

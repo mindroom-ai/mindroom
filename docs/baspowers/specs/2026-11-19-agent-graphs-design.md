@@ -777,7 +777,7 @@ Existing budgets apply unchanged: each child turn passes through the requester's
 ### `tool()` and `shell()`
 
 - A script `tool("delegate", ...)` call becomes an agent node, and `tool("workflow", "start_workflow", ...)` a nested run, through the launch path above and after the broker's gate; every other call goes through the script broker with hooks, approval rules, worker routing and audit.
-- `shell()` calls the owner's `run_shell_command` through that path with `timeout=3600` and `tail=2000` unless told otherwise, and the docstring says so.
+- `shell()` calls the owner's `run_shell_command` through that path with `kill_after=3600` and `tail=2000` unless told otherwise, and the docstring says so.
 - The exit status is the command's real status: the shell tool reports it as structured metadata of the call, which the broker saves on the receipt.
   Nothing is appended to the command and no marker is parsed from its output, so a trailing comment or an `exit` cannot fake a result.
 

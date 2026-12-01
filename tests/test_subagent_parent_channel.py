@@ -298,7 +298,7 @@ async def test_minimal_child_hands_off_png_and_accepts_steering_from_a_fresh_par
     ready, finish = asyncio.Event(), asyncio.Event()
     artifact = ""
 
-    async def shell(args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ARG001, ASYNC109
+    async def shell(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
         cli = shell_cli_owner(live.orchestrator.agent_cli_registry)
 
         async def call(toolkit: str, function: str, arguments: dict[str, object]) -> str:

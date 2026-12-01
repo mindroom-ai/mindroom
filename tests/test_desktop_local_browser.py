@@ -29,17 +29,16 @@ from mindroom.browser.fetch_guard import (
     validate_browser_websocket_url,
 )
 from mindroom.browser.page_snapshot import friendly_playwright_browser_error_message, give_chromium_a_short_tmpdir
+from mindroom.desktop.browser_contract import (
+    STABLE_BROWSER_CONTROL_ACTIONS,
+    PlaywrightActionOutcomeUnknownError,
+    PlaywrightBrowserError,
+    browser_provider_capabilities,
+)
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser, build_desktop_browser_provider
 from mindroom.desktop.local_browser_runtime import local_browser_runtime_available, resolve_local_cdp_ws_url
 from mindroom.desktop.native_config import NativeBrowserConfig
-from mindroom.desktop.playwright_mcp import (
-    STABLE_BROWSER_CONTROL_ACTIONS,
-    PlaywrightActionOutcomeUnknownError,
-    PlaywrightBrowserError,
-    PlaywrightMCPBrowserProvider,
-    browser_provider_capabilities,
-)
 from mindroom.server_fetch_url import ServerFetchUrlError
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\nfake-png-bytes"
@@ -1065,8 +1064,8 @@ def test_cdp_validation_and_provider_factory(tmp_path: Path) -> None:
         LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path)
 
     ext = build_desktop_browser_provider(NativeBrowserConfig(enabled=True), output_dir=tmp_path)
-    assert isinstance(ext, PlaywrightMCPBrowserProvider)
-    assert browser_provider_capabilities(ext)["stable_targeting"] is False
+    assert isinstance(ext, LocalPlaywrightDesktopBrowser)
+    assert browser_provider_capabilities(ext)["stable_targeting"] is True
     assert browser_provider_capabilities(ext)["mode"] == "extension"
 
     prof = build_desktop_browser_provider(NativeBrowserConfig(enabled=True, mode="profile"), output_dir=tmp_path)

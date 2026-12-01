@@ -1,39 +1,33 @@
-"""Delivery recovery scans and thread enumeration straight from the homeserver.
-
-Everything here answers a question by paginating `/messages` or `/threads`
-and reading what comes back, without consulting a local store: whether a
-delivery already reached a room, and which threads a room has. What a thread
-contains is not answered here; the conversation projection reads that.
-"""
+"""Bounded room history scans that locate outgoing deliveries on the homeserver."""
 
 from __future__ import annotations
 
-import contextlib
 import json
 from collections import Counter
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import nio
-from aiohttp import ClientError
-from nio.api import RelationshipType
-from nio.responses import Response, RoomThreadsError, RoomThreadsResponse, verify
-from nio.schemas import Schemas
 
 from mindroom.constants import ROUTE_EVENT_TYPE, SILENT_SCHEDULE_EVENT_TYPE
-from mindroom.logging_config import get_logger
 from mindroom.matrix.event_info import EventInfo
+from mindroom.matrix.room_thread_pages import (
+    ROOM_HISTORY_MESSAGE_TYPES,
+    RoomThreadsPageError,
+    ThreadRootEvent,
+    room_thread_mode_from_state_events,
+)
+from mindroom.matrix.room_thread_reads import (
+    enumerate_room_thread_root_ids,
+    get_room_threads_page,
+    get_room_threads_page_with_state,
+    recent_thread_reply_sources,
+)
 from mindroom.tool_system.events import tool_markers_in_text
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Collection, Mapping, Sequence
 
-logger = get_logger(__name__)
-
-_ROOM_HISTORY_MESSAGE_TYPES = ("m.room.message", "m.room.encrypted")
 _MAX_EXACT_DELIVERY_SCAN_PAGES = 10
-_MAX_ENUMERATED_THREAD_ROOTS = 2000
-_MAX_THREAD_ENUMERATION_PAGES = 100
 
 
 class UnresolvedOpaqueRoomHistoryError(RuntimeError):
@@ -56,40 +50,6 @@ def _finish_exact_delivery_scan_at_bound(
         f"{_MAX_EXACT_DELIVERY_SCAN_PAGES}-page bound with history left, so the delivery's absence is unproven"
     )
     raise RuntimeError(msg)
-
-
-class RoomThreadsPageError(ValueError):
-    """Raised when a single /threads page request fails."""
-
-    def __init__(
-        self,
-        *,
-        response: str,
-        errcode: str | None = None,
-        retry_after_ms: int | None = None,
-    ) -> None:
-        super().__init__(response)
-        self.response = response
-        self.errcode = errcode
-        self.retry_after_ms = retry_after_ms
-
-
-def _room_threads_page_error_from_response(response: object) -> RoomThreadsPageError:
-    """Preserve nio response details for /threads pagination failures."""
-    if isinstance(response, nio.ErrorResponse):
-        return RoomThreadsPageError(
-            response=str(response),
-            errcode=response.status_code,
-            retry_after_ms=response.retry_after_ms,
-        )
-    return RoomThreadsPageError(response=str(response))
-
-
-def _room_threads_page_error_from_exception(exc: BaseException) -> RoomThreadsPageError:
-    """Normalize transport failures into the same structured /threads error."""
-    detail = str(exc)
-    response = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
-    return RoomThreadsPageError(response=response)
 
 
 async def _backward_page(
@@ -121,7 +81,7 @@ async def find_response_event_ids_via_room_messages(
     source_event_ids: Collection[str],
     response_source_filter: Callable[[Mapping[str, Any]], bool] | None = None,
     response_content: Mapping[str, Any] | None = None,
-    event_types: Collection[str] = _ROOM_HISTORY_MESSAGE_TYPES,
+    event_types: Collection[str] = ROOM_HISTORY_MESSAGE_TYPES,
 ) -> frozenset[str]:
     """Find responses by source relation or exact frozen content."""
     sources = set(source_event_ids)
@@ -201,7 +161,7 @@ async def find_route_event_id_via_room_messages(
             client,
             room_id,
             from_token,
-            (*_ROOM_HISTORY_MESSAGE_TYPES, ROUTE_EVENT_TYPE, SILENT_SCHEDULE_EVENT_TYPE),
+            (*ROOM_HISTORY_MESSAGE_TYPES, ROUTE_EVENT_TYPE, SILENT_SCHEDULE_EVENT_TYPE),
             "route recovery",
         )
         for event in response.chunk:
@@ -383,208 +343,17 @@ async def missing_outbox_delivery_copy_indices_via_room_messages(
     return missing
 
 
-@dataclass
-class _RoomThreadRootIds(Response):
-    """One /threads page as its roots' event IDs, validated as nio validates the page but with no event built per root."""
-
-    root_ids: list[str]
-    next_batch: str | None
-
-    @classmethod
-    @verify(Schemas.room_get_chunked_messages, RoomThreadsError, pass_arguments=False)
-    def from_dict(cls, parsed_dict: dict[str, Any], room_id: str) -> _RoomThreadRootIds | RoomThreadsError:
-        """Return the page's root event IDs, or nio's error for a page that fails its schema."""
-        del room_id
-        return cls([root["event_id"] for root in parsed_dict["chunk"]], parsed_dict.get("next_batch"))
-
-
-async def get_room_threads_page(
-    client: nio.AsyncClient,
-    room_id: str,
-    *,
-    limit: int,
-    page_token: str | None = None,
-) -> tuple[list[nio.Event], str | None]:
-    """Fetch a single page of thread roots for a room."""
-    response = await _room_threads_page(client, room_id, RoomThreadsResponse, limit=limit, page_token=page_token)
-    return response.thread_roots, response.next_batch
-
-
-async def _thread_root_ids_page(
-    client: nio.AsyncClient,
-    room_id: str,
-    *,
-    limit: int,
-    page_token: str | None = None,
-) -> tuple[list[str], str | None]:
-    """Fetch a single page of a room's thread-root event IDs."""
-    response = await _room_threads_page(client, room_id, _RoomThreadRootIds, limit=limit, page_token=page_token)
-    return response.root_ids, response.next_batch
-
-
-async def _room_threads_page[R: (RoomThreadsResponse, _RoomThreadRootIds)](
-    client: nio.AsyncClient,
-    room_id: str,
-    response_class: type[R],
-    *,
-    limit: int,
-    page_token: str | None,
-) -> R:
-    """Fetch a single /threads page for a room as ``response_class``."""
-    if not client.access_token:
-        raise RoomThreadsPageError(
-            response="Matrix client access token is required for room thread pagination.",
-        )
-
-    method, path = nio.Api.room_get_threads(
-        client.access_token,
-        room_id,
-        paginate_from=page_token,
-        limit=limit,
-    )
-    try:
-        response = await client._send(
-            response_class,
-            method,
-            path,
-            response_data=(room_id,),
-        )
-    except (ClientError, TimeoutError) as exc:
-        raise _room_threads_page_error_from_exception(exc) from exc
-    if not isinstance(response, response_class):
-        raise _room_threads_page_error_from_response(response)
-    return response
-
-
-def _append_unique_thread_root_ids(
-    page_root_ids: Iterable[str],
-    thread_root_ids: list[str],
-    seen_thread_root_ids: set[str],
-    *,
-    max_thread_roots: int,
-) -> tuple[int, bool]:
-    """Append a page's unseen root IDs up to the cap and report discarded ones."""
-    new_root_count = 0
-    for thread_root_id in page_root_ids:
-        if not thread_root_id or thread_root_id in seen_thread_root_ids:
-            continue
-        if len(thread_root_ids) >= max_thread_roots:
-            return new_root_count, True
-        seen_thread_root_ids.add(thread_root_id)
-        thread_root_ids.append(thread_root_id)
-        new_root_count += 1
-
-    return new_root_count, False
-
-
-async def enumerate_room_thread_root_ids(
-    client: nio.AsyncClient,
-    room_id: str,
-    *,
-    max_thread_roots: int = _MAX_ENUMERATED_THREAD_ROOTS,
-    page_size: int = 100,
-) -> tuple[list[str], bool]:
-    """Return unique room thread-root IDs in /threads order."""
-    if max_thread_roots <= 0:
-        return [], True
-
-    thread_root_ids: list[str] = []
-    seen_thread_root_ids: set[str] = set()
-    seen_next_tokens: set[str] = set()
-    page_token: str | None = None
-    pages_fetched = 0
-
-    while True:
-        page_root_ids, next_token = await _thread_root_ids_page(
-            client,
-            room_id,
-            limit=page_size,
-            page_token=page_token,
-        )
-        pages_fetched += 1
-        if page_root_ids:
-            new_root_count, discarded_due_to_cap = _append_unique_thread_root_ids(
-                page_root_ids,
-                thread_root_ids,
-                seen_thread_root_ids,
-                max_thread_roots=max_thread_roots,
-            )
-            if discarded_due_to_cap or (
-                next_token is not None and (new_root_count == 0 or len(thread_root_ids) >= max_thread_roots)
-            ):
-                return thread_root_ids, True
-        elif next_token is not None:
-            logger.warning(
-                "Room thread enumeration stopped on empty page with pagination token",
-                room_id=room_id,
-                page_count=pages_fetched,
-                thread_root_count=len(thread_root_ids),
-            )
-            return thread_root_ids, True
-        if next_token is None:
-            return thread_root_ids, False
-        if next_token in seen_next_tokens:
-            logger.warning(
-                "Room thread enumeration stopped on repeated pagination token",
-                room_id=room_id,
-                page_count=pages_fetched,
-                thread_root_count=len(thread_root_ids),
-            )
-            return thread_root_ids, True
-        if pages_fetched >= _MAX_THREAD_ENUMERATION_PAGES:
-            logger.warning(
-                "Room thread enumeration stopped at page cap",
-                room_id=room_id,
-                page_count=pages_fetched,
-                thread_root_count=len(thread_root_ids),
-                max_pages=_MAX_THREAD_ENUMERATION_PAGES,
-            )
-            return thread_root_ids, True
-
-        seen_next_tokens.add(next_token)
-        page_token = next_token
-
-
-async def recent_thread_reply_sources(
-    client: nio.AsyncClient,
-    room_id: str,
-    thread_id: str,
-    *,
-    limit: int = 5,
-) -> list[dict[str, Any]] | None:
-    """Return up to ``limit`` newest-first raw thread reply sources from one ``/relations`` page.
-
-    Callers read only structured metadata keys (``io.mindroom.interactive``,
-    ``io.mindroom.thread_summary``, ``m.new_content``), never agent tool-marker text.
-    """
-    if limit <= 0:
-        return []
-    sources: list[dict[str, Any]] = []
-    try:
-        # Bounds backwalk to one small relations page past trailing title notices/redactions.
-        relations = client.room_get_event_relations(
-            room_id,
-            thread_id,
-            RelationshipType.thread,
-            direction=nio.MessageDirection.back,
-            limit=limit,
-        )
-        async with contextlib.aclosing(relations):
-            scanned = 0
-            async for related in relations:
-                scanned += 1
-                if not isinstance(related, nio.RedactedEvent):
-                    if not isinstance(related.source, dict):
-                        break
-                    sources.append(related.source)
-                if scanned >= limit:
-                    break
-    except (nio.ProtocolError, ClientError, TimeoutError):
-        logger.debug(
-            "recent_thread_reply_sources_failed",
-            room_id=room_id,
-            thread_id=thread_id,
-            exc_info=True,
-        )
-        return None
-    return sources
+__all__ = [
+    "RoomThreadsPageError",
+    "ThreadRootEvent",
+    "UnresolvedOpaqueRoomHistoryError",
+    "enumerate_room_thread_root_ids",
+    "find_outbox_delivery_event_id_via_room_messages",
+    "find_response_event_ids_via_room_messages",
+    "find_route_event_id_via_room_messages",
+    "get_room_threads_page",
+    "get_room_threads_page_with_state",
+    "missing_outbox_delivery_copy_indices_via_room_messages",
+    "recent_thread_reply_sources",
+    "room_thread_mode_from_state_events",
+]

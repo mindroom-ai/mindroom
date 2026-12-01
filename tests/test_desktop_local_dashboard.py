@@ -234,6 +234,12 @@ def test_dashboard_configuration_bypasses_saturated_regular_stdio_lane() -> None
             await self.release.wait()
             return {}
 
+        def add_status_change_listener(self, _callback: object) -> object:
+            return lambda: None
+
+        async def start_extension_hub(self) -> None:
+            return None
+
         async def shutdown(self) -> None:
             self.release.set()
 

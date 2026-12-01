@@ -8,7 +8,6 @@ import json
 import threading
 from collections.abc import AsyncIterator, Iterator  # noqa: TC003 - Agno reads tool annotations at runtime.
 from dataclasses import replace
-from dataclasses import replace as dc_replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -125,8 +124,17 @@ async def test_metadata_search_never_constructs_toolkit(
 
 
 @pytest.mark.asyncio
-async def test_agent_query_finds_later_selection_after_default_result_limit(context: AgentToolContext) -> None:
-    """Query filtering reaches a later agent even when the first fills an unfiltered search."""
+@pytest.mark.parametrize(
+    ("toolkits_by_agent", "expected_agent"),
+    [(None, "later"), ({"personal": ("calculator",), "later": ()}, "personal")],
+    ids=["all-selected", "restricted"],
+)
+async def test_agent_search_ranks_selected_agents_before_applying_limit(
+    context: AgentToolContext,
+    toolkits_by_agent: dict[str, tuple[str, ...] | None] | None,
+    expected_agent: str,
+) -> None:
+    """An earlier partial match cannot crowd out a better match on a later agent."""
     config = context.config.model_copy(deep=True)
     config.agents["later"] = config.agents["personal"].model_copy(
         update={"private": None, "credential_managers": [context.requester_id]},
@@ -143,9 +151,14 @@ async def test_agent_query_finds_later_selection_after_default_result_limit(cont
     initial = await gateway.search_agents(contexts, limit=1)
     assert "error" not in initial
     assert [item["agent"] for item in initial["results"]] == ["personal"]
-    later = await gateway.search_agents(contexts, query="later", limit=1)
-    assert "error" not in later
-    assert [item["agent"] for item in later["results"]] == ["later"]
+    ranked = await gateway.search_agents(
+        contexts,
+        query="later calculator",
+        limit=1,
+        toolkits_by_agent=toolkits_by_agent,
+    )
+    assert "error" not in ranked
+    assert [(item["agent"], item["toolkit"]) for item in ranked["results"]] == [(expected_agent, "calculator")]
 
 
 @pytest.mark.asyncio
@@ -608,6 +621,9 @@ async def test_search_describes_each_function_as_its_schema_does(
         ("add", "Add two numbers."),
         ("negate", "Negate a number."),
     ]
+    ranked = await gateway.search_tools(context, toolkit="calculator", query="Calculator.Negate", limit=1)
+    assert "results" in ranked
+    assert ranked["results"] == [result["results"][1]]
     for item in result["results"]:
         schema = await gateway.get_tool(context, toolkit="calculator", function=item["function"])
         assert "error" not in schema
@@ -680,7 +696,7 @@ async def test_authored_confirmation_never_runs_body(
 
     class ConfirmToolkit(Toolkit):
         def offered_function(self, function: ToolFunction) -> ToolFunction:
-            return dc_replace(function, gate=ToolGate.CONFIRM)
+            return replace(function, gate=ToolGate.CONFIRM)
 
     toolkit = ConfirmToolkit(name="calculator", tools=[account])
     _replace_calculator(monkeypatch, toolkit)

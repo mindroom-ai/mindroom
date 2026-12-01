@@ -2410,13 +2410,12 @@ def create_agent(
 
     toolkits = tool_assembly.toolkits
     # A standard agent's own shell commands can call its other tools when the shell reaches MindRoom.
-    # A subagent runs inside its caller's response, whose CLI belongs to the caller, so its shell gets none.
+    # A managed subagent binds its own response lifetime, not the caller's.
     # The window only swaps the shell command's entrypoint, so the run offers the same functions.
     windowed_toolkits = (
         wrap_native_shell_window(toolkits)
         if agent_cli_in_shell
         and agent_mode == "standard"
-        and delegation_depth == 0
         and not disable_runtime_capabilities
         and standard_cli_eligible(
             config,

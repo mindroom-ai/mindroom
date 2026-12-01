@@ -46,6 +46,7 @@ _UNREADABLE = frozenset({"M_FORBIDDEN", "M_NOT_FOUND"})
 
 def _approval_delivery_content(claimed: MatrixDelivery) -> dict[str, object]:
     """Return the exact physical payload used to send or reconcile a delivery."""
+    assert claimed.payload is not None
     content = dict(claimed.payload)
     if claimed.edits_event_id is None:
         return content
@@ -162,6 +163,7 @@ class ApprovalMatrixTransport:
         )
 
         async def send(claimed: MatrixDelivery) -> str:
+            assert claimed.payload is not None
             response = await send_room_event_result(
                 client,
                 claimed.room_id,

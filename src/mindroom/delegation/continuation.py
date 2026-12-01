@@ -7,8 +7,9 @@ from typing import TYPE_CHECKING
 
 from mindroom.ai import run_delegated_child_response
 from mindroom.ai_run_metadata import prior_usage_by_run
-from mindroom.delegation.background import carried_job_receipts, delegation_child
-from mindroom.delegation.cost import SubagentCost, merge_by_key
+from mindroom.constants import RECEIVED_DELEGATIONS_KEY
+from mindroom.delegation.background import carried_job_cost, delegation_child
+from mindroom.delegation.cost import SubagentCost
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.lifecycle import (
     authorize_delegation,
@@ -127,9 +128,10 @@ async def continued_subagent_job(job: BackgroundJob, runtime: ToolJobRuntime) ->
         child.workflow_node_key,
         child.workflow_generation,
     )
-    receipts = await _continued_receipts(job, child, run, config, runtime)
-    if receipts is not None:
-        follow_up.cost_usd = follow_up.subagents_cost_usd = SubagentCost(receipts).usd
+    carried_cost = await _continued_cost(job, child, run, config, runtime)
+    if carried_cost is not None:
+        follow_up.cost_usd = follow_up.subagents_cost_usd = carried_cost.usd
+        follow_up.subagents_cost_unknown = carried_cost.unknown
     arguments = {"subagent_id": child.subagent_id, "message": child.task}
     if OUTPUT_PATH_ARGUMENT in job.adapter:
         arguments[OUTPUT_PATH_ARGUMENT] = job.adapter[OUTPUT_PATH_ARGUMENT]
@@ -148,7 +150,7 @@ async def continued_subagent_job(job: BackgroundJob, runtime: ToolJobRuntime) ->
         runtime_paths=runtime_paths,
         refresh_scheduler=None if orchestrator is None else orchestrator.knowledge_refresh_scheduler,
         paused=paused,
-        receipts=receipts,
+        carried_cost=carried_cost,
     )
     if not isinstance(spec, str):
         _record_continuation_adapter(
@@ -158,7 +160,7 @@ async def continued_subagent_job(job: BackgroundJob, runtime: ToolJobRuntime) ->
             prompt=prompt,
             continuations=continuations + (not for_user),
             paused=paused is not None,
-            receipts=receipts,
+            carried_cost=carried_cost,
         )
     return spec
 
@@ -200,7 +202,7 @@ def _record_continuation_adapter(
     prompt: str,
     continuations: int,
     paused: bool,
-    receipts: dict[str, float] | None,
+    carried_cost: SubagentCost | None,
 ) -> None:
     """Populate ``spec.adapter`` with the state a continuation job carries across further restarts."""
     if paused:
@@ -210,34 +212,46 @@ def _record_continuation_adapter(
     spec.adapter.update({_CONTINUATIONS_KEY: continuations, _PROMPT_KEY: prompt})
     if PARENT_CHANNEL_KEY in job.adapter:
         spec.adapter[PARENT_CHANNEL_KEY] = job.adapter[PARENT_CHANNEL_KEY]
-    if child.workflow_run_id is not None:
+    if carried_cost is None:
         # The job stays the call of its workflow run, which reads what each run of the call used and did.
         spec.adapter[SPENT_RUNS_KEY] = [*dict.fromkeys([*job.adapter.get(SPENT_RUNS_KEY, ()), child.run_id])]
         # The run keeps the call's prompt, so the job, whose every snapshot repeats its adapter, keeps a mark
         # in its place.
         asked = workflow_call_prompt(child) or _CALL_PROMPT_MARK
         spec.adapter[_PROMPT_KEY] = prompt.replace(asked, _CALL_PROMPT_MARK)
-    elif receipts is not None:
-        spec.adapter[_RECEIPTS_KEY] = receipts
+    else:
+        spec.adapter[_RECEIPTS_KEY] = carried_cost.receipts.copy()
+        if carried_cost.received:
+            spec.adapter[RECEIVED_DELEGATIONS_KEY] = sorted(carried_cost.received)
 
 
-async def _continued_receipts(
+async def _continued_cost(
     job: BackgroundJob,
     child: DelegationChild,
     run: RunRecord | None,
     config: Config,
     runtime: ToolJobRuntime,
-) -> dict[str, float] | None:
-    """Return what a non-workflow continuation starts from having received; workflow calls track spent runs by attempt."""
+) -> SubagentCost | None:
+    """Return what a non-workflow continuation carries; workflow calls track spent runs by attempt."""
     if child.workflow_run_id is not None:
         return None
-    receipts: dict[str, float] = job.adapter.get(_RECEIPTS_KEY) or {}
-    if run is None:
-        return receipts
-    own_usd = child_own_usage(run, config)[1]
-    ran = {**dict.fromkeys(prior_usage_by_run(run.metadata)), run.run_id: run.metadata}
-    received = await carried_job_receipts(ran, runtime.delegation_jobs)
-    return merge_by_key((receipts, received, {} if own_usd is None else {child.delegation_id: own_usd}), float)
+    cost = SubagentCost(dict(job.adapter.get(_RECEIPTS_KEY) or {}))
+    cost.add_stored(job.adapter)
+    # A reserved turn cut short by restart may have dispatched work before its first checkpoint.
+    own_unknown = child.own_cost_unknown or (run is None and interrupted_by_restart(child))
+    if run is not None:
+        _, own_usd, usage_unknown = child_own_usage(run, config)
+        own_unknown |= usage_unknown
+        ran = {**dict.fromkeys(prior_usage_by_run(run.metadata)), run.run_id: run.metadata}
+        received = await carried_job_cost(ran, runtime.delegation_jobs)
+        cost.add(received.receipts)
+        cost.received.update(received.received)
+        if own_usd is not None:
+            cost.add({child.delegation_id: own_usd})
+    if own_unknown:
+        cost.received.add(child.delegation_id)
+    cost.unknown |= bool(cost.received)
+    return cost
 
 
 async def _sent_or_resumed(

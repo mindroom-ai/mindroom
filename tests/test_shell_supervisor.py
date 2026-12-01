@@ -1421,7 +1421,7 @@ async def test_toolkit_stops_a_supervised_command_past_its_timeout(
     monkeypatch.setenv(SHELL_SUPERVISOR_SOCKET_ENV, manager.ensure())
     run_fn = _get_toolkit(tmp_path).functions["run_shell_command"]
 
-    result = await run_fn(["bash", "-c", "echo client-mode; sleep 300"], timeout=1)
+    result = await run_fn(["bash", "-c", "echo client-mode; sleep 300"], kill_after=1)
 
     assert result == ToolOutcome(
         content="Stopped after 1s.\nOutput:\nclient-mode",
@@ -1472,7 +1472,7 @@ def test_subprocess_mode_shell_stops_a_command_past_its_timeout(tmp_path: Path) 
         assert isinstance(response.result, str)
         return response.result
 
-    result = execute("run_shell_command", {"args": ["bash", "-c", "echo bg-e2e; sleep 300"], "timeout": 1})
+    result = execute("run_shell_command", {"args": ["bash", "-c", "echo bg-e2e; sleep 300"], "kill_after": 1})
 
     assert result == "Stopped after 1s.\nOutput:\nbg-e2e"
 
@@ -1484,12 +1484,12 @@ def test_subprocess_mode_shell_stops_a_command_past_its_timeout(tmp_path: Path) 
 
 def test_shell_request_budget_covers_the_requested_foreground_wait() -> None:
     """A worker shell request may take its command's foreground timeout plus the answer's grace."""
-    assert shell_request_budget_seconds("shell", "run_shell_command", {"timeout": 300}) == 330.0
+    assert shell_request_budget_seconds("shell", "run_shell_command", {"kill_after": 300}) == 330.0
     assert shell_request_budget_seconds("shell", "run_shell_command", {}) == 150.0
-    assert shell_request_budget_seconds("shell", "run_shell_command", {"timeout": None}) == 150.0
-    assert shell_request_budget_seconds("shell", "run_shell_command", {"timeout": "nope"}) == 150.0
-    assert shell_request_budget_seconds("shell", "other_function", {"timeout": 300}) == 0.0
-    assert shell_request_budget_seconds("coding", "run_shell_command", {"timeout": 300}) == 0.0
+    assert shell_request_budget_seconds("shell", "run_shell_command", {"kill_after": None}) == 150.0
+    assert shell_request_budget_seconds("shell", "run_shell_command", {"kill_after": "nope"}) == 150.0
+    assert shell_request_budget_seconds("shell", "other_function", {"kill_after": 300}) == 0.0
+    assert shell_request_budget_seconds("coding", "run_shell_command", {"kill_after": 300}) == 0.0
 
 
 def test_shell_subprocess_dispatch_context_injects_socket_and_budget(
@@ -1502,7 +1502,7 @@ def test_shell_subprocess_dispatch_context_injects_socket_and_budget(
     prepared = sandbox_runner_module.PreparedSandboxRunnerExecuteRequest(
         tool_name="shell",
         function_name="run_shell_command",
-        kwargs={"timeout": 600},
+        kwargs={"kill_after": 600},
     )
     subprocess_context = sandbox_runner_module._PreparedSandboxSubprocessContext(
         python_executable=sys.executable,
@@ -1677,11 +1677,13 @@ def test_shell_subprocess_dispatch_context_caps_auto_background_budget(
     """Scoped shell dispatch caps foreground wait budget even when timeout > 120."""
     socket_path = str(tmp_path / "test.sock")
     monkeypatch.setattr(shell_supervisor, "ensure_shell_supervisor", lambda: socket_path)
-    assert shell_request_budget_seconds("shell", "run_shell_command", {"timeout": 600}, auto_background=True) == 150.0
+    assert (
+        shell_request_budget_seconds("shell", "run_shell_command", {"kill_after": 600}, auto_background=True) == 150.0
+    )
     prepared = sandbox_runner_module.PreparedSandboxRunnerExecuteRequest(
         tool_name="shell",
         function_name="run_shell_command",
-        kwargs={"timeout": 600},
+        kwargs={"kill_after": 600},
         shell_scope_id="scope-1",
     )
     subprocess_context = sandbox_runner_module._PreparedSandboxSubprocessContext(

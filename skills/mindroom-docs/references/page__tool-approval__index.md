@@ -58,6 +58,7 @@ A tool can declare that its calls do what calls of another function do, such as 
 - React to the approval card with `✅` to approve the tool call.
 - Reply to the card to deny the call; the start of the reply is recorded as the denial reason.
 - Only the original human requester can approve or deny their pending call.
+  A plugin can let them answer elsewhere, such as from a chat message; see [Deciding approvals from a plugin](https://docs.mindroom.chat/plugins/#deciding-approvals-from-a-plugin).
   When an agent acts on a request relayed by another agent's reply, the original human is asked.
 - Tool calls requested by agents, the system, or configured bridge bots are denied instead of waiting for approval.
 - An unanswered card expires after its `timeout_days` and the call is denied.

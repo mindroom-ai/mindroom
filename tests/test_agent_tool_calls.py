@@ -37,7 +37,11 @@ from mindroom.tool_system.authoring import Toolkit, current_call, passthrough_to
 from mindroom.tool_system.declarations import ApprovalAlias, ToolCategory, ToolFileAccess, ToolMetadata
 from mindroom.tool_system.invocation import ToolCall, current_tool_call
 from mindroom.tool_system.registry import ToolRegistry
-from mindroom.tool_system.runtime_context import current_execution_identity, get_tool_runtime_context
+from mindroom.tool_system.runtime_context import (
+    call_progress_sink_scope,
+    current_execution_identity,
+    get_tool_runtime_context,
+)
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolGate, ToolOutcome, ToolValue
 from mindroom.tool_system.tool_hooks import run_async_entrypoint_blocking_call
@@ -1484,8 +1488,27 @@ async def test_cli_tool_call_allows_explicit_null_only_for_derived_nullable_opti
 
     non_nullable = await run_one("derived_lookup", {"query": "hi", "count": None})
     assert non_nullable.call.is_error
-    assert non_nullable.call.result == "Invalid tool arguments"
+    assert non_nullable.call.result == "Invalid tool arguments: $.count: expected integer"
 
     authored_null = await run_one("authored_lookup", {"query": "hi", "tag": None})
     assert authored_null.call.is_error
-    assert authored_null.call.result == "Invalid tool arguments"
+    assert authored_null.call.result == "Invalid tool arguments: $.tag: expected string"
+
+
+@pytest.mark.asyncio
+async def test_invalid_shell_call_keeps_named_worker_refusal(tmp_path: Path) -> None:
+    """The shell's named-worker refusal takes precedence over generic validation and marks the call as refused."""
+
+    @passthrough_tool(parameters={"properties": {"command": {"type": "string"}}, "additionalProperties": False})
+    def run_shell_command(command: str) -> str:
+        pytest.fail(f"Refused command must not run: {command}")
+
+    catalog = await _catalog(tmp_path, [_toolkit("shell", run_shell_command)])
+    refused = asyncio.Event()
+    with call_progress_sink_scope(None, on_refused=refused.set):
+        [event] = await _events(catalog, "shell", "run_shell_command", {"command": "unused", "worker": "gpu"})
+
+    assert isinstance(event, agent_tool_calls.AgentToolCallStep)
+    assert (event.kind, event.call.is_error) == ("completed", True)
+    assert event.call.result == "Named workers are off for this agent; named_workers in its config allows them."
+    assert refused.is_set()

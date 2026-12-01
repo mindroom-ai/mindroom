@@ -12,7 +12,7 @@ from mindroom.constants import LEGACY_COST_ID
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.hooks import after_delegation
-from mindroom.delegation.lifecycle import child_own_usage, finish_child_turn, price_child, settle_child_response
+from mindroom.delegation.lifecycle import finish_child_turn, price_child, settle_child_response
 from mindroom.delegation.sessions import (
     SUBAGENT_BUSY,
     SubagentSessionError,
@@ -30,7 +30,7 @@ from mindroom.delegation.state import (
     child_scope,
     interrupted_by_restart,
 )
-from mindroom.delegation.storage import delegation_storage_config
+from mindroom.delegation.storage import delegation_storage_config, open_child_storage
 from mindroom.history.run_checkpoint import is_recovered_run, recover_interrupted_run
 from mindroom.history.session_context import create_scope_session_storage
 from mindroom.history.storage import new_scope_session
@@ -109,16 +109,6 @@ def _job_still_runs(child: DelegationChild, runtime_paths: RuntimePaths) -> bool
     )
 
 
-def _child_storage(config: Config, paths: RuntimePaths, identity: ToolExecutionIdentity) -> ConversationStore:
-    """Open the retained agent storage without resolving any execution grants."""
-    return create_scope_session_storage(
-        scope=HistoryScope(kind="agent", scope_id=identity.agent_name),
-        config=config,
-        runtime_paths=paths,
-        execution_identity=identity,
-    )
-
-
 def _with_child_evidence(
     storage: ConversationStore,
     run: RunRecord,
@@ -156,7 +146,7 @@ async def read_child_run(
     if session_id is None:
         msg = "Delegation execution identity has no session"
         raise RuntimeError(msg)
-    storage = partial(_child_storage, delegation_storage_config(config, bindings), paths, identity)
+    storage = partial(open_child_storage, delegation_storage_config(config, bindings), paths, identity)
 
     def read(storage: ConversationStore) -> RunRecord | None:
         # Each turn owns its exact run even after later follow-ups reuse the session.
@@ -240,6 +230,7 @@ async def interrupt_child(
         child.model_name = retained.model_name
         # What the saved turn cost so far stands too; a settlement below adds only what it settles.
         child.cost_usd, child.subagents_cost_usd = retained.cost_usd, retained.subagents_cost_usd
+        child.own_cost_unknown = retained.own_cost_unknown
         child.subagents_cost_unknown = retained.subagents_cost_unknown
         if retained.status in TERMINAL_CHILD_STATUSES:
             # A settlement saved before a crash stands; only finish projecting it.
@@ -277,12 +268,12 @@ async def interrupt_child(
         # The save runs in the parent's context; the child's run keeps its own stored cost, not the parent's.
         with receiving_subagent_cost(SubagentCost()):
             await run_session_storage_operation(
-                partial(_child_storage, config, runtime_paths, child_execution_identity(child)),
+                partial(open_child_storage, config, runtime_paths, child_execution_identity(child)),
                 persist,
             )
     if response is not None:
         # What the cut-short turn spent stands as its cost, which the turn that receives its job's result adds.
-        price_child(child, response, child_own_usage(response, config)[1])
+        await price_child(child, response, config, runtime_paths)
     await finish_child_turn(child, config=config, runtime_paths=runtime_paths, status=status, reason=reason)
 
 

@@ -1,8 +1,9 @@
 """Workflow notices, question cards, and answers (client answer events and `!answer`).
 
 The one way a run's card and its questions reach the room. Every notice is content a homeserver signs, so it
-holds no float, and it is measured as the edit it is or will get, which carries its content twice. Also covers
-a question card's text and edits, which answers count, a client's answer event, and `!answer`.
+holds no float, and it is measured as the edit it is or will get. An edit repeats its fallback text, but its
+workflow graph is only in the replacement. Also covers a question card's text and edits, a client's answer event,
+and `!answer`.
 """
 
 from __future__ import annotations
@@ -173,8 +174,7 @@ def _question_content(
     The card shows the first *chars* characters of the question and the start of a long answer; the call keeps
     both whole. A closed edit may also clip its repeated options to fit one encrypted event.
     """
-    given = node.request.get("options")
-    raw_options = [str(option) for option in given] if isinstance(given, list | tuple) else []
+    raw_options = _options(node)
     return {
         "run": run.run_id,
         "node": f"n{node.seq}",

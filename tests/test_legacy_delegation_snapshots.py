@@ -55,6 +55,7 @@ _MODEL_DEFAULTED_CHILD_FIELDS: dict[str, object] = {
     "worker_sandbox": None,
     "cost_usd": None,
     "subagents_cost_usd": None,
+    "own_cost_unknown": False,
     "subagents_cost_unknown": False,
     "tool_started_at": {},
     "title": "",

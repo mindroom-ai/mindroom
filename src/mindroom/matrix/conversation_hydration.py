@@ -261,7 +261,7 @@ def readable_event(
 
     ``unreadable``, when given, records each event that stayed unreadable.
     """
-    if isinstance(event, nio.MegolmEvent) and client.olm is not None:
+    if isinstance(event, nio.MegolmEvent) and client.olm is not None and event.sender_key and event.session_id:
         with contextlib.suppress(nio.EncryptionError):
             event = client.decrypt_event(event)
     if isinstance(event, nio.MegolmEvent):

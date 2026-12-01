@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.logging_config import get_logger
 
-from .schema import OUTBOX_TABLE, SQLITE_DIALECT
+from .schema import OUTBOX_PAYLOAD_OR_INTENT_CHECK, OUTBOX_TABLE, SQLITE_DIALECT
 
 if TYPE_CHECKING:
     from .backend import Transaction
@@ -98,6 +98,18 @@ _PRE_REPLY_OUTBOX_COLUMNS = (
 )
 
 
+def _rebuild_sqlite_outbox(transaction: Transaction, columns: str) -> None:
+    transaction.execute("ALTER TABLE matrix_delivery_outbox RENAME TO matrix_delivery_outbox_before_upgrade")
+    transaction.execute(OUTBOX_TABLE)
+    # Omitted columns, including response_intent_json, default to NULL.
+    transaction.execute(
+        f"INSERT INTO matrix_delivery_outbox ({columns}) "  # noqa: S608 - fixed column lists
+        f"SELECT {columns} FROM matrix_delivery_outbox_before_upgrade",
+    )
+    # The indexes follow the renamed table; the schema recreates them after the upgrade.
+    transaction.execute("DROP TABLE matrix_delivery_outbox_before_upgrade")
+
+
 # LEGACY_COMPAT: Outbox rows without reply identity and with only initial and final stages.
 # Legacy format: matrix_delivery_outbox without reply_id, span_id, reply_sequence, and reply_row_json columns, whose
 # stage CHECK constraint admits only 'initial' and 'final'.
@@ -113,15 +125,7 @@ def upgrade_outbox_reply_rows(transaction: Transaction, inspector: SchemaInspect
     if not outbox_columns or "reply_id" in outbox_columns:
         return
     if inspector.dialect is SQLITE_DIALECT:
-        transaction.execute("ALTER TABLE matrix_delivery_outbox RENAME TO matrix_delivery_outbox_pre_reply")
-        transaction.execute(OUTBOX_TABLE)
-        transaction.execute(
-            f"INSERT INTO matrix_delivery_outbox ({_PRE_REPLY_OUTBOX_COLUMNS}) "  # noqa: S608 - fixed columns
-            f"SELECT {_PRE_REPLY_OUTBOX_COLUMNS} FROM matrix_delivery_outbox_pre_reply",
-        )
-        # Dropping the renamed table drops the indexes that followed it; the
-        # schema statements that run next create them on the new table.
-        transaction.execute("DROP TABLE matrix_delivery_outbox_pre_reply")
+        _rebuild_sqlite_outbox(transaction, _PRE_REPLY_OUTBOX_COLUMNS)
         return
     transaction.execute("ALTER TABLE matrix_delivery_outbox ADD COLUMN IF NOT EXISTS reply_id TEXT")
     transaction.execute("ALTER TABLE matrix_delivery_outbox ADD COLUMN IF NOT EXISTS span_id TEXT")
@@ -141,3 +145,28 @@ def upgrade_outbox_reply_rows(transaction: Transaction, inspector: SchemaInspect
         "ALTER TABLE matrix_delivery_outbox ADD CONSTRAINT matrix_delivery_outbox_stage_check "
         "CHECK (stage IN ('initial', 'final', 'edit'))",
     )
+
+
+# LEGACY_COMPAT: Outbox rows written before durable response intents.
+# Legacy format: every row has a non-null payload_json and no response_intent_json column.
+# Handling: make payload nullable and preserve existing frozen rows with a null intent.
+# Coverage: tests/test_journal_upgrade_boundary.py::test_outbox_response_intent_upgrade
+
+
+def upgrade_outbox_response_intent(transaction: Transaction, inspector: SchemaInspector) -> None:
+    """Allow a response intent to become durable before its wire payload exists."""
+    columns = inspector.columns("matrix_delivery_outbox")
+    if not columns or "response_intent_json" in columns:
+        return
+    if inspector.dialect is SQLITE_DIALECT:
+        _rebuild_sqlite_outbox(
+            transaction,
+            _PRE_REPLY_OUTBOX_COLUMNS + ", reply_id, span_id, reply_sequence, reply_row_json",
+        )
+        return
+    transaction.execute("ALTER TABLE matrix_delivery_outbox ADD COLUMN IF NOT EXISTS response_intent_json TEXT")
+    transaction.execute("ALTER TABLE matrix_delivery_outbox ALTER COLUMN payload_json DROP NOT NULL")
+    transaction.execute(
+        "ALTER TABLE matrix_delivery_outbox DROP CONSTRAINT IF EXISTS matrix_delivery_outbox_payload_or_intent_check",
+    )
+    transaction.execute(f"ALTER TABLE matrix_delivery_outbox ADD {OUTBOX_PAYLOAD_OR_INTENT_CHECK}")
