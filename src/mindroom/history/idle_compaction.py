@@ -206,7 +206,7 @@ def _idle_replay_budget(
     *,
     now: float,
     timing: tuple[float | None, float | None],
-) -> tuple[int, int, int] | None:
+) -> tuple[int, int, int, int] | None:
     size = fork.sizer.size(fork.request, now=now)
     if size.tokens < threshold:
         return None
@@ -224,11 +224,12 @@ def _idle_replay_budget(
             before = min(before, max(0, size.tokens - static_tokens))
             summary_tokens = overhead - static_tokens
         else:
+            static_tokens = 0
             summary_tokens = estimate_summary_tokens(session, model)
         if before - summary_tokens >= tier1_min_headroom(threshold):
             limit = inputs.execution_plan.limit_tokens
             cap = before - 1 if limit is None else min(before - 1, summary_cap_for_runs(runs, limit, model.identity))
-            return before, cap, size.tokens
+            return before, cap, size.tokens, static_tokens
         reason = "insufficient_headroom"
     idle_elapsed_s, cache_age_s = timing
     logger.info(
@@ -283,7 +284,7 @@ async def compact_idle_scope(
     )
     if budget is None:
         return None
-    before, cap, request_tokens = budget
+    before, cap, request_tokens, static_tokens = budget
     record_usage = scope_usage_recorder(storage, session.session_id)
     last_usage: MessageMetrics | None = None
 
@@ -312,6 +313,7 @@ async def compact_idle_scope(
             guard_commit=guard_commit,
             before_request=before_request,
             on_usage=on_usage,
+            max_after_tokens=static_tokens + cap,
         )
         if outcome is None:
             logger.info(

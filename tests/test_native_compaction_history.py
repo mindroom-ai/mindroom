@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import random
+import threading
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -17,6 +19,7 @@ from mindroom.agent_loop.model_loop import LoopHooks
 from mindroom.config.agent import TeamConfig
 from mindroom.config.models import CompactionConfig, CompactionOverrideConfig, ModelConfig
 from mindroom.config.resolution import entity_model_name
+from mindroom.history import native_checkpoint
 from mindroom.history.compaction import ConversationChangedError
 from mindroom.history.idle_compaction import compact_idle_scope
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
@@ -47,6 +50,7 @@ from mindroom.hooks import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE, Comp
 from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.messages import EMPTY_META, Message, MessageMeta
 from mindroom.llm.provider import ModelRequest, NativeCompactionReplay
+from mindroom.llm.request_identity import cache_routing_digest
 from mindroom.llm.runs import RunStatus
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.native_compaction import (
@@ -67,6 +71,7 @@ from mindroom.providers.registry import build_model_provider
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_agent_state_storage, create_state_storage
 from mindroom.session_storage.schema import quote_identifier
+from mindroom.session_storage.summary_rows import latest_top_level_seq
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.agent_loop.helpers import run_loop, spec
 from tests.conftest import install_model_providers, request_frame, runtime_paths_for, seed_session
@@ -116,6 +121,7 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import RunRecord
     from mindroom.providers.openai.responses import ResponsesAdapter
     from mindroom.session_storage.store import ConversationStore
+    from mindroom.session_storage.types import ConversationSession
 
 _SCOPE = HistoryScope(kind="agent", scope_id="test_agent")
 _CHECKPOINT = [{"type": "compaction", "id": "cmp", "encrypted_content": "small-checkpoint"}]
@@ -1161,8 +1167,16 @@ def _assert_native_idle_completion(outcome: CompactionOutcome | None, logs: list
     assert event["duration_ms"] >= 0
 
 
+def _save_paused_member_without_moving_tail(db: ConversationStore, session: ConversationSession) -> None:
+    tail = latest_top_level_seq(db, session_id=session.session_id)
+    assert tail is not None
+    member = replace(_completed_run("paused"), parent_run_id=session.runs[-1].run_id, status=RunStatus.paused)
+    assert db.save_interrupted_record(session, member) == "written"
+    assert latest_top_level_seq(db, session_id=session.session_id) == tail
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("race", ["none", "same-seq-rewrite", "paused", "summary"])
+@pytest.mark.parametrize("race", ["none", "same-seq-rewrite", "paused-member", "summary"])
 async def test_direct_claude_idle_only_attaches_to_an_unchanged_answer(
     tmp_path: Path,
     race: str,
@@ -1187,8 +1201,8 @@ async def test_direct_claude_idle_only_attaches_to_an_unchanged_answer(
             assert run.messages[0].id == session.runs[0].messages[0].id
             run.messages[0].content = "Edited in place without moving the log sequence."
             assert db.save_interrupted_record(separate, run) == "written"
-        elif race == "paused":
-            db.save_run(separate, replace(_completed_run("paused"), status=RunStatus.paused), record_usage=False)
+        elif race == "paused-member":
+            _save_paused_member_without_moving_tail(db, separate)
         elif race == "summary":
             compact_runs(db, separate, ["earlier"], "A different summary.")
         return await append()
@@ -1236,6 +1250,111 @@ async def test_direct_claude_idle_only_attaches_to_an_unchanged_answer(
     assert len(wire.requests) == 1
     assert wire.body()["messages"][-1]["role"] == "assistant"
     assert _compaction_usage_count(db) == 1
+
+
+@pytest.mark.asyncio
+async def test_native_idle_rejects_an_oversize_checkpoint_before_hooks_or_write(tmp_path: Path) -> None:
+    """The provider's accepted call is billed even if its signed checkpoint would expand replay."""
+    verbose = {**_SIGNED, "content": _LONG_PREFIX * 2}
+    wire = Wire(httpx.Response(200, json=claude_message([verbose], stop_reason="compaction")))
+    model = route_provider("anthropic", tmp_path, wire)
+    native = native_settings(model, threshold=32_000)
+    assert native is not None
+    config, context, _warm = _native_scope_fixture(tmp_path, model, native)
+    events: list[CompactionHookContext] = []
+    commits: list[bool] = []
+
+    @hook(EVENT_COMPACTION_BEFORE)
+    async def before(event: CompactionHookContext) -> None:
+        events.append(event)
+
+    @hook(EVENT_COMPACTION_AFTER)
+    async def after(event: CompactionHookContext) -> None:
+        events.append(event)
+
+    async def commit(append: Callable[[], Awaitable[bool]]) -> bool:
+        commits.append(True)
+        return await append()
+
+    registry = HookRegistry.from_plugins([_plugin("native-observers", [before, after])])
+    runtime = _hook_runtime_context(
+        config=config,
+        runtime_paths=runtime_paths_for(config),
+        registry=registry,
+        session_id=context.session_id,
+    )
+    with tool_runtime_context(runtime), capture_logs() as logs:
+        outcome = await compact_idle_scope(
+            context,
+            _inputs(config),
+            model,
+            config,
+            idle_threshold=8_000,
+            guard_commit=commit,
+            clock=lambda: _WARM_AT + 10,
+        )
+    assert outcome is None
+    assert any(log["event"] == "Idle compaction skipped" for log in logs)
+    assert not events
+    assert not commits
+    assert len(wire.requests) == _compaction_usage_count(context.storage) == 1
+    stored = context.storage.load_session(context.session_id)
+    assert stored is not None
+    assert not after_checkpoint_items(stored.runs[-1].messages[-1], native.route)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_foreground_native_write_finishes_checkpoint_hook_and_notice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once the write is in flight, cancellation drains the commit and its success reports."""
+    wire = Wire(httpx.Response(200, json=claude_message([_SIGNED], stop_reason="compaction")))
+    model = route_provider("anthropic", tmp_path, wire)
+    native = native_settings(model, threshold=10_000)
+    assert native is not None
+    config, context, _warm = _native_scope_fixture(tmp_path, model, native)
+    lifecycle = RecordingCompactionLifecycle()
+    after_events: list[CompactionHookContext] = []
+
+    @hook(EVENT_COMPACTION_AFTER)
+    async def after(event: CompactionHookContext) -> None:
+        assert [type(event) for event in lifecycle.events] == [CompactionLifecycleStart]
+        after_events.append(event)
+
+    registry = HookRegistry.from_plugins([_plugin("native-observer", [after])])
+    runtime = _hook_runtime_context(
+        config=config,
+        runtime_paths=runtime_paths_for(config),
+        registry=registry,
+        session_id=context.session_id,
+    )
+    loop, writing, release = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
+    persist = native_checkpoint.persist_native_after_checkpoint
+
+    def held_write(*args: Any, **kwargs: Any) -> bool:  # noqa: ANN401
+        loop.call_soon_threadsafe(writing.set)
+        assert release.wait(timeout=10)
+        return persist(*args, **kwargs)
+
+    monkeypatch.setattr(native_checkpoint, "persist_native_after_checkpoint", held_write)
+    with tool_runtime_context(runtime):
+        task = asyncio.create_task(_prepare(model, config, context, lifecycle=lifecycle))
+        try:
+            await asyncio.wait_for(writing.wait(), timeout=10)
+            task.cancel()
+            await asyncio.sleep(0)
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    stored = context.storage.load_session(context.session_id)
+    assert stored is not None
+    assert after_checkpoint_items(stored.runs[-1].messages[-1], native.route) == [_SIGNED]
+    (event,) = after_events
+    assert event.kind == "native"
+    assert [type(event) for event in lifecycle.events] == [CompactionLifecycleStart, CompactionOutcome]
 
 
 @pytest.mark.asyncio
@@ -1696,7 +1815,7 @@ async def test_native_idle_frame_is_skipped_after_summary_model_hot_reload(tmp_p
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("changed", ["format", "tool_choice", "retention"])
+@pytest.mark.parametrize("changed", ["format", "tool_choice", "thinking", "effort", "retention"])
 async def test_queued_claude_native_compaction_refuses_cache_policy_drift(tmp_path: Path, changed: str) -> None:
     """The same route is not a warm cache proof after its shaping settings or retention were reloaded."""
     old, new = {
@@ -1716,6 +1835,17 @@ async def test_queued_claude_native_compaction_refuses_cache_policy_drift(tmp_pa
             {},
         ),
         "tool_choice": ({"request_params": {"tool_choice": {"type": "any"}}}, {}),
+        "thinking": (
+            {"thinking": {"type": "enabled", "budget_tokens": 4_096}},
+            {
+                "thinking": {"type": "enabled", "budget_tokens": 4_096},
+                "request_params": {"extra_body": {"thinking": {"type": "enabled", "budget_tokens": 8_192}}},
+            },
+        ),
+        "effort": (
+            {"request_params": {"output_config": {"effort": "medium"}}},
+            {"request_params": {"output_config": {"effort": "high"}}},
+        ),
         "retention": ({"extended_cache_time": False}, {"extended_cache_time": True}),
     }[changed]
     wire = Wire()
@@ -1731,6 +1861,8 @@ async def test_queued_claude_native_compaction_refuses_cache_policy_drift(tmp_pa
     sizing = request_sizer(model, config, "default").size(request, now=_WARM_AT + age)
     assert not sizing.cache.is_warm
     if changed == "retention":
+        assert cache_routing_digest(original.model_params) is not None
+        assert cache_routing_digest(model.model_params) is None
         assert sizing.cache.is_cold
 
     async def commit(append: Callable[[], Awaitable[bool]]) -> bool:
@@ -1751,14 +1883,46 @@ async def test_queued_claude_native_compaction_refuses_cache_policy_drift(tmp_pa
     assert not wire.requests
 
 
-def test_responses_cache_key_includes_effective_retention(tmp_path: Path) -> None:
-    """A raw retention override must change request identity without changing token counts."""
-    original = responses_adapter(tmp_path, prompt_cache_retention="in_memory")
-    reloaded = responses_adapter(
-        tmp_path,
-        prompt_cache_retention="in_memory",
-        request_params={"extra_body": {"prompt_cache_retention": "24h"}},
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", ["raw-key", "extra-body-key", "retention"])
+async def test_idle_responses_native_does_not_dispatch_after_cache_routing_reload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    changed: str,
+) -> None:
+    """Changes to the effective key or retention make a previously warm Responses prefix unusable."""
+    old = {"prompt_cache_key": "original"}
+    original = responses_adapter(tmp_path, prompt_cache_retention="24h", request_params=old)
+    new = {
+        "raw-key": {"prompt_cache_key": "reloaded"},
+        "extra-body-key": {**old, "extra_body": {"prompt_cache_key": "reloaded"}},
+        "retention": {**old, "extra_body": {"prompt_cache_retention": "in_memory"}},
+    }[changed]
+    reloaded = responses_adapter(tmp_path, prompt_cache_retention="24h", request_params=new)
+    native = original.native_compaction_settings(threshold=32_000, history_generation="", allow_authored=False)
+    assert native is not None
+    config, context, warm = _native_scope_fixture(tmp_path, original, native)
+    assert context.session is not None
+    prefix = replace(warm, messages=tuple(message for run in context.session.runs for message in run.messages))
+    assert original.context_key(prefix) == reloaded.context_key(prefix)
+    assert original.request_tokens(prefix) == reloaded.request_tokens(prefix)
+    assert cache_routing_digest(original.model_params) != cache_routing_digest(reloaded.model_params)
+    assert request_sizer(original, config, "default").size(prefix, now=_WARM_AT + 10).cache.is_warm
+    assert not request_sizer(reloaded, config, "default").size(prefix, now=_WARM_AT + 10).cache.is_warm
+    dispatch = Mock(side_effect=AssertionError("reloaded Responses cache routing must not dispatch"))
+    monkeypatch.setattr(type(reloaded), "stream", dispatch)
+
+    async def commit(append: Callable[[], Awaitable[bool]]) -> bool:
+        return await append()
+
+    outcome = await compact_idle_scope(
+        context,
+        _inputs(config),
+        reloaded,
+        config,
+        idle_threshold=8_000,
+        guard_commit=commit,
+        clock=lambda: _WARM_AT + 10,
     )
-    request = ModelRequest(messages=(Message(role="user", content="Same input."),))
-    assert original.context_key(request) != reloaded.context_key(request)
-    assert original.request_tokens(request) == reloaded.request_tokens(request)
+    assert outcome is None
+    dispatch.assert_not_called()

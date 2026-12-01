@@ -548,13 +548,7 @@ class ClaudeProvider:
             static=not start,
         )
         parts.flag(body.flags)
-        parts.flag(
-            (
-                (effective.get("output_config") or {}).get("format"),
-                effective.get("tool_choice"),
-                self.settings.extended_cache_time,
-            ),
-        )
+        parts.flag((effective.get("thinking"), effective.get("output_config"), effective.get("tool_choice")))
 
     def _request_body(self, request: ModelRequest) -> _RequestBody:
         """Build the wire body of one request, without its client."""

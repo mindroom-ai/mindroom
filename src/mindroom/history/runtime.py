@@ -849,7 +849,7 @@ async def _run_native_lifecycle(
     before_tokens, run = attempt
 
     async def compact(_progress: _Progress | None, complete: _Complete) -> CompactionOutcome:
-        return await complete(await run())
+        return await run(complete)
 
     await run_scope_compaction_with_lifecycle(
         mode="auto",

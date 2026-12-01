@@ -945,7 +945,11 @@ async def test_wire_openrouter_claude_prompt_hold_fork_is_read_only(tmp_path: Pa
 
 
 @pytest.mark.asyncio
-async def test_wire_codex_fork_preserves_prompt_cache_key_and_session_id(tmp_path: Path) -> None:
+@pytest.mark.parametrize("cache_reload", [None, "request_params", "extra_body"])
+async def test_wire_codex_fork_preserves_prompt_cache_key_and_session_id(
+    tmp_path: Path,
+    cache_reload: str | None,
+) -> None:
     placeholders, paths = write_cli_logins(tmp_path), runtime_paths_for(tmp_path)
     recorded: list[tuple[dict[str, str], dict[str, Any]]] = []
     unbound_bodies: list[dict[str, Any]] = []
@@ -961,6 +965,7 @@ async def test_wire_codex_fork_preserves_prompt_cache_key_and_session_id(tmp_pat
     def make_codex(
         exec_id: ToolExecutionIdentity | None,
         handler: Callable[[httpx.Request], httpx.Response],
+        config: ModelConfig = model_cfg,
     ) -> ModelProvider:
         rt = ProviderRuntime(
             runtime_paths=paths,
@@ -968,7 +973,7 @@ async def test_wire_codex_fork_preserves_prompt_cache_key_and_session_id(tmp_pat
             codex_default_instructions=CODEX_DEFAULT_INSTRUCTIONS,
             http_client=httpx2.AsyncClient(transport=httpx2_transport(handler)),
         )
-        return pipeline_provider(build_provider(model_cfg, rt))
+        return pipeline_provider(build_provider(config, rt))
 
     exec_id = ToolExecutionIdentity(
         "matrix",
@@ -990,6 +995,25 @@ async def test_wire_codex_fork_preserves_prompt_cache_key_and_session_id(tmp_pat
     turn = await complete(active, live)
     stamp_request_identity(turn.message, active, live)
     assert turn.message.meta.cache_routing == cache_routing_digest(active.model_params)
+
+    if cache_reload is not None:
+        overrides = {"prompt_cache_key": "reloaded-key"}
+        params = overrides if cache_reload == "request_params" else {"extra_body": overrides}
+        config = model_cfg.model_copy(
+            update={"extra_kwargs": {**(model_cfg.extra_kwargs or {}), "request_params": params}},
+        )
+        reloaded = make_codex(exec_id, respond, config)
+        assert cache_routing_digest(active.model_params) != cache_routing_digest(reloaded.model_params)
+        live_prefix = replace(live, messages=(*live.messages, turn.message))
+        runs = [_completed_run("r1", messages=[live.messages[1], turn.message])]
+        queued = SummaryFork(RequestSizer(reloaded, "codex"), live_prefix, 200_000, 8_192, False)
+        summarizer = _summarizer(reloaded, sid="sess-codex")
+        state = ChunkState(summarizer.model, None, fork=queued, fork_only=True)
+        with capture_logs() as logs:
+            assert await summarize_chunk(summarizer, None, runs, state=state) is None
+        assert len(recorded) == 1
+        assert any(log.get("fork_skip_reason") == "routing_key_mismatch" for log in logs)
+        return
 
     fork = SummaryFork(
         RequestSizer(active, "codex"),

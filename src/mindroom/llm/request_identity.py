@@ -10,6 +10,7 @@ a local file that is gone, has no identity from that message on: its content can
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -17,8 +18,6 @@ from typing import TYPE_CHECKING, Any
 from mindroom.llm.messages import EMPTY_META, is_queued_notice_message, media_items, stable_serialize
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from mindroom.llm.media import Audio, File, Image, Video
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest
@@ -31,11 +30,15 @@ _UNSENT_FIELDS = frozenset({"id", "created_at", "from_history", "metrics"})
 
 def cache_routing_digest(model_params: Mapping[str, Any]) -> str | None:
     """Fingerprint the cache key, session, and retention when the provider uses them."""
-    key = model_params.get("prompt_cache_key")
+    params = model_params.get("request_params")
+    if not isinstance(params, Mapping):
+        params = {}
+    extra = params.get("extra_body", model_params.get("extra_body"))
+    if not isinstance(extra, Mapping):
+        extra = {}
+    key = extra.get("prompt_cache_key", params.get("prompt_cache_key", model_params.get("prompt_cache_key")))
     session_id = model_params.get("session_id")
-    extended = model_params.get("extended_cache_time")
-    params = model_params.get("request_params") or {}
-    extra = params.get("extra_body", model_params.get("extra_body")) or {}
+    extended = False if model_params.get("extended_cache_time") is False else None
     retention = extra.get(
         "prompt_cache_retention",
         params.get("prompt_cache_retention", model_params.get("prompt_cache_retention")),
