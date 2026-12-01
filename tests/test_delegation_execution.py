@@ -15,6 +15,7 @@ import threading
 from collections import defaultdict
 from copy import deepcopy
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock
@@ -63,7 +64,12 @@ from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from tests import delegation_helpers
 from tests.access_schema_support import with_responder_access
-from tests.approval_continuation_helpers import answered_calls, approval_continuation, repeats_each_request
+from tests.approval_continuation_helpers import (
+    answered_calls,
+    approval_continuation,
+    decided_calls,
+    repeats_each_request,
+)
 from tests.conftest import record_store_threads
 from tests.delegation_helpers import (
     RECALLED_MEMORY,
@@ -1694,6 +1700,75 @@ async def test_a_child_paused_for_approval_waits_when_its_parent_is_driven_witho
     assert _child_record(child, config, paths).status is RunStatus.paused
     assert len(code.requests) == 1
     assert report.written == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("approved", [True, False], ids=["approved", "denied"])
+async def test_a_child_confirmation_completion_ignores_a_later_ungated_call_with_the_same_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    approved: bool,
+) -> None:
+    """The parent receives the decided confirmation's outcome, not the ungated call's result."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths, child_tools=("report", "calculator"))
+    identity = _leader_identity()
+    leader = ScriptedModel(
+        [calls(tool_call("run_subagent", "delegate", agent_name="code", task="Write report")), answer("Parent done")],
+    )
+    code = ScriptedModel(
+        [
+            calls(tool_call("write_report", "same-id")),
+            calls(tool_call("calculate", "same-id", action="add", a=2, b=3)),
+            answer("Child done"),
+        ],
+    )
+    ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
+    parent = await pause_parent("leader", "delegate", config=config, runtime_paths=paths, identity=identity)
+    drive = partial(
+        execution._drive_delegations,
+        continue_parent=parent.runner,
+        agent_name="leader",
+        run_child=run_delegated_child_response,
+        config=config,
+        runtime_paths=paths,
+        execution_identity=identity,
+    )
+    events: list[object] = []
+    with (
+        registered_report_tool(),
+        tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=identity)),
+    ):
+        paused = await drive(parent.record)
+        state = DelegationState.from_metadata(paused.metadata)
+        [card] = _saved_approval_calls(state)
+        completed = await drive(
+            paused,
+            approval_calls=decided_calls(
+                (card,),
+                {card.tool_call_id: approved},
+                {card.tool_call_id: "Not now"} if not approved else None,
+            ),
+            on_event=events.append,
+        )
+
+    assert completed.status is RunStatus.completed
+    [child] = state.children
+    tools = _child_record(child, config, paths).tools or ()
+    assert [(tool.tool_call_id, tool.pause_id, tool.confirmed) for tool in tools] == [
+        ("same-id", None, approved),
+        ("same-id", None, None),
+    ]
+    [call] = [
+        event.call
+        for event in events
+        if isinstance(event, ToolCompleted) and event.call.tool_call_id == card.tool_call_id
+    ]
+    assert (call.tool_name, call.result, bool(call.is_error)) == (
+        "write_report",
+        "report written" if approved else "Not now",
+        not approved,
+    )
 
 
 def test_a_reused_child_call_id_does_not_inherit_the_previous_tool_owner() -> None:

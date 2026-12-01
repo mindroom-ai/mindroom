@@ -588,6 +588,11 @@ async def _continue_child(
     )
 
 
+def _same_tool_args(left: object, right: object) -> bool:
+    """Compare JSON arguments without conflating booleans and numbers."""
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
 def _pending_child(
     state: DelegationState,
     child: DelegationChild,
@@ -628,8 +633,7 @@ def _pending_child(
                     prev_tool.get("tool_call_id") == projected.tool_call_id
                     and prev_tool.get("tool_name") == projected_dict.get("tool_name")
                     and prev_tool.get("pause_id") == projected_dict.get("pause_id")
-                    and json.dumps(prev_tool.get("tool_args"), sort_keys=True)
-                    == json.dumps(projected_dict.get("tool_args"), sort_keys=True)
+                    and _same_tool_args(prev_tool.get("tool_args"), projected_dict.get("tool_args"))
                     for prev_tool in previous.pending_tools
                 )
             ):
@@ -653,14 +657,22 @@ async def _complete_approved_child_tools(
         response = await read_child_run(source.child, config, runtime_paths)
         if response is None:
             continue
-        # Provider call IDs can recur; without a pause ID, prefer the latest completed occurrence.
+        # Provider call IDs can recur; use the latest completion of this exact pause or decided confirmation.
         for tool in reversed(response.tools or ()):
-            if (
-                tool.tool_call_id == source.tool_call_id
-                and not tool.is_paused
-                and (pending_exec.pause_id is None or tool.pause_id == pending_exec.pause_id)
-            ):
-                on_event(ToolCompleted(replace(tool.call, tool_call_id=call_id)))
+            if tool.tool_call_id != source.tool_call_id or tool.is_paused:
+                continue
+            if pending_exec.pause_id is not None:
+                matches = tool.pause_id == pending_exec.pause_id
+            else:
+                matches = (
+                    tool.confirmed is not None
+                    and tool.tool_name == pending_exec.tool_name
+                    and _same_tool_args(tool.tool_args, pending_exec.tool_args)
+                )
+            if matches:
+                # A denied confirmation answers with its note without executing the tool.
+                result = tool.confirmation_note if tool.confirmed is False and tool.result is None else tool.result
+                on_event(ToolCompleted(replace(tool.call, tool_call_id=call_id, result=result)))
                 break
 
 
