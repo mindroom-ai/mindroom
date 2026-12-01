@@ -32,7 +32,7 @@ from mindroom.agents import ensure_default_agent_workspaces
 from mindroom.cli import config as config_cli
 from mindroom.cli.agent_docs import ensure_config_agent_docs
 from mindroom.cli.config import activate_cli_runtime
-from mindroom.cli.doctor import _validate_vertexai_claude_connection
+from mindroom.cli.doctor import _check_memory_llm, _validate_vertexai_claude_connection
 from mindroom.cli.main import (
     _CONNECT_ALREADY_CONNECTED_EXIT_CODE,
     _load_active_config_or_exit,
@@ -5527,6 +5527,25 @@ class TestDoctor:
         output = " ".join(result.output.split())
         assert "memory.llm.config.api_key not checked: memory.llm.config.openai_base_url may send it" in output
         assert not any(headers.get("Authorization") == "Bearer sk-mem" for _url, headers in requests)
+
+    @pytest.mark.parametrize("policy_enabled", [False, True])
+    def test_memory_gemini_vertexai_skips_public_key_probe(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        policy_enabled: bool,
+    ) -> None:
+        """Vertex mode uses ADC, even with an explicit Gemini API key and permission to use the LLM."""
+        llm = {"provider": "gemini", "tags": ["allowed"], "config": {"vertexai": True, "api_key": "sk-test"}}
+        policy = {"default": ["allowed"]} if policy_enabled else None
+        config = Config.model_validate({"ai_policy": policy, "memory": {"llm": llm}})
+        runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
+        requests = _record_doctor_requests(monkeypatch)
+
+        counts = _check_memory_llm(config, runtime_paths)
+
+        assert requests == []
+        assert counts == (0, 0, 1)
 
     def test_ai_policy_skips_unbound_memory_key_checks(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Permitted Mem0 tags do not authorize guessed probes with unrelated shared credentials."""

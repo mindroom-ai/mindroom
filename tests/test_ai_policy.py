@@ -386,6 +386,69 @@ def test_audit_off_is_secret_free(mixed_trust: Config) -> None:
         assert secret not in serialized
 
 
+def test_audit_manual_compaction_when_automatic_compaction_is_disabled() -> None:
+    """Manual compaction can use explicit primary and fallback models while automatic compaction is off."""
+    config = Config.model_validate(
+        {
+            "models": {
+                name: {"provider": "openai", "id": name, "context_window": 100_000}
+                for name in ("default", "summary", "backup")
+            },
+            "agents": {
+                "mind": {
+                    "display_name": "Mind",
+                    "compaction": {"enabled": False, "model": "summary", "fallback_model": "backup"},
+                },
+            },
+        },
+    )
+    destinations = {row["site"]: row["destination"] for row in audit_ai_policy(config)["entries"]}
+    assert destinations["agents.mind.compaction.model"] == "models.summary"
+    assert destinations["agents.mind.compaction.fallback_model"] == "models.backup"
+
+
+def test_audit_ad_hoc_team_compaction_when_every_agent_overrides_it() -> None:
+    """Ad hoc teams use defaults for compaction even when their members clear the fallback."""
+    config = Config.model_validate(
+        {
+            "models": {
+                name: {"provider": "openai", "id": name, "context_window": 100_000}
+                for name in ("default", "member", "backup")
+            },
+            "defaults": {"compaction": {"fallback_model": "backup"}},
+            "agents": {
+                name: {"display_name": name, "model": "member", "compaction": {"fallback_model": None}}
+                for name in ("mind", "guest")
+            },
+        },
+    )
+    destinations = {row["site"]: row["destination"] for row in audit_ai_policy(config)["entries"]}
+    assert destinations["defaults.compaction.model"] == "models.default"
+    assert destinations["defaults.compaction.fallback_model"] == "models.backup"
+    solo = config.model_copy(update={"agents": {"mind": config.agents["mind"]}})
+    assert not any(".compaction." in row["site"] for row in audit_ai_policy(solo)["entries"])
+
+
+def test_audit_ai_tool_hosts_use_effective_overrides_without_secrets() -> None:
+    """Audit inherited and per-agent endpoints without exposing userinfo, paths, or queries."""
+    tool = "matrix_voice_message"
+    config = Config.model_validate(
+        {
+            "models": {"default": {"provider": "openai", "id": "test"}},
+            "defaults": {"tools": [{tool: {"base_url": "https://user:pw@kokoro.internal:8880/v1?k=v"}}]},
+            "agents": {
+                "mind": {"display_name": "Mind", "tools": [tool]},
+                "guest": {"display_name": "Guest", "tools": [{tool: {"base_url": "https://other.test/speech"}}]},
+            },
+        },
+    )
+    hosts = {row["site"]: row["host"] for row in audit_ai_policy(config)["entries"] if row["purpose"] == "ai_tool"}
+    assert hosts == {
+        f"agents.mind.tools.{tool}": "https://kokoro.internal:8880",
+        f"agents.guest.tools.{tool}": "https://other.test",
+    }
+
+
 def test_audit_reports_wildcards_and_dormant_tags(mixed_trust: Config) -> None:
     """An unrestricted purpose grants each tag; dormant configured destinations still count for tag diagnostics."""
     policy = AIPolicyConfig(default="any", purposes={"chat": ["dormant"]})
@@ -424,10 +487,9 @@ def _audit_config_path(tmp_path: Path, *, primary_blocked: bool) -> Path:
                         "display_name": "Mind",
                         "model": "cloud" if primary_blocked else "default",
                         "tools": ["shell"],
-                        "compaction": {"enabled": False},
                     },
                 },
-                "defaults": {"thread_summary_model": "backup", "compaction": {"enabled": True, "model": "cloud"}},
+                "defaults": {"thread_summary_model": "backup"},
                 "memory": "none",
             },
         ),
@@ -686,11 +748,7 @@ def test_strict_audits_the_implicit_thread_responder_judgment(
     source = yaml.safe_load(path.read_text(encoding="utf-8"))
     source["ai_policy"]["purposes"] = {"judgment": []}
     source["agents"]["mind"]["rooms"] = [first_room]
-    source["agents"]["buddy"] = {
-        "display_name": "Buddy",
-        "rooms": [second_room],
-        "compaction": {"enabled": False},
-    }
+    source["agents"]["buddy"] = {"display_name": "Buddy", "rooms": [second_room]}
     source["room_models"] = {override: "backup"}
     path.write_text(yaml.safe_dump(source), encoding="utf-8")
 

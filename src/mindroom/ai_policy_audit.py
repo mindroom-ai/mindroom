@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from itertools import combinations, product
+from itertools import chain, combinations, product
 from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import urlparse
 
@@ -120,8 +120,9 @@ def _judgment(site: str, judge: JudgmentConfig | None) -> _Site:
     return _Site(site, "judgment", target)
 
 
-def _compaction(site: str, settings: CompactionConfig, model: str | None = None) -> _Site:
-    ref = (settings.model or model) if settings.enabled and (settings.model or settings.fallback_model) else None
+def _compaction(site: str, settings: CompactionConfig, model: str) -> _Site:
+    # Manual compaction still uses these destinations when automatic compaction is disabled.
+    ref = settings.model or (model if settings.fallback_model else None)
     return _Site(f"{site}.compaction.model", "chat", ref, settings.fallback_model)
 
 
@@ -171,11 +172,14 @@ def _agent_sites(config: Config) -> Iterator[_Site | tuple[str, str]]:
             ("contacts", judgments.contacts_judgment(config, name)),
         ):
             yield _judgment(f"{site}.{feature}", judge)
+        tool_overrides = {entry.name: entry.tool_config_overrides for entry in resolved.tools.authored}
         for tool in dict.fromkeys((*resolved.tools.tool_names, *resolved.tools.injected)):
             tool_site = f"{site}.tools.{tool}"
             metadata = tools.get(tool)
             if is_ai_service_tool(tool, metadata):
-                yield _Site(tool_site, "ai_tool", (f"tools.{tool}", tool, tool_tags.get(tool, []), None))
+                opts = tool_overrides.get(tool, {})
+                host = next((opts[key] for key in ("base_url", "host", "api_base", "endpoint") if opts.get(key)), None)
+                yield _Site(tool_site, "ai_tool", (f"tools.{tool}", tool, tool_tags.get(tool, []), host))
             elif metadata and _network_or_code(metadata):
                 yield tool_site, "tool"
 
@@ -337,7 +341,10 @@ def audit_ai_policy(
         findings.append(("warning", f"ai_policy tags matching no configured destination: {', '.join(sorted(unused))}"))
     if policy and (unused := configured - referenced):
         findings.append(("warning", f"Destination tags not referenced by ai_policy: {', '.join(sorted(unused))}"))
-    for use in _active_sites(_with_templates(config), triage or {}):
+    # Ad hoc teams need two real agents, not two projections of a personal-agent template.
+    defaults = config.defaults.compaction
+    ad_hoc = (_compaction("defaults", defaults, "default"),) if len(config.agents) >= 2 and defaults is not None else ()
+    for use in chain(ad_hoc, _active_sites(_with_templates(config), triage or {})):
         if not isinstance(use, _Site):
             site, kind = use
             egress[site] = kind

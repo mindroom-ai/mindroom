@@ -785,7 +785,7 @@ def _check_ollama_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tup
     return 0, 0, 1
 
 
-def _check_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tuple[int, int, int]:
+def _check_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tuple[int, int, int]:  # noqa: C901, PLR0911
     """Check memory LLM configuration. Returns (passed, failed, warnings)."""
     llm = config.memory.llm
     if _probe_skipped(config, "memory", "memory.llm", llm.tags if llm else ()):
@@ -794,6 +794,9 @@ def _check_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tuple[int,
         return _check_ollama_memory_llm(config, runtime_paths)
 
     subject = f"Memory LLM ({llm.provider}/{llm.config.get('model', 'default')})"
+    if llm.provider == "gemini" and llm.config.get("vertexai"):
+        print_literal("[yellow]![/yellow] ", f"{subject}: API key not checked (Vertex AI uses ADC)")
+        return 0, 0, 1
     env_key = env_key_for_provider(llm.provider)
     route = provider_route(llm.provider)
     configured_key = llm.config.get("api_key")

@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING
 
-from mindroom.ai_policy import AIPolicyError, is_model_allowed, model_tags, require_tags_allowed
+from mindroom.ai_policy import AIPolicyError
 from mindroom.config.models import fallback_references
 from mindroom.embeddings.health_state import (
     EmbedderHealthRecorder,
@@ -29,7 +29,6 @@ from mindroom.logging_config import get_logger
 if TYPE_CHECKING:
     from collections.abc import Callable, Hashable
 
-    from mindroom.config.knowledge import KnowledgeBaseConfig
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.refresh_runner import KnowledgeRefreshResult
@@ -272,63 +271,46 @@ class KnowledgeRefreshScheduler:
                 waiter.set_result(result)
 
     def _current_config(self, target: KnowledgeRefreshTarget, request: _ScheduledRefresh) -> Config:
-        config = self.config_provider() if self.config_provider is not None else request.config
-        if config is request.config:
-            return config
-        base_id = target.base_id
         saved = request.config
+        live = self.config_provider() if self.config_provider is not None else saved
+        if live is saved:
+            return live
+        base_id = target.base_id
         saved_base = saved.knowledge_bases.get(base_id)
-        if saved_base is not None:
-            _require_semantic_refresh_allowed(saved, saved_base)
+        # Check any existing live base before reattaching the request's overlay.
+        live_base = live.knowledge_bases.get(base_id)
+        if saved.ai_policy is not None or live.ai_policy is not None:
+            saved_model = saved_base.chunk_context_model if saved_base else None
+            live_model = live_base.chunk_context_model if live_base else None
+            model = saved_model or live_model
+            refs = (model, *fallback_references(live.models, model)) if model and model in live.models else (model,)
+            if (
+                saved.ai_policy != live.ai_policy
+                or saved.memory.embedder != live.memory.embedder
+                or (saved_base and live_base and (saved_base.mode, saved_model) != (live_base.mode, live_model))
+                or any(saved.models.get(ref) != live.models.get(ref) for ref in refs if ref is not None)
+            ):
+                hint = "AI destinations or policy changed; retry after reload."
+                raise AIPolicyError(purpose="embedding", destination=base_id, tags=(), accepted=frozenset(), hint=hint)
         if (overlay := saved.runtime_knowledge_base_overlay(base_id)) is not None:
-            config = config.with_runtime_knowledge_base_overlay(base_id, overlay)
-        elif base_id not in config.knowledge_bases and saved_base is not None:
-            # A dashboard save may precede runtime reload, but must not resurrect changed AI destinations.
-            _require_semantic_refresh_allowed(config, saved_base)
-            if saved_base.mode == "semantic" and (saved.ai_policy is not None or config.ai_policy is not None):
-                model = saved_base.chunk_context_model
-                refs = (model, *fallback_references(saved.models, model)) if model is not None else ()
-                if (
-                    saved.ai_policy != config.ai_policy
-                    or saved.memory.embedder != config.memory.embedder
-                    or any(saved.models[ref] != config.models.get(ref) for ref in refs)
-                ):
-                    raise AIPolicyError(
-                        purpose="embedding",
-                        destination="Semantic refresh",
-                        tags=(),
-                        accepted=frozenset(),
-                        hint="AI destinations or policy changed; retry after reload.",
-                    )
+            live = live.with_runtime_knowledge_base_overlay(base_id, overlay)
+        elif live_base is None and saved_base is not None:
+            # A dashboard save may precede runtime reload.
             return saved
         if target != resolve_refresh_target(
             base_id,
-            config=config,
+            config=live,
             runtime_paths=request.runtime_paths,
             execution_identity=request.execution_identity,
         ):
             msg = f"Knowledge binding for {base_id!r} changed while waiting to refresh"
             raise ValueError(msg)
-        _require_semantic_refresh_allowed(config, config.get_knowledge_base_config(base_id))
-        return config
+        return live
 
     def _refresh_semaphore(self) -> asyncio.Semaphore:
         if self._refresh_slots is None:
             self._refresh_slots = asyncio.Semaphore(max(self.max_concurrent_refreshes, 1))
         return self._refresh_slots
-
-
-def _require_semantic_refresh_allowed(cfg: Config, base: KnowledgeBaseConfig) -> None:
-    if base.mode != "semantic" or (policy := cfg.ai_policy) is None:
-        return
-    require_tags_allowed(policy, purpose="embedding", destination="memory.embedder", tags=cfg.memory.embedder.tags)
-    if (model := base.chunk_context_model) is not None:
-        models = cfg.models
-        fallbacks = fallback_references(models, model) if model in models else ()
-        for ref in (model, *fallbacks):
-            if ref == model or is_model_allowed(policy, models, ref, purpose="memory"):
-                tags = model_tags(models, ref)
-                require_tags_allowed(policy, purpose="memory", destination=f"models.{ref}", tags=tags)
 
 
 def _cancel_waiters(request: _ScheduledRefresh) -> None:
