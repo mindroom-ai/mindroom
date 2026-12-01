@@ -1108,6 +1108,7 @@ An Access session revoked before it expires shows as a lost connection until the
 Calls need `/.well-known/matrix/client`, which these steps leave behind Access, so calls do not work on iOS for such a homeserver.
 Push notifications for such a homeserver carry no message content and read "New message".
 The public push gateway still receives the event and room IDs, the unread count and the device's push token, and each push tells it that the homeserver is active; the advert can turn push off instead.
+See the [Privacy Policy](https://docs.mindroom.chat/privacy/#push-notifications) for what the gateway receives, logs, and retains.
 
 Set up the homeserver (examples use `chat.example.com`):
 
@@ -1147,8 +1148,10 @@ Set up the homeserver (examples use `chat.example.com`):
    If `/_matrix` also passes through this nginx, the check refuses Matrix requests that encode `/` in a path parameter, such as some state keys, so send `/_matrix` to the homeserver without this nginx where you can.
 5. Run a homeserver that allows the `cf-access-token` header in CORS, such as the MindRoom fork of Tuwunel (`v1.9.4-mindroom.18` or later).
 
-Before moving an existing homeserver behind Access, delete its pushers for the app (app ID `chat.mindroom.app`) that point at the public push gateway, for example with Tuwunel's `!admin query pusher get-pushers <user>` and `!admin query pusher remove-pusher <user> <pushkey>`.
-Those pushers send full message content, and an account signed in before the move cannot remove them, because its sign-out cannot pass Access.
+Before moving an existing homeserver behind Access, delete its pushers for the iOS app (app ID `chat.mindroom.app`) that point at the public push gateway, for example with Tuwunel's `!admin query pusher get-pushers <user>` and `!admin query pusher remove-pusher <user> <pushkey>`.
+If any accounts on that homeserver also signed in on Android, remove their Android pushers (app ID `com.mindroom_ai.app`) for the public gateway as well.
+Those pushers use the `full` format, which can send unencrypted event content.
+An account signed in on iOS before the move cannot remove its pushers after the move, because its sign-out cannot pass Access.
 Such accounts need to sign out and in again.
 To take a homeserver off Access later, keep answering the advert path with a 404 and `Access-Control-Allow-Origin: *`, and have iOS accounts sign out and in again; until then the app keeps waiting for an Access sign-in that can no longer finish.
 
@@ -1544,7 +1547,7 @@ See [Skill locations and precedence](https://docs.mindroom.chat/skills/#skill-lo
 # Configuration
 
 MindRoom is configured through one `config.yaml` file, optionally split across included files, plus environment variables.
-This page covers where the file lives, a minimal working configuration, which page owns each top-level section, splitting the file, built-in prompt overrides, and the environment variable reference.
+This page covers where the file lives, a minimal working configuration, which page owns each top-level section, AI policy, splitting the file, built-in prompt overrides, and the environment variable reference.
 
 ## Configuration File
 
@@ -1599,6 +1602,7 @@ Keep `models.default` configured, because room topic generation and automatic th
 | --- | --- | --- |
 | `agents` | Individual AI agents | [Agents](https://docs.mindroom.chat/configuration/agents/) |
 | `models` | Model providers and IDs | [Models](https://docs.mindroom.chat/configuration/models/) |
+| `ai_policy` | Allow AI destinations by trust tag and purpose | [AI Policy](#ai-policy-ai_policy) |
 | `teams` | Multi-agent collaboration | [Teams](https://docs.mindroom.chat/configuration/teams/) |
 | `router` | Message routing | [Router](https://docs.mindroom.chat/configuration/router/) |
 | `judgments` | Named decision backends shared by routing, agent features, contact checks, and trigger triage | [Judgments & Decisions](https://docs.mindroom.chat/configuration/judgments/) |
@@ -1635,6 +1639,45 @@ Keep `models.default` configured, because room topic generation and automatic th
 | `mindroom_user` | Internal MindRoom user account | [Internal User](https://docs.mindroom.chat/matrix/#internal-user) |
 
 Tools that stay out of the model's context until the agent searches for them are configured as described in [Dynamic Tools](https://docs.mindroom.chat/tools/dynamic-tools/), and skills in [Skills](https://docs.mindroom.chat/skills/).
+
+## AI Policy (`ai_policy`)
+
+Use `ai_policy` to limit which configured AI destinations MindRoom can use for each purpose.
+**Tags are operator trust labels that attest to a configured destination, not a hostname firewall.**
+For example, to use local Ollama models for replies and semantic memory while blocking external AI-service tools, add the following to your configuration and make both models available in Ollama:
+
+```yaml
+models:
+  default:
+    provider: ollama
+    id: qwen3.8:27b
+    tags: [local]
+
+memory:
+  backend: file
+  search:
+    mode: semantic
+  embedder:
+    provider: ollama
+    config:
+      model: nomic-embed-text
+      host: http://localhost:11434
+    tags: [local]
+
+ai_policy:
+  default: [local]
+  purposes:
+    ai_tool: []
+```
+
+Omit `ai_policy` to leave it off and unrestricted.
+When present, `default` is required: `"any"` is unrestricted (use it with at least one `purposes` entry), `[]` denies all, and `[tag, ...]` allows destinations with at least one matching tag.
+**`purposes.<purpose>` replaces `default` rather than extending it.**
+For an emergency stop, set `default: []` and remove any purpose overrides.
+
+The purposes are `chat` (including history compaction), `routing`, `judgment`, `summary`, `memory`, `embedding`, `rerank`, `speech`, and `ai_tool`.
+Use `ai_policy.tool_tags` to assign tags by toolkit name for external AI-service tools, such as `tool_tags: {gemini: [approved-cloud]}`.
+Run [`mindroom config ai-policy --strict`](https://docs.mindroom.chat/cli/#config-ai-policy) to check the configured destinations offline before applying the policy.
 
 ## Splitting the Configuration Into Multiple Files
 
@@ -6233,16 +6276,21 @@ When voice is disabled, STT is unavailable, or transcription fails, the voice me
 The audio is registered as an attachment, so responders with audio-capable models receive it directly and tool-using responders can fetch it with the `attachments` tool.
 Attachment IDs follow the context-scoping rules in [File & Video Attachments](https://docs.mindroom.chat/attachments/).
 If the audio cannot be downloaded from Matrix, the fallback text is dispatched without an attachment.
+When voice is enabled but AI policy blocks `voice.stt`, MindRoom leaves the message unprocessed rather than falling back to raw audio.
+It posts a Matrix notice explaining that AI policy blocked transcription.
 
 Without a transcript, routing has little text to work with, so use explicit `@mentions` or reply in an existing thread in rooms with several responders.
 
 ## Streaming Composer Dictation
 
 Clients with a Matrix client session can dictate directly into the message composer using the same `voice.stt` backend.
-Dictation is enabled whenever `voice.dictation` is `true`, or when `voice.dictation` is unset and `voice.enabled` is `true`, provided `voice.stt` resolves an endpoint and credential.
+Dictation is configured when `voice.dictation` is `true`, or when `voice.dictation` is unset and `voice.enabled` is `true`.
 
-- `GET /api/dictation/v1/status` (optional `?room_id=...`): returns `{"enabled": true, "maxSegmentSeconds": 30, "maxSegmentBytes": 1000000}` for authorized users, or `404` when dictation or STT is unavailable.
+- `GET /api/dictation/v1/status` (optional `?room_id=...`): returns `{"enabled": true, "maxSegmentSeconds": 30, "maxSegmentBytes": 1000000}` for authorized users when STT is available.
+  If AI policy blocks `voice.stt`, it returns the same limits with `"enabled": false`.
+  It returns `404` when dictation is off, or when policy permits `voice.stt` but STT credentials are unavailable.
 - `POST /api/dictation/v1/transcribe` (optional `?room_id=...`): accepts `multipart/form-data` with `audio` (16 kHz mono 16-bit PCM WAV, up to 30 seconds and 1,000,000 bytes) and optional `prompt` and `language`, returning `{"text": "...", "seconds": ...}`.
+  If AI policy blocks `voice.stt`, it returns `403` without reading the request body.
 
 MindRoom itself keeps dictation audio strictly in memory and never writes audio or transcripts to disk or logs (if you run behind a reverse proxy such as nginx and require zero proxy-side buffering, disable request buffering, e.g. `proxy_request_buffering off;`).
 Provider token usage is recorded under `voice_dictation` in [usage](https://docs.mindroom.chat/usage/#token-usage).
@@ -20415,6 +20463,7 @@ See [Security Posture](https://docs.mindroom.chat/architecture/security-posture/
 | `setup_type` | `SetupType` | `NONE` | `NONE`, `API_KEY`, `OAUTH`, or `SPECIAL`; which setup flow the dashboard shows |
 | `config_fields` | list of `ConfigField` | `None` | Constructor parameters configurable through the dashboard (see [ConfigField](#configfield)) |
 | `agent_override_fields` | list of `ConfigField` | `None` | Constructor parameters an agent can set in its own `tools:` entry but `defaults.tools` cannot |
+| `ai_service_tool` | bool | `False` | Whether the tool calls an external AI service and must follow `ai_policy`; plugins setting this field need `"mindroom_plugin_api": "1.49"` |
 | `dependencies` | list of strings | `None` | Python packages the tool requires (see [Dependencies](#dependencies)) |
 | `docs_url` | string | `None` | Link to external documentation |
 | `icon` | string | `None` | Dashboard icon name, such as `"FaGoogle"` or `"Home"` |
@@ -29094,6 +29143,7 @@ Create, view, edit, and validate `config.yaml`.
 ╭─ Inspect ──────────────────────────────────────────────────────────────────────────────╮
 │ show              Display the current config file with syntax highlighting.            │
 │ validate          Validate config.yaml and check for common issues.                    │
+│ ai-policy         Audit configured AI destinations offline.                            │
 │ resolve           Print the fully merged config YAML with all !include tags resolved.  │
 │ path              Show the resolved config file path and search locations.             │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
@@ -29175,6 +29225,46 @@ Open `config.yaml` in your editor, chosen from `$EDITOR`, then `$VISUAL`, then `
 
 Check `config.yaml` against the schema, report errors readably, and warn about missing provider API keys.
 It also loads the configured plugins and fails on [automation](https://docs.mindroom.chat/scheduling/#automations) names no loaded plugin provides or that two register.
+
+### config ai-policy
+
+Audit configured AI destinations without contacting providers or reading credentials.
+Use `--strict` to exit with status 1 if an active primary destination is blocked, or `--blocked-only` to show only blocked primaries and excluded fallbacks.
+If `.env` sets your storage or control-state path, pass `--control-state-path` with the control-state directory so the audit can include persisted reactive trigger judgments.
+
+<!-- CODE:START -->
+<!-- from mindroom.cli.main import app -->
+<!-- from typer.testing import CliRunner -->
+<!-- runner = CliRunner() -->
+<!-- result = runner.invoke(app, ["config", "ai-policy", "--help"]) -->
+<!-- print("```") -->
+<!-- print(result.output) -->
+<!-- print("```") -->
+<!-- CODE:END -->
+<!-- OUTPUT:START -->
+<!-- ⚠️ This content is auto-generated by `markdown-code-runner`. -->
+```
+
+ Usage: root config ai-policy [OPTIONS]
+
+ Audit configured AI destinations offline.
+
+╭─ Options ──────────────────────────────────────────────────────────────────────────────╮
+│ --path                -p      PATH  Override auto-detection and use this config file   │
+│                                     path.                                              │
+│ --control-state-path          PATH  Control-state directory to read for reactive       │
+│                                     triggers, relative to the config.                  │
+│ --json                              Print the audit as JSON.                           │
+│ --strict                            Exit 1 if any active primary destination is        │
+│                                     blocked.                                           │
+│ --blocked-only                      Show blocked primaries and excluded fallbacks.     │
+│ --help                -h            Show this message and exit.                        │
+╰────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+```
+
+<!-- OUTPUT:END -->
 
 ### config path
 
@@ -30530,7 +30620,7 @@ Support is provided on a best-effort basis.
 
 # Privacy Policy
 
-Last updated: 2026-10-11
+Last updated: 2026-12-01
 
 This Privacy Policy explains how MindRoom and related MindRoom clients/services handle information.
 
@@ -30540,7 +30630,7 @@ This policy applies to:
 
 - MindRoom software running in local, self-hosted, or hosted installations
 - MindRoom services and documentation operated by MindRoom
-- MindRoom client applications (including the iOS app)
+- MindRoom client applications (including the iOS and Android apps)
 
 ## Who Can Access Your Information
 
@@ -30585,6 +30675,21 @@ MindRoom is built on Matrix.
 - Message content, media, and account data are primarily stored and processed by the Matrix homeserver you choose so chats can work.
 - If you use a third-party or self-hosted homeserver, that server's privacy policy also applies.
 - This is protocol-level message delivery/storage behavior, not hidden background monitoring.
+
+## Push Notifications
+
+Mobile clients use MindRoom's open-source push gateway at `https://push.mindroom.chat/_matrix/push/v1/notify` unless push is disabled or configured to use a self-hosted gateway.
+
+- **Data in transit**: The gateway is a stateless relay with no database; it forwards delivery payloads and device push tokens to Apple Push Notification service (APNs) or Google Firebase Cloud Messaging (FCM), which process notifications under Apple's and Google's respective privacy policies.
+  To render notifications with the default `full` format, the gateway can receive unencrypted event content and details such as room and event IDs, unread counts, and sender or room information; it does not receive plaintext for encrypted messages.
+  The `event_id_only` format, used when iOS registers push after discovering a homeserver's Cloudflare Access advert, omits message content, sender display names, and room names.
+- **Logging and retention**: Starting with the 2026-12-01 logging cutover, HTTP access and per-push delivery logging are disabled, and push payloads are not stored.
+  Unexpected service or upstream dispatch errors may still be logged at `ERROR` level, with best-effort scrubbing of recognized tokens, Matrix identifiers, and IP addresses.
+  Pre-cutover logs age out under existing log and backup retention schedules, but manually retained backups persist until removed.
+- **Aggregate metrics**: Error tracking and request tracing are disabled, and the gateway provides non-public health and usage metrics such as push totals, status codes, and process metrics without exposing device tokens or user identifiers.
+  The metrics include rolling 24-hour and 7-day estimates of distinct device registrations targeted, computed in memory with an ephemeral key discarded on restart.
+
+The [public gateway page](https://push.mindroom.chat/) and [`mindroom-sygnal` source](https://github.com/mindroom-ai/mindroom-sygnal) are available for independent review.
 
 ## Open Source Transparency
 
@@ -30664,6 +30769,7 @@ The MindRoom software's use and transfer of information received from Google API
 Retention depends on the system component:
 
 - data stored on Matrix homeservers is retained according to the homeserver operator's policies
+- starting with the 2026-12-01 cutover, the MindRoom push gateway (push.mindroom.chat) keeps no HTTP access logs, no per-push delivery logs, and no stored push payloads; scrubbed error logs and ephemeral in-memory aggregate metrics are used for operations, while pre-cutover logs follow existing archive and backup retention
 - local app data remains on your device until you remove it or delete the app
 - runtime sessions, credentials, workspaces, files, and persistent volumes are retained until the installation operator removes them or applies its own retention policy, except where component-specific cleanup applies
 - attachment metadata and eligible managed `incoming_media/` files older than 30 days are pruned opportunistically during new attachment registration

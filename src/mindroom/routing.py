@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 from mindroom.agent_descriptions import describe_agent
 from mindroom.agent_loop.helper import complete_prompt
+from mindroom.ai_policy import AIPolicyError
 from mindroom.config.judgment_resolution import router_judgment
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.entity_resolution import entity_identity_registry
@@ -83,7 +84,7 @@ async def suggest_responder(
             None,
         ).model_name
 
-        provider = provider_registry.build_model_provider(config, runtime_paths, router_model_name)
+        provider = provider_registry.build_model_provider(config, runtime_paths, router_model_name, purpose="routing")
         logger.info("using_router_model", model_name=router_model_name, model_id=provider.identity.id)
 
         result = await complete_prompt(
@@ -111,6 +112,8 @@ async def suggest_responder(
             return None
 
         logger.info("Routing decision", entity=suggestion.entity_name, reason=suggestion.reasoning)
+    except AIPolicyError:
+        return None
     except Exception as e:
         logger.exception("Routing failed", error=str(e))
         return None

@@ -111,8 +111,6 @@ class PendingEvent:
     claim: TurnClaim | None = None
     notice: QueuedHumanNoticeReservation | None = None
     selection: InteractiveSelectionDispatch | None = None
-    # A held-back message can keep its released notice after an edit addresses someone else.
-    for_this_agent: bool = True
 
     def close(self) -> None:
         """Release this event's claim and queued notice when it will not dispatch; idempotent."""
@@ -149,7 +147,7 @@ class PreparedTurn:
     notices: tuple[QueuedHumanNoticeReservation, ...]
     selection: InteractiveSelectionDispatch | None
     # The queued notices of follow-ups still waiting behind this batch when it flushed, which dispatch
-    # releases immediately when this batch starts dispatch so edits cannot re-arm them against this turn.
+    # disarms when this batch starts dispatch so they never signal this turn.
     # Only a batch of an active response's follow-ups has any.
     queued_follow_up_notices: tuple[QueuedHumanNoticeReservation, ...]
     # Whether this turn's queue still holds a run other than the given run identity's own messages for this

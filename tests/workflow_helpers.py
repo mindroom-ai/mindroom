@@ -778,6 +778,7 @@ class WorkflowStack:
         # What a turn of the owner sees: the context with the orchestrator that holds the engine. Each agent's bot is
         # in the rooms `bot_rooms` lists for it.
         orchestrator = SimpleNamespace(
+            config=self.context.config,
             workflow_engine=self.engine,
             agent_cli_registry=TurnToolRegistry(),
             running=True,

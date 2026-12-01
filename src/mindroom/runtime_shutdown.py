@@ -113,6 +113,8 @@ class RuntimeShutdownIntent:
     cancel_source: TaskCancelSource | None = None
     # A config reload, rather than another refresh, replaces the entity.
     config_reload: bool = False
+    # The replacement policy permits retiring calls to start a new Mem0 extraction before it publishes.
+    allow_mem0_extraction: bool = True
 
     @property
     def hands_off_unfinished_work(self) -> bool:

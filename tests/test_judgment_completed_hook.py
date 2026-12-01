@@ -14,6 +14,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.background_tasks import drain_tasks
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.judgment import LLMJudgmentConfig, OpenAIDecisionsJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
@@ -200,6 +201,33 @@ async def test_boolean_summary(
     assert attempt.tokens.input_tokens == 13
     assert attempt.run_id is attempt.parent_run_id is attempt.workflow_run_id is None
     assert "private" not in repr(asdict(summary))
+
+
+@pytest.mark.asyncio
+async def test_policy_blocked_probability_judgment_has_no_provider_attempt(
+    tmp_path: Path,
+    observations: tuple[HookBindings, asyncio.Queue[JudgmentCompletedContext]],
+) -> None:
+    """A policy denial still emits the hook, without implying a provider was called or charged."""
+    bindings, events = observations
+    config = Config(ai_policy=AIPolicyConfig(default=[]), judgments={"judge": _SETTINGS})
+    evaluate = create_judgment_evaluator(
+        config.judgments["judge"],
+        config,
+        test_runtime_paths(tmp_path),
+        owner="agent",
+        question_id=_QUESTION.id,
+        threshold=0.8,
+    )
+    assert evaluate is not None
+    request = build_judgment_request(_QUESTION, _MESSAGES, instructions="")
+    with _observe(tmp_path, bindings):
+        result = await evaluate(request)
+    summary = (await asyncio.wait_for(events.get(), 1)).summary
+    assert summary.failure == result.failure == "policy_blocked"
+    assert summary.state_bytes == result.state_bytes == request.state_bytes
+    assert summary.decision is None
+    assert summary.provider_calls == ()
 
 
 @pytest.mark.asyncio

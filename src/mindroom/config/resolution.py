@@ -168,6 +168,12 @@ def memory_backend(config: Config, name: str | None) -> MemoryBackend:
     return config.memory.backend
 
 
+def team_memory_backend(config: Config, members: Iterable[str]) -> MemoryBackend:
+    """Return the backend of a team of known agents: use Mem0 when members disagree."""
+    backends = {memory_backend(config, name) for name in members}
+    return backends.pop() if len(backends) == 1 else "mem0"
+
+
 def entity_timezone(config: Config, name: str | None) -> str:
     """Return an agent's own timezone; every other scope, and a name no agent has, uses the global one."""
     agent = config.agents.get(name) if name is not None else None

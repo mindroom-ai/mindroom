@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+from mindroom.ai_policy import AIPolicyError
 from mindroom.failure_text import failure_text
 from mindroom.llm.errors import (
     CONNECTION_ERROR,
@@ -329,6 +330,13 @@ def describe_reply_error(
     raw_error = failure_text(error)
     safe_error = _redact_user_error_text(raw_error, max_length=_MAX_ERROR_DETAIL_CHARS)
     safe_summary = _truncate_error_text(safe_error, _MAX_ERROR_SUMMARY_CHARS)
+    if isinstance(error, AIPolicyError):
+        return _ReplyErrorInfo(
+            kind="runtime_error",
+            title="Blocked by AI policy",
+            summary=safe_summary,
+            code="ai_policy_blocked",
+        )
     provider_error = error if isinstance(error, ProviderError) else None
     resolved_model = model_label.strip() if model_label and model_label.strip() else None
     model_text = resolved_model or "The model"
@@ -403,6 +411,8 @@ def log_reply_error(
     provider: str | None = None,
 ) -> _ReplyErrorInfo:
     """Log ``error`` as ``agent_error`` (``warning`` for safeguard refusals) and return its ``_ReplyErrorInfo``."""
+    if isinstance(error, AIPolicyError):
+        return describe_reply_error(error)  # The gate already logged the block.
     provider_error = error if isinstance(error, ProviderError) else None
     log = logger.warning if isinstance(error, ModelSafeguardRefusal) else logger.error
 

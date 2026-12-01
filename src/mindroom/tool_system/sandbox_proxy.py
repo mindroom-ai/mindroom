@@ -516,13 +516,15 @@ def _route_base_dir(base_dir: str | None, *, shared_storage_root: Path, keyed: b
 def runner_config_snapshot(runtime_paths: RuntimePaths, runtime_config: Config | None) -> dict[str, object] | None:
     """Return the live config fields runners resolve, for one runner or worker request.
 
-    The static runner and Kubernetes workers mount no config and resolve agents only from this
-    snapshot.  Docker workers read a per-worker projection of the same fields whose config-relative
-    paths are rewritten for the container, so they get no request snapshot.
+    Static and Kubernetes runners resolve agents from this snapshot. Docker workers read their
+    projected startup file with paths rewritten for the container and only need the per-call AI policy.
     """
-    if runtime_config is None or worker_backend_kind(runtime_paths) is WorkerBackendKind.DOCKER:
+    if runtime_config is None:
         return None
-    return worker_config_snapshot(runtime_config)
+    if worker_backend_kind(runtime_paths) is WorkerBackendKind.DOCKER:
+        policy = runtime_config.ai_policy
+        return {"ai_policy": policy.model_dump(mode="json", exclude_unset=True)} if policy is not None else None
+    return worker_config_snapshot(runtime_config, include_ai_policy=True)
 
 
 def lease_worker_manager(runtime_paths: RuntimePaths, proxy_config: SandboxProxyConfig) -> PrimaryWorkerManagerLease:

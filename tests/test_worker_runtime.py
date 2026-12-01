@@ -8,10 +8,12 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from mindroom import yaml_io
 from mindroom.config.main import Config
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.tool_system.catalog import serialize_tool_validation_snapshot
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.sandbox_proxy import runner_config_snapshot
 from mindroom.workers import runtime as workers_runtime_module
 from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.models import ConfiguredWorkerBackend
@@ -44,6 +46,42 @@ def _runtime_paths(tmp_path: Path) -> RuntimePaths:
         storage_path=tmp_path / "storage",
         process_env={},
     )
+
+
+def test_dedicated_launch_config_is_independent_of_ai_policy() -> None:
+    """A policy edit must not change the Docker launch identity or its startup config."""
+    config = Config.model_validate({"ai_policy": {"default": "any", "purposes": {"summary": ["local"]}}})
+    edited = config.model_copy(deep=True)
+    assert edited.ai_policy is not None
+    edited.ai_policy.purposes["summary"] = []
+
+    before = workers_runtime_module.build_worker_launch_config(config, tool_validation_snapshot={})
+    after = workers_runtime_module.build_worker_launch_config(edited, tool_validation_snapshot={})
+
+    assert before.digest == after.digest
+    assert before.config_data == after.config_data
+    assert "ai_policy" not in before.config_data
+
+
+@pytest.mark.parametrize("backend", ["static_runner", "kubernetes", "docker"])
+def test_runner_config_snapshot_includes_only_enabled_ai_policy(tmp_path: Path, backend: str) -> None:
+    """Null policy is never sent; Docker gets only policy, not untranslated primary paths."""
+    paths = replace(_runtime_paths(tmp_path), process_env={"MINDROOM_WORKER_BACKEND": backend})
+    authored = "agents:\n  code:\n    display_name: Code\n"
+    off = Config.model_validate(yaml_io.safe_load(authored + "ai_policy: null\n"))
+    on = Config.model_validate(yaml_io.safe_load(authored + "ai_policy:\n  default: []\n"))
+    before = runner_config_snapshot(paths, off)
+    after = runner_config_snapshot(paths, on)
+
+    assert after is not None
+    assert after["ai_policy"] == {"default": []}
+    if backend == "docker":
+        assert before is None
+        assert set(after) == {"ai_policy"}
+    else:
+        assert before is not None
+        assert "ai_policy" not in before
+        assert after == {**before, "ai_policy": {"default": []}}
 
 
 def test_duplicate_worker_manager_build_is_immediately_disposable() -> None:

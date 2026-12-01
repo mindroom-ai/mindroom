@@ -8,6 +8,7 @@ from functools import partial
 from html import unescape
 from typing import TYPE_CHECKING
 
+from mindroom.ai_policy import AIPolicyError
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_reads import refetched_thread_history, with_delivered_response
@@ -201,14 +202,17 @@ async def _provisional_title(
             return None
         room_model, room_instructions = await room_settings()
         model_name = room_model or model_name
-        generated = await generate_summary(
-            [prompt_message],
-            config,
-            runtime_paths,
-            model_name=model_name,
-            tag_vocabulary=None,
-            room_instructions=room_instructions,
-        )
+        try:
+            generated = await generate_summary(
+                [prompt_message],
+                config,
+                runtime_paths,
+                model_name=model_name,
+                tag_vocabulary=None,
+                room_instructions=room_instructions,
+            )
+        except AIPolicyError:
+            return None  # The model gate already reported the denial.
         if generated is None:
             return None
         title = generated.summary
@@ -785,27 +789,20 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
                 current_title=current_title,
                 allow_fallback=state.summary is None,
             )
-        except Exception:
-            logger.exception("Thread summary generation failed", room_id=room_id, thread_id=thread_id)
+        except Exception as exc:
+            if not isinstance(exc, AIPolicyError):
+                logger.exception("Thread summary generation failed", room_id=room_id, thread_id=thread_id)
             _record_generation_failure(room_id, thread_id, state)
             return
 
-        if generated is None:
-            logger.warning("Thread summary generation returned None", room_id=room_id, thread_id=thread_id)
+        if generated is None or not (
+            normalized_summary := _title_to_deliver(generated, current_title, thread_history, thread_id)
+        ):
+            logger.warning("Thread summary generation returned no usable title", room_id=room_id, thread_id=thread_id)
             _record_generation_failure(room_id, thread_id, state)
             return
 
-        # Both Pass 1 (advancing count from 0) and Pass 2 (recording initial_enrichment_complete) always post.
-        normalized_summary = _title_to_deliver(generated, current_title, thread_history, thread_id)
-        if not normalized_summary:
-            logger.warning(
-                "Thread summary generation returned no plain-text content",
-                room_id=room_id,
-                thread_id=thread_id,
-            )
-            _record_generation_failure(room_id, thread_id, state)
-            return
-
+        # Both passes post, even when keeping the title, to record the new count or finalize initial enrichment.
         finalized = await _deliver_generated_summary(
             client,
             room_id,

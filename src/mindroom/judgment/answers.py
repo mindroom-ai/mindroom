@@ -13,6 +13,7 @@ type JudgmentFailure = Literal[
     "invalid_response",
     "model_drift",
     "network_disabled",
+    "policy_blocked",
     "rate_limited",
     "response_too_large",
     "timeout",

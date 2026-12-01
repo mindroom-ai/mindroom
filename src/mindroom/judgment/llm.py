@@ -125,7 +125,7 @@ async def _judge_with_llm[T](
     async def evaluate(prepared: JudgmentRequest) -> JudgmentResponse[T]:
         assert prepared.body is not None
         provider = await run_judgment_thread(
-            lambda: provider_registry.build_model_provider(config, runtime_paths, settings.model),
+            lambda: provider_registry.build_model_provider(config, runtime_paths, settings.model, purpose="judgment"),
         )
         body = prepared.body.decode()
         instruction, parse = prepare(body)

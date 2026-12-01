@@ -287,7 +287,7 @@ async def _trusted_embedding_size(runtime_paths: RuntimePaths, config: Config) -
     if (configured := _configured_embedding_size(config, runtime_paths)) is not None:
         return configured
     try:
-        memory = await create_memory_instance(team_root, config, runtime_paths)
+        memory = await create_memory_instance(team_root, config, runtime_paths, needs_llm=False)
         embedding = await asyncio.to_thread(cast("Any", memory).embedding_model.embed, "team memory", "search")
     except Exception as error:
         logger.warning(

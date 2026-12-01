@@ -432,16 +432,14 @@ class TurnIngress:
             event_source=event.source,
         )
         envelope = self.deps.resolver.build_envelope(event=event, facts=pending_event.facts, target=target)
-        for_this_agent = not self.deps.turn_policy.not_for_this_agent(room, event.source, target, envelope)
-        pending_event.for_this_agent = for_this_agent
-        if not for_this_agent:
-            # A notice a split-off turn already released stays, so no later edit asks the next requester's turn to wrap up.
+        if self.deps.turn_policy.not_for_this_agent(room, event.source, target, envelope):
             if (notice := pending_event.notice) is not None:
                 if notice.active:
                     notice.release()
                     pending_event.notice = None
                 else:
-                    notice.clear_active_requester()
+                    # Keep the held handle so a later edit cannot re-arm it.
+                    notice.hide_for_other_agent()
             return
         mentions_nobody = event.for_another_participant is None
         # A replay its sender edits again carries something new.

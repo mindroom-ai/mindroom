@@ -343,7 +343,7 @@ async def test_runtime_room_override_selects_router_model(tmp_path: Path) -> Non
     )
     selected_models: list[str] = []
 
-    def load_model(_config: Config, _runtime_paths: object, model_name: str) -> ScriptedModel:
+    def load_model(_config: Config, _runtime_paths: object, model_name: str, **_kwargs: object) -> ScriptedModel:
         selected_models.append(model_name)
         return ScriptedModel([answer(json.dumps({"entity_name": "assistant", "reasoning": "Only candidate"}))])
 

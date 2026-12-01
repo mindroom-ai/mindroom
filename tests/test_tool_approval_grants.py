@@ -451,13 +451,11 @@ async def test_subsequent_granted_call_publishes_exact_terminal_receipt(
 async def test_automatic_receipt_reply_is_consumed_before_maintenance(
     journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     lost_acknowledgement: bool,
 ) -> None:
     """Receipt replies cannot become chat turns while background cleanup is queued."""
     journal = journal_database()
     manager = _manager(journal, tmp_path)
-    monkeypatch.setattr(manager, "_ensure_deadline_sweep", lambda: None)
     owner = journal.principal("router@shared")
     try:
         first = await _card(journal, manager, "first")
@@ -512,13 +510,11 @@ async def test_automatic_receipt_reply_is_consumed_before_maintenance(
 async def test_republished_receipt_aliases_remain_terminal(
     journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     retire_before_reply: bool,
 ) -> None:
     """Both physical copies remain approval actions after a changed-device resend."""
     journal = journal_database()
     manager = _manager(journal, tmp_path)
-    monkeypatch.setattr(manager, "_ensure_deadline_sweep", lambda: None)
     manager.transport.sender_device_id = AsyncMock(return_value="original-device")
     owner = journal.principal("router@shared")
     try:
@@ -2689,14 +2685,12 @@ async def test_timed_action_delivers_its_scope_without_startup_recovery(
     """Command delivery does not scan or settle unrelated approval debt."""
     journal = journal_database()
     manager = _manager(journal, tmp_path)
+    recover = AsyncMock()
+    monkeypatch.setattr(manager, "recover_cards_on_startup", recover)
     try:
         first = await _card(journal, manager, "selected")
         await _card(journal, manager, "matching")
         await _card(journal, manager, "unrelated", thread="$other-thread")
-        await manager.shutdown()
-        monkeypatch.setattr(manager, "_ensure_deadline_sweep", lambda: None)
-        recover = AsyncMock()
-        monkeypatch.setattr(manager, "recover_cards_on_startup", recover)
         sent: list[MatrixDelivery] = []
 
         async def send(delivery: MatrixDelivery) -> str:
@@ -2722,6 +2716,7 @@ async def test_timed_action_delivers_its_scope_without_startup_recovery(
             authorize_responder=lambda _name: True,
             before_consume=None,
         )
+        await asyncio.sleep(0)
         recover.assert_not_awaited()
         assert len(sent) == 1
         assert sent[0].payload["auto_approval"]["revoked_at"] is not None

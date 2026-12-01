@@ -1,4 +1,4 @@
-"""What the Chat Completions and Responses adapters share: SDK client reuse and request overrides."""
+"""Shared SDK clients, request overrides, and tokenizer routing for the OpenAI adapters."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
+from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
 from mindroom.providers.wire_options import merge_headers, non_secret_routing_headers
 
 if TYPE_CHECKING:
@@ -20,6 +21,7 @@ __all__ = [
     "SDKClients",
     "dynamic_routing_headers",
     "request_settings",
+    "uses_openai_local_tokenizer",
     "with_large_fields_untyped",
 ]
 
@@ -82,3 +84,16 @@ def request_settings[S: (ChatSettings, ResponsesSettings)](
     if capabilities.provider_default_sampling or overrides.temperature is None:
         return settings
     return replace(settings, temperature=overrides.temperature)
+
+
+def uses_openai_local_tokenizer(
+    route: str,
+    model_id: str,
+    endpoint: str | None | Callable[[], str],
+    *,
+    chat: bool,
+) -> bool:
+    """Check whether the route serves OpenAI tokenization, resolving its endpoint only if needed."""
+    if route in {"azure", "codex"} or (chat and route == "openrouter" and model_id.startswith("openai/")):
+        return True
+    return (endpoint() if callable(endpoint) else endpoint) == OPENAI_BASE_URL_DEFAULT

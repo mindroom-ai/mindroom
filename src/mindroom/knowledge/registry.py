@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.agent_policy import PRIVATE_KNOWLEDGE_BASE_ID_PREFIX
+from mindroom.ai_policy import AIPolicyError
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.embeddings.factory import create_configured_embedder, embedder_client_signature
 from mindroom.knowledge.availability import KnowledgeAvailability
@@ -291,6 +292,7 @@ def _build_published_index_reader(
         path=published_index_storage_path(key),
         embedder=create_configured_embedder(config, runtime_paths),
         settings=key.indexing_settings,
+        memory_config=config.memory,
         max_matrix_bytes=(
             _WORKER_WRITTEN_BASE_MATRIX_BYTES
             if _workers_write_sources(Path(key.knowledge_path), shared_storage_root(runtime_paths.storage_root))
@@ -368,8 +370,9 @@ def get_published_index(
         if collection_exists:
             try:
                 reader = _cached_reader(key, config=config, runtime_paths=runtime_paths)
-            except Exception:
-                logger.warning("Published knowledge index handle could not be opened", base_id=base_id, exc_info=True)
+            except Exception as exc:
+                if not isinstance(exc, AIPolicyError):
+                    logger.warning("Could not open published knowledge index", base_id=base_id, exc_info=True)
                 availability = KnowledgeAvailability.REFRESH_FAILED
         elif availability is KnowledgeAvailability.READY:
             availability = KnowledgeAvailability.REFRESH_FAILED
@@ -387,7 +390,11 @@ def get_published_index(
 def _cached_reader(key: PublishedIndexKey, *, config: Config, runtime_paths: RuntimePaths) -> PublishedIndexReader:
     signature = embedder_client_signature(config, runtime_paths)
     handle = _published_indexes.get(key)
-    if handle is None or handle.embedder_client_signature != signature:
+    if (
+        handle is None
+        or handle.embedder_client_signature != signature
+        or handle.reader.memory_config.embedder != config.memory.embedder
+    ):
         handle = _PublishedIndexHandle(
             reader=_build_published_index_reader(key, config=config, runtime_paths=runtime_paths),
             embedder_client_signature=signature,

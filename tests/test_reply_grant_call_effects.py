@@ -223,7 +223,7 @@ async def test_a_bots_stop_drains_the_call_work_a_live_grant_change_gave_it(tmp_
 
     await agent.stop()
 
-    managers["code"].shutdown.assert_awaited_once_with()
+    managers["code"].shutdown.assert_awaited_once_with(allow_mem0_extraction=True)
     assert held.cancelled.is_set()
     assert await wait_for_background_tasks(timeout=0, owner=agent._runtime_view)
 
@@ -329,7 +329,7 @@ async def test_stop_drops_pending_call_reconciliation(tmp_path: Path) -> None:
     bot.mark_sync_loop_started()
 
     await bot.stop()
-    stopped_manager.shutdown.assert_awaited_once_with()
+    stopped_manager.shutdown.assert_awaited_once_with(allow_mem0_extraction=True)
     restarted_manager = await start_call_manager(bot)
     assert bot._runtime_view.resume()
     with patch.object(bot, "_run_sync_response_side_effects", new=AsyncMock()):

@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validat
 from mindroom.config.access import validate_concrete_matrix_user_ids
 from mindroom.config.agent import AgentConfig
 from mindroom.config.schema_hints import dashboard_hint
-from mindroom.config.validation import validate_matrix_localpart
+from mindroom.config.validation import validate_assigned_call_profiles, validate_matrix_localpart
 from mindroom.constants import AGENT_NAME_PATTERN, config_relative_path, tracking_dir
 from mindroom.workspaces import MIND_TEMPLATE_CONTEXT_FILES, MIND_WORKSPACE_TEMPLATE, validate_workspace_template_dir
 
@@ -243,7 +243,7 @@ class _PersonalAgentExpansion:
     data: object
     instances: dict[str, PersonalAgentInstance]
     probe_data: object | None
-    # Call profile by template key for templates named in calls.agents; data lists their generated agents instead.
+    # Authored template assignments (and possible instance assignments in offline audits).
     call_templates: dict[str, str]
     # The calls.agents entries expansion added for generated agents, which saving drops again.
     call_agents: dict[str, str]
@@ -377,20 +377,20 @@ def _probe_agents(
     return agents
 
 
-def _call_templates(config: Mapping[str, Any], templates: Mapping[str, dict[str, Any]]) -> dict[str, str]:
-    """Return the call profile of each template that calls.agents names."""
+def _call_templates(config: Mapping[str, Any], templates: Mapping[str, object], *, offline: bool) -> dict[str, str]:
+    """Return the authored call assignments set aside during expansion."""
     calls = config.get("calls")
     if not isinstance(calls, dict) or not isinstance(calls.get("agents"), dict):
         return {}
-    # A key without a string profile stays in calls.agents, where CallsConfig reports it like any other.
+    concrete = config.get("agents", {})
     assigned = {
-        key: profile for key, profile in calls["agents"].items() if key in templates and isinstance(profile, str)
+        key: profile
+        for key, profile in calls["agents"].items()
+        if isinstance(key, str) and isinstance(profile, str) and (key in templates or (offline and key not in concrete))
     }
-    # Expansion removes the template keys, so CallsConfig would see a template's profile only once a user is onboarded.
+    # Expansion removes these keys, so check their profiles before CallsConfig sees the remaining assignments.
     profiles = calls.get("profiles")
-    if unknown := sorted({p for p in assigned.values() if not isinstance(profiles, dict) or p not in profiles}):
-        msg = f"calls.agents references unknown profile(s): {', '.join(unknown)}"
-        raise ValueError(msg)
+    validate_assigned_call_profiles(assigned.values(), profiles if isinstance(profiles, dict) else ())
     return assigned
 
 
@@ -413,8 +413,8 @@ def _with_call_agents(
     return {**config, "calls": {**calls, "agents": call_agents | added}}, added
 
 
-def expand_personal_agents(data: object, roster: Sequence[PersonalAgentRosterEntry]) -> _PersonalAgentExpansion:
-    """Add one generated agent per roster entry to raw config data without mutating the input."""
+def expand_personal_agents(data: object, roster: Sequence[PersonalAgentRosterEntry] | None) -> _PersonalAgentExpansion:
+    """Expand roster entries, or retain possible call assignments when an offline audit has no roster."""
     unexpanded = _PersonalAgentExpansion(data, {}, None, {}, {})
     if not isinstance(data, dict):
         return unexpanded
@@ -434,7 +434,7 @@ def expand_personal_agents(data: object, roster: Sequence[PersonalAgentRosterEnt
     agents: dict[str, Any] = dict(authored_agents)
     instances: dict[str, PersonalAgentInstance] = {}
     owners: dict[str, set[str]] = {}
-    for entry in roster:
+    for entry in roster or ():
         template = templates.get(entry.template)
         if template is None:
             continue
@@ -454,7 +454,7 @@ def expand_personal_agents(data: object, roster: Sequence[PersonalAgentRosterEnt
     probes = _probe_agents(templates, owners)
     expanded: dict[str, Any] = {**config, "agents": agents} if instances else config
     probe_data: dict[str, Any] | None = {**config, "agents": {**agents, **probes}} if probes else None
-    call_templates = _call_templates(config, templates)
+    call_templates = _call_templates(config, templates, offline=roster is None and bool(templates))
     call_agents: dict[str, str] = {}
     if call_templates:
         expanded, call_agents = _with_call_agents(expanded, call_templates, instances)

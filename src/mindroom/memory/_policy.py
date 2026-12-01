@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from mindroom.config.resolution import memory_backend
+from mindroom.config.resolution import memory_backend, team_memory_backend
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -75,8 +75,7 @@ def caller_memory_backend(config: Config, caller: str | Sequence[str]) -> Memory
     if isinstance(caller, str):
         return memory_backend(config, caller)
     config.assert_team_agents_supported(list(caller))
-    backends = {memory_backend(config, agent_name) for agent_name in caller}
-    return backends.pop() if len(backends) == 1 else "mem0"
+    return team_memory_backend(config, caller)
 
 
 def team_user_ids(agent_name: str, config: Config) -> list[str]:

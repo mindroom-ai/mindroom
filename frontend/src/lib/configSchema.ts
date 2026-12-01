@@ -143,6 +143,9 @@ export function objectProperties(
 }
 
 function plainVariantLabel(variant: JsonSchema, root: JsonSchema): string {
+  if (typeof variant.const === "string") {
+    return variant.const === "any" ? "Any (unrestricted)" : variant.const;
+  }
   const node = classifySchemaNode(variant, root);
   switch (node.kind) {
     case "boolean":
@@ -332,25 +335,30 @@ export function initialValue(
           ),
         ]),
       );
-    case "union":
-      return initialValue(
-        classifySchemaNode(node.variants[0].schema, root),
-        root,
-        references,
-      );
+    case "union": {
+      const first = node.variants[0].schema;
+      // A new allowlist denies all until the operator chooses what to allow.
+      const start =
+        first.const === "any"
+          ? (node.variants.find(({ schema }) => schema.type === "array")
+              ?.schema ?? first)
+          : first;
+      return initialValue(classifySchemaNode(start, root), root, references);
+    }
   }
 }
 
-function valueMatchesKind(kind: SchemaNodeKind, value: unknown): boolean {
-  switch (kind) {
+function valueMatchesNode(node: SchemaNode, value: unknown): boolean {
+  switch (node.kind) {
     case "boolean":
       return typeof value === "boolean";
     case "number":
       return typeof value === "number";
     case "string":
     case "enum":
-    case "const":
       return typeof value === "string";
+    case "const":
+      return Object.is(value, node.schema.const);
     case "list":
       return Array.isArray(value);
     case "map":
@@ -385,7 +393,7 @@ export function matchUnionVariant(
     );
   }
   return node.variants.findIndex((variant) =>
-    valueMatchesKind(classifySchemaNode(variant.schema, root).kind, value),
+    valueMatchesNode(classifySchemaNode(variant.schema, root), value),
   );
 }
 

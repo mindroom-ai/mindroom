@@ -10,6 +10,32 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
 
+_BUILTIN_AI_SERVICE_TOOLS: frozenset[str] = frozenset(
+    {
+        "openai",
+        "gemini",
+        "groq",
+        "cartesia",
+        "eleven_labs",
+        "fal",
+        "replicate",
+        "modelslabs",
+        "lumalabs",
+        "claude_agent",
+        "mem0",
+        "zep",
+        "matrix_voice_message",
+        "agentql",
+        "scrapegraph",
+        "tavily",
+        "linkup",
+        "exa",
+        "jina",
+        "firecrawl",
+    },
+)
+
+
 @runtime_checkable
 class SupportsPrimaryCallPlacement(Protocol):
     """Toolkit-owned placement for calls that need the live primary runtime."""
@@ -189,6 +215,7 @@ class ToolMetadata:
     consumes_workspace_paths: bool = False
     # Runs arbitrary programs (shell, interpreters, containers); independent of the file_access class.
     executes_code: bool = False
+    ai_service_tool: bool = False
     requires_room_context: bool = False
     requires_conversation: bool = False
     requires_native_run: bool = False
@@ -224,6 +251,11 @@ class ToolMetadata:
     def mcp_available(self) -> bool:
         """Whether the MCP gateway can use the tool without a room, conversation, or native run."""
         return not (self.requires_room_context or self.requires_conversation or self.requires_native_run)
+
+
+def is_ai_service_tool(tool_name: str, metadata: ToolMetadata | None) -> bool:
+    """Return whether this registered toolkit uses an external AI service."""
+    return tool_name in _BUILTIN_AI_SERVICE_TOOLS or bool(metadata and metadata.ai_service_tool)
 
 
 def unconfined_by_file_access(metadata: ToolMetadata, file_access: str) -> bool:

@@ -18,6 +18,8 @@ import {
 } from "@/components/ui/select";
 import { useConfigStore } from "@/store/configStore";
 import { SchemaSection } from "@/components/SchemaForm";
+import { setPathValue } from "@/lib/configSchema";
+import { withoutStaleDestinationTags } from "@/lib/destinationTags";
 
 const EMBEDDER_PROVIDERS = [
   { value: "openai", label: "OpenAI" },
@@ -195,12 +197,13 @@ export function MemoryConfig() {
     isLoading,
   } = useConfigStore();
   const memory = normalizeMemorySettings(config?.memory);
+  const authoredEmbedder = config?.memory?.embedder;
 
   const handleProviderChange = (provider: string) => {
     updateMemoryConfig({
       ...memory,
       embedder: {
-        ...memory.embedder,
+        // Policy tags were assigned to the old destination, not the new provider.
         provider,
         // An empty host lets the runtime pick the server, such as OLLAMA_HOST for Ollama.
         config: { model: DEFAULT_MODELS[provider] || "", host: "" },
@@ -211,32 +214,26 @@ export function MemoryConfig() {
   const updateEmbedderConfig = (
     updates: Partial<MemorySettings["embedder"]["config"]>,
   ) => {
+    const embedder = memory.embedder;
     updateMemoryConfig({
       ...memory,
-      embedder: {
-        ...memory.embedder,
-        config: {
-          ...memory.embedder.config,
-          ...updates,
-        },
-      },
+      embedder: withoutStaleDestinationTags(embedder, {
+        ...embedder,
+        config: { ...embedder.config, ...updates },
+      }),
     });
   };
 
   const handleCredentialsServiceChange = (credentialsService: string) => {
-    const embedderConfig = { ...memory.embedder.config };
-    const normalizedService = credentialsService.trim();
-    if (normalizedService) {
-      embedderConfig.credentials_service = normalizedService;
-    } else {
-      delete embedderConfig.credentials_service;
-    }
+    const embedder = memory.embedder;
+    const edited = setPathValue(
+      embedder,
+      ["config", "credentials_service"],
+      credentialsService.trim() || undefined,
+    );
     updateMemoryConfig({
       ...memory,
-      embedder: {
-        ...memory.embedder,
-        config: embedderConfig,
-      },
+      embedder: withoutStaleDestinationTags(embedder, edited),
     });
   };
 
@@ -442,13 +439,26 @@ export function MemoryConfig() {
           <SchemaSection
             title="More embedder settings"
             definition="EmbedderConfig"
-            value={config?.memory?.embedder?.config}
+            value={authoredEmbedder?.config}
             path={["memory", "embedder", "config"]}
             exclude={EMBEDDER_EDITOR_FIELDS}
-            // Edit the authored config directly so untouched defaults stay unwritten.
-            onFieldChange={(key, next) =>
-              updateConfigValue(["memory", "embedder", "config", key], next)
-            }
+            onFieldChange={(key, next) => {
+              // Compare authored values without writing defaults.
+              const edited = setPathValue(
+                authoredEmbedder,
+                ["config", key],
+                next,
+              );
+              const updated = withoutStaleDestinationTags(
+                authoredEmbedder,
+                edited,
+              );
+              if (updated !== edited) {
+                updateConfigValue(["memory", "embedder"], updated);
+              } else {
+                updateConfigValue(["memory", "embedder", "config", key], next);
+              }
+            }}
           />
 
           {memory.backend === "file" && (

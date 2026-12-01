@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, TypedDict
 from uuid import uuid4
 
 from mindroom.agent_loop.helper import complete_prompt
+from mindroom.ai_policy import AIPolicyError
 from mindroom.background_tasks import SupervisedLoop
 from mindroom.config.resolution import entity_model_name, memory_backend
 from mindroom.constants import tracking_dir
@@ -332,7 +333,7 @@ async def _extract_memory_summary(
 
     model_name = extractor.model or entity_model_name(config, agent_name)
     response = await complete_prompt(
-        provider_registry.build_model_provider(config, runtime_paths, model_name),
+        provider_registry.build_model_provider(config, runtime_paths, model_name, purpose="memory"),
         prompt,
         instructions=["Extract durable memory statements for long-term memory storage."],
         run_id=uuid4().hex,
@@ -399,18 +400,26 @@ class _MemoryAutoFlushWorker:
         start = self._passes % len(scopes) if scopes else 0
         self._passes += 1
         for scope in [*scopes[start:], *scopes[:start]]:
-            if budget <= 0:
+            if budget <= 0 or self._superseded(config):
                 break
             # One agent or private instance whose conversations cannot be listed must not stop the others.
             try:
                 limit = min(budget, settings.batch.max_sessions_per_agent_per_cycle)
                 due, changed = await asyncio.to_thread(self._due, config, scope, state, now, limit)
+                if self._superseded(config):
+                    return
                 if changed:
                     await self._persist(state)
                 for conversation in due:
+                    # Reload publishes a new Config. Leave the rest of the pass for that generation.
+                    if self._superseded(config):
+                        return
                     budget -= await self._flush(config, scope, state, conversation)
             except Exception:
                 logger.exception("Memory auto-flush failed for an agent", agent=scope.agent_name)
+
+    def _superseded(self, config: Config) -> bool:
+        return self.config_provider() is not config
 
     def _due(
         self,
@@ -456,7 +465,7 @@ class _MemoryAutoFlushWorker:
             _record_unreadable(entry, settings, unreadable.updated_at, self.clock())
         return scan.due, bool(scan.empty or scan.unreadable)
 
-    async def _flush(
+    async def _flush(  # noqa: C901
         self,
         config: Config,
         scope: _FlushScope,
@@ -484,8 +493,8 @@ class _MemoryAutoFlushWorker:
             )
             await self._persist(state)
             return 0
-        if kept is None:
-            # Its agent cannot say yet what was redacted, so the conversation waits for a later pass.
+        if kept is None or self._superseded(config):
+            # Wait for a later pass if the agent cannot check redactions yet or the settings changed.
             return 0
         entry, start = _progress(conversations, session_id, conversation.turns, state["agents"][scope.agent_name])
         pending = fresh = [turn for turn in kept if turn.seq > start]
@@ -499,6 +508,8 @@ class _MemoryAutoFlushWorker:
                     limit=sys.maxsize,
                     execution_identity=scope.execution_identity,
                 )
+                if self._superseded(config):
+                    return 0
                 # A note written by an attempt whose progress was not saved already covers its turns.
                 fresh = _unflushed_turns(pending, conversation.turns, session_id, memories)
                 batch, lines = _next_batch(fresh, settings)
@@ -512,6 +523,8 @@ class _MemoryAutoFlushWorker:
                 session_id=session_id,
             )
             batch = _next_batch(fresh, settings)[0]
+        except AIPolicyError:
+            return 0
         except Exception as exc:
             if isinstance(exc, TimeoutError):
                 logger.warning(
@@ -545,8 +558,8 @@ class _MemoryAutoFlushWorker:
         memories: list[MemoryResult],
     ) -> None:
         """Extract durable memories from the lines and append them to today's daily note, tagged with the last turn."""
-        summary = await asyncio.wait_for(
-            _extract_memory_summary(
+        async with asyncio.timeout(config.memory.auto_flush.extractor.max_extraction_seconds):
+            summary = await _extract_memory_summary(
                 config=config,
                 runtime_paths=self.runtime_paths,
                 agent_name=scope.agent_name,
@@ -554,9 +567,7 @@ class _MemoryAutoFlushWorker:
                 lines=lines,
                 existing_context=_existing_memory_context(memories, config),
                 execution_identity=scope.execution_identity,
-            ),
-            timeout=config.memory.auto_flush.extractor.max_extraction_seconds,
-        )
+            )
         if summary is not None:
             append_agent_daily_memory(
                 f"{_flush_tag(session_id, last_turn.seq)} {summary}",

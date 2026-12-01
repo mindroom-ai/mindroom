@@ -5,7 +5,6 @@
 import time
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Literal
 from uuid import uuid4
 
@@ -427,9 +426,8 @@ async def test_the_bash_facade_hands_its_own_provider_call_to_the_owner() -> Non
 @pytest.mark.usefixtures("agent_cli_api")
 async def test_live_preparation_keeps_hidden_catalog_and_budget_pure(tmp_path: Path) -> None:
 
-    context = _runtime_context(tmp_path)
+    context = _runtime_context(tmp_path, cli_registry=TurnToolRegistry())
     context.config.agents["helper"] = AgentConfig(display_name="Helper", tools=["shell"], memory_backend="file")
-    context = replace(context, orchestrator=SimpleNamespace(agent_cli_registry=TurnToolRegistry()))
     build = agents.create_agent(
         "helper",
         context.config,
@@ -484,14 +482,13 @@ async def test_saved_minimal_mode_checks_shell_before_initial_or_rebuilt_request
     shell_settings: dict[str, list[str]],
 ) -> None:
     """A saved choice cannot publish a Bash facade after losing shell operations."""
-    runtime = _runtime_context(tmp_path)
+    registry = TurnToolRegistry()
+    runtime = _runtime_context(tmp_path, cli_registry=registry)
     runtime.config.agents["helper"] = AgentConfig(
         display_name="Helper",
         tools=["shell"],
         memory_backend="file",
     )
-    registry = TurnToolRegistry()
-    runtime = replace(runtime, orchestrator=SimpleNamespace(agent_cli_registry=registry))
     identity = runtime.execution_identity
     root = resolve_agent_storage("helper", runtime.config, runtime.runtime_paths, identity).state_root
     set_agent_mode(runtime.runtime_paths, root, "helper", runtime.session_id, "minimal")
@@ -574,9 +571,8 @@ async def test_unreachable_cli_offers_standard_mode_without_downgrading(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A deployment without the API server leaves the saved mode intact and shows the recovery command."""
-    runtime = _runtime_context(tmp_path)
+    runtime = _runtime_context(tmp_path, cli_registry=TurnToolRegistry())
     runtime.config.agents["helper"] = AgentConfig(display_name="Helper", tools=["shell"], memory_backend="file")
-    runtime = replace(runtime, orchestrator=SimpleNamespace(agent_cli_registry=TurnToolRegistry()))
     identity = runtime.execution_identity
     root = resolve_agent_storage("helper", runtime.config, runtime.runtime_paths, identity).state_root
     set_agent_mode(runtime.runtime_paths, root, "helper", runtime.session_id, "minimal")
@@ -717,16 +713,14 @@ async def test_real_response_requests_only_bash_after_deferred_call_and_history(
     switch_model: bool,
 ) -> None:
     """The supported response entrypoints send requests that offer one tool and replay the Bash history."""
-    runtime = _runtime_context(tmp_path)
+    registry = TurnToolRegistry()
+    runtime = _runtime_context(tmp_path, cli_registry=registry)
     runtime.config.agents["helper"] = AgentConfig(
         display_name="Helper",
         role="optional long role " * 500,
         tools=["shell", "thread_model", {"calculator": {"defer": True}}, {"code_mode": {"defer": True}}],
         memory_backend="file",
     )
-    registry = TurnToolRegistry()
-    # The switch reads the runtime's budgets, which this runtime has none of.
-    runtime = replace(runtime, orchestrator=SimpleNamespace(agent_cli_registry=registry, budgets=None))
     persist_entity_accounts(runtime.config, runtime.runtime_paths)
     runtime.config.models["other"] = runtime.config.models["default"].model_copy(update={"id": "other-model"})
     owners = []
@@ -851,10 +845,9 @@ async def test_every_cli_toolkit_answers_to_its_own_tool_name(
     roster: str,
 ) -> None:
     """Bash runs the shell a preset brings in, and the prompt lists each toolkit by the name the CLI calls it."""
-    runtime = _runtime_context(tmp_path)
-    runtime.config.agents["helper"] = AgentConfig(display_name="Helper", tools=tools, memory_backend="file")
     registry = TurnToolRegistry()
-    runtime = replace(runtime, orchestrator=SimpleNamespace(agent_cli_registry=registry))
+    runtime = _runtime_context(tmp_path, cli_registry=registry)
+    runtime.config.agents["helper"] = AgentConfig(display_name="Helper", tools=tools, memory_backend="file")
     persist_entity_accounts(runtime.config, runtime.runtime_paths)
     offered: set[str] = set()
 
@@ -906,7 +899,7 @@ async def test_every_cli_toolkit_answers_to_its_own_tool_name(
 @pytest.mark.usefixtures("agent_cli_api")
 async def test_routed_shell_calls_back_through_worker_origin_and_sizing_stays_pure(tmp_path: Path) -> None:
     """A worker shell gets the API origin it can reach, and sizing a request never prepares or grants."""
-    runtime = _runtime_context(tmp_path)
+    runtime = _runtime_context(tmp_path, cli_registry=TurnToolRegistry())
     runtime.config.agents["helper"] = AgentConfig(
         display_name="Helper",
         memory_backend="file",
@@ -915,7 +908,6 @@ async def test_routed_shell_calls_back_through_worker_origin_and_sizing_stays_pu
     )
     runtime = replace(
         runtime,
-        orchestrator=SimpleNamespace(agent_cli_registry=TurnToolRegistry()),
         runtime_paths=replace(
             runtime.runtime_paths,
             process_env={

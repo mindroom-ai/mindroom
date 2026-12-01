@@ -21,6 +21,7 @@ from structlog.testing import capture_logs
 from mindroom.bot import AgentBot
 from mindroom.coalescing.gate import CoalescingGate
 from mindroom.config.agent import AgentConfig, TeamConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import (
     CompactionConfig,
@@ -808,6 +809,7 @@ async def test_pending_idle_compaction_reaches_only_a_visible_reply_with_the_sam
         "small",
         "small-wrong-prefix",
         "expires-at-dispatch",
+        "policy-reloaded",
         "opt-out",
         "override-too-late",
     ],
@@ -837,14 +839,17 @@ async def test_ineligible_snapshot_never_sends(
     case.note()
     if reason == "opt-out":
         cfg.idle.enabled = False
-    if reason == "expires-at-dispatch":
+    if reason in {"expires-at-dispatch", "policy-reloaded"}:
         read_tag = case.bot.client.room_get_state_event
 
-        async def expire(*_args: str) -> nio.RoomGetStateEventError:
-            case.now = _T0 + 240
+        async def change_before_dispatch(*_args: str) -> nio.RoomGetStateEventError:
+            if reason == "expires-at-dispatch":
+                case.now = _T0 + 240
+            else:
+                case.config = case.config.model_copy(update={"ai_policy": AIPolicyConfig(default=["local"])})
             return read_tag.return_value
 
-        read_tag.side_effect = expire
+        read_tag.side_effect = change_before_dispatch
     case.now += 240 if reason == "expired" else 225
     with capture_logs() as logs:
         await case.due()

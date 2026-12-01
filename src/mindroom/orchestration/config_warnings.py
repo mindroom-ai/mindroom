@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from mindroom.ai_policy_audit import audit_ai_policy
 from mindroom.config.judgment import DEFAULT_JUDGMENT
 from mindroom.config.judgment_resolution import cold_cache_cheap_model_issue
 from mindroom.logging_config import get_logger
@@ -31,6 +32,10 @@ def warn_about_config_risks(config: Config, runtime_paths: RuntimePaths) -> None
     _warn_about_unconfined_primary_tools_next_to_worker_code_tools(config, runtime_paths)
     _warn_about_contacts_without_judgment(config)
     _warn_about_inherited_cold_cache_skips(config)
+    if config.ai_policy is not None:
+        report = audit_ai_policy(config, control_state_root=runtime_paths.control_state_root)
+        for level, finding in report["findings"]:
+            (logger.warning if level == "warning" else logger.info)(finding)
     if "accept_invites" in config.router.model_fields_set:
         logger.warning("router.accept_invites is deprecated and ignored: the MindRoom owner account accepts no invites")
 
