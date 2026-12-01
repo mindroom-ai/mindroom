@@ -2320,6 +2320,127 @@ async def test_a_late_reply_denial_at_ingress_settles_its_event_inside_the_fence
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_not_ready_command_waits_for_reload_before_claiming_its_owner(
+    config: Config,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed lookup after precheck must wait for replacement access before saving a command owner."""
+    with_responder_access(config, "general", users=[_SENDER])
+    replacement = bind_runtime_paths(config.model_copy(deep=True), runtime_paths_for(config))
+    with_responder_access(replacement, "general", users=[_OWNER])
+    harness = _build_harness(config, tmp_path)
+    room = _joined_room(config, "general")
+    event = _text_event("!help", event_id="$unplaced-during-reload:localhost")
+    event.source["content"]["m.mentions"] = {"user_ids": [room.own_user_id]}
+    gate = harness.runtime.response_admission_gate
+    journal = harness.runtime.orchestrator.event_journal_store()
+
+    async def unresolved(*_args: object) -> str | None:
+        assert gate.close_if_idle()  # Precheck passed; reload starts before the notice decision.
+        raise ThreadMembershipLookupError
+
+    monkeypatch.setattr(harness.ingress.deps.resolver, "coalescing_thread_id", unresolved)
+    gate_wait_started = _observe_admission_wait(harness, monkeypatch)
+    delivery = asyncio.create_task(harness.ingress.handle_text_event(room, event))
+    try:
+        await asyncio.wait_for(gate_wait_started.wait(), timeout=3)
+        owner_while_closed = await journal.room_event_owner(room.room_id, event.event_id, "command")
+        harness.runtime.orchestrator.config = replacement
+    finally:
+        gate.reopen()
+        outcome = await asyncio.wait_for(delivery, timeout=3)
+
+    assert owner_while_closed is None
+    assert outcome is TurnDispatchOutcome.INTENTIONALLY_IGNORED
+    assert await journal.room_event_owner(room.room_id, event.event_id, "command") is None
+    assert harness.gateway.sent == []
+    assert harness.ignored_dispatch_sources == [(event.event_id,)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_not_ready_command_with_late_membership_uncertainty_is_not_settled(
+    config: Config,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An admitted bot leaves a command unsettled when ownership awaits another candidate's membership."""
+    with_responder_access(config, "general", users=[_SENDER])
+    with_responder_access(config, "research", current_room_members=True)
+    harness = _build_harness(config, tmp_path)
+    room = _joined_room(config, "general", "research", requester=_SENDER)
+    event = _text_event("!help", event_id="$unplaced-during-refresh:localhost")
+    observer = make_matrix_client_mock(user_id=_entity_user_id(config, ROUTER_AGENT_NAME))
+    observer.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[room.room_id])
+    observer.joined_members.return_value = joined_members_response(room.room_id, _SENDER)
+    memberships = harness.runtime.agent_reply_memberships
+    runtime_paths = runtime_paths_for(config)
+    await refresh_memberships(memberships, config, runtime_paths, observer)
+    assert memberships.is_current_room_member(_SENDER, room.room_id, config, runtime_paths)
+
+    async def unresolved(*_args: object) -> str | None:
+        memberships.invalidate(config, reason="uncertain_sync_response")
+        assert harness.policy.can_reply_to_sender_in_room(_SENDER, room.room_id)
+        raise ThreadMembershipLookupError
+
+    aims_command_at_me = harness.policy.aims_command_at_me
+    admission_counts: list[int] = []
+
+    async def observe_ownership_decision(*args: Any, **kwargs: Any) -> bool:  # noqa: ANN401
+        admission_counts.append(harness.runtime.response_admission_gate.in_flight_response_count)
+        return await aims_command_at_me(*args, **kwargs)
+
+    monkeypatch.setattr(harness.ingress.deps.resolver, "coalescing_thread_id", unresolved)
+    monkeypatch.setattr(harness.policy, "aims_command_at_me", observe_ownership_decision)
+
+    with pytest.raises(ReplyMembershipPendingError):
+        await harness.ingress.handle_text_event(room, event)
+
+    assert admission_counts == [1]
+    journal = harness.runtime.orchestrator.event_journal_store()
+    assert await journal.room_event_owner(room.room_id, event.event_id, "command") is None
+    assert harness.gateway.sent == []
+    assert harness.ignored_dispatch_sources == []
+    assert not harness.turn_store.has_live_turn_claim(event.event_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("mentioned", [False, True], ids=["unmentioned", "mentioned"])
+async def test_not_ready_command_from_managed_speaker_needs_a_mention(
+    config: Config,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    mentioned: bool,
+) -> None:
+    """A managed speaker writing for an admitted requester needs to name the responder, even on lookup failure."""
+    with_responder_access(config, "general", users=[_SENDER])
+    harness = _build_harness(config, tmp_path)
+    room = _joined_room(config, "general", "research")
+    event = _text_event("!help", sender=_entity_user_id(config, "research"))
+    event.source["content"][constants.ACTING_REQUESTER_KEY] = _SENDER
+    if mentioned:
+        event.source["content"]["m.mentions"] = {"user_ids": [room.own_user_id]}
+    monkeypatch.setattr(
+        harness.ingress.deps.resolver,
+        "coalescing_thread_id",
+        AsyncMock(side_effect=ThreadMembershipLookupError),
+    )
+
+    outcome = await harness.ingress.handle_text_event(room, event)
+
+    journal = harness.runtime.orchestrator.event_journal_store()
+    expected_owner = room.own_user_id if mentioned else None
+    assert outcome is TurnDispatchOutcome.INTENTIONALLY_IGNORED
+    assert await journal.room_event_owner(room.room_id, event.event_id, "command") == expected_owner
+    assert len(harness.gateway.sent) == int(mentioned)
+    assert harness.ignored_dispatch_sources == ([] if mentioned else [(event.event_id,)])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("agent_name", ["general", "research", ROUTER_AGENT_NAME])
 async def test_command_target_not_ready_notice_comes_from_the_commands_owner(
     config: Config,
@@ -5203,6 +5324,59 @@ async def test_first_untargeted_command_waits_for_the_router_to_apply_the_join(
     expected_owner = f"{room.own_user_id} untargeted" if joined else None
     assert await journal.room_event_owner(room.room_id, event.event_id, "command") == expected_owner
     assert execute.await_count == len(harness.gateway.sent) == int(joined)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_thread_command_waits_for_another_responders_membership_grant(config: Config, tmp_path: Path) -> None:
+    """An observer lag must not turn two in-thread agents into one command target that bypasses router access."""
+    with_responder_access(config, "general", users=[_SENDER])
+    with_responder_access(config, "research", current_room_members=True)
+    with_responder_access(config, ROUTER_AGENT_NAME, users=[_OWNER])
+    general_id = _entity_user_id(config, "general")
+    research_id = _entity_user_id(config, "research")
+    history = thread_history_result(
+        [
+            make_visible_message(body="please help", event_id=_THREAD_ROOT),
+            make_visible_message(sender=general_id, body="sure", timestamp=1_000_001),
+            make_visible_message(sender=research_id, body="I can help too", timestamp=1_000_002),
+        ],
+        is_full_history=True,
+    )
+    harness = _build_harness(config, tmp_path, thread_history=history)
+    room = _joined_room(config, "general", "research", ROUTER_AGENT_NAME)
+    event = _text_event("!help", thread_id=_THREAD_ROOT, origin_server_ts=1_000_003)
+    memberships = harness.runtime.agent_reply_memberships
+    observer_id = _entity_user_id(config, ROUTER_AGENT_NAME)
+    observer = make_matrix_client_mock(user_id=observer_id)
+    observer.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[room.room_id])
+    observer.joined_members.return_value = joined_members_response(room.room_id, observer_id, general_id, research_id)
+    await refresh_memberships(memberships, config, runtime_paths_for(config), observer)
+    assert not memberships.grants_pending(config, joined_rooms=(), current_room_id=room.room_id)
+    journal = harness.runtime.orchestrator.event_journal_store()
+
+    with pytest.raises(ReplyMembershipPendingError):
+        await harness.ingress.handle_text_event(room, event)
+
+    assert await journal.room_event_owner(room.room_id, event.event_id, "command") is None
+    assert harness.gateway.sent == []
+    assert harness.ignored_dispatch_sources == []
+    assert not harness.turn_store.has_live_turn_claim(event.event_id)
+
+    assert memberships.apply_member_event(
+        config,
+        room.room_id,
+        member_event(_SENDER, "join"),
+        control_user_id=observer_id,
+    )
+    candidates = await harness.policy.responder_candidates_for_room(room, _SENDER)
+    assert {candidate.full_id for candidate in candidates} == {general_id, research_id}
+    outcome = await harness.ingress.handle_text_event(room, event)
+
+    assert outcome is TurnDispatchOutcome.INTENTIONALLY_IGNORED
+    assert await journal.room_event_owner(room.room_id, event.event_id, "command") is None
+    assert harness.gateway.sent == []
+    assert harness.ignored_dispatch_sources == [(event.event_id,)]
 
 
 @pytest.mark.asyncio
