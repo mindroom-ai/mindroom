@@ -52,21 +52,15 @@ _INCOMING_RELOAD_CONFIGS: dict[int, Config] = {}
 def incoming_reload_config(owner: object, config: Config) -> Iterator[None]:
     """Expose ``config`` as ``owner``'s incoming policy during reload teardown before publication."""
     key = id(owner)
-    previous = _INCOMING_RELOAD_CONFIGS.get(key)
     _INCOMING_RELOAD_CONFIGS[key] = config
     try:
         yield
     finally:
-        if previous is None:
-            _INCOMING_RELOAD_CONFIGS.pop(key, None)
-        else:
-            _INCOMING_RELOAD_CONFIGS[key] = previous
+        _INCOMING_RELOAD_CONFIGS.pop(key, None)
 
 
-def effective_policy_config(owner: object | None, fallback: Config) -> Config:
+def effective_policy_config(owner: object, fallback: Config) -> Config:
     """Return ``owner``'s incoming reload config while teardown runs, otherwise ``fallback``."""
-    if owner is None:
-        return fallback
     return _INCOMING_RELOAD_CONFIGS.get(id(owner), fallback)
 
 

@@ -5524,6 +5524,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.orchestrator"
 depends_on = [
+    "mindroom.config.ai_policy",
     "mindroom.orchestration.idle_compaction_runtime",
     "mindroom.api.app_state",
     "mindroom.agent_cli.session",

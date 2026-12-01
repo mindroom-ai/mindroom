@@ -21,7 +21,7 @@ from structlog.testing import capture_logs
 
 import mindroom.orchestrator as orchestrator_module
 import mindroom.tool_system.plugin_imports as plugin_module
-from mindroom.ai_policy import is_mem0_extraction_allowed
+from mindroom.ai_policy import AIPolicyError, is_mem0_extraction_allowed
 from mindroom.bot import AgentBot
 from mindroom.config.agent import AgentConfig, RoomConfig, TeamConfig
 from mindroom.config.ai_policy import AIPolicyConfig
@@ -36,6 +36,8 @@ from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.delivery_gateway import SendTextRequest
 from mindroom.file_watcher import _tree_snapshot
 from mindroom.hooks import EVENT_MESSAGE_RECEIVED, ConfigReloadedContext, hook
+from mindroom.knowledge.availability import KnowledgeAvailability
+from mindroom.knowledge.refresh_runner import KnowledgeRefreshResult
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.orchestration.config_updates import (
     _AGENT_LIVE_FIELDS,
@@ -59,6 +61,7 @@ from mindroom.runtime_shutdown import (
     ENTITY_REMOVED_SHUTDOWN,
     SYNC_RESTART_SHUTDOWN,
     effective_policy_config,
+    incoming_reload_config,
 )
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.tool_system.plugins import PluginGeneration, PluginReloadResult, config_plugins
@@ -3465,6 +3468,43 @@ async def test_reload_passes_incoming_mem0_denial_to_replaced_and_removed_bots(b
     assert runtime.config is new
     assert effective_policy_config(runtime, runtime.config) is runtime.config
     assert effective_policy_config(runtime, old) is old  # The override did not leak past publication.
+
+
+@pytest.mark.asyncio
+async def test_knowledge_reindex_waits_for_publication_before_using_looser_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reindex using the dashboard's incoming config cannot start until the runtime publishes it."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    published = Config(
+        ai_policy=AIPolicyConfig(default=[]),
+        knowledge_bases={"docs": KnowledgeBaseConfig(path=str(docs))},
+    )
+    incoming = published.model_copy(update={"ai_policy": None})
+    paths = test_runtime_paths(tmp_path)
+    runtime = _MultiAgentOrchestrator(paths, config=published)
+    scheduler = runtime._knowledge_refresh_scheduler
+    result = KnowledgeRefreshResult(indexed_count=1, index_published=True, availability=KnowledgeAvailability.READY)
+    refresh = AsyncMock(return_value=result)
+    monkeypatch.setattr("mindroom.knowledge.refresh_runner.refresh_knowledge_binding_in_subprocess", refresh)
+
+    try:
+        with (
+            incoming_reload_config(runtime, incoming),
+            pytest.raises(AIPolicyError, match="AI destinations or policy changed; retry after reload"),
+        ):
+            await scheduler.refresh_now("docs", config=incoming, runtime_paths=paths, force_reindex=True)
+        refresh.assert_not_awaited()
+        assert runtime.config is published
+
+        runtime._publish_config(ConfigUpdatePlan(new_config=incoming), staged=None)
+        assert await scheduler.refresh_now("docs", config=incoming, runtime_paths=paths, force_reindex=True) is result
+        refresh.assert_awaited_once()
+        assert refresh.await_args.kwargs["config"] is incoming
+    finally:
+        await scheduler.shutdown()
 
 
 @pytest.mark.asyncio

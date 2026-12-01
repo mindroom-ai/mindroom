@@ -4138,13 +4138,10 @@ async def test_bot_reconciles_call_manager_before_registering_callbacks(
     client = _client()
     manager = _manager(client, FakeBridge(), tmp_path, config=config)
     assert manager.voice_backend_available
-    building = asyncio.Event()
-    reloaded = asyncio.Event()
 
     async def build_while_reloading(**kwargs: object) -> CallManager:
         assert kwargs["config"] is config
-        building.set()
-        await reloaded.wait()
+        runtime._publish_config(ConfigUpdatePlan(new_config=incoming), staged=None)
         return manager
 
     update_config = manager.update_config
@@ -4157,13 +4154,7 @@ async def test_bot_reconciles_call_manager_before_registering_callbacks(
     monkeypatch.setattr("mindroom.bot.maybe_build_call_manager", build_while_reloading)
     monkeypatch.setattr(manager, "update_config", reconcile_before_install)
     with patch.object(manager, "shutdown", wraps=manager.shutdown) as shutdown:
-        registration = asyncio.create_task(bot._register_call_manager_callbacks(client))
-        try:
-            await asyncio.wait_for(building.wait(), timeout=5)
-            runtime._publish_config(ConfigUpdatePlan(new_config=incoming), staged=None)
-        finally:
-            reloaded.set()
-            await registration
+        await bot._register_call_manager_callbacks(client)
 
     if reload == "deny-speech":
         shutdown.assert_not_awaited()

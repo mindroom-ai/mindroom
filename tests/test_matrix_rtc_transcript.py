@@ -15,7 +15,6 @@ from structlog.testing import capture_logs
 
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.ai_policy import AIPolicyConfig
-from mindroom.config.calls import CallsConfig, RealtimeCallProfile
 from mindroom.config.main import Config
 from mindroom.matrix_rtc import transcript as transcript_module
 from mindroom.matrix_rtc.call_writeback import format_call_writeback
@@ -40,22 +39,7 @@ def _config(
 ) -> Config:
     private = AgentPrivateConfig(per=private_scope) if private_scope is not None else None
     agent = AgentConfig(display_name="Helper", memory_backend=memory_backend, private=private)
-    return Config(
-        agents={AGENT: agent},
-        models={},
-        calls=CallsConfig(
-            enabled=True,
-            profiles={
-                "voice": RealtimeCallProfile(
-                    backend="realtime",
-                    model="gpt-realtime",
-                    credentials_service="openai",
-                    voice="marin",
-                ),
-            },
-            agents={AGENT: "voice"},
-        ),
-    )
+    return Config(agents={AGENT: agent}, models={})
 
 
 def _execution_identity(

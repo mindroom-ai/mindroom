@@ -36,6 +36,7 @@ from mindroom.background_tasks import (
     wait_for_background_tasks,
 )
 from mindroom.budgets.monitor import BudgetMonitor
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.runtime import validate_tool_registry
 from mindroom.constants import ROUTER_AGENT_NAME, tracking_dir
 from mindroom.delegation.recovery import cancel_approval_delegations
@@ -396,7 +397,7 @@ class _MultiAgentOrchestrator:
             hook_bindings=self.service_hook_bindings,
         )
         self._knowledge_refresh_scheduler = runtime_refresh_scheduler(self.runtime_paths)
-        self._knowledge_refresh_scheduler.config_provider = lambda: effective_policy_config(self, self.config)
+        self._knowledge_refresh_scheduler.config_provider = self._knowledge_refresh_config
         self._knowledge_source_watcher = KnowledgeSourceWatcher(self._knowledge_refresh_scheduler, self.runtime_paths)
         self.agent_reply_membership_sync = AgentReplyMembershipSync(
             self.agent_reply_memberships,
@@ -1035,6 +1036,21 @@ class _MultiAgentOrchestrator:
                 return result
             finally:
                 await self._script_runtime.finish_reload()
+
+    def _knowledge_refresh_config(self) -> Config:
+        """Keep the published refresh config, or veto refreshes during teardown when AI policy or targets change."""
+        published = self.config
+        incoming = effective_policy_config(self, published)
+        if incoming is published or (incoming.ai_policy is None and published.ai_policy is None):
+            return published
+        if (
+            incoming.ai_policy == published.ai_policy
+            and incoming.memory.embedder == published.memory.embedder
+            and incoming.models == published.models
+            and incoming.knowledge_bases == published.knowledge_bases
+        ):
+            return published
+        return published.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
 
     def _publish_config(self, plan: ConfigUpdatePlan, staged: _StagedPlugins | None) -> None:
         """Make the new config, its plugins, and its hook registry live in one step, with what running bots derive."""
