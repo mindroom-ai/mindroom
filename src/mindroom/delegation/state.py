@@ -247,10 +247,10 @@ class DelegationChild:
     workflow_generation: int | None = None
 
     def adopt_retained_attempt(self, retained: DelegationChild) -> None:
-        """Reconcile attempt identity after the caller matches the delegation_id.
-
-        Matching the subagent_id alone would allow adoption of a later follow-up turn.
-        """
+        """Reconcile attempt identity within one delegation turn, never across follow-ups sharing its subagent_id."""
+        if retained.delegation_id != self.delegation_id:
+            msg = "Cannot adopt a retained attempt from a different delegation turn"
+            raise ValueError(msg)
         self.run_id = retained.run_id
         self.model_name = retained.model_name
         self.requested_model_name = retained.requested_model_name

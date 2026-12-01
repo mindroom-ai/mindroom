@@ -908,6 +908,8 @@ async def _turn_model_and_provider(
     )
     if on_model_resolved is not None:
         on_model_resolved(runtime_model.model_name)
+    # A mismatch falls back to generic create_agent. Voice turns have no thread ID and pass the same
+    # explicit model to the cache and the turn.
     reusable_build = ctx.reusable_build
     if reusable_build is not None and reusable_build.model_name in (None, runtime_model.model_name):
         return runtime_model, reusable_build.spec.model, reusable_build

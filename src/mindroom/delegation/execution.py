@@ -592,7 +592,7 @@ def _pending_child(
     state: DelegationState,
     child: DelegationChild,
     outcome: _ChildOutcome,
-    prior_tool_sources: Mapping[str, DelegationPendingTool],
+    previous: _PendingDelegationSnapshot | None,
 ) -> None:
     response = outcome.response
     paused = paused_attempt_from_response(
@@ -608,16 +608,32 @@ def _pending_child(
     for tool in paused.tools:
         projected = deepcopy(tool)
         projected.tool_call_id = child_card_id(child.delegation_id, tool.tool_call_id)
-        state.pending_tools.append(projected.to_dict())
+        projected_dict = projected.to_dict()
+        state.pending_tools.append(projected_dict)
         source = child_state.pending_tool_sources.get(tool.tool_call_id) or DelegationPendingTool(
             child=child,
             tool_call_id=tool.tool_call_id,
             toolkit_name=paused.toolkit_owners.get((child.child_agent_name, tool.tool_name)),
         )
-        prior = prior_tool_sources.get(projected.tool_call_id)
-        # Re-reading the same pause without a decision has no live toolkit catalog; its recorded owner stands.
-        if source.toolkit_name is None and prior is not None and prior.child.run_id == source.child.run_id:
-            source = replace(source, toolkit_name=prior.toolkit_name)
+        # Re-reading the same pause without a decision has no live toolkit catalog. A reused call ID alone
+        # does not prove that this is the same pause.
+        if source.toolkit_name is None and previous is not None:
+            prior = previous.pending_tool_sources.get(projected.tool_call_id)
+            if (
+                prior is not None
+                and prior.child.delegation_id == child.delegation_id
+                and prior.child.run_id == child.run_id
+                and prior.tool_call_id == tool.tool_call_id
+                and any(
+                    prev_tool.get("tool_call_id") == projected.tool_call_id
+                    and prev_tool.get("tool_name") == projected_dict.get("tool_name")
+                    and prev_tool.get("pause_id") == projected_dict.get("pause_id")
+                    and json.dumps(prev_tool.get("tool_args"), sort_keys=True)
+                    == json.dumps(projected_dict.get("tool_args"), sort_keys=True)
+                    for prev_tool in previous.pending_tools
+                )
+            ):
+                source = replace(source, toolkit_name=prior.toolkit_name)
         state.pending_tool_sources[projected.tool_call_id] = deepcopy(source)
 
 
@@ -1301,7 +1317,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
                         state,
                         child,
                         child_outcome,
-                        previous.pending_tool_sources if child_calls is None else {},
+                        previous if child_calls is None else None,
                     )
                     await persist(state)
                     return None

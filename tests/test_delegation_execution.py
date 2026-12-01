@@ -1647,6 +1647,33 @@ async def test_a_child_paused_for_approval_waits_when_its_parent_is_driven_witho
     assert report.written == []
 
 
+def test_a_reused_child_call_id_does_not_inherit_the_previous_tool_owner() -> None:
+    """A different tool in the same run must not inherit the recorded owner of the old pause."""
+    child = job_child()
+    tool = ToolExecution(tool_call_id="reused", tool_name="write_report", requires_confirmation=True)
+    response = RunRecord(run_id=child.run_id, session_id=child.session_id, status=RunStatus.paused, tools=[tool])
+    original = DelegationState()
+    execution._pending_child(
+        original,
+        child,
+        execution._ChildOutcome(response, {(child.child_agent_name, tool.tool_name): "report"}),
+        None,
+    )
+    [card_id] = original.pending_tool_sources
+    assert original.pending_tool_sources[card_id].toolkit_name == "report"
+    previous = execution._PendingDelegationSnapshot(
+        original.pending_child_id,
+        tuple(original.pending_tools),
+        original.pending_tool_sources,
+    )
+
+    response.tools = [replace(tool, tool_name="different_tool")]
+    reprojected = DelegationState()
+    execution._pending_child(reprojected, child, execution._ChildOutcome(response, {}), previous)
+
+    assert reprojected.pending_tool_sources[card_id].toolkit_name is None
+
+
 @pytest.mark.asyncio
 async def test_a_blocking_turn_continues_after_its_delegation(
     tmp_path: Path,

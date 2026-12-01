@@ -203,6 +203,10 @@ async def test_reservation_adopts_distinct_budgeted_and_requested_models(tmp_pat
     )
     assert stale.status == "paused"
 
+    followup = replace(child, delegation_id="follow-up")
+    with pytest.raises(ValueError, match="Cannot adopt a retained attempt from a different delegation turn"):
+        stale.adopt_retained_attempt(followup)
+
 
 @pytest.mark.asyncio
 async def test_start_child_turn_records_live_audit_parent(tmp_path: Path) -> None:
