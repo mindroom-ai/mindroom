@@ -358,7 +358,7 @@ async def test_steering_scope_live_grant_and_native_schema(tmp_path: Path, monke
             assert "steer_subagent" not in unavailable.functions
 
         await asyncio.wait_for(started.wait(), JOB_TEST_TIMEOUT)
-        workflow_id = ("0" if subagent_id[0] != "0" else "1") + "0" * 31
+        workflow_id, direct_id, missing_id = (digit * 32 for digit in "0123".replace(subagent_id[0], "")[:3])
         spliced = subagent_id[:12] + workflow_id[12:]
         hint = f'Subagent ID is not available in this conversation. Did you mean "{subagent_id}"?'
         for other in (
@@ -375,7 +375,7 @@ async def test_steering_scope_live_grant_and_native_schema(tmp_path: Path, monke
             subagent_id=workflow_id,
             workflow_run_id="wf",
         )
-        direct = replace(workflow, subagent_id=uuid4().hex, workflow_run_id=None)
+        direct = replace(workflow, subagent_id=direct_id, workflow_run_id=None)
         for retained in (workflow, direct):
             await reserve_subagent_turn(retained, owner=context.execution_identity, runtime_paths=conversation.paths)
         with tool_runtime_context(context):
@@ -386,7 +386,7 @@ async def test_steering_scope_live_grant_and_native_schema(tmp_path: Path, monke
             assert "continue_subagent" not in refusal
             assert await toolkit.steer_subagent(workflow.subagent_id, "Probe") == STEERING_UNAVAILABLE
             assert await toolkit.steer_subagent(workflow_id[:12] + subagent_id[12:], "Probe") == STEERING_UNAVAILABLE
-            assert await toolkit.steer_subagent(uuid4().hex, "Probe") == STEERING_UNAVAILABLE
+            assert await toolkit.steer_subagent(missing_id, "Probe") == STEERING_UNAVAILABLE
         revoked = config.model_copy(deep=True)
         revoked.agents["leader"].delegate_to = []
         with tool_runtime_context(replace(context, config_provider=lambda: revoked)):
