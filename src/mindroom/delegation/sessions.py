@@ -36,6 +36,7 @@ _UNAVAILABLE = "Subagent ID is not available in this conversation."
 SUBAGENT_BUSY = "Subagent is busy or awaiting approval. Finish its current turn before sending a follow-up."
 _SUBAGENT_ID_PATTERN = re.compile(r"[a-f0-9]{32}")
 SUBAGENT_PREFIX_PATTERN = re.compile(r"[a-f0-9]{8,31}")
+_LOOKUP_PATTERN = re.compile(r"[a-f0-9]{8}[a-f0-9-]{0,28}")
 
 
 @dataclass(frozen=True)
@@ -49,9 +50,10 @@ class PausedChildTools:
 class SubagentSessionError(ValueError):
     """A handle cannot be used by this caller or already owns another turn."""
 
-    def __init__(self, message: str, *, unavailable: bool = True) -> None:
+    def __init__(self, message: str, *, unavailable: bool = True, hint: bool = False) -> None:
         super().__init__(message)
         self.unavailable = unavailable
+        self.hint = hint
 
 
 def _path(subagent_id: str, paths: RuntimePaths) -> Path:
@@ -85,42 +87,73 @@ def _read(path: Path, owner: ToolExecutionIdentity) -> DelegationChild:
     return DelegationChild.from_dict(payload["child"])
 
 
+def _matches_scope(child: DelegationChild, subagent_id: str, owner: ToolExecutionIdentity, depth: int) -> bool:
+    return child.subagent_id == subagent_id and child.caller_agent_name == owner.agent_name and child.depth == depth + 1
+
+
+def _owned_prefix_matches(
+    prefix: str,
+    *,
+    owner: ToolExecutionIdentity,
+    runtime_paths: RuntimePaths,
+    depth: int,
+    exclude_workflow: bool,
+) -> list[str]:
+    root = subagent_sessions_dir(runtime_paths)
+    if root.is_symlink():
+        msg = "Subagent storage must not use symlinks."
+        raise SubagentSessionError(msg)
+    matches: list[str] = []
+    for path in sorted(root.glob(f"{prefix}*.json")):
+        candidate = path.stem
+        with suppress(OSError, KeyError, TypeError, ValueError):
+            child = _read(_path(candidate, runtime_paths), owner)
+            if _matches_scope(child, candidate, owner, depth) and (
+                not exclude_workflow or child.workflow_run_id is None
+            ):
+                matches.append(candidate)
+    return matches
+
+
+def _unavailable_error(prefix: str, owned: list[str]) -> SubagentSessionError:
+    if len(owned) == 1:
+        return SubagentSessionError(f'{_UNAVAILABLE} Did you mean "{owned[0]}"?', hint=True)
+    if owned:
+        msg = f'{_UNAVAILABLE} Subagents matching prefix "{prefix}": {", ".join(owned)}.'
+        return SubagentSessionError(msg, hint=True)
+    return SubagentSessionError(_UNAVAILABLE)
+
+
 async def resolve_subagent_id(
     subagent_id: str,
     *,
     owner: ToolExecutionIdentity,
     runtime_paths: RuntimePaths,
     depth: int,
+    exclude_workflow: bool = False,
 ) -> str:
-    """Resolve a full 32-hex subagent ID or a unique owned 8..31-hex prefix to the full ID."""
+    """Resolve full IDs or unique owned prefixes, suggesting owned handles with the same first eight hex digits."""
     if _SUBAGENT_ID_PATTERN.fullmatch(subagent_id):
         return subagent_id
-    if not SUBAGENT_PREFIX_PATTERN.fullmatch(subagent_id) or not owner.session_id:
+    if not owner.session_id or not _LOOKUP_PATTERN.fullmatch(subagent_id):
         raise SubagentSessionError(_UNAVAILABLE)
 
     def resolve() -> str:
-        root = subagent_sessions_dir(runtime_paths)
-        if root.is_symlink():
-            msg = "Subagent storage must not use symlinks."
-            raise SubagentSessionError(msg)
-        matches: list[str] = []
-        for path in sorted(root.glob(f"{subagent_id}*.json")) if root.exists() else ():
-            if not _SUBAGENT_ID_PATTERN.fullmatch(candidate := path.stem):
-                continue
-            with suppress(SubagentSessionError, OSError, KeyError, TypeError, ValueError):
-                child = _read(_path(candidate, runtime_paths), owner)
-                if (
-                    child.subagent_id == candidate
-                    and child.caller_agent_name == owner.agent_name
-                    and child.depth == depth + 1
-                ):
-                    matches.append(candidate)
+        prefix = subagent_id[:8]
+        owned = _owned_prefix_matches(
+            prefix,
+            owner=owner,
+            runtime_paths=runtime_paths,
+            depth=depth,
+            exclude_workflow=exclude_workflow,
+        )
+        matches = [candidate for candidate in owned if candidate.startswith(subagent_id)]
         if len(matches) == 1:
             return matches[0]
-        if len(matches) > 1:
+        if matches:
             msg = f'Subagent ID prefix "{subagent_id}" matches several subagents in this conversation: {", ".join(matches)}. Pass the full ID.'
             raise SubagentSessionError(msg)
-        raise SubagentSessionError(_UNAVAILABLE)
+        raise _unavailable_error(prefix, owned)
 
     return await asyncio.to_thread(resolve)
 
@@ -132,10 +165,29 @@ async def load_subagent(
     config: Config,
     runtime_paths: RuntimePaths,
     depth: int,
+    exclude_workflow: bool = False,
 ) -> DelegationChild:
     """Resolve an authorized conversation handle without claiming another turn."""
-    child = await asyncio.to_thread(_read, _path(subagent_id, runtime_paths), owner)
-    if child.subagent_id != subagent_id or child.caller_agent_name != owner.agent_name or child.depth != depth + 1:
+    path = _path(subagent_id, runtime_paths)
+    child: DelegationChild | None = None
+    with suppress(SubagentSessionError):
+        child = await asyncio.to_thread(_read, path, owner)
+    if child is None or not _matches_scope(child, subagent_id, owner, depth):
+        prefix = subagent_id[:8]
+        owned = (
+            await asyncio.to_thread(
+                _owned_prefix_matches,
+                prefix,
+                owner=owner,
+                runtime_paths=runtime_paths,
+                depth=depth,
+                exclude_workflow=exclude_workflow,
+            )
+            if owner.session_id
+            else []
+        )
+        raise _unavailable_error(prefix, [match for match in owned if match != subagent_id])
+    if exclude_workflow and child.workflow_run_id is not None:
         raise SubagentSessionError(_UNAVAILABLE)
     if any(name not in config.agents for name in child.storage_bindings):
         msg = "Subagent target or caller is no longer configured."

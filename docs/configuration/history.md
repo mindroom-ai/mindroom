@@ -60,8 +60,8 @@ No reply waits for a token count.
 
 Compaction is enabled by default through `defaults.compaction`.
 It summarizes older history so later replies keep useful context instead of losing it to replay fitting.
-Supported OpenAI and Claude routes use [native compaction](#native-compaction) inside ordinary requests; every other route uses portable text compaction.
-Text compaction runs before a reply when the request, including the system prompt and tools, exceeds the compaction threshold on a route without native compaction, when it exceeds the replay window minus `reserve_tokens`, or when [requested manually](#manual-compaction), and [during a reply](#compaction-during-a-reply) when its next model request would not fit.
+Supported OpenAI and Claude routes use [native compaction](#native-compaction): some let the provider compact inside an ordinary request, while direct Anthropic uses a separate on-demand request. Other routes use portable text compaction.
+Text compaction also runs when a request would exceed the usable replay window and native compaction cannot make it fit, or when [requested manually](#manual-compaction). It can run [during a reply](#compaction-during-a-reply) as well.
 While it runs, the agent posts `Compacting history...` and edits that notice with the result.
 If compaction fails, the notice reads `Compaction failed; continuing without compaction.` with the reason; before a reply, the reply continues with fitted history.
 
@@ -70,7 +70,7 @@ Set these fields under `defaults.compaction`, an agent's `compaction`, or a team
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | bool | `true` | `false` disables automatic compaction for the scope before, during, and between replies |
-| `threshold_tokens` | int, >= 1 | `null` | Compaction trigger in tokens, counted over the whole request including the system prompt and tools: the native provider trigger on native routes, and the point where text compaction runs on every other route, unless the system prompt, tools, and saved summary already exceed it. Mutually exclusive with `threshold_percent` |
+| `threshold_tokens` | int, >= 1 | `null` | Compaction trigger in tokens, counted over the whole request including the system prompt and tools: the server trigger on provider-triggered routes, or the point where MindRoom tries direct Anthropic on-demand compaction or portable text compaction, if there is enough history to compact. Mutually exclusive with `threshold_percent` |
 | `threshold_percent` | float, > 0 and < 1 | `null` | The same trigger as a fraction of the effective replay window. When neither threshold is set, the trigger is 80% of that window |
 | `replay_window_tokens` | int, >= 1 | `null` | Cap replayed history and compaction planning below the model's real `context_window` without lowering the provider request limit. The smaller of the two applies; when the model window is unknown, this value alone sets the replay window |
 | `reserve_tokens` | int, >= 0 | `16384` | Headroom kept free for the current prompt, tool definitions, and output; set it at least to the model's maximum output tokens, including any thinking budget |
@@ -94,6 +94,7 @@ With the default `reserve_tokens`, a summary model with a context window of roug
 
 A long reply, for example a tool loop that keeps reading files, can outgrow the context window before it finishes.
 Before each model request, MindRoom checks whether the request would exceed the replay window minus `reserve_tokens`; if it would, it compacts first and the reply continues.
+On direct Anthropic, once the current turn has an assistant exchange to fold, the configured native threshold can also trigger this mid-turn text fold. A large incoming message alone does not trigger a mid-turn fold before the first model request.
 After that compaction the model sees its system prompt, the user's current message, the current turn's context, and a summary that records the progress made so far; earlier conversation and the reply's own earlier tool calls and results are replaced by that summary.
 The tool calls still appear in the reply.
 A reply that restarts after such a compaction, for example after a crash, continues from the summary, so it knows which tool calls already ran.
@@ -125,21 +126,27 @@ Choose a model with a larger context window or shorten the prompt; MindRoom neve
 
 ### Native compaction
 
-MindRoom supports automatic [OpenAI Responses compaction](https://developers.openai.com/api/docs/guides/compaction) and [Claude threshold compaction](https://platform.claude.com/docs/en/build-with-claude/compaction-threshold).
+MindRoom supports automatic [OpenAI Responses compaction](https://developers.openai.com/api/docs/guides/compaction) and [Claude compaction](https://platform.claude.com/docs/en/build-with-claude/compaction).
 
 - **OpenAI**: GPT-5.3 Codex, GPT-5.4, and GPT-6 model families on the official Responses endpoint, the Codex login backend, or [OpenRouter's Responses endpoint](models.md#gpt-through-openrouter-responses) (with `openai/` model IDs).
+  Eligible idle compaction on the official API or OpenRouter sends `compaction_trigger` after the cached Responses prefix. Codex does not use that trigger for idle compaction, nor do Responses requests whose raw overrides replace `input`.
   An explicit `store: true`, background mode, another OpenAI-compatible endpoint, OpenRouter model-rerouting fields (`models`, `model`, `route`, `preset`, or `@preset/` IDs), or a custom context-management request keeps the model on text compaction.
 - **Claude**: direct Anthropic, [OpenRouter's Messages endpoint](models.md#claude-through-openrouter), and Vertex AI Claude on Sonnet 4.6 and later, Opus 4.6 and later, Haiku 5.5 and later, Fable, and Mythos models.
-  This is a provider beta and needs a trigger of at least 50,000 tokens.
+  On the direct Anthropic API, MindRoom requests on-demand compaction (`compact-2026-09-04`) before a reply whose request would exceed the configured trigger, or during eligible idle compaction, without a 50,000-token minimum.
+  If that on-demand prefix cannot be compacted or the resulting reply still exceeds the trigger or replay limit, MindRoom falls back to its normal pre-reply pruning and text compaction.
+  Direct Claude skips its signed protocol if a raw override replaces `messages` or explicitly sets the older `compact-2026-01-12` beta.
+  OpenRouter and Vertex AI Claude use provider-triggered compaction (`compact_20260112`), which requires a trigger of at least 50,000 tokens.
   Other Anthropic gateways, and OpenRouter models with a `models` or `fallbacks` list, use text compaction; an authored `compact_20260112` policy is sent as written.
   `pause_after_compaction: true` is rejected because MindRoom needs the provider to continue its response.
 - Gemini, Chat Completions, and all other providers use text compaction.
 
-Native compaction also requires compaction to be enabled, replay of all history (no `num_history_runs` or `num_history_messages`), no `max_tool_calls_from_history`, and a trigger above the current prompt size and below the replay window minus `reserve_tokens`.
-An explicit `compaction.model`, a [scheduled task](../scheduling.md) with a `history_limit`, or a request already over the replay window minus `reserve_tokens` uses text compaction instead.
+Native compaction also requires compaction to be enabled, replay of all history (no `num_history_runs` or `num_history_messages`), no `max_tool_calls_from_history`, and a trigger below the replay window minus `reserve_tokens`.
+The trigger must leave room for history beyond the system prompt and tools, and beyond the incoming turn on provider-triggered routes.
+An explicit `compaction.model` or a [scheduled task](../scheduling.md) with a `history_limit` uses text compaction instead.
+If a request already exceeds the replay window minus `reserve_tokens`, MindRoom uses text compaction unless direct Anthropic can first compact the stored prefix enough for the reply to fit.
 Native checkpoints survive restarts and are tied to their provider, configured model `id`, and endpoint; after a switch to another `id` or endpoint, the conversation is rebuilt from its full stored history.
 Changing only a `request_params` model override keeps the checkpoint stored; on OpenRouter Responses the override turns native compaction off, so the checkpoint is not replayed while the override is present.
-When that history then needs text compaction, it starts from the latest Claude checkpoint's summary instead of summarizing everything that checkpoint covers again, as long as the summary and turns before it are still the ones its request replayed and leave room for its turn; OpenAI checkpoints are encrypted, so they are skipped.
+When that history then needs text compaction, it starts from the latest Claude checkpoint's summary instead of summarizing everything that checkpoint covers again, as long as the summary and turns before it are still the ones its request replayed and any remaining turns fit; OpenAI checkpoints are encrypted, so they are skipped.
 If a reply's request still would not fit, for example after a very large tool result, native compaction stays off for the rest of that reply and it [compacts as text](#compaction-during-a-reply).
 A completed response that carries a provider checkpoint logs a `Native compaction checkpoint` event with the trigger (`threshold_tokens`, `null` for an authored policy) and the checkpoint's serialized size in characters (`checkpoint_chars`).
 The `Compaction summary chunk` events and the `compaction_*` fields of `Dispatch pipeline timing` cover text compaction only.
@@ -150,8 +157,11 @@ After a reply, MindRoom can summarize a large Matrix conversation in the backgro
 By default (`idle_seconds: null`), MindRoom schedules idle compaction just before expiry only on routes with a fixed cache TTL, such as Anthropic's 5-minute or 1-hour caches, OpenAI or Codex with `prompt_cache_retention: "24h"`, or Ollama with its default or a positive `keep_alive`.
 If the conversation stays quiet, that is about 3 minutes 24 seconds for a standard Anthropic cache or 50 minutes for an extended cache.
 Routes with elastic or implicit cache lifetimes, such as Gemini or default OpenAI, are skipped unless you set `idle_seconds` explicitly.
-Idle compaction skips cold or uncached conversations, resolved threads, and scopes with authored replay limits. It has no cold-summary fallback.
-Idle compaction sends no Matrix notice. It appears in logs, the usage ledger, and `compaction:before` and `compaction:after` hooks with `kind="idle"`.
+Idle compaction skips cold or uncached conversations, resolved threads, scopes with authored replay limits, and requests that cannot fit the active model's input window.
+It has no cold-summary fallback.
+On eligible direct Anthropic and OpenAI or OpenRouter Responses routes, it attaches a native checkpoint after the last answer instead of replacing stored runs with a text summary.
+Idle compaction sends no standalone Matrix notice; a completed summary or checkpoint appears in the next visible reply's compaction seam.
+It also appears in logs, the usage ledger, and `compaction:before` and `compaction:after` hooks with `kind="idle"`.
 
 Set `defaults.compaction.idle.enabled: false` or `defaults.compaction.idle: null` to turn it off without changing foreground compaction.
 An agent or team can override `compaction.idle` with `enabled`, `idle_seconds`, `threshold_tokens`, or `threshold_percent`, or set it to `null` to opt out.

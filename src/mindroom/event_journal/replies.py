@@ -637,13 +637,17 @@ class ReplyCreation:
 
 @dataclass(frozen=True, slots=True)
 class PreparedReplyRow:
-    """One reply row's wire payload, prepared after the reply's earlier rows resolved."""
+    """The content to enqueue for one reply row, before its target is decided."""
 
-    payload: Mapping[str, object]
+    payload: Mapping[str, object] | None = None
+    response_intent: Mapping[str, object] | None = None
     result: Mapping[str, object] | None = None
-    permanent_failure_reason: str | None = None
-    # The body an edit carries when the reply's create binds its target only after this row is prepared.
-    new_text: str | None = None
+
+    def __post_init__(self) -> None:
+        """A prepared reply row carries either wire content or a response to materialize."""
+        if (self.payload is None) == (self.response_intent is None):
+            msg = "A prepared reply row requires exactly one of payload or response_intent"
+            raise ValueError(msg)
 
 
 @dataclass(frozen=True, slots=True)

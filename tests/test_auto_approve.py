@@ -22,7 +22,7 @@ from mindroom.approval.auto_approve_windows import (
     room_auto_approve_windows,
     start_auto_approve,
 )
-from mindroom.approval.manager import ApprovalManager
+from mindroom.approval.manager import ApprovalActionResult, ApprovalManager
 from mindroom.approval.response import plan_approval_calls
 from mindroom.approval.tool_approval import human_gate
 from mindroom.commands import auto_approve_commands
@@ -501,7 +501,7 @@ async def test_auto_approve_command_approves_cards_already_waiting_in_the_thread
     """Turning the window on approves the sender's pending cards in that thread through the normal action path."""
     manager = MagicMock(spec=ApprovalManager)
     manager.pending_card_event_ids = AsyncMock(return_value=("$card-1", "$card-2"))
-    approve = AsyncMock(side_effect=[True, False])
+    approve = AsyncMock(side_effect=[ApprovalActionResult(consumed=True), ApprovalActionResult(consumed=False)])
     monkeypatch.setattr(auto_approve_commands, "get_approval_store", lambda: manager)
     monkeypatch.setattr(auto_approve_commands, "handle_tool_approval_action", approve)
 

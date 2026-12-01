@@ -140,7 +140,7 @@ class ReactionDispatcher:
             )
             approval_claimed = True
 
-        approval_handled = await handle_tool_approval_action(
+        result = await handle_tool_approval_action(
             room=room,
             sender_id=event.sender,
             config=self.deps.runtime.config,
@@ -153,7 +153,7 @@ class ReactionDispatcher:
             before_consume=None if approval_claimed else claim_approval_reaction,
             membership_index=self.deps.runtime.agent_reply_memberships,
         )
-        return approval_claimed or approval_handled
+        return approval_claimed or result.consumed
 
     async def _maybe_handle_stop_reaction(
         self,

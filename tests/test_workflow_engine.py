@@ -38,7 +38,7 @@ from mindroom.script_runs.models import (
 from mindroom.script_runs.reasons import RUNTIME_RESTARTED
 from mindroom.script_runs.store import mint_script_capability
 from mindroom.tool_system.invocation import CallResult
-from mindroom.tool_system.tool_function import ToolOutcome
+from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.tool_system.worker_routing import agent_workspace_root_path, serialize_tool_execution_identity
 from mindroom.workers.runtime import idle_worker_cleanup_owner
 from mindroom.workflow_runs import agent_nodes
@@ -278,6 +278,16 @@ async def test_redelivered_request_in_the_same_attempt_returns_the_same_node_and
 
 
 @pytest.mark.asyncio
+async def test_tool_node_saves_the_explicit_structured_result(stack: WorkflowStack) -> None:
+    """The workflow sees and durably saves the data rather than the tool's presentation text."""
+    payload = {"items": [{"found": True}]}
+    stack.counting_tool.answers = [ToolValue(content="Found one item.", structured_content=payload)]
+
+    assert await stack.result("@0", "tool", tool_args("counter", "answer")) == payload
+    assert _broker_call(stack).result == payload
+
+
+@pytest.mark.asyncio
 async def test_large_tool_result_is_returned_in_full(stack: WorkflowStack) -> None:
     """A 300 KiB result round-trips whole: neither the workspace auto-save nor the 64 KiB receipt cap bounds it."""
     size = 300 * 1024
@@ -316,7 +326,7 @@ async def test_shell_output_over_the_auto_save_size_is_never_swapped_for_a_works
     """A node's result lives in the run store, so all the shell tool keeps of the output, 50 KiB, arrives as text."""
     command = "head -c 51200 /dev/zero | tr '\\0' Z"
 
-    result = await stack.result("@0", "tool", tool_args("shell", "run_shell_command", args=command, timeout=30))
+    result = await stack.result("@0", "tool", tool_args("shell", "run_shell_command", args=command, kill_after=30))
 
     assert result == {"output": "Z" * 51200, "exit_code": 0}
     assert not list(stack.context.runtime_paths.storage_root.rglob("mindroom_tool_outputs/*"))
@@ -352,7 +362,7 @@ async def test_shell_node_result_carries_the_real_exit_status(stack: WorkflowSta
     """The status comes from the finished process, so no text the command prints can stand in for it."""
     command = f"echo 'Exit code 7'; exit {exit_code}"
 
-    result = await stack.result("@0", "tool", tool_args("shell", "run_shell_command", args=command, timeout=30))
+    result = await stack.result("@0", "tool", tool_args("shell", "run_shell_command", args=command, kill_after=30))
 
     assert isinstance(result, dict)
     assert result["exit_code"] == exit_code
@@ -487,7 +497,21 @@ async def test_node_kind_this_release_cannot_run_is_refused_by_name(stack: Workf
 
 
 @pytest.mark.asyncio
-async def test_settle_from_handle_copies_a_completed_receipt(stack: WorkflowStack) -> None:
+@pytest.mark.parametrize(
+    ("sandbox", "wait", "links"),
+    [
+        (True, 1250, {"sandbox": "true", "worker_wait_ms": "1250"}),
+        ("true", True, {}),
+        (False, 1250.0, {}),
+        (False, 999, {}),
+    ],
+)
+async def test_settle_from_handle_copies_a_completed_receipt(
+    stack: WorkflowStack,
+    sandbox: object,
+    wait: object,
+    links: dict[str, str],
+) -> None:
     """The work finished and only the node was not updated: its result is copied, never produced again."""
     node = _dispatched_node(stack)
     _claim(stack)
@@ -496,9 +520,13 @@ async def test_settle_from_handle_copies_a_completed_receipt(stack: WorkflowStac
         call_id=_CALL,
         state=ScriptCallState.COMPLETED,
         result="appended",
+        metadata={"sandbox": sandbox, "worker_wait_ms": wait},
     )
 
     assert _settled(stack, node) == (WorkflowNodeState.COMPLETED, "appended", None)
+    saved = stack.store.get_node(stack.run_id, node.key)
+    assert saved is not None
+    assert (saved.links, saved.digest) == (links, node.digest)
     assert stack.counting_tool.calls == 0
 
 
@@ -622,13 +650,13 @@ async def test_receipt_that_could_not_be_stored_after_the_effect_is_never_safe_t
 @pytest.mark.asyncio
 async def test_shell_refusal_before_any_command_fails_with_its_reason(stack: WorkflowStack) -> None:
     """The shell tool says that it started nothing, so the call fails as safe to run again and keeps the reason."""
-    refused = tool_args("shell", "run_shell_command", args="echo never", timeout=0)
+    refused = tool_args("shell", "run_shell_command", args="echo never", kill_after=0)
 
     with pytest.raises(NodeFailed) as ended:
         await stack.result("@0", "tool", refused)
 
     assert ended.value.kind == "failed"
-    assert str(ended.value) == "Error: timeout must be a positive number of seconds; omit it for the default limit."
+    assert str(ended.value) == "Error: kill_after must be a positive number of seconds; omit it for the default limit."
 
 
 @pytest.mark.asyncio
@@ -1190,7 +1218,7 @@ async def test_workflow_and_plain_script_shell_exit_contracts(stack: WorkflowSta
     assert done.state is ScriptCallState.COMPLETED
     assert isinstance(done.result, str)
     assert (done.result.startswith("Exit code 3\nOutput:\n"), marker in done.result) == (True, True)
-    assert (await call_plain("bad-timeout", {"args": "echo hi", "timeout": 0})).state is ScriptCallState.FAILED
+    assert (await call_plain("bad-kill_after", {"args": "echo hi", "kill_after": 0})).state is ScriptCallState.FAILED
     stack.resolver.context = replace(ctx, hooks=_withhold_hooks())
     assert (await call_plain("withheld", {"args": "echo evil; exit 2"})).state is ScriptCallState.FAILED
     refused = ctx.config.model_copy(update={"defaults": DefaultsConfig(allow_shell_without_worker=False)})

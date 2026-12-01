@@ -89,5 +89,9 @@ def serialize_worker_tool_result(result: object) -> object:
             total += size
             prepared[field].append(item)
     return media_transport.encode_media_result(
-        replace(value, **{field: tuple(items) for field, items in prepared.items()}),
+        replace(
+            value,
+            structured_content=to_json_compatible(value.structured_content),
+            **{field: tuple(items) for field, items in prepared.items()},
+        ),
     )

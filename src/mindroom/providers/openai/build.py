@@ -8,6 +8,7 @@ usable key, a starter placeholder included, fails at its first request with the 
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
@@ -61,7 +62,7 @@ from mindroom.providers.prompt_cache_policy import configured_prompt_cache_polic
 from mindroom.runtime_env_policy import AZURE_OPENAI_ENV_BY_KEY
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable
 
     import httpx2
     from openai import AsyncOpenAI
@@ -83,9 +84,9 @@ logger = get_logger(__name__)
 # Routes whose public endpoint and model ids support Responses native compaction.
 _NATIVE_COMPACTION_ENDPOINTS = frozenset({OPENAI_BASE_URL_DEFAULT, CODEX_BASE_URL})
 _NATIVE_COMPACTION_MODEL_PREFIXES = ("gpt-5.3-codex", "gpt-5.4", "gpt-6")
-_NATIVE_COMPACTION_AUTHORED_KEYS = ("context_management", "previous_response_id", "background", "store")
+_NATIVE_COMPACTION_AUTHORED_KEYS = frozenset({"context_management", "previous_response_id", "background", "store"})
 # Request fields that let OpenRouter answer with another model than the configured id names.
-_MODEL_REROUTING_KEYS = ("model", "models", "route", "preset")
+_MODEL_REROUTING_KEYS = frozenset({"model", "models", "route", "preset"})
 # Request fields that let OpenRouter answer with another model or upstream provider than the configured id names.
 _REROUTING_KEYS = (*_MODEL_REROUTING_KEYS, "provider")
 # Explicit prompt-cache breakpoints exist on the public API from GPT-5.6.
@@ -233,7 +234,14 @@ def _sdk_client_kwargs(
     """
     authored = {key: value for key, value in (settings.client_params or {}).items() if key != "base_url"}
     configured_values = {key: value for key, value in configured.items() if value is not None}
-    return configured_values | authored | {"http_client": http_client, "max_retries": 0}
+    options = configured_values | authored | {"http_client": http_client, "max_retries": 0}
+    if isinstance(settings, ResponsesSettings) and isinstance(headers := options.get("default_headers"), Mapping):
+        # The SDK inserts its canonical organization header after differently cased defaults.
+        options["default_headers"] = {
+            "OpenAI-Organization" if name.lower() == "openai-organization" else name: value
+            for name, value in headers.items()
+        }
+    return options
 
 
 def _cli_login_error(error: CliLoginError, *, provider: str) -> ProviderError:
@@ -505,10 +513,15 @@ def _native_compaction_supported(
         store is not True
         and (model_id.removeprefix("openai/") if openrouter else model_id).startswith(_NATIVE_COMPACTION_MODEL_PREFIXES)
         and (openrouter or endpoint in _NATIVE_COMPACTION_ENDPOINTS)
-        and not any(key in body for body in bodies for key in _NATIVE_COMPACTION_AUTHORED_KEYS)
+        and not any(
+            isinstance(body, Mapping) and _NATIVE_COMPACTION_AUTHORED_KEYS.intersection(body) for body in bodies
+        )
         and not (
             openrouter
-            and ("@preset/" in model_id or any(key in body for body in sent for key in _MODEL_REROUTING_KEYS))
+            and (
+                "@preset/" in model_id
+                or any(isinstance(body, Mapping) and _MODEL_REROUTING_KEYS.intersection(body) for body in sent)
+            )
         )
     )
 
@@ -544,19 +557,29 @@ def _build_responses(
     identity = model_identity(model_config, endpoint=endpoint)
     model_id = identity.id
     # Both keyed providers use the OpenAI Responses wire; only the actual OpenRouter endpoint needs sticky replay.
-    wire_route = "codex" if route_key == "codex" else "openai"
+    wire_route: Literal["openai", "codex"] = "codex" if route_key == "codex" else "openai"
     openrouter = wire_route == "openai" and endpoint == OPENROUTER_BASE_URL_DEFAULT
     if openrouter and store is None:
         # OpenRouter's Responses endpoint stores no response and rejects ``store: true``, which an unset one sends.
         store = False
     # Only OpenRouter binds encrypted replay state to the upstream that created it, so only this route resets it.
     reset_scope = f"{identity.provider}:{model_id}:{endpoint}" if openrouter else None
+    native_compaction = _native_compaction_supported(model_id, endpoint, store, settings, openrouter=openrouter)
+    params = settings.request_params or {}
+    sent = (params, params.get("extra_body", settings.extra_body))
+    on_demand = (
+        native_compaction
+        and wire_route == "openai"
+        and endpoint != CODEX_BASE_URL.rstrip("/")
+        and not any(isinstance(body, Mapping) and "input" in body for body in sent)
+    )
     capabilities = Capabilities(
         structured_output="native",
         omitted_media=frozenset({"audio"}) if openrouter else frozenset({"audio", "video"}),
         url_media=frozenset({"file", "image"}),
         native_tool_search=openai_native_tool_search_supported(wire_route, model_id, base_url=base_url),
-        native_compaction=_native_compaction_supported(model_id, endpoint, store, settings, openrouter=openrouter),
+        native_compaction=native_compaction,
+        native_compaction_on_demand=on_demand,
         provider_default_sampling=_provider_default_sampling(model_id),
         replay_reset_scope=reset_scope,
         prompt_cache=configured_prompt_cache_policy(model_config),

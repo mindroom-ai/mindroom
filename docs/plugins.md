@@ -336,6 +336,7 @@ def greeter_tools() -> type[GreeterTools]:
 ```
 
 Each `@tool` method, synchronous or `async`, is a function the model can call, and `@tool(name="...")` offers it under another name.
+With Plugin API `1.48`, `@tool(returns="...")` records a short return-shape hint for programmatic discovery without changing the model's tool schema.
 The model reads its docstring as its description, its `Args:` entries as parameter descriptions, and its annotations as parameter types.
 A `@tool` method receives only the model's arguments, so MindRoom refuses one that takes `agent`, `team`, or `run_context`; read the call through `current_call()` instead.
 Annotations are read when an agent is built, so import the types they name at runtime, not only under `TYPE_CHECKING`.
@@ -347,6 +348,9 @@ A `str` parameter receives the model's string unchanged, and a `Literal[...]` pa
 A parameter with a default, such as `title: str | None = None`, receives a model's `"none"` or `"null"`, in any case, as `None` unless that exact string is one of its choices.
 Other parameters receive a model's `"none"`, `"null"`, `"true"`, or `"false"` string, in any case, as `None` or a boolean.
 To return media alongside text, return a `ToolValue` carrying `Image`, `Audio`, `Video`, or `File` values imported from `mindroom.plugin_api` (a plugin that imports `Image`, `Audio`, `Video`, or `File` states `"mindroom_plugin_api": "1.37"`).
+For structured callers, pass a non-null JSON value as `structured_content` when constructing a `ToolValue`; text callers still receive `content`.
+If a `tool:result_transform` hook checks the text, callers get the checked text and any media, not the separate JSON value.
+Plugins using `returns` or `structured_content` declare `"mindroom_plugin_api": "1.48"` in their manifest.
 
 Assign the tool to agents like any built-in tool:
 
@@ -2188,6 +2192,52 @@ A gate therefore admits only requests whose `Sec-Fetch-Site` is `same-origin`, a
 The `__Host-` prefix keeps a page on another host from setting the cookie, and `SameSite=None` with `Partitioned` lets MindRoom Chat's frames, which are cross-site, keep it while no other site's frames get it.
 Safari keeps no `Secure` cookie on `http://localhost`, so try such a gate in Safari only over HTTPS.
 A plugin that uses `origin_module`, `plugin_origin_url`, or `client_origins` states `"mindroom_plugin_api": "1.23"` in its manifest, and `"1.25"` when a tool calls `plugin_origin_url`.
+
+## Deciding approvals from a plugin
+
+A plugin can offer a tool call's requester another place to answer its [approval card](tool-approval.md), such as a chat message with buttons, by calling `decide_tool_approval` from `mindroom.plugin_api` with the `approval_id` that [`approval:requested`](hooks.md#event-notes) reported:
+
+```python
+# plugin.py
+from mindroom.plugin_api import ApprovalRequestedContext, decide_tool_approval, hook
+
+
+@hook("approval:requested")
+async def offer_buttons(ctx: ApprovalRequestedContext) -> None:
+    # Show the requester the tool and arguments preview; link to the Matrix card if truncated.
+    # If ctx.approval.scheduled_for is not None, show when the scheduled call will run.
+    # Offer approve buttons only if ctx.approval.approvable, with timed options from ctx.approval.auto_approve_minutes.
+    ...
+
+
+async def on_button(approval_id: str, user_id: str, choice: str) -> None:
+    # user_id is the Matrix ID of the person who pressed the button, as the plugin verified it.
+    if choice == "deny":
+        await decide_tool_approval(approval_id, acting_user_id=user_id, approve=False, reason="Denied from Slack")
+    elif choice == "once":
+        await decide_tool_approval(approval_id, acting_user_id=user_id, approve=True)
+    else:
+        await decide_tool_approval(approval_id, acting_user_id=user_id, approve=True, auto_approve_minutes=int(choice))
+```
+
+Before offering an approve button, check `ctx.approval.approvable` and `ctx.approval.arguments_truncated`.
+If the preview is truncated but the card is approvable, direct the requester to the Matrix card to review the full arguments.
+If the card is not approvable, offer only a deny button: approving raises `ToolApprovalDecisionRefusedError` without deciding the card, while denying still works.
+
+`await decide_tool_approval(approval_id, *, acting_user_id, approve, auto_approve_minutes=None, reason=None)` records the requester's decision and edits the card.
+It also resumes a waiting reply or background job, or authorizes a scheduled call on approval.
+`approve` must be a `bool`.
+`auto_approve_minutes`, if given, must be an `int` of 5, 10, or 30 and is only valid with `approve=True`; it starts [auto-approval for that long](tool-approval.md#auto-approval-for-a-few-minutes).
+`reason` must be a `str` or `None`.
+A reason is only valid with `approve=False`; passing one with `approve=True` raises `ValueError`.
+Invalid argument types or values raise `TypeError` or `ValueError`.
+It returns a `ToolApprovalDecisionResult` whose `status` is `"decided"` when the requested decision was recorded, `"already_decided"` when the approval was already decided or expired, or `"not_found"` for an unknown or no longer available request card.
+`acting_user_id` must identify the approval's requester, who must currently be a joined member of the card's room and allowed to use its agent there. Otherwise the decision raises `ToolApprovalDecisionRefusedError`.
+A timed approval also raises `ToolApprovalDecisionRefusedError` if the card does not offer it or can no longer start a grant, for example after a configuration change.
+It raises `RuntimeError` if MindRoom is not running, if the agent that posted the card is not in its room, if the homeserver's current membership could not be verified, or if called during a tool call.
+MindRoom trusts the `acting_user_id` it is given, so the plugin must verify who answered, such as by mapping a Slack user to the Matrix ID they linked, before deciding for them.
+**Security for Matrix-based plugins:** Verify the sender is a real human and ignore messages marked `io.mindroom.agent_authored`, even when their Matrix sender looks like the requester. Otherwise an agent could trigger approvals on a user's behalf.
+A plugin that uses it declares `"mindroom_plugin_api": "1.47"` in its manifest.
 
 ## People, agents, and administrators
 

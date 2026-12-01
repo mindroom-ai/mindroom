@@ -99,17 +99,18 @@ def _encode_media(media: _Media) -> dict[str, Any]:
 def encode_media_result(result: object) -> dict[str, object]:
     """Encode JSON data or a bounded tool value without resolving resources."""
     if isinstance(result, ToolValue):
-        media = (result.images, result.audios, result.videos, result.files)
-        if sum(map(len, media)) > MAX_MEDIA_COUNT:
+        media = {field: getattr(result, field) for field in _MEDIA_MODELS}
+        if sum(map(len, media.values())) > MAX_MEDIA_COUNT:
             raise _invalid()
-        total = sum(len(item.content) for items in media for item in items if isinstance(item.content, bytes))
+        total = sum(len(item.content) for items in media.values() for item in items if isinstance(item.content, bytes))
         if total > MAX_TOTAL_MEDIA_BYTES:
             raise _invalid()
         value: dict[str, object] = {"version": 1, "kind": "tool_result", "content": result.content}
-        for field, items in zip(_MEDIA_MODELS, media, strict=True):
+        if result.structured_content is not None:
+            value["structured_content"] = result.structured_content
+        for field, items in media.items():
             value[field] = [_encode_media(item) for item in items]
     else:
-        _json_size(result, _MAX_CONTENT_CHARS)
         value = {"version": 1, "kind": "json", "value": result}
     payload: dict[str, object] = {_KEY: value}
     decode_media_result(payload)
@@ -168,7 +169,8 @@ def decode_media_result(payload: object) -> object:
     # and workers never write the key. A worker may run an earlier release than its primary while a deployment rolls out.
     # Handling: the key is still accepted and bounded with the media's metadata, then ignored, as nothing reads it.
     # Coverage: tests/test_worker_media.py::test_a_worker_envelope_with_the_tools_metadata_still_decodes.
-    if value.get("kind") != "tool_result" or set(value) not in (required, required | {"metadata"}):
+    optional = {"metadata", "structured_content"}
+    if value.get("kind") != "tool_result" or not required <= value.keys() <= required | optional:
         raise _invalid()
     return _decode_tool_value(value)
 
@@ -178,6 +180,9 @@ def _decode_tool_value(value: dict[str, Any]) -> ToolValue:
     metadata = value.get("metadata")
     if not isinstance(content, str) or len(content) > _MAX_CONTENT_CHARS:
         raise _invalid()
+    structured_content = value.get("structured_content")
+    if structured_content is not None:
+        _json_size(structured_content, _MAX_CONTENT_CHARS - len(content))
     if metadata is not None and not isinstance(metadata, dict):
         raise _invalid()
     metadata_size = _json_size(metadata, _MAX_METADATA_CHARS)
@@ -201,7 +206,11 @@ def _decode_tool_value(value: dict[str, Any]) -> ToolValue:
         if total > MAX_TOTAL_MEDIA_BYTES:
             raise _invalid()
         decoded[item.field].append(media)
-    return ToolValue(content=content, **{field: tuple(items) for field, items in decoded.items()})
+    return ToolValue(
+        content=content,
+        structured_content=structured_content,
+        **{field: tuple(items) for field, items in decoded.items()},
+    )
 
 
 def _decode_media_entry(item: _EncodedMedia) -> tuple[_Media, bytes]:

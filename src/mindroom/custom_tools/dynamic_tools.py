@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
-import re
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -14,8 +12,15 @@ from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.llm.tool_search import arguments_object
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool
+from mindroom.tool_system.dynamic_toolkits import search_definitions
 from mindroom.tool_system.invocation import current_tool_call
-from mindroom.tool_system.tool_access import tool_definition
+from mindroom.tool_system.tool_access import (
+    bm25_corpus_stats,
+    bm25_query_groups,
+    bm25_term_score,
+    tokenize_search_text,
+    tool_definition,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
@@ -23,36 +28,6 @@ if TYPE_CHECKING:
     from mindroom.tool_system.dynamic_toolkits import DeferredToolkit
 
 
-_CHUNK_RE = re.compile(r"[A-Za-z0-9]+")
-_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
-_CAMEL_UPPER_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
-_STOP_WORDS = frozenset(
-    {
-        "a",
-        "an",
-        "and",
-        "are",
-        "as",
-        "at",
-        "be",
-        "by",
-        "for",
-        "from",
-        "in",
-        "is",
-        "it",
-        "of",
-        "on",
-        "or",
-        "that",
-        "the",
-        "this",
-        "to",
-        "with",
-    },
-)
-_BM25_K1 = 1.2
-_BM25_B = 0.75
 _NAME_WEIGHT = 3.0
 _DOMAIN_WEIGHT = 1.5
 _NAMESPACE_WEIGHT = 0.5
@@ -72,65 +47,13 @@ _CALL_TOOL_PARAMETERS = {
 }
 
 
-def _camel_parts(chunk: str) -> list[str]:
-    split = _CAMEL_UPPER_RE.sub(r"\1 \2", _CAMEL_BOUNDARY_RE.sub(r"\1 \2", chunk))
-    return split.lower().split()
-
-
-def _stem(word: str) -> str:
-    if len(word) > 4 and word.endswith("ies"):
-        return f"{word[:-3]}y"
-    if len(word) > 4 and word.endswith(("ches", "shes", "sses", "xes", "zes")):
-        return word[:-2]
-    if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
-        return word[:-1]
-    return word
-
-
 def _alias_terms(*candidates: str) -> set[str]:
     terms: set[str] = set()
     # A toolkit's other names find it too.
     for candidate in candidates:
         if (canonical := canonical_tool_name(candidate)) != candidate:
-            terms.update(_tokenize(canonical))
+            terms.update(tokenize_search_text(canonical))
     return terms
-
-
-def _tokenize(text: str) -> list[str]:
-    tokens: list[str] = []
-    for chunk in _CHUNK_RE.findall(text):
-        parts = _camel_parts(chunk)
-        tokens.extend(_stem(part) for part in parts if part not in _STOP_WORDS)
-        if len(parts) > 1 and (whole := chunk.lower()) not in _STOP_WORDS:
-            tokens.append(_stem(whole))
-    return tokens
-
-
-def _chunk_query_groups(chunk: str, *, drop_stop_words: bool) -> list[frozenset[str]]:
-    parts = _camel_parts(chunk)
-    selected = [part for part in parts if part not in _STOP_WORDS] if drop_stop_words else parts
-    whole_raw = chunk.lower()
-    whole = _stem(whole_raw)
-    whole_terms = {whole, *_alias_terms(whole_raw, whole)} if len(parts) > 1 else set()
-    if not selected:
-        if len(parts) > 1 and whole_raw not in _STOP_WORDS:
-            return [frozenset(whole_terms)]
-        return []
-    groups: list[frozenset[str]] = []
-    for part in selected:
-        stemmed = _stem(part)
-        groups.append(frozenset({stemmed, *_alias_terms(part, stemmed), *whole_terms}))
-    return groups
-
-
-def _query_term_groups(query: str) -> list[frozenset[str]]:
-    chunks = _CHUNK_RE.findall(query)
-    if not chunks:
-        return []
-    raw_groups = [group for chunk in chunks for group in _chunk_query_groups(chunk, drop_stop_words=True)]
-    if not raw_groups:
-        raw_groups = [group for chunk in chunks for group in _chunk_query_groups(chunk, drop_stop_words=False)]
-    return list(dict.fromkeys(raw_groups))
 
 
 @dataclass(slots=True)
@@ -217,7 +140,7 @@ class DynamicToolsToolkit(Toolkit):
 
         """
         raw_query = query.strip().lower()
-        query_groups = _query_term_groups(query)
+        query_groups = bm25_query_groups(query, aliases=_alias_terms)
         # No function name lacks word characters, so a query without them can only browse.
         if not query_groups:
             return self._listing()
@@ -382,21 +305,20 @@ def _domain_instructions(matched: Iterable[DeferredToolkit]) -> dict[str, str]:
 
 
 def _function_definitions(deferred: DeferredToolkit) -> list[dict[str, Any]]:
-    return [tool_definition(function.definition()) for function in deferred.functions]
+    return [tool_definition(definition) for definition in search_definitions(deferred)]
 
 
 def _index_functions(deferred_toolkits: Sequence[DeferredToolkit]) -> list[_IndexedFunction]:
     docs: list[_IndexedFunction] = []
     for deferred in deferred_toolkits:
-        domain_terms = frozenset(_tokenize(deferred.deferral.domain_name))
-        namespace_terms = frozenset(_tokenize(deferred.deferral.description))
+        domain_terms = frozenset(tokenize_search_text(deferred.deferral.domain_name))
+        namespace_terms = frozenset(tokenize_search_text(deferred.deferral.description))
         for definition in _function_definitions(deferred):
-            name_terms = frozenset(_tokenize(definition["name"]))
-            detail_tokens = _tokenize(definition["description"])
+            name_terms = frozenset(tokenize_search_text(definition["name"]))
+            detail_counts = Counter(tokenize_search_text(definition["description"]))
             for parameter_name in definition["parameters"].get("properties", {}):
-                detail_tokens.extend(_tokenize(parameter_name))
-            detail_counts = Counter(detail_tokens)
-            all_terms = name_terms | domain_terms | frozenset(detail_counts) | namespace_terms
+                detail_counts.update(tokenize_search_text(parameter_name))
+            all_terms = name_terms.union(domain_terms, detail_counts, namespace_terms)
             docs.append(
                 _IndexedFunction(
                     deferred,
@@ -404,7 +326,7 @@ def _index_functions(deferred_toolkits: Sequence[DeferredToolkit]) -> list[_Inde
                     name_terms,
                     domain_terms,
                     detail_counts,
-                    len(detail_tokens),
+                    detail_counts.total(),
                     namespace_terms,
                     all_terms,
                 ),
@@ -418,10 +340,7 @@ def _bm25_term_score(doc: _IndexedFunction, term: str, idf: float, avg_detail_le
         + (_DOMAIN_WEIGHT if term in doc.domain_terms else 0.0)
         + (_NAMESPACE_WEIGHT if term in doc.namespace_terms else 0.0)
     )
-    if tf := doc.detail_counts.get(term, 0):
-        denom = tf + _BM25_K1 * (1.0 - _BM25_B + _BM25_B * (doc.detail_length / avg_detail_length))
-        weight += (tf * (_BM25_K1 + 1.0)) / denom
-    return idf * weight
+    return bm25_term_score(doc.detail_counts[term], doc.detail_length, avg_detail_length, idf, field_weight=weight)
 
 
 def _rank_functions(
@@ -429,15 +348,7 @@ def _rank_functions(
     query_groups: Sequence[frozenset[str]],
     raw_query: str,
 ) -> list[_SearchMatch]:
-    if not docs:
-        return []
-    n = len(docs)
-    doc_freq: Counter[str] = Counter()
-    for doc in docs:
-        doc_freq.update(doc.all_terms)
-    avg_detail_length = (sum(doc.detail_length for doc in docs) / n) or 1.0
-    query_terms = {term for group in query_groups for term in group}
-    idfs = {term: math.log(1.0 + (n - doc_freq[term] + 0.5) / (doc_freq[term] + 0.5)) for term in query_terms}
+    idfs, avg_detail_length = bm25_corpus_stats(((doc.all_terms, doc.detail_length) for doc in docs), query_groups)
 
     matches: list[_SearchMatch] = []
     for doc in docs:

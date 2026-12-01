@@ -48,10 +48,11 @@ def enqueue_delivery(
     event_type: str,
     room_id: str,
     thread_id: str | None,
-    payload: Mapping[str, object],
+    payload: Mapping[str, object] | None = None,
+    response_intent: Mapping[str, object] | None = None,
     result: Mapping[str, object] | None,
     edits_event_id: str | None,
-    permanent_failure_reason: str | None,
+    permanent_failure_reason: str | None = None,
     edit_target_pending: bool = False,
     reply_id: str | None = None,
     span_id: str | None = None,
@@ -124,6 +125,7 @@ def enqueue_delivery(
         membership_epoch=membership_epoch,
         thread_id=thread_id,
         payload=payload,
+        response_intent=response_intent,
         result=result,
         edits_event_id=edits_event_id,
         edit_target_pending=edit_target_pending,
@@ -143,7 +145,8 @@ def enqueue_final_answer(
     event_type: str,
     room_id: str,
     thread_id: str | None,
-    payload: Mapping[str, object],
+    payload: Mapping[str, object] | None = None,
+    response_intent: Mapping[str, object] | None = None,
     result: Mapping[str, object] | None,
     edits_event_id: str | None,
     permanent_failure_reason: str | None,
@@ -164,6 +167,7 @@ def enqueue_final_answer(
         room_id=room_id,
         thread_id=thread_id,
         payload=payload,
+        response_intent=response_intent,
         result=result,
         edits_event_id=edits_event_id,
         permanent_failure_reason=permanent_failure_reason,
@@ -215,6 +219,7 @@ def record_permanent_failure(
     delivery_id: str,
     stage: DeliveryStage,
     reason: str,
+    expected_response_intent: Mapping[str, object] | None = None,
 ) -> PermanentDeliveryFailure:
     """Stop retrying one refused payload, applying the rule of every reply row the refusal fails."""
     failed_rows, acknowledged = outbox.record_permanent_failure(
@@ -223,6 +228,7 @@ def record_permanent_failure(
         delivery_id=delivery_id,
         stage=stage,
         reason=reason,
+        expected_response_intent=expected_response_intent,
     )
     effects: list[PostCommitEffect] = []
     for failed_id, failed_stage in failed_rows:
@@ -430,12 +436,7 @@ def enqueue_reply_row(
         and stage is not DeliveryStage.INITIAL
         and replies.has_unresolved_rows(transaction, principal_id, reply.reply_id)
     )
-    row_fields = {
-        "reply_id": reply.reply_id,
-        "span_id": span.span_id,
-        "reply_sequence": row.sequence,
-        "reply_row": ReplyRowFacts(placeholder_only=request.placeholder_only, new_text=prepared.new_text),
-    }
+    facts = ReplyRowFacts(placeholder_only=request.placeholder_only)
     if stage is DeliveryStage.EDIT:
         delivery_id = replies.edit_delivery_id(span.delivery_id, row.sequence)
         if not claim_membership_epoch(
@@ -455,11 +456,14 @@ def enqueue_reply_row(
             membership_epoch=reply.membership_epoch,
             thread_id=reply.thread_id,
             payload=prepared.payload,
+            response_intent=prepared.response_intent,
             result=prepared.result,
             edits_event_id=edits_event_id,
             edit_target_pending=edit_target_pending,
-            permanent_failure_reason=prepared.permanent_failure_reason,
-            **row_fields,
+            reply_id=reply.reply_id,
+            span_id=span.span_id,
+            reply_sequence=row.sequence,
+            reply_row=facts,
         )
     else:
         delivery_id = span.delivery_id
@@ -474,25 +478,18 @@ def enqueue_reply_row(
             room_id=reply.room_id,
             thread_id=reply.thread_id,
             payload=prepared.payload,
+            response_intent=prepared.response_intent,
             result=prepared.result,
             edits_event_id=edits_event_id,
-            permanent_failure_reason=prepared.permanent_failure_reason,
             edit_target_pending=edit_target_pending,
-            **row_fields,
+            reply_id=reply.reply_id,
+            span_id=span.span_id,
+            reply_sequence=row.sequence,
+            reply_row=facts,
         )
     if transaction_id is None:
         raise ReplyRowRefusedError
     applied = replies.apply(transaction, principal_id, transition)
-    if prepared.permanent_failure_reason is not None:
-        # A payload refused before any send fails its row now, as a refusal from Matrix would.
-        refused = outbox.load(transaction, principal_id, delivery_id=delivery_id, stage=stage)
-        assert refused is not None
-        failed = replies.fail_row(transaction, principal_id, refused)
-        if failed is not None:
-            applied = AppliedTransition(
-                transition=transition,
-                post_commit=(*applied.post_commit, *failed.post_commit),
-            )
     return ReplyRowEnqueue(
         applied=applied,
         delivery_id=delivery_id,

@@ -28,8 +28,8 @@ from mindroom.approval.resume import ResumeRunner
 from mindroom.config.main import Config
 from mindroom.constants import CONTINUED_RUNS_METADATA_KEY, resolve_runtime_paths
 from mindroom.delegation.cost import (
-    carried_receipts,
-    receipts_metadata,
+    SubagentCost,
+    carried_subagent_cost,
     receive_subagent_cost,
     received_subagent_cost_usd,
 )
@@ -124,7 +124,8 @@ def replay_run_metadata(turn: InterruptedTurn, jobs: Mapping[str, str | None]) -
     """
     if not turn.attempts:
         return {}
-    received = receipts_metadata(carried_receipts(turn.ran, jobs))
+    cost = SubagentCost.from_metadata(*turn.ran.values())
+    received = carried_subagent_cost(turn.ran, jobs, cost).to_metadata()
     return with_prior_usage({CONTINUED_RUNS_METADATA_KEY: turn.attempts, **received}, turn.usage) or {}
 
 

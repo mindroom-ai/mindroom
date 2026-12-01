@@ -383,6 +383,72 @@ async def test_outbox_upgrade_keeps_rows_and_admits_edit_stage(legacy_database: 
 
 
 @pytest.mark.asyncio
+async def test_outbox_response_intent_upgrade(legacy_database: _LegacyDatabase) -> None:
+    """Keep pre-intent rows (including reply columns), and admit only valid payload/intent states."""
+    store = legacy_database.open()
+    principal = store.principal("agent@alice")
+    identity = {"delivery_id": "legacy", "stage": DeliveryStage.FINAL}
+    await principal.enqueue_matrix_delivery(
+        **identity,
+        room_id="!room:example.org",
+        thread_id=None,
+        payload={"body": "old"},
+    )
+    assert await principal.claim_matrix_delivery(**identity, sending_device_id="DEVICE")
+    legacy = await principal.load_matrix_delivery(**identity)
+    await store.close()
+
+    columns = _PRE_REPLY_OUTBOX_COLUMNS + ", reply_id, span_id, reply_sequence, reply_row_json"
+    pre_intent = _PRE_REPLY_OUTBOX.replace("'initial', 'final'", "'initial', 'final', 'edit'").replace(
+        "    PRIMARY KEY",
+        "    reply_id TEXT, span_id TEXT, reply_sequence BIGINT, reply_row_json TEXT,\n    PRIMARY KEY",
+    )
+    legacy_database.execute(
+        "ALTER TABLE matrix_delivery_outbox RENAME TO outbox_current;"  # noqa: S608 - fixed test DDL
+        f"{pre_intent};"
+        f"INSERT INTO matrix_delivery_outbox ({columns}) SELECT {columns} FROM outbox_current;"
+        "DROP TABLE outbox_current;"
+        "UPDATE matrix_delivery_outbox SET reply_id = 'reply-1', span_id = 'span-1', reply_sequence = 5;",
+    )
+    intent = {"content": {"body": "new"}, "new_text": None, "continuation_reply_to_event_id": None}
+    for reopening in (False, True):
+        store = legacy_database.open()
+        try:
+            principal = store.principal("agent@alice")
+            row = await principal.load_matrix_delivery(**identity)
+            assert row is not None
+            assert legacy is not None
+            assert row.payload == legacy.payload
+            assert row.response_intent is None
+            assert row.attempted
+            assert row.sending_device_id == "DEVICE"
+            assert (row.reply_id, row.span_id, row.reply_sequence) == ("reply-1", "span-1", 5)
+            if not reopening:
+                await principal.enqueue_matrix_delivery(
+                    delivery_id="new",
+                    stage=DeliveryStage.FINAL,
+                    room_id="!room:example.org",
+                    thread_id=None,
+                    response_intent=intent,
+                )
+            row = await principal.load_matrix_delivery(delivery_id="new", stage=DeliveryStage.FINAL)
+            assert row is not None
+            assert row.payload is None
+            assert row.response_intent == intent
+            assert not row.attempted
+        finally:
+            await store.close()
+    for invalid in ("response_intent_json = NULL", "attempted = 1", "payload_json = '{}'"):
+        with pytest.raises(
+            (sqlite3.IntegrityError, psycopg.errors.CheckViolation),
+            match="matrix_delivery_outbox_payload_or_intent_check",
+        ):
+            legacy_database.execute(
+                f"UPDATE matrix_delivery_outbox SET {invalid} WHERE delivery_id = 'new'",  # noqa: S608 - fixed test clauses
+            )
+
+
+@pytest.mark.asyncio
 async def test_thread_markers_from_before_walk_versions_are_walked_again(legacy_database: _LegacyDatabase) -> None:
     """A thread marker without a walk version no longer stands, and a room marker still does."""
     room_id = "!room:example.org"

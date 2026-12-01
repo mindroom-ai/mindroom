@@ -55,8 +55,14 @@ from tests.history_helpers import store_fold
 from tests.session_storage.agno_layout import recorded_owner
 from tests.session_storage.goldens import golden_stores
 
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
+
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
+    from typing import TextIO
 
 ROOM = "!room:example.com"
 
@@ -565,6 +571,107 @@ def test_jsonl_and_log_readers_match_structured_fields_and_bound_output(tmp_path
     assert [item["line"] for item in logs.items] == [1, 3]
     assert logs.truncated == 1
     assert len(logs.items[1]["text"]) == debug_report_module._MAX_LOG_LINE_CHARS
+
+
+def test_debug_report_reads_archived_and_live_request_logs_in_order(tmp_path: Path) -> None:
+    """Archive records precede any same-day late appends, and days sort in ascending order."""
+    sources = _sources(tmp_path)
+    sources.llm_request_log_dir.mkdir(parents=True)
+    paths = []
+    for day, archived in [(3, False), (2, False), (1, False), (2, True)]:
+        path = sources.llm_request_log_dir / (f"llm-requests-2026-10-{day:02}.jsonl" + (".zst" if archived else ""))
+        record = json.dumps({"correlation_id": "$user", "request_log_id": path.name}).encode() + b"\n"
+        path.write_bytes(zstd.compress(record) if archived else record)
+        paths.append(path)
+    result = build_debug_report(sources, collect_ids(None, event_ids=["$user"]), generated_at="now")
+    source = result["sources"]["llm_requests"]
+    expected = [paths[2], paths[3], paths[1], paths[0]]
+    assert source["status"] == "ok"
+    assert source["paths"] == [str(path) for path in expected]
+    assert [item["request_log_id"] for item in source["items"]] == [path.name for path in expected]
+
+
+@pytest.mark.parametrize("error_type", [FileNotFoundError, NotADirectoryError, PermissionError])
+def test_debug_report_surfaces_discovery_errors_for_an_existing_log_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error_type: type[OSError],
+) -> None:
+    """Only a missing directory is a missing source; other listing errors reach the report's guard."""
+    sources = _sources(tmp_path)
+    sources.llm_request_log_dir.mkdir(parents=True)
+    iterdir = Path.iterdir
+
+    def fail_on_request_logs(path: Path) -> Iterator[Path]:
+        if path == sources.llm_request_log_dir:
+            msg = "Cannot list request logs"
+            raise error_type(msg)
+        return iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", fail_on_request_logs)
+    result = build_debug_report(sources, collect_ids(None, event_ids=["$user"]), generated_at="now")
+    source = result["sources"]["llm_requests"]
+    assert source["status"] == "error"
+    assert "Cannot list request logs" in source["error"]
+
+
+@pytest.mark.parametrize("archive_listed", [False, True])
+def test_jsonl_reader_handles_a_log_rotating_between_discovery_and_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    archive_listed: bool,
+) -> None:
+    """Follow a newly published archive, but do not reread an archive already in the source list."""
+    plain = tmp_path / "llm-requests-2026-10-03.jsonl"
+    archive = plain.with_suffix(".jsonl.zst")
+    payload = b'{"request_log_id":"rotating","correlation_id":"$user"}\n'
+    plain.write_bytes(payload)
+    paths = [plain]
+    if archive_listed:
+        archive.write_bytes(zstd.compress(payload))
+        paths.insert(0, archive)
+    open_jsonl = debug_report_module._open_jsonl
+
+    def rotate_before_open(path: Path) -> TextIO:
+        if path == plain:
+            archive.write_bytes(zstd.compress(payload))
+            plain.unlink()
+        return open_jsonl(path)
+
+    monkeypatch.setattr(debug_report_module, "_open_jsonl", rotate_before_open)
+    result = _read_jsonl_records(paths, collect_ids(None, event_ids=["$user"]), location=tmp_path)
+    assert result.status == "ok"
+    assert [item["request_log_id"] for item in result.items] == ["rotating"]
+    if not archive_listed:
+        assert result.error is None
+        assert result.paths == [str(archive)]
+
+
+@pytest.mark.parametrize("healthy", [True, False])
+def test_jsonl_reader_isolates_each_corrupt_archive(tmp_path: Path, *, healthy: bool) -> None:
+    """A truncated archive and an invalid header must not hide records in a separate readable file."""
+    corrupt = tmp_path / "invalid.jsonl.zst"
+    truncated = tmp_path / "truncated.jsonl.zst"
+    frame = zstd.compress(b"{}\n")
+    corrupt.write_bytes(b"\x00" + frame[1:])
+    truncated.write_bytes(frame[:-1])
+    good = tmp_path / "valid.jsonl"
+    if healthy:
+        good.write_text('{"correlation_id":"$user","request_log_id":"healthy"}\n', encoding="utf-8")
+    paths = [corrupt, good, truncated]
+    result = _read_jsonl_records(paths, collect_ids(None, event_ids=["$user"]), location=tmp_path)
+    assert result.status == ("ok" if healthy else "error")
+    assert [item["request_log_id"] for item in result.items] == (["healthy"] if healthy else [])
+    assert result.error is not None
+    assert str(corrupt) in result.error
+    assert str(truncated) in result.error
+    # A lookup with only a run ID must not even try to decompress/parse these files.
+    run_only = dataclasses.replace(collect_ids(None), run_ids=frozenset({"run-1"}))
+    skipped = _read_jsonl_records(paths, run_only, location=tmp_path)
+    assert skipped.status == "ok"
+    assert skipped.error is None
+    assert not skipped.items
 
 
 def test_jsonl_reader_matches_a_record_by_its_reply_target_alone(tmp_path: Path) -> None:

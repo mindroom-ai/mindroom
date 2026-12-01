@@ -75,6 +75,7 @@ class EntityFleetHooks:
     reconcile_removed: Callable[[set[str]], Awaitable[set[str]]]
     # End the journal replies of entities that no bot will ever finish.
     end_replies: Callable[[set[str]], Awaitable[None]]
+    on_session_poisoned: Callable[[AgentBot], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -185,7 +186,10 @@ class EntityFleet:
         for bot in bots:
             slot = self._slots[bot.agent_name]
             if slot.sync_task is None or slot.sync_task.done():
-                slot.sync_task = asyncio.create_task(sync_forever_with_restart(bot), name=f"sync_{bot.agent_name}")
+                slot.sync_task = asyncio.create_task(
+                    sync_forever_with_restart(bot, on_session_poisoned=self._hooks.on_session_poisoned),
+                    name=f"sync_{bot.agent_name}",
+                )
 
     def schedule_retries(self, entity_names: Iterable[str]) -> None:
         """Retry each entity's start in the background unless a retry already runs."""

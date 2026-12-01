@@ -20,6 +20,10 @@ from dataclasses import dataclass
 from time import time
 from typing import TYPE_CHECKING, Any, Literal
 
+from mindroom.history.run_visibility import replays_in_scope
+from mindroom.history.types import history_scope_state_from_metadata, owner_scope, replayed_summary_text
+from mindroom.llm.runs import RunStatus
+from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, replay_basis
 from mindroom.session_storage.schema import NON_VISIBLE_RUN_STATUS_SQL, NON_VISIBLE_RUN_STATUS_VALUES, quote_identifier
 from mindroom.session_storage.store import (
     decoded_mapping,
@@ -134,6 +138,64 @@ def latest_top_level_seq(
     if tail is None or (expected_tail is not None and tail[1:] != expected_tail):
         return None
     return tail[0]
+
+
+def attach_native_after_checkpoint(
+    storage: ConversationStore,
+    *,
+    session: ConversationSession,
+    based_on: int | None,
+    tail: tuple[int, str, str],
+    runs: Sequence[AnyRunRecord],
+    checkpoint: dict[str, Any],
+) -> bool:
+    """Add a checkpoint to one unchanged, unfolded answer, without replacing its provenance or touching the session row."""
+    session_id, scope, names = session.session_id, owner_scope(session), storage.names
+    with storage.log_transaction(session_id, session=session) as connection:
+        latest = _rows(connection, names, session_id=session_id, scope_key=scope.key, latest_only=True)
+        if (latest[-1].id if latest else None) != based_on or _latest_top_level_run(
+            connection,
+            names,
+            session_id,
+        ) != tail:
+            return False
+        if connection.execute(
+            f"SELECT 1 FROM {quote_identifier(names.log_runs)} WHERE session_id = ? AND status = ? LIMIT 1",  # noqa: S608
+            (session_id, RunStatus.paused.value),
+        ).fetchone():
+            return False
+        stored = storage.read_log(connection, session_id)
+        expected_state = history_scope_state_from_metadata(session.metadata)
+        if stored is None or history_scope_state_from_metadata(decoded_mapping(stored.row[1])) != expected_state:
+            return False
+        visible = [run for run in stored.runs if replays_in_scope(run, scope)]
+        summary = replayed_summary_text(latest[-1].summary) if latest else None
+        # IDs alone cannot detect save_interrupted_record replacing messages without moving the run's seq.
+        if replay_basis(summary, visible) != checkpoint["basis"] or any(
+            current.status != expected.status or current.messages != expected.messages
+            for current, expected in zip(visible, runs, strict=True)
+        ):
+            return False
+        run = visible[-1]
+        answer = run.messages[-1]
+        if answer.role != "assistant" or answer.from_history:
+            return False
+        table = quote_identifier(names.log_messages)
+        return bool(
+            connection.execute(
+                f"UPDATE {table} SET data = json_set(data, ?, json(?)) "  # noqa: S608
+                "WHERE run_id = ? AND message_id = ? AND folded_by IS NULL "
+                "AND json_extract(data, ?) IS NOT ?",
+                (
+                    f"$.provider_data.{AFTER_CHECKPOINT_KEY}",
+                    json.dumps(checkpoint),
+                    run.run_id,
+                    answer.id,
+                    f"$.provider_data.{AFTER_CHECKPOINT_KEY}.route",
+                    checkpoint["route"],
+                ),
+            ).rowcount,
+        )
 
 
 def append_summary(

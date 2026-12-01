@@ -250,7 +250,7 @@ async def compact_scope_history(
     replay_window_tokens: int | None,
     threshold_tokens: int | None,
     progress: Callable[[CompactionLifecycleProgress], Awaitable[None]] | None,
-    complete: Callable[[CompactionOutcome], Awaitable[CompactionOutcome]],
+    complete: Callable[[CompactionOutcome], Awaitable[CompactionOutcome]] | None = None,
     model: ModelProvider,
     fork: SummaryFork | None = None,
     fork_only: bool = False,
@@ -337,7 +337,7 @@ async def compact_scope_history(
             model=summary_model.model.identity.id,
         )
         after_tokens = await asyncio.to_thread(estimate_tokens, session=session)
-        outcome = await _report_committed(
+        outcome = await report_committed(
             CompactionOutcome(
                 mode=mode,
                 session_id=session.session_id,
@@ -356,6 +356,7 @@ async def compact_scope_history(
             ),
             scope=scope,
             transcript=compacted_transcript,
+            hook_run_count=compacted_run_count,
             complete=complete,
             kind=kind,
             workspace_root=resolved_workspace,
@@ -575,10 +576,11 @@ async def compact_running_turn(
             compacted_at=iso_utc_now(),
             history_budget_tokens=available_history_budget,
         )
-        return await _report_committed(
+        return await report_committed(
             outcome,
             scope=scope,
             transcript=transcript,
+            hook_run_count=outcome.compacted_run_count,
             complete=complete,
             kind="mid_turn",
             hook_mode=hook_mode,
@@ -588,16 +590,18 @@ async def compact_running_turn(
     return await run_coroutine_until_complete(commit_and_report())
 
 
-async def _report_committed(
+async def report_committed(
     outcome: CompactionOutcome,
     *,
     scope: HistoryScope,
     transcript: Sequence[TranscriptLine],
-    complete: Callable[[CompactionOutcome], Awaitable[CompactionOutcome]],
+    hook_run_count: int | None,
+    complete: Callable[[CompactionOutcome], Awaitable[CompactionOutcome]] | None = None,
     kind: CompactionKind,
     hook_mode: CompactionMode | None = None,
     workspace_root: Path | _UnsetWorkspaceRoot | None = _UNSET_WORKSPACE_ROOT,
 ) -> CompactionOutcome:
+    """Report the stored result to hooks, then to the lifecycle if one owns this compaction."""
     await emit_compaction_hook(
         event_name=EVENT_COMPACTION_AFTER,
         scope=scope,
@@ -605,15 +609,15 @@ async def _report_committed(
         session_id=outcome.session_id,
         token_count_before=outcome.before_tokens,
         token_count_after=outcome.after_tokens,
-        compaction_summary=outcome.summary,
+        compaction_summary=outcome.summary or None,
         kind=kind,
         mode=outcome.mode if hook_mode is None else hook_mode,
         summary_model=outcome.summary_model,
         compacted_at=outcome.compacted_at,
-        compacted_run_count=outcome.compacted_run_count,
+        compacted_run_count=hook_run_count,
         workspace_root=workspace_root,
     )
-    return await complete(outcome)
+    return await complete(outcome) if complete is not None else outcome
 
 
 def iso_utc_now() -> str:
@@ -632,5 +636,6 @@ __all__ = [
     "emit_compaction_hook",
     "iso_utc_now",
     "projected_messages_transcript",
+    "report_committed",
     "scope_usage_recorder",
 ]

@@ -97,6 +97,7 @@ from .tool_jobs import (
     ToolJobSnapshotUpdate,
     is_workflow_node_payload,
     job_delegation_id_from_payload,
+    tool_job_updated_at_us,
 )
 from .turn_rows import TurnRecordStore
 from .views import (
@@ -201,6 +202,7 @@ __all__ = [
     "scheduled_call_run_id",
     "thread_root",
     "tool_job_run_id",
+    "tool_job_updated_at_us",
     "validate_ingestion_batch_admission",
     "visible_content",
 ]

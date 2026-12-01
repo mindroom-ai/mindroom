@@ -48,27 +48,22 @@
       {
         "content": "Add a warm layer.",
         "metrics": {
-          "input_tokens": 61420,
-          "output_tokens": 312,
+          "input_tokens": 42,
+          "output_tokens": 12,
           "provider_metrics": {
             "context_usage": {
               "cache_read_tokens": 0,
               "cache_write_tokens": 0,
-              "input_tokens": 420
+              "input_tokens": 42
             }
           },
-          "total_tokens": 61732
+          "total_tokens": 54
         },
         "provider_data": {
           "content_blocks": [
             {
-              "content": "<summary>Alice is packing for a rainy Paris trip and asked about the evening.</summary>",
-              "encrypted_content": "parity-compaction",
-              "type": "compaction"
-            },
-            {
-              "text": "Add a warm layer.",
-              "type": "text"
+              "type": "text",
+              "text": "Add a warm layer."
             }
           ],
           "mindroom_model": {
@@ -76,29 +71,23 @@
             "provider": "Anthropic"
           },
           "mindroom_native_compaction": {
-            "checkpoint_prefix": true,
+            "route": "0fdada2bd4880293abc2ac1480220752889fcd2a6c93919ae837149acad9839e",
+            "threshold": 30000,
+            "checkpoint_prefix": false
+          },
+          "stop_reason": "end_turn",
+          "mindroom_native_after_checkpoint": {
+            "route": "0fdada2bd4880293abc2ac1480220752889fcd2a6c93919ae837149acad9839e",
+            "basis": "8b9e238a63f507380d6bf567a0ae51e68b3e0b651e47d9928d29f49161d81aac",
             "items": [
               {
-                "content": "<summary>Alice is packing for a rainy Paris trip and asked about the evening.</summary>",
-                "encrypted_content": "parity-compaction",
-                "type": "compaction"
-              },
-              {
-                "text": "Add a warm layer.",
-                "type": "text"
+                "type": "compaction",
+                "content": "<summary>Alice is packing for a rainy Paris trip; add a warm layer for the evening.</summary>",
+                "signature": "parity-signed",
+                "encrypted_content": "parity-compaction"
               }
-            ],
-            "route": "7ba1c97e7ce53244967bde7ad22d5a3554eda610705403aacc591a1aadf8a673",
-            "threshold": 60000
-          },
-          "server_tool_blocks": [
-            {
-              "content": "<summary>Alice is packing for a rainy Paris trip and asked about the evening.</summary>",
-              "encrypted_content": "parity-compaction",
-              "type": "compaction"
-            }
-          ],
-          "stop_reason": "end_turn"
+            ]
+          }
         },
         "role": "assistant"
       },
@@ -114,7 +103,7 @@
     },
     "native_compaction": {
       "history_generation": "",
-      "threshold": 60000
+      "threshold": 30000
     },
     "output_schema": null,
     "portable_replay": true,
@@ -137,8 +126,8 @@
         },
         "mindroom_native_compaction": {
           "checkpoint_prefix": true,
-          "route": "7ba1c97e7ce53244967bde7ad22d5a3554eda610705403aacc591a1aadf8a673",
-          "threshold": 60000
+          "route": "0fdada2bd4880293abc2ac1480220752889fcd2a6c93919ae837149acad9839e",
+          "threshold": 30000
         }
       },
       "role": "assistant"
@@ -161,17 +150,10 @@
           "role": "assistant",
           "content": [
             {
-              "content": "<summary>Alice is packing for a rainy Paris trip and asked about the evening.</summary>",
-              "encrypted_content": "parity-compaction",
-              "type": "compaction"
-            },
-            {
-              "text": "Add a warm layer.",
-              "type": "text",
-              "cache_control": {
-                "type": "ephemeral",
-                "ttl": "1h"
-              }
+              "type": "compaction",
+              "content": "<summary>Alice is packing for a rainy Paris trip; add a warm layer for the evening.</summary>",
+              "signature": "parity-signed",
+              "encrypted_content": "parity-compaction"
             }
           ]
         },
@@ -190,19 +172,6 @@
         }
       ],
       "model": "claude-sonnet-5-5",
-      "context_management": {
-        "edits": [
-          {
-            "type": "compact_20260112",
-            "trigger": {
-              "type": "input_tokens",
-              "value": 60000
-            },
-            "pause_after_compaction": false,
-            "instructions": "Summarize the conversation for continuation inside <summary></summary> tags. Preserve user requests, decisions, constraints, completed work, and next steps. Do not repeat system instructions. Do not call any tools; respond with text only."
-          }
-        ]
-      },
       "system": [
         {
           "text": "You are Parity, a concise travel assistant used by the MindRoom provider goldens.",
@@ -223,7 +192,7 @@
     },
     "headers": {
       "accept": "application/json",
-      "anthropic-beta": "compact-2026-01-12,thinking-binding-controls-2026-08-01",
+      "anthropic-beta": "compact-2026-09-04,thinking-binding-controls-2026-08-01",
       "anthropic-version": "2026-10-21",
       "content-type": "application/json"
     },

@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.agent_cli.apply_patch import ApplyPatchError, apply_patch, main
+from mindroom.agent_cli.apply_patch import _apply_patch, _ApplyPatchError, main
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -73,7 +73,7 @@ def test_ordered_chunks_use_anchors_and_match_the_end_of_file(tmp_path: Path, mo
         "*** End of File\n",
     )
 
-    assert apply_patch(patch) == ["M file.txt"]
+    assert _apply_patch(patch) == ["M file.txt"]
     assert file.read_bytes() == b"preamble\n\n*** Add File: literal\nmarker\nchange\nmarker 2\nselected\nrepeat\ntail\n"
 
 
@@ -84,7 +84,7 @@ def test_update_retries_a_trailing_empty_context_line(tmp_path: Path, monkeypatc
     file.write_bytes(b"header\ntail\n")
     patch = _patch("*** Update File: file.txt\n@@\n-tail\n+changed\n \n*** End of File")
 
-    assert apply_patch(patch) == ["M file.txt"]
+    assert _apply_patch(patch) == ["M file.txt"]
     assert file.read_bytes() == b"header\nchanged\n"
 
 
@@ -95,7 +95,7 @@ def test_insertion_only_chunk_appends_even_with_an_anchor(tmp_path: Path, monkey
     file.write_text("heading\nbody\n")
     patch = _patch("*** Update File: file.txt\n@@ heading\n+appended\n@@\n body\n+last")
 
-    assert apply_patch(patch) == ["M file.txt"]
+    assert _apply_patch(patch) == ["M file.txt"]
     assert file.read_bytes() == b"heading\nbody\nappended\nlast\n"
 
 
@@ -108,7 +108,7 @@ def test_update_and_move(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, destin
     (tmp_path / "alias").mkdir()
     patch = _patch(f"*** Update File: old.txt\n*** Move to: {destination}\n@@\n-before\n+after")
 
-    assert apply_patch(patch) == [f"M {destination}"]
+    assert _apply_patch(patch) == [f"M {destination}"]
     target = tmp_path / destination
     assert target.read_bytes() == b"after\n"
     assert source.exists() == (source == target.resolve())
@@ -120,7 +120,7 @@ def test_case_only_move_changes_the_directory_entry(tmp_path: Path, monkeypatch:
     (tmp_path / "Foo.txt").write_bytes(b"before\n")
     patch = _patch("*** Update File: Foo.txt\n*** Move to: foo.txt\n-before\n+after")
 
-    assert apply_patch(patch) == ["M foo.txt"]
+    assert _apply_patch(patch) == ["M foo.txt"]
     assert {entry.name for entry in tmp_path.iterdir()} == {"foo.txt"}
     assert (tmp_path / "foo.txt").read_bytes() == b"after\n"
 
@@ -145,7 +145,7 @@ def test_update_and_move_preserve_source_mode(
     move_line = f"*** Move to: {target.name}\n" if move else ""
     patch = _patch(f"*** Update File: script.sh\n{move_line}-before\n+after")
 
-    assert apply_patch(patch) == [f"M {target.name}"]
+    assert _apply_patch(patch) == [f"M {target.name}"]
     assert target.read_bytes() == b"after\n"
     assert stat.S_IMODE(target.stat().st_mode) == mode
     assert source.exists() == (not move)
@@ -159,11 +159,11 @@ def test_add_preserves_umask_and_existing_mode(tmp_path: Path, monkeypatch: pyte
     target = tmp_path / "new.txt"
 
     add = _patch("*** Add File: new.txt\n+added")
-    assert apply_patch(add) == ["A new.txt"]
+    assert _apply_patch(add) == ["A new.txt"]
     assert stat.S_IMODE(target.stat().st_mode) == stat.S_IMODE(probe.stat().st_mode)
     target.chmod(0o600)
 
-    assert apply_patch(_patch("*** Add File: new.txt\n+overwritten")) == ["A new.txt"]
+    assert _apply_patch(_patch("*** Add File: new.txt\n+overwritten")) == ["A new.txt"]
     assert target.read_bytes() == b"overwritten\n"
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
 
@@ -181,8 +181,8 @@ def test_read_only_file_cannot_be_replaced(tmp_path: Path, monkeypatch: pytest.M
     target.write_bytes(b"before\n")
     target.chmod(0o444)
 
-    with pytest.raises(ApplyPatchError, match="Permission denied"):
-        apply_patch(_patch(hunk))
+    with pytest.raises(_ApplyPatchError, match="Permission denied"):
+        _apply_patch(_patch(hunk))
     assert target.read_bytes() == b"before\n"
     assert stat.S_IMODE(target.stat().st_mode) == 0o444
 
@@ -196,7 +196,7 @@ def test_move_onto_a_hard_link_removes_the_source(tmp_path: Path, monkeypatch: p
     destination.hardlink_to(source)
     patch = _patch("*** Update File: old.txt\n*** Move to: hardlink.txt\n-before\n+after")
 
-    assert apply_patch(patch) == ["M hardlink.txt"]
+    assert _apply_patch(patch) == ["M hardlink.txt"]
     assert destination.read_bytes() == b"after\n"
     assert not source.exists()
 
@@ -225,8 +225,8 @@ def test_failed_atomic_write_keeps_existing_files(
 
     with monkeypatch.context() as write_failure:
         write_failure.setattr(os, "fsync", disk_full)
-        with pytest.raises(ApplyPatchError, match="simulated disk full"):
-            apply_patch(_patch(hunk))
+        with pytest.raises(_ApplyPatchError, match="simulated disk full"):
+            _apply_patch(_patch(hunk))
 
     assert {entry.name: entry.read_bytes() for entry in tmp_path.iterdir()} == {
         "old.txt": b"before\n",
@@ -248,7 +248,7 @@ def test_update_through_a_symlink_preserves_the_link(
     link.symlink_to(target.name)
     header = "*** Update File: target.txt\n*** Move to: link.txt" if move_to_alias else "*** Update File: link.txt"
 
-    assert apply_patch(_patch(f"{header}\n-before\n+after")) == ["M link.txt"]
+    assert _apply_patch(_patch(f"{header}\n-before\n+after")) == ["M link.txt"]
     assert link.is_symlink()
     assert link.read_bytes() == target.read_bytes() == b"after\n"
 
@@ -258,7 +258,7 @@ def test_environment_id_preamble_is_ignored(tmp_path: Path, monkeypatch: pytest.
     monkeypatch.chdir(tmp_path)
     patch = _patch("*** Environment ID: local\n*** Add File: local.txt\n+added")
 
-    assert apply_patch(patch) == ["A local.txt"]
+    assert _apply_patch(patch) == ["A local.txt"]
     assert (tmp_path / "local.txt").read_bytes() == b"added\n"
 
 
@@ -288,7 +288,7 @@ def test_matching_uses_the_strongest_match(
     file = tmp_path / "file.txt"
     file.write_text(source, encoding="utf-8")
 
-    assert apply_patch(_patch(f"*** Update File: file.txt\n@@\n-{pattern}\n+matched")) == ["M file.txt"]
+    assert _apply_patch(_patch(f"*** Update File: file.txt\n@@\n-{pattern}\n+matched")) == ["M file.txt"]
     assert file.read_text(encoding="utf-8") == expected
 
 
@@ -307,7 +307,7 @@ def test_updates_preserve_context_and_choose_the_first_line_ending(
     file = tmp_path / "file.txt"
     file.write_bytes(before)
 
-    assert apply_patch(_patch("*** Update File: file.txt\n@@\n keep\n-old\n+new\n last")) == ["M file.txt"]
+    assert _apply_patch(_patch("*** Update File: file.txt\n@@\n keep\n-old\n+new\n last")) == ["M file.txt"]
     assert file.read_bytes() == expected
 
 
@@ -409,8 +409,8 @@ def test_patch_errors_are_clean_and_leave_the_target_intact(
 def test_bad_patches_are_rejected_before_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Parse the complete patch before any hunk can mutate the workspace."""
     monkeypatch.chdir(tmp_path)
-    with pytest.raises(ApplyPatchError, match=r"No files were modified\."):
-        apply_patch("*** Begin Patch\n*** End Patch\n")
-    with pytest.raises(ApplyPatchError, match="Invalid patch hunk"):
-        apply_patch(_patch("*** Add File: added.txt\n+hello\n*** Update File: file.txt\n@@"))
+    with pytest.raises(_ApplyPatchError, match=r"No files were modified\."):
+        _apply_patch("*** Begin Patch\n*** End Patch\n")
+    with pytest.raises(_ApplyPatchError, match="Invalid patch hunk"):
+        _apply_patch(_patch("*** Add File: added.txt\n+hello\n*** Update File: file.txt\n@@"))
     assert not (tmp_path / "added.txt").exists()

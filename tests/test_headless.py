@@ -214,7 +214,7 @@ async def test_cancellation_stops_shell_children(
 ) -> None:
     """Cancelling the call during a long shell command raises promptly and leaves no process running."""
     marker = f"sleep 613.{int(in_subagent)}25"
-    shell = [("run_shell_command", {"args": marker, "timeout": 900})]
+    shell = [("run_shell_command", {"args": marker, "kill_after": 900})]
     steps = [[("run_subagent", {"agent_name": "coder", "task": "wait"})], shell] if in_subagent else [shell]
     _install(monkeypatch, *steps)
     turn = asyncio.create_task(

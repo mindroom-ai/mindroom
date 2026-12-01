@@ -96,18 +96,20 @@ async def _approve_pending_cards(
         thread_id=thread_id,
         approver_user_id=approver_id,
     ):
-        approved += await handle_tool_approval_action(
-            room=room,
-            sender_id=approver_id,
-            config=config,
-            runtime_paths=runtime_paths,
-            orchestrator=None,
-            logger=logger,
-            approval_event_id=card_event_id,
-            status="approved",
-            reason=None,
-            membership_index=membership_index,
-        )
+        approved += (
+            await handle_tool_approval_action(
+                room=room,
+                sender_id=approver_id,
+                config=config,
+                runtime_paths=runtime_paths,
+                orchestrator=None,
+                logger=logger,
+                approval_event_id=card_event_id,
+                status="approved",
+                reason=None,
+                membership_index=membership_index,
+            )
+        ).consumed
     return approved
 
 

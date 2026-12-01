@@ -124,6 +124,7 @@ async def _settle_reply(
             owner,
             run_id,
             session.session_id,
+            recorder.telemetry.config,
         )
         recorder.telemetry.run = telemetry
         sinks.run_metadata_collector[AI_RUN_METADATA_KEY] = {**payload, "status": status.name}

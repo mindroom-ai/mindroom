@@ -106,6 +106,13 @@ def _send(handler: BaseHTTPRequestHandler, status: int, body: bytes, *, headers:
     handler.wfile.write(body)
 
 
+def _send_receipt(handler: BaseHTTPRequestHandler, body: bytes, state: str, **details: object) -> None:
+    request = json.loads(body)
+    digest = digest_arguments(request["arguments"], structured_shell=request.get("structured_shell", False))
+    receipt = {**request, "arguments_digest": digest, "state": state, **details}
+    _send(handler, 202 if state == "pending" else 200, json.dumps(receipt).encode())
+
+
 @pytest.mark.parametrize(
     ("state", "gateway_kind", "kind"),
     [
@@ -127,14 +134,7 @@ def test_plain_script_tool_translates_gateway_failures(
     """The shared ToolError preserves what a script can conclude about the call."""
 
     def respond(handler: BaseHTTPRequestHandler) -> None:
-        request = json.loads(seen[-1][-1])
-        response = {
-            **request,
-            "arguments_digest": digest_arguments(request["arguments"]),
-            "state": state,
-            "error": {"kind": gateway_kind, "message": "Gateway detail"},
-        }
-        _send(handler, 200, json.dumps(response).encode())
+        _send_receipt(handler, seen[-1][-1], state, error={"kind": gateway_kind, "message": "Gateway detail"})
 
     with _serve(respond) as (url, seen):
         _configure(monkeypatch, tmp_path, gateway_url=url)
@@ -143,6 +143,29 @@ def test_plain_script_tool_translates_gateway_failures(
             tool("website", "read_url")
         assert exc.value.kind == kind
     assert [(method, path) for method, path, *_ in seen] == [("POST", "/api/script-gateway/calls")]
+
+
+def test_background_tool_ignores_cached_keyword_but_accepts_it_in_payload_mapping(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An inherited inline token does not change background's established cache-keyword handling."""
+
+    def respond(handler: BaseHTTPRequestHandler) -> None:
+        _send_receipt(handler, seen[-1][-1], "completed", result={"exit_code": 0, "output": "ok"})
+
+    with _serve(respond) as (url, seen):
+        _configure(monkeypatch, tmp_path, gateway_url=url)
+        monkeypatch.setenv(ENTRY_ENV, "script")
+        monkeypatch.setenv("MINDROOM_AGENT_CLI_TOKEN", "unused")
+        workflow_sdk.tool("files", "read", path="a", cached=False)
+        workflow_sdk.tool("files", "read", {"cached": "payload"}, path="b", cached=False)
+        assert workflow_sdk.shell("true", cached=False).ok
+    assert [json.loads(body)["arguments"] for _, _, _, _, body in seen] == [
+        {"path": "a"},
+        {"cached": "payload", "path": "b"},
+        {"args": "true", "kill_after": 3600, "tail": 2000},
+    ]
 
 
 @pytest.mark.parametrize("accepted", [False, True])
@@ -155,9 +178,7 @@ def test_plain_script_gateway_refusal_after_acceptance_preserves_uncertainty(
 
     def respond(handler: BaseHTTPRequestHandler) -> None:
         if accepted and handler.command == "POST":
-            request = json.loads(seen[-1][-1])
-            response = {**request, "arguments_digest": digest_arguments(request["arguments"]), "state": "pending"}
-            _send(handler, 202, json.dumps(response).encode())
+            _send_receipt(handler, seen[-1][-1], "pending")
         else:
             _send(handler, 404, b'{"detail": "Background script call is unavailable."}')
 
