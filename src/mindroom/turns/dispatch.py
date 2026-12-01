@@ -378,15 +378,15 @@ class TurnDispatcher:
     async def handle_prepared_turn(self, turn: PreparedTurn) -> None:
         """Dispatch one logical turn emitted directly by the coalescing gate.
 
-        Releases ``turn.queued_follow_up_notices`` immediately on gate exit so
-        edits to held-back messages cannot re-arm them against this turn, and
-        holds ``turn.notices`` across pre-lock dispatch preparation until a
-        detached response task takes ownership (or releases them on early exit).
+        Disarm held-back follow-ups at gate exit so they cannot interrupt this turn.
+        Keep this turn's notices through pre-lock preparation until a detached
+        response task takes ownership, or close them on early exit.
         """
         if await self.deps.selections.dispatch_selection_turn(turn):
             _release_notices(turn.notices)
             return
-        _release_notices(turn.queued_follow_up_notices)
+        for notice in turn.queued_follow_up_notices:
+            notice.disarm()
         detached = False
 
         def detach_notices() -> None:

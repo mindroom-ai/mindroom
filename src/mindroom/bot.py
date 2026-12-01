@@ -833,7 +833,6 @@ class AgentBot:
             on_undelivered_source=self._journal_dispatcher.retry_turn_source,
             on_intentionally_ignored_sources=self._journal_dispatcher.settle_intentionally_ignored_turn_sources,
         )
-        lifecycle.queued_follow_up_notices = self._coalescing_gate.queued_follow_up_notices
         self._turn_ingress = TurnIngress(
             TurnIngressDeps(
                 runtime=self._runtime_view,
