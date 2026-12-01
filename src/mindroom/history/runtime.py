@@ -96,7 +96,7 @@ if TYPE_CHECKING:
     from mindroom.history.request_size import RequestFrame, RequestSizer
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.summary_fork import SummaryFork
-    from mindroom.history.types import CompactionLifecycle, CompactionOutcome, NativeHistory
+    from mindroom.history.types import CompactionLifecycle, CompactionOutcome, NativeHistory, PendingIdleCompaction
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelIdentity, ModelProvider, ModelRequest
     from mindroom.llm.runs import AnyRunRecord
@@ -407,6 +407,25 @@ async def _size_scope_replay(
     return _SizedScopeReplay(probe_request, native_history, request_size, compaction_decision)
 
 
+def _record_pending_idle_compaction(
+    storage: ConversationStore,
+    session: ConversationSession,
+    pending: PendingIdleCompaction | None,
+    lifecycle: CompactionLifecycle | None,
+) -> None:
+    if pending is None or lifecycle is None:
+        return
+    clear = partial(set_pending_idle_compaction, session=session, pending=None, expected_id=pending.id)
+
+    async def on_delivered() -> None:
+        try:
+            await run_session_storage_operation(lambda: storage, clear)
+        except Exception:
+            logger.exception("Could not clear delivered idle compaction entry", session_id=session.session_id)
+
+    lifecycle.record_idle(pending, on_delivered)
+
+
 @timed("system_prompt_assembly.history_prepare.scope_history")
 async def prepare_scope_history(  # noqa: C901 - coordinate native and text compaction before settling the replay
     *,
@@ -461,17 +480,7 @@ async def prepare_scope_history(  # noqa: C901 - coordinate native and text comp
         lambda: scope_context.storage,
         partial(_prepare_scope_state_for_run, session=session, execution_plan=execution_plan),
     )
-    pending = state.pending_idle_compaction
-    if pending is not None and compaction_lifecycle is not None:
-        clear = partial(set_pending_idle_compaction, session=session, pending=None, expected_id=pending.id)
-
-        async def on_delivered() -> None:
-            try:
-                await run_session_storage_operation(lambda: scope_context.storage, clear)
-            except Exception:
-                logger.exception("Could not clear delivered idle compaction entry", session_id=session.session_id)
-
-        compaction_lifecycle.record_idle(pending, on_delivered)
+    _record_pending_idle_compaction(scope_context.storage, session, state.pending_idle_compaction, compaction_lifecycle)
     visible_runs = scope_visible_runs(session)
     configure_native = partial(
         configure_native,
@@ -818,7 +827,7 @@ async def run_scope_compaction_with_lifecycle(
             await _fail("failed", failure_text(error))
         raise
     except Exception as error:
-        status = "timeout" if is_summary_timeout(error) else "failed"
+        status: CompactionLifecycleStatus = "timeout" if is_summary_timeout(error) else "failed"
         await _fail(status, failure_text(error))
         logger.exception(
             "Compaction failed; continuing without compaction",

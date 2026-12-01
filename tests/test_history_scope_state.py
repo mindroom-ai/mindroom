@@ -33,6 +33,7 @@ from mindroom.history.types import (
     HistoryScope,
     PendingIdleCompaction,
     history_scope_state_from_metadata,
+    with_pending_idle_compaction,
 )
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.session_storage.agent_storage import create_agent_state_storage, create_state_storage
@@ -118,7 +119,53 @@ def test_pending_idle_compaction_preserves_other_history_metadata(storage: Conve
     assert storage.read_session_metadata(session.session_id) == metadata
 
 
-@pytest.mark.parametrize("invalid", [{"duration_ms": -1}, {"runs_before": True}, {"summary_row_id": "1"}, {}])
+@pytest.mark.parametrize(
+    ("row_id", "checkpoint_id", "route"),
+    [(1, None, None), (None, "anchor", "route"), (1, "anchor", "route")],
+)
+def test_pending_idle_compaction_metadata_round_trip(
+    row_id: int | None,
+    checkpoint_id: str | None,
+    route: str | None,
+) -> None:
+    pending = PendingIdleCompaction(
+        "idle-1",
+        123,
+        0,
+        "model",
+        800,
+        80,
+        2,
+        2,
+        summary_row_id=row_id,
+        checkpoint_message_id=checkpoint_id,
+        checkpoint_route=route,
+    )
+    assert (
+        history_scope_state_from_metadata(with_pending_idle_compaction(None, pending)).pending_idle_compaction
+        == pending
+    )
+    if checkpoint_id is None:
+        legacy = {key: value for key, value in asdict(pending).items() if not key.startswith("checkpoint_")}
+        assert PendingIdleCompaction.from_metadata(legacy) == pending
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"duration_ms": -1},
+        {"runs_before": True},
+        {"summary_row_id": "1"},
+        {"summary_row_id": None},
+        {"checkpoint_message_id": "anchor"},
+        {"checkpoint_route": "route"},
+        {"checkpoint_message_id": "anchor", "checkpoint_route": ""},
+        {"checkpoint_message_id": 1, "checkpoint_route": "route"},
+        {"checkpoint_message_id": "anchor", "checkpoint_route": "route", "summary_row_id": False},
+        {"checkpoint_message_id": "anchor", "checkpoint_route": "route", "summary_row_id": 0},
+        {},
+    ],
+)
 def test_malformed_pending_idle_metadata_is_ignored(invalid: dict[str, object]) -> None:
     pending = asdict(PendingIdleCompaction("idle-1", 123, 0, "summary-model", 800, 80, 2, 2, summary_row_id=1))
     if not invalid:

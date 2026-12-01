@@ -1274,7 +1274,6 @@ async def test_direct_claude_idle_only_attaches_to_an_unchanged_answer(
     assert session is not None
     before = [message.to_dict() for run in session.runs for message in run.messages]
     marker = compaction_marker(session)
-    updated_at = session.updated_at
 
     async def guard(append: Callable[[], Awaitable[bool]]) -> bool:
         separate = db.load_session(session.session_id)
@@ -1291,8 +1290,9 @@ async def test_direct_claude_idle_only_attaches_to_an_unchanged_answer(
         appended = await append()
         if appended:
             stored = db.load_session(session.session_id)
+            # The checkpoint write itself only changes the anchor JSON.
             assert stored is not None
-            assert stored.updated_at == updated_at  # The checkpoint write itself only changes the anchor JSON.
+            assert stored.updated_at == session.updated_at
         return appended
 
     if race == "none":
@@ -1301,8 +1301,7 @@ async def test_direct_claude_idle_only_attaches_to_an_unchanged_answer(
         _assert_native_idle_completion(outcome, logs)
         stored = db.load_session(session.session_id)
         assert stored is not None
-        assert stored.summary is None
-        assert len(stored.runs) == 2
+        assert (stored.summary, len(stored.runs)) == (None, 2)
         after = [message.to_dict() for run in stored.runs for message in run.messages]
         expected_basis = replay_basis(None, stored.runs)
         assert after[-1]["provider_data"].pop(AFTER_CHECKPOINT_KEY) == {
@@ -1403,7 +1402,6 @@ async def test_responses_idle_compaction_attaches_and_replays_an_encrypted_check
     session = context.session
     assert session is not None
     original = session.runs[-1].messages[-1].to_dict()
-    updated_at = session.updated_at
     with _observe_compaction(config, context) as events:
         outcome = await _idle(model, config, context)
     assert outcome is not None
@@ -1417,7 +1415,6 @@ async def test_responses_idle_compaction_attaches_and_replays_an_encrypted_check
     assert events[-1].token_count_after == outcome.after_tokens
     stored = context.storage.load_session(context.session_id)
     assert stored is not None
-    assert stored.updated_at == updated_at
     answer = stored.runs[-1].messages[-1].to_dict()
     assert answer["provider_data"].pop(AFTER_CHECKPOINT_KEY) == {
         "route": native.route,

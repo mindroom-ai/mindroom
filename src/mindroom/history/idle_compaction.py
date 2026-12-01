@@ -314,8 +314,11 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
 
     async def persist_pending_marker(outcome: CompactionOutcome) -> CompactionOutcome:
         checkpoint = outcome.native_checkpoint_anchor
-        row_id = checkpoint.summary_row_id if checkpoint is not None else (session.summary and session.summary.row_id)
-        if checkpoint is None and row_id is None:
+        if checkpoint is not None:
+            row_id = checkpoint.summary_row_id
+        elif (summary := session.summary) is not None and summary.row_id is not None:
+            row_id = summary.row_id
+        else:
             logger.warning("Idle compaction summary row not loaded", session_id=session.session_id)
             return outcome
         duration_ms = max(0, int((time.monotonic() - started_mono) * 1000))

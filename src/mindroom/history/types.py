@@ -184,11 +184,12 @@ class PendingIdleCompaction:
                 "runs_before": int(runs),
                 "compacted_run_count": int(compacted),
                 "summary_row_id": row_id,
+                **optional,
             }:
                 counts = (started_at, duration_ms, before, after, runs, compacted)
                 if not entry_id or not model or any(type(n) is not int or n < 0 for n in counts):
                     return None
-                budget = raw.get("history_budget_tokens")
+                budget = optional.get("history_budget_tokens")
                 if budget is not None and (type(budget) is not int or budget < 0):
                     return None
                 if row_id is not None and (type(row_id) is not int or row_id <= 0):
@@ -198,11 +199,16 @@ class PendingIdleCompaction:
                 # Last legacy release: untagged #4611.
                 # Handling: absent checkpoint fields still identify the stored text summary.
                 # Coverage: tests/test_history_scope_state.py::test_pending_idle_compaction_metadata_round_trip
-                checkpoint_id, route = raw.get("checkpoint_message_id"), raw.get("checkpoint_route")
-                if checkpoint_id is None and route is None:
-                    if row_id is None:
-                        return None
-                elif not (isinstance(checkpoint_id, str) and checkpoint_id and isinstance(route, str) and route):
+                checkpoint_id, route = optional.get("checkpoint_message_id"), optional.get("checkpoint_route")
+                if not (
+                    (checkpoint_id is None and route is None and row_id is not None)
+                    or (
+                        isinstance(checkpoint_id, str)
+                        and checkpoint_id.strip()
+                        and isinstance(route, str)
+                        and route.strip()
+                    )
+                ):
                     return None
                 return cls(
                     entry_id,

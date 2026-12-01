@@ -339,7 +339,19 @@ async def test_idle_entries_are_idempotent_but_cannot_be_added_after_progress() 
     recorder = ReplyCompactions()
     reply = _Reply()
     recorder.bind(reply)
-    pending = PendingIdleCompaction("idle-1", 123, 456, "m" * 400, 800, 80, 2, 2, summary_row_id=1)
+    pending = PendingIdleCompaction(
+        "idle-1",
+        123,
+        456,
+        "m" * 400,
+        800,
+        80,
+        2,
+        2,
+        summary_row_id=1,
+        checkpoint_message_id="anchor",
+        checkpoint_route="route",
+    )
     clear = AsyncMock()
     assert not recorder.has_pending_acknowledgments()
     assert recorder.record_idle(pending, clear)
@@ -353,7 +365,7 @@ async def test_idle_entries_are_idempotent_but_cannot_be_added_after_progress() 
     assert content is not None
     [entry] = content
     assert entry["summary_model"] == "m" * 120 + "…"
-    assert "history_budget_tokens" not in entry
+    assert {"history_budget_tokens", "summary_row_id", "checkpoint_message_id", "checkpoint_route"}.isdisjoint(entry)
     await recorder.mark_delivered([{"id": "another-entry"}])
     clear.assert_not_awaited()
     await recorder.mark_delivered(content)
