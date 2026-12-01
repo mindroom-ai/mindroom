@@ -201,7 +201,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             origin = ToolCallOrigin(payload.parent_bash_call_id, child_toolkits[child_id])
             if isinstance(event, ToolCompleted):
                 presentation.complete_tool(event.call, origin=origin)
-            elif not any(entry.tool_call_id == child_id for entry in presentation.tool_trace):
+            else:
                 presentation.start_tool(event.call, origin=origin)
 
     result = "Bash was interrupted and its saved command was not resumed."
@@ -226,14 +226,13 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             )
             if isinstance(outcome, PausedAttempt):
                 for tool in outcome.tools:
-                    if not any(entry.tool_call_id == tool.tool_call_id for entry in presentation.tool_trace):
-                        toolkit_name = outcome.toolkit_owners.get(
-                            (outcome.approval_agent_name or continuation.entity_name, tool.tool_name),
-                        )
-                        presentation.start_tool(
-                            tool.call,
-                            origin=ToolCallOrigin(payload.parent_bash_call_id, toolkit_name),
-                        )
+                    toolkit_name = outcome.toolkit_owners.get(
+                        (outcome.approval_agent_name or continuation.entity_name, tool.tool_name),
+                    )
+                    presentation.start_tool(
+                        tool.call,
+                        origin=ToolCallOrigin(payload.parent_bash_call_id, toolkit_name),
+                    )
                 return replace(
                     outcome,
                     response_text=presentation.final_text(),

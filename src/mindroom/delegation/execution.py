@@ -1546,6 +1546,7 @@ async def _drive_delegations[R: AnyRunRecord](
         approval_calls = None
         previous = _PendingDelegationSnapshot()
         state.clear_pending()
+        # Hidden CLI pauses resume through continue_cli_approval, not this native loop.
         state.gates.clear()
         await _persist_delegation_state(storage.store, storage.session, response, state)
     return response
