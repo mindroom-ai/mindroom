@@ -407,9 +407,18 @@ def _stopped_outcome(*, cancelled: bool, cause: Literal["restart", "shutdown"]) 
     )
 
 
-def format_job_handle(job: BackgroundJob) -> str:
+_ACCESS_PENDING_NOTE = (
+    "MindRoom is still verifying access to this job, so its output is withheld. "
+    "Do not repeat the call or poll; the result is reported in this conversation once access is confirmed."
+)
+
+
+def format_job_handle(job: BackgroundJob, *, access_pending: bool = False) -> str:
     """Return the job's summary as the machine-readable handle a detached or queued call returns."""
-    return json.dumps(job_summary(job))
+    summary = job_summary(job)
+    if access_pending:
+        summary.update(access="pending", note=_ACCESS_PENDING_NOTE)
+    return json.dumps(summary)
 
 
 @dataclass(frozen=True)
@@ -418,6 +427,7 @@ class _JobWait:
 
     job: BackgroundJob
     claim: JobClaim | None = None
+    access_pending: bool = False
 
 
 @dataclass
@@ -1471,9 +1481,7 @@ class ToolJobRuntime:
         async with self._lock:
             entry = self._entries[job_id]
             if entry.job.status not in TERMINAL_STATUSES:
-                # The adapter is the exact mapping the job was admitted with, so its operation and cleanup see it too.
-                entry.job.adapter.update(changes)
-                await self._publish(entry, _updated(entry.job))
+                await self._publish(entry, _updated(entry.job), adapter_patch=changes)
 
     async def _run(self, entry: _Entry, operation: _Operation) -> None:  # noqa: C901
         outcome = None
@@ -1546,6 +1554,7 @@ class ToolJobRuntime:
         job = await self._snapshot(entry)
         if not readable:
             job.adapter.pop(PARENT_CHANNEL_KEY, None)
+            return replace(job, result=None, summary_truncated=False, progress=None)
         return job
 
     async def _list_cold_jobs(
@@ -1671,7 +1680,7 @@ class ToolJobRuntime:
             job_id = entry.job.job_id
             claim = self._claim_waited_entry(entry, readable=readable, claim=claim)
             if claim is None:
-                return _JobWait(await self._wait_snapshot(entry, readable=readable))
+                return _JobWait(await self._wait_snapshot(entry, readable=readable), access_pending=not readable)
             # A starting call owns its claim before entering this loop, so a blocker in that gap also releases it.
             start_blocker_seq = 0 if already_claimed else latest_blocker_seq(parent_channel(entry.job))
         # A newer human message in the waiting reply's own conversation releases the wait unless the mid-turn judge
@@ -1686,7 +1695,7 @@ class ToolJobRuntime:
                 async with self._lock:
                     _, readable = await self._waited_entry(job_id, owner, depth)
                     if not readable:
-                        return _JobWait(await self._wait_snapshot(entry, readable=False))
+                        return _JobWait(await self._wait_snapshot(entry, readable=False), access_pending=True)
                     if entry.job.status in TERMINAL_STATUSES:
                         # A released claim can be taken again unless another waiter has claimed the outcome since.
                         claim = self._claim_for(entry, claim)

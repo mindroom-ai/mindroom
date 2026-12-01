@@ -567,7 +567,11 @@ async def _run_managed_call(
             pause_on_human_wait=pause_current_active_run,
         )
         if waited.claim is None:
-            result = (job.handle or format_job_handle)(waited.job)
+            result = (
+                job.handle(waited.job)
+                if job.handle is not None
+                else format_job_handle(waited.job, access_pending=waited.access_pending)
+            )
         else:
             value, payload = await consume_tool_job(
                 runtime,
