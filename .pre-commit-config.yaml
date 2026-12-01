@@ -1,6 +1,8 @@
 # `pre-commit install` also installs the commit-msg hook; hooks without explicit stages still run only before commits.
 default_install_hook_types: [pre-commit, commit-msg]
 default_stages: [pre-commit]
+default_language_version:
+  python: python3.13
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v6.0.0
