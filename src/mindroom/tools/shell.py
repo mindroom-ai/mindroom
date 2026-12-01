@@ -105,12 +105,13 @@ _MANAGED_RUN_NOTE = (
     'The command continues until done, `timeout`, or `job(action="cancel")`.'
 )
 _UNMANAGED_RUN_NOTE = (
-    "Turn-scoped calls wait up to 120s in the foreground. If still running with `timeout` omitted or >120s, the command "
-    "moves to the background with PID/log/wait/stop commands and stops at `timeout` (if set) or when the turn ends. "
+    "Outside a job, turn-scoped calls wait up to 120s in the foreground. If still running with `timeout` omitted "
+    "or >120s, the command moves to the background with PID/log/wait/stop commands and stops at `timeout` "
+    "(if set) or when the turn ends. "
     f"For these calls: {_TIMEOUT_GUIDANCE} "
     "Detach servers meant to outlive the turn with `nohup cmd > out.log 2>&1 &`. "
-    "Without a turn scope, there is no handoff and omitting `timeout` stops the command at 120s. "
-    "Set `timeout` above 120s for longer unscoped calls. "
+    "With neither a turn scope nor an enclosing job, there is no handoff and omitting `timeout` stops the command "
+    "at 120s; set `timeout` above 120s for longer calls in this case. "
     "Wait in one command (`until <check>; do sleep 10; done`), not in repeated tool calls."
 )
 _SAVE_OUTPUT_NOTE = "`mindroom_output_path` saves full output (up to the byte limit, ignoring `tail`) on completion."
@@ -460,8 +461,8 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                     "The command stays in the foreground of its call (don't detach)."
                 )
                 unmanaged = (
-                    "The command stops at `timeout` if set, otherwise at 120s. Set `timeout` above 120s for "
-                    "builds, tests, or remote commands that need longer."
+                    "Outside a job, the command stops at `timeout` if set, otherwise at 120s. "
+                    "Set `timeout` above 120s for builds, tests, or remote commands that need longer in that case."
                 )
                 if not job_owns_execution():
                     notes = (

@@ -168,7 +168,7 @@ A [managed job](agent-orchestration.md#background-jobs) that is still running wh
 Outside a managed job or local sandbox, a turn-scoped shell call still running at 120 seconds moves to the background if `timeout` is omitted or above 120 seconds.
 The handoff returns the PID and a path to the bounded live log of both streams, normally under `.mindroom/shell/`; the command stops when `timeout` expires or the turn ends.
 The returned `Wait:` command waits up to 110 seconds for the background process, then prints the last 200 lines of its log, even from a different `workdir`.
-Without a turn scope or a managed job, there is no handoff and omitting `timeout` stops the command at 120 seconds; set `timeout` above 120 seconds for longer commands.
+With neither a turn scope nor an enclosing managed job, there is no handoff and omitting `timeout` stops the command at 120 seconds; set `timeout` above 120 seconds for longer commands.
 A managed top-level job still saves `mindroom_output_path` when it completes; a command stopped at its timeout or backgrounded in the current turn does not save an explicit redirect.
 An inline timeout can still auto-save large output captured before the stop.
 While a job's command runs, `job(action="list")` shows the last lines of its output, and cancelling the job stops the command.
