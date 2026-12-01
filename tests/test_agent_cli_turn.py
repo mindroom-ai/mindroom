@@ -1563,8 +1563,15 @@ async def test_admission_closes_at_quiescence_and_rejects_later_submission(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query", "toolkit"),
+    [("Metadata", "tool12"), ("TOOL12 unrelated", None)],
+    ids=["toolkit-filter", "ranked"],
+)
 async def test_cursor_discovery_and_deferred_describe_require_window(
     tmp_path: Path,
+    query: str,
+    toolkit: str | None,
 ) -> None:
 
     loaded = []
@@ -1610,7 +1617,7 @@ async def test_cursor_discovery_and_deferred_describe_require_window(
     assert loaded == []
     search = await owner.operation(
         window=None,
-        operation=ToolSearchOperation(operation="tools.search", query="Metadata", toolkit="tool12", limit=1),
+        operation=ToolSearchOperation(operation="tools.search", query=query, toolkit=toolkit, limit=1),
     )
     assert [item["toolkit"] for item in search["items"]] == ["tool12"]
     operation = ToolDescribeOperation(operation="tools.describe", toolkit="tool12", function="selected")
@@ -1649,11 +1656,11 @@ async def test_cursor_discovery_and_deferred_describe_require_window(
 
 
 @pytest.mark.asyncio
-async def test_refused_describe_is_a_caller_safe_rejection(tmp_path: Path) -> None:
-    """Revoked authority on describe reads like a refused call, not an internal error."""
+async def test_refused_tool_requests_are_caller_safe_rejections(tmp_path: Path) -> None:
+    """Revoked authority cannot expose the denial reason or disclose argument validation details."""
 
-    def selected() -> str:
-        return "selected"
+    def selected(value: int) -> str:
+        pytest.fail(f"Unauthorized tool must not run: {value}")
 
     async def authorize(key, arguments):
         msg = "Current configuration no longer permits this CLI catalog"
@@ -1672,6 +1679,17 @@ async def test_refused_describe_is_a_caller_safe_rejection(tmp_path: Path) -> No
                 window="bash",
                 operation=ToolDescribeOperation(operation="tools.describe", toolkit="state", function="selected"),
             )
+        receipt = await owner.operation(
+            window="bash",
+            operation=ToolCallOperation(
+                operation="tools.call",
+                call_id=uuid4(),
+                toolkit="state",
+                function="selected",
+            ),
+        )
+        receipt = await settled_receipt(owner, receipt["call_id"])
+        assert (receipt["status"], receipt["outcome"]) == ("failed", "Tool is unavailable or arguments are invalid")
     await owner.close()
 
 

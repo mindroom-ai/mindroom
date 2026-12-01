@@ -91,12 +91,11 @@ class InvocationResponse(TypedDict):
     result: Any
 
 
-type GatewaySuccessResponse = SearchResponse | ToolSchemaResponse | InvocationResponse
 type _GatewayResult[T] = T | GatewayErrorResponse
 type SearchResult = _GatewayResult[SearchResponse]
 type ToolSchemaResult = _GatewayResult[ToolSchemaResponse]
 type InvocationResult = _GatewayResult[InvocationResponse]
-type GatewayToolResponse = _GatewayResult[GatewaySuccessResponse]
+type GatewayToolResponse = _GatewayResult[SearchResponse | ToolSchemaResponse | InvocationResponse]
 
 
 class GatewayError(Exception):
