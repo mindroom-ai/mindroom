@@ -502,7 +502,7 @@ class CodeModeTools(Toolkit):
         error, value, worker_failed = "", None, False
         try:
             limit = 30.0 if timeout is None else timeout
-            async with monty_runtime.monty_checkout("Code Mode", limit, 64 * 1024**2, show_traceback=True) as session:
+            async with monty_runtime.monty_checkout("Code Mode", limit, 64 * 1024**2) as session:
                 value = await _drive(await session.feed_start(code, print_callback=calls.collect_print), calls)
         except (ImportError, FileNotFoundError):
             return ToolOutcome(

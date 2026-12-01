@@ -66,7 +66,7 @@ def format_sandbox_output(
         return bounded_sandbox_text((stdout,), limit, truncated=stdout_truncated)
 
     has_stdout = bool(stdout) or stdout_truncated
-    separator = "\nResult: " if has_stdout else "Result: " if label_result else ""
+    separator = "Result: " if has_stdout or label_result else ""
     available = limit - len(separator)
     if available < 0:
         return bounded_sandbox_text((separator,), limit)
@@ -79,11 +79,20 @@ def format_sandbox_output(
         return separator + result
 
     # Guarantee stdout half the space, or more if the result doesn't need its full share.
-    stdout_limit = max(available // 2, available - len(result.encode("utf-8")))
+    result_bytes = len(result.encode("utf-8"))
+    stdout_limit = max(available // 2, available - result_bytes)
+    # An existing newline separates the result only if it will survive truncation.
+    if (
+        stdout_truncated
+        or not stdout.endswith("\n")
+        or len(stdout[: stdout_limit + 1].encode("utf-8", errors="replace")) > stdout_limit
+    ):
+        separator = "\n" + separator
+        available -= 1
+        if available < 0:
+            return bounded_sandbox_text((separator,), limit)
+        stdout_limit = max(available // 2, available - result_bytes)
     stdout = bounded_sandbox_text((stdout,), stdout_limit, truncated=stdout_truncated)
-    if stdout.endswith("\n"):
-        separator = separator[1:]
-        available += 1
     result = bounded_sandbox_text((result,), available - len(stdout.encode("utf-8")))
     return stdout + separator + result
 
@@ -271,7 +280,6 @@ async def monty_checkout(
     *,
     timeout_grace: float = 0.0,
     os_policy: monty.OSPolicy | None = None,
-    show_traceback: bool = False,
 ) -> AsyncIterator[monty.AsyncMontySession]:
     """Check out one disposable sandbox, translating worker errors but not a missing installation."""
     import pydantic_monty as monty  # noqa: PLC0415 - optional extra
@@ -317,11 +325,10 @@ async def monty_checkout(
         if isinstance(detail, TimeoutError) and not exc.traceback():
             raise MontyExecutionError(timeout) from None
         # Monty 1.7 attaches frames to heap-limit failures too and exposes no separate resource flag.
-        memory_limit = isinstance(detail, MemoryError) and re.fullmatch(
+        if isinstance(detail, MemoryError) and re.fullmatch(
             r"memory limit exceeded: [0-9]+ bytes > [0-9]+ bytes",
             str(detail),
-        )
-        if not show_traceback or memory_limit:
+        ):
             message = f"{type(detail).__name__}: {detail}"
             raise MontyExecutionError(message) from None
         # Monty labels the single script feed as REPL input regardless of the checkout's script name.

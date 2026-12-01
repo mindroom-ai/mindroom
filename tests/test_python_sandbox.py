@@ -385,6 +385,20 @@ async def test_sandbox_traceback(code: str, source: str, exception: str, printed
     assert ("\n\nPartial output:\nbefore\n" in result) == printed
 
 
+@pytest.mark.parametrize("prefix", ["", "print('before')\n"], ids=["no-stdout", "partial-stdout"])
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty")
+async def test_truncated_traceback_keeps_exception_summary(prefix: str) -> None:
+    """Preserve the exception line with and without a reservation for partial stdout."""
+    code = prefix + f"raise ValueError('guest diagnostic' + {'x' * 1500!r}[:0])"
+    result = _error(await PythonSandboxTools(max_output_bytes=1024).python_sandbox(code))
+    traceback, _, stdout = result.partition("\n\nPartial output:\n")
+    assert 'File "main.py"' in traceback
+    assert traceback.endswith("... (truncated)\nValueError: guest diagnostic")
+    assert stdout == ("before\n" if prefix else "")
+    assert len(result.encode("utf-8")) <= 1024
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("monty")
 async def test_excessive_prints_trip_collector_limit() -> None:
@@ -417,6 +431,14 @@ async def test_combined_output_is_capped_in_utf8_bytes(code: str) -> None:
     assert 1019 <= len(result.encode("utf-8")) <= 1024
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty")
+async def test_stdout_and_result_can_fit_the_budget_exactly() -> None:
+    """The final newline already in stdout separates it from the result label."""
+    result = await PythonSandboxTools(max_output_bytes=1024).python_sandbox("print('x' * 1013)\n42")
+    assert result == "x" * 1013 + "\nResult: 42"
+
+
 @pytest.mark.parametrize(
     ("expression", "expected_stdout_chars", "expected_value"),
     [("42", 499, "42"), ("'x' * 1000", 246, "x" * 493 + "... (truncated)")],
@@ -437,17 +459,20 @@ async def test_result_keeps_its_share_when_stdout_is_large(
     assert value == expected_value
 
 
-@pytest.mark.parametrize("limit", [0, 1, 8, 9, 10, 14])
+@pytest.mark.parametrize("limit", range(15))
 def test_sandbox_output_fits_tiny_byte_limits(limit: int) -> None:
     """Neither a label nor a truncation marker can overflow a tiny UTF-8 budget."""
     assert len(monty_runtime.bounded_sandbox_text(("🙂" * 16,), limit).encode("utf-8")) <= limit
-    assert len(monty_runtime.format_sandbox_output("🙂", "é", limit).encode("utf-8")) <= limit
+    for stdout, truncated in (("🙂", False), ("🙂\n", False), ("🙂\n", True)):
+        result = monty_runtime.format_sandbox_output(stdout, "é", limit, stdout_truncated=truncated)
+        assert len(result.encode("utf-8")) <= limit
 
 
-def test_sandbox_output_marks_already_truncated_stdout() -> None:
+@pytest.mark.parametrize("stdout", ["prefix", "prefix\n"], ids=["no-newline", "trailing-newline"])
+def test_sandbox_output_marks_already_truncated_stdout(stdout: str) -> None:
     """Mark lost prints even if the supplied prefix leaves plenty of room for the result."""
-    assert monty_runtime.format_sandbox_output("prefix", 42, 128, stdout_truncated=True) == (
-        "prefix... (truncated)\nResult: 42"
+    assert monty_runtime.format_sandbox_output(stdout, 42, 128, stdout_truncated=True) == (
+        f"{stdout}... (truncated)\nResult: 42"
     )
 
 
