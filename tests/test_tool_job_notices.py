@@ -12,6 +12,7 @@ from mindroom import ai
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.history.turn_recorder import TurnRecorder
+from mindroom.llm.messages import is_ephemeral_turn_context
 from mindroom.prompts import BACKGROUND_JOBS_ENDED_NOTICE
 from mindroom.response_turn import TurnContinuationRunState
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -137,9 +138,13 @@ def _tool_results(record: RunRecord) -> list[str]:
     return [str(message.content) for message in record.messages or [] if message.role == "tool"]
 
 
+def _notices(record: RunRecord) -> list[str]:
+    return [message.get_content_string() for message in record.messages if is_ephemeral_turn_context(message)]
+
+
 @pytest.mark.asyncio
 async def test_jobs_that_end_between_steps_are_reported_once_together(tmp_path: Path) -> None:
-    """Two jobs ending during one tool call make one notice on its result, and the next result has none."""
+    """Two jobs ending during one tool call make one separate notice before the next request."""
     conversation = await _conversation(tmp_path)
     try:
         await conversation.start("job_a")
@@ -152,12 +157,20 @@ async def test_jobs_that_end_between_steps_are_reported_once_together(tmp_path: 
                 answer("done"),
             ],
         )
-        first, second = _tool_results(response)
-        assert first.startswith("ended")
-        assert first.count(BACKGROUND_JOBS_ENDED_NOTICE) == 1
-        assert "`job_a`" in first
-        assert "`job_b`" in first
-        assert second == "nothing"
+        assert _tool_results(response) == ["ended", "nothing"]
+        [notice] = _notices(response)
+        assert notice.count(BACKGROUND_JOBS_ENDED_NOTICE) == 1
+        assert "`job_a`" in notice
+        assert "`job_b`" in notice
+        assert [message.role for message in response.messages] == [
+            "user",
+            "assistant",
+            "tool",
+            "user",
+            "assistant",
+            "tool",
+            "assistant",
+        ]
     finally:
         await conversation.runtime.shutdown()
 
@@ -190,6 +203,7 @@ async def test_a_tool_call_that_ends_the_reply_leaves_its_ended_jobs_for_the_nex
         with tool_runtime_context(conversation.context), job_notice_context(JobNotices()):
             response = await run_job_turn(job_actor(), model, "work", generated=(stopping,))
         assert _tool_results(response) == ["switched"]
+        assert _notices(response) == []
         assert not (await lookup(conversation.runtime, "job_a", owner=conversation.owner, depth=0)).consumed
         with tool_runtime_context(conversation.context), job_notice_context(JobNotices()):
             assert "`job_a` (tool_job_a) cancelled" in str(await _turn_start_job_note())
@@ -222,6 +236,7 @@ async def test_a_team_member_does_not_hear_the_teams_notices(tmp_path: Path) -> 
             entity_name="member",
         )
         assert _tool_results(response) == ["ended"]
+        assert _notices(response) == []
         context = conversation.context
         key = ConversationKey(
             context.recipient,
@@ -271,7 +286,7 @@ async def test_a_reply_is_not_told_that_its_own_finished_call_ended(tmp_path: Pa
             response = await reply()
         results = _tool_results(response)
         assert results[0].startswith("actual result")
-        assert all(BACKGROUND_JOBS_ENDED_NOTICE not in result for result in results), results
+        assert _notices(response) == []
     finally:
         await runtime.shutdown()
 
@@ -287,6 +302,7 @@ async def test_another_requesters_jobs_are_not_noticed(tmp_path: Path) -> None:
             [calls(tool_call("end_jobs", "end", job_ids=["bobs_job"])), answer("done")],
         )
         assert _tool_results(response) == ["ended"]
+        assert _notices(response) == []
     finally:
         await conversation.runtime.shutdown()
 
@@ -374,6 +390,7 @@ async def test_no_notice_without_a_running_turn_context(tmp_path: Path) -> None:
             notices=False,
         )
         assert _tool_results(response) == ["ended"]
+        assert _notices(response) == []
         with tool_runtime_context(conversation.context):
             assert await _turn_start_job_note() is None
     finally:

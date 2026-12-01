@@ -4727,7 +4727,6 @@ visibility = [
     "mindroom.history.request_messages",
     "mindroom.history.summary_fork",
     "mindroom.participation_hook",
-    "mindroom.tool_jobs.notices",
 ]
 
 [[modules]]
@@ -14365,7 +14364,6 @@ path = "mindroom.tool_jobs.notices"
 depends_on = [
     "mindroom.agent_loop",
     "mindroom.delegation.parent_updates",
-    "mindroom.history.summary_message",
     "mindroom.hooks.enrichment",
     "mindroom.hooks.types",
     "mindroom.llm",

@@ -1159,7 +1159,7 @@ async def test_minimal_sandbox_mints_zero_cli_token_and_omits_mindroom_agent(tmp
     assert "TOP_SECRET_AGENT_ROLE" not in sys_text
     assert "LEAKED_MEMORY" not in sys_text
     assert turn.context_documents == {}
-    assert turn.transient_context == ""
+    assert turn.transient_context_messages == ()
 
     ctx = replace(
         _delegate_runtime_context(cfg, paths, agent_name="leader", execution_identity=identity),

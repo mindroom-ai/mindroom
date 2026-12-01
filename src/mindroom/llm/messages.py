@@ -58,9 +58,9 @@ def is_parent_steering_message(message: Message) -> bool:
     return message.meta.parent_steering
 
 
-def is_stable_turn_context(message: Message) -> bool:
-    """Return whether the message holds context that stays relevant throughout its turn."""
-    return message.is_turn_context and message.meta.stable_turn_context
+def is_ephemeral_turn_context(message: Message) -> bool:
+    """Return whether a mid-turn fold can retire this context once the model has seen it."""
+    return message.is_turn_context and message.meta.ephemeral_turn_context
 
 
 def is_queued_notice_message(message: Message) -> bool:
@@ -300,15 +300,20 @@ def _stored_call_ids(data: Mapping[str, Any], message_id: str) -> tuple[Any, Any
     return tool_call_id, tool_calls
 
 
-def turn_context_messages(stable_text: str, volatile_text: str) -> tuple[Message, ...]:
-    """Build separate messages for turn-invariant context and for snapshots that can go stale."""
+def turn_context_messages(retained_text: str, ephemeral_text: str) -> tuple[Message, ...]:
+    """Build separate messages for retained turn context and for notices that can be retired once seen."""
     messages = []
-    if stable_text:
+    if retained_text:
+        messages.append(Message(role="user", content=retained_text, is_turn_context=True))
+    if ephemeral_text:
         messages.append(
-            Message(role="user", content=stable_text, is_turn_context=True, meta=MessageMeta(stable_turn_context=True)),
+            Message(
+                role="user",
+                content=ephemeral_text,
+                is_turn_context=True,
+                meta=MessageMeta(ephemeral_turn_context=True),
+            ),
         )
-    if volatile_text:
-        messages.append(Message(role="user", content=volatile_text, is_turn_context=True))
     return tuple(messages)
 
 
@@ -413,11 +418,11 @@ __all__ = [
     "ModelProvenance",
     "ToolResultView",
     "Unset",
+    "is_ephemeral_turn_context",
     "is_media_follow_up",
     "is_own_model_message",
     "is_parent_steering_message",
     "is_queued_notice_message",
-    "is_stable_turn_context",
     "media_items",
     "stable_serialize",
     "stored_tool_call",

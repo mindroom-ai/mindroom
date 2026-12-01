@@ -28,7 +28,7 @@ from mindroom.delegation.lifecycle import (
     prepare_child_turn,
     start_child_turn,
 )
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, is_ephemeral_turn_context
 from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.tool_jobs.conversation import ConversationKey
@@ -400,14 +400,18 @@ async def test_minimal_child_hands_off_png_and_accepts_steering_from_a_fresh_par
                 request_template=EMPTY_REQUEST,
             )
             await hook(state)
-            assert first.content == "step one"  # A fresh opening request leaves notices to turn-start enrichment.
+            assert state.messages == [first]  # A fresh opening request leaves notices to turn-start enrichment.
             assert "See PNG" in str(await JobTools(paths).job(action="list"))
             # A resume can have completed tools on its first request and must not skip delivery.
             record.tools = [ToolExecution(tool_call_id="resumed", tool_name="first_tool")]
             await hook(state)
-            await hook(replace(state, messages=[second], request_index=1))
-            assert "See PNG" in str(first.content)
-            assert second.content == "step two"
+            result, notice = state.messages
+            assert result.content == "step one"
+            assert is_ephemeral_turn_context(notice)
+            assert "See PNG" in notice.get_content_string()
+            next_request = replace(state, messages=[second], request_index=1)
+            await hook(next_request)
+            assert next_request.messages == [second]
             assert fresh.runtime_attachment_ids == [artifact]
             assert "See PNG" not in str(await JobTools(paths).job(action="list"))
             delegate = DelegateTools("leader", paths, config, tmp_path, owner, calls_as_jobs=True)

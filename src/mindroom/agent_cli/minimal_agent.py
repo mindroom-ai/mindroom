@@ -69,11 +69,6 @@ class MinimalTurn:
     context_documents: dict[str, str]
     transient_context_messages: tuple[Message, ...] = ()
 
-    @property
-    def transient_context(self) -> str:
-        """Return the model-facing context as text."""
-        return "\n\n".join(str(message.content) for message in self.transient_context_messages)
-
 
 def minimal_context_documents(build: AgentBuild) -> dict[str, str]:
     """Return the agent's context `mindroom-agent context` reads: what the standard prompt would hold, piece by piece.

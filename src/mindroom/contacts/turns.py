@@ -53,13 +53,7 @@ async def contact_kickoff_item(config: Config, paths: RuntimePaths, envelope: Me
         return None
     if record.requester != agent or record.origin_room_id != envelope.room_id:
         return None
-    return EnrichmentItem(
-        "contact_kickoff",
-        f"Contact room ID: {record.room_id}",
-        cache_policy="stable",
-        persist=False,
-        minimal_required=True,
-    )
+    return EnrichmentItem("contact_kickoff", f"Contact room ID: {record.room_id}", persist=False, minimal_required=True)
 
 
 def contact_room(

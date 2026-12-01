@@ -511,7 +511,7 @@ def _job_turn(
         toolkits=(AdaptedToolkit(name="tools", functions=functions, instructions=None),),
     )
     hooks = LoopHooks(
-        # The job definitions project before the participation gate decides, as an agent's turn installs them.
+        # Job definitions precede the participation gate; notices are separate context added only to a request we send.
         before_request=(
             job_definitions_hook(actor),
             *((participation_hook(participation, model),) if participation is not None else ()),

@@ -16,7 +16,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.error_handling import MinimalModeUnavailableError
 from mindroom.hooks import EnrichmentItem
 from mindroom.knowledge.search import KnowledgeSourceDescription
-from mindroom.llm.messages import is_stable_turn_context, system_text
+from mindroom.llm.messages import is_ephemeral_turn_context, system_text
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
@@ -72,6 +72,7 @@ def test_only_the_bootstrap_and_required_context_reach_the_provider(tmp_path: Pa
                 minimal_required=True,
             ),
             EnrichmentItem(key="required_update", text="Tool is unavailable.", minimal_required=True),
+            EnrichmentItem(key="room_activity", text="Two new messages.", minimal_required=True),
             EnrichmentItem(key="optional_turn", text="A colleague mentioned lunch."),
         ),
     )
@@ -89,14 +90,14 @@ def test_only_the_bootstrap_and_required_context_reach_the_provider(tmp_path: Pa
     assert build.prompt.turn_context in system
     for hidden in ("Keep the build machine healthy.", "Check the disk", "nearly full", "sunny", "lunch"):
         assert hidden not in system
-    assert "Reply in the thread." in turn.transient_context
-    assert "lunch" not in turn.transient_context
-    stable, volatile = turn.transient_context_messages
-    assert is_stable_turn_context(stable)
-    assert "Reply in the thread." in str(stable.content)
-    assert volatile.is_turn_context
-    assert not is_stable_turn_context(volatile)
-    assert "Tool is unavailable." in str(volatile.content)
+    retained, ephemeral = turn.transient_context_messages
+    assert retained.is_turn_context
+    assert not is_ephemeral_turn_context(retained)
+    assert "Reply in the thread." in retained.get_content_string()
+    assert "Tool is unavailable." in retained.get_content_string()
+    assert is_ephemeral_turn_context(ephemeral)
+    assert "Two new messages." in ephemeral.get_content_string()
+    assert all("lunch" not in message.get_content_string() for message in turn.transient_context_messages)
     documents = turn.context_documents
     assert "Keep the build machine healthy." in documents["agent-context"]
     assert "Check the disk before cleaning." in documents["instructions"]

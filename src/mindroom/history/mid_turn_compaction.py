@@ -1,10 +1,10 @@
 """Compact a long turn between two of its model requests.
 
 Before every provider request the request is sized (``history.request_size``). When it would exceed the replay window
-minus ``reserve_tokens``, the fold keeps the leading system messages, the current prompt, stable current-turn context,
-queued-message notices, and unseen current-turn context and parent steering. Seen volatile context is retired without
-entering the summary. The turn continues from ``[system, current prompt, summary, ...]``. A request without persisted
-replay keeps that summary as an ordinary message of its own run.
+minus ``reserve_tokens``, the fold keeps the leading system messages, current prompt and turn context, queued-message
+notices, and unseen parent steering. The one exception to keeping turn context is ephemeral notices: after the model
+has seen them, a fold retires them without entering them into the summary. The turn continues from
+``[system, current prompt, summary, ...]``. Without persisted replay, the summary is an ordinary message of the run.
 """
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ from mindroom.history.tool_pruning import (
 )
 from mindroom.history.types import owner_scope
 from mindroom.hooks import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
-from mindroom.llm.messages import is_parent_steering_message, is_queued_notice_message, is_stable_turn_context
+from mindroom.llm.messages import is_ephemeral_turn_context, is_parent_steering_message, is_queued_notice_message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.lanes import run_session_storage_operation
@@ -748,11 +748,14 @@ def _layout(messages: list[Message], prompt_id: str | None, *, scoped: bool) -> 
         head = exchange[0]
         if (
             head is prompt
-            or (not head.from_history and (is_stable_turn_context(head) or is_queued_notice_message(head)))
             or (
-                index > last_answer
-                and ((not head.from_history and head.is_turn_context) or is_parent_steering_message(head))
+                not head.from_history
+                and (
+                    is_queued_notice_message(head)
+                    or (head.is_turn_context and (not is_ephemeral_turn_context(head) or index > last_answer))
+                )
             )
+            or (index > last_answer and is_parent_steering_message(head))
         ):
             kept.extend(exchange)
         elif is_compaction_summary(head) and not head.from_history and not scoped:

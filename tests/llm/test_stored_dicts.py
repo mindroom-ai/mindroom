@@ -369,7 +369,7 @@ def test_legacy_provider_data_round_trips_all_18_internal_keys_and_opaque_wire_k
         "mindroom_encrypted_replay_reset": "scope-1",
         "mindroom_compaction_summary": "scope",
         "mindroom_compaction_summary_follows": True,
-        "mindroom_stable_turn_context": True,
+        "mindroom_ephemeral_turn_context": True,
         "mindroom_thread_context_note": True,
         "mindroom_own_thread_message": True,
         "mindroom_request": "req-hash",
@@ -406,7 +406,7 @@ def test_legacy_provider_data_round_trips_all_18_internal_keys_and_opaque_wire_k
         encrypted_replay_reset="scope-1",
         compaction_summary="scope",
         compaction_summary_follows=True,
-        stable_turn_context=True,
+        ephemeral_turn_context=True,
         thread_context_note=True,
         own_thread_message=True,
         request_identity="req-hash",
@@ -549,10 +549,10 @@ def test_unhashable_compaction_summary_decodes_and_round_trips_losslessly(raw_su
         ),
         *(
             pytest.param(
-                {"mindroom_stable_turn_context": value},
+                {"mindroom_ephemeral_turn_context": value},
                 EMPTY_META,
-                {"mindroom_stable_turn_context": value},
-                id=f"stable_turn_context_{value!r}",
+                {"mindroom_ephemeral_turn_context": value},
+                id=f"ephemeral_turn_context_{value!r}",
             )
             for value in (False, None, 1, "true")
         ),

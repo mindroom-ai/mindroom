@@ -84,7 +84,7 @@ class MessageMeta:
     encrypted_replay_reset: str | None = None
     compaction_summary: Literal["scope", "run"] | None = None
     compaction_summary_follows: bool = False
-    stable_turn_context: bool = False
+    ephemeral_turn_context: bool = False
     thread_context_note: bool = False
     own_thread_message: bool = False
     request_identity: str | None = None
@@ -127,7 +127,7 @@ class MessageMeta:
             encrypted_replay_reset=_pop_str(pd, "mindroom_encrypted_replay_reset"),
             compaction_summary=compaction_summary,
             compaction_summary_follows=_pop_true(pd, "mindroom_compaction_summary_follows"),
-            stable_turn_context=_pop_true(pd, "mindroom_stable_turn_context"),
+            ephemeral_turn_context=_pop_true(pd, "mindroom_ephemeral_turn_context"),
             thread_context_note=_pop_true(pd, "mindroom_thread_context_note"),
             own_thread_message=_pop_true(pd, "mindroom_own_thread_message"),
             request_identity=_pop_str(pd, "mindroom_request"),
@@ -156,7 +156,7 @@ class MessageMeta:
                 ("mindroom_encrypted_replay_reset", self.encrypted_replay_reset),
                 ("mindroom_compaction_summary", self.compaction_summary),
                 ("mindroom_compaction_summary_follows", True if self.compaction_summary_follows else None),
-                ("mindroom_stable_turn_context", True if self.stable_turn_context else None),
+                ("mindroom_ephemeral_turn_context", True if self.ephemeral_turn_context else None),
                 ("mindroom_thread_context_note", True if self.thread_context_note else None),
                 ("mindroom_own_thread_message", True if self.own_thread_message else None),
                 ("mindroom_request", self.request_identity),

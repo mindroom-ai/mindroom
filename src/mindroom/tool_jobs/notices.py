@@ -9,10 +9,9 @@ from typing import TYPE_CHECKING
 
 from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.delegation.parent_updates import render_parent_handoff, undelivered_updates
-from mindroom.history.summary_message import is_compaction_summary
-from mindroom.hooks.enrichment import render_turn_context_blocks
+from mindroom.hooks.enrichment import render_enrichment_block, render_transient_context
 from mindroom.hooks.types import EnrichmentItem
-from mindroom.llm.messages import Message, is_queued_notice_message
+from mindroom.llm.messages import Message, MessageMeta, is_queued_notice_message
 from mindroom.tool_jobs.conversation import current_conversation, current_ended_jobs
 from mindroom.tool_jobs.runtime import describe_job, parent_channel
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
@@ -128,21 +127,11 @@ async def append_turn_start_job_note(items: Sequence[EnrichmentItem]) -> tuple[E
     return (*items, EnrichmentItem(key="background_jobs", text=note, cache_policy="volatile", persist=False))
 
 
-def _trailing_tool_result(messages: Sequence[Message]) -> Message | None:
-    """Find the last text result still available for continuing the current tool batch."""
-    for message in reversed(messages):
-        if message.role == "assistant" or message.from_history or is_compaction_summary(message):
-            break
-        if message.role == "tool" and isinstance(message.content, str | None):
-            return message
-    return None
-
-
 def job_notice_hook(entity_name: str) -> BeforeRequestHook:
-    """Deliver new job notices after compaction so an unseen notice cannot be folded with its tool batch.
+    """Add new job notices before compaction sizes the request, separately from any tool results it may fold.
 
     Only the answering entity hears the notice: an agent, a configured team's leader, or the member whose
-    account posts an ad hoc team's replies. Prefer a trailing tool result to preserve provider continuations.
+    account posts an ad hoc team's replies. A fold keeps unread notices and retires the ones the model answered.
     """
 
     async def before_request(state: LoopState) -> SendRequest:
@@ -155,17 +144,16 @@ def job_notice_hook(entity_name: str) -> BeforeRequestHook:
         text = await _unnoticed_notice(notices)
         if text is None:
             return SendRequest()
+        item = EnrichmentItem(key="background_jobs", text=text, cache_policy="volatile", persist=False)
+        content = render_transient_context((render_enrichment_block([item]),))
         messages = state.messages
-        if (result := _trailing_tool_result(messages)) is not None:
-            result.content = f"{result.content}\n\n{text}" if result.content else text
-        else:
-            _, volatile = render_turn_context_blocks(
-                (EnrichmentItem(key="background_jobs", text=text, cache_policy="volatile", persist=False),),
-            )
-            index = len(messages)
-            while index and is_queued_notice_message(messages[index - 1]):
-                index -= 1
-            messages.insert(index, Message(role="user", content=volatile, is_turn_context=True))
+        index = len(messages)
+        while index and is_queued_notice_message(messages[index - 1]):
+            index -= 1
+        messages.insert(
+            index,
+            Message(role="user", content=content, is_turn_context=True, meta=MessageMeta(ephemeral_turn_context=True)),
+        )
         return SendRequest()
 
     return before_request

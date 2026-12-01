@@ -87,7 +87,7 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
     """Both runs share one policy; the leader has no gate, job definitions, tool search, or skill capture.
 
     The job definitions project first, so the participation decision and mid-turn compaction see the definitions the
-    request sends. The approval receipt and any parent steering join the request before mid-turn compaction sizes it.
+    request sends. The approval receipt, job notices, and any parent steering join before mid-turn compaction sizes it.
     An agent publishes child usage before any of them, and only an agent can continue for unread parent steering.
     """
     runtime_paths = test_runtime_paths(tmp_path)
@@ -120,15 +120,15 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
         "participation_hook",
         "approval_receipt_hook",
         "_prune_in_turn_tool_images_hook",
+        "job_notice_hook",
         "child_steering_before_request_hook",
         "mid_turn_compaction_hook",
-        "job_notice_hook",
     ]
     assert _stages(leader.before_request) == [
         "approval_receipt_hook",
         "_prune_in_turn_tool_images_hook",
-        "mid_turn_compaction_hook",
         "job_notice_hook",
+        "mid_turn_compaction_hook",
     ]
     assert _stages(agent.continue_after_text) == ["child_steering_continue_hook"]
     assert leader.continue_after_text == ()
