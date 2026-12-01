@@ -820,18 +820,20 @@ class AgentBot:
                 visible_voice_echo=self._visible_voice_echo,
             ),
         )
+        lifecycle = self._response_runner.lifecycle_coordinator
         self._coalescing_gate = CoalescingGate(
             dispatch_turn=self._turn_dispatcher.handle_prepared_turn,
             debounce_seconds=lambda: self.config.defaults.coalescing.debounce_ms / 1000,
             is_shutting_down=lambda: not self._accepting_work,
-            wait_for_thread_response_idle=self._response_runner.lifecycle_coordinator.wait_for_thread_idle,
+            wait_for_thread_response_idle=lifecycle.wait_for_thread_idle,
             room_scope_is_single_conversation=self._conversation_resolver.room_is_one_conversation,
-            active_thread_ids_for_room=self._response_runner.lifecycle_coordinator.active_thread_ids_for_room,
+            active_thread_ids_for_room=lifecycle.active_thread_ids_for_room,
             timestamp_formatter=format_local_timestamp,
             on_dispatch_failure=self._journal_dispatcher.retry_turn_sources,
             on_undelivered_source=self._journal_dispatcher.retry_turn_source,
             on_intentionally_ignored_sources=self._journal_dispatcher.settle_intentionally_ignored_turn_sources,
         )
+        lifecycle.queued_follow_up_event_ids = self._coalescing_gate.queued_follow_up_event_ids
         self._turn_ingress = TurnIngress(
             TurnIngressDeps(
                 runtime=self._runtime_view,

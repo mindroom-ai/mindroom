@@ -1853,6 +1853,26 @@ async def test_pending_mid_turn_snapshot_tracks_admission_verdict_and_consumptio
 
 
 @pytest.mark.asyncio
+async def test_pending_mid_turn_shows_a_bystanders_judged_correction_but_not_their_small_talk() -> None:
+    """A correction judged urgent shows as steering even when it did not mention the agent."""
+    verdicts = iter((True, False))
+
+    async def evaluate(_request: JudgmentRequest) -> bool:
+        return next(verdicts)
+
+    gate = MidTurnGate(active_text="Update the report", evaluate=evaluate, requester_id=_REQUESTER)
+    queue = _Conversation(active_requester_id=_REQUESTER, mid_turn_gate=gate)
+    queue.add_waiting_human_message("$remark", text="Lunch anyone?", requester_id=_OTHER, mentions_nobody=True)
+    assert await gate.decide(queue.interrupting_snapshot(), current=lambda: True) is MidTurnOutcome.WAIT
+    assert queue.pending_mid_turn_snapshot() == ()
+
+    queue.add_waiting_human_message("$fix", text="That report is for May", requester_id=_OTHER, mentions_nobody=True)
+    assert queue.pending_mid_turn_snapshot() == ()
+    assert await gate.decide(queue.interrupting_snapshot(), current=lambda: True) is MidTurnOutcome.CANNOT_WAIT
+    assert queue.pending_mid_turn_snapshot() == ({"event_id": "$fix", "state": "steering"},)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("verdict", [False, True], ids=["cannot-wait", "can-wait"])
 async def test_a_verdict_after_a_tool_batch_marks_the_waiting_message(*, verdict: bool) -> None:
     """The judgment after a tool batch, where a reply wraps up, marks a message the reply cannot wait for."""

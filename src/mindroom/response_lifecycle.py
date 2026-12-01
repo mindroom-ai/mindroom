@@ -248,21 +248,22 @@ class _Conversation:
         return tuple(self._pending_messages.values())
 
     def pending_mid_turn_snapshot(self) -> tuple[dict[str, str], ...]:
-        """Return pending indicators in admission order, excluding remarks between people."""
+        """Return pending indicators in admission order, excluding remarks between people unless they steer."""
         gate = self.mid_turn_gate
         entries: list[dict[str, str]] = []
         for message in self._pending_messages.values():
-            if (
-                self.active_requester_id is not None
-                and message.mentions_nobody
-                and message.requester_id != self.active_requester_id
-            ):
-                continue
             steering = (
                 self._steers_directly(message)
                 or message.event_id in self.stopped_reply_event_ids
                 or (gate is not None and gate.is_stopping_message(message))
             )
+            if (
+                not steering
+                and self.active_requester_id is not None
+                and message.mentions_nobody
+                and message.requester_id != self.active_requester_id
+            ):
+                continue
             entries.append({"event_id": message.event_id, "state": "steering" if steering else "queued"})
         return tuple(entries)
 
@@ -486,6 +487,10 @@ class ResponseLifecycleCoordinator:
     # this instance, so it never tells the turn it waits behind, such as a job follow-up, that a newer message arrived.
     continued_sources: frozenset[str] = frozenset()
     on_response_finished: Callable[[MessageTarget, str | None], None] | None = field(default=None, repr=False)
+    queued_follow_up_event_ids: Callable[[str, str | None, str | None], tuple[str, ...]] | None = field(
+        default=None,
+        repr=False,
+    )
 
     def follow_approval_holds(self, signals: ApprovalSignals, principal_id: str, freed: Callable[[str], None]) -> None:
         """Hold the conversation of each paused reply of ``principal_id``, from the ones paused now, until it ends.
@@ -683,9 +688,25 @@ class ResponseLifecycleCoordinator:
         return conversation.mid_turn_gate.record_visible_response
 
     def pending_mid_turn_callback(self, target: MessageTarget) -> Callable[[], tuple[dict[str, str], ...]] | None:
-        """Read live indicators from the active conversation, whether or not it has a judge."""
-        conversation = self._conversations.get(target.lifecycle_key)
-        return conversation.pending_mid_turn_snapshot if conversation is not None else None
+        """Read live indicators without adding the coalescer's held-back messages to the turn's notices."""
+        key = target.lifecycle_key
+        conversation = self._conversations.get(key)
+        if conversation is None:
+            return None
+        queued_follow_ups = self.queued_follow_up_event_ids
+        if queued_follow_ups is None:
+            return conversation.pending_mid_turn_snapshot
+
+        def snapshot() -> tuple[dict[str, str], ...]:
+            pending = {entry["event_id"]: entry for entry in conversation.pending_mid_turn_snapshot()}
+            # Keep the coalescer's admission order and the statuses of any matching lifecycle notices.
+            queued = [
+                pending.pop(event_id, {"event_id": event_id, "state": "queued"})
+                for event_id in queued_follow_ups(key.room_id, key.thread_id, conversation.active_requester_id)
+            ]
+            return (*queued, *pending.values())
+
+        return snapshot
 
     @staticmethod
     def _should_signal_queued_message(

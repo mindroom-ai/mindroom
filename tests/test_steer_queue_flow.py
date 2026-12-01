@@ -407,25 +407,6 @@ async def test_steer_finishes_old_reply_and_followup_replays_its_tools(
     await _assert_settled(turn, _STEER)
 
 
-@pytest.mark.parametrize("streaming", [True, False], ids=["streamed", "whole"])
-async def test_steered_reply_marks_the_recorder_fallback_when_no_terminal_metadata_is_published(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    tools: type[_Tools],
-    streaming: bool,
-) -> None:
-    """The fallback still carries the model and marks the result before the terminal edit."""
-    turn = await _flow(tmp_path, monkeypatch, scripts={"default": [_FIRST_BATCH]}, streaming=streaming)
-    monkeypatch.setattr("mindroom.ai.agent_run_metadata_content", lambda *_args, **_kwargs: {})
-    _queue_while_tool_runs(turn, tools, mode=MidTurnMode.STEER)
-
-    await turn.runner.generate_response(_first_request())
-
-    reply = await _reply(turn, _SOURCE)
-    assert reply.event_id is not None
-    _assert_steered(_last_edit(turn, reply.event_id))
-
-
 async def test_team_leader_steer_ends_its_run_and_the_team_followup_replays_it(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

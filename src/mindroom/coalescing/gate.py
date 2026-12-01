@@ -370,6 +370,23 @@ class CoalescingGate:
         gate = self._gates.get(key)
         return tuple(queued.pending_event for queued in gate.queue) if gate is not None else ()
 
+    def queued_follow_up_event_ids(
+        self,
+        room_id: str,
+        thread_id: str | None,
+        requester_id: str | None,
+    ) -> tuple[str, ...]:
+        """Read waiting follow-ups for this agent, including ones whose notices were released by a requester split."""
+        ids: list[str] = []
+        key = active_follow_up_coalescing_key(room_id, thread_id)
+        for pending in self.queued_pending_events(key):
+            addressing = pending.event.for_another_participant
+            if pending.notice is None or addressing is True:
+                continue
+            if addressing is False or requester_id in (None, pending.facts.origin.requester_id):
+                ids.append(pending.event.event_id)
+        return tuple(ids)
+
     def queues_other_run(self, key: CoalescingKey, run_identity: RunIdentity) -> bool:
         """Return whether a queue still holds a run other than this run identity's own messages for this agent."""
         return any(
