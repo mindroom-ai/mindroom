@@ -32,7 +32,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.session_storage.types import ConversationSession
 from mindroom.teams.members import _as_member
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
-from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.declarations import ToolCategory, ToolExecutionTarget, ToolFileAccess, ToolStatus
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -451,7 +451,9 @@ for qualified in {keys!r}:
     )
     assert "Result: filtered" in result
     assert f"{len(keys) + 2} attempted" in result
-    assert f"unresolved failed x{len(keys)}" in result
+    footer = result.splitlines()[-1]
+    assert f"unavailable failed x{len(keys)}" in footer
+    assert not any(key in footer for key in keys)
 
 
 @pytest.mark.asyncio
@@ -568,6 +570,7 @@ print(rows[3]['error'])
     assert "Result: (2, False, False, False)" in result
     assert "data.fetch failed" in result
     assert "data.opaque returned data Code Mode cannot use" in result
+    assert "invalid failed x1" in result.splitlines()[-1]
     assert "private arguments" not in result
 
 
@@ -594,6 +597,28 @@ print(refusal(lambda: tool('data.fail'), 'invalid arguments did not raise'))
     assert "hunter" not in result
     assert "Invalid tool arguments" in result
     assert len(result) < 700
+
+
+@pytest.mark.asyncio
+async def test_guest_keyword_typo_suggests_a_fix_before_dispatch(authority: DetachedRequesterContext) -> None:
+    """A plugin's derived schema gives the guest a hint, and a corrected call returns parseable JSON."""
+
+    class EntriesTools(Toolkit):
+        @tool
+        def list_entries(self, room_id: str = "") -> str:
+            return json.dumps({"room_id": room_id})
+
+    result = await _script_result(
+        f"""{_REFUSAL}
+import json
+print(refusal(lambda: tool('entries.list_entries', roomd='room'), 'typo accepted'))
+json.loads(tool('entries.list_entries', room_id='room'))['room_id']
+""",
+        authority,
+        adapt_toolkit(EntriesTools(), key="entries"),
+    )
+    assert 'Invalid tool arguments: Unexpected property "roomd" at $; did you mean "room_id"?' in result
+    assert "Result: room" in result
 
 
 @pytest.mark.asyncio
@@ -628,6 +653,8 @@ refusal(lambda: tool('data.should_not_run'), 'dispatch used stale authority')
             data,
         )
     assert "Result: revoked" in result
+    assert "unavailable failed x1" in result.splitlines()[-1]
+    assert "data.should_not_run" not in result
 
 
 @pytest.mark.asyncio

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Optional
+from typing import Any, Optional
 
 import pytest
 
+from mindroom.custom_tools.matrix_room import MatrixRoomTools
 from mindroom.llm.provider import ToolSpec
 from mindroom.tool_system.authoring import passthrough_tool
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -274,3 +275,59 @@ def test_validate_tool_arguments_allows_explicit_null_only_for_derived_nullable_
         validate_tool_arguments(authored, {"query": "hi", "tag": None})
     with pytest.raises(ValueError, match="Invalid tool arguments"):
         validate_tool_arguments(authored_schema, {"query": "hi", "tag": None})
+
+
+def test_validate_tool_arguments_suggests_keyword_for_an_open_builtin_schema() -> None:
+    """A typo gets a hint without changing the built-in's published schema or tightening raw schema validation."""
+    function = toolkit_function(MatrixRoomTools(), "matrix_room")
+    assert function is not None
+    arguments = {"action": "agents", "limt": 5}
+
+    validate_tool_arguments(function.parameters, arguments)
+    with pytest.raises(InvalidToolArgumentsError) as exc:
+        validate_tool_arguments(function, arguments)
+    assert str(exc.value) == 'Invalid tool arguments: Unexpected property "limt" at $; did you mean "limit"?'
+    assert "additionalProperties" not in function.definition().parameters
+    validate_tool_arguments(function, {"action": "agents", "limit": 5})
+
+
+def test_validate_tool_arguments_allows_kwargs_and_named_compat_parameters() -> None:
+    """Extra keys remain valid when the entrypoint actually accepts them."""
+
+    def flexible(query: str, **options: object) -> object:
+        return options.get(query)
+
+    def lookup(query: str, *, legacy_tag: str = "") -> str:
+        return query + legacy_tag
+
+    validate_tool_arguments(adapt_callable(flexible), {"query": "hi", "extra": "value"})
+    function = adapt_callable(lookup)
+    validate_tool_arguments(
+        replace(
+            function,
+            parameters={**function.parameters, "properties": {"query": {"type": "string"}}},
+            compat_parameters=frozenset({"legacy_tag"}),
+        ),
+        {"query": "hi", "legacy_tag": "value"},
+    )
+
+
+@pytest.mark.parametrize(
+    "extra_schema",
+    [
+        {"additionalProperties": True},
+        {"additionalProperties": {"type": "integer"}},
+        {"patternProperties": {"^extra$": {"type": "integer"}}},
+        {"unevaluatedProperties": {"type": "integer"}},
+        *({key: [{"properties": {"extra": {"type": "integer"}}}]} for key in ("allOf", "anyOf", "oneOf")),
+        {"$ref": "#/$defs/options", "$defs": {"options": {"properties": {"extra": {"type": "integer"}}}}},
+    ],
+)
+def test_validate_tool_arguments_preserves_explicit_schema_rules(extra_schema: dict[str, Any]) -> None:
+    """Authored root rules take precedence over inferred keyword validation."""
+
+    @passthrough_tool(parameters={"type": "object", "properties": {"query": {"type": "string"}}, **extra_schema})
+    def lookup(query: str) -> str:
+        return query
+
+    validate_tool_arguments(adapt_callable(lookup), {"query": "hi", "extra": 5})

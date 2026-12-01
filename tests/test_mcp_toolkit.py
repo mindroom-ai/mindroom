@@ -15,6 +15,7 @@ from mindroom.mcp.errors import MCPToolCallError, MCPToolUnavailableError
 from mindroom.mcp.toolkit import MindRoomMCPToolkit
 from mindroom.mcp.types import MCPDiscoveredTool, MCPServerCatalog
 from mindroom.oauth.providers import OAuthConnectionRequired
+from mindroom.tool_system.tool_access import validate_tool_arguments
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.toolkits import toolkit_function
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
@@ -253,9 +254,11 @@ async def test_mcp_toolkit_registers_async_functions_and_calls_manager() -> None
         "parameters": input_schema,
         "strict": None,
     }
-    result = await function.entrypoint(text="hello")
+    arguments = {"text": "hello", "extra": 5}
+    validate_tool_arguments(function, arguments)
+    result = await function.entrypoint(**arguments)
     assert result.content == "ok"
-    assert manager.calls == [("demo", "echo", {"text": "hello"}, None, None, 15.0)]
+    assert manager.calls == [("demo", "echo", arguments, None, None, 15.0)]
 
 
 @pytest.mark.asyncio

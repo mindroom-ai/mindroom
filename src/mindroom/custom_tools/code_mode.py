@@ -245,7 +245,7 @@ class _ScriptCalls:
         return True
 
     async def _invoke(self, index: int, toolkit: object, function: object, arguments: object) -> object:
-        self.calls[index] = "unresolved", "failed"
+        self.calls[index] = "invalid", "failed"
         key = ToolKey(_name(toolkit), _name(function))
         kwargs = _tool_arguments(arguments)
         name = f"{key.toolkit}.{key.function}"
@@ -286,6 +286,7 @@ class _ScriptCalls:
                             failure = redact_sensitive_text(event.call.result, max_length=500)
                         break
         except (PermissionError, UnknownToolError):
+            self.calls[index] = "unavailable", "failed"
             failure = "This tool is not available to Code Mode in this run."
         except Exception:
             # Host exceptions may contain credentials or guest payloads.
@@ -299,7 +300,7 @@ class _ScriptCalls:
         elif len(args) == 2:
             toolkit, function = args
         else:
-            self.calls[index] = "unresolved", "failed"
+            self.calls[index] = "invalid", "failed"
             msg = "Use tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs)."
             raise RuntimeError(msg)
         return await self._invoke(index, toolkit, function, kwargs)
@@ -313,7 +314,7 @@ class _ScriptCalls:
 
         async def item(index: int, call: object) -> dict[str, object]:
             if not isinstance(call, (list, tuple)) or len(call) != 3:
-                self.calls[index] = "unresolved", "failed"
+                self.calls[index] = "invalid", "failed"
                 return {"ok": False, "error": "Expected a (toolkit, function, kwargs) triple."}
             async with slots:
                 try:
@@ -416,6 +417,7 @@ class CodeModeTools(Toolkit):
         """Compose offered tools and process their results in sandboxed Python. Only prints and the final value are shown.
 
         Call tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs). Failed calls raise RuntimeError.
+        Tools may return structured dicts or lists, or JSON strings you can parse with json.loads(...) when needed.
         Discover callable tools with list_tools(limit=100), search_tools(query, toolkit=None, limit=20), and
         describe_tool(toolkit, function=None). The latter returns one schema for a function or a list for a toolkit.
         batch(calls, max_concurrent=8) runs a list of (toolkit, function, kwargs) triples concurrently, returning one

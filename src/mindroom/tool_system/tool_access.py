@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import re
@@ -147,6 +148,47 @@ def _validation_detail(error: ValidationError) -> str:
     return f"{path}: value does not match the schema"
 
 
+_EXPLICIT_PROPERTY_RULES = {
+    "$ref",
+    "$dynamicRef",
+    "additionalProperties",
+    "patternProperties",
+    "unevaluatedProperties",
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "not",
+    "if",
+    "dependentSchemas",
+}
+
+
+def _close_implicit_tool_schema(function: ToolFunction, schema: dict[str, Any], arguments: dict[str, object]) -> None:
+    """Close the validation copy when Python, not the schema author, decides which extra keys are accepted."""
+    properties = schema.get("properties")
+    if (
+        not isinstance(properties, Mapping)
+        or _EXPLICIT_PROPERTY_RULES.intersection(schema)
+        or not (unlisted := arguments.keys() - properties.keys())
+    ):
+        return
+    try:
+        parameters = inspect.signature(function.entrypoint).parameters
+    except (TypeError, ValueError):
+        return
+    if any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()):
+        return
+    # Some tools intentionally omit supported legacy parameters from the offered schema.
+    hidden = {
+        name: {}
+        for name in unlisted
+        if (parameter := parameters.get(name)) is not None
+        and parameter.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    schema["properties"] = {**properties, **hidden}
+    schema["additionalProperties"] = False
+
+
 def validate_tool_arguments(
     schema: Mapping[str, Any] | ToolFunction,
     arguments: dict[str, object],
@@ -156,7 +198,8 @@ def validate_tool_arguments(
     """Validate arguments locally without resolving remote schema references.
 
     When given a ``ToolFunction`` or ``nullable_optional_parameters``, explicit JSON ``null`` is admitted for optional
-    properties whose derived schema omitted ``null`` because their Python default is ``None``.
+    properties whose derived schema omitted ``null`` because their Python default is ``None``. For a ``ToolFunction``,
+    reject unrecognized keywords the entrypoint cannot accept unless the schema explicitly controls extra keys.
     """
     if isinstance(schema, Mapping):
         raw_schema = schema
@@ -165,6 +208,8 @@ def validate_tool_arguments(
         raw_schema = schema.parameters
         nullable = (*schema.nullable_optional_parameters, *nullable_optional_parameters)
     validation_schema = _with_nullable_optional_properties(raw_schema, arguments, nullable)
+    if not isinstance(schema, Mapping):
+        _close_implicit_tool_schema(schema, validation_schema, arguments)
     try:
         Draft202012Validator(validation_schema, registry=Registry()).validate(arguments)
     except ValidationError as exc:
