@@ -90,10 +90,12 @@ class _WireSettings:
         return self.effective_extra_body().get(name, (self.request_params or {}).get(name, authored))
 
     def effective_prompt_cache_options(self) -> Mapping[str, Any] | None:
-        """Return the effective cache options, ignoring diagnostic comparisons."""
-        options = self.effective_body_field("prompt_cache_options", self.prompt_cache_options)
-        if isinstance(options, Mapping):
-            return {key: value for key, value in options.items() if key != "comparison_response_id"} or None
+        """Resolve SDK cache defaults without counting diagnostic comparisons as routing."""
+        raw = self.effective_body_field("prompt_cache_options", self.prompt_cache_options)
+        if isinstance(raw, Mapping):
+            options = {key: value for key, value in raw.items() if key != "comparison_response_id"}
+            options["mode"] = options.get("mode") or "implicit"
+            return options if options["mode"] == "explicit" else options | {"ttl": options.get("ttl") or "30m"}
         return None
 
     def has_body_overrides(self, names: Collection[str]) -> bool:
@@ -135,11 +137,12 @@ class _WireSettings:
         field = self.effective_body_field
         default_query = (self.client_params or {}).get("default_query", self.default_query)
         extra_query = (self.request_params or {}).get("extra_query", self.extra_query)
+        effective_cache_key = field("prompt_cache_key", cache_key or None)
         return (
             field("model", model_id),
             headers,
             non_secret_routing_query(default_query, extra_query),
-            field("prompt_cache_key", cache_key or None),
+            (effective_cache_key, None if effective_cache_key else field("user", self.user)),
             field("prompt_cache_retention", self.prompt_cache_retention),
             self.effective_prompt_cache_options(),
             field("provider"),

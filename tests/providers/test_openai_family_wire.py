@@ -56,6 +56,7 @@ from mindroom.llm.prompt_cache import (
     ELASTIC_PROMPT_CACHE,
     EXTENDED_PROMPT_CACHE,
     FIXED_24H_PROMPT_CACHE,
+    PromptCachePolicy,
     PromptCacheStatus,
     assess_request_prompt_cache,
 )
@@ -4211,7 +4212,7 @@ async def test_responses_cache_routing_follows_the_wire_organization(
             built.body()["model"],
             wire_headers,
             {},
-            None,
+            (None, None),
             None,
             None,
             None,
@@ -4226,6 +4227,22 @@ _CACHE_WIRE_CASES = [
     pytest.param(_OPENAI_CHAT, _chat_reply(_chunk({"content": "ok"}, finish_reason="stop")), "messages", id="chat"),
     pytest.param(_OPENAI_RESPONSES, _responses_reply(*_text_events("ok"), _completed()), "input", id="responses"),
 ]
+
+
+@pytest.mark.parametrize("config", [_OPENAI_CHAT, _OPENAI_RESPONSES], ids=["chat", "responses"])
+@pytest.mark.parametrize("cache_key", [None, "cache-bucket"], ids=["legacy-user", "explicit-key"])
+def test_openai_legacy_user_buckets_cache_only_without_a_key(
+    tmp_path: Path,
+    config: dict[str, Any],
+    cache_key: str | None,
+) -> None:
+    keys = []
+    for user in ("user-A", "user-B"):
+        extra = {"user": user, "request_params": {"prompt_cache_key": cache_key} if cache_key else {}}
+        adapter = build_provider(ModelConfig(**config, extra_kwargs=extra), _runtime(tmp_path))
+        keys.append(adapter.cache_route_key)
+
+    assert (keys[0] == keys[1]) is (cache_key is not None)
 
 
 @pytest.mark.asyncio
@@ -4317,42 +4334,52 @@ async def test_stored_responses_replay_the_transcript_after_a_project_change(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("config", "reply", "history"), _CACHE_WIRE_CASES)
-@pytest.mark.parametrize(
-    "options",
-    [{}, {"comparison_response_id": "resp_diag"}, {"mode": "implicit", "comparison_response_id": "resp_diag"}],
-    ids=["empty", "diagnostic-only", "implicit"],
-)
-async def test_prompt_cache_comparison_is_diagnostic_only(
+async def test_prompt_cache_sdk_defaults_share_route_policy_and_replay(
     tmp_path_factory: pytest.TempPathFactory,
     config: dict[str, Any],
     reply: dict[str, Any],
     history: str,
-    options: dict[str, str],
 ) -> None:
     first = ModelRequest(messages=[_user()])
     retention = {"prompt_cache_retention": "24h"}
-    baseline = {**retention, "prompt_cache_options": {"mode": "implicit"}} if "mode" in options else retention
-    before_config = {**config, "extra_kwargs": baseline}
-    after_config = {**config, "extra_kwargs": {**retention, "prompt_cache_options": options}}
-    before = _Built(tmp_path_factory.mktemp("before"), before_config, reply)
-    after = _Built(tmp_path_factory.mktemp("after"), after_config, reply)
-    policy = configured_prompt_cache_policy(ModelConfig(**before_config))
-    assert configured_prompt_cache_policy(ModelConfig(**after_config)) == policy
-    assert before.adapter.cache_route_key == after.adapter.cache_route_key
-    assert before.adapter.context_key(first) == after.adapter.context_key(first)
+    defaults = {"mode": "implicit", "ttl": "30m"}
+    baseline = {**config, "extra_kwargs": {**retention, "prompt_cache_options": defaults}}
+    before = _Built(tmp_path_factory.mktemp("before"), baseline, reply)
     answer = (await _adapter_turn(before, first)).message
     stamp_request_identity(answer, before.adapter, first)
     follow_up = replace(first, messages=(*first.messages, answer, _user("Anything else?")))
     now = answer.created_at + 2 * 3600
-    state = assess_request_prompt_cache(before.adapter, follow_up, now=now)
-    assert assess_request_prompt_cache(after.adapter, follow_up, now=now) == state
-    if "mode" not in options:
-        assert policy == FIXED_24H_PROMPT_CACHE
-        assert state.status is PromptCacheStatus.WARM
-    await _adapter_turn(after, follow_up)
-    assert after.body()["prompt_cache_options"] == options
-    if history == "input":
-        assert after.body()["previous_response_id"] == answer.provider_data["response_id"]
+    policy = PromptCachePolicy(warm_ttl_seconds=1800, cold_ttl_seconds=86700)
+    for options in (
+        {},
+        {"comparison_response_id": "a"},
+        {"comparison_response_id": "b"},
+        {"mode": "implicit"},
+        {"ttl": "30m"},
+        defaults,
+    ):
+        after_config = {**config, "extra_kwargs": {**retention, "prompt_cache_options": options}}
+        after = _Built(tmp_path_factory.mktemp("after"), after_config, reply)
+        assert isinstance(after.adapter, (ChatAdapter, ResponsesAdapter))
+        assert after.adapter.settings.effective_prompt_cache_options() == defaults
+        assert after.adapter.cache_route_key == before.adapter.cache_route_key
+        assert configured_prompt_cache_policy(ModelConfig(**after_config)) == policy
+        state = assess_request_prompt_cache(after.adapter, follow_up, now=now)
+        assert state.status is PromptCacheStatus.EXPIRING
+        assert state.policy == policy
+        await _adapter_turn(after, follow_up)
+        assert after.body()["prompt_cache_options"] == options
+        if history == "input":
+            assert after.body()["previous_response_id"] == answer.provider_data["response_id"]
+
+    removed_config = {**config, "extra_kwargs": retention}
+    removed = _Built(tmp_path_factory.mktemp("removed"), removed_config, reply).adapter
+    assert isinstance(removed, (ChatAdapter, ResponsesAdapter))
+    assert removed.settings.effective_prompt_cache_options() is None
+    assert removed.cache_route_key != before.adapter.cache_route_key
+    assert configured_prompt_cache_policy(ModelConfig(**removed_config)) == FIXED_24H_PROMPT_CACHE
+    assert removed.capabilities.prompt_cache == FIXED_24H_PROMPT_CACHE
+    assert assess_request_prompt_cache(removed, follow_up, now=now).status is PromptCacheStatus.COLD
 
 
 @pytest.mark.asyncio

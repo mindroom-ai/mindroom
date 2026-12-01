@@ -1326,6 +1326,44 @@ async def test_claude_workspace_id_overrides_client_headers_for_cache_routing(
 
 
 @pytest.mark.asyncio
+async def test_claude_sdk_workspace_is_verified_at_dispatch(tmp_path: Path) -> None:
+    """A workspace from the SDK's OAuth config must be accounted for before sending a warm-only request."""
+    credentials = tmp_path / "credentials.json"
+    credentials.write_text('{"access_token": "test-oauth-token"}', encoding="utf-8")
+    credentials.chmod(0o600)
+    wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
+    provider = route_provider(
+        "anthropic",
+        tmp_path,
+        wire,
+        api_key=None,
+        extra_kwargs={
+            "client_params": {
+                "config": {
+                    "workspace_id": "ws-sdk",
+                    "authentication": {"type": "user_oauth", "credentials_path": str(credentials)},
+                },
+            },
+        },
+    )
+    settings = replace(provider.settings, default_headers={"Anthropic-Workspace-Id": "ws-sdk"})
+    pinned = replace(provider, settings=settings)
+    request = ModelRequest(messages=_user())
+    on_send = AsyncMock()
+    warm_only = replace(request, overrides=RequestOverrides(warm_cache_only=True), on_send=on_send)
+    with pytest.raises(WarmCacheUnavailableError, match="routing_key_mismatch"):
+        await claude_turn(provider, warm_only)
+    on_send.assert_not_awaited()
+    assert not wire.requests
+
+    changed = await claude_turn(provider, request)
+    unchanged = await claude_turn(pinned, warm_only)
+    assert [sent.headers.get_list("anthropic-workspace-id") for sent in wire.requests] == [["ws-sdk"]] * 2
+    assert changed.message.meta.cache_routing == pinned.cache_route_key != provider.cache_route_key
+    assert unchanged.message.meta.cache_routing is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("route", "bound"),
     [("anthropic", True), ("vertexai_claude", True), ("bedrock_claude", False)],
@@ -1834,6 +1872,38 @@ async def test_claude_native_tools_cannot_execute_during_decision(tmp_path: Path
     assert decision["tool_choice"] == {"type": "none"}
     assert reply["tool_choice"] == {"type": "auto"}
     assert (decision.get("tools"), decision.get("mcp_servers")) == (reply.get("tools"), reply.get("mcp_servers"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True], ids=["request-params", "extra-body"])
+async def test_claude_mcp_url_path_reaches_the_wire_but_not_diagnostics(tmp_path: Path, nested: bool) -> None:
+    """Keep a hosted MCP capability URL on the wire, but only its origin in diagnostics."""
+    safe = {"type": "url", "url": "https://mcp.example.invalid", "name": "srv"}
+    server = {**safe, "url": f"{safe['url']}/mcp/secret-cap-token"}
+    params = {"mcp_servers": [server]}
+    wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
+    adapter = route_provider(
+        "anthropic",
+        tmp_path,
+        wire,
+        extra_kwargs={
+            "betas": ["mcp-client-2025-04-04"],
+            "request_params": {"extra_body": params} if nested else params,
+        },
+    )
+    log_dir = tmp_path / "requests"
+    with isolated_provider_environment():
+        await complete(pipeline_provider(adapter, log_dir=log_dir), ModelRequest(messages=_user()))
+
+    assert wire.body()["mcp_servers"] == [server]
+    safe_params = {"mcp_servers": [safe]}
+    assert adapter.model_params["request_params"] == ({"extra_body": safe_params} if nested else safe_params)
+    (log_file,) = log_dir.glob("*.jsonl")
+    logged = log_file.read_text(encoding="utf-8")
+    assert "secret-cap-token" not in logged
+    record = json.loads(logged.splitlines()[0])
+    assert record["body"]["mcp_servers"] == [safe]
+    assert record["model_params"] == adapter.model_params
 
 
 @pytest.mark.asyncio

@@ -60,8 +60,8 @@ def _openai_prompt_cache(settings: ChatSettings | ResponsesSettings, *, auto_api
     if retention == "in_memory":
         return ELASTIC_PROMPT_CACHE
 
-    # SDK 3.57 defaults to a 30m minimum; only an explicit Responses API can guarantee the 12h minimum.
-    ttl = options.get("ttl") or "30m"
+    # Only an explicit Responses API can guarantee the 12h minimum.
+    ttl = options.get("ttl")
     if ttl == "30m":
         warm = 30 * 60
     elif ttl == "12h" and not auto_api and isinstance(settings, ResponsesSettings):

@@ -133,6 +133,9 @@ def strip_sensitive_tool_maps(body: Mapping[str, Any]) -> dict[str, Any]:
     safe = dict(body)
     if isinstance(tools := safe.get("tools"), list | tuple):
         safe["tools"] = [_safe_tool(tool) for tool in tools]
+    for key in ("mcp_servers", "mcpServers"):
+        if isinstance(servers := safe.get(key), list | tuple):
+            safe[key] = [_without_mcp_credentials(server) for server in servers]
     if isinstance(items := safe.get("input"), list | tuple):
         safe["input"] = cleaned = []
         for item in items:
