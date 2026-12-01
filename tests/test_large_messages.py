@@ -37,6 +37,7 @@ from mindroom.constants import (
 from mindroom.interactive import parse_and_format_interactive
 from mindroom.matrix.client_delivery import edit_message_result
 from mindroom.matrix.client_session import MindRoomAsyncClient, _MatrixTransportShutdownError
+from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.matrix.large_messages import (
     _MATRIX_EVENT_HARD_LIMIT,
     _NORMAL_MESSAGE_LIMIT,
@@ -1015,14 +1016,15 @@ async def test_a_long_voice_echo_keeps_its_echo_link_on_send_and_edit() -> None:
 
 @pytest.mark.asyncio
 async def test_prepare_edit_message() -> None:
-    """Test that edit messages use lower size threshold."""
+    """Oversized edits use a lower threshold without mirroring the workflow card."""
     client = _UploadClient(nio.UploadResponse("mxc://server/file456"))
 
     # Message that's under normal limit but over edit limit
     text = "y" * 30000  # 30KB
+    workflow_card = {"run": "workflow-1"}
     edit_content = {
         "body": "* " + text,
-        "m.new_content": {"body": text, "msgtype": "m.text"},
+        "m.new_content": {"body": text, "msgtype": "m.text", WORKFLOW_RUN_CONTENT_KEY: workflow_card},
         "m.relates_to": {"rel_type": "m.replace", "event_id": "$abc"},
         "msgtype": "m.text",
     }
@@ -1047,6 +1049,8 @@ async def test_prepare_edit_message() -> None:
     assert result["m.new_content"]["io.mindroom.long_text"]["version"] == 2
     assert client.uploaded_data is not None
     assert json.loads(client.uploaded_data.decode("utf-8")) == edit_content
+    assert result["m.new_content"][WORKFLOW_RUN_CONTENT_KEY] == workflow_card
+    assert WORKFLOW_RUN_CONTENT_KEY not in result
 
 
 @pytest.mark.asyncio

@@ -3715,6 +3715,7 @@ depends_on = ["mindroom.workflow_runs.models", "mindroom.workflow_runs.replay", 
 from = ["mindroom.workflow_runs.graph"]
 expose = [
     "AGENT_KINDS",
+    "FAN_OUT_OPS",
     "LOG_LINES",
     "MESSAGE_LINES",
     "REPLACE",
@@ -3723,6 +3724,7 @@ expose = [
     "graph_delta",
     "graph_meta",
     "graph_rows",
+    "is_shell_command",
     "node_label",
     "projected_cost_usd",
     "redacted_title",
@@ -6529,7 +6531,12 @@ visibility = [
 
 [[modules]]
 path = "mindroom.constants"
-depends_on = ["mindroom.atomic_file", "mindroom.providers.names", "mindroom.runtime_env_policy"]
+depends_on = [
+    "mindroom.atomic_file",
+    "mindroom.matrix.event_types",
+    "mindroom.providers.names",
+    "mindroom.runtime_env_policy",
+]
 
 [[modules]]
 path = "mindroom.matrix_identifiers"
