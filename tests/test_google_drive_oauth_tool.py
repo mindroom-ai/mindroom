@@ -455,6 +455,7 @@ def test_google_drive_credentials_restore_stored_expiry(tmp_path: Path) -> None:
             "token": "access-token",
             "refresh_token": "refresh-token",
             "client_id": "client-id",
+            "token_uri": "https://oauth2.googleapis.com/token",
             "expires_at": expires_at,
         },
     )
@@ -547,6 +548,7 @@ def test_google_drive_readonly_grant_keeps_reads_and_requires_reconnect_for_writ
             "token": "access-token",
             "refresh_token": "refresh-token",
             "client_id": "client-id",
+            "token_uri": "https://oauth2.googleapis.com/token",
             "scopes": list(GOOGLE_DRIVE_READ_OAUTH_SCOPES),
             "expires_at": datetime(2035, 1, 1, tzinfo=UTC).timestamp(),
             "_source": "oauth",

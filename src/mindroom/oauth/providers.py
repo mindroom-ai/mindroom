@@ -321,6 +321,8 @@ class OAuthRuntimeEndpoints:
     # Registers a client for the current callback when the stored dynamic registration names another one. Only status
     # and connect, which hand out the callback, run it; a token refresh never needs the callback.
     register_moved_callback: Callable[[], Awaitable[None]] | None = field(default=None, compare=False, repr=False)
+    prepare_authorization_state: Callable[[str], str] | None = field(default=None, compare=False, repr=False)
+    extra_auth_params_overrides: Mapping[str, str | None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,6 +335,9 @@ class OAuthClientConfigResolution:
     dynamically_registered: bool = False
     registered_redirect_uri: str | None = None
     registered_token_url: str | None = None
+    platform_relayed: bool = False
+    # A fixed-endpoint client may still resolve differently by runtime (e.g. direct Google vs. the platform relay).
+    bound_token_url: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -774,14 +779,25 @@ class OAuthProvider:
                 )
         for service in self.shared_client_config_services:
             credentials = manager.load_credentials(service)
-            config = self._stored_client_config_from_service(runtime_paths, credentials, False)
-            if config is not None:
-                return OAuthClientConfigResolution(
-                    config=config,
-                    service=service,
-                    custom=(credentials or {}).get(RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY) is not True,
-                )
+            resolution = self._shared_client_config_resolution(runtime_paths, service, credentials or {})
+            if resolution is not None:
+                return resolution
         return None
+
+    def _shared_client_config_resolution(
+        self,
+        runtime_paths: RuntimePaths,
+        service: str,
+        credentials: Mapping[str, Any],
+    ) -> OAuthClientConfigResolution | None:
+        config = self._stored_client_config_from_service(runtime_paths, credentials, False)
+        if config is None:
+            return None
+        return OAuthClientConfigResolution(
+            config=config,
+            service=service,
+            custom=credentials.get(RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY) is not True,
+        )
 
     async def client_config_resolution_async(
         self,
@@ -845,12 +861,19 @@ class OAuthProvider:
             else self.default_redirect_uri(runtime_paths),
         )
 
-    async def require_client_config_async(self, runtime_paths: RuntimePaths) -> OAuthClientConfig:
-        """Return client settings after lazy bootstrap or raise a safe configuration error."""
+    async def require_client_config_async(
+        self,
+        runtime_paths: RuntimePaths,
+        *,
+        token_url: str | None = None,
+    ) -> OAuthClientConfig:
+        """Return client settings after lazy bootstrap, enforcing endpoint binding if a URL is supplied."""
         resolution = await self.client_config_resolution_async(runtime_paths)
-        if resolution is not None:
-            return resolution.config
-        raise self._missing_client_config_error()
+        if resolution is None:
+            raise self._missing_client_config_error()
+        if token_url is not None and resolution.bound_token_url is not None and resolution.bound_token_url != token_url:
+            raise OAuthTokenEndpointChangedError(resolution.bound_token_url, token_url)
+        return resolution.config
 
     async def _require_client_config_for_token_url(
         self,
@@ -867,6 +890,8 @@ class OAuthProvider:
             raise self._missing_client_config_error()
         if resolution.dynamically_registered and resolution.registered_token_url != token_url:
             raise OAuthTokenEndpointChangedError(resolution.registered_token_url, token_url)
+        if resolution.bound_token_url is not None and resolution.bound_token_url != token_url:
+            raise OAuthTokenEndpointChangedError(resolution.bound_token_url, token_url)
         return resolution.config
 
     def _missing_client_config_error(self) -> _OAuthProviderNotConfiguredError:
@@ -921,7 +946,7 @@ class OAuthProvider:
         code_verifier: str | None = None,
     ) -> str:
         """Build the provider authorization URL from endpoints the caller resolved and bound to the state."""
-        client_config = await self.require_client_config_async(runtime_paths)
+        client_config = await self.require_client_config_async(runtime_paths, token_url=endpoints.token_url)
         from authlib.integrations.requests_client import OAuth2Session  # noqa: PLC0415
 
         client = OAuth2Session(
@@ -932,6 +957,13 @@ class OAuthProvider:
             token_endpoint_auth_method=self._runtime_token_endpoint_auth_method(endpoints),
         )
         auth_params = dict(self.extra_auth_params)
+        for key, value in (endpoints.extra_auth_params_overrides or {}).items():
+            if value is None:
+                auth_params.pop(key, None)
+            else:
+                auth_params[key] = value
+        if endpoints.prepare_authorization_state is not None:
+            state = endpoints.prepare_authorization_state(state)
         if self.pkce_code_challenge_method is not None:
             if not code_verifier:
                 msg = "OAuth provider requires a PKCE code verifier"

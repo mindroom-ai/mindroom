@@ -63,6 +63,7 @@ from mindroom.oauth.credential_lifecycle import (
 from mindroom.oauth.credential_store import _oauth_credential_database_path, oauth_credential_transaction
 from mindroom.oauth.providers import (
     OAuthClientConfig,
+    OAuthClientConfigResolution,
     OAuthConnectionRequired,
     OAuthProviderError,
     OAuthRefreshRejectedError,
@@ -507,11 +508,17 @@ class _FakeMcpOAuthProvider:
     def __init__(self, refresh: Callable[[Mapping[str, Any]], Awaitable[dict[str, Any] | None]]) -> None:
         self._refresh = refresh
 
-    def client_config(self, _runtime_paths: RuntimePaths) -> OAuthClientConfig:
-        return OAuthClientConfig(
-            client_id="public-client",
-            client_secret=None,
-            redirect_uri="http://localhost/callback",
+    def client_config(self, runtime_paths: RuntimePaths) -> OAuthClientConfig:
+        return self.client_config_resolution(runtime_paths).config
+
+    def client_config_resolution(self, _runtime_paths: RuntimePaths) -> OAuthClientConfigResolution:
+        return OAuthClientConfigResolution(
+            config=OAuthClientConfig(
+                client_id="public-client",
+                client_secret=None,
+                redirect_uri="http://localhost/callback",
+            ),
+            service="mcp_demo_oauth_client",
         )
 
     def resolved_allowed_email_domains(self, _runtime_paths: RuntimePaths) -> tuple[str, ...]:

@@ -225,6 +225,11 @@ def _client_returns_to_request(
     if resolution.custom or is_oauth_loopback_hostname(request.url.hostname):
         return True
     hostname = oauth_callback_hostname(request)
+    if resolution.platform_relayed:
+        return bool(runtime_paths.env_value("MINDROOM_PUBLIC_URL")) and is_valid_hosted_oauth_callback_for_request(
+            provider.default_redirect_uri(runtime_paths),
+            hostname,
+        )
     return _dynamic_client_matches_hosted_callback(resolution, provider, runtime_paths, hostname)
 
 
@@ -251,7 +256,9 @@ async def _client_config_resolution_for_request(
         return resolution
     if reject_remote_provisioned:
         detail = (
-            "The provisioned OAuth client is available only when MindRoom is opened on localhost. "
+            "Open MindRoom at its configured MINDROOM_PUBLIC_URL to connect Google through the platform relay."
+            if resolution.platform_relayed
+            else "The provisioned OAuth client is available only when MindRoom is opened on localhost. "
             "Set MINDROOM_PUBLIC_URL and configure a custom OAuth client for remote access."
         )
         raise HTTPException(status_code=503, detail=detail)

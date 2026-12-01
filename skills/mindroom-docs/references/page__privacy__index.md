@@ -101,6 +101,11 @@ The MindRoom software running in your selected installation accesses Google user
 Granting that access does not give the MindRoom project maintainers general access to your Google Account or automatically send them your OAuth tokens or Google data from a local or self-hosted installation.
 When a paired local installation uses MindRoom's desktop OAuth client, the provisioning service sends the app client configuration to that installation and Google returns the authorization response directly to its loopback callback.
 The local MindRoom process performs the token exchange with Google and stores the resulting tokens; the provisioning service does not receive the Google authorization code, tokens, or Google API data.
+Hosted MindRoom SaaS instances using the shared Web OAuth app send the browser's Google authorization response through the platform relay.
+The relay exchanges codes and refreshes tokens on behalf of the hosted installation without storing codes or tokens or reading Google Workspace content.
+The Google Web app client secret stays in the platform backend; it is never sent to the hosted installation.
+The installation stores its access tokens and sealed, tenant-bound refresh handles in its credential store.
+
 Control of the OAuth app registration lets the project maintainers manage or disable the client, but it does not by itself reveal a user's OAuth tokens or Google data to them.
 
 Depending on the integrations you connect, this data can include your Google identity information, Gmail messages and metadata, Drive file metadata and contents, Docs document contents, Calendar data, Sheets spreadsheet values, Tasks task lists and tasks, and Google Cloud data such as BigQuery table schemas and query results.

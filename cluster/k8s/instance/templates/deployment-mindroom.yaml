@@ -386,6 +386,8 @@ spec:
         # Dashboard login exchanges instance-signed tickets; the platform cookie never reaches tenant hosts.
         - name: MINDROOM_PLATFORM_SSO_URL
           value: "https://api.{{ $platformDomain }}/instance-sso/authorize"
+        - name: MINDROOM_PLATFORM_GOOGLE_OAUTH_URL
+          value: "https://api.{{ $platformDomain }}/oauth/google"
         - name: MINDROOM_PLATFORM_SSO_SECRET
           valueFrom:
             secretKeyRef:

@@ -4169,3 +4169,71 @@ def test_instance_chart_egress_broker_disabled_by_default() -> None:
         assert {
             name: entry.get("value") for name, entry in env.items() if name.startswith("MINDROOM_EGRESS_BROKER_")
         } == expected
+
+
+@pytest.mark.parametrize("create_secret", [True, False])
+def test_google_oauth_web_secret_is_only_mounted_by_platform_backend(create_secret: bool) -> None:
+    """Hosted tenant and frontend workloads do not receive the platform Google's Web app secret."""
+    chart = _render_chart(
+        Path("cluster/k8s/platform"),
+        f"platformSecrets.create={str(create_secret).lower()}",
+        "googleOAuth.clientId=web-client",
+        "googleOAuth.clientSecret=fixture-secret",
+        "googleOAuth.allowedProviders[0]=google_tasks",
+    )
+    config = next(
+        doc["data"] for doc in chart if doc["kind"] == "ConfigMap" and doc["metadata"]["name"] == "platform-config"
+    )
+    assert config["GOOGLE_OAUTH_CLIENT_ID"] == "web-client"
+    assert config["GOOGLE_OAUTH_ALLOWED_PROVIDERS"] == "google_tasks"
+    assert "fixture-secret" not in str(config)
+    for name in ("platform-frontend", "platform-backend"):
+        deployment = next(doc for doc in chart if doc["kind"] == "Deployment" and doc["metadata"]["name"] == name)
+        assert ("/etc/secrets/google_oauth_client_secret" in str(deployment)) is (name == "platform-backend")
+        assert "fixture-secret" not in str(deployment)
+    assert ("fixture-secret" in str(chart)) is create_secret
+    ingress = next(doc for doc in chart if doc["metadata"]["name"] == "platform-google-oauth-callback")
+    assert ingress["metadata"]["annotations"]["nginx.ingress.kubernetes.io/enable-access-log"] == "false"
+    assert ingress["spec"]["rules"][0]["http"]["paths"][0]["path"] == "/oauth/google/callback"
+
+
+def test_hosted_instance_uses_platform_api_for_google_oauth() -> None:
+    """The tenant knows the API URL and existing SSO key, never the shared Google client secret."""
+    chart = _render_chart(Path("cluster/k8s/instance"), "platformDomain=platform.example.org")
+    deployment = next(
+        doc for doc in chart if doc["kind"] == "Deployment" and doc["metadata"]["name"] == "mindroom-demo"
+    )
+    mindroom = _container(deployment, "mindroom")
+    names = {entry["name"]: entry for entry in mindroom["env"]}
+    assert names["MINDROOM_PLATFORM_GOOGLE_OAUTH_URL"]["value"] == "https://api.platform.example.org/oauth/google"
+    assert names["MINDROOM_PLATFORM_SSO_SECRET"]["valueFrom"]["secretKeyRef"]["key"] == "platform_sso_secret"
+    assert "google_oauth_client_secret" not in str(chart)
+
+
+def test_platform_rejects_google_client_id_without_managed_secret() -> None:
+    """A Helm-managed platform Secret must contain a configured Web client's secret."""
+    result = _run_helm_template(Path("cluster/k8s/platform"), "googleOAuth.clientId=fixture-client")
+    assert result.returncode != 0
+    assert "googleOAuth.clientSecret is required when googleOAuth.clientId is set" in result.stderr
+    external = _render_chart(
+        Path("cluster/k8s/platform"),
+        "googleOAuth.clientId=fixture-client",
+        "platformSecrets.create=false",
+    )
+    deployment = _resource(external, "Deployment", "platform-backend")
+    assert "GOOGLE_OAUTH_CLIENT_SECRET_FILE" in _env_by_name(_container(deployment, "app"))
+
+
+def test_platform_google_client_and_allowlist_roll_backend_pods() -> None:
+    """ConfigMap environment values are only read at process start, so a Helm change must roll the pod."""
+    args = ("googleOAuth.clientSecret=fixture-secret", "googleOAuth.clientId=fixture-client")
+
+    def checksum(*overrides: str) -> str:
+        manifests = _render_chart(Path("cluster/k8s/platform"), *args, *overrides)
+        deployment = _resource(manifests, "Deployment", "platform-backend")
+        return deployment["spec"]["template"]["metadata"]["annotations"]["checksum/platform-config"]
+
+    original = checksum()
+    assert original == checksum()
+    assert original != checksum("googleOAuth.clientId=other-client")
+    assert original != checksum("googleOAuth.allowedProviders[0]=google_tasks")

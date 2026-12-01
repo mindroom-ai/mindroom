@@ -365,6 +365,11 @@ def _normalize_worker_dir_part(value: str) -> str:
     return normalized or "worker"
 
 
+def runtime_tenant_id(runtime_paths: RuntimePaths) -> str | None:
+    """Return the deployment's tenant ID at the runtime ingress boundary."""
+    return runtime_paths.env_value("CUSTOMER_ID")
+
+
 def build_tool_execution_identity(
     *,
     channel: _ExecutionChannel,
@@ -387,7 +392,7 @@ def build_tool_execution_identity(
         thread_id=thread_id,
         resolved_thread_id=resolved_thread_id,
         session_id=session_id,
-        tenant_id=runtime_paths.env_value("CUSTOMER_ID"),
+        tenant_id=runtime_tenant_id(runtime_paths),
         account_id=runtime_paths.env_value("ACCOUNT_ID"),
     )
 
@@ -468,7 +473,7 @@ def build_worker_target_from_runtime_env(
         worker_scope,
         routing_agent_name,
         execution_identity=execution_identity,
-        tenant_id=runtime_paths.env_value("CUSTOMER_ID"),
+        tenant_id=runtime_tenant_id(runtime_paths),
         account_id=runtime_paths.env_value("ACCOUNT_ID"),
         private_agent_names=private_agent_names,
     )

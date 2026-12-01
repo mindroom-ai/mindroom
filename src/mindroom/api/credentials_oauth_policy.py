@@ -234,9 +234,7 @@ def _reject_implicit_provisioned_client_resave(
 
 
 def _reject_non_client_config_fields(credentials: dict[str, Any]) -> None:
-    invalid_fields = sorted(
-        key for key in credentials if not key.startswith("_") and key not in _OAUTH_CLIENT_CONFIG_FIELDS
-    )
+    invalid_fields = sorted(credentials.keys() - _OAUTH_CLIENT_CONFIG_FIELDS)
     if invalid_fields:
         raise HTTPException(
             status_code=400,

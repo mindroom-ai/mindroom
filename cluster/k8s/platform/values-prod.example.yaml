@@ -31,6 +31,18 @@ provisioner:
   # Hetzner Cloud Volumes keep tenant PVCs movable across K3s nodes.
   instanceStorageClassName: hcloud-volumes
 
+# Optional hosted Google OAuth relay. Configure the Web application's one redirect URI at
+# https://api.<domain>/oauth/google/callback before enabling it. Leave clientId empty to disable.
+googleOAuth:
+  clientId: ""
+  # When platformSecrets.create is false, supply google_oauth_client_secret in the existing Secret instead.
+  clientSecret: ""
+  allowedProviders:
+    - google_calendar
+    - google_docs
+    - google_sheets
+    - google_tasks
+
 resources:
   frontend:
     requests:
