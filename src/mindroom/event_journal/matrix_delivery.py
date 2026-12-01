@@ -65,7 +65,7 @@ class RecoveryOutcome:
 class ReplyRowDelivery:
     """What delivering one reply row did."""
 
-    # ``None`` when the outbox refused the row for an ended membership.
+    # ``None`` when no row was enqueued (ended membership or recovery skipped a busy reply).
     enqueue: ReplyRowEnqueue | None
     # The event the row resolved to, when it was decided, sent, and acknowledged.
     event_id: str | None = None
@@ -270,6 +270,7 @@ class MatrixDeliveryWorker:
         *,
         enqueue: ReplyRowEnqueuer | None = None,
         on_enqueued: Callable[[ReplyRowEnqueue], None] | None = None,
+        for_recovery: bool = False,
     ) -> ReplyRowDelivery:
         """Decide and record one row of a reply, then send the reply's rows in write order.
 
@@ -300,12 +301,21 @@ class MatrixDeliveryWorker:
             return enqueued
 
         cancellation = _DeliveryCancellation(self.process_shutdown_requested, drain_claimed_delivery=True)
-        async with self._delivery_lock(_reply_lock_key(request.reply_id)):
+        lock = self._delivery_lock(_reply_lock_key(request.reply_id))
+        if for_recovery and lock.locked():
+            # Leave the note owed rather than waiting behind a live upload.
+            return ReplyRowDelivery(enqueue=None)
+        async with lock:
             enqueued = await cancellation.finish(record())
             if enqueued is None or enqueued.delivery_id is None or enqueued.stage is None or cancellation.stopping():
                 cancellation.propagate()
                 return ReplyRowDelivery(enqueue=enqueued)
-            if not await self._flush_reply_rows(request.reply_id, cancellation, before_sequence=enqueued.sequence):
+            if not await self._flush_reply_rows(
+                request.reply_id,
+                cancellation,
+                before_sequence=enqueued.sequence,
+                for_recovery=for_recovery,
+            ):
                 # An earlier row cannot be sent yet; recovery sends both in order.
                 cancellation.propagate()
                 return ReplyRowDelivery(enqueue=enqueued)
@@ -313,6 +323,7 @@ class MatrixDeliveryWorker:
                 delivery_id=enqueued.delivery_id,
                 stage=enqueued.stage,
                 cancellation=cancellation,
+                for_recovery=for_recovery,
             )
         event_id = await self._finish_flush(outcome, cancellation)
         return ReplyRowDelivery(enqueue=enqueued, event_id=event_id)
@@ -785,10 +796,13 @@ class MatrixDeliveryWorker:
         *,
         failed_deliveries: set[tuple[str, DeliveryStage]],
     ) -> _FlushOutcome:
-        """Flush one unacknowledged row under its sending lock, in reply write order."""
+        """Flush one unacknowledged row in reply write order, without waiting for a busy lock."""
         reply_id = delivery.reply_id
         lock_key = delivery.delivery_id if reply_id is None else _reply_lock_key(reply_id)
-        async with self._delivery_lock(lock_key):
+        lock = self._delivery_lock(lock_key)
+        if lock.locked():
+            return _FlushOutcome(event_id=None, retry_required=True)
+        async with lock:
             if reply_id is not None and not await self._flush_reply_rows(
                 reply_id,
                 cancellation,

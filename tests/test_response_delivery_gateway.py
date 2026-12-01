@@ -1425,11 +1425,13 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         }
 
     @pytest.mark.parametrize("for_recovery", [False, True], ids=["live", "recovery"])
-    async def test_sidecar_rate_limit_retries_only_live(
+    @pytest.mark.parametrize("status", [429, 503], ids=["rate-limited", "unavailable"])
+    async def test_sidecar_outage_retries_only_live(
         self,
         tmp_path: Path,
         alice: PrincipalStore,
         for_recovery: bool,
+        status: int,
     ) -> None:
         """A short outage must not turn a live interactive answer into a recovered message without buttons."""
         gateway = _gateway(tmp_path, alice)
@@ -1454,9 +1456,14 @@ class TestTurnDeliveryGoesThroughTheOutbox:
                 json=AsyncMock(return_value=body),
             )
 
+        transient = (
+            {"errcode": "M_LIMIT_EXCEEDED", "error": "Try later", "retry_after_ms": 60_000}
+            if status == 429
+            else {"errcode": "M_UNKNOWN", "error": "Service unavailable"}
+        )
         transport = AsyncMock(
             side_effect=[
-                http_response(429, {"errcode": "M_LIMIT_EXCEEDED", "error": "Try later", "retry_after_ms": 60_000}),
+                http_response(status, transient),
                 http_response(200, {"content_uri": "mxc://example.org/sidecar"}),
             ],
         )
@@ -1488,7 +1495,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
                 assert outcome.interactive_metadata is not None
                 assert outcome.interactive_metadata.option_map["✅"] == "yes"
                 assert transport.await_count == 2
-                sleep.assert_awaited_once_with(60.0)
+                sleep.assert_awaited_once_with(60.0 if status == 429 else 10.0)
                 client.room_send.assert_awaited_once()
 
     async def test_adopted_event_projection_uses_the_content_matrix_returned(self, tmp_path: Path) -> None:
@@ -2348,6 +2355,92 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             pending.stage,
             pending.response_intent["content"],
         )
+
+    async def test_recovery_skips_a_reply_with_a_live_upload_lock(self, tmp_path: Path, alice: PrincipalStore) -> None:
+        """A live upload must not stall another room's ready delivery or be attempted twice."""
+        gateway = _gateway(tmp_path, alice)
+        client = gateway.deps.runtime.client
+        uploading = asyncio.Event()
+
+        async def upload(**_kwargs: object) -> None:
+            uploading.set()
+            await asyncio.Event().wait()
+
+        async def deliver() -> None:
+            async with reply_span(alice, source_event_id="$cause", room_id=_ROOM_ID):
+                await gateway.deliver_final(self._final_request("x" * 70_000))
+
+        client.upload.side_effect = upload
+        live = asyncio.create_task(deliver())
+        try:
+            await asyncio.wait_for(uploading.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+            busy = await _turn_row(alice, DeliveryStage.FINAL)
+            assert busy.reply_id is not None
+            assert busy.response_intent is not None
+            assert not busy.attempted
+
+            other_room = "!other:localhost"
+            client.rooms[other_room] = client.rooms[_ROOM_ID]
+            await alice.enqueue_matrix_delivery(
+                delivery_id="$ready",
+                stage=DeliveryStage.FINAL,
+                room_id=other_room,
+                thread_id=None,
+                payload={"msgtype": "m.text", "body": "Ready answer"},
+            )
+            client.room_send.return_value = nio.RoomSendResponse("$ready-sent", other_room)
+            outcome = await asyncio.wait_for(gateway.recover_deliveries(), timeout=SETTLE_TIMEOUT_SECONDS)
+            assert outcome == RecoveryOutcome(recovered=1, failed=1)
+            assert outcome.failed_deliveries == {("$cause", DeliveryStage.FINAL)}
+            assert (await _turn_row(alice, DeliveryStage.FINAL, "$ready")).acknowledged_event_id == "$ready-sent"
+            assert await _turn_row(alice, DeliveryStage.FINAL) == busy
+            assert not live.done()
+            client.upload.assert_awaited_once()
+        finally:
+            request_task_cancel(live, process_shutdown=True)
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(live, timeout=SETTLE_TIMEOUT_SECONDS)
+
+    async def test_recovery_generated_restart_note_does_not_wait_out_upload_outage(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+    ) -> None:
+        """A large owed note uses one upload attempt even when it is first enqueued during recovery."""
+        gateway = _gateway(tmp_path, alice)
+        client = gateway.deps.runtime.client
+        client.upload.return_value = (nio.UploadResponse("mxc://localhost/original"), None)
+        client.room_send.return_value = nio.RoomSendResponse("$original", _ROOM_ID)
+        assert (await final_in_span(gateway, alice, self._final_request("x" * 70_000))).event_id == "$original"
+        final = await _turn_row(alice, DeliveryStage.FINAL)
+        assert final.reply_id is not None
+        assert final.span_id is not None
+        owed = rl.OwedWrite(final.span_id, NoteKind.RESTART)
+        await alice.replies.update(
+            final.reply_id,
+            lambda reply: rl.Transition(
+                outcome=rl.Outcome.APPLIED,
+                reply=replace(reply, owed_write=owed),
+            ),
+        )
+
+        error = nio.UploadError("Service unavailable")
+        error.transport_response = MagicMock(spec=aiohttp.ClientResponse, status=503)
+        client.upload.reset_mock()
+        client.upload.return_value = (error, None)
+        client.room_send.reset_mock()
+        sleep = AsyncMock(side_effect=AssertionError("recovery waited for its note's upload"))
+        with patch("mindroom.matrix.media.asyncio.sleep", sleep):
+            await gateway.recover_deliveries()
+
+        client.upload.assert_awaited_once()
+        sleep.assert_not_awaited()
+        client.room_send.assert_not_awaited()
+        (note,) = await alice.unacknowledged_matrix_deliveries(event_type="m.room.message")
+        assert note.stage is DeliveryStage.EDIT
+        assert note.reply_id == final.reply_id
+        assert not note.attempted
+        assert note.response_intent is not None
 
     async def test_recovery_does_not_retry_a_blocked_initial_twice(
         self,

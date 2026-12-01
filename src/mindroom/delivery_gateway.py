@@ -481,6 +481,7 @@ class SendTextRequest:  # noqa: D101
     delivery_result: dict[str, object] | None = None
     # Set when this send is a durable write of an agent or team reply.
     reply_write: ReplyWrite | None = None
+    for_recovery: bool = False
 
 
 @dataclass(frozen=True)
@@ -493,6 +494,7 @@ class EditTextRequest:  # noqa: D101
     delivery_result: dict[str, object] | None = None
     # Set when this edit is a durable write of an agent or team reply.
     reply_write: ReplyWrite | None = None
+    for_recovery: bool = False
 
 
 @dataclass(frozen=True)
@@ -965,7 +967,7 @@ class DeliveryGateway:
         outcome = await worker.recover()
         # Debt a crash or an earlier failure left: notes owed, events to redact.
         for reply in await self.deps.outbox.replies.with_pending_work():
-            await self.settle_reply_debt(reply.reply_id)
+            await self.settle_reply_debt(reply.reply_id, for_recovery=True)
         return outcome
 
     async def _frozen_delivery(self, delivery_id: str, stage: DeliveryStage) -> MatrixDelivery | None:
@@ -1008,6 +1010,7 @@ class DeliveryGateway:
                 content=content,
                 new_text=None,
                 result=request.delivery_result,
+                for_recovery=request.for_recovery,
             )
         if request.delivery_turn_id is None:
             return await send_message_outcome(client, room_id, content, transaction_id=request.transaction_id)
@@ -1086,6 +1089,7 @@ class DeliveryGateway:
         content: dict[str, Any],
         new_text: str | None,
         result: dict[str, object] | None,
+        for_recovery: bool = False,
     ) -> MatrixSendOutcome | None:
         """Send one durable write of a reply as its next row, after the reply's earlier rows.
 
@@ -1125,6 +1129,7 @@ class DeliveryGateway:
                 prepared,
                 enqueue=write.enqueue,
                 on_enqueued=enqueued,
+                for_recovery=for_recovery,
             )
         except _DeliveryRefusedError as exc:
             # Refused before or while sending: what was recorded still ran its transaction.
@@ -1246,7 +1251,12 @@ class DeliveryGateway:
             tool_trace=rendered.tool_trace,
         )
 
-    async def _send_note[T](self, compose: Callable[[], Awaitable[_NoteRow | T]]) -> _SentNote | T:
+    async def _send_note[T](
+        self,
+        compose: Callable[[], Awaitable[_NoteRow | T]],
+        *,
+        for_recovery: bool = False,
+    ) -> _SentNote | T:
         """Send the note row ``compose`` builds from its reply as it stands, building it again when the reply changed.
 
         ``compose`` returns something other than a row when the reply needs no note now; that value is returned.
@@ -1261,6 +1271,7 @@ class DeliveryGateway:
                     model=row.model,
                     error_info=row.error_info,
                     provisional=row.provisional,
+                    for_recovery=for_recovery,
                 )
             except ReplyWriteRefusedError as refused:
                 if refused.transition.outcome is ReplyOutcome.RECOMPUTE:
@@ -1280,6 +1291,7 @@ class DeliveryGateway:
         model: Mapping[str, str] | None = None,
         error_info: Mapping[str, Any] | None = None,
         provisional: Mapping[str, Any] | None = None,
+        for_recovery: bool = False,
     ) -> str | None:
         """Send one rendered reply row as an edit of the reply's event, or as its create.
 
@@ -1314,6 +1326,7 @@ class DeliveryGateway:
             tool_trace=list(rendered.tool_trace) or None,
             extra_content=extra_content,
             event_id=event_id,
+            for_recovery=for_recovery,
         )
 
     async def _send_reply_write(
@@ -1327,6 +1340,7 @@ class DeliveryGateway:
         event_id: str | None,
         skip_mentions: bool = False,
         delivery_result: dict[str, object] | None = None,
+        for_recovery: bool = False,
     ) -> str | None:
         """Send one reply row as an edit of ``event_id``, or as the reply's create; return the event it shows on.
 
@@ -1342,6 +1356,7 @@ class DeliveryGateway:
                     extra_content=extra_content,
                     delivery_result=delivery_result,
                     reply_write=write,
+                    for_recovery=for_recovery,
                 ),
             )
         edited = await self.edit_text(
@@ -1353,6 +1368,7 @@ class DeliveryGateway:
                 extra_content=extra_content,
                 delivery_result=delivery_result,
                 reply_write=write,
+                for_recovery=for_recovery,
             ),
         )
         return event_id if edited else None
@@ -1594,17 +1610,19 @@ class DeliveryGateway:
         """Return whether a Stop reaction on this event reaches a running reply or a pending create."""
         return await self.deps.outbox.replies.accepts_stop(event_id, room_id)
 
-    async def settle_reply_debt(self, reply_id: str) -> None:
+    async def settle_reply_debt(self, reply_id: str, *, for_recovery: bool = False) -> None:
         """Redact what a reply owes removed and deliver the note it owes, if any.
 
         A span ending the reply and a background settlement, such as the one a row's acknowledgement starts, can
         overlap. One waits for the other, so nothing is redacted twice and neither returns while the other is still
-        delivering what the reply owes.
+        delivering what the reply owes. Recovery skips a busy reply and does not wait out an upload outage.
         """
         lock = self._reply_debt_locks.get(reply_id)
         if lock is None:
             lock = asyncio.Lock()
             self._reply_debt_locks[reply_id] = lock
+        if for_recovery and lock.locked():
+            return
         async with lock:
             reply = await self.deps.outbox.replies.load(reply_id)
             if reply is None:
@@ -1618,7 +1636,7 @@ class DeliveryGateway:
                     lambda current: rl.redactions_done(current, tuple(done), now_ns=time.time_ns()),
                 )
             if reply.owed_write is not None:
-                await self._flush_owed_write(reply_id)
+                await self._flush_owed_write(reply_id, for_recovery=for_recovery)
 
     async def _redact_owed(self, room_id: str, event_id: str) -> bool:
         """Redact one event a reply owes removed; a failed attempt stays owed for the next settlement."""
@@ -1636,7 +1654,7 @@ class DeliveryGateway:
         # Gone already, with `M_NOT_FOUND`, is what the redaction was for.
         return True
 
-    async def _flush_owed_write(self, reply_id: str) -> None:
+    async def _flush_owed_write(self, reply_id: str, *, for_recovery: bool) -> None:
         """Render and send the note a reply-authored transition owed."""
 
         async def compose() -> _NoteRow | None:
@@ -1662,7 +1680,7 @@ class DeliveryGateway:
                 error_info=with_error_fallback(owed.error_info, note.text),
             )
 
-        sent = await self._send_note(compose)
+        sent = await self._send_note(compose, for_recovery=for_recovery)
         if sent is None or sent.refused:
             return
         owed = sent.row.reply.owed_write
@@ -1770,6 +1788,7 @@ class DeliveryGateway:
                 content=content,
                 new_text=request.new_text,
                 result=request.delivery_result,
+                for_recovery=request.for_recovery,
             )
         return await edit_message_outcome(
             client,
@@ -2544,8 +2563,7 @@ class DeliveryGateway:
                     wire_content,
                     room_encrypted=encryption,
                     prepare_for_encrypted_delivery=True,
-                    wait_for_upload_outage=False,
-                    single_attempt=for_recovery,
+                    wait_for_upload_outage=not for_recovery,
                 )
             except MatrixSidecarUploadError as error:
                 if on_failure is not None:

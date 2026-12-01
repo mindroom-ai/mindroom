@@ -1306,7 +1306,6 @@ async def test_outbox_sidecar_attempts_http_only_once(monkeypatch: pytest.Monkey
             durable=False,
             raise_on_local_error=True,
             raise_on_transient_error=True,
-            single_attempt=True,
         ),
     )
     try:
@@ -1358,7 +1357,6 @@ async def test_outbox_sidecar_allows_slow_progress_past_request_timeout() -> Non
             durable=False,
             raise_on_local_error=True,
             raise_on_transient_error=True,
-            single_attempt=True,
         )
     assert uploaded == uri
 

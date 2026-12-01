@@ -745,14 +745,13 @@ async def upload_json_sidecar(
     durable: bool = False,
     raise_on_local_error: bool = False,
     raise_on_transient_error: bool = False,
-    single_attempt: bool = False,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Upload one JSON payload as an MXC sidecar and return ``(mxc_uri, file_info)``.
 
     ``room_encrypted`` is the authoritative room encryption state and decides whether the upload is encrypted.
-    ``durable`` waits out transient homeserver failures; ``single_attempt`` skips both nio retries and outage waits.
-    ``raise_on_transient_error`` and ``raise_on_local_error`` report the respective failures as
-    ``MatrixSidecarUploadError`` instead of returning ``(None, None)``.
+    ``durable`` waits out transient homeserver failures. With ``durable=False``, ``raise_on_transient_error``
+    makes a single HTTP attempt so recovery can move on to other rooms. ``raise_on_local_error`` and
+    ``raise_on_transient_error`` report failures as ``MatrixSidecarUploadError`` instead of returning ``(None, None)``.
     """
     text_bytes = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     try:
@@ -768,7 +767,7 @@ async def upload_json_sidecar(
         return None, None
 
     # nio's inner retry loop would delay unrelated rooms in an outbox recovery pass.
-    scope = single_attempt_transport() if single_attempt else nullcontext()
+    scope = single_attempt_transport() if raise_on_transient_error and not durable else nullcontext()
     try:
         with scope:
             upload_result, _encryption_dict = await upload_media_bytes(
@@ -776,7 +775,7 @@ async def upload_json_sidecar(
                 prepared.data,
                 content_type=prepared.content_type,
                 filename=prepared.filename,
-                durable=durable and not single_attempt,
+                durable=durable,
                 room_id=room_id,
             )
     except Exception as error:
@@ -1097,7 +1096,6 @@ async def prepare_large_message(
     prepare_for_encrypted_delivery: bool = False,
     sidecar_required: bool = False,
     wait_for_upload_outage: bool = True,
-    single_attempt: bool = False,
 ) -> dict[str, Any]:
     """Check if message is too large and prepare it if needed.
 
@@ -1117,9 +1115,8 @@ async def prepare_large_message(
             rather than freezing a truncated text
         sidecar_required: Raise ``MatrixEventTooLargeError`` instead of falling back to a truncated text without
             the content's sidecar-only keys, for a message that must arrive whole or not at all
-        wait_for_upload_outage: Wait out transient upload outages during durable preparation. Outbox callers disable
-            this so an exhausted upload remains owed to recovery.
-        single_attempt: Disable nio retries as well, so a recovery pass can proceed to the next room.
+        wait_for_upload_outage: Wait out transient upload outages during live durable preparation. Recovery disables
+            this to make one HTTP attempt, then leave the intent owed on a transient failure.
 
     Returns:
         The original content object when no preparation is needed, otherwise
@@ -1162,10 +1159,9 @@ async def prepare_large_message(
         room_id,
         content,
         room_encrypted=encrypted_delivery_safe,
-        single_attempt=single_attempt,
         **_sidecar_upload_options(
             durable=prepare_for_encrypted_delivery,
-            wait_for_upload_outage=wait_for_upload_outage and not single_attempt,
+            wait_for_upload_outage=wait_for_upload_outage,
         ),
     )
 
