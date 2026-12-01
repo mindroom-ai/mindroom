@@ -229,7 +229,7 @@ frontend() {
     )
     cd frontend
     local modules=$repo/frontend/node_modules
-    if [[ -d $modules && $modules -nt $repo/frontend/bun.lock && $modules -nt $repo/frontend/package.json ]] &&
+    if [[ -d $modules && ! -L $modules && $modules -nt $repo/frontend/bun.lock && $modules -nt $repo/frontend/package.json ]] &&
         cmp -s bun.lock "$repo/frontend/bun.lock" && cmp -s package.json "$repo/frontend/package.json"; then
         ln -s "$modules" node_modules
     else
@@ -275,7 +275,7 @@ fi
 
 hygiene_needed=false; docs_needed=false; frontend_needed=false
 if $all || [[ -s $run/paths ]]; then hygiene_needed=true; fi
-if changed docs/ zensical.toml; then docs_needed=true; fi
+if changed docs/ zensical.toml pyproject.toml uv.lock; then docs_needed=true; fi
 if changed frontend/; then frontend_needed=true; fi
 if $hygiene_needed || [[ -n ${commands[0]-} ]] || $docs_needed || $frontend_needed; then
     # Freeze the baseline once; workers can unpack their copies as the read-only checks start.
@@ -293,7 +293,7 @@ launch privata "$tree" "$venv/bin/privata" --methods .
 launch vulture "$tree" "$venv/bin/vulture"
 if ((commits)); then launch commit-attr "$tree" "$venv/bin/python" .github/scripts/check_commit_attribution.py --range "$range"; else skip commit-attr; fi
 if $hygiene_needed; then launch hygiene "$run/hygiene" hygiene; else skip hygiene; fi
-if changed pyproject.toml src/mindroom/tools/; then launch tool-extras "$tree" "$venv/bin/python" .github/scripts/check_tool_extras_sync.py; else skip tool-extras; fi
+if changed pyproject.toml src/mindroom/tools/ .github/scripts/check_tool_extras_sync.py; then launch tool-extras "$tree" "$venv/bin/python" .github/scripts/check_tool_extras_sync.py; else skip tool-extras; fi
 if [[ -n ${commands[0]-} ]]; then launch generators "$run/generators" generate "${commands[@]}"; else skip generators; fi
 if $docs_needed; then launch docs-build "$run/docs-build" build_docs; else skip docs-build; fi
 if $frontend_needed; then launch frontend "$run/frontend" frontend; else skip frontend; fi
