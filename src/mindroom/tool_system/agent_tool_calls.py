@@ -21,6 +21,7 @@ from mindroom.agent_loop.spec import UnstoredSession
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.runs import RunRequirement
 from mindroom.runtime_resolution import resolve_agent_execution
+from mindroom.tool_jobs.background_after import BACKGROUND_AFTER
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.invocation import execute_tool_call, model_tool_outcome, run_tool_call
@@ -590,7 +591,7 @@ def _admit_call(
         if not requirement.confirmation:
             return _failure(binding, call_id, arguments, requirement.denial_note)
     try:
-        validate_tool_arguments(binding.function, arguments)
+        validate_tool_arguments(binding.function, arguments, runtime_keywords={BACKGROUND_AFTER})
     except InvalidToolArgumentsError as exc:
         return _failure(binding, call_id, arguments, _invalid_arguments_reason(binding, arguments) or str(exc))
     limit = catalog.max_tool_calls_per_turn

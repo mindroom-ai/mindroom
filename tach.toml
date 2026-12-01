@@ -1116,6 +1116,7 @@ depends_on = [
     "mindroom.tool_jobs.authorization",
     "mindroom.tool_jobs.control",
     "mindroom.tool_jobs.settings",
+    "mindroom.tool_system.authoring",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.dynamic_toolkits",
     "mindroom.tool_system.output_files",
@@ -2153,6 +2154,7 @@ depends_on = [
     "mindroom.oauth.credential_lifecycle",
     "mindroom.oauth.providers",
     "mindroom.oauth.service",
+    "mindroom.tool_system.authoring",
     "mindroom.tool_system.dependencies",
     "mindroom.tool_system.runtime_context",
 ]
@@ -8923,6 +8925,7 @@ depends_on = [
     "mindroom.path_confinement",
     "mindroom.atomic_file",
     "mindroom.constants",
+    "mindroom.tool_system.authoring",
     "mindroom.tool_system.progress",
     "mindroom.tool_system.tool_function",
     "mindroom.logging_config",
@@ -9213,7 +9216,7 @@ depends_on = ["mindroom.tool_system.context_scope"]
 
 [[modules]]
 path = "mindroom.tool_system.tool_schema"
-depends_on = []
+depends_on = ["mindroom.tool_system.authoring"]
 
 [[modules]]
 path = "mindroom.failure_text"
@@ -9259,6 +9262,7 @@ depends_on = [
 path = "mindroom.tool_system.sandbox_proxy"
 depends_on = [
     "mindroom.egress_broker.env",
+    "mindroom.tool_system.authoring",
     "mindroom.tool_system.media_transport",
     "mindroom.tool_system.output_files",
     "mindroom.tool_system.placement",
@@ -11663,6 +11667,7 @@ depends_on = [
     "mindroom.mcp_gateway.toolkits",
     "mindroom.mcp_gateway.types",
     "mindroom.approval.tool_approval",
+    "mindroom.tool_system.authoring",
     "mindroom.tool_system.toolkits",
     "mindroom.tool_system.invocation",
     "mindroom.tool_system.runtime_context",
@@ -14135,6 +14140,7 @@ depends_on = [
     "mindroom.workers.placements",
     "mindroom.agent_cli.shell_contract",
     "mindroom.agent_loop",
+    "mindroom.tool_jobs.background_after",
     "mindroom.tool_jobs.control",
     "mindroom.tool_system.dedicated_threads",
     "mindroom.tool_system.runtime_context",
@@ -14233,6 +14239,7 @@ depends_on = [
     "mindroom.agent_cli.shell_access",
     "mindroom.agent_cli.shell_contract",
     "mindroom.tool_system.agent_tool_calls",
+    "mindroom.tool_system.authoring",
     "mindroom.tool_system.tool_function",
 ]
 visibility = ["mindroom.agents"]
@@ -14495,6 +14502,7 @@ visibility = [
     "mindroom.tool_jobs.execution",
     "mindroom.delegation.execution",
     "mindroom.skill_learning.reviewer",
+    "mindroom.tool_system.agent_tool_calls",
 ]
 
 [[modules]]
@@ -14745,7 +14753,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.shared_directories.tool_roots"
-depends_on = ["mindroom.path_safety"]
+depends_on = ["mindroom.path_safety", "mindroom.tool_system.authoring"]
 
 [[modules]]
 path = "mindroom.path_confinement"
@@ -17691,6 +17699,7 @@ depends_on = [
     "mindroom.llm",
     "mindroom.oauth.credential_lifecycle",
     "mindroom.path_confinement",
+    "mindroom.tool_system.authoring",
     "mindroom.tool_system.settings",
     "mindroom.tool_system.toolkits",
     "mindroom.tools.native_helpers",

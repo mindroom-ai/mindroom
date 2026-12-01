@@ -5,14 +5,19 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator  # noqa: TC003 - Validation resolves the tool's return annotation.
 from dataclasses import replace
+from functools import wraps
 from typing import TYPE_CHECKING, Annotated, Any, Optional
 
 import pytest
 from pydantic import AliasChoices, ConfigDict, Field, validate_call
 
 from mindroom.custom_tools.calculator import CalculatorTools
+from mindroom.custom_tools.filesystem import FilesystemTools
 from mindroom.custom_tools.matrix_room import MatrixRoomTools
+from mindroom.custom_tools.sleep import SleepTools
 from mindroom.llm.provider import ToolSpec
+from mindroom.tool_jobs.background_after import BACKGROUND_AFTER
+from mindroom.tool_jobs.execution import project_definitions
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool
 from mindroom.tool_system.invocation import DETACHED_SESSION_ID, ToolCallContext, run_tool_call
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
@@ -23,6 +28,7 @@ from mindroom.tool_system.tool_access import (
     tool_definition,
     validate_tool_arguments,
 )
+from mindroom.tool_system.tool_schema import entrypoint_keywords
 from mindroom.tool_system.toolkits import adapt_callable, configure_toolkit_functions, toolkit_function
 from mindroom.tools.website import website_tools
 
@@ -300,6 +306,31 @@ def test_validate_tool_arguments_suggests_keyword_for_an_open_builtin_schema() -
     validate_tool_arguments(function, {"action": "agents", "limit": 5})
 
 
+def test_validate_tool_arguments_only_exempts_wait_budget_from_implicit_validation() -> None:
+    """A runtime keyword leaves explicit schema rules and the set of offered suggestion candidates intact."""
+    function = toolkit_function(SleepTools(), "sleep")
+    assert function is not None
+    assert BACKGROUND_AFTER not in function.parameters["properties"]
+    runtime_keywords = {BACKGROUND_AFTER}
+    arguments = {"seconds": 0, BACKGROUND_AFTER: None}
+    validate_tool_arguments(function, arguments, runtime_keywords=runtime_keywords)
+
+    closed = replace(function, parameters={**function.parameters, "additionalProperties": False})
+    with pytest.raises(InvalidToolArgumentsError, match='Unexpected property "background_after"'):
+        validate_tool_arguments(closed, arguments, runtime_keywords=runtime_keywords)
+
+    (offered,) = project_definitions((function.definition(),), {function.name: None})
+    with pytest.raises(
+        InvalidToolArgumentsError,
+        match=r'Unexpected property "background_aftr".*did you mean "background_after"',
+    ):
+        validate_tool_arguments(
+            replace(function, parameters=offered.parameters),
+            {"seconds": 0, "background_aftr": None},
+            runtime_keywords=runtime_keywords,
+        )
+
+
 def test_validate_tool_arguments_allows_hidden_calculator_output_path(tmp_path: Path) -> None:
     """The gateway admits the real wrapper's hidden keyword, but hints only at offered calculator inputs."""
     calculator = configure_toolkit_functions(CalculatorTools(), output_files=ToolOutputFilePolicy(tmp_path))
@@ -322,6 +353,51 @@ def test_validate_tool_arguments_allows_hidden_calculator_output_path(tmp_path: 
         with pytest.raises(InvalidToolArgumentsError) as exc:
             validate_tool_arguments(function, {**arguments, **valid_redirect, "mindroom_output_pat": "unused"})
         assert str(exc.value) == 'Invalid tool arguments: Unexpected property "mindroom_output_pat" at $'
+
+
+def test_validate_tool_arguments_keeps_filesystem_wrapper_closed(tmp_path: Path) -> None:
+    """The actual shared-directory wrapper preserves closed keyword validation and typo hints."""
+    toolkit = configure_toolkit_functions(
+        FilesystemTools(base_dir=tmp_path),
+        output_files=ToolOutputFilePolicy(tmp_path),
+    )
+    function = toolkit_function(toolkit, "read_file")
+    assert function is not None
+    assert "additionalProperties" not in function.parameters
+    with pytest.raises(
+        InvalidToolArgumentsError,
+        match=r'Unexpected property "limt".*did you mean "limit"',
+    ):
+        validate_tool_arguments(function, {"path": "notes.txt", "limt": 5})
+
+
+@pytest.mark.asyncio
+async def test_validate_tool_arguments_leaves_wrapped_plugin_keywords_opaque(tmp_path: Path) -> None:
+    """A plugin may translate a legacy key; wraps copies the inner stream wrapper's metadata, not its behavior."""
+
+    async def lookup(query: str = "") -> AsyncIterator[str]:
+        yield query
+
+    stream = adapt_callable(lookup)
+    assert entrypoint_keywords(stream.entrypoint) == {"query"}
+
+    @passthrough_tool(parameters=dict(stream.parameters))
+    @wraps(stream.entrypoint)
+    async def legacy(*args: object, **kwargs: object) -> str:
+        if "q" in kwargs:
+            kwargs["query"] = kwargs.pop("q")
+        return "".join([chunk async for chunk in stream.entrypoint(*args, **kwargs)])
+
+    toolkit = configure_toolkit_functions(Toolkit(tools=[legacy]), output_files=ToolOutputFilePolicy(tmp_path))
+    function = toolkit_function(toolkit, "lookup")
+    assert function is not None
+    assert entrypoint_keywords(function.entrypoint) is None
+    arguments = {"q": "room"}
+    validate_tool_arguments(function, arguments)
+    context = ToolCallContext(run_id="gateway", session_id=DETACHED_SESSION_ID, user_id=None)
+    result = await run_tool_call(function, arguments, context, middleware=())
+    assert result.succeeded
+    assert result.value == "room"
 
 
 @pytest.mark.asyncio

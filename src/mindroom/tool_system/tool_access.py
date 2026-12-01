@@ -168,13 +168,14 @@ def _validate_implicit_tool_keywords(
     function: ToolFunction,
     schema: Mapping[str, Any],
     arguments: dict[str, object],
+    runtime_keywords: AbstractSet[str],
 ) -> None:
     """Check extra keys when the entrypoint, not the schema author, decides which are accepted."""
     properties = schema.get("properties")
     if (
         not isinstance(properties, Mapping)
         or _EXPLICIT_PROPERTY_RULES.intersection(schema)
-        or not (unlisted := arguments.keys() - properties.keys())
+        or not (unlisted := arguments.keys() - properties.keys() - runtime_keywords)
     ):
         return
     keywords = entrypoint_keywords(function.entrypoint)
@@ -189,12 +190,14 @@ def validate_tool_arguments(
     arguments: dict[str, object],
     *,
     nullable_optional_parameters: Collection[str] = (),
+    runtime_keywords: AbstractSet[str] = frozenset(),
 ) -> None:
     """Validate arguments locally without resolving remote schema references.
 
     When given a ``ToolFunction`` or ``nullable_optional_parameters``, explicit JSON ``null`` is admitted for optional
     properties whose derived schema omitted ``null`` because their Python default is ``None``. For a ``ToolFunction``,
     reject unrecognized keywords the entrypoint cannot accept unless the schema explicitly controls extra keys.
+    ``runtime_keywords`` are exact keys owned by the caller's middleware, exempt only from this implicit check.
     """
     if isinstance(schema, Mapping):
         raw_schema = schema
@@ -204,7 +207,7 @@ def validate_tool_arguments(
         nullable = (*schema.nullable_optional_parameters, *nullable_optional_parameters)
     validation_schema = _with_nullable_optional_properties(raw_schema, arguments, nullable)
     if not isinstance(schema, Mapping):
-        _validate_implicit_tool_keywords(schema, validation_schema, arguments)
+        _validate_implicit_tool_keywords(schema, validation_schema, arguments, runtime_keywords)
     try:
         Draft202012Validator(validation_schema, registry=Registry()).validate(arguments)
     except ValidationError as exc:

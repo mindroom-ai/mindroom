@@ -22,6 +22,7 @@ from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.code_mode import _SESSION
 from mindroom.custom_tools.job import JobTools
+from mindroom.custom_tools.sleep import SleepTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
 from mindroom.delegation.lifecycle import child_run_context, child_tool_runtime_context, start_child_turn
 from mindroom.delegation.state import DelegationChild
@@ -549,6 +550,18 @@ assert 'run in the background' in refusal(
     assert "mindroom_output_path" in parameters["properties"]
     assert "background_after" in parameters["properties"]
     assert parameters["required"] == ["scores", "mindroom_output_path"]
+
+
+@pytest.mark.asyncio
+async def test_guest_sleep_rejects_background_after_even_when_null(authority: DetachedRequesterContext) -> None:
+    """The same sleep call admitted by the CLI is refused before guest tool validation."""
+    result = await _script_result(
+        "tool('sleep.sleep', seconds=0, background_after=None)",
+        authority,
+        adapt_toolkit(SleepTools(), key="sleep"),
+        error=True,
+    )
+    assert "Code Mode tool calls cannot run in the background" in result
 
 
 @pytest.mark.asyncio

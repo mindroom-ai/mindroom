@@ -31,6 +31,7 @@ from mindroom.runtime_env_policy import KUBERNETES_POD_LIMIT_ENV_NAMES
 from mindroom.shell.background_scope import current_shell_background_scope
 from mindroom.shell.policy import shell_request_budget_seconds
 from mindroom.timing import reply_timing_binding
+from mindroom.tool_system.authoring import forwarding_wraps
 from mindroom.tool_system.declarations import SupportsPrimaryCallPlacement
 from mindroom.tool_system.dedicated_threads import WORKER_PROXY_CALL_EXECUTOR
 from mindroom.tool_system.media_transport import decode_media_result, is_media_result_envelope
@@ -1203,7 +1204,7 @@ class WorkerStandIns:
         local_is_async = inspect.iscoroutinefunction(local)
         run_blocking = _run_in_worker_proxy_executor if local_is_async else _run_sync_tool_call
 
-        @functools.wraps(local)
+        @forwarding_wraps(local)
         async def proxy_entrypoint(*args: object, **kwargs: object) -> object:
             if placement is not None and placement.runs_on_primary(
                 function_name,

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 import inspect
 from collections.abc import Buffer, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -79,6 +78,7 @@ from mindroom.tool_jobs.settings import background_tool_jobs_enabled, toolkit_is
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.agent_tool_calls import DeferredAgentToolkit
 from mindroom.tool_system.agent_tools import AgentTools, offered_without_room, turn_keeps_room_tools
+from mindroom.tool_system.authoring import forwarding_wraps
 from mindroom.tool_system.declarations import ToolFileAccess
 from mindroom.tool_system.dynamic_toolkits import DeferredToolkit, ToolDeferral, defer_toolkit
 from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT, ToolOutputFilePolicy, current_tool_workdir
@@ -838,7 +838,7 @@ def _wrap_non_resumable_alias_entrypoint(
             refused_by="approval",
         )
 
-    @functools.wraps(original)
+    @forwarding_wraps(original)
     async def guarded(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         if args:
             try:

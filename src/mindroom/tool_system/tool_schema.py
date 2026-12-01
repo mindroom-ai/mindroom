@@ -7,7 +7,6 @@ the schema. ``validated_entrypoint`` validates a call's arguments against the an
 
 from __future__ import annotations
 
-import functools
 import inspect
 from enum import Enum
 from types import NoneType, SimpleNamespace, UnionType
@@ -16,6 +15,8 @@ from typing import TYPE_CHECKING, Any, Literal, Union, cast, get_args, get_origi
 from docstring_parser import parse
 from pydantic import BaseModel, ConfigDict, validate_call
 from pydantic.experimental.arguments_schema import generate_arguments_schema
+
+from mindroom.tool_system.authoring import forwarding_wraps, forwards_keywords
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Collection, Mapping
@@ -124,7 +125,7 @@ def validated_entrypoint[F: Callable[..., Any]](entrypoint: F) -> F:
     if not inspect.isasyncgenfunction(entrypoint):
         return validated
 
-    @functools.wraps(validated)
+    @forwarding_wraps(validated)
     async def stream(*args: object, **kwargs: object) -> AsyncIterator[object]:
         inner = validated(*args, **kwargs)
         try:
@@ -145,16 +146,17 @@ def entrypoint_keywords(entrypoint: Callable[..., Any]) -> set[str] | None:
             seen.add(id(entrypoint))
             parameters = inspect.signature(entrypoint, follow_wrapped=False).parameters.values()
             keywords.update(p.name for p in parameters if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY))
-            # A wrapper can consume an explicit keyword while forwarding **kwargs to the next layer.
+            if not any(p.kind is p.VAR_KEYWORD for p in parameters):
+                return keywords
             wrapped = getattr(entrypoint, "__wrapped__", None)
             if wrapped is None:
-                return None if any(p.kind is p.VAR_KEYWORD for p in parameters) else keywords
+                return None
             if getattr(entrypoint, _OWN_VALIDATION, None) is wrapped:
                 if (aliases := _validation_aliases(wrapped)) is None:
                     return None
                 keywords.update(aliases)
-            elif getattr(entrypoint, "raw_function", None) is wrapped:
-                # External validate_call does not expose its configuration (e.g. extra="allow").
+            elif not forwards_keywords(entrypoint, wrapped):
+                # Unknown wrappers (including external validate_call) may consume or translate extra keywords.
                 return None
             entrypoint = wrapped
     except (NameError, TypeError, ValueError):

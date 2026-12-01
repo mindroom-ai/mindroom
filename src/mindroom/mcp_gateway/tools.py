@@ -5,7 +5,6 @@ from __future__ import annotations
 import inspect
 import json
 from dataclasses import replace
-from functools import wraps
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -29,6 +28,7 @@ from mindroom.mcp_gateway.types import (
 from mindroom.oauth.providers import OAuthConnectionRequired
 from mindroom.origins import normalized_origin
 from mindroom.tool_system.agent_tools import resolve_agent_tools
+from mindroom.tool_system.authoring import forwarding_wraps
 from mindroom.tool_system.invocation import (
     DETACHED_SESSION_ID,
     CallResult,
@@ -311,12 +311,12 @@ def _guard_dispatch(function: ToolFunction, require_current_config: Callable[[],
     """Check the publication at the provider entrypoint, after hooks and thread scheduling."""
     entrypoint = function.entrypoint
 
-    @wraps(entrypoint)
+    @forwarding_wraps(entrypoint)
     def guarded_sync(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         require_current_config()
         return entrypoint(*args, **kwargs)
 
-    @wraps(entrypoint)
+    @forwarding_wraps(entrypoint)
     async def guarded_async(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         await run_gateway_sync(require_current_config)
         return await entrypoint(*args, **kwargs)

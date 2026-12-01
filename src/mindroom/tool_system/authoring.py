@@ -9,8 +9,9 @@ The module keeps its import surface lean so plugin code importing ``mindroom.plu
 
 from __future__ import annotations
 
+import functools
 import inspect
-from collections.abc import Callable, Sequence  # noqa: TC003 - Toolkit.__init__ is introspected at runtime.
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, overload
 
@@ -24,6 +25,23 @@ if TYPE_CHECKING:
     from mindroom.tool_system.toolkits import ToolkitFinishing
 
 _TOOL_MARK = "__mindroom_tool__"
+_FORWARDING_WRAPPER = "__mindroom_forwarding_wrapper__"
+
+
+def forwarding_wraps[F: Callable[..., object]](wrapped: Callable[..., object]) -> Callable[[F], F]:
+    """Like ``wraps``, for MindRoom wrappers that preserve the wrapped tool's application keywords."""
+
+    def decorate(wrapper: F) -> F:
+        functools.update_wrapper(wrapper, wrapped)
+        vars(wrapper)[_FORWARDING_WRAPPER] = wrapped
+        return wrapper
+
+    return decorate
+
+
+def forwards_keywords(wrapper: Callable[..., object], wrapped: Callable[..., object]) -> bool:
+    """Trust only the marked hop, not a marker copied from an inner wrapper by ``functools.wraps``."""
+    return getattr(wrapper, _FORWARDING_WRAPPER, None) is wrapped
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,6 +260,8 @@ __all__ = [
     "ToolMark",
     "Toolkit",
     "current_call",
+    "forwarding_wraps",
+    "forwards_keywords",
     "passthrough_tool",
     "tool",
     "tool_attributes",

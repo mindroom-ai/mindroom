@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 import inspect
 import json
 import re
@@ -23,6 +22,7 @@ from mindroom.atomic_file import atomic_write_file_at
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES, DEFAULT_TOOL_OUTPUT_MAX_BYTES
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import is_git_metadata_path, open_directory_within_root, sweep_generated_output
+from mindroom.tool_system.authoring import forwarding_wraps
 from mindroom.tool_system.progress import note_tool_output_write, structured_result_requested
 from mindroom.tool_system.tool_function import (
     OUTPUT_PATH_ARGUMENT,
@@ -715,7 +715,7 @@ def _handling_output_files(
     if inspect.iscoroutinefunction(entrypoint):
         async_entrypoint = cast("Callable[..., Awaitable[object]]", entrypoint)
 
-        @functools.wraps(entrypoint)
+        @forwarding_wraps(entrypoint)
         async def async_wrapper(*args: object, mindroom_output_path: object = None, **kwargs: object) -> object:
             if normalize_output_path_argument(mindroom_output_path) is None:
                 request = ToolOutputFileRequest(policy=policy, tool_name=tool_name, path=None)
@@ -738,7 +738,7 @@ def _handling_output_files(
 
         return async_wrapper
 
-    @functools.wraps(entrypoint)
+    @forwarding_wraps(entrypoint)
     def sync_wrapper(*args: object, mindroom_output_path: object = None, **kwargs: object) -> object:
         request = prepare_tool_output_file(policy, tool_name=tool_name, output_path=mindroom_output_path)
         if isinstance(request, dict):

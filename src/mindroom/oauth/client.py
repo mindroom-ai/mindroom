@@ -10,7 +10,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum, auto
-from functools import partial, wraps
+from functools import partial
 from types import MethodType
 from typing import TYPE_CHECKING, Any, NoReturn
 
@@ -44,6 +44,7 @@ from mindroom.oauth.service import (
     OAUTH_RESET_REQUIRED_REASON,
     oauth_connection_required,
 )
+from mindroom.tool_system.authoring import forwarding_wraps
 from mindroom.tool_system.dependencies import optional_dependency_environment
 from mindroom.tool_system.runtime_context import current_execution_identity, get_tool_runtime_context
 
@@ -206,7 +207,7 @@ class ScopedOAuthClientMixin:
     def _oauth_entrypoint(self, entrypoint: Callable[..., object]) -> Callable[..., object]:
         """Return ``entrypoint`` called through the OAuth call policy, with its signature for schema derivation."""
 
-        @wraps(entrypoint)
+        @forwarding_wraps(entrypoint)
         def oauth_entrypoint(*args: object, **kwargs: object) -> object:
             lock = self._provided_credentials_lock if self._provided_credentials is not None else nullcontext()
             with lock, self._oauth_entrypoint_scope() as outermost:
