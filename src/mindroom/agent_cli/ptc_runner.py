@@ -88,6 +88,9 @@ class _Stdout:
                 for start in range(0, len(text), _CHUNK_SIZE):
                     self._write_bytes(text[start : start + _CHUNK_SIZE].encode(errors="backslashreplace"))
                 count = len(text)
+                if count > _CHUNK_SIZE and self._remaining >= 0:
+                    # Flush the buffered tail so later stderr cannot overtake this write.
+                    self.stream.flush()
             if count > 0:
                 self.needs_newline = not text.endswith("\n", 0, count)
         return count

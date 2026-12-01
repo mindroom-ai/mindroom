@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import shlex
+import subprocess
+import sys
 import threading
 import time
 from collections import Counter
@@ -598,6 +600,32 @@ for fn, (status, note) in {outcomes!r}.items():
     cli_client.cancel.assert_not_called()
     assert main(["python", "-c", "raise SystemExit(7)"]) == 7
     assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("limit", [9_007, 20_000])
+def test_python_capped_multichunk_write_stays_ahead_of_stderr(limit: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A newline in the first chunk flushes the whole write, not just its prefix."""
+    monkeypatch.delenv("PYTHONUNBUFFERED", raising=False)
+    monkeypatch.delenv(RUN_ID_ENV, raising=False)
+    code = 'import sys; sys.stdout.write("header\\n" + "x" * 9000); print("NEXT", file=sys.stderr)'
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from mindroom.agent_cli.main import main; raise SystemExit(main())",
+            "python",
+            "--max-output",
+            str(limit),
+            "-c",
+            code,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    assert result.stdout == "header\n" + "x" * 9000 + "NEXT\n"
 
 
 def test_python_reports_keyboard_interrupt_without_cancelling_admitted_call(
