@@ -285,7 +285,7 @@ _POSTGRES_STARTUP_TIMEOUT_SECONDS = 30
 # breaks against a glibc server. The journal's server is therefore glibc.
 _POSTGRES_JOURNAL_RUN_ID_STASH_KEY = pytest.StashKey[str]()
 _POSTGRES_JOURNAL_CONTAINER_PREFIX = "mindroom-postgres-journal-test-"
-_POSTGRES_JOURNAL_IMAGE = "mirror.gcr.io/library/postgres:16"
+_POSTGRES_JOURNAL_IMAGE = "postgres:16"
 _POSTGRES_JOURNAL_LOCALE = "en_US.utf8"
 
 # `postgres:16` declares `VOLUME /var/lib/postgresql/data`, so every container
@@ -1240,7 +1240,7 @@ def ensure_docker_library_image(docker: str, image: str) -> str:
         return cached
 
     # Use the temp root captured before pytest-shm redirects each worker's TMPDIR.
-    user = os.getuid() if hasattr(os, "getuid") else "default"
+    user = os.getuid()
     key = hashlib.sha256("\n".join(candidates).encode()).hexdigest()
     lock_path = _OWNER_PIPE_ROOT / f"mindroom-pytest-docker-images-{user}" / f"{key}.lock"
     errors: list[str] = []
@@ -1293,13 +1293,7 @@ def _hold_owner_pipe(run_id: str) -> None:
     os.open(pipe, os.O_RDWR)
 
 
-def _postgres_run_command(
-    docker: str,
-    container_name: str,
-    run_id: str,
-    *,
-    image: str = _POSTGRES_JOURNAL_IMAGE,
-) -> list[str]:
+def _postgres_run_command(docker: str, container_name: str, run_id: str, image: str) -> list[str]:
     """Return the argv that starts one disposable Postgres journal server."""
     return [
         docker, "run", "--rm", "-d",
@@ -1398,7 +1392,7 @@ def postgres_journal_url(worker_id: str, testrun_uid: str) -> Iterator[str]:
     if subprocess.run([docker, "info"], check=False, capture_output=True).returncode != 0:
         pytest.skip("Docker daemon is unavailable for Postgres event-journal parity tests")
 
-    image = ensure_docker_library_image(docker, "postgres:16")
+    image = ensure_docker_library_image(docker, _POSTGRES_JOURNAL_IMAGE)
     shared_across_workers = worker_id != "master"
     run_id = testrun_uid if shared_across_workers else uuid.uuid4().hex
     container_name = _postgres_container_name(run_id, _POSTGRES_JOURNAL_CONTAINER_PREFIX)

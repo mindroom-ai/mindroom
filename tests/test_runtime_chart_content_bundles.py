@@ -420,7 +420,8 @@ def test_a_non_root_init_copies_a_root_owned_bundle_without_ownership_errors(
 
     image = ensure_docker_library_image(docker, _BUSYBOX_IMAGE)
     completed = subprocess.run(
-        [docker, "run", "--rm", "-i", image, "sh", "-c", _NON_ROOT_INIT],
+        # --quiet keeps a first pull's progress off stderr.
+        [docker, "run", "--rm", "--quiet", "-i", image, "sh", "-c", _NON_ROOT_INIT],
         input=bundle_inits["sync"]["args"][0],
         check=False,
         capture_output=True,
