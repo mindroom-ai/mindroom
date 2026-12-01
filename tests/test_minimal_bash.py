@@ -27,9 +27,9 @@ def _provider_call(call_id: str | None) -> ToolCallContext:
     [
         ({"command": "echo hi"}, "run_shell_command", {"args": "echo hi"}),
         (
-            {"command": "echo hi", "timeout": 5, "workdir": "src/project"},
+            {"command": "echo hi", "kill_after": 5, "workdir": "src/project"},
             "run_shell_command",
-            {"args": "echo hi", "timeout": 5, "workdir": "src/project"},
+            {"args": "echo hi", "kill_after": 5, "workdir": "src/project"},
         ),
         ({"command": "echo hi", "tail": 0}, "run_shell_command", {"args": "echo hi", "tail": 0}),
     ],
@@ -44,11 +44,11 @@ async def test_facade_passes_effective_canonical_binding(
 
     async def run_shell_command(
         args: str,
-        timeout: int | None = None,  # noqa: ASYNC109
+        kill_after: int | None = None,
         tail: int = 100,
         workdir: str | None = None,
     ) -> str:
-        del timeout, tail, workdir
+        del kill_after, tail, workdir
         return args
 
     catalog = await _catalog(tmp_path, [_toolkit("shell", run_shell_command)])
@@ -93,6 +93,7 @@ async def test_facade_closed_without_owner_and_filtered_source(tmp_path: Path) -
     ("kwargs", "message"),
     [
         ({}, r"command\n  Missing required argument"),
+        ({"command": "echo hi", "timeout": 5}, r"timeout\n  Unexpected keyword argument"),
         ({"command": ""}, r"^Bash requires a command$"),
         ({"command": "   "}, r"^Bash requires a command$"),
     ],
@@ -116,7 +117,7 @@ async def test_bash_reads_its_exact_provider_call_without_exposing_it_in_the_sch
         return "executed"
 
     [bash] = minimal_bash_toolkit(execute=execute).functions
-    assert set(bash.parameters["properties"]) == {"command", "timeout", "tail", "workdir"}
+    assert set(bash.parameters["properties"]) == {"command", "kill_after", "tail", "workdir"}
     outcome = await execute_tool_call(bash, {"command": "echo hi"}, _provider_call("actual-provider-id"), middleware=())
     assert outcome.content == "executed"
     assert calls[0][2] == "actual-provider-id"

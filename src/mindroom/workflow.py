@@ -755,7 +755,15 @@ def shell(
         )
         if value is not None
     }
-    result = tool("shell", "run_shell_command", cached=cached, args=command, timeout=timeout, tail=tail, **extra)
+    result = tool(
+        "shell",
+        "run_shell_command",
+        cached=cached,
+        args=command,
+        kill_after=timeout,
+        tail=tail,
+        **extra,
+    )
     if isinstance(result, dict) and type(exit_code := result.get("exit_code")) is int and "output" in result:
         return ShellResult(ok=exit_code == 0, exit_code=exit_code, output=str(result["output"]))
     msg = "The shell call did not report a final exit status; it may have started or continued in the background."

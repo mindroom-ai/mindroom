@@ -6383,7 +6383,7 @@ async def test_minimal_cli_environment_reaches_the_agents_worker_shell(
 
 
 def _shell_call(pid_file: Path) -> tuple[str, str, tuple[object, ...], dict[str, object]]:
-    return "shell", "run_shell_command", (["bash", "-c", f"echo $$ > {pid_file}; exec sleep 30"],), {"timeout": 60}
+    return "shell", "run_shell_command", (["bash", "-c", f"echo $$ > {pid_file}; exec sleep 30"],), {"kill_after": 60}
 
 
 @requires_linux()
@@ -6465,7 +6465,7 @@ def _proxied_shell(
 @pytest.mark.parametrize(
     ("tool_name", "function_name", "arguments", "expected_timeout"),
     [
-        ("shell", "run_shell_command", {"args": "make", "timeout": 600}, 630.0),
+        ("shell", "run_shell_command", {"args": "make", "kill_after": 600}, 630.0),
         ("shell", "run_shell_command", {"args": "make"}, 150.0),
         ("browser", "browser_read", {"action": "status"}, 150.0),
         ("browser", "browser_control", {"action": "start"}, 150.0),
@@ -8149,7 +8149,7 @@ async def test_proxy_shell_scope_forwarding_and_stream_io_exclusion(monkeypatch:
             tool_name="shell",
             function_name="run_shell_command",
             args=("sleep 1",),
-            kwargs={"timeout": 600},
+            kwargs={"kill_after": 600},
             credentials_manager=None,
         )
         assert captured["timeout"] == 150.0

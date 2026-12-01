@@ -158,7 +158,7 @@ def test_shell_reads_the_exit_status_from_the_receipt_and_sends_the_command_unch
     assert gateway.nodes[0]["args"] == {
         "toolkit": "shell",
         "function": "run_shell_command",
-        "arguments": {"args": "pytest -x  # a trailing comment", "timeout": 3600, "tail": 2000},
+        "arguments": {"args": "pytest -x  # a trailing comment", "kill_after": 3600, "tail": 2000},
     }
 
 

@@ -1632,7 +1632,7 @@ async def test_minimal_agent_node_runs_through_bash_cli_without_membership_turn_
     """A `minimal=True` workflow agent runs without `membership_turn_id`, offers only Bash, and calls CLI tools."""
     assert stack.context.membership_turn_id is None
 
-    async def run_shell_command(args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ARG001, ASYNC109
+    async def run_shell_command(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
         owner = shell_cli_owner(stack.context.orchestrator.agent_cli_registry)  # type: ignore[union-attr]
         call_id = uuid4()
         await owner.operation(

@@ -110,7 +110,7 @@ class ProtocolShell:
         if token not in self.tokens:
             self.tokens.append(token)
 
-    async def run_shell_command(self, args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ASYNC109
+    async def run_shell_command(self, args: str, kill_after: int = 120, tail: int = 100) -> str:
         """Dispatch through the actual owner protocol inside the Bash window."""
         self.bind()
         toolkit, function, values = json.loads(args)
@@ -647,7 +647,7 @@ async def test_interactive_context_actual_response_and_selection(response_harnes
     h = response_harness
     guidance = []
 
-    async def run_shell_command(args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ASYNC109
+    async def run_shell_command(args: str, kill_after: int = 120, tail: int = 100) -> str:
         h.shell.bind()
         document = await h.shell.owner.operation(
             window=cli_window(),
@@ -798,7 +798,7 @@ async def test_concurrent_factory_owners_scoped_credentials_and_grants(tmp_path,
     secrets = {}
     completed = []
 
-    async def run_shell_command(args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ASYNC109
+    async def run_shell_command(args: str, kill_after: int = 120, tail: int = 100) -> str:
         shell = ProtocolShell(registry)
         shell.bind()
         shells[shell.owner.owner.execution_identity.session_id] = shell

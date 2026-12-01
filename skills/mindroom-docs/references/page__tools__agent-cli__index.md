@@ -196,7 +196,7 @@ for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
 exit "$failed"
 ```
 
-Run such a script as a [background job](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) or with a `timeout` that covers it, because a script stopped at its time limit no longer collects its workers' results.
+Run such a script as a [background job](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) or with a `kill_after` that covers it, because a script stopped at its time limit no longer collects its workers' results.
 
 ## Approvals, shells, and limits
 
@@ -204,12 +204,12 @@ CLI calls follow the agent's existing approval rules and interactive questions, 
 Each Bash command starts a fresh shell: workspace files persist, but shell variables and directory changes do not carry over.
 Use `bash(command=..., workdir=...)` to change directories for one call; relative paths start at the default command directory, as with [`run_shell_command`](https://docs.mindroom.chat/tools/execution-and-coding/#shell).
 Omit `tail` to let large output spill to a file when storage is writable.
-Omit `timeout` unless the command may hang: it stops the command, not just the wait.
-A minimal-mode Bash command still running after 120 seconds moves to the background with a live `.mindroom/shell/` log and stops when `timeout` expires or when the turn ends.
+Omit `kill_after` unless the command may hang: it stops the command, not just the wait.
+A minimal-mode Bash command still running after 120 seconds moves to the background with a live `.mindroom/shell/` log and stops when `kill_after` expires or when the turn ends.
 To keep work running past the end of the turn, start it detached (`nohup cmd > out.log 2>&1 &`) and read its log in later commands.
 Shell commands can run in parallel, and each keeps its own calls and media.
 A command can submit new `mindroom-agent` calls only while its Bash call is running or its earlier calls are finishing; when a Bash command moves to the background, any already-admitted `mindroom-agent` calls still settle before the Bash call returns, and no new CLI calls are admitted after handoff (later submissions are rejected rather than queued).
-A command's `timeout` stops the command, not the calls it started: its Bash call returns once they finish, including a call that waits for an approval.
+A command's `kill_after` stops the command, not the calls it started: its Bash call returns once they finish, including a call that waits for an approval.
 `calls wait` on earlier receipts works until the response and its background jobs end.
 
 In standard mode, `max_tool_calls_per_turn` counts CLI tool calls separately from direct tool calls.

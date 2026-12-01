@@ -581,7 +581,7 @@ def _worker_run_arguments(args: argparse.Namespace) -> dict[str, object]:
     arguments: dict[str, object] = {
         "args": args.command,
         "worker": args.name,
-        "timeout": args.timeout,
+        "kill_after": args.timeout,
         "tail": args.tail,
     }
     if args.resource_profile is not None:

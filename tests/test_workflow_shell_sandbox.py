@@ -134,8 +134,8 @@ def _persisted_lock(db: WorkflowRunStore, run_id: str, name: str) -> WorkflowRun
     )
 
 
-def test_sdk_shell_forwarding_and_legacy_digest_identity(monkeypatch: pytest.MonkeyPatch) -> None:
-    """workflow.shell omits None options (preserving legacy digests) and forwards explicit values including False."""
+def test_sdk_shell_forwarding_matches_direct_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    """workflow.shell forwards the same arguments as a direct call and omits unset routing options."""
     captured: list[tuple[str, str, dict[str, object]]] = []
 
     def _fake_tool(toolkit: str, function: str, /, *, cached: bool = True, **arguments: object) -> dict[str, object]:
@@ -145,15 +145,16 @@ def test_sdk_shell_forwarding_and_legacy_digest_identity(monkeypatch: pytest.Mon
 
     monkeypatch.setattr(sdk, "tool", _fake_tool)
     assert sdk.shell("echo hi") == sdk.ShellResult(ok=True, exit_code=0, output="ok")
-    legacy = captured[-1][2]
-    assert legacy == {"args": "echo hi", "timeout": 3600, "tail": 2000}
-    assert node_digest("tool", _shell_call("echo hi", timeout=3600, tail=2000)) == node_digest(
+    arguments = captured[-1][2]
+    assert arguments == {"args": "echo hi", "kill_after": 3600, "tail": 2000}
+    assert node_digest("tool", _shell_call("echo hi", kill_after=3600, tail=2000)) == node_digest(
         "tool",
-        {"toolkit": "shell", "function": "run_shell_command", "arguments": legacy},
+        {"toolkit": "shell", "function": "run_shell_command", "arguments": arguments},
     )
 
     sdk.shell(
         "pytest",
+        timeout=90,
         worker="box",
         resource_profile="small",
         sandbox=False,
@@ -166,7 +167,7 @@ def test_sdk_shell_forwarding_and_legacy_digest_identity(monkeypatch: pytest.Mon
         "run_shell_command",
         {
             "args": "pytest",
-            "timeout": 3600,
+            "kill_after": 90,
             "tail": 2000,
             "worker": "box",
             "resource_profile": "small",

@@ -641,7 +641,7 @@ def test_workers_run_sends_one_shell_call_that_names_the_worker(capsys, monkeypa
         "args": ["bash", "e2e/shard.sh", "--timeout", "3"],
         "worker": "e2e-3",
         "resource_profile": "large",
-        "timeout": 900,
+        "kill_after": 900,
         "tail": 20,
     }
     assert call["stream"] is True
@@ -654,7 +654,12 @@ def test_workers_run_defaults_to_an_hour_and_the_normal_worker_size(monkeypatch)
     sent = _worker_client(monkeypatch, *command_frames(header="[worker: build]"))
 
     assert main(["workers", "run", "build", "--", "make test && make lint"]) == 0
-    assert sent[0]["arguments"] == {"args": ["make test && make lint"], "worker": "build", "timeout": 3600, "tail": 100}
+    assert sent[0]["arguments"] == {
+        "args": ["make test && make lint"],
+        "worker": "build",
+        "kill_after": 3600,
+        "tail": 100,
+    }
 
 
 @pytest.mark.parametrize(
@@ -961,7 +966,7 @@ def test_workers_run_passes_sandbox_flags_and_omits_unset_flags(monkeypatch) -> 
     assert sent[0]["arguments"] == {
         "args": ["echo", "hi"],
         "worker": "sbx",
-        "timeout": 3600,
+        "kill_after": 3600,
         "tail": 100,
         "sandbox": True,
     }
@@ -971,7 +976,7 @@ def test_workers_run_passes_sandbox_flags_and_omits_unset_flags(monkeypatch) -> 
     assert sent[0]["arguments"] == {
         "args": ["ls"],
         "worker": "sbx",
-        "timeout": 3600,
+        "kill_after": 3600,
         "tail": 100,
         "mount_dir": "scratch/job1",
         "mount_read_only": True,
@@ -982,7 +987,7 @@ def test_workers_run_passes_sandbox_flags_and_omits_unset_flags(monkeypatch) -> 
     assert sent[0]["arguments"] == {
         "args": ["pwd"],
         "worker": "sbx",
-        "timeout": 3600,
+        "kill_after": 3600,
         "tail": 100,
     }
 

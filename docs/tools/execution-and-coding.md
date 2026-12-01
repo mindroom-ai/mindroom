@@ -156,23 +156,23 @@ Shell buffers at most 256 KiB per stream for inline output.
 Stdout and stderr share the saved-output byte limit, and the receipt reports if only the first part was saved.
 When `tail` or the cap leaves lines out of a successful result, it starts with a notice for each stream that lost lines, such as `[Showing the last 100 of 230 lines. Pass a larger tail, or narrow the command.]` or `[Showing the last 100 of 230 stderr lines. ...]`.
 Blank lines count as lines in a notice and in the tail; output shown whole loses only its trailing newlines, and stderr of only blank lines still gets its `Stderr:` heading.
-A result that leads with a status line keeps it first and puts the notice at the start of the stream it describes: `Exit code <code>` on a failure, `Stopped after <timeout>s.` at the timeout, and `Status: FINISHED` or `Status: RUNNING` when a background command is checked.
+A result that leads with a status line keeps it first and puts the notice at the start of the stream it describes: `Exit code <code>` on a failure, `Stopped after <N>s.` at the timeout, and `Status: FINISHED` or `Status: RUNNING` when a background command is checked.
 By default, the command starts in the agent's workspace or its configured workdir.
 Pass `workdir` to start a single call in a different existing directory: relative paths start from the default directory, absolute paths may be outside the workspace, and `~` or `~/...` uses the command's `HOME`.
-With `mindroom_output_path`, the complete output is saved to that file instead, and the receipt includes `exit_code` whenever the command exits non-zero or is killed, such as by the OOM killer, even when no file is saved; a command stopped at its `timeout` reports the stop instead.
+With `mindroom_output_path`, the complete output is saved to that file instead, and the receipt includes `exit_code` whenever the command exits non-zero or is killed, such as by the OOM killer, even when no file is saved; a command stopped at its `kill_after` limit reports the stop instead.
 A successful command saves its stdout alone, and when it also printed to stderr, the receipt gives its size as `stderr_bytes`; add `2>&1` to the command to save that text too.
 
-`timeout` stops the command and its process group after N seconds and returns output so far after `Stopped after <timeout>s.`.
-For managed jobs or for turn-scoped calls outside the [local sandbox](#workers-vs-local-os-sandbox), omit `timeout` unless the command may hang.
-A [managed job](agent-orchestration.md#background-jobs) that is still running when `background_after` elapses (120 seconds by default) returns a job handle and continues until completion, `timeout`, or cancellation.
-Outside a managed job or local sandbox, a turn-scoped shell call still running at 120 seconds moves to the background if `timeout` is omitted or above 120 seconds.
-The handoff returns the PID and a path to the bounded live log of both streams, normally under `.mindroom/shell/`; the command stops when `timeout` expires or the turn ends.
+`kill_after` stops the command and its process group after N seconds and returns output so far after `Stopped after <N>s.`.
+For managed jobs or for turn-scoped calls outside the [local sandbox](#workers-vs-local-os-sandbox), omit `kill_after` unless the command may hang.
+A [managed job](agent-orchestration.md#background-jobs) that is still running when `background_after` elapses (120 seconds by default) returns a job handle and continues until completion, `kill_after`, or cancellation.
+Outside a managed job or local sandbox, a turn-scoped shell call still running at 120 seconds moves to the background if `kill_after` is omitted or above 120 seconds.
+The handoff returns the PID and a path to the bounded live log of both streams, normally under `.mindroom/shell/`; the command stops when `kill_after` expires or the turn ends.
 The returned `Wait:` command waits up to 110 seconds for the background process, then prints the last 200 lines of its log, even from a different `workdir`.
-With neither a turn scope nor an enclosing managed job, there is no handoff and omitting `timeout` stops the command at 120 seconds; set `timeout` above 120 seconds for longer commands.
-A managed top-level job still saves `mindroom_output_path` when it completes; a command stopped at its timeout or backgrounded in the current turn does not save an explicit redirect.
+With neither a turn scope nor an enclosing managed job, there is no handoff and omitting `kill_after` stops the command at 120 seconds; set `kill_after` above 120 seconds for longer commands.
+A managed top-level job still saves `mindroom_output_path` when it completes; a command stopped at its `kill_after` limit or backgrounded in the current turn does not save an explicit redirect.
 An inline timeout can still auto-save large output captured before the stop.
 While a job's command runs, `job(action="list")` shows the last lines of its output, and cancelling the job stops the command.
-A command that exits non-zero or stops at its timeout returns an error result, so its job ends `failed`; its summary in `job(action="list")`, the first 500 characters of that result, includes the `Exit code <code>` or `Stopped after <timeout>s.` line (or an output-file receipt), and `job(action="wait")` / `job(action="collect")` still deliver that full output.
+A command that exits non-zero or stops at its `kill_after` limit returns an error result, so its job ends `failed`; its summary in `job(action="list")`, the first 500 characters of that result, includes the `Exit code <code>` or `Stopped after <N>s.` line (or an output-file receipt), and `job(action="wait")` / `job(action="collect")` still deliver that full output.
 A process started with `nohup cmd > out.log 2>&1 &` keeps running after its command ends on its own, but not after a stop; without `MINDROOM_SHELL_SYSTEMD_SLICE`, only a process started in its own session, such as with `setsid`, survives a stop (with `MINDROOM_SHELL_SYSTEMD_SLICE`, stopping kills the command's entire systemd scope, including `setsid` children).
 For how stopping a response and worker restarts affect running commands, see [Stopping and background commands](../deployment/sandbox-proxy.md#stopping-and-background-commands).
 
@@ -202,7 +202,7 @@ On Linux, `full` shares the host network namespace.
 On macOS there is no kernel PID namespace, so detached children can outlive the command but remain inside Seatbelt.
 On macOS, write scratch files under the private `$TMPDIR`; literal `/tmp` is not remapped.
 Local sandboxed commands stay in the foreground of their tool call and should not be detached.
-Without a managed job, or inside a delegated subagent, they stop at `timeout` or after 120 seconds if it is omitted, so set `timeout` above 120 seconds when a command needs longer.
+Without a managed job, or inside a delegated subagent, they stop at `kill_after` or after 120 seconds if it is omitted, so set `kill_after` above 120 seconds when a command needs longer.
 A Git worktree whose `.git` file points outside the sandbox's readable paths cannot use that external gitdir.
 Host files in read-only system paths such as `/etc` may still be readable if they are outside MindRoom's config and storage and are not referenced by its file-backed credential settings.
 If a sandbox root is refused because it contains a configured credential file, move the credential outside the workspace, thread workdir, and shared directories.

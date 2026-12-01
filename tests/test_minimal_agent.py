@@ -179,7 +179,7 @@ def test_explicit_mode_keeps_standard_factory_default(tmp_path: Path) -> None:
 
 
 def test_minimal_mode_with_background_jobs_keeps_its_shell_command(tmp_path: Path) -> None:
-    """Background jobs leave minimal Bash its shell's run function, timeout included."""
+    """Background jobs leave minimal Bash its shell's run function, including its kill_after argument."""
     config = Config(
         models={"default": ModelConfig(provider="openai", id="test-model")},
         agents={"helper": AgentConfig(display_name="Helper", tools=["shell"])},
@@ -200,7 +200,7 @@ def test_minimal_mode_with_background_jobs_keeps_its_shell_command(tmp_path: Pat
 
     functions = {function.name: function for toolkit in minimal.spec.toolkits for function in toolkit.functions}
     assert "run_shell_command" in functions
-    assert "timeout" in functions["run_shell_command"].parameters["properties"]
+    assert "kill_after" in functions["run_shell_command"].parameters["properties"]
 
 
 @pytest.mark.parametrize("delegation_depth", [0, 1])
@@ -407,12 +407,12 @@ async def test_the_bash_facade_hands_its_own_provider_call_to_the_owner() -> Non
     [bash] = minimal_bash_toolkit(execute=execute).functions
     outcome = await execute_tool_call(
         bash,
-        {"command": "true", "timeout": 5},
+        {"command": "true", "kill_after": 5},
         ToolCallContext(run_id="run", session_id="session", call_id="outer", user_id=None),
         middleware=(),
     )
     assert outcome.content == "canonical owner"
-    assert seen == [(ToolKey("shell", "run_shell_command"), {"args": "true", "timeout": 5}, "outer")]
+    assert seen == [(ToolKey("shell", "run_shell_command"), {"args": "true", "kill_after": 5}, "outer")]
     refused = await execute_tool_call(
         bash,
         {"command": "true"},
@@ -723,7 +723,7 @@ async def test_real_response_requests_only_bash_after_deferred_call_and_history(
     runtime.config.models["other"] = runtime.config.models["default"].model_copy(update={"id": "other-model"})
     owners = []
 
-    async def run_shell_command(args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ASYNC109
+    async def run_shell_command(args: str, kill_after: int = 120, tail: int = 100) -> str:
         assert args == "discover"
         owner = shell_cli_owner(registry)
         owners.append(owner)
@@ -845,7 +845,7 @@ async def test_every_cli_toolkit_answers_to_its_own_tool_name(
     persist_entity_accounts(runtime.config, runtime.runtime_paths)
     offered: set[str] = set()
 
-    async def run_shell_command(args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ASYNC109
+    async def run_shell_command(args: str, kill_after: int = 120, tail: int = 100) -> str:
         owner = shell_cli_owner(registry)
         offered.update(str(item["toolkit"]) for item in owner.catalog.metadata())
         call_id = uuid4()
