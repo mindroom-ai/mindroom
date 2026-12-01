@@ -2629,12 +2629,14 @@ async def test_approval_resume_queued_behind_follow_up_does_not_signal_human_inp
         response_envelope: MessageEnvelope,
         signal_queued_message: bool,
         mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
+        display_event_ids: tuple[str, ...] = (),
     ) -> str | None:
         notice = begin_response_turn_notice(
             conversation=conversation,
             response_envelope=response_envelope,
             signal_queued_message=signal_queued_message,
             mid_turn_mode=mid_turn_mode,
+            display_event_ids=display_event_ids,
         )
         if response_envelope.source_event_id == "$source":
             resume_entered.set()

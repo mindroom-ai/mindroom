@@ -1853,7 +1853,10 @@ async def test_pending_mid_turn_snapshot_tracks_admission_verdict_and_consumptio
 
 
 @pytest.mark.asyncio
-async def test_pending_mid_turn_shows_a_bystanders_judged_correction_but_not_their_small_talk() -> None:
+@pytest.mark.parametrize("mode", [MidTurnMode.AUTO, MidTurnMode.STEER])
+async def test_pending_mid_turn_shows_a_bystanders_judged_correction_but_not_their_small_talk(
+    mode: MidTurnMode,
+) -> None:
     """A correction judged urgent shows as steering even when it did not mention the agent."""
     verdicts = iter((True, False))
 
@@ -1862,11 +1865,23 @@ async def test_pending_mid_turn_shows_a_bystanders_judged_correction_but_not_the
 
     gate = MidTurnGate(active_text="Update the report", evaluate=evaluate, requester_id=_REQUESTER)
     queue = _Conversation(active_requester_id=_REQUESTER, mid_turn_gate=gate)
-    queue.add_waiting_human_message("$remark", text="Lunch anyone?", requester_id=_OTHER, mentions_nobody=True)
+    queue.add_waiting_human_message(
+        "$remark",
+        text="Lunch anyone?",
+        requester_id=_OTHER,
+        mentions_nobody=True,
+        mode=mode,
+    )
     assert await gate.decide(queue.interrupting_snapshot(), current=lambda: True) is MidTurnOutcome.WAIT
     assert queue.pending_mid_turn_snapshot() == ()
 
-    queue.add_waiting_human_message("$fix", text="That report is for May", requester_id=_OTHER, mentions_nobody=True)
+    queue.add_waiting_human_message(
+        "$fix",
+        text="That report is for May",
+        requester_id=_OTHER,
+        mentions_nobody=True,
+        mode=mode,
+    )
     assert queue.pending_mid_turn_snapshot() == ()
     assert await gate.decide(queue.interrupting_snapshot(), current=lambda: True) is MidTurnOutcome.CANNOT_WAIT
     assert queue.pending_mid_turn_snapshot() == ({"event_id": "$fix", "state": "steering"},)

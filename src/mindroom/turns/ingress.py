@@ -437,10 +437,10 @@ class TurnIngress:
         if not for_this_agent:
             # A notice a split-off turn already released stays, so no later edit asks the next requester's turn to wrap up.
             if (notice := pending_event.notice) is not None:
-                notice.admitted_for_active_requester = False
                 if notice.active:
                     notice.release()
                     pending_event.notice = None
+                notice.clear_active_requester()
             return
         mentions_nobody = event.for_another_participant is None
         # A replay its sender edits again carries something new.

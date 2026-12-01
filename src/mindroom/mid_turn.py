@@ -68,9 +68,9 @@ def is_ambient_auto_message(
     mentions_nobody: bool,
     mode: MidTurnMode,
 ) -> bool:
-    """Return whether an unmentioned Auto message is from someone other than the active requester."""
+    """Return whether an unmentioned message from another person acts as ambient Auto, not explicit Queue."""
     return (
-        mode is MidTurnMode.AUTO
+        mode is not MidTurnMode.QUEUE
         and active_requester_id is not None
         and requester_id != active_requester_id
         and mentions_nobody

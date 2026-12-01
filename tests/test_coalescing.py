@@ -47,6 +47,7 @@ from mindroom.dispatch_source import (
     VOICE_SOURCE_KIND,
     source_kind_bypasses_coalescing,
 )
+from mindroom.event_journal.approval_signals import PausedReply
 from mindroom.execution_preparation import _messages_with_current_prompt
 from mindroom.matrix.segmented_messages import SEGMENT_COUNT_KEY
 from mindroom.message_target import MessageTarget
@@ -2463,20 +2464,20 @@ async def test_active_follow_up_turn_carries_the_notices_of_follow_ups_still_que
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("mode", "addressing", "requester_is_active"),
+    ("mode", "addressing", "active_requester_id"),
     [
-        pytest.param(MidTurnMode.QUEUE, None, False, id="unmentioned-queue"),
-        pytest.param(MidTurnMode.STEER, None, True, id="explicit-steer"),
-        pytest.param(MidTurnMode.AUTO, None, False, id="judged-correction"),
-        pytest.param(MidTurnMode.AUTO, True, False, id="admitted-team-request"),
-        pytest.param(MidTurnMode.AUTO, None, True, id="active-requesters-auto"),
+        pytest.param(MidTurnMode.QUEUE, None, "@bob:localhost", id="unmentioned-queue"),
+        pytest.param(MidTurnMode.STEER, None, "@alice:localhost", id="explicit-steer"),
+        pytest.param(MidTurnMode.AUTO, None, "@bob:localhost", id="judged-correction"),
+        pytest.param(MidTurnMode.AUTO, True, "@bob:localhost", id="admitted-team-request"),
+        pytest.param(MidTurnMode.AUTO, None, "@alice:localhost", id="active-requesters-auto"),
+        pytest.param(MidTurnMode.AUTO, None, None, id="approval-hold-auto"),
     ],
 )
 async def test_held_follow_ups_keep_their_indicators_and_fifo_order_across_requesters(
     mode: MidTurnMode,
     addressing: bool | None,
-    *,
-    requester_is_active: bool,
+    active_requester_id: str | None,
 ) -> None:
     """A handoff releases interruption notices, not the live indicators for the still-queued follow-ups."""
     room = nio.MatrixRoom("!room:localhost", "@mindroom:localhost")
@@ -2485,8 +2486,8 @@ async def test_held_follow_ups_keep_their_indicators_and_fifo_order_across_reque
     alice, bob = "@alice:localhost", "@bob:localhost"
     lifecycle = ResponseLifecycleCoordinator()
     conversation = lifecycle._conversation_for(target)
-    conversation.bind_active_requester(alice if requester_is_active else bob)
-    conversation.begin_response_turn()
+    conversation.bind_active_requester(active_requester_id)
+    lifecycle._hold_for_approval(PausedReply("principal", "approval", room.room_id, key.thread_id))
     during_bob: list[tuple[dict[str, str], ...]] = []
 
     async def dispatch_batch(batch: PreparedTurn) -> None:
@@ -2531,8 +2532,11 @@ async def test_held_follow_ups_keep_their_indicators_and_fifo_order_across_reque
         pending.event = replace(pending.event, for_another_participant=mentions)
         await _admit_ready(gate, key, pending)
 
+    if active_requester_id is None:
+        # Alice resumes the approval after both people queued messages; her requester was unbound on admission.
+        conversation.bind_active_requester(alice)
     judge = None
-    if mode is MidTurnMode.AUTO and addressing is None and not requester_is_active:
+    if mode is MidTurnMode.AUTO and addressing is None and active_requester_id == bob:
         judge = MidTurnGate(
             active_text="Update the report for April",
             evaluate=AsyncMock(return_value=False),
@@ -2546,7 +2550,7 @@ async def test_held_follow_ups_keep_their_indicators_and_fifo_order_across_reque
         judge.report_stop()
     conversation.mid_turn_gate = None
     conversation.bind_active_requester(None)  # The active reply clears this before the coalescer releases notices.
-    conversation.finish_response_turn()
+    lifecycle._release_approval_hold("approval")
     await gate.drain_all()
 
     alice_queued = {"event_id": "$alice", "state": "queued"}
