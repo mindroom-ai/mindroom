@@ -1,4 +1,4 @@
-"""What committed approval writes tell this process: which replies are paused, and which calls were just decided.
+"""Publish committed approval writes to paused-reply, shown-card, and decided-card listeners and call waiters.
 
 Store topology: a runtime writes its journal through exactly one ``EventJournalStore``. The orchestrator opens it,
 holds the database exclusively, so a second runtime against the same database refuses to start, and every bot borrows
@@ -20,16 +20,16 @@ import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
 
     from mindroom.reply_lifecycle import ReplyState
 
-    from .approval_calls import CallKey
+    from .approval_calls import CallKey, DecisionStatus
     from .approval_continuations import ApprovalContinuation
     from .backend import Transaction
 
@@ -55,12 +55,31 @@ class EndedApproval:
 
 
 @dataclass(frozen=True, slots=True)
+class ShownCard:
+    """A request card whose call is undecided, just shown in Matrix for the first time."""
+
+    delivery_id: str
+    card_event_id: str
+    room_id: str
+    # The card's pending content as sent.
+    payload: Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
 class DecidedCard:
     """The live request card of a call just decided, whose terminal edit is queued."""
 
     delivery_id: str
     card_event_id: str | None
     room_id: str
+    status: DecisionStatus
+    reason: str | None
+    # The person whose decision it was; None when a deadline, a failure, or MindRoom decided it.
+    resolved_by: str | None
+    # Whether this decision created a timed grant, not merely fell under one.
+    created_grant: bool
+    # The card's pending content as sent.
+    payload: Mapping[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +111,11 @@ class _Decided:
     card: DecidedCard | None
 
 
+@dataclass(frozen=True, slots=True)
+class _Shown:
+    card: ShownCard
+
+
 def paused(transaction: Transaction, reply: PausedReply) -> None:
     """Record that ``reply`` is paused, by its first pause or an advance to its next one."""
     transaction.signal(_Paused(reply))
@@ -115,6 +139,11 @@ def freed(transaction: Transaction, principal_id: str, approval_id: str) -> None
 def decided(transaction: Transaction, call: CallKey, card: DecidedCard | None) -> None:
     """Record that ``call`` was decided, and the live request card whose terminal edit the decision queued."""
     transaction.signal(_Decided(call, card))
+
+
+def shown(transaction: Transaction, card: ShownCard) -> None:
+    """Record that an undecided call's request card was just shown for the first time."""
+    transaction.signal(_Shown(card))
 
 
 def load(transaction: Transaction) -> None:
@@ -181,13 +210,15 @@ class _PausedReplyListener(_Listener):
 
 
 @dataclass(eq=False, slots=True)
-class _EndedApprovalListener(_Listener):
-    ended: Callable[[EndedApproval], None] = field(kw_only=True)
+class _CallbackListener[T](_Listener):
+    callback: Callable[[T], None] = field(kw_only=True)
 
 
-@dataclass(eq=False, slots=True)
-class _DecidedCardListener(_Listener):
-    decided: Callable[[DecidedCard], None] = field(kw_only=True)
+def _deliveries[T](
+    listeners: list[_CallbackListener[T]],
+    value: T | None,
+) -> list[tuple[_Listener, Callable[[], None]]]:
+    return [] if value is None else [(listener, partial(listener.callback, value)) for listener in listeners]
 
 
 @dataclass(eq=False, slots=True)
@@ -197,12 +228,13 @@ class _Wakeup(_Listener):
 
 @dataclass
 class ApprovalSignals:
-    """One store's paused replies and decision wake-ups, derived only from what its writes committed."""
+    """One store's committed signals for paused replies, decision wake-ups, and shown- and decided-card listeners."""
 
     _paused: dict[str, dict[str, PausedReply]] = field(default_factory=dict, init=False, repr=False)
     _paused_listeners: dict[str, list[_PausedReplyListener]] = field(default_factory=dict, init=False, repr=False)
-    _ended_listeners: list[_EndedApprovalListener] = field(default_factory=list, init=False, repr=False)
-    _decided_listeners: list[_DecidedCardListener] = field(default_factory=list, init=False, repr=False)
+    _ended_listeners: list[_CallbackListener[EndedApproval]] = field(default_factory=list, init=False, repr=False)
+    _decided_listeners: list[_CallbackListener[DecidedCard]] = field(default_factory=list, init=False, repr=False)
+    _shown_listeners: list[_CallbackListener[ShownCard]] = field(default_factory=list, init=False, repr=False)
     # One wake-up per detached call someone waits on.
     _wakeups: dict[CallKey, _Wakeup] = field(default_factory=dict, init=False, repr=False)
     # Publication runs on the writer's loop; subscribers may sit on others.
@@ -226,13 +258,10 @@ class ApprovalSignals:
             listeners = self._paused_listeners.get(signal.principal_id, ()) if reply else ()
             return [(listener, partial(listener.freed, reply.room_id)) for listener in listeners if reply]
         if isinstance(signal, _Ended):
-            approval = signal.approval
-            ended = (
-                []
-                if approval is None
-                else [(listener, partial(listener.ended, approval)) for listener in self._ended_listeners]
-            )
-            return [*self._remove(signal.principal_id, signal.approval_id), *ended]
+            return [
+                *self._remove(signal.principal_id, signal.approval_id),
+                *_deliveries(self._ended_listeners, signal.approval),
+            ]
         if isinstance(signal, _Loaded):
             current = {reply.approval_id: reply for reply in signal.replies}
             known = [reply for replies in self._paused.values() for reply in replies.values()]
@@ -243,14 +272,13 @@ class ApprovalSignals:
                 for delivery in self._remove(reply.principal_id, reply.approval_id)
             ]
             return deliveries + [delivery for reply in signal.replies for delivery in self._add(reply)]
+        if isinstance(signal, _Shown):
+            return _deliveries(self._shown_listeners, signal.card)
         assert isinstance(signal, _Decided), f"unknown approval signal {signal!r}"
         wakeup = self._wakeups.get(signal.call)
         if wakeup is not None:
             wakeup.deliver(wakeup.event.set)
-        card = signal.card
-        if card is None:
-            return []
-        return [(listener, partial(listener.decided, card)) for listener in self._decided_listeners]
+        return _deliveries(self._decided_listeners, signal.card)
 
     def _add(self, reply: PausedReply) -> list[tuple[_Listener, Callable[[], None]]]:
         replies = self._paused.setdefault(reply.principal_id, {})
@@ -289,46 +317,35 @@ class ApprovalSignals:
         listener = _PausedReplyListener(asyncio.get_running_loop(), paused=paused, ended=ended, freed=freed)
         with self._lock:
             current = tuple(self._paused.get(principal_id, {}).values())
-            self._paused_listeners.setdefault(principal_id, []).append(listener)
+            listeners = self._paused_listeners.setdefault(principal_id, [])
+            listeners.append(listener)
         for reply in current:
             listener.deliver(partial(paused, reply))
-
-        def stop() -> None:
-            with self._lock:
-                listener.active = False
-                listeners = self._paused_listeners.get(principal_id, [])
-                if listener in listeners:
-                    listeners.remove(listener)
-
-        return stop
+        return partial(self._stop_listening, listeners, listener)
 
     def follow_ended_approvals(self, ended: Callable[[EndedApproval], None]) -> Callable[[], None]:
         """Report each paused reply's approval as it ends, of every principal; return how to stop listening."""
-        listener = _EndedApprovalListener(asyncio.get_running_loop(), ended=ended)
-        with self._lock:
-            self._ended_listeners.append(listener)
-
-        def stop() -> None:
-            with self._lock:
-                listener.active = False
-                if listener in self._ended_listeners:
-                    self._ended_listeners.remove(listener)
-
-        return stop
+        return self._follow(self._ended_listeners, ended)
 
     def follow_decided_cards(self, decided: Callable[[DecidedCard], None]) -> Callable[[], None]:
         """Report each request card whose call is decided, as the decision commits; return how to stop listening."""
-        listener = _DecidedCardListener(asyncio.get_running_loop(), decided=decided)
+        return self._follow(self._decided_listeners, decided)
+
+    def follow_shown_cards(self, shown: Callable[[ShownCard], None]) -> Callable[[], None]:
+        """Report each undecided call's request card as it is first shown; return how to stop listening."""
+        return self._follow(self._shown_listeners, shown)
+
+    def _follow[T](self, listeners: list[_CallbackListener[T]], callback: Callable[[T], None]) -> Callable[[], None]:
+        listener = _CallbackListener(asyncio.get_running_loop(), callback=callback)
         with self._lock:
-            self._decided_listeners.append(listener)
+            listeners.append(listener)
+        return partial(self._stop_listening, listeners, listener)
 
-        def stop() -> None:
-            with self._lock:
-                listener.active = False
-                if listener in self._decided_listeners:
-                    self._decided_listeners.remove(listener)
-
-        return stop
+    def _stop_listening[L: _Listener](self, listeners: list[L], listener: L) -> None:
+        with self._lock:
+            listener.active = False
+            if listener in listeners:
+                listeners.remove(listener)
 
     @contextmanager
     def decision_wakeup(self, call: CallKey) -> Iterator[asyncio.Event]:

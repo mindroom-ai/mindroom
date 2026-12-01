@@ -79,7 +79,7 @@ async def _approves(
     monkeypatch.setattr(inbound, "handle_matrix_approval_action", resolve)
     room = MagicMock()
     room.room_id = ROOM_ID
-    return await inbound.handle_tool_approval_action(
+    result = await inbound.handle_tool_approval_action(
         room=room,
         sender_id=sender_id,
         config=config,
@@ -91,6 +91,7 @@ async def _approves(
         reason=None,
         membership_index=AgentReplyMembershipIndex(),
     )
+    return result.consumed
 
 
 def _delegates(requester_id: str, config: Config) -> Config | str:

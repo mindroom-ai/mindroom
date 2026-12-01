@@ -335,13 +335,20 @@ def prepare_media_upload(
     )
 
 
+def durable_session_closed(client: nio.AsyncClient) -> bool:
+    """Return whether nio has fenced requests while closing or after closing a durable sync session.
+
+    A poisoned session that is not closing still counts as a failure.
+    """
+    session = getattr(client, "_durable_session", None)
+    return session is not None and (
+        getattr(session, "closing", False) is True or getattr(session, "closed", False) is True
+    )
+
+
 def transport_closed_for_shutdown(client: nio.AsyncClient) -> bool:
     """Distinguish a deliberate shutdown fence from a poisoned or unauthenticated client."""
-    session = getattr(client, "_durable_session", None)
-    return (
-        getattr(session, "_closed", False) is True
-        or getattr(client, "process_shutdown_transport_fenced", False) is True
-    )
+    return durable_session_closed(client) or getattr(client, "process_shutdown_transport_fenced", False) is True
 
 
 def upload_http_status(response: nio.UploadError) -> int | None:

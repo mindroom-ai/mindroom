@@ -651,6 +651,7 @@ visibility = [
     "mindroom.matrix.durable_membership",
     "mindroom.final_delivery",
     "mindroom._headless_workflow",
+    "mindroom.approval.hook_events",
 ]
 
 [[modules]]
@@ -1547,12 +1548,13 @@ visibility = [
     "mindroom.scheduling.runtime",
     "mindroom.custom_tools.matrix_room",
     "mindroom.scheduling.scheduled_tool_calls",
+    "mindroom.approval.plugin_decisions",
 ]
 
 [[modules]]
 path = "mindroom.approval.events"
 depends_on = ["mindroom.matrix.large_messages"]
-visibility = ["mindroom.approval.manager"]
+visibility = ["mindroom.approval.hook_events", "mindroom.approval.manager"]
 
 [[modules]]
 path = "mindroom.approval.transport"
@@ -1783,6 +1785,35 @@ visibility = [
 ]
 
 [[modules]]
+path = "mindroom.approval.hook_events"
+depends_on = [
+    "mindroom.approval.events",
+    "mindroom.event_journal",
+    "mindroom.hooks",
+    "mindroom.logging_config",
+]
+visibility = [
+    "mindroom.orchestrator",
+]
+
+[[modules]]
+path = "mindroom.approval.plugin_decisions"
+depends_on = [
+    "mindroom.approval.inbound",
+    "mindroom.approval.manager",
+    "mindroom.logging_config",
+    "mindroom.matrix.joined_members",
+    "mindroom.requester_identity",
+    "mindroom.tool_approval_grants",
+    "mindroom.tool_system.context_scope",
+    "mindroom.tool_system.runtime_context",
+]
+visibility = [
+    "mindroom.orchestrator",
+    "mindroom.plugin_api",
+]
+
+[[modules]]
 path = "mindroom.approval.inbound"
 depends_on = [
     "mindroom.matrix.event_info",
@@ -1797,6 +1828,7 @@ visibility = [
     "mindroom.commands.auto_approve_commands",
     "mindroom.reaction_dispatch",
     "mindroom.turns.ingress",
+    "mindroom.approval.plugin_decisions",
 ]
 
 [[modules]]
@@ -5509,6 +5541,8 @@ depends_on = [
     "mindroom.steward_duties",
     "mindroom.workers.runtime",
     "mindroom.config.runtime",
+    "mindroom.approval.hook_events",
+    "mindroom.approval.plugin_decisions",
 ]
 
 [[modules]]
@@ -8594,6 +8628,7 @@ depends_on = [
 path = "mindroom.tool_system.context_scope"
 depends_on = []
 visibility = [
+    "mindroom.approval.plugin_decisions",
     "mindroom.providers.registry",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.invocation",
@@ -8750,6 +8785,7 @@ depends_on = [
     "mindroom.public_fetch",
     "mindroom.redaction",
     "mindroom.requester_identity",
+    "mindroom.approval.plugin_decisions",
 ]
 visibility = []
 
@@ -11209,6 +11245,8 @@ expose = [
     "BUILTIN_EVENT_NAMES",
     "EVENT_AGENT_STARTED",
     "EVENT_AGENT_STOPPED",
+    "EVENT_APPROVAL_DECIDED",
+    "EVENT_APPROVAL_REQUESTED",
     "EVENT_BOT_READY",
     "EVENT_COMPACTION_AFTER",
     "EVENT_COMPACTION_BEFORE",
@@ -11238,6 +11276,11 @@ expose = [
     "ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND",
     "AfterResponseContext",
     "AgentLifecycleContext",
+    "ApprovalDecidedContext",
+    "ApprovalDecisionInfo",
+    "ApprovalOutcome",
+    "ApprovalRequestedContext",
+    "ApprovalRequestInfo",
     "BeforeResponseContext",
     "CancelledResponseContext",
     "CancelledResponseInfo",

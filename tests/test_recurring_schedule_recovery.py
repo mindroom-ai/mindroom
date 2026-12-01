@@ -83,7 +83,7 @@ def workflow(hour: str = "7") -> ScheduledWorkflow:
 
 def close_owner_session(client: AsyncMock) -> None:
     """Do to a fake client what a stopping bot's closed ingestion session does to a real one."""
-    client._durable_session = SimpleNamespace(_closed=True)
+    client._durable_session = SimpleNamespace(closed=True)
 
 
 def client_for(task: ScheduledWorkflow) -> AsyncMock:

@@ -71,7 +71,7 @@ from mindroom.providers.github_copilot.token import configured_copilot_token
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.ollama.adapter import build_provider as build_ollama_provider
 from mindroom.services.config import InstallResult, ServiceManager, ServiceStatus
-from mindroom.startup_errors import PermanentStartupError
+from mindroom.startup_errors import MatrixSessionPoisonedError, PermanentStartupError
 from mindroom.thread_export import ThreadExportStats
 from mindroom.thread_export.models import ThreadExportRoom, failure_for_room, failure_for_target
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
@@ -3904,22 +3904,29 @@ class TestRunErrorHandling:
         assert isinstance(other.exception, OSError)
         assert "Could not connect to the Matrix homeserver" not in other.output
 
-    def test_run_permanent_startup_error_prints_message_without_traceback(self, tmp_path: Path) -> None:
-        """Permanent startup failures should not dump an implementation traceback."""
+    @pytest.mark.parametrize(
+        "error",
+        [
+            PermanentStartupError("GOOGLE_APPLICATION_CREDENTIALS is invalid"),
+            MatrixSessionPoisonedError("MindRoom stopped because code's Matrix durable sync session was poisoned"),
+        ],
+        ids=["permanent-startup", "poisoned-session"],
+    )
+    def test_run_reports_failure_without_traceback(
+        self,
+        tmp_path: Path,
+        error: PermanentStartupError | MatrixSessionPoisonedError,
+    ) -> None:
+        """Friendly runtime failures exit nonzero with an explanation rather than an implementation traceback."""
         cfg = tmp_path / "config.yaml"
-        cfg.write_text(
-            "models:\n  default:\n    provider: vertexai_claude\n    id: claude-sonnet-5\n"
-            "agents:\n  assistant:\n    display_name: Assistant\n    model: default\n"
-            "router:\n  model: default\n",
-            encoding="utf-8",
-        )
-        mock_main = AsyncMock(side_effect=PermanentStartupError("GOOGLE_APPLICATION_CREDENTIALS is invalid"))
+        _write_minimal_runtime_config(cfg)
 
-        with patch("mindroom.orchestrator.main", mock_main):
+        with patch("mindroom.orchestrator.main", AsyncMock(side_effect=error)):
             result = _invoke_with_runtime(["run"], cfg)
 
         assert result.exit_code == 1
-        assert "GOOGLE_APPLICATION_CREDENTIALS is invalid" in result.output
+        assert isinstance(result.exception, SystemExit)
+        assert f"Error: {error}" in normalize_console_output(result.output)
         assert "Traceback" not in result.output
 
     def test_run_refuses_dashboard_auth_settings_it_cannot_serve(self, tmp_path: Path) -> None:

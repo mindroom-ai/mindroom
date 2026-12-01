@@ -13,7 +13,8 @@ import hashlib
 import inspect
 import json
 import pkgutil
-from typing import TYPE_CHECKING
+from datetime import datetime
+from typing import TYPE_CHECKING, get_type_hints
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
@@ -39,6 +40,8 @@ _EXPORTS = [
     "ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND",
     "EVENT_AGENT_STARTED",
     "EVENT_AGENT_STOPPED",
+    "EVENT_APPROVAL_DECIDED",
+    "EVENT_APPROVAL_REQUESTED",
     "EVENT_BOT_READY",
     "EVENT_COMPACTION_AFTER",
     "EVENT_COMPACTION_BEFORE",
@@ -73,6 +76,11 @@ _EXPORTS = [
     "AfterResponseContext",
     "AgentLifecycleContext",
     "ApprovalAlias",
+    "ApprovalDecidedContext",
+    "ApprovalDecisionInfo",
+    "ApprovalOutcome",
+    "ApprovalRequestInfo",
+    "ApprovalRequestedContext",
     "Ask",
     "AtlassianConnectionConfig",
     "Audio",
@@ -140,6 +148,9 @@ _EXPORTS = [
     "SystemEnrichContext",
     "TokenCounts",
     "ToolAfterCallContext",
+    "ToolApprovalDecisionRefusedError",
+    "ToolApprovalDecisionResult",
+    "ToolApprovalDecisionStatus",
     "ToolBeforeCallContext",
     "ToolCategory",
     "ToolEnvironmentContext",
@@ -180,6 +191,7 @@ _EXPORTS = [
     "current_call",
     "current_execution_identity",
     "current_plugin_context",
+    "decide_tool_approval",
     "dump_worker_target",
     "emit_custom_event",
     "ensure_worker_service",
@@ -232,6 +244,15 @@ _SIGNATURES = {
         f"({_HOOK}, entity_name, entity_type, rooms, matrix_user_id, joined_room_ids, stop_reason, *, {_HOOK_HELPERS})"
     ),
     "ApprovalAlias": "(judged_as, judge, allow_non_resumable_passthrough)",
+    "ApprovalDecidedContext": f"({_HOOK}, *, {_HOOK_HELPERS}, decision, agent_name, room_id, thread_id)",
+    "ApprovalDecisionInfo": (
+        "(*, approval_id, card_event_id, tool_name, outcome, reason, decided_by, created_timed_grant)"
+    ),
+    "ApprovalRequestInfo": (
+        "(*, approval_id, card_event_id, tool_name, requester_id, arguments_preview, arguments_truncated, approvable, "
+        "auto_approve_minutes, expires_at, scheduled_for)"
+    ),
+    "ApprovalRequestedContext": f"({_HOOK}, *, {_HOOK_HELPERS}, approval, agent_name, room_id, thread_id)",
     "Ask": "(text, new_thread, then, summary)",
     "AutomationContext": (
         "(agent_name, config, runtime_paths, entry, options, settings, requester_id, execution_identity, workspace, "
@@ -358,6 +379,7 @@ _SIGNATURES = {
         f"({_TOOL_HOOK}, tool_name, arguments, agent_name, room_id, thread_id, requester_id, session_id, result, "
         "error, blocked, duration_ms, message_received_depth, shown)"
     ),
+    "ToolApprovalDecisionResult": "(status)",
     "ToolBeforeCallContext": (
         f"({_TOOL_HOOK}, tool_name, arguments, agent_name, room_id, thread_id, requester_id, session_id, "
         "message_received_depth, shown, declined, decline_reason)"
@@ -409,6 +431,7 @@ _SIGNATURES = {
     "current_call": "()",
     "current_execution_identity": "()",
     "current_plugin_context": "(plugin_name)",
+    "decide_tool_approval": "(approval_id, *, acting_user_id, approve, auto_approve_minutes, reason)",
     "dump_worker_target": "(target)",
     "emit_custom_event": "(plugin_name, event_name, payload)",
     "ensure_worker_service": "(context, service, target)",
@@ -465,12 +488,14 @@ _ANNOTATION_TYPES = [
     "OAuthConnectionRequired",
     "OAuthProviderError",
     "RuntimePaths",
+    "ToolApprovalDecisionRefusedError",
     "ToolTraceEntry",
     "WorkerServiceError",
 ]
 
 # Plugins use the enums through their members, so each member name is pinned in definition order.
 _ENUM_MEMBERS = {
+    "ApprovalOutcome": ["APPROVED", "DENIED", "EXPIRED", "CANCELLED"],
     "SenderKind": ["USER", "MANAGED_ENTITY"],
     "SetupType": ["NONE", "API_KEY", "OAUTH", "SPECIAL"],
     "ToolCategory": [
@@ -667,6 +692,8 @@ _CONSTANTS = {
     "ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND": "active_thread_follow_up",
     "EVENT_AGENT_STARTED": "agent:started",
     "EVENT_AGENT_STOPPED": "agent:stopped",
+    "EVENT_APPROVAL_DECIDED": "approval:decided",
+    "EVENT_APPROVAL_REQUESTED": "approval:requested",
     "EVENT_BOT_READY": "bot:ready",
     "EVENT_COMPACTION_AFTER": "compaction:after",
     "EVENT_COMPACTION_BEFORE": "compaction:before",
@@ -782,7 +809,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 46), "f188a954823895a37218c5fcc0dc21923f038b1fa555aa7753929621fe36da20")
+_PINNED_VERSION = ((1, 47), "3a8612b4bb6c688d9b97d29ec73226d8c935fc5b65644aae07fdaf2a53c9ce55")
 
 
 def _is_enum(obj: object) -> bool:
@@ -951,6 +978,16 @@ def test_the_pins_record_the_plugin_api_version_they_describe() -> None:
         "The plugin API changed: bump PLUGIN_API_VERSION in mindroom/tool_system/plugin_imports.py, the minor for an "
         f"addition and the major for a breaking change, and set _PINNED_VERSION to (the new version, {digest!r})."
     )
+
+
+def test_approval_info_types_resolve_runtime_annotations() -> None:
+    """Plugin schema generators can resolve the public approval payload annotations."""
+    request_hints = get_type_hints(plugin_api.ApprovalRequestInfo)
+    decision_hints = get_type_hints(plugin_api.ApprovalDecisionInfo)
+
+    assert request_hints["expires_at"] is datetime
+    assert request_hints["scheduled_for"] == datetime | None
+    assert decision_hints["outcome"] is plugin_api.ApprovalOutcome
 
 
 async def _room_access_context(

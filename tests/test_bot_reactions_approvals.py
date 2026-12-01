@@ -2067,10 +2067,10 @@ class TestAgentBot(AgentBotTestBase):
         approval_started = asyncio.Event()
         release_approval = asyncio.Event()
 
-        async def delayed_approval(*_args: object, **_kwargs: object) -> bool:
+        async def delayed_approval(*_args: object, **_kwargs: object) -> ApprovalActionResult:
             approval_started.set()
             await release_approval.wait()
-            return False
+            return ApprovalActionResult(consumed=False)
 
         replace_interactive_selection_handlers(bot, handle=AsyncMock(return_value=False))
         with (
@@ -2112,7 +2112,7 @@ class TestAgentBot(AgentBotTestBase):
         event.key = "✅"
         event.reacts_to = "$approval-card"
 
-        approval_handler = AsyncMock(return_value=True)
+        approval_handler = AsyncMock(return_value=ApprovalActionResult(consumed=True))
         with (
             patch("mindroom.turn_policy.is_sender_allowed_for_agent_reply_in_room", return_value=False),
             patch("mindroom.reaction_dispatch.handle_tool_approval_action", approval_handler),
@@ -2319,7 +2319,7 @@ class TestAgentBot(AgentBotTestBase):
         event = _reaction_event("✅", "$approval-reaction")
         failure = RuntimeError("crash after approval reaction side effect")
 
-        async def fail_after_claim(**kwargs: object) -> bool:
+        async def fail_after_claim(**kwargs: object) -> ApprovalActionResult:
             before_consume = cast("Callable[[], Awaitable[None]]", kwargs["before_consume"])
             await before_consume()
             raise failure

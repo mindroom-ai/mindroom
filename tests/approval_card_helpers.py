@@ -50,7 +50,7 @@ async def resolve_card_event(
     """Decide the call the card an event shows, as a click does."""
     card = await approvals.approval_card(room_id=room_id, card_event_id=card_event_id)
     if not isinstance(card, ApprovalCardView):
-        return RecordedApprovalDecision(resolution=None, recorded=False)
+        return RecordedApprovalDecision(resolution=None)
     return await approvals.resolve_approval_call(
         card.call,
         requested_status=requested_status,
