@@ -286,7 +286,6 @@ async def test_agent_start_rejects_a_session_poisoned_by_login(tmp_path: Path, m
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(not hasattr(DurableSync, "closing"), reason="requires mindroom-nio's durable close status API")
 async def test_closing_durable_session_fences_delivery_and_watchdog(tmp_path: Path) -> None:
     """The closing session rejects operations even while the runner still holds its store lease."""
     bot = _agent_bot(tmp_path)
@@ -313,7 +312,6 @@ async def test_closing_durable_session_fences_delivery_and_watchdog(tmp_path: Pa
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(not hasattr(DurableSync, "poisoned"), reason="requires mindroom-nio's durable session status API")
 async def test_real_poisoned_sync_recovers_on_the_same_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A failed SQLite commit reports poison; a fresh runtime resumes from the same store after shutdown."""
     bot = _agent_bot(tmp_path)
