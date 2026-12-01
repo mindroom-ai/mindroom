@@ -275,6 +275,13 @@ def _updated(job: BackgroundJob, **changes: object) -> BackgroundJob:
     return replace(job, **changes, updated_at=datetime.now(UTC).isoformat())
 
 
+def _redacted_job(job: BackgroundJob) -> BackgroundJob:
+    """Hide the result and live updates of a job whose access is still pending."""
+    adapter = job.adapter.copy()
+    adapter.pop(PARENT_CHANNEL_KEY, None)
+    return replace(job, adapter=adapter, result=None, summary_truncated=False, progress=None)
+
+
 def _parse_saved_job(saved: SavedToolJob) -> BackgroundJob:
     """Validate one saved snapshot without claiming or changing its execution."""
     msg = f"Invalid tool job snapshot {saved.job_id!r}."
@@ -285,7 +292,11 @@ def _parse_saved_job(saved: SavedToolJob) -> BackgroundJob:
     except (KeyError, TypeError, ValueError) as error:
         raise ValueError(msg) from error
     sources = (job.source_event_id, job.source_kind)
-    if job.job_id != saved.job_id or not all(isinstance(value, str | None) for value in sources):
+    if (
+        job.job_id != saved.job_id
+        or not isinstance(job.adapter, dict)
+        or not all(isinstance(value, str | None) for value in sources)
+    ):
         raise ValueError(msg)
     return job
 
@@ -1289,7 +1300,9 @@ class ToolJobRuntime:
                     if not reattach or (cold := await self._find_exact_entry(job_id)) is None:
                         raise
                     entry, readable = self._reattach_entry(cold, job, owner, depth)
-            snapshot = (await self._unclaimed_wait(entry, readable=readable)).job
+            snapshot = await self._snapshot(entry)
+            if not readable:
+                snapshot = _redacted_job(snapshot)
             return snapshot, self._claim_waited_entry(entry, readable=readable, claim=None)
 
     async def _admit(self, entry: _Entry, operation: _Operation, span_stopped: Callable[[], bool] | None) -> None:
@@ -1557,8 +1570,7 @@ class ToolJobRuntime:
         job = await self._snapshot(entry)
         if readable:
             return _JobWait(job)
-        job.adapter.pop(PARENT_CHANNEL_KEY, None)
-        return _JobWait(replace(job, result=None, summary_truncated=False, progress=None), access_pending=True)
+        return _JobWait(_redacted_job(job), access_pending=True)
 
     async def _list_cold_jobs(
         self,

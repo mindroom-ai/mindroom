@@ -23,22 +23,27 @@ if TYPE_CHECKING:
 
 _SOURCE_TURN_TEXT = ("automation_origin", "hook_source", "correlation_id", "turn_id")
 _SOURCE_TURN_FIELDS = (*_SOURCE_TURN_TEXT, "message_received_depth")
+_SOURCE_TURN_DEFAULTS: dict[str, Any] = {**dict.fromkeys(_SOURCE_TURN_TEXT), "message_received_depth": 0}
 
 
 def _validate_source_turn(payload: object) -> dict[str, Any]:
     if not isinstance(payload, Mapping):
         msg = "Saved source turn must be an object"
         raise ValueError(msg)  # noqa: TRY004 - malformed saved fields share one error contract.
+    missing = [name for name in _SOURCE_TURN_FIELDS if name not in payload]
+    if missing:
+        msg = f"Saved source turn is missing {', '.join(missing)}"
+        raise ValueError(msg)
 
     fields: dict[str, Any] = {}
     for name in _SOURCE_TURN_TEXT:
-        value = payload.get(name)
+        value = payload[name]
         if not isinstance(value, str | None):
             msg = f"Saved source turn {name} must be a string or null"
             raise ValueError(msg)  # noqa: TRY004 - malformed saved fields share one error contract.
         fields[name] = value
 
-    depth = payload.get("message_received_depth", 0)
+    depth = payload["message_received_depth"]
     if isinstance(depth, bool) or not isinstance(depth, int) or depth < 0:
         msg = "Saved source turn message_received_depth must be a non-negative integer"
         raise ValueError(msg)
@@ -57,8 +62,11 @@ def restored_job_context(context: ToolRuntimeContext, job: BackgroundJob) -> Too
     if not isinstance(job.adapter, Mapping):
         msg = "Saved source turn adapter must be an object"
         raise ValueError(msg)  # noqa: TRY004 - malformed saved fields share one error contract.
-    payload = job.adapter[SOURCE_TURN_KEY] if SOURCE_TURN_KEY in job.adapter else legacy_source_turn(job)
-    fields = _validate_source_turn(payload)
+    fields = (
+        _validate_source_turn(job.adapter[SOURCE_TURN_KEY])
+        if SOURCE_TURN_KEY in job.adapter
+        else _validate_source_turn(_SOURCE_TURN_DEFAULTS | legacy_source_turn(job))
+    )
     return replace(context, membership_turn_id=job.source_event_id, source_kind=job.source_kind, **fields)
 
 

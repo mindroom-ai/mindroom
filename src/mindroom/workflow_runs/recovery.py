@@ -55,7 +55,7 @@ def _owning_run(engine: WorkflowEngine, run: WorkflowRun) -> WorkflowRun | None:
     return run
 
 
-async def recover_runs(  # noqa: C901
+async def recover_runs(  # noqa: C901, PLR0912
     engine: WorkflowEngine,
     job_standing: Callable[[str], str],
     admission: Callable[[str], asyncio.Lock],
@@ -95,6 +95,16 @@ async def recover_runs(  # noqa: C901
                         ),
                     )
                 continue
+            if nested and owner_run.job_id is not None:
+                owner_standing = job_standing(owner_run.job_id)
+                if owner_standing == "stopped" and owner_run.state in LIVE_RUN_STATES:
+                    # The root will stop its nested runs.
+                    continue
+                owner_allowed = owner_standing in ("ended", "absent") or (
+                    owner_standing == "held" and engine.attended(owner_run.owner)
+                )
+            else:
+                owner_allowed = True
             standing = "ended" if run.job_id is None else job_standing(run.job_id)
             if standing == "stopped":
                 # End in an engine task so waiting for its agents holds up no other run.
@@ -107,7 +117,7 @@ async def recover_runs(  # noqa: C901
             elif (settled := await engine.settle(run, replay=True)).state is WorkflowRunState.STARTING:
                 # What was asked about is the owner the run had: a run that another one took since is left to it.
                 mine = standing in ("ended", "absent") and settled.owner == run.owner and not engine.attended(run.owner)
-                may_launch = reply_owner is None or engine.attended(reply_owner)
+                may_launch = owner_allowed and (reply_owner is None or engine.attended(reply_owner))
                 launched = mine and may_launch and await engine.launch(run.run_id, owner=run.owner, epoch=settled.epoch)
                 if launched and launched.attempt > settled.attempt:
                     resumed.append(run.run_id)

@@ -15,6 +15,7 @@ from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.orchestration.tool_job_runtime import _continues
 from mindroom.tool_jobs.conversation import current_source_turn, restored_job_context
 from mindroom.tool_jobs.runtime import SOURCE_TURN_KEY, BackgroundJob, BackgroundOutcome, JobSpec
+from mindroom.tool_jobs.runtime import saved_jobs as readable_saved_jobs
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.tool_job_helpers import (
@@ -40,6 +41,7 @@ _SOURCE = {
     "message_received_depth": 3,
 }
 _DEFAULT_SOURCE = dict.fromkeys(_SOURCE) | {"message_received_depth": 0}
+_PARTIAL_SOURCE = {name: value for name, value in _SOURCE.items() if name != "automation_origin"}
 
 
 def test_current_source_turn(tmp_path: Path) -> None:
@@ -55,11 +57,11 @@ def test_current_source_turn(tmp_path: Path) -> None:
     [
         None,
         [],
-        {"automation_origin": True},
-        {"hook_source": 1},
-        {"correlation_id": []},
-        {"turn_id": {}},
-        *({"message_received_depth": value} for value in (True, -1, "2", 2.0, None)),
+        _SOURCE | {"automation_origin": True},
+        _SOURCE | {"hook_source": 1},
+        _SOURCE | {"correlation_id": []},
+        _SOURCE | {"turn_id": {}},
+        *(_SOURCE | {"message_received_depth": value} for value in (True, -1, "2", 2.0, None)),
     ],
 )
 def test_invalid_source_turn_payload(tmp_path: Path, payload: object) -> None:
@@ -71,10 +73,32 @@ def test_invalid_source_turn_payload(tmp_path: Path, payload: object) -> None:
 
 
 @pytest.mark.parametrize(
+    ("payload", "missing"),
+    [({}, ", ".join(_SOURCE)), (_PARTIAL_SOURCE, "automation_origin")],
+    ids=["empty", "partial"],
+)
+def test_incomplete_source_turn_rejects_follow_up(tmp_path: Path, payload: dict[str, object], missing: str) -> None:
+    """A visible follow-up never loses its origin because a saved current-format turn is incomplete."""
+    context = _delegate_runtime_context(delegating_config(), _runtime_paths(tmp_path))
+    job = BackgroundJob(
+        "stopped",
+        job_owner(),
+        "code",
+        0,
+        "delegation",
+        source_event_id="job-follow-up:visible",
+        source_kind="message",
+        adapter={SOURCE_TURN_KEY: payload},
+    )
+    with pytest.raises(ValueError, match=f"^Saved source turn is missing {missing}$"):
+        restored_job_context(context, job)
+
+
+@pytest.mark.parametrize(
     ("source_id", "kind", "adapter", "provenance"),
     [
         ("$event", "message", {SOURCE_TURN_KEY: MappingProxyType({**_SOURCE, "extra": []})}, _SOURCE),
-        ("job-follow-up:explicit", "message", {SOURCE_TURN_KEY: {}}, {}),
+        ("job-follow-up:explicit", "message", {SOURCE_TURN_KEY: _DEFAULT_SOURCE}, {}),
         ("job-follow-up:visible", "message", {}, {"automation_origin": "job_follow_up"}),
         ("job-follow-up:silent", SILENT_SCHEDULE_SOURCE_KIND, {}, {"automation_origin": SILENT_SCHEDULE_SOURCE_KIND}),
         ("$event", "message", {"child": {"workflow_run_id": "old"}}, {"correlation_id": "workflow:old"}),
@@ -212,7 +236,9 @@ async def test_malformed_turn_ends_job_instead_of_retrying(tmp_path: Path) -> No
         "code",
         0,
         "delegation",
-        adapter={"child": asdict(child), SOURCE_TURN_KEY: None},
+        source_event_id="job-follow-up:visible",
+        source_kind="message",
+        adapter={"child": asdict(child), SOURCE_TURN_KEY: {}},
     )
     await write_saved_job(tmp_path, job.job_id, json.dumps(asdict(job)))
     runtime = await tool_job_runtime(tmp_path, continues=_continues)
@@ -223,24 +249,39 @@ async def test_malformed_turn_ends_job_instead_of_retrying(tmp_path: Path) -> No
         assert (await saved_jobs(tmp_path))[job.job_id].status == "interrupted"
         assert not runtime.awaiting_continuation()
         assert any(log.get("reason") == "its saved source turn is unreadable" for log in logs)
+        owner = job.owner
+        [listed] = await runtime.list_jobs(owner=owner, depth=0)
+        assert (listed.job_id, listed.status) == (job.job_id, "interrupted")
+        waited = await runtime.wait(job.job_id, owner=owner, depth=0)
+        assert waited.job == listed
+        assert waited.claim is not None
+        assert runtime.awaited_job_ids() == {job.job_id}
+        await runtime.acknowledge_wait(job.job_id, waited.claim)
+        assert not runtime.awaited_job_ids()
     finally:
         await runtime.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_non_mapping_adapter_ends_job_instead_of_retrying(tmp_path: Path) -> None:
-    """A corrupt adapter settles durably even though there is no mapping to patch."""
-    config, paths = delegating_config(), _runtime_paths(tmp_path)
-    config.agents["leader"].tools = ["workflow"]
-    context = _delegate_runtime_context(config, paths)
-    job = BackgroundJob("stopped", context.execution_identity, "workflow_write", 0, "workflow")
-    await write_saved_job(tmp_path, job.job_id, json.dumps({**asdict(job), "adapter": None}))
+async def test_recovery_rejects_non_dict_saved_adapter(tmp_path: Path) -> None:
+    """Recovery rejects an invalid snapshot without rewriting it, while a read-only scan skips it."""
+    job = BackgroundJob("stopped", job_owner(), "workflow_write", 0, "workflow")
+    raw = json.dumps({**asdict(job), "adapter": None})
+    await write_saved_job(tmp_path, job.job_id, raw)
 
     runtime = await tool_job_runtime(tmp_path, continues=_continues)
     try:
-        await runtime.recover()
-        await continue_stopped_jobs(runtime, config, paths, context)
-        assert not runtime.awaiting_continuation()
-        assert (await saved_jobs(tmp_path))[job.job_id].status == "denied"
+        with pytest.raises(ValueError, match="Invalid tool job snapshot"):
+            await runtime.recover()
+        assert await readable_saved_jobs(runtime.journal) == []
+        assert [row.job_json for row in await runtime.journal.tool_jobs("reader").load_all()] == [raw]
     finally:
         await runtime.shutdown()
+
+
+def test_restore_source_turn_rejects_non_mapping_adapter(tmp_path: Path) -> None:
+    """Restoration also rejects an invalid in-memory adapter, independently of saved snapshot validation."""
+    context = _delegate_runtime_context(delegating_config(), _runtime_paths(tmp_path))
+    job = BackgroundJob("stopped", job_owner(), "workflow_write", 0, "workflow", adapter=None)
+    with pytest.raises(ValueError, match="Saved source turn adapter must be an object"):
+        restored_job_context(context, job)

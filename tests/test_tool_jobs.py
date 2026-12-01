@@ -2684,9 +2684,9 @@ async def test_failed_adapter_save_does_not_publish_its_patch(tmp_path: Path, mo
         assert runtime._entries["saved"].job.adapter is adapter
         assert adapter == {"step": "admitted"}
 
-        await runtime.save_adapter("saved", step="started")
+        await runtime.save_adapter("saved", other="kept")
         assert runtime._entries["saved"].job.adapter is adapter
-        assert adapter == (await saved_jobs(tmp_path))["saved"].adapter == {"step": "started"}
+        assert adapter == (await saved_jobs(tmp_path))["saved"].adapter == {"step": "admitted", "other": "kept"}
     finally:
         await runtime.shutdown()
 

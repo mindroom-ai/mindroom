@@ -93,10 +93,15 @@ _ACCESS_WAIT_SECONDS = 600.0
 _REFUSED_NOT_AUTHORIZED = "Tool execution is no longer authorized for this caller."
 _REFUSED_RUNTIME_UNAVAILABLE = "This tool is currently unavailable in the current runtime."
 _REFUSED_PLUGIN_NOT_LOADED = "The plugin that supplied this tool for this turn did not load in the current runtime."
-_UNREADABLE_SOURCE_TURN_REASON = "its saved source turn is unreadable"
 _UNREADABLE_SOURCE_TURN_RESULT = (
     "This job's saved source turn is unreadable, so it was stopped instead of continuing after a restart."
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _ContinuationStop:
+    reason: str
+    outcome: BackgroundOutcome | None = None
 
 
 def _caller_refusal_reason(
@@ -612,18 +617,16 @@ class ToolJobRuntimeCoordinator:
         bot = self._ready_bot(job)
         if bot is None:
             return
-        context = bot if isinstance(bot, str) else self._conversation_context(bot, job)
+        context = bot if isinstance(bot, _ContinuationStop) else self._conversation_context(bot, job)
         if context is None:
             return
-        if isinstance(context, str):
-            logger.info("Subagent job ends instead of continuing after a restart", job_id=job.job_id, reason=context)
-            # An interrupted workflow job would let recovery start another attempt under its owner.
-            outcome = (
-                BackgroundOutcome("denied", _UNREADABLE_SOURCE_TURN_RESULT)
-                if job.kind == "workflow" and context == _UNREADABLE_SOURCE_TURN_REASON
-                else None
+        if isinstance(context, _ContinuationStop):
+            logger.info(
+                "Subagent job ends instead of continuing after a restart",
+                job_id=job.job_id,
+                reason=context.reason,
             )
-            await runtime.continue_stopped(job.job_id, outcome)
+            await runtime.continue_stopped(job.job_id, context.outcome)
             return
         # The task starts in this context, so its child runs in its conversation as a reply's job does.
         with tool_runtime_context(context):
@@ -642,7 +645,7 @@ class ToolJobRuntimeCoordinator:
                 spec = None
             await runtime.continue_stopped(job.job_id, spec)
 
-    def _ready_bot(self, job: BackgroundJob) -> AgentBot | str | None:
+    def _ready_bot(self, job: BackgroundJob) -> AgentBot | _ContinuationStop | None:
         """Return the bot a stopped job continues under, why the job ends instead, or None while the job waits.
 
         A bot is ready once it has completed its first sync: by then its client holds the rooms it is in, and
@@ -653,21 +656,21 @@ class ToolJobRuntimeCoordinator:
         """
         recipient = job.owner.recipient
         if self.entity_unavailable(recipient):
-            return f"the bot of {recipient!r} could not start"
+            return _ContinuationStop(f"the bot of {recipient!r} could not start")
         bot = self.bot_provider(recipient)
         if bot is None or not bot.running or not bot.first_sync_complete or bot.client is None:
             return None
         if job.owner.room_id not in bot.client.rooms:
-            return f"the bot of {recipient!r} is no longer in the job's room"
+            return _ContinuationStop(f"the bot of {recipient!r} is no longer in the job's room")
         grant = self._grant(job)
         if grant == "allowed":
             return bot
         now = asyncio.get_running_loop().time()
         if grant == "pending" and now - self._unresolved_since.setdefault(job.job_id, now) >= _ACCESS_WAIT_SECONDS:
-            return "its requester's access stayed unresolved after the bot's first sync"
+            return _ContinuationStop("its requester's access stayed unresolved after the bot's first sync")
         return None
 
-    def _conversation_context(self, bot: AgentBot, job: BackgroundJob) -> ToolRuntimeContext | str | None:
+    def _conversation_context(self, bot: AgentBot, job: BackgroundJob) -> ToolRuntimeContext | _ContinuationStop | None:
         """Rebuild a job's turn, give a reason it cannot continue, or return None while its bot lacks a context."""
         owner = job.owner
         if owner.room_id is None or owner.session_id is None:
@@ -690,7 +693,9 @@ class ToolJobRuntimeCoordinator:
             return restored_job_context(context, job)
         except ValueError:
             logger.warning("Could not restore saved source turn", job_id=job.job_id, exc_info=True)
-            return _UNREADABLE_SOURCE_TURN_REASON
+            # An interrupted workflow job would let recovery start another attempt under its owner.
+            outcome = BackgroundOutcome("denied", _UNREADABLE_SOURCE_TURN_RESULT) if job.kind == "workflow" else None
+            return _ContinuationStop("its saved source turn is unreadable", outcome)
 
     def _known_follow_up_ids(
         self,
