@@ -213,7 +213,7 @@ async def test_batch_form_with_observation_snapshot_and_partial_failure_recovery
         assert still_there.payload["result"] is True
 
         # Mid-batch failure: step 0 removes #vanish, step 1 tries to click it again -> stops & attaches fresh snapshot!
-        refreshed = await provider.execute("snapshot", {"targetId": target_id, "diff": False})
+        refreshed = await provider.execute("snapshot", {"targetId": target_id})
         vanish_ref = _ref_for_name(str(refreshed.payload["snapshot"]), "Vanish Soon")
         partial = await provider.execute(
             "act",
@@ -1702,28 +1702,24 @@ async def test_cdp_click_shadow_root_hit_test_modal_obstruction_and_user_gesture
                 await orig_send("Runtime.releaseObject", {"objectId": obj_id})
             tab.ref_targets[ref_key] = pc.ResolvedRef(ref=ref_key, selector=selector, backend_dom_node_id=bid)
 
-        # Unobstructed hidden checkbox and unpositioned plain left-click succeed via userGesture=True fallback.
+        # Unobstructed hidden checkbox succeeds via userGesture=True fallback; unpositioned plain left-click is refused.
         await provider.execute(
             "act",
             {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": "e90"}},
         )
-        await provider.execute(
-            "act",
-            {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": "e91"}},
-        )
-        assert len(user_gesture_calls) == 2
+        assert len(user_gesture_calls) == 1
         assert await tab.page.evaluate("() => document.getElementById('hidden-cb').checked") is True
 
-        # Non-plain click on unpositioned button & plain click inside display:none ancestor are refused.
-        with pytest.raises(PlaywrightBrowserError, match="not visible"):
-            await provider.execute(
-                "act",
-                {
-                    "targetId": target_id,
-                    "observation": "none",
-                    "request": {"kind": "click", "ref": "e91", "button": "right"},
-                },
-            )
+        # Unpositioned zero-size button (plain or non-plain) & display:none-ancestor button are refused.
+        for bad_req in (
+            {"kind": "click", "ref": "e91"},
+            {"kind": "click", "ref": "e91", "button": "right"},
+        ):
+            with pytest.raises(PlaywrightBrowserError, match="not visible"):
+                await provider.execute(
+                    "act",
+                    {"targetId": target_id, "observation": "none", "request": bad_req},
+                )
         with pytest.raises(PlaywrightBrowserError, match="not visible"):
             await provider.execute(
                 "act",
@@ -1753,7 +1749,7 @@ async def test_cdp_click_shadow_root_hit_test_modal_obstruction_and_user_gesture
                     {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": blocked_ref}},
                 )
         clicks = await tab.page.evaluate("() => window.__clicks")
-        assert clicks == {"main": 1, "open": 1, "closed": 1, "zero": 1, "zeroActive": True, "insideHidden": 0}
+        assert clicks == {"main": 1, "open": 1, "closed": 1, "zero": 0, "zeroActive": False, "insideHidden": 0}
         assert await tab.page.evaluate("() => document.getElementById('hidden-cb').checked") is False
 
 
@@ -1883,11 +1879,21 @@ async def test_default_auto_observation_on_open_navigate_act_opt_out_and_evaluat
         assert opened.payload["revision"] == 1
         add_ref = _ref_for_name(str(opened.payload["snapshot"]), "Add")
 
-        # Interactive act auto-returns incremental diff snapshot by default.
+        # Interactive act auto-returns incremental diff snapshot by default with full-list hint.
         clicked = await provider.execute("act", {"targetId": tid, "request": {"kind": "click", "ref": add_ref}})
         assert clicked.payload["diff"] is True
         assert "+ [" in str(clicked.payload["snapshot"])
         assert "Added" in str(clicked.payload["snapshot"])
+        assert "Pass diff=false for full element list." in str(clicked.payload["snapshot"])
+
+        # Explicit snapshot defaults to full element list (diff=False); diff=True opts into compact delta.
+        explicit_full = await provider.execute("snapshot", {"targetId": tid})
+        assert explicit_full.payload["diff"] is False
+        assert "Keep 1" in str(explicit_full.payload["snapshot"])
+        explicit_diff = await provider.execute("snapshot", {"targetId": tid, "diff": True})
+        assert explicit_diff.payload["diff"] is True
+        assert "no changes" in str(explicit_diff.payload["snapshot"])
+        assert "Pass diff=false for full element list." in str(explicit_diff.payload["snapshot"])
 
         # observation="none" omits snapshot on interactive act.
         clicked_no_obs = await provider.execute(
@@ -1928,3 +1934,118 @@ async def test_default_auto_observation_on_open_navigate_act_opt_out_and_evaluat
         assert "snapshot" not in closed.payload
         assert tab.cdp_session._session is None
         assert tab.cdp_session._closed is True
+
+
+@pytest.mark.asyncio
+async def test_cdp_click_same_site_cross_origin_iframe_coordinates_and_parent_modal_obstruction(
+    tmp_path: Path,
+) -> None:
+    """Real Chromium: same-site cross-origin iframe (127.0.0.1:A -> 127.0.0.1:B) clicks inner button accurately and refuses parent modal overlays."""
+    inner_html = """<!doctype html><html><head><title>Inner Frame</title><style>
+      body { margin: 0; padding: 0; }
+      #inner-btn { position: absolute; left: 10px; top: 10px; width: 120px; height: 40px; }
+      #inner-cb { position: absolute; left: 10px; top: 70px; width: 1px; height: 1px; clip-path: inset(50%); }
+      #inner-cb-label { position: absolute; left: 10px; top: 70px; display: inline-block; padding: 8px; }
+    </style></head><body>
+      <button id="inner-btn" type="button"><span>Inner Action</span></button>
+      <label id="inner-cb-label" for="inner-cb">Inner Toggle</label>
+      <input id="inner-cb" type="checkbox" />
+      <script>
+        window.__innerClicks = 0;
+        document.getElementById("inner-btn").addEventListener("click", (e) => {
+          if (e.isTrusted) window.__innerClicks += 1;
+          window.parent.postMessage({ type: "inner-clicked", count: window.__innerClicks }, "*");
+        });
+      </script>
+    </body></html>"""
+
+    async with _loopback_app({"/": inner_html}) as inner_url:
+        parent_html = f"""<!doctype html><html><head><title>Parent Frame</title><style>
+          body {{ margin: 0; padding: 0; height: 1800px; }}
+          #decoy-btn {{ position: absolute; left: 0; top: 0; width: 160px; height: 90px; }}
+          #child-frame {{
+            position: absolute;
+            left: 300px;
+            top: 300px;
+            width: 260px;
+            height: 180px;
+            border: 8px solid #333;
+            padding: 12px;
+          }}
+          #parent-modal {{
+            position: fixed;
+            inset: 0;
+            z-index: 9999;
+            background: rgba(0, 0, 0, 0.4);
+            display: none;
+          }}
+        </style></head><body>
+          <button id="decoy-btn" type="button">Decoy Top Left</button>
+          <iframe id="child-frame" src="{inner_url}/"></iframe>
+          <div id="parent-modal">Parent Modal Overlay</div>
+          <script>
+            window.__decoyClicks = 0;
+            window.__innerCount = 0;
+            document.getElementById("decoy-btn").addEventListener("click", () => {{ window.__decoyClicks += 1; }});
+            window.addEventListener("message", (ev) => {{
+              if (ev.data && ev.data.type === "inner-clicked") window.__innerCount = ev.data.count;
+            }});
+          </script>
+        </body></html>"""
+
+        async with _loopback_app({"/": parent_html}) as parent_url, _local_browser(tmp_path) as provider:
+            opened = await provider.execute("open", {"targetUrl": f"{parent_url}/"})
+            target_id = str(opened.payload["targetId"])
+            snap_text = str(opened.payload["snapshot"])
+            tab = provider.registry.tabs[target_id]
+
+            inner_ref = _ref_for_name(snap_text, "Inner Action")
+            inner_target = tab.ref_targets[inner_ref]
+            # Same-site cross-origin (127.0.0.1:A -> 127.0.0.1:B) shares the main renderer process (not OOPIF)
+            # while window.frameElement is null inside the child frame!
+            assert inner_target.is_main_frame is False
+            assert inner_target.is_oopif is False
+            child_frame = next(frame for frame in tab.page.frames if frame is not tab.page.main_frame)
+            assert await child_frame.evaluate("() => window !== window.top && window.frameElement === null") is True
+
+            # 1. Clicking Inner Action hits the inner button at ~(300+, 300+), NOT the decoy button at (0, 0)!
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": inner_ref}},
+            )
+            assert await child_frame.evaluate("() => window.__innerClicks") == 1
+            assert await tab.page.evaluate("() => window.__decoyClicks") == 0
+
+            # 2. Works even when the parent page is scrolled vertically (DOM.getNodeForLocation uses document coords)!
+            await tab.page.evaluate("() => window.scrollTo(0, 120)")
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": inner_ref}},
+            )
+            assert await child_frame.evaluate("() => window.__innerClicks") == 2
+            assert await tab.page.evaluate("() => window.__decoyClicks") == 0
+
+            # 3. Visually hidden checkbox inside the cross-origin iframe succeeds when uncovered.
+            cb_ref = _ref_for_name(snap_text, "Inner Toggle")
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": cb_ref}},
+            )
+            assert await child_frame.evaluate("() => document.getElementById('inner-cb').checked") is True
+
+            # 4. Parent modal overlay covering the cross-origin iframe MUST refuse both regular and hidden-toggle clicks!
+            await child_frame.evaluate("() => { document.getElementById('inner-cb').checked = false; }")
+            await tab.page.evaluate("() => { document.getElementById('parent-modal').style.display = 'block'; }")
+            for blocked_ref in (inner_ref, cb_ref):
+                with pytest.raises(PlaywrightBrowserError, match="intercepts pointer events"):
+                    await provider.execute(
+                        "act",
+                        {
+                            "targetId": target_id,
+                            "observation": "none",
+                            "request": {"kind": "click", "ref": blocked_ref},
+                        },
+                    )
+            assert await child_frame.evaluate("() => window.__innerClicks") == 2
+            assert await child_frame.evaluate("() => document.getElementById('inner-cb').checked") is False
+            assert await tab.page.evaluate("() => window.__decoyClicks") == 0

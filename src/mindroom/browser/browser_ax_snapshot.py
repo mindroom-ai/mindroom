@@ -38,8 +38,6 @@ DEFAULT_AX_MAIN_FRAME_TIMEOUT_SECONDS = 1.5
 DEFAULT_AX_FRAME_TIMEOUT_SECONDS = 0.5
 DEFAULT_AX_TOTAL_TIMEOUT_SECONDS = 2.5
 _MAX_CDP_AX_DOM_NODES = 40_000
-_CDP_DETACH_TIMEOUT_SECONDS = 2.0
-_CDP_TIMEOUT_DETACH_TIMEOUT_SECONDS = 0.2
 
 _DOM_SNAPSHOT_PARAMS: dict[str, Any] = {
     "computedStyles": ["opacity", "visibility", "display"],
@@ -80,16 +78,6 @@ class _CollectConfig:
     def budget(self, *, is_main: bool = False) -> float:
         cap = self.main_frame_timeout_s if is_main else self.per_frame_timeout_s
         return min(cap, max(0.05, self.deadline - time.monotonic()))
-
-
-async def _detach_cdp_session(cdp: CDPSession, *, fast: bool = False) -> None:
-    """Detach ``cdp`` with a bounded wait; on timeout let cleanup finish asynchronously."""
-    await detach_cdp_session(
-        cdp,
-        fast=fast,
-        timeout_s=_CDP_DETACH_TIMEOUT_SECONDS,
-        fast_timeout_s=_CDP_TIMEOUT_DETACH_TIMEOUT_SECONDS,
-    )
 
 
 def _walk_frame_tree(tree_node: Mapping[str, Any], *, is_main: bool = True) -> list[tuple[str, str, bool]]:
@@ -266,21 +254,6 @@ async def _fetch_frame_ax_nodes(
     return ax_nodes if isinstance(ax_nodes, list) else None
 
 
-async def _ensure_warm_accessibility(
-    warm_cdp: WarmCDPSession,
-    timeout_s: float,
-    status: _SessionStatus,
-) -> None:
-    try:
-        await warm_cdp.ensure_accessibility_enabled(timeout_s=timeout_s)
-    except TimeoutError as exc:
-        status.timed_out = True
-        raise _MainFrameAXUnavailableError from exc
-    except Exception as exc:
-        if is_session_detach_error(exc):
-            raise
-
-
 async def _collect_session_snapshot(
     cdp: CDPSession,
     cfg: _CollectConfig,
@@ -289,12 +262,9 @@ async def _collect_session_snapshot(
     is_oopif: bool,
     remaining_limit: int,
     status: _SessionStatus,
-    warm_cdp: WarmCDPSession | None = None,
 ) -> tuple[list[SnapshotElement], set[str], set[str], bool]:
     if await _dom_element_count_exceeds_limit(cdp, cfg.budget(is_main=not is_oopif), status):
         raise _MainFrameAXUnavailableError
-    if warm_cdp is not None and not is_oopif:
-        await _ensure_warm_accessibility(warm_cdp, cfg.budget(is_main=True), status)
 
     try:
         frame_tree = await asyncio.wait_for(cdp.send("Page.getFrameTree"), timeout=cfg.budget(is_main=not is_oopif))
@@ -443,7 +413,7 @@ async def _collect_oopif_frames(
                     if fid not in seen_frame_ids:
                         frame_refs[fid] = weakref.ref(frame)
         finally:
-            await _detach_cdp_session(frame_cdp, fast=frame_status.timed_out)
+            await detach_cdp_session(frame_cdp, fast=frame_status.timed_out)
 
 
 async def _collect_warm_main_frame(
@@ -452,32 +422,30 @@ async def _collect_warm_main_frame(
     *,
     limit: int,
 ) -> tuple[list[SnapshotElement], set[str], set[str], bool] | None:
-    for attempt in range(2):
-        main_status = _SessionStatus()
-        try:
-            cdp, reused = await warm_cdp.acquire(timeout_s=cfg.budget(is_main=True))
-        except Exception:
-            return None
-        try:
-            return await _collect_session_snapshot(
-                cdp,
-                cfg,
-                base_offset=(0.0, 0.0),
-                is_oopif=False,
-                remaining_limit=limit,
-                status=main_status,
-                warm_cdp=warm_cdp,
-            )
-        except Exception as exc:
-            if is_session_detach_error(exc):
-                await warm_cdp.invalidate(fast=True)
-                if reused and attempt == 0 and (cfg.deadline - time.monotonic()) > 0.05:
-                    continue
-                return None
-            if main_status.timed_out:
-                await warm_cdp.invalidate(fast=True)
-            return None
-    return None
+    main_status = _SessionStatus()
+
+    async def _collect(cdp: CDPSession) -> tuple[list[SnapshotElement], set[str], set[str], bool]:
+        main_status.timed_out = False
+        return await _collect_session_snapshot(
+            cdp,
+            cfg,
+            base_offset=(0.0, 0.0),
+            is_oopif=False,
+            remaining_limit=limit,
+            status=main_status,
+        )
+
+    try:
+        return await warm_cdp.run(
+            _collect,
+            timeout_s=lambda: cfg.budget(is_main=True),
+            retry_on_detach=True,
+            can_retry=lambda: (cfg.deadline - time.monotonic()) > 0.05,
+        )
+    except Exception:
+        if main_status.timed_out:
+            await warm_cdp.invalidate(fast=True)
+        return None
 
 
 async def _collect_transient_main_frame(
@@ -504,7 +472,7 @@ async def _collect_transient_main_frame(
     except Exception:
         return None
     finally:
-        await _detach_cdp_session(cdp, fast=main_status.timed_out)
+        await detach_cdp_session(cdp, fast=main_status.timed_out)
 
 
 async def _collect_main_frame_snapshot(

@@ -182,7 +182,7 @@ def _browser_control_description(*, offers_desktop: bool) -> str:
         f'{{"action":"open",{host_target}"paths":["page.html"]}} (omit targetUrl, incl. about:blank) | '
         f'{{"action":"act",{host_target}"request":{{"kind":"click","ref":"e1"}}}} | '
         f'{{"action":"act",{host_target}"request":{{"kind":"batch","steps":[...]}}}}.\n'
-        "Efficiency: use batch (<=10 steps); open/navigate and interactive act calls return incremental snapshots by default "
+        "Efficiency: use batch (<=10 steps); open/navigate return full snapshots and interactive act calls return incremental snapshot diffs by default "
         "(pass observation='none' to omit); do not reload the current URL or repeat unchanged actions; "
         "stop on the first authoritative signal and verify mutations visibly.\n"
         "Safety (4 tiers): (1) read/navigate freely; (2) prepare drafts/forms; "
@@ -225,7 +225,7 @@ _BROWSER_ACTION_TABLE: tuple[tuple[str, str], ...] = (
     ("close", "Close targetId or the active tab."),
     (
         "snapshot",
-        "Capture a model-friendly page snapshot and element refs (returns incremental diff by default; pass diff=false for full snapshot).",
+        "Capture a model-friendly page snapshot and element refs (returns full element list by default; pass diff=true for a compact incremental diff).",
     ),
     ("screenshot", "Capture a screenshot; host retains it while desktop removes its transient scratch file."),
     (
@@ -899,7 +899,7 @@ class BrowserTools(Toolkit):
             refs: Snapshot refs mode.
             interactive: Interactive-only snapshot filter.
             compact: Compact snapshot output.
-            diff: Return compact incremental snapshot diff against previous snapshot (default True; pass False for a full snapshot).
+            diff: Return compact incremental snapshot diff against previous snapshot (default False for full element list; pass True for a compact diff).
             depth: Snapshot depth.
             selector: Snapshot root CSS selector.
             frame: Host-target frame selector.
@@ -1395,7 +1395,7 @@ class BrowserTools(Toolkit):
         )
         probe_stable = (
             needs_stable
-            or (action == "snapshot" and (interactive is False or diff is False))
+            or (action == "snapshot" and interactive is False)
             or (action == "open" and (observation is not None or focus is True))
         )
         # Validate arguments and URLs before any Matrix round trip (including capability probes).
@@ -1963,7 +1963,7 @@ class BrowserTools(Toolkit):
             compact=compact,
             depth=depth,
             selector=selector,
-            diff=True if diff is None else diff,
+            diff=bool(diff),
         )
         return {**payload, "mode": mode, "profile": profile_name}
 

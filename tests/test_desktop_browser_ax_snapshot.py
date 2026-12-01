@@ -296,8 +296,8 @@ def test_snapshot_diff_unchanged_minor_change_60pct_fallback_and_url_reset() -> 
     assert fourth.revision == 4
     assert [el.ref for el in fourth.elements] == [f"e{i}" for i in range(1, 9)]
 
-    # 5. Default (diff_enabled=True) -> compact diff when unchanged; diff_enabled=False opts out to full snapshot
-    fifth_default = compute_snapshot_diff(
+    # 5. Default (diff_enabled=False) -> full snapshot even when unchanged; diff_enabled=True opts into compact diff
+    fifth = compute_snapshot_diff(
         fourth.baseline,
         url="https://app.example/dashboard",
         title="Dashboard",
@@ -307,11 +307,11 @@ def test_snapshot_diff_unchanged_minor_change_60pct_fallback_and_url_reset() -> 
         compact=False,
         selector=None,
     )
-    assert fifth_default.is_diff is True
-    assert fifth_default.revision == 5
+    assert fifth.is_diff is False
+    assert fifth.revision == 5
 
-    fifth = compute_snapshot_diff(
-        fifth_default.baseline,
+    fifth_diff = compute_snapshot_diff(
+        fifth.baseline,
         url="https://app.example/dashboard",
         title="Dashboard",
         elements=mostly_new,
@@ -319,14 +319,15 @@ def test_snapshot_diff_unchanged_minor_change_60pct_fallback_and_url_reset() -> 
         interactive=True,
         compact=False,
         selector=None,
-        diff_enabled=False,
+        diff_enabled=True,
     )
-    assert fifth.is_diff is False
-    assert fifth.revision == 6
+    assert fifth_diff.is_diff is True
+    assert fifth_diff.revision == 6
+    assert "Pass diff=false for full element list." in fifth_diff.text
 
     # 6. URL / origin change -> full snapshot even when diff_enabled=True
     sixth = compute_snapshot_diff(
-        fifth.baseline,
+        fifth_diff.baseline,
         url="https://other.example/settings",
         title="Settings",
         elements=mostly_new,
@@ -424,7 +425,7 @@ async def test_snapshot_diff_defaults_opt_in_and_resets_on_limit_depth_and_trunc
     )
     assert deeper.is_diff is False
 
-    # capture_snapshot defaults to diff=True, allows diff=False opt-out, and never diffs against a truncated baseline
+    # capture_snapshot defaults to diff=False, allows diff=True opt-in, and never diffs against a truncated baseline
     rows = [
         {"selector": f"#b{i}", "role": "button", "name": f"Long Button Label {i}", "tag": "button", "type": ""}
         for i in range(1, 7)
@@ -436,20 +437,21 @@ async def test_snapshot_diff_defaults_opt_in_and_resets_on_limit_depth_and_trunc
     )
     tab = BrowserTabState(target_id="tab-optin", page=page)
     s1 = await capture_snapshot(tab)
-    s2 = await capture_snapshot(tab)
-    s2_full = await capture_snapshot(tab, diff=False)
+    s2_default = await capture_snapshot(tab)
+    s2_diff = await capture_snapshot(tab, diff=True)
     assert s1["diff"] is False
-    assert s2["diff"] is True
-    assert "no changes (6 unchanged)" in str(s2["snapshot"])
-    assert s2_full["diff"] is False
-    assert "[e1] button: Long Button Label 1" in str(s2_full["snapshot"])
+    assert s2_default["diff"] is False
+    assert "[e1] button: Long Button Label 1" in str(s2_default["snapshot"])
+    assert s2_diff["diff"] is True
+    assert "no changes (6 unchanged)" in str(s2_diff["snapshot"])
+    assert "Pass diff=false for full element list." in str(s2_diff["snapshot"])
 
-    # Truncated baseline must force full snapshot on subsequent default diff=True
-    s3 = await capture_snapshot(tab, max_chars=80, diff=False)
+    # Truncated baseline must force full snapshot on subsequent diff=True
+    s3 = await capture_snapshot(tab, max_chars=80)
     assert str(s3["snapshot"]).endswith("…")
     assert tab.snapshot_baseline is not None
     assert tab.snapshot_baseline.truncated is True
-    s4 = await capture_snapshot(tab)
+    s4 = await capture_snapshot(tab, diff=True)
     assert s4["diff"] is False
     assert "[e6] button: Long Button Label 6" in str(s4["snapshot"])
 
@@ -832,7 +834,7 @@ async def test_cdp_snapshot_offloads_cpu_work_to_thread_and_bounds_detach_timeou
 
     monkeypatch.setattr(bas, "index_dom_snapshot_documents", _wrapped_index)
     monkeypatch.setattr(bas, "extract_ax_elements", _wrapped_extract)
-    monkeypatch.setattr(bas, "_CDP_DETACH_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr("mindroom.browser.cdp_session.CDP_DETACH_TIMEOUT_SECONDS", 0.05)
 
     class _HangingDetachCDP:
         async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1054,12 +1056,12 @@ async def test_browser_read_forwards_opt_in_diff_and_upload_forwards_resolved_re
 
     first = json.loads(await tool.browser_read(action="snapshot"))
     second_default = json.loads(await tool.browser_read(action="snapshot"))
-    third_full = json.loads(await tool.browser_read(action="snapshot", diff=False))
+    third_diff = json.loads(await tool.browser_read(action="snapshot", diff=True))
     assert first["diff"] is False
-    assert second_default["diff"] is True
-    assert "no changes (1 unchanged)" in second_default["snapshot"]
-    assert third_full["diff"] is False
-    assert "[e1] button: Go" in third_full["snapshot"]
+    assert second_default["diff"] is False
+    assert "[e1] button: Go" in second_default["snapshot"]
+    assert third_diff["diff"] is True
+    assert "no changes (1 unchanged)" in third_diff["snapshot"]
 
     # Host upload resolves Shadow DOM ref via pc.resolve_ref and forwards target=ResolvedRef
     upload_file = tmp_path / "sample.txt"
@@ -1393,25 +1395,26 @@ async def test_chromium_opt_in_incremental_diff_and_navigation_reset(tmp_path: P
             assert s1["revision"] == 1
             assert s1["refCount"] == 11
 
-            # 2. Default repeated call (diff=True) on unchanged DOM -> compact delta
-            s2 = await capture_snapshot(tab)
-            assert s2["diff"] is True
-            assert s2["revision"] == 2
-            assert s2["refCount"] == 11
-            assert "no changes (11 unchanged)" in str(s2["snapshot"])
-            assert len(str(s2["snapshot"])) < len(str(s1["snapshot"]))
+            # 2. Default repeated call (diff=False) -> still full element list
+            s2_full = await capture_snapshot(tab)
+            assert s2_full["diff"] is False
+            assert s2_full["revision"] == 2
+            assert "Action Button 1" in str(s2_full["snapshot"])
 
-            # 3. Opt-out diff=False -> full snapshot
-            s3_full = await capture_snapshot(tab, diff=False)
-            assert s3_full["diff"] is False
-            assert s3_full["revision"] == 3
-            assert "Action Button 1" in str(s3_full["snapshot"])
+            # 3. Opt-in diff=True on unchanged DOM -> compact delta with full-list hint
+            s3 = await capture_snapshot(tab, diff=True)
+            assert s3["diff"] is True
+            assert s3["revision"] == 3
+            assert s3["refCount"] == 11
+            assert "no changes (11 unchanged)" in str(s3["snapshot"])
+            assert "Pass diff=false for full element list." in str(s3["snapshot"])
+            assert len(str(s3["snapshot"])) < len(str(s1["snapshot"]))
 
-            # 4. Minor DOM change with default diff=True -> compact delta referencing only the new button
+            # 4. Minor DOM change with diff=True -> compact delta referencing only the new button
             await page.evaluate(
                 "() => { const b = document.createElement('button'); b.id = 'added'; b.textContent = 'Brand New'; document.getElementById('extra').appendChild(b); }",
             )
-            s4 = await capture_snapshot(tab)
+            s4 = await capture_snapshot(tab, diff=True)
             assert s4["diff"] is True
             assert s4["revision"] == 4
             assert s4["refCount"] == 12
@@ -1419,17 +1422,17 @@ async def test_chromium_opt_in_incremental_diff_and_navigation_reset(tmp_path: P
             assert "11 unchanged" in str(s4["snapshot"])
             assert len(str(s4["snapshot"])) < len(str(s1["snapshot"]))
 
-            # 5. navigate_tab resets snapshot_baseline even when navigating to the same URL -> full snapshot
+            # 5. navigate_tab resets snapshot_baseline even when navigating to the same URL -> full snapshot even with diff=True
             await pc.navigate_tab(tab, f"http://127.0.0.1:{server.port}/page1", settle_ms=0)
             assert tab.snapshot_baseline is None
-            s5 = await capture_snapshot(tab)
+            s5 = await capture_snapshot(tab, diff=True)
             assert s5["diff"] is False
             assert s5["revision"] == 1
             assert "Action Button 1" in str(s5["snapshot"])
 
-            # 6. Navigate to /page2 -> automatic full snapshot reset
+            # 6. Navigate to /page2 with diff=True -> automatic full snapshot reset
             await page.goto(f"http://127.0.0.1:{server.port}/page2", wait_until="networkidle")
-            s6 = await capture_snapshot(tab)
+            s6 = await capture_snapshot(tab, diff=True)
             assert s6["diff"] is False
             assert s6["revision"] == 2
             assert s6["refCount"] == 1
@@ -1967,9 +1970,21 @@ def _make_fake_warm_cdp_factory(
     return _new_cdp_session
 
 
+def _make_fake_warm_page(new_cdp: Any) -> Any:  # noqa: ANN401
+    return SimpleNamespace(
+        context=SimpleNamespace(new_cdp_session=new_cdp),
+        evaluate=AsyncMock(return_value=[]),
+        title=AsyncMock(return_value="Warm"),
+        url="https://warm.example/",
+        frames=[],
+        is_closed=lambda: False,
+        on=lambda *_args, **_kwargs: None,
+    )
+
+
 @pytest.mark.asyncio
 async def test_warm_cdp_session_reuses_recovers_releases_objects_and_cleans_up() -> None:
-    """WarmCDPSession reuses one session, enables Accessibility once, never disables domains, recovers on detach, and cleans up."""
+    """WarmCDPSession reuses one session without Accessibility.enable, recovers on read detach, and cleans up."""
     from mindroom.browser.cdp_targeting import cdp_evaluate  # noqa: PLC0415
 
     created_sessions: list[Any] = []
@@ -1985,22 +2000,14 @@ async def test_warm_cdp_session_reuses_recovers_releases_objects_and_cleans_up()
         fail_next_send=fail_next_send,
         dom_node_count=dom_node_count,
     )
-    page: Any = SimpleNamespace(
-        context=SimpleNamespace(new_cdp_session=new_cdp),
-        evaluate=AsyncMock(return_value=[]),
-        title=AsyncMock(return_value="Warm"),
-        url="https://warm.example/",
-        frames=[],
-        is_closed=lambda: False,
-        on=lambda *_args, **_kwargs: None,
-    )
+    page = _make_fake_warm_page(new_cdp)
     registry = pc.BrowserTabRegistry()
     tid = registry.register(page, attach_dialog_handler=False)
     tab = registry.tabs[tid]
 
-    # 1. Two snapshots (including selector objectId) + cdp_evaluate reuse ONE CDP session and enable Accessibility once.
+    # 1. Two snapshots (including selector objectId) + cdp_evaluate reuse ONE CDP session and NEVER call Accessibility.enable.
     snap1 = await capture_snapshot(tab, selector="#root")
-    snap2 = await capture_snapshot(tab, selector="#root")
+    snap2 = await capture_snapshot(tab, selector="#root", diff=True)
     eval_val = await cdp_evaluate(
         page,
         ResolvedRef(ref="e1", selector="#go", backend_dom_node_id=42),
@@ -2013,7 +2020,7 @@ async def test_warm_cdp_session_reuses_recovers_releases_objects_and_cleans_up()
     assert len(created_sessions) == 1
 
     methods = [method for _, method, _ in sent_calls]
-    assert methods.count("Accessibility.enable") == 1
+    assert "Accessibility.enable" not in methods
     assert not any(m in methods for m in ("DOM.disable", "Page.disable", "Network.disable", "Runtime.disable"))
     dom_snap_params = [params for _, method, params in sent_calls if method == "DOMSnapshot.captureSnapshot"]
     assert dom_snap_params
@@ -2022,30 +2029,110 @@ async def test_warm_cdp_session_reuses_recovers_releases_objects_and_cleans_up()
     assert released.count("sel-obj-1") == 2
     assert "node-obj-1" in released
 
-    # 2. Stale/detached session error invalidates and transparently retries with a fresh session.
+    # 2. Stale/detached session error on read-only snapshot invalidates and transparently retries with a fresh session.
     fail_next_send[0] = True
-    snap3 = await capture_snapshot(tab, diff=False)
+    snap3 = await capture_snapshot(tab)
     assert snap3["refCount"] == 1
     assert len(created_sessions) == 2
     assert 1 in detached_ids
-    assert [idx for idx, method, _ in sent_calls if method == "Accessibility.enable"] == [1, 2]
 
-    # 3. Oversized DOM (> 40_000 nodes) falls back cleanly without sending Accessibility.enable on a fresh session.
+    # 3. Oversized DOM (> 40_000 nodes) falls back cleanly and remove_tab permanently closes WarmCDPSession.
     await tab.cdp_session.invalidate(fast=True)
     dom_node_count[0] = 45_000
-    snap_over = await capture_snapshot(tab, diff=False)
+    snap_over = await capture_snapshot(tab)
     assert snap_over["refCount"] == 0
-    assert len(created_sessions) == 3
-    assert [idx for idx, method, _ in sent_calls if method == "Accessibility.enable"] == [1, 2]
-
-    # 4. remove_tab schedules close and permanently closes WarmCDPSession.
+    assert "Accessibility.enable" not in [method for _, method, _ in sent_calls]
     registry.remove(tid)
     await asyncio.sleep(0.02)
-    assert 3 in detached_ids
+    assert len(created_sessions) in detached_ids
     assert tab.cdp_session._session is None
     assert tab.cdp_session._closed is True
     with pytest.raises(RuntimeError, match="Warm CDP session is closed"):
         await tab.cdp_session.acquire(timeout_s=1.0)
+
+
+@pytest.mark.asyncio
+async def test_warm_cdp_skips_retry_for_side_effects_and_releases_thrown_exception_objects() -> None:
+    """Side-effecting CDP calls never auto-retry on detach, navigation errors are not detach errors, and thrown error objects are released."""
+    from mindroom.browser.cdp_session import is_session_detach_error  # noqa: PLC0415
+    from mindroom.browser.cdp_targeting import cdp_evaluate, cdp_set_input_files, dispatch_click  # noqa: PLC0415
+
+    assert is_session_detach_error(RuntimeError("Session closed")) is True
+    assert is_session_detach_error(RuntimeError("Inspected target navigated or closed")) is False
+
+    created_sessions: list[Any] = []
+    sent_calls: list[tuple[int, str, dict[str, Any] | None]] = []
+    detached_ids: list[int] = []
+    fail_next_send = [False]
+    new_cdp = _make_fake_warm_cdp_factory(
+        created_sessions=created_sessions,
+        sent_calls=sent_calls,
+        detached_ids=detached_ids,
+        fail_next_send=fail_next_send,
+        dom_node_count=[100],
+    )
+    page = _make_fake_warm_page(new_cdp)
+    tab = BrowserTabState(target_id="tab-side-effects", page=page)
+    target = ResolvedRef(ref="e1", selector="#go", backend_dom_node_id=42)
+
+    # 1. cdp_evaluate invalidates dead session without auto-retrying.
+    await capture_snapshot(tab)
+    fail_next_send[0] = True
+    with pytest.raises(RuntimeError, match="Session closed"):
+        await cdp_evaluate(page, target, "el => el.click()", warm_cdp=tab.cdp_session)
+    assert len(created_sessions) == 1
+    assert 1 in detached_ids
+
+    # 2. cdp_set_input_files invalidates dead session without auto-retrying.
+    await capture_snapshot(tab)
+    fail_next_send[0] = True
+    with pytest.raises(RuntimeError, match="Session closed"):
+        await cdp_set_input_files(page, target, ["sample.txt"], warm_cdp=tab.cdp_session)
+    assert len(created_sessions) == 2
+    assert 2 in detached_ids
+
+    # 3. Hidden-toggle js_click invalidates dead session without auto-retrying.
+    await capture_snapshot(tab)
+    s3_orig_send = created_sessions[-1].send
+    js_click_calls = [0]
+
+    async def _hidden_toggle_send(method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        if method == "Runtime.callFunctionOn" and params:
+            if params.get("userGesture") is True:
+                js_click_calls[0] += 1
+                msg = "Session closed"
+                raise RuntimeError(msg)
+            return {
+                "result": {"value": {"status": "hidden_toggle", "needsCdpHitTest": False, "localX": 5, "localY": 5}},
+            }
+        return await s3_orig_send(method, params)
+
+    created_sessions[-1].send = _hidden_toggle_send
+    with pytest.raises(RuntimeError, match="Session closed"):
+        await dispatch_click(page, target, {"kind": "click", "ref": "e1"}, warm_cdp=tab.cdp_session)
+    assert js_click_calls[0] == 1
+    assert len(created_sessions) == 3
+    assert 3 in detached_ids
+
+    # 4. Thrown JS exception remote object (exceptionDetails.exception.objectId) is released via Runtime.releaseObject.
+    await capture_snapshot(tab)
+    s4_orig_send = created_sessions[-1].send
+
+    async def _throwing_send(method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        if method == "Runtime.callFunctionOn":
+            return {
+                "exceptionDetails": {
+                    "text": "Uncaught",
+                    "exception": {"objectId": "thrown-err-4", "description": "Error: kaboom"},
+                },
+            }
+        return await s4_orig_send(method, params)
+
+    created_sessions[-1].send = _throwing_send
+    with pytest.raises(RuntimeError, match="Error: kaboom"):
+        await cdp_evaluate(page, target, "() => { throw new Error('kaboom'); }", warm_cdp=tab.cdp_session)
+    released = [(params or {}).get("objectId") for _, method, params in sent_calls if method == "Runtime.releaseObject"]
+    assert "thrown-err-4" in released
 
 
 @pytest.mark.asyncio
@@ -2085,7 +2172,7 @@ async def test_chromium_warm_cdp_reused_across_snapshot_and_click_and_closed_cle
             assert snap1["refCount"] == 4
             await dispatch_click(page, tab.ref_targets["e1"], {"kind": "click", "ref": "e1"}, warm_cdp=tab.cdp_session)
             assert await page.evaluate("() => document.getElementById('out').textContent") == "done"
-            snap2 = await capture_snapshot(tab)
+            snap2 = await capture_snapshot(tab, diff=True)
             assert snap2["diff"] is True
             assert session_count[0] == 1
             assert tab.cdp_session._session is not None

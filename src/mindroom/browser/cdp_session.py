@@ -7,6 +7,8 @@ from contextlib import suppress
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from playwright.async_api import CDPSession, Page
 
 CDP_DETACH_TIMEOUT_SECONDS = 2.0
@@ -23,7 +25,6 @@ _SESSION_DETACH_MARKERS = (
     "has been closed",
     "browser has disconnected",
     "connection closed",
-    "inspected target navigated or closed",
     "debugger is not attached",
     "detached from target",
     "websocket is not connected",
@@ -34,30 +35,48 @@ _BACKGROUND_DETACH_TASKS: set[asyncio.Task[None]] = set()
 
 
 def is_session_detach_error(exc: BaseException) -> bool:
-    """Return whether ``exc`` indicates a dead CDP session/target rather than a DOM or JS error."""
+    """Return whether ``exc`` indicates a dead CDP session/target rather than a DOM, JS, or navigation error."""
     if isinstance(exc, asyncio.CancelledError | TimeoutError):
         return False
     lower = str(exc).lower()
     return any(marker in lower for marker in _SESSION_DETACH_MARKERS)
 
 
-async def detach_cdp_session(
+def _start_detach_task(
     cdp: CDPSession,
     *,
-    fast: bool = False,
     timeout_s: float = CDP_DETACH_TIMEOUT_SECONDS,
-    fast_timeout_s: float = CDP_FAST_DETACH_TIMEOUT_SECONDS,
-) -> None:
-    """Detach ``cdp`` with a bounded wait; on timeout let cleanup finish asynchronously."""
-    wait_s = min(fast_timeout_s, timeout_s) if fast else timeout_s
+) -> asyncio.Task[None] | None:
+    """Schedule one bounded background ``cdp.detach()`` task when an event loop is running."""
 
     async def _do_detach() -> None:
         with suppress(Exception):
             await asyncio.wait_for(cdp.detach(), timeout=timeout_s)
 
-    task = asyncio.create_task(_do_detach())
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    task = loop.create_task(_do_detach())
     _BACKGROUND_DETACH_TASKS.add(task)
     task.add_done_callback(_BACKGROUND_DETACH_TASKS.discard)
+    return task
+
+
+async def detach_cdp_session(
+    cdp: CDPSession,
+    *,
+    fast: bool = False,
+    timeout_s: float | None = None,
+    fast_timeout_s: float | None = None,
+) -> None:
+    """Detach ``cdp`` with a bounded wait; on timeout let cleanup finish asynchronously."""
+    resolved_timeout = CDP_DETACH_TIMEOUT_SECONDS if timeout_s is None else timeout_s
+    resolved_fast = CDP_FAST_DETACH_TIMEOUT_SECONDS if fast_timeout_s is None else fast_timeout_s
+    task = _start_detach_task(cdp, timeout_s=resolved_timeout)
+    if task is None:
+        return
+    wait_s = min(resolved_fast, resolved_timeout) if fast else resolved_timeout
     with suppress(TimeoutError, Exception):
         await asyncio.wait_for(asyncio.shield(task), timeout=wait_s)
 
@@ -81,7 +100,6 @@ class WarmCDPSession:
     def __init__(self, page: Page) -> None:
         self._page = page
         self._session: CDPSession | None = None
-        self._accessibility_enabled = False
         self._closed = False
         self._lock = asyncio.Lock()
 
@@ -90,7 +108,6 @@ class WarmCDPSession:
             return None
         session = self._session
         self._session = None
-        self._accessibility_enabled = False
         return session
 
     async def acquire(self, *, timeout_s: float) -> tuple[CDPSession, bool]:
@@ -123,42 +140,49 @@ class WarmCDPSession:
                 with suppress(Exception):
                     on("close", lambda _=None, expected=session: self._clear_session(expected))
             self._session = session
-            self._accessibility_enabled = False
             return session, False
 
-    async def ensure_accessibility_enabled(self, *, timeout_s: float) -> None:
-        """Send ``Accessibility.enable`` once per live session."""
-        async with self._lock:
-            session = self._session
-            if session is None or self._accessibility_enabled:
-                return
-            await asyncio.wait_for(session.send("Accessibility.enable"), timeout=timeout_s)
-            if self._session is session:
-                self._accessibility_enabled = True
+    async def run[T](
+        self,
+        operation: Callable[[CDPSession], Awaitable[T]],
+        *,
+        timeout_s: float | Callable[[], float],
+        retry_on_detach: bool = True,
+        can_retry: Callable[[], bool] | None = None,
+    ) -> T:
+        """Run ``operation`` on this warm session, invalidating on timeout/detach and optionally retrying once."""
+        for attempt in range(2):
+            effective_timeout = float(timeout_s) if isinstance(timeout_s, int | float) else timeout_s()
+            session, reused = await self.acquire(timeout_s=effective_timeout)
+            try:
+                return await operation(session)
+            except TimeoutError:
+                await self.invalidate(fast=True)
+                raise
+            except Exception as exc:
+                if is_session_detach_error(exc):
+                    await self.invalidate(fast=True)
+                    if retry_on_detach and reused and attempt == 0 and (can_retry is None or can_retry()):
+                        continue
+                raise
+        msg = "Failed to acquire warm CDP session"
+        raise RuntimeError(msg)
 
     async def invalidate(self, *, fast: bool = False) -> None:
         """Drop and detach any cached session so the next ``acquire()`` opens a fresh one."""
-        session = self._clear_session()
-        if session is not None:
+        if (session := self._clear_session()) is not None:
             await detach_cdp_session(session, fast=fast)
 
     async def close(self, *, fast: bool = False) -> None:
         """Permanently close this holder and detach any cached session."""
         self._closed = True
-        session = self._clear_session()
-        if session is not None:
-            await detach_cdp_session(session, fast=fast)
+        await self.invalidate(fast=fast)
 
     def schedule_close(self) -> None:
         """Synchronously close this holder and schedule bounded background detach when an event loop is running."""
         self._closed = True
-        session = self._clear_session()
-        if session is None:
-            return
-        with suppress(RuntimeError):
-            task = asyncio.get_running_loop().create_task(detach_cdp_session(session, fast=True))
-            _BACKGROUND_DETACH_TASKS.add(task)
-            task.add_done_callback(_BACKGROUND_DETACH_TASKS.discard)
+        if (session := self._clear_session()) is not None:
+            _start_detach_task(session)
 
 
 __all__ = [

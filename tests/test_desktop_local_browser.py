@@ -725,15 +725,16 @@ async def test_full_action_parity_act_dialog_console_snapshot_screenshot_pdf_nav
     assert "[e1] button: Submit" in str(opened.payload["snapshot"])
     assert opened.payload["diff"] is False
 
-    # Default snapshot right after open returns incremental diff; diff=False returns full snapshot.
+    # Explicit snapshot defaults to full element list (diff=False); diff=True opts into compact delta.
     snap = await provider.execute("snapshot", {"targetId": target_id})
     assert snap.payload["targetId"] == target_id
     assert snap.payload["mode"] == "profile"
-    assert snap.payload["diff"] is True
-    assert "no changes" in str(snap.payload["snapshot"])
-    full_snap = await provider.execute("snapshot", {"targetId": target_id, "diff": False})
-    assert full_snap.payload["diff"] is False
-    assert "[e1] button: Submit" in str(full_snap.payload["snapshot"])
+    assert snap.payload["diff"] is False
+    assert "[e1] button: Submit" in str(snap.payload["snapshot"])
+    diff_snap = await provider.execute("snapshot", {"targetId": target_id, "diff": True})
+    assert diff_snap.payload["diff"] is True
+    assert "no changes" in str(diff_snap.payload["snapshot"])
+    assert "Pass diff=false for full element list." in str(diff_snap.payload["snapshot"])
 
     aria_snap = await provider.execute("snapshot", {"targetId": target_id, "snapshotFormat": "aria"})
     assert aria_snap.payload["format"] == "aria"
@@ -1655,3 +1656,178 @@ async def test_profile_mode_stale_playwright_cache_falls_back_to_cached_or_syste
     await explicit_provider.execute("start", {})
     assert explicit_manager.launch_calls[0]["executable_path"] == str(explicit_binary.resolve())
     await explicit_provider.close()
+
+
+@pytest.mark.asyncio
+async def test_open_background_page_uses_cdp_background_create_target_and_ignores_benign_focus_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """open_background_page creates background tabs via Target.createTarget, falls back cleanly, and open(focus=True) ignores benign activate errors."""
+    from contextlib import asynccontextmanager  # noqa: PLC0415
+
+    page1 = _FakePage(url="https://example.com/")
+    bg_page = _FakePage(url="about:blank")
+    sent_browser_cdp: list[tuple[str, dict[str, Any] | None]] = []
+    sent_page_cdp: list[tuple[str, dict[str, Any] | None]] = []
+    browser_cdp_detached = [False]
+    page_cdp_detached = [False]
+
+    class _FakeBrowserCDP:
+        async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            sent_browser_cdp.append((method, params))
+            return {"targetId": "bg-target-1"}
+
+        async def detach(self) -> None:
+            browser_cdp_detached[0] = True
+
+    class _FakePageCDP:
+        async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            sent_page_cdp.append((method, params))
+            return {"targetInfo": {"browserContextId": "ctx-123"}}
+
+        async def detach(self) -> None:
+            page_cdp_detached[0] = True
+
+    class _EventInfo:
+        def __init__(self, page: _FakePage) -> None:
+            self._page = page
+
+        @property
+        async def value(self) -> _FakePage:
+            return self._page
+
+    class _BGContext(_FakeContext):
+        def __init__(self, pages: list[_FakePage]) -> None:
+            super().__init__(pages)
+            self.browser = SimpleNamespace(new_browser_cdp_session=AsyncMock(return_value=_FakeBrowserCDP()))
+
+        async def new_cdp_session(self, _page: _FakePage) -> _FakePageCDP:
+            return _FakePageCDP()
+
+        @asynccontextmanager
+        async def expect_event(self, event: str, **_kwargs: object) -> Any:  # noqa: ANN401
+            assert event == "page"
+            self.pages.append(bg_page)
+            yield _EventInfo(bg_page)
+
+    context = _BGContext([page1])
+    manager = _FakePlaywrightManager(profile_context=context)
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
+    _install_public_url_validator(monkeypatch)
+    provider = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path, headless=True)
+
+    # 1. Default open (focus=False) opens via CDP Target.createTarget(background=True) without calling context.new_page().
+    opened = await provider.execute("open", {"targetUrl": "https://example.org/two", "observation": "none"})
+    assert opened.payload["url"] == "https://example.org/two"
+    assert sent_page_cdp == [("Target.getTargetInfo", None)]
+    assert sent_browser_cdp == [
+        ("Target.createTarget", {"url": "about:blank", "background": True, "browserContextId": "ctx-123"}),
+    ]
+    assert browser_cdp_detached[0] is True
+    assert page_cdp_detached[0] is True
+    assert ("bring_to_front",) not in bg_page.actions
+
+    # 2. Explicit focus=True does NOT fail open when activate_tab raises a benign error.
+    monkeypatch.setattr(provider, "activate_tab", AsyncMock(side_effect=RuntimeError("window minimized")))
+    fg = await provider.execute(
+        "open",
+        {"targetUrl": "https://example.org/three", "focus": True, "observation": "none"},
+    )
+    assert fg.payload["url"] == "https://example.org/three"
+    assert fg.payload["status"] == "ok"
+
+    await provider.close()
+
+
+async def _serve_simple_html(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    with suppress(asyncio.IncompleteReadError, OSError):
+        raw = await reader.readuntil(b"\r\n\r\n")
+        path = raw.decode("latin1").split(" ")[1] if b" " in raw else "/"
+        body = (
+            f"<!doctype html><html><head><title>Page {path}</title></head><body><h1>{path}</h1></body></html>".encode()
+        )
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
+            + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+            + body,
+        )
+        await writer.drain()
+    writer.close()
+    await writer.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_real_chromium_cdp_open_background_preserves_tab1_active_and_focus_true_activates_tab2(
+    tmp_path: Path,
+) -> None:
+    """Real Chromium (--headless=new CDP mode): default open(focus=False) keeps Tab 1 active; focus=True activates Tab 2."""
+    chromium = (
+        os.environ.get("MINDROOM_TEST_BROWSER_EXECUTABLE")
+        or shutil.which("chromium")
+        or shutil.which("chromium-browser")
+        or shutil.which("google-chrome")
+        or shutil.which("google-chrome-stable")
+    )
+    if chromium is None:
+        pytest.skip("System Chromium binary required for real CDP background-tab focus test")
+
+    cdp_profile = tmp_path / "bg-focus-cdp-profile"
+    cdp_profile.mkdir()
+    cdp_stderr_path = tmp_path / "chromium-bg-focus-stderr.log"
+    launch_kwargs: dict[str, Any] = {}
+    give_chromium_a_short_tmpdir(launch_kwargs)
+    proc = provider = None
+    tcp_server = await asyncio.start_server(_serve_simple_html, "127.0.0.1", 0)
+    try:
+        http_port = tcp_server.sockets[0].getsockname()[1]
+        with cdp_stderr_path.open("wb") as stderr_file:
+            proc = await asyncio.create_subprocess_exec(
+                chromium,
+                "--remote-debugging-port=0",
+                "--headless=new",
+                "--no-sandbox",
+                "--disable-gpu",
+                "--no-first-run",
+                "--no-default-browser-check",
+                f"--user-data-dir={cdp_profile}",
+                f"http://127.0.0.1:{http_port}/tab1",
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=stderr_file,
+                **launch_kwargs,
+            )
+        cdp_port = await _wait_for_cdp_port(proc, cdp_profile, cdp_stderr_path)
+        provider = LocalPlaywrightDesktopBrowser(
+            mode="cdp",
+            output_dir=tmp_path / "cdp-out",
+            cdp_url=f"http://127.0.0.1:{cdp_port}",
+            allow_private_networks=True,
+        )
+        await provider.execute("start", {})
+        tabs = provider.registry.tabs
+        assert len(tabs) >= 1
+        tab1 = next(iter(tabs.values()))
+        assert await tab1.page.evaluate("() => document.visibilityState") == "visible"
+
+        # 1. Default open (focus=False) opens Tab 2 in the background — Tab 1 stays visible!
+        bg_open = await provider.execute("open", {"targetUrl": f"http://127.0.0.1:{http_port}/tab2"})
+        tab2 = provider.registry.tabs[str(bg_open.payload["targetId"])]
+        await asyncio.sleep(0.1)
+        assert await tab1.page.evaluate("() => document.visibilityState") == "visible"
+        assert await tab2.page.evaluate("() => document.visibilityState") == "hidden"
+
+        # 2. Explicit focus=True opens Tab 3 in the foreground — Tab 3 becomes visible and Tab 1 becomes hidden!
+        fg_open = await provider.execute("open", {"targetUrl": f"http://127.0.0.1:{http_port}/tab3", "focus": True})
+        tab3 = provider.registry.tabs[str(fg_open.payload["targetId"])]
+        await asyncio.sleep(0.1)
+        assert await tab3.page.evaluate("() => document.visibilityState") == "visible"
+        assert await tab1.page.evaluate("() => document.visibilityState") == "hidden"
+    finally:
+        try:
+            if provider is not None:
+                await provider.close()
+        finally:
+            tcp_server.close()
+            if proc is not None:
+                await _stop_cdp_chromium(proc)
+            await tcp_server.wait_closed()

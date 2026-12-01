@@ -465,7 +465,7 @@ async def test_browser_discovery_distinguishes_host_and_desktop_semantics() -> N
     assert "scroll" in payload["actKinds"]
     assert "focus=true" in descriptions["open"]
     assert "observation='none'" in descriptions["open"]
-    assert "diff=false" in descriptions["snapshot"]
+    assert "diff=true" in descriptions["snapshot"]
     assert "scroll" in descriptions["act"]
     assert "evaluate defaults to 'none'" in descriptions["act"]
     assert "desktop removes its transient scratch file" in descriptions["screenshot"]
@@ -563,7 +563,7 @@ def test_browser_desktop_schema_documents_desktop_fields_and_host_examples() -> 
     assert desktop_read_props["target"]["enum"] == ["host", "desktop"]
     assert desktop_control_props["target"]["enum"] == ["host", "desktop"]
     assert "omit for all-tab console" in desktop_read_props["targetId"]["description"]
-    assert "default True" in desktop_read_props["diff"]["description"]
+    assert "default False" in desktop_read_props["diff"]["description"]
     assert (
         desktop_read_props["maxChars"]["description"]
         == "Snapshot text char limit (0: unlimited on host; desktop keeps its cap)."
@@ -5197,7 +5197,7 @@ async def test_browser_control_observation_and_batch_forwarding(monkeypatch: pyt
     ]
     desktop_request = AsyncMock(side_effect=responses)
     desktop_tool = _desktop_browser(monkeypatch, desktop_request)
-    # Cold capability probe triggers automatically for action=open(focus=True, observation='none') and action=snapshot(diff=False).
+    # Cold capability probe triggers automatically for action=open(focus=True, observation='none') and action=snapshot(diff=True).
     await desktop_tool.browser_control(
         action="open",
         target="desktop",
@@ -5205,7 +5205,7 @@ async def test_browser_control_observation_and_batch_forwarding(monkeypatch: pyt
         focus=True,
         observation="none",
     )
-    await desktop_tool.browser_read(action="snapshot", target="desktop", diff=False)
+    await desktop_tool.browser_read(action="snapshot", target="desktop", diff=True)
     await desktop_tool.browser_control(
         action="navigate",
         target="desktop",
@@ -5227,7 +5227,7 @@ async def test_browser_control_observation_and_batch_forwarding(monkeypatch: pyt
         "observation": "none",
         "focus": True,
     }
-    assert cmds[2].parameters["browser_parameters"] == {"diff": False}
+    assert cmds[2].parameters["browser_parameters"] == {"diff": True}
     assert cmds[3].parameters["browser_parameters"] == {
         "targetId": "tab-1",
         "targetUrl": "https://example.org/page",
@@ -5239,7 +5239,21 @@ async def test_browser_control_observation_and_batch_forwarding(monkeypatch: pyt
         "request": batch_req,
     }
 
-    # Legacy desktop bridge (stable_targeting=False) strips focus/observation on open and diff=False on snapshot after probing.
+    with pytest.raises(ValueError, match="Conflicting observation values"):
+        await desktop_tool.browser_control(
+            action="act",
+            targetId="tab-1",
+            observation="snapshot",
+            request={"kind": "batch", "observation": "none", "steps": [{"kind": "wait", "timeMs": 5}]},
+        )
+
+
+@pytest.mark.asyncio
+async def test_browser_desktop_legacy_bridge_strips_open_focus_and_rejects_diff_true(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Legacy desktop bridge (stable_targeting=False) strips open focus/observation, ignores diff=False, and rejects diff=True."""
+    monkeypatch.setattr("mindroom.custom_tools.browser.validate_server_fetch_url", lambda url, **_kwargs: url)
     legacy_responses = [
         DesktopResponse(
             request_id=f"leg-{idx}",
@@ -5263,13 +5277,8 @@ async def test_browser_control_observation_and_batch_forwarding(monkeypatch: pyt
     assert legacy_cmds[0].parameters["browser_action"] == "status"
     assert legacy_cmds[1].parameters["browser_parameters"] == {"targetUrl": "https://example.org/legacy"}
     assert legacy_cmds[2].parameters["browser_parameters"] == {}
-    with pytest.raises(ValueError, match="Conflicting observation values"):
-        await desktop_tool.browser_control(
-            action="act",
-            targetId="tab-1",
-            observation="snapshot",
-            request={"kind": "batch", "observation": "none", "steps": [{"kind": "wait", "timeMs": 5}]},
-        )
+    with pytest.raises(ValueError, match="diff"):
+        await legacy_tool.browser_read(action="snapshot", target="desktop", diff=True)
 
 
 @pytest.mark.asyncio

@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast
 
 from mindroom.browser.cdp_session import (
+    CDP_DETACH_TIMEOUT_SECONDS,
     WarmCDPSession,
     detach_cdp_session,
     is_session_detach_error,
@@ -30,7 +31,6 @@ if TYPE_CHECKING:
     from mindroom.browser.browser_snapshot_models import SnapshotElement
 
 CDP_ACTION_TIMEOUT_SECONDS = 30.0
-_CDP_DETACH_TIMEOUT_SECONDS = 2.0
 _OOPIF_PAINT_SYNC_TIMEOUT_SECONDS = 0.25
 
 _IFRAME_CONTENT_BOX_ORIGIN_JS = """el => {
@@ -65,7 +65,7 @@ _CDP_CLICK_PROBE_JS = """function(opts) {
   const isInert = (node) => walkUp(node, (n) => n.nodeType === 1 && Boolean(n.hasAttribute?.("inert")));
   const hasDisplayNone = (node) => walkUp(node, (n) => n.nodeType === 1 && win.getComputedStyle(n).display === "none");
   const isIn = (hit, target) => walkUp(hit, (n) => n === target);
-  const isAssociatedLabel = (hit) => walkUp(
+  const isLabelFor = (hit) => walkUp(
     hit,
     (n) => n.nodeType === 1 && (n.tagName || "").toLowerCase() === "label" && n.control === el,
   );
@@ -82,27 +82,18 @@ _CDP_CLICK_PROBE_JS = """function(opts) {
     const b = node.getBoundingClientRect();
     return b.width > 0 && b.height > 0 ? b : null;
   };
-  const isOffscreen = (r) => r.bottom <= 0 || r.top >= win.innerHeight || r.right <= 0 || r.left >= win.innerWidth;
   const clampedCenter = (r) => {
     const l = Math.max(0, r.left), ri = Math.min(win.innerWidth, r.right);
     const t = Math.max(0, r.top), b = Math.min(win.innerHeight, r.bottom);
     return ri > l && b > t ? [(l + ri) / 2, (t + b) / 2] : null;
   };
-  const scrollInstant = (node) => {
-    for (let curWin = win; curWin && curWin.frameElement; ) {
-      const fe = curWin.frameElement;
-      fe.scrollIntoView?.({ block: "center", inline: "center", behavior: "instant" });
-      curWin = fe.ownerDocument?.defaultView || null;
-    }
-    node.scrollIntoView?.({ block: "center", inline: "center", behavior: "instant" });
-  };
   const desc = (n) => (n ? `<${(n.tagName || "").toLowerCase() || "node"}${n.id ? "#" + n.id : ""}>` : "unknown element");
-  const pierceTopHit = (cx, cy, targetNode, startDoc = doc) => {
+  const pierceTopHit = (cx, cy, targetNode) => {
     const closedRoots = new Map();
-    for (let r = targetNode.getRootNode?.(); r && r !== startDoc && r.host; r = r.host.getRootNode?.()) {
+    for (let r = targetNode.getRootNode?.(); r && r !== doc && r.host; r = r.host.getRootNode?.()) {
       closedRoots.set(r.host, r);
     }
-    let root = startDoc, top = null;
+    let root = doc, top = null;
     const seen = new Set();
     for (let guard = 0; guard < 16; guard++) {
       const next = typeof root.elementsFromPoint === "function"
@@ -120,32 +111,15 @@ _CDP_CLICK_PROBE_JS = """function(opts) {
     }
     return top;
   };
-  const toMainViewportCoords = (localX, localY) => {
-    let px = localX, py = localY, curWin = win;
-    while (curWin && curWin.frameElement) {
-      const fe = curWin.frameElement;
-      const pdoc = fe.ownerDocument, pwin = pdoc?.defaultView;
-      if (!pdoc || !pwin) break;
-      const fr = fe.getBoundingClientRect(), fcs = pwin.getComputedStyle(fe);
-      px += fr.left + fe.clientLeft + (parseFloat(fcs.paddingLeft) || 0);
-      py += fr.top + fe.clientTop + (parseFloat(fcs.paddingTop) || 0);
-      if (px < 0 || py < 0 || px >= pwin.innerWidth || py >= pwin.innerHeight) {
-        return { status: "outside_viewport" };
-      }
-      const pTop = pierceTopHit(px, py, fe, pdoc);
-      if (pTop && !isIn(pTop, fe)) return { status: "obscured", blocker: desc(pTop) };
-      curWin = pwin;
-    }
-    return { status: "ok", cx: px, cy: py };
-  };
+  let inSubframe = false;
+  try { inSubframe = win !== win.top; } catch { inSubframe = true; }
 
   const isPlainLeft = Boolean(opts && opts.isPlainLeft);
   const tag = (el.tagName || "").toLowerCase();
   const inputType = (el.getAttribute?.("type") || "").toLowerCase();
-  const isToggle = tag === "input" && (inputType === "checkbox" || inputType === "radio");
   const style = win.getComputedStyle(el);
   const rawRect = el.getBoundingClientRect();
-  const isHiddenToggle = isToggle && (
+  const isHiddenToggle = tag === "input" && (inputType === "checkbox" || inputType === "radio") && (
     style.display === "none" || style.visibility === "hidden"
     || rawRect.width <= 1 || rawRect.height <= 1
     || style.clip === "rect(0px, 0px, 0px, 0px)" || style.clipPath === "inset(50%)"
@@ -162,58 +136,68 @@ _CDP_CLICK_PROBE_JS = """function(opts) {
       const st = win.getComputedStyle(n);
       return st.display !== "none" && st.visibility !== "hidden" && Number.parseFloat(st.opacity) > 0 && st.pointerEvents !== "none";
     };
-    let probeTarget = null, probeIsLabel = false;
-    if (label && isVis(label) && pickRect(label)) { probeTarget = label; probeIsLabel = true; }
-    else if (pickRect(el)) { probeTarget = el; }
-    else if (el.parentElement && isVis(el.parentElement) && pickRect(el.parentElement)) { probeTarget = el.parentElement; }
+    const probeTarget = (label && isVis(label) && pickRect(label)) ? label
+      : pickRect(el) ? el
+      : (el.parentElement && isVis(el.parentElement) && pickRect(el.parentElement)) ? el.parentElement
+      : null;
     if (!probeTarget) return { status: "hidden" };
-    let tRect = pickRect(probeTarget);
-    if (tRect && isOffscreen(tRect)) { scrollInstant(probeTarget); tRect = pickRect(probeTarget); }
-    const tCenter = tRect ? clampedCenter(tRect) : null;
-    if (!tCenter) return { status: "outside_viewport" };
-    const topHit = pierceTopHit(tCenter[0], tCenter[1], probeTarget);
-    const unobstructed = Boolean(topHit && (
-      isIn(topHit, el)
-      || (probeIsLabel && isIn(topHit, label))
-      || (!probeIsLabel && isIn(el, topHit))
-    ));
-    if (!unobstructed) return { status: "obscured", blocker: desc(topHit) };
-    const outer = toMainViewportCoords(tCenter[0], tCenter[1]);
-    return outer.status === "ok" ? { status: "js_click" } : outer;
+    const probeIsLabel = probeTarget === label;
+    const testToggle = () => {
+      const tRect = pickRect(probeTarget);
+      const tCenter = tRect ? clampedCenter(tRect) : null;
+      if (!tCenter) return { status: tRect ? "outside_viewport" : "hidden" };
+      const topHit = pierceTopHit(tCenter[0], tCenter[1], probeTarget);
+      const ok = Boolean(topHit && (
+        isIn(topHit, el) || (probeIsLabel && isIn(topHit, label)) || (!probeIsLabel && isIn(el, topHit))
+      ));
+      return ok
+        ? { status: "hidden_toggle", needsCdpHitTest: inSubframe, localX: tCenter[0], localY: tCenter[1] }
+        : { status: "obscured", blocker: desc(topHit) };
+    };
+    let toggleRes = testToggle();
+    if (toggleRes.status !== "hidden_toggle") {
+      probeTarget.scrollIntoView?.({ block: "center", inline: "center", behavior: "instant" });
+      toggleRes = testToggle();
+    }
+    return toggleRes;
   }
 
   if (style.visibility === "hidden" || style.visibility === "collapse" || hasDisplayNone(el)) {
     return { status: "hidden" };
   }
-  let rect = pickRect(el), scrolled = false;
-  const scrollTarget = () => {
-    if (scrolled) return false;
-    scrolled = true;
-    scrollInstant(el);
-    rect = pickRect(el);
-    return Boolean(rect);
-  };
-  if (!rect) {
-    scrollTarget();
-    if (!rect) return isPlainLeft ? { status: "js_click" } : { status: "hidden" };
-  }
-  if (isOffscreen(rect) && !scrollTarget()) {
-    return isPlainLeft ? { status: "js_click" } : { status: "hidden" };
-  }
-  const hitTest = () => {
+  let rect = pickRect(el);
+  if (!rect) return { status: "hidden" };
+  const testLocal = () => {
     const center = rect ? clampedCenter(rect) : null;
     if (!center) return { status: rect ? "outside_viewport" : "hidden" };
-    const [cx, cy] = center;
-    const topHit = pierceTopHit(cx, cy, el);
-    const slottedHit = Boolean(el.assignedSlot && topHit && isIn(topHit, el.assignedSlot));
-    if (!topHit || (!isIn(topHit, el) && !isAssociatedLabel(topHit) && !slottedHit)) {
+    const topHit = pierceTopHit(center[0], center[1], el);
+    const slotted = Boolean(el.assignedSlot && topHit && isIn(topHit, el.assignedSlot));
+    if (!topHit || (!isIn(topHit, el) && !isLabelFor(topHit) && !slotted)) {
       return { status: "obscured", blocker: desc(topHit) };
     }
-    return toMainViewportCoords(cx, cy);
+    return { status: "ok", needsCdpHitTest: inSubframe };
   };
-  let res = hitTest();
-  if (res.status !== "ok" && !scrolled && scrollTarget()) res = hitTest();
+  let res = testLocal();
+  if (res.status !== "ok") {
+    el.scrollIntoView?.({ block: "center", inline: "center", behavior: "instant" });
+    rect = pickRect(el);
+    res = testLocal();
+  }
   return res;
+}"""
+
+_IS_HIT_TARGET_JS = """function(hit) {
+  const el = this;
+  for (let n = hit; n; n = n.parentNode || n.host || null) {
+    if (n === el) return true;
+    if (n.nodeType === 1 && (n.tagName || "").toLowerCase() === "label" && n.control === el) return true;
+  }
+  if (el.assignedSlot) {
+    for (let n = hit; n; n = n.parentNode || n.host || null) {
+      if (n === el.assignedSlot) return true;
+    }
+  }
+  return false;
 }"""
 
 _JS_CLICK_FALLBACK_JS = """function() {
@@ -335,9 +319,20 @@ _PROBE_STATUS_ERRORS: dict[str, str] = {
 }
 
 
+class _OutsideViewportError(RuntimeError):
+    """Internal signal that a resolved CDP quad has no intersection with the visible viewport."""
+
+
 @dataclass(frozen=True, slots=True)
 class ResolvedRef:
-    """Target descriptor for a snapshot ref or raw CSS selector."""
+    """Target descriptor for a snapshot ref or raw CSS selector.
+
+    Pointer and scroll actions (``click``, ``hover``, ``drag``, ``scroll``) prefer warm CDP targeting whenever
+    ``has_cdp_target`` is True so they stay focus-free and surface stale ``backend_dom_node_id`` nodes as
+    ``BrowserRefError`` instead of silently re-targeting a positional CSS selector. Form, eval, screenshot, and
+    upload actions use ``needs_cdp_targeting`` so main-frame light-DOM refs keep Playwright's form/media helpers
+    while Shadow DOM, iframe, and selector-less refs route through warm CDP.
+    """
 
     ref: str | None
     selector: str | None
@@ -356,7 +351,7 @@ class ResolvedRef:
 
     @property
     def has_cdp_target(self) -> bool:
-        """Return whether this ref carries a CDP ``backend_dom_node_id``."""
+        """Return whether this ref carries a CDP ``backend_dom_node_id`` for warm pointer/scroll dispatch."""
         return self.backend_dom_node_id is not None
 
     @property
@@ -406,6 +401,19 @@ async def _cdp_send(
     return await asyncio.wait_for(call, timeout=timeout_s)
 
 
+async def _cdp_try(
+    cdp: CDPSession,
+    method: str,
+    params: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        return await _cdp_send(cdp, method, params)
+    except Exception as exc:
+        if is_session_detach_error(exc):
+            raise
+        return None
+
+
 async def _call_cdp_function(
     cdp: CDPSession,
     object_id: str,
@@ -430,16 +438,24 @@ async def _call_cdp_function(
     response = await _cdp_send(cdp, "Runtime.callFunctionOn", payload, timeout_s=timeout_s)
     if "exceptionDetails" in response:
         details = response["exceptionDetails"]
-        description = (details.get("exception") or {}).get("description") or details.get("text") or "CDP JS call failed"
-        raise RuntimeError(str(description))
+        exc_obj = details.get("exception") if isinstance(details, dict) else None
+        exc_obj_id = exc_obj.get("objectId") if isinstance(exc_obj, dict) else None
+        try:
+            description = (
+                (exc_obj.get("description") if isinstance(exc_obj, dict) else None)
+                or (details.get("text") if isinstance(details, dict) else None)
+                or "CDP JS call failed"
+            )
+            raise RuntimeError(str(description))
+        finally:
+            if isinstance(exc_obj_id, str):
+                await release_remote_object(cdp, exc_obj_id)
     return (response.get("result") or {}).get("value")
 
 
 def _find_live_oopif_frame(page: Page, target: ResolvedRef) -> Frame | None:
-    if target.oopif_frame is not None:
-        live = target.oopif_frame()
-        if live is not None and not live.is_detached():
-            return live
+    if target.oopif_frame is not None and (live := target.oopif_frame()) is not None and not live.is_detached():
+        return live
     if target.frame_url:
         for frame in getattr(page, "frames", ()) or ():
             if not frame.is_detached() and getattr(frame, "url", None) == target.frame_url:
@@ -487,8 +503,7 @@ async def _sync_oopif_paint(page: Page) -> None:
 
 async def _oopif_offset(frame: Frame, *, timeout_s: float = CDP_ACTION_TIMEOUT_SECONDS) -> tuple[float, float]:
     """Return ``frame``'s live main-viewport content-box origin (accounting for borders, padding, and nesting)."""
-    total_x = 0.0
-    total_y = 0.0
+    total_x = total_y = 0.0
     for ancestor in _oopif_frame_chain(frame):
         with suppress(Exception):
             fe = await asyncio.wait_for(ancestor.frame_element(), timeout=timeout_s)
@@ -511,17 +526,14 @@ async def _oopif_offset(frame: Frame, *, timeout_s: float = CDP_ACTION_TIMEOUT_S
 
 @asynccontextmanager
 async def _open_target_cdp(page: Page, target: ResolvedRef) -> AsyncIterator[tuple[CDPSession, Frame | None]]:
-    context = getattr(page, "context", None)
-    new_cdp_session = getattr(context, "new_cdp_session", None)
+    new_cdp_session = getattr(getattr(page, "context", None), "new_cdp_session", None)
     if new_cdp_session is None or not callable(new_cdp_session):
         msg = f"CDP targeting unavailable for ref {target.ref!r}"
         raise RuntimeError(msg)
     frame: Frame | None = None
-    if target.is_oopif:
-        frame = _find_live_oopif_frame(page, target)
-        if frame is None:
-            msg = f"Target iframe for ref {target.ref!r} is no longer attached"
-            raise RuntimeError(msg)
+    if target.is_oopif and (frame := _find_live_oopif_frame(page, target)) is None:
+        msg = f"Target iframe for ref {target.ref!r} is no longer attached"
+        raise RuntimeError(msg)
     cdp: CDPSession = await asyncio.wait_for(
         new_cdp_session(frame if frame is not None else page),
         timeout=CDP_ACTION_TIMEOUT_SECONDS,
@@ -529,7 +541,7 @@ async def _open_target_cdp(page: Page, target: ResolvedRef) -> AsyncIterator[tup
     try:
         yield cdp, frame
     finally:
-        await detach_cdp_session(cdp, timeout_s=_CDP_DETACH_TIMEOUT_SECONDS)
+        await detach_cdp_session(cdp, timeout_s=CDP_DETACH_TIMEOUT_SECONDS)
 
 
 async def _run_with_target_cdp[T](
@@ -537,25 +549,193 @@ async def _run_with_target_cdp[T](
     target: ResolvedRef,
     warm_cdp: WarmCDPSession | None,
     operation: Callable[[CDPSession, Frame | None], Awaitable[T]],
+    *,
+    retry_on_detach: bool = True,
 ) -> T:
     if target.is_oopif or warm_cdp is None:
         async with _open_target_cdp(page, target) as (cdp, oopif_frame):
             return await operation(cdp, oopif_frame)
-    for attempt in range(2):
-        cdp, reused = await warm_cdp.acquire(timeout_s=CDP_ACTION_TIMEOUT_SECONDS)
+    return await warm_cdp.run(
+        lambda cdp: operation(cdp, None),
+        timeout_s=CDP_ACTION_TIMEOUT_SECONDS,
+        retry_on_detach=retry_on_detach,
+    )
+
+
+def _quad_bounds(quad: Sequence[Any]) -> tuple[float, float, float, float] | None:
+    if len(quad) < 8:
+        return None
+    xs = [float(quad[i]) for i in range(0, 8, 2)]
+    ys = [float(quad[i]) for i in range(1, 8, 2)]
+    min_x, max_x, min_y, max_y = min(xs), max(xs), min(ys), max(ys)
+    return (min_x, min_y, max_x, max_y) if max_x > min_x and max_y > min_y else None
+
+
+async def _get_layout_metrics(cdp: CDPSession) -> tuple[float, float, float, float] | None:
+    metrics = await _cdp_try(cdp, "Page.getLayoutMetrics")
+    if metrics is None:
+        return None
+    vp = metrics.get("cssVisualViewport") or metrics.get("visualViewport") or metrics.get("cssLayoutViewport")
+    if not isinstance(vp, dict):
+        return None
+    width, height = float(vp.get("clientWidth") or 0.0), float(vp.get("clientHeight") or 0.0)
+    return (
+        (float(vp.get("pageX") or 0.0), float(vp.get("pageY") or 0.0), width, height)
+        if width > 0 and height > 0
+        else None
+    )
+
+
+async def _fetch_cdp_quads(cdp: CDPSession, backend_node_id: int) -> list[tuple[float, float, float, float]]:
+    raw = await _cdp_try(cdp, "DOM.getContentQuads", {"backendNodeId": backend_node_id})
+    quads = [
+        bounds
+        for quad in (raw.get("quads") if raw else None) or ()
+        if isinstance(quad, list) and (bounds := _quad_bounds(quad)) is not None
+    ]
+    if quads:
+        return quads
+    box = await _cdp_send(cdp, "DOM.getBoxModel", {"backendNodeId": backend_node_id})
+    model = box.get("model") or {}
+    for key in ("content", "padding", "border"):
+        quad = model.get(key)
+        if isinstance(quad, list) and (bounds := _quad_bounds(quad)) is not None:
+            return [bounds]
+    msg = "Target element has no visible box model"
+    raise RuntimeError(msg)
+
+
+async def _get_cdp_element_box(
+    cdp: CDPSession,
+    backend_node_id: int,
+    *,
+    viewport_size: tuple[float, float] | None = None,
+    clip_box: tuple[float, float, float, float] | None = None,
+    offset: tuple[float, float] = (0.0, 0.0),
+    require_in_viewport: bool = False,
+) -> tuple[float, float, float, float, float, float]:
+    """Return ``(cx, cy, min_x, min_y, width, height)`` in main-viewport coords via CDP quads/box model."""
+    quads = await _fetch_cdp_quads(cdp, backend_node_id)
+    vis_l, vis_t = 0.0, 0.0
+    vis_r, vis_b = viewport_size if viewport_size is not None else (float("inf"), float("inf"))
+    if clip_box is not None:
+        vis_l, vis_t = max(vis_l, clip_box[0]), max(vis_t, clip_box[1])
+        vis_r, vis_b = min(vis_r, clip_box[2]), min(vis_b, clip_box[3])
+
+    chosen, visible_rect = quads[0], None
+    if viewport_size is not None or clip_box is not None:
+        for quad in quads:
+            left, top = max(vis_l, quad[0]), max(vis_t, quad[1])
+            right, bottom = min(vis_r, quad[2]), min(vis_b, quad[3])
+            if right > left and bottom > top:
+                chosen, visible_rect = quad, (left, top, right, bottom)
+                break
+        if visible_rect is None and require_in_viewport:
+            raise _OutsideViewportError
+
+    ox, oy = offset
+    min_x, min_y, max_x, max_y = chosen[0] + ox, chosen[1] + oy, chosen[2] + ox, chosen[3] + oy
+    if visible_rect is not None:
+        cx, cy = (visible_rect[0] + visible_rect[2]) / 2.0 + ox, (visible_rect[1] + visible_rect[3]) / 2.0 + oy
+    else:
+        cx, cy = (min_x + max_x) / 2.0, (min_y + max_y) / 2.0
+    return cx, cy, min_x, min_y, max_x - min_x, max_y - min_y
+
+
+async def _get_frame_owner_box(
+    cdp: CDPSession,
+    frame_id: str,
+) -> tuple[int | None, tuple[float, float, float, float] | None]:
+    owner = await _cdp_try(cdp, "DOM.getFrameOwner", {"frameId": frame_id})
+    owner_bid = owner.get("backendNodeId") if owner else None
+    if not isinstance(owner_bid, int):
+        return None, None
+    box = await _cdp_try(cdp, "DOM.getBoxModel", {"backendNodeId": owner_bid})
+    quad = (box.get("model") or {}).get("content") if box else None
+    return owner_bid, (_quad_bounds(quad) if isinstance(quad, list) else None)
+
+
+async def _describe_backend_node(cdp: CDPSession, backend_node_id: int | None) -> str:
+    desc = (
+        await _cdp_try(cdp, "DOM.describeNode", {"backendNodeId": backend_node_id})
+        if isinstance(backend_node_id, int)
+        else None
+    )
+    node = (desc.get("node") or {}) if desc else {}
+    if not node:
+        return "another element"
+    tag = str(node.get("localName") or node.get("nodeName") or "node").lower()
+    raw_attrs = node.get("attributes")
+    attrs: list[Any] = raw_attrs if isinstance(raw_attrs, list) else []
+    node_id = next((f"#{attrs[i + 1]}" for i in range(0, len(attrs) - 1, 2) if attrs[i] == "id" and attrs[i + 1]), "")
+    return f"<{tag}{node_id}>"
+
+
+async def _verify_cdp_hit_test(
+    cdp: CDPSession,
+    target: ResolvedRef,
+    *,
+    doc_x: int,
+    doc_y: int,
+    owner_bid: int | None,
+    backend_node_id: int | None = None,
+    obj_id: str | None = None,
+    allow_same_frame: bool = False,
+) -> None:
+    """Verify page-coordinate hit testing via ``DOM.getNodeForLocation`` so parent overlays block iframe clicks."""
+    loc = await _cdp_try(cdp, "DOM.getNodeForLocation", {"x": doc_x, "y": doc_y, "includeUserAgentShadowDOM": True})
+    if loc is None:
+        _raise_cdp_probe_error(target, {"status": "obscured", "blocker": "unknown element"})
+    hit_bid, hit_frame_id = loc.get("backendNodeId"), loc.get("frameId")
+    if (backend_node_id is not None and hit_bid == backend_node_id) or (owner_bid is not None and hit_bid == owner_bid):
+        return
+    if allow_same_frame and target.frame_id is not None and hit_frame_id == target.frame_id:
+        return
+    if obj_id is not None and isinstance(hit_bid, int) and (target.frame_id is None or hit_frame_id == target.frame_id):
         try:
-            return await operation(cdp, None)
-        except TimeoutError:
-            await warm_cdp.invalidate(fast=True)
-            raise
+            async with _resolved_object_id(cdp, hit_bid) as hit_obj_id:
+                if await _call_cdp_function(cdp, obj_id, _IS_HIT_TARGET_JS, arguments=[{"objectId": hit_obj_id}]):
+                    return
         except Exception as exc:
             if is_session_detach_error(exc):
-                await warm_cdp.invalidate(fast=True)
-                if reused and attempt == 0:
-                    continue
-            raise
-    msg = f"Failed to acquire warm CDP session for ref {target.ref!r}"
-    raise RuntimeError(msg)
+                raise
+    blocker = await _describe_backend_node(cdp, hit_bid if isinstance(hit_bid, int) else None)
+    _raise_cdp_probe_error(target, {"status": "obscured", "blocker": blocker})
+
+
+async def _verify_hidden_toggle_frame_hit(
+    cdp: CDPSession,
+    target: ResolvedRef,
+    *,
+    local_x: float,
+    local_y: float,
+) -> None:
+    if not target.frame_id:
+        return
+    owner_bid, owner_box = await _get_frame_owner_box(cdp, target.frame_id)
+    if owner_bid is None or owner_box is None:
+        return
+    metrics = await _get_layout_metrics(cdp)
+    vp_x, vp_y = owner_box[0] + local_x, owner_box[1] + local_y
+    if metrics is not None and (vp_x < 0.0 or vp_y < 0.0 or vp_x >= metrics[2] or vp_y >= metrics[3]):
+        with suppress(Exception):
+            await _cdp_send(cdp, "DOM.scrollIntoViewIfNeeded", {"backendNodeId": owner_bid})
+        owner_bid, owner_box = await _get_frame_owner_box(cdp, target.frame_id)
+        metrics = await _get_layout_metrics(cdp)
+        if owner_box is None:
+            _raise_cdp_probe_error(target, {"status": "outside_viewport"})
+        vp_x, vp_y = owner_box[0] + local_x, owner_box[1] + local_y
+        if metrics is not None and (vp_x < 0.0 or vp_y < 0.0 or vp_x >= metrics[2] or vp_y >= metrics[3]):
+            _raise_cdp_probe_error(target, {"status": "outside_viewport"})
+    page_x, page_y = (metrics[0], metrics[1]) if metrics is not None else (0.0, 0.0)
+    await _verify_cdp_hit_test(
+        cdp,
+        target,
+        doc_x=round(vp_x + page_x),
+        doc_y=round(vp_y + page_y),
+        owner_bid=owner_bid,
+        allow_same_frame=True,
+    )
 
 
 async def _scroll_and_box(
@@ -573,17 +753,7 @@ async def _scroll_and_box(
         ox, oy = await _oopif_offset(oopif_frame)
     else:
         ox, oy = 0.0, 0.0
-    box = await _cdp_send(cdp, "DOM.getBoxModel", {"backendNodeId": backend_node_id})
-    model = box.get("model") or {}
-    quad = model.get("content") or model.get("border")
-    if not isinstance(quad, list) or len(quad) < 8:
-        msg = "Target element has no visible box model"
-        raise RuntimeError(msg)
-    xs = [float(quad[i]) + ox for i in range(0, 8, 2)]
-    ys = [float(quad[i]) + oy for i in range(1, 8, 2)]
-    min_x, max_x = min(xs), max(xs)
-    min_y, max_y = min(ys), max(ys)
-    return (min_x + max_x) / 2.0, (min_y + max_y) / 2.0, min_x, min_y, max_x - min_x, max_y - min_y
+    return await _get_cdp_element_box(cdp, backend_node_id, offset=(ox, oy))
 
 
 async def _cdp_scroll_and_box(
@@ -599,6 +769,7 @@ async def _cdp_scroll_and_box(
         target,
         warm_cdp,
         lambda cdp, oopif_frame: _scroll_and_box(page, cdp, backend_node_id, oopif_frame),
+        retry_on_detach=True,
     )
 
 
@@ -628,7 +799,9 @@ async def _call_target_js(
     arguments: list[dict[str, Any]] | None = None,
     await_promise: bool = False,
     scroll_first: bool = False,
+    user_gesture: bool = False,
     warm_cdp: WarmCDPSession | None = None,
+    retry_on_detach: bool = False,
 ) -> Any:  # noqa: ANN401 - JS return value
     assert target.backend_dom_node_id is not None
     backend_node_id = target.backend_dom_node_id
@@ -646,12 +819,13 @@ async def _call_target_js(
                 function_declaration,
                 arguments=arguments,
                 await_promise=await_promise,
+                user_gesture=user_gesture,
             )
 
-    return await _run_with_target_cdp(page, target, warm_cdp, _run)
+    return await _run_with_target_cdp(page, target, warm_cdp, _run, retry_on_detach=retry_on_detach)
 
 
-def _raise_cdp_probe_error(target: ResolvedRef, probe: Mapping[str, Any]) -> None:
+def _raise_cdp_probe_error(target: ResolvedRef, probe: Mapping[str, Any]) -> NoReturn:
     label = target.display_target or target.ref or "target"
     status = str(probe.get("status") or "hidden")
     if status == "obscured":
@@ -660,6 +834,47 @@ def _raise_cdp_probe_error(target: ResolvedRef, probe: Mapping[str, Any]) -> Non
         raise RuntimeError(msg)
     template = _PROBE_STATUS_ERRORS.get(status, "Element {label!r} is not visible")
     raise RuntimeError(template.format(label=label))
+
+
+async def _resolve_cdp_click_point(
+    cdp: CDPSession,
+    target: ResolvedRef,
+    backend_node_id: int,
+    obj_id: str,
+    oopif_frame: Frame | None,
+    *,
+    needs_cdp_hit_test: bool,
+) -> tuple[float, float]:
+    metrics = await _get_layout_metrics(cdp)
+    page_x, page_y = (metrics[0], metrics[1]) if metrics is not None else (0.0, 0.0)
+    viewport_size = (metrics[2], metrics[3]) if metrics is not None else None
+    owner_bid: int | None = None
+    clip_box: tuple[float, float, float, float] | None = None
+    if needs_cdp_hit_test and oopif_frame is None and target.frame_id:
+        owner_bid, clip_box = await _get_frame_owner_box(cdp, target.frame_id)
+    ox, oy = await _oopif_offset(oopif_frame) if oopif_frame is not None else (0.0, 0.0)
+    try:
+        cx, cy, _, _, _, _ = await _get_cdp_element_box(
+            cdp,
+            backend_node_id,
+            viewport_size=viewport_size,
+            clip_box=clip_box,
+            offset=(ox, oy),
+            require_in_viewport=True,
+        )
+    except _OutsideViewportError:
+        _raise_cdp_probe_error(target, {"status": "outside_viewport"})
+    if needs_cdp_hit_test and oopif_frame is None:
+        await _verify_cdp_hit_test(
+            cdp,
+            target,
+            doc_x=round(cx + page_x),
+            doc_y=round(cy + page_y),
+            owner_bid=owner_bid,
+            backend_node_id=backend_node_id,
+            obj_id=obj_id,
+        )
+    return cx, cy
 
 
 async def _cdp_click(
@@ -675,9 +890,13 @@ async def _cdp_click(
     backend_node_id = target.backend_dom_node_id
     is_plain_left = button == "left" and click_count == 1 and not modifiers
 
-    async def _probe_or_js_click(cdp: CDPSession, oopif_frame: Frame | None) -> tuple[float, float] | None:
+    async def _probe(cdp: CDPSession, oopif_frame: Frame | None) -> tuple[float, float] | None:
         if oopif_frame is not None:
             await _scroll_frame_chain_into_view(oopif_frame)
+        with suppress(Exception):
+            await _cdp_send(cdp, "DOM.scrollIntoViewIfNeeded", {"backendNodeId": backend_node_id})
+        if oopif_frame is not None:
+            await _sync_oopif_paint(page)
         async with _resolved_object_id(cdp, backend_node_id) as obj_id:
             probe = await _call_cdp_function(
                 cdp,
@@ -688,30 +907,46 @@ async def _cdp_click(
             if not isinstance(probe, dict):
                 msg = f"Could not inspect target {target.display_target or repr(target.ref)}"
                 raise RuntimeError(msg)  # noqa: TRY004
-            status = probe.get("status")
-            if status == "js_click":
-                await _call_cdp_function(cdp, obj_id, _JS_CLICK_FALLBACK_JS, user_gesture=True)
+            status, needs_cdp_hit_test = probe.get("status"), bool(probe.get("needsCdpHitTest"))
+            if status == "hidden_toggle":
+                if needs_cdp_hit_test and oopif_frame is None:
+                    await _verify_hidden_toggle_frame_hit(
+                        cdp,
+                        target,
+                        local_x=float(probe["localX"]),
+                        local_y=float(probe["localY"]),
+                    )
                 return None
             if status != "ok":
                 _raise_cdp_probe_error(target, probe)
-            cx, cy = float(probe["cx"]), float(probe["cy"])
-        if oopif_frame is not None:
-            await _sync_oopif_paint(page)
-            ox, oy = await _oopif_offset(oopif_frame)
-            cx += ox
-            cy += oy
-        return cx, cy
+            return await _resolve_cdp_click_point(
+                cdp,
+                target,
+                backend_node_id,
+                obj_id,
+                oopif_frame,
+                needs_cdp_hit_test=needs_cdp_hit_test,
+            )
 
-    coords = await _run_with_target_cdp(page, target, warm_cdp, _probe_or_js_click)
-    if coords is not None:
-        await dispatch_mouse_click(
+    coords = await _run_with_target_cdp(page, target, warm_cdp, _probe, retry_on_detach=True)
+    if coords is None:
+        await _call_target_js(
             page,
-            coords[0],
-            coords[1],
-            button=button,
-            click_count=click_count,
-            modifiers=modifiers,
+            target,
+            _JS_CLICK_FALLBACK_JS,
+            user_gesture=True,
+            warm_cdp=warm_cdp,
+            retry_on_detach=False,
         )
+        return
+    await dispatch_mouse_click(
+        page,
+        coords[0],
+        coords[1],
+        button=button,
+        click_count=click_count,
+        modifiers=modifiers,
+    )
 
 
 async def _cdp_hover(page: Page, target: ResolvedRef, *, warm_cdp: WarmCDPSession | None = None) -> None:
@@ -727,6 +962,7 @@ async def _cdp_fill(page: Page, target: ResolvedRef, value: str, *, warm_cdp: Wa
         arguments=[{"value": value}],
         scroll_first=True,
         warm_cdp=warm_cdp,
+        retry_on_detach=False,
     )
 
 
@@ -748,11 +984,7 @@ async def _cdp_type(
                 await _scroll_frame_chain_into_view(oopif_frame)
             with suppress(Exception):
                 await _cdp_send(cdp, "DOM.scrollIntoViewIfNeeded", {"backendNodeId": backend_node_id})
-            try:
-                await _cdp_send(cdp, "DOM.focus", {"backendNodeId": backend_node_id})
-            except Exception as exc:
-                if is_session_detach_error(exc):
-                    raise
+            if await _cdp_try(cdp, "DOM.focus", {"backendNodeId": backend_node_id}) is None:
                 async with _resolved_object_id(cdp, backend_node_id) as obj_id:
                     await _call_cdp_function(
                         cdp,
@@ -761,7 +993,7 @@ async def _cdp_type(
                         user_gesture=True,
                     )
 
-        await _run_with_target_cdp(page, target, warm_cdp, _focus_node)
+        await _run_with_target_cdp(page, target, warm_cdp, _focus_node, retry_on_detach=True)
         await page.keyboard.type(text, delay=75)
     else:
         await _cdp_fill(page, target, text, warm_cdp=warm_cdp)
@@ -825,6 +1057,7 @@ async def _cdp_select(
         _SELECT_OPTIONS_JS,
         arguments=[{"value": values}],
         warm_cdp=warm_cdp,
+        retry_on_detach=False,
     )
     if not matched:
         msg = f"No matching <option> found for values {values!r}"
@@ -838,13 +1071,14 @@ async def cdp_evaluate(
     *,
     warm_cdp: WarmCDPSession | None = None,
 ) -> Any:  # noqa: ANN401 - JS value
-    """Evaluate ``fn`` against a CDP-addressed element."""
+    """Evaluate ``fn`` against a CDP-addressed element without auto-retrying side effects."""
     return await _call_target_js(
         page,
         target,
         f"function() {{ const __fn = ({fn}); return typeof __fn === 'function' ? __fn(this) : __fn; }}",
         await_promise=True,
         warm_cdp=warm_cdp,
+        retry_on_detach=False,
     )
 
 
@@ -870,7 +1104,7 @@ async def cdp_set_input_files(
     *,
     warm_cdp: WarmCDPSession | None = None,
 ) -> None:
-    """Attach files to a CDP-addressed ``<input type=file>`` element."""
+    """Attach files to a CDP-addressed ``<input type=file>`` element without auto-retrying side effects."""
     assert target.backend_dom_node_id is not None
     backend_node_id = target.backend_dom_node_id
     await _run_with_target_cdp(
@@ -882,6 +1116,7 @@ async def cdp_set_input_files(
             "DOM.setFileInputFiles",
             {"files": staged_paths, "backendNodeId": backend_node_id},
         ),
+        retry_on_detach=False,
     )
 
 
@@ -1017,6 +1252,7 @@ async def dispatch_scroll(
             _SCROLL_JS,
             arguments=[{"value": scroll_opts}],
             warm_cdp=warm_cdp,
+            retry_on_detach=False,
         )
     else:
         locator = page.locator(_require_selector(target)).first

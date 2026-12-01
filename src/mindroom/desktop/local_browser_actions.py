@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -106,6 +107,10 @@ class LocalBrowserActionHost(Protocol):
         """Return the primary browser context."""
         ...
 
+    async def open_background_page(self, context: BrowserContext) -> Page:
+        """Open a new tab in the background without stealing active tab focus."""
+        ...
+
     async def install_page_route(self, page: Page) -> None:
         """Install the private-network fetch guard on a bridge-owned page."""
         ...
@@ -158,14 +163,15 @@ async def _run_open(host: LocalBrowserActionHost, parameters: dict[str, object])
 
     async def do_open() -> tuple[str, str, str, dict[str, Any] | None]:
         context = await host.primary_context()
-        page = await context.new_page()
+        page = await context.new_page() if focus else await host.open_background_page(context)
         host.owned_pages.add(page)
         target_id = host.registry.register(page, attach_dialog_handler=True)
         if host.mode in {"cdp", "extension"}:
             await host.install_page_route(page)
         host.registry.active_target_id = target_id
         if focus:
-            await host.activate_tab(target_id, page)
+            with suppress(Exception):
+                await host.activate_tab(target_id, page)
         async with pc.browser_settle_scope(page, max_wait_ms=resolved_settle):
             await pc.goto_page(page, validated_url, timeout_ms=pc.DEFAULT_TIMEOUT_MS)
         title, url = await page.title(), page.url
@@ -309,7 +315,7 @@ async def _run_snapshot(host: LocalBrowserActionHost, parameters: dict[str, obje
             compact=optional_browser_bool(parameters, "compact"),
             depth=optional_browser_positive_int(parameters, "depth"),
             selector=optional_browser_str(parameters, "selector"),
-            diff=True if raw_diff is None else raw_diff,
+            diff=bool(raw_diff),
         ),
     )
     if "snapshot" in snapshot_payload and isinstance(snapshot_payload["snapshot"], str):

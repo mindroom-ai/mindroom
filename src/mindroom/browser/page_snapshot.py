@@ -333,7 +333,7 @@ async def capture_snapshot(
     compact: bool | None = None,
     depth: int | None = None,
     selector: str | None = None,
-    diff: bool = True,
+    diff: bool = False,
 ) -> dict[str, Any]:
     """Capture a CDP AX + DOMSnapshot (or DOM fallback) snapshot and refresh tab ref targets."""
     fmt = "aria" if snapshot_format == "aria" else "ai"

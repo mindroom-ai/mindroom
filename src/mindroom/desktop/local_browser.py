@@ -514,6 +514,82 @@ class LocalPlaywrightDesktopBrowser:
             return target_id if await self._extension.close_unattached_tab(target_id) else None
         return None
 
+    @staticmethod
+    async def _lookup_browser_context_id(
+        new_page_cdp: Callable[[Page], Awaitable[Any]] | None,
+        existing_page: Page,
+        *,
+        reuse_cdp: Any | None = None,  # noqa: ANN401
+    ) -> str | None:
+        if reuse_cdp is None and new_page_cdp is None:
+            return None
+        page_cdp: Any = None
+        try:
+            with suppress(Exception):
+                if reuse_cdp is not None:
+                    page_cdp = reuse_cdp
+                else:
+                    assert new_page_cdp is not None
+                    page_cdp = await new_page_cdp(existing_page)
+                target_info = await page_cdp.send("Target.getTargetInfo")
+                raw_bcid = (
+                    (target_info.get("targetInfo") or {}).get("browserContextId")
+                    if isinstance(target_info, dict)
+                    else None
+                )
+                if isinstance(raw_bcid, str) and raw_bcid:
+                    return raw_bcid
+        finally:
+            if page_cdp is not None and page_cdp is not reuse_cdp:
+                with suppress(Exception):
+                    await page_cdp.detach()
+        return None
+
+    async def open_background_page(self, context: BrowserContext) -> Page:
+        """Open a new tab without stealing foreground focus in ``profile``/``cdp`` modes."""
+        existing_page = next((p for p in context.pages if not p.is_closed()), None)
+        expect_event = getattr(context, "expect_event", None)
+        if self._mode not in {"profile", "cdp"} or existing_page is None or not callable(expect_event):
+            return await context.new_page()
+        browser = getattr(context, "browser", None) or self._browser
+        new_browser_cdp = getattr(browser, "new_browser_cdp_session", None)
+        new_page_cdp = getattr(context, "new_cdp_session", None)
+        if not callable(new_browser_cdp) and not callable(new_page_cdp):
+            return await context.new_page()
+        cdp: Any = None
+        created_target_id: str | None = None
+        try:
+            if callable(new_browser_cdp):
+                cdp = await new_browser_cdp()
+                reuse_cdp = None
+            else:
+                assert callable(new_page_cdp)
+                cdp = await new_page_cdp(existing_page)
+                reuse_cdp = cdp
+            params: dict[str, Any] = {"url": "about:blank", "background": True}
+            bcid = await self._lookup_browser_context_id(
+                new_page_cdp if callable(new_page_cdp) else None,
+                existing_page,
+                reuse_cdp=reuse_cdp,
+            )
+            if bcid is not None:
+                params["browserContextId"] = bcid
+            async with expect_event("page", timeout=5_000) as page_info:
+                created = await cdp.send("Target.createTarget", params)
+                raw_tid = created.get("targetId") if isinstance(created, dict) else None
+                if isinstance(raw_tid, str) and raw_tid:
+                    created_target_id = raw_tid
+            return cast("Page", await page_info.value)
+        except Exception:
+            if cdp is not None and created_target_id is not None:
+                with suppress(Exception):
+                    await cdp.send("Target.closeTarget", {"targetId": created_target_id})
+            return await context.new_page()
+        finally:
+            if cdp is not None:
+                with suppress(Exception):
+                    await cdp.detach()
+
     async def primary_context(self) -> BrowserContext:
         """Return the primary context for opening a new bridge-owned tab."""
         contexts = self._contexts()

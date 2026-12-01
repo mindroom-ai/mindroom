@@ -82,13 +82,15 @@ def _render_delta_text(url: str, title: str, diff: BrowserSnapshotDiff) -> str:
     if not (diff.added or diff.changed or diff.removed):
         summary = (
             f"Snapshot diff (rev {diff.revision}, base rev {diff.base_revision}): "
-            f"no changes ({diff.unchanged_count} unchanged)"
+            f"no changes ({diff.unchanged_count} unchanged). "
+            "Pass diff=false for full element list."
         )
     else:
         summary = (
             f"Snapshot diff (rev {diff.revision}, base rev {diff.base_revision}): "
             f"+{len(diff.added)} added, ~{len(diff.changed)} changed, "
-            f"-{len(diff.removed)} removed, {diff.unchanged_count} unchanged"
+            f"-{len(diff.removed)} removed, {diff.unchanged_count} unchanged. "
+            "Pass diff=false for full element list."
         )
     return "\n".join([f"URL: {url}", f"Title: {title}", summary, *body])
 
@@ -156,7 +158,7 @@ def compute_snapshot_diff(
     selector: str | None,
     limit: int = 200,
     depth: int = 12,
-    diff_enabled: bool = True,
+    diff_enabled: bool = False,
 ) -> BrowserSnapshotDiffResult:
     """Compute a full snapshot or compact incremental delta against ``previous``."""
     revision = 1 if previous is None else previous.revision + 1
