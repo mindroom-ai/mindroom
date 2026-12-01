@@ -8,7 +8,7 @@ private let desktopShellApprovalArmingDelay = Duration.seconds(1)
 struct DesktopShellApprovalView: View {
     @ObservedObject var store: DesktopControlStore
     @State private var confirmation: DesktopShellConfirmation?
-    @State private var armedRequestID: String?
+    @State private var armedApprovalID: String?
 
     var body: some View {
         AppSectionCard {
@@ -78,22 +78,23 @@ struct DesktopShellApprovalView: View {
                 Button("Reject") { store.decideShell(request, .reject) }
                 Button("Approve Once") { store.decideShell(request, .approveOnce) }
                     .buttonStyle(.borderedProminent)
-                    .disabled(armedRequestID != request.requestID)
+                    .disabled(armedApprovalID != request.approvalID)
                 Menu("Approve & Allow…") {
                     ForEach(DesktopShellAutoApproval.choices) { approval in
                         Button(approval.title) { confirmation = DesktopShellConfirmation(request: request, approval: approval) }
                     }
                 }
                 .fixedSize()
-                .disabled(armedRequestID != request.requestID)
+                .disabled(armedApprovalID != request.approvalID)
                 Spacer()
                 revokeButton
             }
         }
         // A click aimed at the previous request, or made just as this one appears, must not approve it.
-        .task(id: request.requestID) {
+        .task(id: request.approvalID) {
+            armedApprovalID = nil
             try? await Task.sleep(for: desktopShellApprovalArmingDelay)
-            if !Task.isCancelled { armedRequestID = request.requestID }
+            if !Task.isCancelled { armedApprovalID = request.approvalID }
         }
     }
 
@@ -209,7 +210,7 @@ private struct DesktopShellConfirmation: Identifiable {
     let request: DesktopShellRequest?
     let approval: DesktopShellAutoApproval
 
-    var id: String { "\(request?.requestID ?? "grant")-\(approval.title)" }
+    var id: String { "\(request?.approvalID ?? "grant")-\(approval.title)" }
 
     var title: String {
         let duration = approval == .untilStopped ? "until you stop it" : "for \(approval.title.lowercased())"

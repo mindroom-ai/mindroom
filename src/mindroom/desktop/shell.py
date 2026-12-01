@@ -71,6 +71,13 @@ class DesktopShellRequest:
     max_runtime_seconds: float | None = None
 
 
+@dataclass(frozen=True)
+class _PendingApproval:
+    approval_id: str
+    request: DesktopShellRequest
+    deadline: float
+
+
 def _check_stream_offset(stream: SpoolStream, offset: int, *, label: str) -> None:
     if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
         message = f"Shell {label} offset must be a nonnegative integer."
@@ -173,7 +180,7 @@ class DesktopShell:
         self._clock = clock
         self._monotonic_clock = monotonic_clock
         self._leases: dict[str, float] = {}
-        self._pending: DesktopShellRequest | None = None
+        self._pending: _PendingApproval | None = None
         self._admitted_request: DesktopShellRequest | None = None
         # True from the moment a request needs a decision, including while it is held back behind agent input.
         self._awaiting_decision = False
@@ -273,12 +280,14 @@ class DesktopShell:
         return {
             "pending": (
                 {
-                    "request_id": pending.request_id,
-                    "requester_id": pending.requester_id,
-                    "agent_name": pending.agent_name,
-                    "command": pending.command,
-                    "cwd": pending.cwd,
-                    "expires_at_ms": pending.expires_at_ms,
+                    "approval_id": pending.approval_id,
+                    "controller_key": pending.request.controller_key,
+                    "request_id": pending.request.request_id,
+                    "requester_id": pending.request.requester_id,
+                    "agent_name": pending.request.agent_name,
+                    "command": pending.request.command,
+                    "cwd": pending.request.cwd,
+                    "expires_at_ms": pending.request.expires_at_ms,
                 }
                 if pending
                 else None
@@ -319,16 +328,16 @@ class DesktopShell:
 
     def decide(
         self,
-        command_id: str,
+        approval_id: str,
         *,
         approved: bool,
         auto_approve_seconds: int = 0,
         auto_approve_until_revoked: bool = False,
     ) -> None:
-        """Settle only the exact pending request ID from the local UI."""
+        """Settle only the exact helper-issued approval ID from the local UI."""
         pending = self._pending
         decision = self._decision
-        if self._closed or pending is None or decision is None or decision.done() or pending.request_id != command_id:
+        if self._closed or pending is None or decision is None or decision.done() or pending.approval_id != approval_id:
             message = "No matching pending shell command."
             raise DesktopShellError(message)
         if not isinstance(approved, bool) or not isinstance(auto_approve_until_revoked, bool):
@@ -342,12 +351,12 @@ class DesktopShell:
         ):
             message = "Auto-approval must be 0 or 60 to 3600 seconds, or until revoked."
             raise DesktopShellError(message)
-        if self._monotonic_clock() >= self._pending_deadline:
+        if self._monotonic_clock() >= pending.deadline:
             message = "Shell approval expired."
             raise DesktopShellError(message)
         if approved and (auto_approve_until_revoked or auto_approve_seconds):
             lease_until = math.inf if auto_approve_until_revoked else self._monotonic_clock() + auto_approve_seconds
-            self._leases[pending.controller_key] = lease_until
+            self._leases[pending.request.controller_key] = lease_until
         decision.set_result("approved" if approved else "denied")
         # The reply to this decision already shows the request as settled, so no approval surface keeps it live.
         self._pending = None
@@ -415,8 +424,8 @@ class DesktopShell:
             if self._monotonic_clock() >= deadline:
                 message = "Shell approval expired."
                 raise DesktopShellError(message)
-            self._pending = request
-            self._pending_deadline = deadline
+            approval_id = f"approval:{uuid.uuid4().hex}"
+            self._pending = _PendingApproval(approval_id=approval_id, request=request, deadline=deadline)
             self._decision = asyncio.get_running_loop().create_future()
             return await asyncio.wait_for(self._decision, max(0, deadline - self._monotonic_clock()))
         except TimeoutError as exc:
@@ -652,7 +661,7 @@ class DesktopShell:
                 and (controller_key is None or req_controller == controller_key)
             )
 
-        pending = self._pending
+        pending = self._pending.request if self._pending is not None else None
         decision = self._decision
         if (
             pending is not None
@@ -772,6 +781,7 @@ class DesktopShell:
             self._cancel_event.set()
             if self._decision is not None and not self._decision.done():
                 self._decision.set_result("cancelled")
+                self._pending = None
             self._registry.kill_all()
             for entry in self._handles.values():
                 entry.output.close()
@@ -785,6 +795,7 @@ class DesktopShell:
             self._cancel_event.set()
             if self._decision is not None and not self._decision.done():
                 self._decision.set_result("cancelled")
+                self._pending = None
         for handle in [h for h, entry in self._handles.items() if entry.controller_key == controller_key]:
             self._discard(handle)
 

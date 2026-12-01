@@ -663,7 +663,7 @@ class DesktopBridge:
 
     def decide_local_shell(
         self,
-        command_id: str,
+        approval_id: str,
         *,
         approved: bool,
         auto_approve_seconds: int,
@@ -671,7 +671,7 @@ class DesktopBridge:
     ) -> dict[str, object]:
         """Settle the exact pending shell request; call on the event loop that runs the bridge."""
         self._running_shell().decide(
-            command_id,
+            approval_id,
             approved=approved,
             auto_approve_seconds=auto_approve_seconds,
             auto_approve_until_revoked=auto_approve_until_revoked,

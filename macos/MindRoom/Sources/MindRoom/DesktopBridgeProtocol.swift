@@ -167,23 +167,55 @@ struct DesktopApplicationStatus: Codable, Equatable, Identifiable {
     let running: Bool?
 }
 
-/// One shell command waiting for local approval; only its request ID is ever sent back.
+/// One shell command waiting for a local decision keyed by its helper-issued approval ID.
 struct DesktopShellRequest: Codable, Equatable, Identifiable {
+    let approvalID: String
     let requestID: String
+    let controllerKey: String
     let requesterID: String
     let agentName: String
     let command: String
     let cwd: String
     let expiresAtMilliseconds: Double
 
-    var id: String { requestID }
+    var id: String { approvalID }
 
     enum CodingKeys: String, CodingKey {
         case command, cwd
+        case approvalID = "approval_id"
         case requestID = "request_id"
+        case controllerKey = "controller_key"
         case requesterID = "requester_id"
         case agentName = "agent_name"
         case expiresAtMilliseconds = "expires_at_ms"
+    }
+
+    init(
+        approvalID: String, requestID: String, controllerKey: String = "", requesterID: String, agentName: String,
+        command: String, cwd: String, expiresAtMilliseconds: Double
+    ) {
+        self.approvalID = approvalID
+        self.requestID = requestID
+        self.controllerKey = controllerKey
+        self.requesterID = requesterID
+        self.agentName = agentName
+        self.command = command
+        self.cwd = cwd
+        self.expiresAtMilliseconds = expiresAtMilliseconds
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            approvalID: try container.decode(String.self, forKey: .approvalID),
+            requestID: try container.decode(String.self, forKey: .requestID),
+            controllerKey: try container.decodeIfPresent(String.self, forKey: .controllerKey) ?? "",
+            requesterID: try container.decode(String.self, forKey: .requesterID),
+            agentName: try container.decode(String.self, forKey: .agentName),
+            command: try container.decode(String.self, forKey: .command),
+            cwd: try container.decode(String.self, forKey: .cwd),
+            expiresAtMilliseconds: try container.decode(Double.self, forKey: .expiresAtMilliseconds)
+        )
     }
 }
 
@@ -253,8 +285,8 @@ enum DesktopShellAutoApproval: Hashable, Identifiable {
 enum DesktopShellDecision: Equatable {
     case reject, approveOnce, approveAndAllow(DesktopShellAutoApproval)
 
-    func parameters(commandID: String) -> [String: Any] {
-        var parameters: [String: Any] = ["command_id": commandID, "approved": self != .reject, "auto_approve_seconds": 0]
+    func parameters(approvalID: String) -> [String: Any] {
+        var parameters: [String: Any] = ["approval_id": approvalID, "approved": self != .reject, "auto_approve_seconds": 0]
         switch self {
         case .approveAndAllow(.minutes(let minutes)): parameters["auto_approve_seconds"] = minutes * 60
         case .approveAndAllow(.untilStopped): parameters["auto_approve_until_revoked"] = true

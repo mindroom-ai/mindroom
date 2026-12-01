@@ -172,14 +172,14 @@ class FakeRuntime:
 
     def decide_shell(
         self,
-        command_id: str,
+        approval_id: str,
         *,
         approved: bool,
         auto_approve_seconds: int,
         auto_approve_until_revoked: bool = False,
     ) -> dict[str, object]:
         parameters = {
-            "command_id": command_id,
+            "approval_id": approval_id,
             "approved": approved,
             "auto_approve_seconds": auto_approve_seconds,
             "auto_approve_until_revoked": auto_approve_until_revoked,
@@ -887,40 +887,42 @@ async def test_native_decision_runs_exact_pending_shell_command_once(
         "command": "printf ran >> marker",
         "cwd": str(tmp_path),
     }
-    for parameters, code in (
-        ({"command_id": "shell-2", "approved": True, "auto_approve_seconds": 0}, "shell_denied"),
-        ({"command_id": "shell-1", "approved": "true", "auto_approve_seconds": 0}, "invalid_request"),
-        ({"command_id": "shell-1", "approved": True, "auto_approve_seconds": 30}, "invalid_request"),
-        ({"command_id": "shell-1", "approved": True, "auto_approve_seconds": True}, "invalid_request"),
-        ({"command_id": "shell-1", "approved": False, "auto_approve_seconds": 60}, "invalid_request"),
-        ({"command_id": "shell-1", "approved": True}, "invalid_request"),
-        (
-            {"command_id": "shell-1", "approved": True, "auto_approve_seconds": 60, "auto_approve_until_revoked": True},
-            "invalid_request",
-        ),
-        (
-            {"command_id": "shell-1", "approved": False, "auto_approve_seconds": 0, "auto_approve_until_revoked": True},
-            "invalid_request",
-        ),
-        (
-            {"command_id": "shell-1", "approved": True, "auto_approve_seconds": 0, "auto_approve_until_revoked": 1},
-            "invalid_request",
-        ),
-        ({"command_id": "shell-1", "approved": True, "auto_approve_seconds": 0, "extra": True}, "invalid_request"),
+    approval_id = pending["approval_id"]
+    options = {"approved": True, "auto_approve_seconds": 0}
+    decision = {"approval_id": approval_id, **options}
+    for key in ("approval_id", "command_id"):
+        with pytest.raises(NativeProtocolError, match=r"^No matching pending shell command\.$") as caught:
+            await host.handle(_request("decide_shell", **(options | {key: pending["request_id"]})))
+        assert caught.value.code == "shell_denied"
+    for parameters in (
+        options,
+        decision | {"command_id": approval_id},
+        decision | {"approval_id": ""},
+        options | {"command_id": " "},
+        decision | {"approved": "true"},
+        decision | {"auto_approve_seconds": 30},
+        decision | {"auto_approve_seconds": True},
+        decision | {"approved": False, "auto_approve_seconds": 60},
+        {"approval_id": approval_id, "approved": True},
+        decision | {"auto_approve_seconds": 60, "auto_approve_until_revoked": True},
+        decision | {"approved": False, "auto_approve_until_revoked": True},
+        decision | {"auto_approve_until_revoked": 1},
+        decision | {"extra": True},
     ):
         with pytest.raises(NativeProtocolError) as caught:
             await host.handle(_request("decide_shell", **parameters))
-        assert caught.value.code == code
+        assert caught.value.code == "invalid_request"
+    assert host.status()["shell"]["pending"] == pending
     assert not (tmp_path / "marker").exists()
 
-    await host.handle(_request("decide_shell", command_id="shell-1", approved=True, auto_approve_seconds=0))
+    await host.handle(_request("decide_shell", **decision))
     await execution
     await bridge.deliver_pending()
     assert (tmp_path / "marker").read_text() == "ran"
     completed = bridge_transport.await_args.kwargs["content"]
     assert completed["result"]["exit_code"] == 0
     with pytest.raises(NativeProtocolError) as caught:
-        await host.handle(_request("decide_shell", command_id="shell-1", approved=True, auto_approve_seconds=0))
+        await host.handle(_request("decide_shell", **decision))
     assert caught.value.code == "shell_denied"
     assert host.status()["shell"]["auto_approve_remaining_seconds"] == 0
 
@@ -928,7 +930,7 @@ async def test_native_decision_runs_exact_pending_shell_command_once(
     assert stopped["status"]["bridge"]["state"] == "stopped"
     assert stopped["status"]["shell"]["pending"] is None
     with pytest.raises(NativeProtocolError) as caught:
-        await host.handle(_request("decide_shell", command_id="shell-1", approved=True, auto_approve_seconds=0))
+        await host.handle(_request("decide_shell", **decision))
     assert caught.value.code == "not_running"
 
     restarted = await _start_shell_bridge(host, offline_runtime_session)
@@ -1176,9 +1178,9 @@ async def test_revoke_shell_keeps_native_channel_responsive_while_command_stops(
     [
         (
             "decide_shell",
-            {"command_id": "shell-1", "approved": False, "auto_approve_seconds": 0},
+            {"approval_id": "approval:1", "approved": False, "auto_approve_seconds": 0},
             {
-                "command_id": "shell-1",
+                "approval_id": "approval:1",
                 "approved": False,
                 "auto_approve_seconds": 0,
                 "auto_approve_until_revoked": False,
@@ -1186,8 +1188,18 @@ async def test_revoke_shell_keeps_native_channel_responsive_while_command_stops(
         ),
         (
             "decide_shell",
-            {"command_id": "shell-1", "approved": True, "auto_approve_seconds": 0, "auto_approve_until_revoked": True},
-            {"command_id": "shell-1", "approved": True, "auto_approve_seconds": 0, "auto_approve_until_revoked": True},
+            {
+                "command_id": "approval:1",
+                "approved": True,
+                "auto_approve_seconds": 0,
+                "auto_approve_until_revoked": True,
+            },
+            {
+                "approval_id": "approval:1",
+                "approved": True,
+                "auto_approve_seconds": 0,
+                "auto_approve_until_revoked": True,
+            },
         ),
         ("grant_shell", {"duration_seconds": 60}, {"duration_seconds": 60, "until_revoked": False}),
         ("grant_shell", {"until_revoked": True}, {"duration_seconds": None, "until_revoked": True}),
@@ -1441,7 +1453,11 @@ async def test_saved_folder_and_shell_access_run_end_to_end_through_the_native_r
         assert (pending["request_id"], pending["cwd"]) == (once, str(work))
         assert not marker.exists()
         assert not _replied(bridge_transport, once)
-        await _native(host, "decide_shell", {"command_id": once, "approved": True, "auto_approve_seconds": 0})
+        await _native(
+            host,
+            "decide_shell",
+            {"approval_id": pending["approval_id"], "approved": True, "auto_approve_seconds": 0},
+        )
         ran = await _reply(bridge_transport, once)
         assert (ran.result["state"], ran.result["exit_code"], ran.result["output"]) == (
             "completed",
@@ -1459,10 +1475,15 @@ async def test_saved_folder_and_shell_access_run_end_to_end_through_the_native_r
             cwd=str(work),
             shell_protocol=DESKTOP_SHELL_PROTOCOL_VERSION,
         )
-        assert (await _wait_for_native_pending(host))["request_id"] == leased
+        pending = await _wait_for_native_pending(host)
+        assert pending["request_id"] == leased
         assert marker.read_text() == "once"
         assert not _replied(bridge_transport, leased)
-        await _native(host, "decide_shell", {"command_id": leased, "approved": True, "auto_approve_seconds": 300})
+        await _native(
+            host,
+            "decide_shell",
+            {"command_id": pending["approval_id"], "approved": True, "auto_approve_seconds": 300},
+        )
         assert (await _reply(bridge_transport, leased)).result["exit_code"] == 0
         assert marker.read_text() == "onceleased"
         assert host.status()["shell"]["auto_approve_remaining_seconds"] == 300

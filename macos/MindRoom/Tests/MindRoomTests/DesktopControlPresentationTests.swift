@@ -400,7 +400,7 @@ final class DesktopControlPresentationTests: XCTestCase {
         command: String = "ls -la", cwd: String = "/Users/test", agent: String = "assistant"
     ) -> DesktopShellRequest {
         DesktopShellRequest(
-            requestID: "shell-1", requesterID: "@person:example.org", agentName: agent,
+            approvalID: "approval:1", requestID: "shell-1", requesterID: "@person:example.org", agentName: agent,
             command: command, cwd: cwd, expiresAtMilliseconds: 1_900_000_000_000
         )
     }

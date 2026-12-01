@@ -43,7 +43,7 @@ class _ShellApprovalControl(Protocol):
 
     def decide_local_shell(
         self,
-        command_id: str,
+        approval_id: str,
         *,
         approved: bool,
         auto_approve_seconds: int,
@@ -117,9 +117,11 @@ def _describe_pending_request(pending: Mapping[str, object], *, now: float) -> s
     fields = {
         "Requester": str(pending["requester_id"]),
         "Agent": str(pending["agent_name"]),
-        "Working directory": str(pending["cwd"]),
-        "Command": command,
     }
+    if isinstance(controller_key := pending.get("controller_key"), str) and controller_key:
+        fields["Controller"] = controller_key
+    fields["Working directory"] = str(pending["cwd"])
+    fields["Command"] = command
     shown = {label: _escape_terminal_text(value) for label, value in fields.items()}
     expires_in = max(0, round(cast("int", pending["expires_at_ms"]) / 1000 - now))
     lines = [
@@ -164,9 +166,14 @@ def _pending_request(control: _ShellApprovalControl) -> dict[str, object] | None
     return cast("dict[str, object]", pending) if isinstance(pending, dict) else None
 
 
-def _pending_request_id(control: _ShellApprovalControl) -> str | None:
+def _approval_id(pending: Mapping[str, object]) -> str | None:
+    approval_id = pending.get("approval_id")
+    return approval_id if isinstance(approval_id, str) and approval_id else None
+
+
+def _pending_approval_id(control: _ShellApprovalControl) -> str | None:
     pending = _pending_request(control)
-    return str(pending["request_id"]) if pending is not None else None
+    return _approval_id(pending) if pending is not None else None
 
 
 def _write(output: TextIO, text: str) -> None:
@@ -216,7 +223,7 @@ def _line_reader(input_fd: int, line: asyncio.Future[str | None]) -> Callable[[]
     return on_readable
 
 
-async def _read_answer(control: _ShellApprovalControl, request_id: str, input_fd: int) -> str | None:
+async def _read_answer(control: _ShellApprovalControl, approval_id: str, input_fd: int) -> str | None:
     """Read one line typed after the prompt, or None at end of input, while the request is still pending."""
     loop = asyncio.get_running_loop()
     if _in_background(input_fd):
@@ -227,27 +234,28 @@ async def _read_answer(control: _ShellApprovalControl, request_id: str, input_fd
     line: asyncio.Future[str | None] = loop.create_future()
     loop.add_reader(input_fd, _line_reader(input_fd, line))
     try:
-        while not line.done():
-            if _pending_request_id(control) != request_id:
+        while True:
+            if _pending_approval_id(control) != approval_id:
                 raise _RequestGoneError
+            if line.done():
+                return line.result()
             if _in_background(input_fd):
                 raise _BackgroundTerminalError
             await asyncio.wait({line}, timeout=_POLL_SECONDS)
-        return line.result()
     finally:
         loop.remove_reader(input_fd)
 
 
 async def _ask(
     control: _ShellApprovalControl,
-    request_id: str,
+    approval_id: str,
     input_fd: int,
     output: TextIO,
 ) -> _ShellApprovalChoice | None:
     """Ask until a listed answer arrives; None means terminal input closed."""
     while True:
         _write(output, f"{_CHOICES}: ")
-        answer = await _read_answer(control, request_id, input_fd)
+        answer = await _read_answer(control, approval_id, input_fd)
         if answer is None:
             return None
         choice = _parse_shell_approval(answer)
@@ -256,10 +264,10 @@ async def _ask(
         _write(output, "Answer a, r, 5, 15, 60, or u.\n")
 
 
-def _decide(control: _ShellApprovalControl, request_id: str, choice: _ShellApprovalChoice, output: TextIO) -> None:
+def _decide(control: _ShellApprovalControl, approval_id: str, choice: _ShellApprovalChoice, output: TextIO) -> None:
     try:
         control.decide_local_shell(
-            request_id,
+            approval_id,
             approved=choice.approved,
             auto_approve_seconds=choice.auto_approve_seconds,
             auto_approve_until_revoked=choice.until_revoked,
@@ -286,17 +294,17 @@ async def serve_terminal_shell_approvals(
     decided: str | None = None
     while True:
         pending = _pending_request(control)
-        if pending is None or str(pending["request_id"]) == decided:
+        if pending is None or (approval_id := _approval_id(pending)) is None or approval_id == decided:
             await asyncio.sleep(_POLL_SECONDS)
             continue
-        request_id = decided = str(pending["request_id"])
+        decided = approval_id
         _write(output, _describe_pending_request(pending, now=time.time()))
         if not interactive or input_fd is None:
             _write(output, f"{_NOT_INTERACTIVE}\n")
-            _decide(control, request_id, _REJECT, output)
+            _decide(control, approval_id, _REJECT, output)
             continue
         try:
-            choice = await _ask(control, request_id, input_fd, output)
+            choice = await _ask(control, approval_id, input_fd, output)
         except _RequestGoneError:
             _write(output, "\nThe shell request is no longer pending.\n")
             continue
@@ -307,7 +315,7 @@ async def serve_terminal_shell_approvals(
             interactive = False
             _write(output, f"\n{_INPUT_CLOSED}\n")
             choice = _REJECT
-        _decide(control, request_id, choice, output)
+        _decide(control, approval_id, choice, output)
 
 
 __all__ = ["auto_approval_notice", "serve_terminal_shell_approvals"]
