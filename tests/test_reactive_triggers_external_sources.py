@@ -1035,11 +1035,13 @@ def test_event_sources_endpoint_github_fan_out_dedupe_and_wake_callback(tmp_path
             assert dup.json()["matched_rules"] == 0
             assert len(woke) == 1
 
-            # A disallowed event with a wrong signature still fails authentication.
+            # A disallowed event with a missing or wrong signature still fails authentication.
+            star_headers = {"X-GitHub-Delivery": "delivery-star", "X-GitHub-Event": "star"}
+            assert client.post(path, content=body, headers=star_headers).status_code == 401
             bad_sig = client.post(
                 path,
                 content=body,
-                headers={**headers, "X-GitHub-Event": "star", "X-Hub-Signature-256": "sha256=deadbeef"},
+                headers={**star_headers, "X-Hub-Signature-256": "sha256=deadbeef"},
             )
             assert bad_sig.status_code == 401
 
@@ -1167,7 +1169,9 @@ def test_event_sources_endpoint_ed25519_fan_out_and_replay(tmp_path: Path) -> No
             assert woke == []
 
             headers = _sign(body, "ci-nonce-55")
-            bad_sig = client.post(path, content=b'{"kind":"build.passed","message":"ok"}', headers=headers)
+            out_of_scope_body = b'{"kind":"build.passed","message":"ok"}'
+            assert client.post(path, content=out_of_scope_body).status_code == 401
+            bad_sig = client.post(path, content=out_of_scope_body, headers=headers)
             assert bad_sig.status_code == 401
 
             for i, invalid in enumerate((b'{"kind":"trigger.heartbeat"}', b'{"kind":"build.passed","message":42}')):
@@ -1884,6 +1888,7 @@ def test_hmac_event_source_api_fanout_dedupe_and_access_recheck(tmp_path: Path) 
     huge_id = json.dumps({"alert": {"type": "page.ignored"}, "event_id": "x" * 300}).encode()
     try:
         with TestClient(api_main.app) as client:
+            assert client.post(path, content=ignored_body).status_code == 401
             bad_sig = client.post(path, content=ignored_body, headers={"X-Alert-Sig": "sha256=bad"})
             assert bad_sig.status_code == 401
 

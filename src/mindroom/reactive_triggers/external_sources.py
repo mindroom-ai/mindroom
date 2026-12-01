@@ -361,7 +361,7 @@ def fan_out_external_event(
             continue
         if store.enqueue_firing(rule.trigger_id, event.event_id, event, expected_rule_uid=rule.rule_uid):
             matched_count += 1
-    repo = event.data.get("repo") if event.kind != "ping" else None
+    repo = event.data.get("repo") if event.kind.split(".", 1)[0] != "ping" else None
     if isinstance(source, GitHubEventSourceConfig) and isinstance(repo, str) and repo:
         nudged = nudge_github_pr_watches_for_webhook(
             source_id=source_id,
