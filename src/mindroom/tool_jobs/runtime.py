@@ -985,6 +985,7 @@ class ToolJobRuntime:
         *,
         accepted: bool = False,
         parent_channel: ParentChannelState | None = None,
+        adapter_patch: Mapping[str, object] | None = None,
     ) -> None:
         """Durably save the job, with its new or still unsaved payload, then make it current.
 
@@ -995,10 +996,10 @@ class ToolJobRuntime:
             payload = entry.unsaved_payload
 
         async def publish() -> None:
-            channel_patch = (
-                {} if parent_channel is None else {PARENT_CHANNEL_KEY: serialize_parent_channel(parent_channel)}
-            )
-            snapshot = replace(job, adapter=job.adapter | channel_patch) if channel_patch else job
+            patch = adapter_patch or {}
+            if parent_channel is not None:
+                patch = {**patch, PARENT_CHANNEL_KEY: serialize_parent_channel(parent_channel)}
+            snapshot = replace(job, adapter={**job.adapter, **patch}) if patch else job
             job_json, payload_json = await asyncio.to_thread(_encoded, snapshot, payload)
             if accepted:
                 await self._store.accept(job.job_id, job_json)
@@ -1010,7 +1011,7 @@ class ToolJobRuntime:
                     approval_end_reason=_approval_end_reason(entry, job),
                 )
             # Preserve the exact adapter mapping the live operation owns, but only after the save lands.
-            job.adapter.update(channel_patch)
+            job.adapter.update(patch)
             self._apply_published(entry, job)
             self.changed.set()
 
@@ -1386,13 +1387,26 @@ class ToolJobRuntime:
             if (key := _follow_up_key(entry.job)) is not None
         }
 
-    async def set_awaiting_approval(self, job_id: str, *, awaiting: bool) -> None:
-        """Publish whether a running job waits for human decisions on the approval cards it posted."""
+    async def set_awaiting_approval(
+        self,
+        job_id: str,
+        *,
+        awaiting: bool,
+        pre_execution_approval: bool | None = None,
+    ) -> None:
+        """Publish the job's approval wait, optionally setting or clearing its pre-execution marker in the same save.
+
+        ``pre_execution_approval=True`` sets the marker, ``False`` clears it, and ``None`` leaves it untouched.
+        """
         async with self._lock:
             entry = self._entries[job_id]
             prev_waiting_on = _entry_waiting_on(entry)
             entry.approval_cards_open = awaiting
-            await self._publish_awaiting(entry, prev_waiting_on)
+            marker = pre_execution_approval or None
+            patch = None
+            if pre_execution_approval is not None and entry.job.adapter.get(PRE_EXECUTION_APPROVAL_KEY) is not marker:
+                patch = {PRE_EXECUTION_APPROVAL_KEY: marker}
+            await self._publish_awaiting(entry, prev_waiting_on, adapter_patch=patch)
 
     @asynccontextmanager
     async def human_decision_wait(self, job_id: str, *, kind: HumanWaitKind) -> AsyncIterator[None]:
@@ -1434,14 +1448,20 @@ class ToolJobRuntime:
                 return
             await self._publish_awaiting(entry, prev_waiting_on)
 
-    async def _publish_awaiting(self, entry: _Entry, prev_waiting_on: JobWaitingOn | None) -> None:
+    async def _publish_awaiting(
+        self,
+        entry: _Entry,
+        prev_waiting_on: JobWaitingOn | None,
+        *,
+        adapter_patch: Mapping[str, object] | None = None,
+    ) -> None:
         """Publish the status and reason for a running job's human wait; the caller holds the lock."""
         waiting_on = _entry_waiting_on(entry)
         status = "awaiting_approval" if waiting_on is not None else "running"
         if entry.job.status not in _RUNNING_STATUSES:
             return
-        if entry.job.status != status:
-            await self._publish(entry, _updated(entry.job, status=status))
+        if entry.job.status != status or adapter_patch:
+            await self._publish(entry, _updated(entry.job, status=status), adapter_patch=adapter_patch)
         elif prev_waiting_on != waiting_on:
             entry.notify_changed()
             self.changed.set()

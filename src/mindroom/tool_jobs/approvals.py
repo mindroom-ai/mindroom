@@ -49,16 +49,22 @@ async def ask_job_approvals(
     config: Config,
     runtime_paths: RuntimePaths,
     response_event_id: str | None,
+    pre_execution: bool = False,
 ) -> tuple[tuple[bool, str | None], ...]:
     """Ask the requester about each planned call through cards the job owns, and wait for every decision.
 
     ``response_event_id`` names the reply event whose tool calls these are, which each card then names.
+    ``pre_execution`` marks an open wait for a standalone tool job that has not yet run its call.
     Returns each call's decision and denial reason, in order. Any exit before then, a cancellation or a failure,
     stops the card requests still open; the saves of the job's cancel request and end deny the cards already posted.
     """
     gated = any(call.decision is None for call in calls)
     if gated:
-        await runtime.set_awaiting_approval(job_id, awaiting=True)
+        await runtime.set_awaiting_approval(
+            job_id,
+            awaiting=True,
+            pre_execution_approval=True if pre_execution else None,
+        )
     decisions = [
         asyncio.ensure_future(
             _decide(
@@ -79,8 +85,8 @@ async def ask_job_approvals(
         # Cancellation or a failed card ends this wait; the job's end denies its cards, so none may post after it.
         await run_coroutine_until_complete(_end_wait(decisions))
         raise
-    if gated:
-        await runtime.set_awaiting_approval(job_id, awaiting=False)
+    # A relaunched workflow child may still be saved as waiting even if policy now decides every call.
+    await runtime.set_awaiting_approval(job_id, awaiting=False, pre_execution_approval=False if pre_execution else None)
     job_checkpoint(approval=True)
     return tuple(decided)
 
@@ -121,10 +127,6 @@ async def ask_tool_call_approval(
         room_id=owner.room_id,
         thread_id=owner.resolved_thread_id,
     )
-    # Only a pending decision for this standalone call proves that it has not started on recovery.
-    gated = any(planned.decision is None for planned in plan.calls)
-    if gated:
-        await runtime.save_adapter(job_id, **{PRE_EXECUTION_APPROVAL_KEY: True})
     [decision] = await ask_job_approvals(
         runtime,
         job_id,
@@ -134,11 +136,8 @@ async def ask_tool_call_approval(
         config=config,
         runtime_paths=runtime_paths,
         response_event_id=response_event_id,
+        pre_execution=True,
     )
-    if gated:
-        await runtime.save_adapter(job_id, **{PRE_EXECUTION_APPROVAL_KEY: None})
-        # A reply Stop can arrive while this save waits, after ask_job_approvals checked it.
-        job_checkpoint(approval=True)
     return decision
 
 

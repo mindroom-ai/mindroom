@@ -77,6 +77,7 @@ from tests.tool_job_helpers import (
     JOB_TEST_TIMEOUT,
     NewerMessageWaits,
     awaiting_approval,
+    intercept_job_saves,
     job_actor,
     job_card_decision,
     job_owner,
@@ -355,6 +356,13 @@ async def test_gated_call_waits_for_its_approval_then_runs_once(
     decision: Literal["approved", "denied"],
 ) -> None:
     """Within the reply's wait, the decision on the job's card decides the call's own result."""
+    transitions: list[tuple[object, object]] = []
+
+    def record(snapshot: dict[str, Any], _payload: object) -> None:
+        if snapshot["status"] in ("running", "awaiting_approval"):
+            transitions.append((snapshot["status"], snapshot["adapter"].get(PRE_EXECUTION_APPROVAL_KEY)))
+
+    intercept_job_saves(monkeypatch, before=record)
     async with _GatedRun(tmp_path, monkeypatch, approval_wait_timeout=None) as run:
         async with execution_resources():
             with tool_runtime_context(run.context):
@@ -374,6 +382,7 @@ async def test_gated_call_waits_for_its_approval_then_runs_once(
         else:
             assert "No." in _tool_result(response)
             assert run.effects == []
+    assert transitions == [("running", None), ("awaiting_approval", True), ("running", None)]
 
 
 @pytest.mark.asyncio
@@ -921,7 +930,7 @@ async def test_a_stop_whose_cancel_save_fails_still_runs_nothing(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("phase", ["taking-decision", "taking-denial", "starting-wait", "clearing-marker"])
+@pytest.mark.parametrize("phase", ["taking-decision", "taking-denial", "starting-wait"])
 async def test_stop_during_approval_state_save(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -940,14 +949,8 @@ async def test_stop_during_approval_state_save(
         *,
         approval_end_reason: str | None,
     ) -> None:
-        snapshot = json.loads(job_json)
-        cleared = snapshot["adapter"].get(PRE_EXECUTION_APPROVAL_KEY) is None
-        if (
-            snapshot["status"] == target_status
-            and (phase == "starting-wait" or run.cards.posted.is_set())
-            and cleared == (phase == "clearing-marker")
-            and not saving.is_set()
-        ):
+        status = json.loads(job_json)["status"]
+        if status == target_status and not saving.is_set():
             saving.set()
             await release.wait()
         await original_save(store, job_id, job_json, result_payload_json, approval_end_reason=approval_end_reason)
