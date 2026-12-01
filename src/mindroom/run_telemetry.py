@@ -11,12 +11,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.ai_run_metadata import ReplyUsage, prior_usage_by_run, turn_usage
 from mindroom.budgets.pricing import format_cost_usd, model_prices, price_provider_calls, price_run_usage
 from mindroom.constants import AI_RUN_METADATA_VERSION, CONTINUED_RUNS_METADATA_KEY, LEGACY_COST_ID
-from mindroom.delegation.cost import (
-    received_delegation_ids,
-    received_subagent_cost_unknown,
-    received_subagent_cost_usd,
-    stored_receipts,
-)
+from mindroom.delegation.cost import SubagentCost, received_subagent_cost_unknown, received_subagent_cost_usd
 from mindroom.llm.runs import TeamRunRecord, provider_calls_from_dicts, run_tool_executions
 from mindroom.llm.usage import TokenCounts, team_run_usage
 from mindroom.logging_config import get_logger
@@ -76,12 +71,12 @@ async def prior_provider_calls(
     include_members: bool,
 ) -> tuple[ProviderCall, ...]:
     """Read a turn's named predecessors once, in dispatch order, within its session."""
-    spent = prior_usage_by_run(metadata).keys() - {LEGACY_COST_ID}
-    if isinstance(continued := (metadata or {}).get(CONTINUED_RUNS_METADATA_KEY), list):
-        spent.update(run_id for run_id in continued if isinstance(run_id, str) and run_id != LEGACY_COST_ID)
-    if not spent:
-        return ()
     try:
+        spent = prior_usage_by_run(metadata).keys() - {LEGACY_COST_ID}
+        if isinstance(continued := (metadata or {}).get(CONTINUED_RUNS_METADATA_KEY), list):
+            spent.update(run_id for run_id in continued if isinstance(run_id, str) and run_id != LEGACY_COST_ID)
+        if not spent:
+            return ()
         # Importing hook context types must not load the session storage backend.
         from mindroom.session_storage.lanes import run_session_storage_operation  # noqa: PLC0415
 
@@ -115,9 +110,7 @@ def project_run_telemetry(
     configured = config.models.get(resolved_name) if resolved_name is not None else None
     model_id = record.model or (configured.id if configured is not None else None)
     provider = record.model_provider
-    subagents_unknown = subagents_cost_unknown or bool(received_delegation_ids(record.metadata))
-    if subagents_usd is None and (receipts := stored_receipts(record.metadata)):
-        subagents_usd = sum(receipts.values())
+    subagents = SubagentCost.from_metadata(record.metadata)
     tools = run_tool_executions(record)
     cost, usage_unknown, provider_calls = price_run_usage(
         metrics,
@@ -141,8 +134,8 @@ def project_run_telemetry(
         time_to_first_token_ms=_milliseconds(metrics.time_to_first_token) if metrics is not None else None,
         duration_ms=_milliseconds(metrics.duration) if metrics is not None else None,
         cost_usd=_usd(cost),
-        cost_unknown=usage_unknown or subagents_unknown,
-        subagents_cost_usd=_usd(subagents_usd),
+        cost_unknown=usage_unknown or subagents_cost_unknown or subagents.unknown,
+        subagents_cost_usd=_usd(subagents_usd if subagents_usd is not None else subagents.usd),
         tool_count=len(tools),
         tool_error_count=sum(tool.is_error is True for tool in tools),
         provider_calls=tuple(sorted(provider_calls, key=_dispatch_order)),
@@ -197,7 +190,11 @@ def _workflow_provider_calls(
     settled: dict[str, ProviderCall] = {}
     legacy: dict[str, ProviderCall] = {}
     for entry in entries:
-        # Entries that recorded completeness used the price table in force at settlement, even for unpriced calls.
+        # LEGACY_COMPAT: workflow ledger entries without settlement completeness.
+        # Legacy format: an entry has no `cost_unknown` key, even if it has provider attempts.
+        # Last legacy release: v2026.12.0; this PR's unreleased writer records settlement completeness.
+        # Handling: reprice legacy attempts only; settled duplicates keep their original prices.
+        # Coverage: tests/test_workflow_direct_accounting.py::test_workflow_settles_attempt_cost_once.
         calls = settled if "cost_unknown" in entry else legacy
         for call in provider_calls_from_dicts(entry.get("provider_calls")) or ():
             attempt = call.provider_attempt_id

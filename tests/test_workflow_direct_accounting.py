@@ -16,7 +16,7 @@ from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.ai_run_metadata import with_prior_usage
 from mindroom.budgets.pricing import model_prices
 from mindroom.budgets.spend import collect_monthly_spend
-from mindroom.config.models import ModelConfig, ModelPricing
+from mindroom.config.models import ModelPricing
 from mindroom.constants import DIRECT_CHILD_RUNS_KEY, RECEIVED_DELEGATIONS_KEY
 from mindroom.delegation.background import child_snapshot, delegation_child
 from mindroom.delegation.recovery import read_child_run
@@ -40,7 +40,6 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.workflow_runs import agent_nodes
-from mindroom.workflow_runs.graph import redacted_title
 from mindroom.workflow_runs.models import WorkflowRunState
 from mindroom.workflow_runs.saved import save_source
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, install_model_providers
@@ -52,7 +51,7 @@ from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a py
     settled_receipt,
     shell_cli_owner,
 )
-from tests.providers.gemini_ollama_support import gemini_without_final_usage
+from tests.providers.gemini_ollama_support import gemini_without_final_usage, priced_gemini_model
 from tests.providers.golden_support import pipeline_provider
 from tests.response_runner_helpers import _plain_request, _target
 from tests.scripted_agent_helpers import raising
@@ -75,6 +74,7 @@ if TYPE_CHECKING:
     from mindroom.delegation.recovery import ChildToolEvidence
     from mindroom.hooks import TurnLifecycleContext, TurnPlanContext
     from mindroom.response_sources import SourceFate
+    from mindroom.run_telemetry import RunTelemetry
     from mindroom.tool_jobs.runtime import BackgroundJob
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from tests.test_reply_endings_characterization import _Turn
@@ -151,6 +151,19 @@ async def _start(turn: _Turn, stack: WorkflowStack) -> asyncio.Task[SourceFate]:
     return task
 
 
+async def _finish_and_read_run(
+    stack: WorkflowStack,
+    task: asyncio.Task[SourceFate],
+    ended: list[TurnLifecycleContext],
+    text: str = "Done.",
+) -> RunTelemetry:
+    await stack.finish_attempt(text)
+    await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
+    report = ended[-1].run
+    assert report is not None
+    return report
+
+
 def _payload(turn: _Turn) -> dict[str, Any]:
     payload = next(payload for write in reversed(turn.homeserver.writes) if (payload := ai_run(write)) is not None)
     assert_no_json_floats(payload)
@@ -204,10 +217,7 @@ async def test_parallel_and_nested_attempt_evidence_is_not_billed_to_reply(
     records = [await _stored_child_run(turn, job) for job in jobs]
     expected = {call.provider_attempt_id for record in records for call in record.provider_calls}
     assert len(expected) == 3
-    await stack.finish_attempt("All done.")
-    await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
-    telemetry = ended[-1].run
-    assert telemetry is not None
+    telemetry = await _finish_and_read_run(stack, task, ended, "All done.")
     assert {call.provider_attempt_id for call in telemetry.provider_calls} == expected
     assert {call.outcome for call in telemetry.provider_calls} == {"completed", "failed"}
     assert telemetry.tokens is not None
@@ -274,10 +284,7 @@ async def test_unpriced_received_grandchild_attempt_is_reported_without_granting
     child_record = await read_child_run(worker, turn.bot.config, turn.bot.runtime_paths)
     assert child_record is not None
     [failed] = child_record.provider_calls
-    await stack.finish_attempt("All done.")
-    await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
-    report = ended[-1].run
-    assert report is not None
+    report = await _finish_and_read_run(stack, task, ended, "All done.")
     expected = {call.provider_attempt_id for call in record.provider_calls}
     if not unreadable:
         expected.add(failed.provider_attempt_id)
@@ -317,10 +324,7 @@ async def test_workflow_settles_attempt_cost_once(
     # A later legacy copy of the same attempt lacks node attribution and prices.
     copy = {key: value for key, value in attempt.items() if key not in {"node_name", "cost_usd"}}
     stack.store.add_usage(stack.run_id, "@1", 1, 1, 1, {"cost_usd": 0.0, "provider_calls": [copy]})
-    await stack.finish_attempt("Done.")
-    await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
-    recorded = ended[-1].run
-    assert recorded is not None
+    recorded = await _finish_and_read_run(stack, task, ended)
     assert not recorded.cost_unknown
     assert recorded.subagents_cost_usd == Decimal(str(cost))
     assert "cost_unknown" not in _payload(turn)
@@ -345,38 +349,25 @@ async def test_workflow_reply_keeps_gemini_provisional_spend_and_redacts_node_na
     """Keep the final and provisional subtotals without exposing credentials in the node name or fallback key."""
     turn, stack = direct
     _, ended = _planner(turn)
-    model = ModelConfig(
-        provider="gemini",
-        id="gemini-test",
-        api_key="test-key",
-        pricing=ModelPricing(input=1, output=2),
-    )
+    model = priced_gemini_model()
     turn.bot.config.models["default"] = model
     turn.bot.config.agents["general"].tools = ["workflow", _ECHO_TOOL]
     provider = gemini_without_final_usage(model, tmp_path / "gemini", with_tool=True)
     install_model_providers(monkeypatch, {"default": provider})
     task = await _start(turn, stack)
     sample = "sk-inventedinventedinvented1234"
-    label = "x" * 60 + f" Review api_key={sample}"
+    label = f"Review api_key={sample}"
     key, meta = ("@0", {"name": label}) if named else (f"{label}@0", {})
     assert await stack.result(key, "agent", {"prompt": "Work."}, meta) == "Done."
     [entry] = stack.store.tree_usage_entries(stack.run_id)
     assert entry["cost_usd"] == pytest.approx(0.12)
     assert entry["tool_calls"] == 1
     assert entry["cost_unknown"] is True
-    await stack.finish_attempt("Done.")
-    await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
-
-    report = ended[-1].run
-    assert report is not None
+    report = await _finish_and_read_run(stack, task, ended)
     assert report.cost_unknown
     assert report.subagents_cost_usd == pytest.approx(Decimal("0.12"))
     assert [call.cost_usd for call in report.provider_calls] == [0.10, 0.02]
-    expected_label = redacted_title(label if named else key)
-    assert expected_label is not None
-    assert sample not in expected_label
-    assert len(expected_label) == 80
-    assert {call.node_name for call in report.provider_calls} == {expected_label}
+    assert {call.node_name for call in report.provider_calls} == {"Review api_key=***redacted***"}
 
 
 @pytest.mark.parametrize("entry_flag", [True, False], ids=["ledger-flag", "unpriced-attempt"])
@@ -396,11 +387,7 @@ async def test_workflow_known_spend_can_be_incomplete(direct: tuple[_Turn, Workf
     )
     entry = {"cost_unknown": True} if entry_flag else {"provider_calls": [call.to_dict()]}
     stack.store.add_usage(stack.run_id, "@0", 1, 1, 1, {"cost_usd": 0.25, **entry})
-    await stack.finish_attempt("Done.")
-    await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
-
-    report = ended[-1].run
-    assert report is not None
+    report = await _finish_and_read_run(stack, task, ended)
     assert report.subagents_cost_usd == Decimal("0.25")
     assert report.cost_unknown is _payload(turn)["cost_unknown"] is True
 
@@ -591,10 +578,7 @@ async def test_minimal_workflow_agent_accounts_for_its_direct_cli_delegation(
     [usage_entry] = [entry for entry in stack.store.tree_usage_entries(stack.run_id) if "provider_calls" in entry]
     assert {item["provider_attempt_id"] for item in usage_entry["provider_calls"]} == expected
     assert usage_entry["tokens"]["input_tokens"] == 13
-    await stack.finish_attempt("Done.")
-    await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
-    report = ended[-1].run
-    assert report is not None
+    report = await _finish_and_read_run(stack, task, ended)
     projected = {item.provider_attempt_id: item.cost_usd for item in report.provider_calls}
     assert projected.keys() == expected
     assert projected[call.provider_attempt_id] == 0.00001

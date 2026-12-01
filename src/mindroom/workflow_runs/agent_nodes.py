@@ -608,8 +608,8 @@ async def _read_claimed_job(
         await runtime.jobs.release_wait(job.job_id, claim)
         if isinstance(exc, OSError | sqlite3.OperationalError):
             logger.exception("workflow_agent_outcome_unreadable", run_id=node.run_id, key=node.key)
-            attempt = run.attempt if job.adapter.get(SPENT_RUNS_KEY) else node.attempt
-            usage = unreadable_turn_usage(node, cost=delegation_child(job).cost_usd, attempt=attempt)
+            cost = delegation_child(job).cost_usd
+            usage = unreadable_turn_usage(node, cost=cost, attempt=_final_attempt(job, run, node))
             return ("indeterminate", str(exc)), usage, None
         raise
     return outcome, usage, claim
@@ -643,6 +643,10 @@ def _job_turns(job: BackgroundJob) -> list[DelegationChild]:
     return [*(replace(child, run_id=run_id) for run_id in job.adapter.get(SPENT_RUNS_KEY, ())), child]
 
 
+def _final_attempt(job: BackgroundJob, reading: WorkflowRun, node: WorkflowNode) -> int:
+    return reading.attempt if job.adapter.get(SPENT_RUNS_KEY) else node.attempt
+
+
 async def _job_outcome(
     job: BackgroundJob,
     runtime: AgentRuntime,
@@ -652,15 +656,16 @@ async def _job_outcome(
     """Read a job's answer and usage separately from received descendants' costs."""
     turns = _job_turns(job)
     child = turns[-1]
-    continued, turn_num = len(turns) > 1, int(node.links.get("turn", 1))
+    final_attempt = _final_attempt(job, reading, node)
     tool_evidence: ChildToolEvidence = {}
     vetoed = job.adapter.get(DELEGATION_VETOED_KEY) is True
-    *cut_short, record = [
+    records = [
         None
         if turn is child and vetoed
         else await read_child_run(turn, runtime.config, runtime.paths, tool_evidence=tool_evidence)
         for turn in turns
     ]
+    record = records[-1]
     text = (
         job.result
         if job.status != "completed" and record is not None and record.status == RunStatus.completed and job.result
@@ -668,11 +673,11 @@ async def _job_outcome(
     )
     usage: _TurnUsage = []
     node_name = redacted_title(node.name or node.key)
-    for turn, rec in zip(turns, (*cut_short, record), strict=True):
+    for turn, rec in zip(turns, records, strict=True):
         is_final = turn is child
         # A continued job charges a cut-short turn to the preceding attempt.
-        attempt = (reading.attempt if is_final else reading.attempt - 1) if continued else node.attempt
-        key: int | str = turn_num if is_final else f"{_EARLIER_TURN}{turn.run_id}"
+        attempt = final_attempt if is_final else final_attempt - 1
+        key: int | str = int(node.links.get("turn", 1)) if is_final else f"{_EARLIER_TURN}{turn.run_id}"
         if rec is None:
             if not (is_final and vetoed):
                 # Only the final run is the one the retained child snapshot actually describes.
@@ -713,7 +718,7 @@ async def _job_outcome(
         for tools in tool_evidence.values()
         for tool in tools
     )
-    unread = None in cut_short or (record is None and job.status == "interrupted")
+    unread = None in records[:-1] or (record is None and job.status == "interrupted")
     if may_have_written(None if unread else made):
         if job.status == "interrupted":
             # The delegation's restart advice does not apply once the workflow node is settled.
@@ -802,14 +807,14 @@ async def _spent(
         (call for child in children for call in child.provider_calls),
         prices,
     )
-    cost_unknown |= own_unknown or children_unknown or bool(received_delegation_ids(run.metadata))
+    unknown = (cost is None, cost_unknown, own_unknown, children_unknown)
     return {
         "input_tokens": own_tokens.input_tokens,
         "output_tokens": own_tokens.output_tokens,
         "tool_calls": len(own_tools),
         "mutating_tool_calls": sum(not tool.read_only for tool in own_tools),
         "cost_usd": cost,
-        "cost_unknown": cost_unknown or cost is None,
+        "cost_unknown": any(unknown) or bool(received_delegation_ids(run.metadata)),
         "tokens": tokens.to_dict(),
         "tools": len(tools),
         "tool_errors": sum(tool.is_error is True for tool in tools),

@@ -2175,12 +2175,12 @@ class ResponseRunner:
             turn.runtime.active_model_name,
             turn.runtime.budget_fallback_from,
             routing_metadata=turn.runtime.routing_metadata,
-        )
-        telemetry.earlier_calls = await prior_provider_calls(
-            partial(self.deps.state_writer.create_storage, turn.execution_identity, scope=turn.history_scope),
-            request.response_envelope.target.session_id,
-            request.matrix_run_metadata,
-            include_members=turn.response_kind == "team",
+            earlier_calls=await prior_provider_calls(
+                partial(self.deps.state_writer.create_storage, turn.execution_identity, scope=turn.history_scope),
+                request.response_envelope.target.session_id,
+                request.matrix_run_metadata,
+                include_members=turn.response_kind == "team",
+            ),
         )
         recorder = TurnRecorder(telemetry=telemetry)
         progress = TurnProgress()

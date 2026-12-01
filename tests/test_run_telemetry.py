@@ -1,16 +1,18 @@
 """Cost completeness in terminal run projections."""
 
 from decimal import Decimal
+from unittest.mock import Mock
 
 import pytest
 
+from mindroom import run_telemetry
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
-from mindroom.constants import RECEIVED_DELEGATIONS_KEY
+from mindroom.constants import PRIOR_USAGE_BY_RUN_METADATA_KEY, RECEIVED_DELEGATIONS_KEY
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, receiving_subagent_cost
 from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import MessageMetrics, ProviderCall, ProviderCallOutcome, RunMetrics, TokenCounts
-from mindroom.run_telemetry import TurnTelemetry, project_run_telemetry
+from mindroom.run_telemetry import TurnTelemetry, prior_provider_calls, project_run_telemetry
 
 
 @pytest.mark.parametrize("detailed", [False, True], ids=["root-only", "detailed"])
@@ -85,6 +87,20 @@ def test_unpriced_subagent_cost_is_visible_live_and_after_recovery() -> None:
     assert telemetry.run.subagents_cost_usd == Decimal("0.25")
     assert telemetry.run.cost_unknown
 
+    telemetry = TurnTelemetry(Config(), None, None)
     telemetry.observe(RunRecord(run_id="run", metadata={RECEIVED_DELEGATIONS_KEY: ["unknown"]}))
     assert telemetry.run is not None
     assert telemetry.run.cost_unknown
+
+
+@pytest.mark.asyncio
+async def test_malformed_predecessor_metrics_do_not_break_prior_call_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Corrupt metrics are logged before the provider-call reader opens any storage."""
+    store = Mock()
+    logger = Mock()
+    monkeypatch.setattr(run_telemetry, "logger", logger)
+    metadata = {PRIOR_USAGE_BY_RUN_METADATA_KEY: {"previous": {"details": {"model": None}}}}
+
+    assert await prior_provider_calls(store, "session", metadata, include_members=False) == ()
+    store.assert_not_called()
+    logger.exception.assert_called_once_with("prior_provider_calls_unavailable", session_id="session")

@@ -31,7 +31,7 @@ from mindroom.delegation.audit import (
     record_child_steering,
     start_child_record,
 )
-from mindroom.delegation.cost import SubagentCost, received_delegation_ids, receiving_subagent_cost, stored_receipts
+from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.parent_updates import ParentChannelState, scoped_parent_attachment
 from mindroom.delegation.personas import caller_toolkit_names
 from mindroom.delegation.records import DelegationRecordLimitError
@@ -418,12 +418,13 @@ async def price_child(
     earlier_calls = await prior_provider_calls(storage, child.session_id, response.metadata, include_members=False)
     tokens, own_usd, own_unknown = child_own_usage(response, config, earlier_calls=earlier_calls)
     # Keep the larger receipt subtotal: a crash can leave either the snapshot or the run row behind.
-    costs = (child.subagents_cost_usd, SubagentCost(stored_receipts(response.metadata)).usd)
+    received = SubagentCost.from_metadata(response.metadata)
+    costs = (child.subagents_cost_usd, received.usd)
     child.subagents_cost_usd = max((usd for usd in costs if usd is not None), default=None)
     known = [usd for usd in (own_usd, child.subagents_cost_usd) if usd is not None]
     child.cost_usd = sum(known) if known else None
     child.own_cost_unknown = own_unknown
-    child.subagents_cost_unknown |= bool(received_delegation_ids(response.metadata))
+    child.subagents_cost_unknown |= received.unknown
     return tokens, own_usd
 
 
@@ -509,8 +510,7 @@ def _publish_usage(observation: ChildRunObservation, config: Config) -> None:
     """Publish what the child's turn has used as its live record counts it, unless the child has moved to a new run."""
     record = observation.running
     if observation.owns(record):
-        tokens, usd, _ = child_own_usage(record, config)
-        _publish(observation.child.delegation_id, lambda feed: feed.usage(tokens, usd))
+        _publish(observation.child.delegation_id, lambda feed: feed.usage(*child_own_usage(record, config)[:2]))
 
 
 def _publish(delegation_id: str, update: Callable[[ActivityFeed], object]) -> None:

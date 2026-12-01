@@ -212,14 +212,14 @@ def _record_continuation_adapter(
     spec.adapter.update({_CONTINUATIONS_KEY: continuations, _PROMPT_KEY: prompt})
     if PARENT_CHANNEL_KEY in job.adapter:
         spec.adapter[PARENT_CHANNEL_KEY] = job.adapter[PARENT_CHANNEL_KEY]
-    if child.workflow_run_id is not None:
+    if carried_cost is None:
         # The job stays the call of its workflow run, which reads what each run of the call used and did.
         spec.adapter[SPENT_RUNS_KEY] = [*dict.fromkeys([*job.adapter.get(SPENT_RUNS_KEY, ()), child.run_id])]
         # The run keeps the call's prompt, so the job, whose every snapshot repeats its adapter, keeps a mark
         # in its place.
         asked = workflow_call_prompt(child) or _CALL_PROMPT_MARK
         spec.adapter[_PROMPT_KEY] = prompt.replace(asked, _CALL_PROMPT_MARK)
-    elif carried_cost is not None:
+    else:
         spec.adapter[_RECEIPTS_KEY] = carried_cost.receipts.copy()
         if carried_cost.received:
             spec.adapter[RECEIVED_DELEGATIONS_KEY] = sorted(carried_cost.received)
@@ -237,20 +237,18 @@ async def _continued_cost(
         return None
     cost = SubagentCost(dict(job.adapter.get(_RECEIPTS_KEY) or {}))
     cost.add_stored(job.adapter)
-    if run is None:
-        # A reserved turn cut short by restart may have dispatched work before its first checkpoint.
-        if interrupted_by_restart(child) or child.own_cost_unknown:
-            cost.received.add(child.delegation_id)
-            cost.unknown = True
-        return cost
-    _, own_usd, own_unknown = child_own_usage(run, config)
-    ran = {**dict.fromkeys(prior_usage_by_run(run.metadata)), run.run_id: run.metadata}
-    received = await carried_job_cost(ran, runtime.delegation_jobs)
-    cost.add(received.receipts)
-    cost.received.update(received.received)
-    if own_usd is not None:
-        cost.add({child.delegation_id: own_usd})
-    if own_unknown or child.own_cost_unknown:
+    # A reserved turn cut short by restart may have dispatched work before its first checkpoint.
+    own_unknown = child.own_cost_unknown or (run is None and interrupted_by_restart(child))
+    if run is not None:
+        _, own_usd, usage_unknown = child_own_usage(run, config)
+        own_unknown |= usage_unknown
+        ran = {**dict.fromkeys(prior_usage_by_run(run.metadata)), run.run_id: run.metadata}
+        received = await carried_job_cost(ran, runtime.delegation_jobs)
+        cost.add(received.receipts)
+        cost.received.update(received.received)
+        if own_usd is not None:
+            cost.add({child.delegation_id: own_usd})
+    if own_unknown:
         cost.received.add(child.delegation_id)
     cost.unknown |= bool(cost.received)
     return cost

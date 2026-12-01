@@ -36,10 +36,11 @@ from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.session_storage.agent_storage import create_session_storage
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, install_model_providers
-from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
-from tests.providers.gemini_ollama_support import gemini_without_final_usage
+from tests.fakes.scripted_model import answer, calls, tool_call, usage
+from tests.providers.gemini_ollama_support import gemini_without_final_usage, priced_gemini_model
 from tests.providers.golden_support import pipeline_provider
 from tests.response_runner_helpers import _plain_request, _target
+from tests.scripted_agent_helpers import raising
 from tests.test_reply_endings_characterization import (  # noqa: F401 - echo_tool is a pytest fixture
     _ECHO_TOOL,
     _require_echo_approval,
@@ -60,6 +61,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.hooks import TurnPlanContext
     from mindroom.run_telemetry import RunTelemetry
+    from tests.test_reply_endings_characterization import _Turn
 
 pytestmark = pytest.mark.asyncio
 
@@ -93,6 +95,20 @@ def _observe(bot: AgentBot, extra_hooks: tuple[object, ...] = ()) -> list[tuple[
         ],
     )
     return seen
+
+
+def _ended_run(seen: list[tuple[str, RunTelemetry | None]]) -> RunTelemetry:
+    event, run = seen[-1]
+    assert event == EVENT_TURN_ENDED
+    assert run is not None
+    return run
+
+
+def _install_priced_default(turn: _Turn, monkeypatch: pytest.MonkeyPatch) -> None:
+    model = turn.bot.config.models["default"]
+    model.pricing = ModelPricing(input=1, output=2)
+    turn.models["default"].identity = model_identity(model)
+    install_model_providers(monkeypatch, {"default": pipeline_provider(turn.models["default"])})
 
 
 @pytest.mark.usefixtures("echo_tool")
@@ -140,21 +156,14 @@ async def test_terminal_hook_keeps_gemini_provisional_usage_without_final_metric
 ) -> None:
     """A missing final usage report does not erase a priced subtotal, even after a fully priced request."""
     turn = await _turn(tmp_path, monkeypatch, streaming=False, tools=[_ECHO_TOOL], scripts={"default": []})
-    model = ModelConfig(
-        provider="gemini",
-        id="gemini-test",
-        api_key="test-key",
-        pricing=ModelPricing(input=1, output=2),
-    )
+    model = priced_gemini_model()
     turn.bot.config.models["default"] = model
     provider = gemini_without_final_usage(model, tmp_path / "gemini", with_tool=with_tool)
     install_model_providers(monkeypatch, {"default": provider})
     seen = _observe(turn.bot)
     await turn.runner.generate_response(_plain_request(_target()))
 
-    event, run = seen[-1]
-    assert event == EVENT_TURN_ENDED
-    assert run is not None
+    run = _ended_run(seen)
     assert run.tool_count == int(with_tool)
     assert run.tool_error_count == 0
     assert [call.cost_usd for call in run.provider_calls] == ([0.10, 0.02] if with_tool else [0.02])
@@ -167,16 +176,13 @@ async def test_budget_selection_and_provider_failover_have_distinct_predecessors
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The budget selects a configured alias before that provider chain runs."""
-
-    async def unavailable() -> None:
-        msg = "route unavailable"
-        raise AuthenticationFailed(msg, provider="Synthetic")
+    unavailable = raising(AuthenticationFailed("route unavailable", provider="Synthetic"))
 
     turn = await _turn(
         tmp_path,
         monkeypatch,
         streaming=False,
-        scripts={"budget": [[Await(unavailable)]], "backup": [answer("Backup.", usage(3, 1))]},
+        scripts={"budget": [[unavailable]], "backup": [answer("Backup.", usage(3, 1))]},
     )
     config = turn.bot.config
     config.models["default"].pricing = ModelPricing(input=1, output=1)
@@ -203,9 +209,7 @@ async def test_budget_selection_and_provider_failover_have_distinct_predecessors
     seen = _observe(turn.bot)
     await turn.runner.generate_response(_plain_request(_target()))
 
-    event, run = seen[-1]
-    assert event == EVENT_TURN_ENDED
-    assert run is not None
+    run = _ended_run(seen)
     assert (run.model_name, run.fallback_from, run.budget_fallback_from) == ("backup", "budget", "default")
     assert run.cost_usd == Decimal("0.000005")
     assert not run.cost_unknown
@@ -225,9 +229,7 @@ async def test_team_terminal_run_includes_its_members_provider_calls(
     seen = _observe(turn.bot)
     await _team_reply(turn)
 
-    event, run = seen[-1]
-    assert event == EVENT_TURN_ENDED
-    assert run is not None
+    run = _ended_run(seen)
     assert len({call.provider_attempt_id for call in run.provider_calls}) == 4
     assert sum(call.run_id == run.run_id for call in run.provider_calls) == 2
     assert sum(call.parent_run_id == run.run_id for call in run.provider_calls) == 2
@@ -258,10 +260,7 @@ async def test_cancelled_hook_observes_the_interrupted_provider_attempt(
             ],
         },
     )
-    model = turn.bot.config.models["default"]
-    model.pricing = ModelPricing(input=1, output=2)
-    turn.models["default"].identity = model_identity(model)
-    install_model_providers(monkeypatch, {"default": pipeline_provider(turn.models["default"])})
+    _install_priced_default(turn, monkeypatch)
     seen = _observe(turn.bot)
     pending = asyncio.create_task(turn.runner.generate_response(_plain_request(_target())))
     await asyncio.wait_for(running.wait(), timeout=10)
@@ -291,10 +290,7 @@ async def test_transport_failure_after_provider_progress_keeps_incomplete_spend(
     provisional: bool,
 ) -> None:
     """A retry after a transport failure reports the first dispatch, even with no visible output or final usage."""
-
-    async def disconnect() -> None:
-        msg = "Connection dropped"
-        raise ProviderUnavailable(msg, provider="OpenAI")
+    disconnect = raising(ProviderUnavailable("Connection dropped", provider="OpenAI"))
 
     partial = usage(8, 0)
     progress = UsageReported(partial, final=False) if provisional else StreamProgress()
@@ -302,18 +298,13 @@ async def test_transport_failure_after_provider_progress_keeps_incomplete_spend(
         tmp_path,
         monkeypatch,
         streaming=False,
-        scripts={"default": [[progress, Await(disconnect)], answer("Recovered.", usage(3, 1))]},
+        scripts={"default": [[progress, disconnect], answer("Recovered.", usage(3, 1))]},
     )
-    model = turn.bot.config.models["default"]
-    model.pricing = ModelPricing(input=1, output=2)
-    turn.models["default"].identity = model_identity(model)
-    install_model_providers(monkeypatch, {"default": pipeline_provider(turn.models["default"])})
+    _install_priced_default(turn, monkeypatch)
     seen = _observe(turn.bot)
     await turn.runner.generate_response(_plain_request(_target()))
 
-    event, run = seen[-1]
-    assert event == EVENT_TURN_ENDED
-    assert run is not None
+    run = _ended_run(seen)
     interrupted, completed = run.provider_calls
     assert (interrupted.outcome, interrupted.time_to_first_token_ms) == ("interrupted", None)
     assert interrupted.tokens == (partial.tokens if provisional else None)
@@ -325,12 +316,9 @@ async def test_transport_failure_after_provider_progress_keeps_incomplete_spend(
 
 async def test_failed_provider_attempt_survives_replay_rewrite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A post-dispatch provider error leaves the same attempt in replay history and the usage ledger."""
+    unavailable = raising(AuthenticationFailed("The provider refused this request", provider="Synthetic"))
 
-    async def unavailable() -> None:
-        msg = "The provider refused this request"
-        raise AuthenticationFailed(msg, provider="Synthetic")
-
-    turn = await _turn(tmp_path, monkeypatch, streaming=False, scripts={"default": [[Await(unavailable)]]})
+    turn = await _turn(tmp_path, monkeypatch, streaming=False, scripts={"default": [[unavailable]]})
     install_model_providers(monkeypatch, {"default": pipeline_provider(turn.models["default"])})
     await turn.runner.generate_response(_plain_request(_target()))
 

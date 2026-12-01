@@ -26,7 +26,6 @@ from structlog.testing import capture_logs
 
 from mindroom.agent_loop.tools import media_follow_up
 from mindroom.background_tasks import wait_for_background_tasks
-from mindroom.budgets.pricing import price_provider_calls
 from mindroom.llm.errors import (
     QUOTA_EXHAUSTED,
     AuthenticationFailed,
@@ -1226,9 +1225,8 @@ async def test_claude_code_expired_login_after_init_is_not_interrupted(tmp_path:
         await complete(pipeline_provider(cli.provider()), request)
     await _closed()
 
-    priced, unknown = price_provider_calls(attempts, {})
-    [call] = priced
-    assert (call.outcome, call.tokens, unknown) == ("failed", None, False)
+    [call] = attempts
+    assert (call.outcome, call.tokens, call.time_to_first_token_ms) == ("failed", None, None)
 
 
 async def test_a_process_that_cannot_take_the_request_is_a_retryable_failure(

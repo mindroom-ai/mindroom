@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 from google.oauth2.credentials import Credentials
 
-from mindroom.config.models import ModelConfig
+from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import resolve_runtime_paths
 from mindroom.providers.gemini.adapter import build_provider as build_gemini_provider
 from mindroom.providers.ollama.adapter import build_provider as build_ollama_provider
@@ -111,6 +111,11 @@ async def replay(golden: Golden, root: Path) -> Replay:
 def gemini_sse(*chunks: dict[str, Any], status: int = 200) -> httpx.Response:
     """Return a streamed Gemini reply made of ``chunks``."""
     return sse_response(chunks, status=status)
+
+
+def priced_gemini_model() -> ModelConfig:
+    """Return fresh settings for the provisional-usage fixture's $1/M input model."""
+    return ModelConfig(provider="gemini", id="gemini-test", api_key="test-key", pricing=ModelPricing(input=1, output=2))
 
 
 def gemini_without_final_usage(model: ModelConfig, root: Path, *, with_tool: bool) -> ModelProvider:

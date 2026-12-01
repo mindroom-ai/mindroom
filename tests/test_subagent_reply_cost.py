@@ -64,7 +64,7 @@ from tests.delegation_helpers import (
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.identity_helpers import entity_ids
-from tests.providers.gemini_ollama_support import gemini_without_final_usage
+from tests.providers.gemini_ollama_support import gemini_without_final_usage, priced_gemini_model
 from tests.providers.golden_support import pipeline_provider
 from tests.team_turn_helpers import collect_team_reply
 from tests.test_reply_endings_characterization import _ECHO_TOOL, echo_tool  # noqa: F401 - pytest fixture
@@ -375,12 +375,7 @@ async def test_missing_usage_on_a_childs_empty_retry_makes_its_priced_receipt_in
 async def test_a_child_keeps_provisional_gemini_spend_without_final_usage(conversation: _Conversation) -> None:
     """The child hands off both the settled first request and the provisional second request after a tool call."""
     await conversation.open(mid_tools=(_ECHO_TOOL,))
-    model = ModelConfig(
-        provider="gemini",
-        id="gemini-test",
-        api_key="test-key",
-        pricing=ModelPricing(input=1, output=2),
-    )
+    model = priced_gemini_model()
     conversation.config.models["cheap"] = model
     provider = gemini_without_final_usage(model, conversation.tmp_path / "gemini", with_tool=True)
     conversation.agents.models = {"mid": provider}
@@ -408,7 +403,8 @@ async def test_a_background_subagent_counts_on_the_reply_that_waited_for_its_res
         answer("Started", _LEADER_REQUEST),
     )
     assert conversation.runtime is not None
-    [job_id] = list(conversation.runtime._entries)
+    [started_job] = conversation.runtime.retained_jobs()
+    job_id = started_job.job_id
     await asyncio.wait_for(wait_for_status(conversation.runtime, job_id, "completed"), JOB_TEST_TIMEOUT)
     waited = await conversation.reply(
         calls(tool_call("job", "wait", action="wait", job_id=job_id), metrics=_LEADER_REQUEST),
@@ -443,7 +439,8 @@ async def test_collecting_a_fresh_vetoed_delegation_does_not_make_the_parent_cos
     monkeypatch.setattr("mindroom.delegation.hooks.dispatch_external_tool_hooks", veto)
     await conversation.reply(_delegate("delegate", "mid", background_after=0), answer("Started", _LEADER_REQUEST))
     assert conversation.runtime is not None
-    [job_id] = list(conversation.runtime._entries)
+    [started_job] = conversation.runtime.retained_jobs()
+    job_id = started_job.job_id
     release.set()
     await asyncio.wait_for(wait_for_status(conversation.runtime, job_id, "failed"), JOB_TEST_TIMEOUT)
     telemetry = TurnTelemetry(conversation.config, "default", None)
@@ -496,7 +493,8 @@ async def test_a_subagent_that_waited_for_an_approval_counts_the_subagents_it_ra
                 _delegate("delegate", "mid", background_after=0),
                 answer("Started", _LEADER_REQUEST),
             )
-            [job_id] = list(conversation.runtime._entries)
+            [started_job] = conversation.runtime.retained_jobs()
+            job_id = started_job.job_id
             await asyncio.wait_for(cards.posted.wait(), JOB_TEST_TIMEOUT)
             cards.decision.set_result(BackgroundApprovalDecision("approved", None))
             await asyncio.wait_for(wait_for_status(conversation.runtime, job_id, "completed"), JOB_TEST_TIMEOUT)

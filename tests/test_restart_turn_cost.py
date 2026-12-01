@@ -104,6 +104,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.response_runner import ResponseRunner
+    from mindroom.run_telemetry import RunTelemetry
     from mindroom.tool_jobs.runtime import ToolJobRuntime
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -292,6 +293,14 @@ def _recorded_usage_tokens(bot: AgentBot) -> list[tuple[str, int, int]]:
         metrics = data["metrics"]
         result.append((data["run_id"], metrics["input_tokens"], metrics["output_tokens"]))
     return result
+
+
+def _record_ended_runs(bot: AgentBot, seen: list[RunTelemetry | None]) -> None:
+    @hook(EVENT_TURN_ENDED)
+    async def ended(ctx: TurnLifecycleContext) -> None:
+        seen.append(ctx.run)
+
+    _publish_hooks(bot, [ended])
 
 
 def _stored_runs(runner: ResponseRunner, session_id: str) -> list[RunRecord]:
@@ -676,11 +685,7 @@ async def test_replay_reads_attempts_and_keeps_only_owned_unknown_receipts(
     )
     seen = []
 
-    @hook(EVENT_TURN_ENDED)
-    async def ended(ctx: TurnLifecycleContext) -> None:
-        seen.append(ctx.run)
-
-    _publish_hooks(bot, [ended])
+    _record_ended_runs(bot, seen)
     try:
         await _run_job_turn(monkeypatch, bot, "user turn", answer("Done.", metrics=_REQ_USAGE), track_calls=True)
         [run] = seen
@@ -1218,11 +1223,7 @@ async def test_billed_empty_response_retried_before_restart_is_counted_exactly_o
 
     seen = []
 
-    @hook(EVENT_TURN_ENDED)
-    async def ended(ctx: TurnLifecycleContext) -> None:
-        seen.append(ctx.run)
-
-    _publish_hooks(bot, [ended])
+    _record_ended_runs(bot, seen)
     # Attempt 1: empty answer ($1.20, no run row) -> retry charges $0.50 ($1.20) + stalls ($1.20) -> restart #1.
     first = (answer("", metrics=_REQ_USAGE), _charge("c1", 0.5), _stall("s1"))
     await _run_turn(monkeypatch, bot, runner.generate_response(request), *first, cut_short=True, track_calls=True)
@@ -1374,10 +1375,6 @@ async def test_a_continuation_cut_short_before_its_first_checkpoint_hands_on_wha
     restarts = []
     seen = []
 
-    @hook(EVENT_TURN_ENDED)
-    async def ended(ctx: TurnLifecycleContext) -> None:
-        seen.append(ctx.run)
-
     async def never_answers() -> None:
         CostProbeTools.stalled.set()
         await asyncio.Event().wait()
@@ -1390,7 +1387,7 @@ async def test_a_continuation_cut_short_before_its_first_checkpoint_hands_on_wha
             runs = quote_identifier(store.names.log_runs)
             with store.transaction(write=True) as connection:
                 connection.execute(f"DELETE FROM {runs} WHERE seq = (SELECT MAX(seq) FROM {runs})")  # noqa: S608
-            _publish_hooks(bot, [ended])
+            _record_ended_runs(bot, seen)
 
     bot, done, ai_run = await _run_subagent_job_with_restarts(
         tmp_path,

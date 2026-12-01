@@ -264,7 +264,7 @@ def _group_label(node: WorkflowNode, kind: str, names: Sequence[str]) -> str | N
     label = node.label.strip()
     if not label or label in (kind, "group"):
         label = _shared_name_prefix(names) if kind in FAN_OUT_OPS else None
-    return redact_sensitive_text(label, max_length=_NAME_CHARS) if label else None
+    return redacted_title(label)
 
 
 def graph_rows(

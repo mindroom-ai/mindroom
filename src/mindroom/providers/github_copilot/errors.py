@@ -80,4 +80,10 @@ def classify_copilot_error(
     )
     hint = _QUOTA_HINT if failure.code == QUOTA_EXHAUSTED else _PUBLIC_HINTS.get(type(failure), _GENERIC_HINT)
     # Build the public error without the runtime-supplied provider_code.
-    return type(failure)(hint, provider=provider, status_code=failure.status_code, code=failure.code)
+    return type(failure)(
+        hint,
+        provider=provider,
+        status_code=failure.status_code,
+        code=failure.code,
+        explicit_rejection=failure.explicit_rejection,
+    )

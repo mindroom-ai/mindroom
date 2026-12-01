@@ -111,7 +111,8 @@ def price_provider_calls(
     """Fill absent attempt prices and report whether any spend is unknown or only partially reported."""
     priced_calls = []
     unknown = False
-    for call in calls:
+    for attempt in calls:
+        call = attempt
         tokens = call.tokens
         unknown |= call.outcome == "interrupted"
         if tokens is None:
@@ -119,11 +120,10 @@ def price_provider_calls(
         elif call.cost_usd is None and (counts := _priced_counts(tokens)) != TokenCounts():
             model_id = call.model_id
             priced = prices.get((current_provider_name(call.provider), model_id)) if model_id is not None else None
-            amount = cost_usd(counts, priced) if priced is not None else None
-            if amount is not None and isfinite(amount):
-                priced_calls.append(replace(call, cost_usd=amount))
-                continue
-            unknown = True
+            if priced is not None and isfinite(amount := cost_usd(counts, priced)):
+                call = replace(call, cost_usd=amount)
+            else:
+                unknown = True
         priced_calls.append(call)
     return tuple(priced_calls), unknown
 
@@ -163,7 +163,7 @@ def _run_cost_summary(
     unknown = False
     if entries:
         # A carried or member run without per-model details can leave counters outside the breakdown.
-        covered = sum((totals for _, totals in entries[1:]), entries[0][1])
+        covered = sum((totals for _, totals in entries), TokenCounts())
         unknown = any(count > 0 for count in (root - covered).to_dict().values())
     elif model_provider is not None and model_id is not None:
         entries = [((model_provider, model_id), root)]

@@ -20,7 +20,7 @@ from mindroom.constants import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator, Mapping
+    from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 
     from mindroom.delegation.state import DelegationChild
 
@@ -95,10 +95,7 @@ class SubagentCost:
 
     def to_metadata(self) -> dict[str, Any]:
         """Store known amounts and incomplete receipt IDs in the run's metadata shape."""
-        metadata = receipts_metadata(self.receipts)
-        if self.received:
-            metadata[RECEIVED_DELEGATIONS_KEY] = sorted(self.received)
-        return metadata
+        return receipts_metadata(self.receipts) | _received_metadata(self.received)
 
     def add(self, receipts: Mapping[str, float]) -> None:
         """Merge another view of what the turn received into this one."""
@@ -194,22 +191,22 @@ def carried_subagent_cost(
     )
 
 
+def _received_metadata(ids: Collection[str]) -> dict[str, list[str]]:
+    return {RECEIVED_DELEGATIONS_KEY: sorted(ids)} if ids else {}
+
+
 def receipts_metadata(*views: Mapping[str, float]) -> dict[str, Any]:
     """Return the entries that store ``views`` of a turn's receipts merged, with the sum earlier releases read."""
-    receipts = merge_by_key(views, float)
-    total = {SUBAGENT_COST_RUN_METADATA_KEY: sum(receipts.values())}
-    return {SUBAGENT_RECEIPTS_RUN_METADATA_KEY: receipts, **total} if receipts else {}
+    if not (receipts := merge_by_key(views, float)):
+        return {}
+    return {SUBAGENT_RECEIPTS_RUN_METADATA_KEY: receipts, SUBAGENT_COST_RUN_METADATA_KEY: sum(receipts.values())}
 
 
 def subagent_cost_metadata(*stored: Mapping[str, Any] | None) -> dict[str, Any]:
     """Merge retained and newly received cost and evidence into the run's stored metadata."""
-    cost = _RECEIVING.get()
-    metadata = receipts_metadata(*map(stored_receipts, stored), cost.receipts if cost is not None else {})
-    received = set().union(*map(received_delegation_ids, stored))
-    received.update(cost.received if cost is not None else ())
+    cost = _RECEIVING.get() or SubagentCost()
+    metadata = receipts_metadata(*map(stored_receipts, stored), cost.receipts)
     direct = {key: ref for record in stored for key, ref in stored_direct_runs(record).items()}
-    if direct := direct | (cost.direct if cost is not None else {}):
+    if direct := direct | cost.direct:
         metadata[DIRECT_CHILD_RUNS_KEY] = direct
-    if received:
-        metadata[RECEIVED_DELEGATIONS_KEY] = sorted(received)
-    return metadata
+    return metadata | _received_metadata(cost.received.union(*map(received_delegation_ids, stored)))

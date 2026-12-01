@@ -278,7 +278,7 @@ async def _run_child(
 
     ``approval_calls`` are the decided calls a paused child resumes with, or None when no approval answers it; they
     name the child's calls by its own ids, as ``child_call_id`` gives them, and so does a bound approval receipt within
-    the scope. ``prompt`` is what a fresh child's first response is sent in place of its task, and ``receipts`` what
+    the scope. ``prompt`` is what a fresh child's first response is sent in place of its task, and ``carried_cost`` what
     its turn starts from having received.
     """
     async with child_run_context(
