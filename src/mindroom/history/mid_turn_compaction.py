@@ -1,10 +1,10 @@
 """Compact a long turn between two of its model requests.
 
 Before every provider request the request is sized (``history.request_size``). When it would exceed the replay window
-minus ``reserve_tokens``, the fold keeps the leading system messages, current prompt and turn context, queued-message
-notices, and unseen parent steering. The one exception to keeping turn context is ephemeral notices: after the model
-has seen them, a fold retires them without entering them into the summary. The turn continues from
-``[system, current prompt, summary, ...]``. Without persisted replay, the summary is an ordinary message of the run.
+minus ``reserve_tokens``, the turn keeps the system messages, current prompt, standing turn context, queued notices,
+and unseen ephemeral turn context and parent steering. The rest folds into one summary, and the turn continues from
+``[system, current prompt, summary, ...]``. A request without persisted replay keeps that summary as an ordinary
+message of its own run.
 """
 
 from __future__ import annotations
@@ -297,10 +297,8 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
     ):
         return
     layout = _layout(messages, compaction.prompt_id, scoped=scope_fold is not None)
-    if not any(not message.is_turn_context for message in layout.folded) and all(
-        is_compaction_summary(message) for message in layout.history
-    ):
-        # An earlier summary and turn context alone give the summarizer nothing new to fold.
+    if not layout.folded and all(is_compaction_summary(message) for message in layout.history):
+        # Nothing but an earlier summary would fold, so compacting again cannot shrink the request.
         return
     hook_mode: CompactionMode = "manual" if requested else "auto"
     fold = await _summarize(
@@ -499,7 +497,7 @@ async def _summarize(
             rewritten, prompt_to_mark = _rewritten_messages(messages, layout, summary_message)
             # Sizing can tokenize the whole request, so it stays off the event loop that serves every room.
             rewritten_tokens = await asyncio.to_thread(size_request, rewritten)
-            compacted_run_count = 1 if snapshots and not layout.history else None
+            compacted_run_count = 1 if (layout.folded and not layout.history) else None
 
             async def commit_run_local() -> None:
                 session_runs = compaction.storage.session.runs if compaction.storage is not None else ()
@@ -824,8 +822,7 @@ def _snapshots(record: AnyRunRecord, layout: _Layout, inputs: HistoryPreparation
     """
     snapshots: list[RunRecord] = []
     budget_tokens = inputs.execution_plan.summary_input_budget_tokens or 0
-    # Retire turn context in storage without making empty summary snapshots or displacing the first exchange.
-    folded = [message for message in layout.folded if not message.is_turn_context]
+    folded = layout.folded
     for index, message in enumerate(folded):
         lead = (_prompt_context(layout.prompt, budget_tokens),) if index == 0 and layout.prompt is not None else ()
         # The run's metadata is the same for every message, so only the first snapshot shows it to the summarizer.

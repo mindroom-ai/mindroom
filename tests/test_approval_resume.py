@@ -18,7 +18,6 @@ import pytest
 from mindroom.constants import AI_RUN_METADATA_KEY, RECEIVED_DELEGATIONS_KEY
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_execution_identity
 from mindroom.event_journal import approval_arguments_digest
-from mindroom.llm.messages import is_ephemeral_turn_context
 from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.response_turn import CompletedApprovalRun
@@ -88,7 +87,6 @@ async def test_a_paused_approval_resumes_into_a_completed_run(
     # The run stores the receipt its resumed request sent where it sent it, after the decided call's result.
     [request] = run.code.requests
     receipt = request.messages[-1]
-    assert is_ephemeral_turn_context(receipt)
     call, waiting = waiting_call(run.paused)
     if case.approve:
         expected = resumed(

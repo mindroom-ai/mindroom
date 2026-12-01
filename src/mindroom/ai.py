@@ -56,11 +56,14 @@ from mindroom.history.runtime import note_prepared_history_timing
 from mindroom.history.session_context import ScopeSessionContext, load_scope_session
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import render_system_enrichment_block
-from mindroom.hooks.enrichment import render_turn_context_blocks
+from mindroom.hooks import (
+    render_enrichment_block,
+    render_system_enrichment_block,
+    render_transient_context,
+)
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import ReasoningDelta, RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
-from mindroom.llm.messages import Message, stable_serialize, turn_context_messages
+from mindroom.llm.messages import Message, stable_serialize
 from mindroom.llm.prompt_cache import PromptCachePolicy
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
 from mindroom.llm.request_identity import cache_routing_digest
@@ -112,7 +115,7 @@ from mindroom.run_storage import (
     without_terminal_record,
 )
 from mindroom.timing import DispatchPipelineTiming, emit_timing_event, timed, timed_block, timing_scope
-from mindroom.tool_jobs.notices import append_turn_start_job_note
+from mindroom.tool_jobs.notices import turn_start_job_context_message
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_scope
 from mindroom.tool_system.context_bound_streams import closing_async_stream
@@ -924,6 +927,7 @@ async def _prepare_agent_and_prompt(
     config: Config,
     scope_context: ScopeSessionContext | None,
     current_event_id: str | None,
+    turn_start_job_message: Message | None = None,
     on_model_resolved: Callable[[str], None] | None = None,
 ) -> _PreparedAgentRun:
     """Prepare the agent build, this turn's system messages (stable, then turn), and its request input.
@@ -1037,18 +1041,15 @@ async def _prepare_agent_and_prompt(
             system_enrichment=ctx.system_enrichment_items,
             transient_enrichment=ctx.transient_enrichment_items,
         )
-        system_messages, transient_context_messages, cli_context = (
+        system_messages, transient_turn_context, cli_context = (
             minimal.system_messages,
-            minimal.transient_context_messages,
+            minimal.transient_context,
             minimal.context_documents,
         )
     else:
         system_messages = _turn_system_messages(build, ctx, prompt_parts.session_preamble)
-        transient_context_messages = turn_context_messages(
-            *render_turn_context_blocks(
-                ctx.transient_enrichment_items,
-                transient_memory=prompt_parts.transient_turn_context,
-            ),
+        transient_turn_context = render_transient_context(
+            (prompt_parts.transient_turn_context, render_enrichment_block(list(ctx.transient_enrichment_items))),
         )
     prepared_execution = await prepare_agent_execution_context(
         ctx,
@@ -1057,7 +1058,12 @@ async def _prepare_agent_and_prompt(
         build=presented_build(build) if build.surface.mode == "minimal" else build,
         system_messages=system_messages,
         prompt=current_turn_prompt,
-        transient_context_messages=transient_context_messages,
+        transient_context_messages=(
+            (Message(role="user", content=transient_turn_context, is_turn_context=True),)
+            if transient_turn_context
+            else ()
+        )
+        + ((turn_start_job_message,) if turn_start_job_message is not None else ()),
         thread_history=ctx.thread_history,
         runtime_paths=runtime_paths,
         config=config,
@@ -1143,15 +1149,17 @@ async def _prepare_agent_run_context(
     pipeline_timing = ctx.pipeline_timing
     if pipeline_timing is not None:
         pipeline_timing.mark("ai_prepare_start", overwrite=True)
-    if ctx.delegation_depth == 0 and ctx.agent_mode != "minimal":
-        # Only a top-level standard reply can collect jobs, so only it hears which ended.
-        ctx = replace(ctx, transient_enrichment_items=await append_turn_start_job_note(ctx.transient_enrichment_items))
+    # Only a top-level standard reply can collect jobs, so only it hears which ended.
+    turn_start_job_message = (
+        await turn_start_job_context_message() if ctx.delegation_depth == 0 and ctx.agent_mode != "minimal" else None
+    )
     prepared_run = await _prepare_agent_and_prompt(
         ctx,
         runtime_paths=runtime_paths,
         config=config,
         scope_context=scope_context,
         current_event_id=continuation.active_current_event_id,
+        turn_start_job_message=turn_start_job_message,
         on_model_resolved=on_model_resolved,
     )
     if pipeline_timing is not None:

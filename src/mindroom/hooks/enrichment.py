@@ -14,8 +14,6 @@ _TRANSIENT_CONTEXT_OPEN = "<mindroom_transient_context>"
 _TRANSIENT_CONTEXT_CLOSE = "</mindroom_transient_context>"
 _MESSAGE_CONTEXT_OPEN = "<mindroom_message_context>"
 _MESSAGE_CONTEXT_CLOSE = "</mindroom_message_context>"
-# Only these snapshots go stale while a reply is still running. Cache policy does not govern their lifetime.
-_EPHEMERAL_TURN_CONTEXT_KEYS = frozenset({"background_jobs", "room_activity"})
 
 
 def _render_items(items: Sequence[EnrichmentItem]) -> list[str]:
@@ -90,15 +88,6 @@ def is_transient_context(text: object) -> bool:
         and text.startswith(f"{_TRANSIENT_CONTEXT_OPEN}\n")
         and text.endswith(f"\n{_TRANSIENT_CONTEXT_CLOSE}")
     )
-
-
-def render_turn_context_blocks(items: Sequence[EnrichmentItem], *, transient_memory: str = "") -> tuple[str, str]:
-    """Separate notices that grow stale mid-turn from enrichment and memories that stay relevant."""
-    retained_items = [item for item in items if item.key not in _EPHEMERAL_TURN_CONTEXT_KEYS]
-    ephemeral_items = [item for item in items if item.key in _EPHEMERAL_TURN_CONTEXT_KEYS]
-    retained_block = render_transient_context((transient_memory, render_enrichment_block(retained_items)))
-    ephemeral_block = render_transient_context((render_enrichment_block(ephemeral_items),))
-    return retained_block, ephemeral_block
 
 
 def render_system_enrichment_block(items: Sequence[EnrichmentItem]) -> str:

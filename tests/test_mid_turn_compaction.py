@@ -35,7 +35,7 @@ from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.replay import configured_replay_plan, estimate_summary_text_tokens, prompt_visible_history
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
 from mindroom.history.request_messages import TurnMessages, build_request, build_resume_request
-from mindroom.history.request_size import RequestSize, RequestSizer, request_sizer
+from mindroom.history.request_size import RequestSize, RequestSizer
 from mindroom.history.storage import (
     has_queued_force_compaction,
     new_scope_session,
@@ -62,12 +62,10 @@ from mindroom.hooks import (
     render_enrichment_block,
     render_transient_context,
 )
-from mindroom.hooks.enrichment import is_transient_context, render_turn_context_blocks
-from mindroom.knowledge.availability import KnowledgeAvailability
-from mindroom.knowledge.utils import KnowledgeAvailabilityDetail
+from mindroom.knowledge.utils import KnowledgeAvailability, KnowledgeAvailabilityDetail
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import File, Image
-from mindroom.llm.messages import Message, MessageMeta, is_ephemeral_turn_context, turn_context_messages
+from mindroom.llm.messages import Message, MessageMeta
 from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE
 from mindroom.llm.provider import (
     Capabilities,
@@ -88,9 +86,6 @@ from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.store import persist_to, watch_session_row
 from mindroom.teams.leader import LeaderRun
 from mindroom.token_counting.counts import count, utf8_byte_bound
-from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
-from mindroom.tool_jobs.notices import JobNotices, job_notice_context, job_notice_hook
-from mindroom.tool_jobs.runtime import BackgroundOutcome, register_background_runtime
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.runtime_context import (
@@ -127,7 +122,6 @@ from tests.history_helpers import (
     summary_rows_of,
 )
 from tests.team_turn_helpers import SESSION_ID, squad_turn
-from tests.tool_job_helpers import start_job, tool_job_runtime, wait_for_status
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -191,7 +185,7 @@ class _Agent:
 
     ``replays_history`` puts the stored runs and the scope summary in each request; ``folds_into_scope`` hands the
     mid-turn hook the replay plan a reply that replays its history runs under, so a fold appends a summary row.
-    ``before_request`` hooks run ahead of compaction; ``records`` keeps every run record a run stored.
+    ``before_request`` hooks run ahead of the compaction hook; ``records`` keeps every run record a run stored.
     """
 
     model: ToolLoopModel | ScriptedModel
@@ -618,15 +612,18 @@ async def test_usage_less_server_never_anchors_sizing(tmp_path: Path, summary_ca
     assert max(request.roles.count("tool") for request in model.requests) < 5
 
 
-_TURN_START_SNAPSHOTS = (
-    EnrichmentItem("background_jobs", 'Call job(action="collect") once.', persist=False),
-    EnrichmentItem("room_activity", "Two people spoke while you were away.", persist=False),
-)
+def _job_context(text: str) -> Message:
+    return Message(
+        role="user",
+        content=render_transient_context((render_enrichment_block([EnrichmentItem("background_jobs", text)]),)),
+        is_turn_context=True,
+        meta=MessageMeta(ephemeral_turn_context=True),
+    )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prior_turn", [False, True], ids=["first-turn", "later-turn"])
-async def test_first_request_compaction_keeps_retained_and_unseen_ephemeral_context(
+async def test_first_request_compaction_keeps_unseen_job_notice_and_standing_context(
     tmp_path: Path,
     summary_calls: SummaryCalls,
     prior_turn: bool,
@@ -635,40 +632,32 @@ async def test_first_request_compaction_keeps_retained_and_unseen_ephemeral_cont
     model = ToolLoopModel(tool_rounds=0)
     storage = seeded_storage(config, paths) if prior_turn else None
     unseen = Message(role="user", content="u" * 16_000)
+    transient = Message(role="user", content="transient turn context", is_turn_context=True)
+    job = _job_context("A job is ready to collect.")
     prompt = Message(role="user", content="Do the task")
-    retained, ephemeral = turn_context_messages(
-        *render_turn_context_blocks(_TURN_START_SNAPSHOTS, transient_memory="Recalled memory: Greet the requester."),
-    )
-    assert is_ephemeral_turn_context(ephemeral)
 
-    await _run(
-        _Agent(model, config, paths, store=storage, replays_history=prior_turn),
-        [unseen, prompt, retained, ephemeral],
-    )
+    agent = _Agent(model, config, paths, store=storage, replays_history=prior_turn)
+    await _run(agent, [unseen, prompt, transient, job])
 
-    request = model.requests[0]
+    [request] = model.requests
     assert unseen.content not in request.contents
     assert request.messages[-4] == prompt
     assert is_compaction_summary(request.messages[-3])
-    assert request.messages[-2:] == [retained, ephemeral]
+    assert request.messages[-2:] == [transient, job]
     assert "u" * 100 in summary_calls.inputs[0]
-    assert "background_jobs" not in summary_calls.inputs[0]
-    assert "room_activity" not in summary_calls.inputs[0]
+    assert ("\na2\n" in summary_calls.inputs[0]) is prior_turn
+    assert "A job is ready to collect." not in summary_calls.inputs[0]
+    assert "transient turn context" not in summary_calls.inputs[0]
 
 
 @pytest.mark.asyncio
-async def test_resuming_a_main_format_pause_keeps_its_unmarked_turn_context_when_compacting(
-    tmp_path: Path,
-    summary_calls: SummaryCalls,
-) -> None:
+async def test_resuming_legacy_paused_turn_keeps_unmarked_context(tmp_path: Path, summary_calls: SummaryCalls) -> None:
     config, paths = _config(tmp_path)
     prompt = Message(role="user", content="Do the task")
-    target = EnrichmentItem("matrix_message_target", "Reply in thread $original.", cache_policy="stable")
-    # Old paused runs stored one unmarked block containing both memory and transient enrichment.
-    stored_context = {
-        "id": "legacy-turn-context",
+    legacy = {
+        "id": "legacy",
         "role": "user",
-        "content": render_transient_context(("Recalled memory", render_enrichment_block([target]))),
+        "content": render_transient_context(("Retained context",)),
         "add_to_agent_memory": False,
         "created_at": 42,
     }
@@ -677,10 +666,10 @@ async def test_resuming_a_main_format_pause_keeps_its_unmarked_turn_context_when
         status=RunStatus.paused,
         messages=[
             prompt,
-            Message.from_dict(stored_context),
-            Message(role="assistant", tool_calls=[tool_call("probe", "waiting")]),
+            Message.from_dict(legacy),
+            Message(role="assistant", tool_calls=[tool_call("probe", "wait")]),
         ],
-        tools=[ToolExecution(tool_call_id="waiting", tool_name="probe", tool_args={}, requires_confirmation=True)],
+        tools=[ToolExecution(tool_call_id="wait", tool_name="probe", tool_args={}, requires_confirmation=True)],
     )
     model = ScriptedModel([answer("Done.")])
     hook = mid_turn_compaction_hook(
@@ -701,7 +690,7 @@ async def test_resuming_a_main_format_pause_keeps_its_unmarked_turn_context_when
         paused,
         build_resume_request(paused=paused.messages, summary=None, history=()),
         approved=(),
-        denied={"waiting": "Not approved."},
+        denied={"wait": "Not approved."},
         external_results={},
         context=lambda run_id: RunContext(
             run_id=run_id,
@@ -712,14 +701,11 @@ async def test_resuming_a_main_format_pause_keeps_its_unmarked_turn_context_when
         persist=None,
         request_template=ModelRequest(messages=()),
     )
-    finished = [event async for event in events][-1]
 
-    assert isinstance(finished, RunFinished)
-    [request] = model.requests
-    _, summary, retained = request.messages
+    assert isinstance([event async for event in events][-1], RunFinished)
+    _, summary, retained = model.requests[0].messages
     assert is_compaction_summary(summary)
-    assert retained.to_dict() == stored_context
-    assert not is_ephemeral_turn_context(retained)
+    assert retained.to_dict() == legacy
     assert "Not approved." in summary_calls.inputs[0]
 
 
@@ -730,7 +716,7 @@ async def test_an_earlier_turns_stored_context_folds_as_history_not_as_this_turn
 ) -> None:
     config, paths = _config(tmp_path)
     storage = create_session_storage("test_agent", config, paths, execution_identity=None)
-    (earlier_context,) = turn_context_messages("earlier turn context", "")
+    earlier_context = Message(role="user", content="earlier turn context", is_turn_context=True)
     seed_session(
         storage,
         _session(
@@ -748,7 +734,7 @@ async def test_an_earlier_turns_stored_context_folds_as_history_not_as_this_turn
         ),
     )
     model = ToolLoopModel(tool_rounds=5)
-    (transient,) = turn_context_messages("transient turn context", "")
+    transient = Message(role="user", content="transient turn context", is_turn_context=True)
 
     await _run(_scoped_agent(model, config, paths, storage), [Message(role="user", content="Do the task"), transient])
 
@@ -1223,24 +1209,6 @@ def test_replayed_queued_notice_is_folded() -> None:
     assert old_notice in layout.history
 
 
-@pytest.mark.parametrize("seen", [False, True], ids=["unseen", "seen"])
-def test_approval_receipt_is_kept_only_until_seen(seen: bool) -> None:
-    prompt = Message(role="user", content="Do the task")
-    answer = Message(role="assistant", content="Tool approved.")
-    receipt = Message(
-        role="user",
-        content="[SYSTEM NOTICE — TOOL APPROVAL RECEIPT]",
-        is_turn_context=True,
-        meta=MessageMeta(ephemeral_turn_context=True),
-    )
-    messages = [prompt, receipt, answer] if seen else [prompt, answer, receipt]
-
-    layout = mid_turn_compaction._layout(messages, prompt.id, scoped=True)
-
-    assert layout.kept == ((prompt,) if seen else (prompt, receipt))
-    assert layout.folded == ((receipt, answer) if seen else (answer,))
-
-
 def test_tool_results_after_an_interleaved_message_fold_with_their_call() -> None:
     prompt = Message(role="user", content="Do the task")
     call = Message(
@@ -1620,45 +1588,28 @@ async def test_next_turn_reuses_the_post_compaction_prefix(tmp_path: Path, summa
     agent = _scoped_agent(model, config, paths, storage)
     items = append_knowledge_availability_enrichment(
         (
-            *_TURN_START_SNAPSHOTS,
-            EnrichmentItem("matrix_message_target", "Current Matrix thread: $task", cache_policy="stable"),
-            EnrichmentItem("plugin_turn_hint", "Use the incident's short name.", persist=False),
+            EnrichmentItem("matrix_message_target", "Reply in this Matrix thread.", cache_policy="stable"),
+            EnrichmentItem("plugin_turn_hint", "Use the short name.", persist=False),
+            EnrichmentItem("background_jobs", "Plugin item with a colliding name.", persist=False),
         ),
         {"docs": KnowledgeAvailabilityDetail(availability=KnowledgeAvailability.STALE, search_available=True)},
     )
-    retained, ephemeral = turn_context_messages(
-        *render_turn_context_blocks(items, transient_memory="Recalled memory: Always open with a greeting."),
+    retained = Message(
+        role="user",
+        content=render_transient_context(("Recalled memory", render_enrichment_block(list(items)))),
+        is_turn_context=True,
     )
-    prompt = Message(role="user", content="Do the task")
-    record = await _run(agent, [prompt, retained, ephemeral], metadata={"matrix_seen_event_ids": ["$task"]})
-
-    assert model.requests[0].messages[-2:] == [retained, ephemeral]
-    assert all(is_transient_context(message.content) for message in (retained, ephemeral))
-    assert not is_ephemeral_turn_context(retained)
-    assert is_ephemeral_turn_context(ephemeral)
-    for text in ("matrix_message_target", "plugin_turn_hint", "knowledge_availability", "Recalled memory"):
-        assert text in retained.get_content_string()
-    for key in ("background_jobs", "room_activity"):
-        assert key in ephemeral.get_content_string()
+    job = _job_context("Job 42 completed; collect its result.")
+    record = await _run(agent, [Message(role="user", content="Do the task"), retained, job])
+    assert model.requests[0].messages[-2:] == [retained, job]
     compacted = _first_compacted(model)
-    summary_index = next(i for i, message in enumerate(compacted.messages) if is_scope_summary(message))
-    assert compacted.messages[summary_index - 1].id == prompt.id
-    assert compacted.messages[summary_index - 1].content == prompt.content
+    summary_index = next(index for index, message in enumerate(compacted.messages) if is_scope_summary(message))
     assert compacted.messages[summary_index + 1] == retained
-    assert all(ephemeral.id != message.id for message in compacted.messages)
-
-    snapshots = [run for run in summary_calls.inputs[0].split("<run ") if ":fold:" in run]
-    assert all("<message " in run for run in snapshots)
-    assert 'role="assistant"' in snapshots[0]
-    assert "Do the task" in snapshots[0]
-    assert "<run_metadata>" in snapshots[0]
-    assert not any(
-        text in run for run in summary_calls.inputs for text in ("background_jobs", "room_activity", "Recalled memory")
-    )
+    assert all(message.id != job.id for message in compacted.messages)
     first_fold = folds_of(storage, TEST_AGENT_SCOPE.key)[0]
     assert first_fold.run_id == record.run_id
-    assert ephemeral.to_dict() in first_fold.messages
-
+    assert job.to_dict() in first_fold.messages
+    assert "Plugin item with a colliding name." not in summary_calls.inputs[0]
     last_request = model.requests[-1]
     calls_after_first_turn = len(summary_calls.inputs)
     model.requests.clear()
@@ -1667,17 +1618,14 @@ async def test_next_turn_reuses_the_post_compaction_prefix(tmp_path: Path, summa
     await _run(agent, "Thanks")
 
     next_request = model.requests[0]
-    assert calls_after_first_turn
     assert len(summary_calls.inputs) == calls_after_first_turn
-    assert next_request.roles[: len(last_request.roles)] == last_request.roles
-    assert next_request.contents[: len(last_request.contents)] == last_request.contents
     assert request_prefixes(model, next_request.request)[: len(last_request.messages) + 1] == request_prefixes(
         model,
         last_request.request,
     )
+    assert any(message.id == retained.id and message.content == retained.content for message in next_request.messages)
+    assert all(message.id != job.id for message in next_request.messages)
     assert not {"q1", "a1", "q2", "a2"} & set(next_request.contents)
-    assert all(ephemeral.id != message.id for message in next_request.messages)
-    assert any(message.id == retained.id and message.is_turn_context for message in next_request.messages)
 
 
 @pytest.mark.asyncio
@@ -2450,6 +2398,7 @@ async def test_compact_context_tool_compacts_immediately_mid_turn_once(
     """Calling compact_context compacts immediately before the next request, even far below limit, and only once."""
     config, paths = _config(tmp_path, context_window=48_000)
     storage = seeded_storage(config, paths)
+    job = _job_context("Running subagent: Blocked until the reviewer grants access.")
     lifecycle = RecordingCompactionLifecycle()
     hook_context, observed = _observed_compaction_hooks(config, paths)
     model = ScriptedModel(
@@ -2471,12 +2420,15 @@ async def test_compact_context_tool_compacts_immediately_mid_turn_once(
                 extra_toolkits=(_compact_context_toolkit(config, paths),),
                 lifecycle=lifecycle,
             ),
-            "Compact and continue",
+            [Message(role="user", content="Compact and continue"), job],
         )
 
     assert output.content == "All done."
     assert len(summary_calls.inputs) == 1
     assert len(model.requests) == 3
+    assert model.requests[0].messages[-1] == job
+    assert all(message.id != job.id for message in model.requests[1].messages)
+    assert "Blocked until the reviewer grants access." in summary_calls.inputs[0]
     assert any(is_scope_summary(message) for message in model.requests[1].messages)
     assert any(message.role == "tool" and message.content == "pong" for message in model.requests[2].messages)
     assert len(summary_rows_of(storage, TEST_AGENT_SCOPE.key)) == 1
@@ -2488,98 +2440,26 @@ async def test_compact_context_tool_compacts_immediately_mid_turn_once(
 
 
 @pytest.mark.asyncio
-async def test_a_large_job_notice_triggers_compaction_and_is_kept_until_seen(
-    tmp_path: Path,
-    summary_calls: SummaryCalls,
-) -> None:
+async def test_pre_reply_compaction_reads_stored_job_context(tmp_path: Path, summary_calls: SummaryCalls) -> None:
     config, paths = _config(tmp_path)
-    config.prompts["BACKGROUND_JOBS_ENDED_NOTICE"] = "Collect completed job evidence when needed. " * 120
-    storage = seeded_storage(config, paths)
-    context, _ = _observed_compaction_hooks(config, paths)
-    model = ScriptedModel(
-        [
-            calls(tool_call("finish_job", "finish")),
-            calls(tool_call("compact_context", "compact")),
-            answer("All done."),
-        ],
+    blocker = "Blocked until the requester supplies the report."
+    storage = create_session_storage("test_agent", config, paths, execution_identity=None)
+    messages = [Message(role="user", content="Review"), _job_context(blocker), Message(role="assistant", content="OK.")]
+    completed = _completed_run("review", messages=messages)
+    stored = _session("session-1", runs=[completed], metadata=with_force_compaction(None))
+    seed_session(storage, stored)
+
+    await prepare_history_for_run_for_test(
+        agent_name="test_agent",
+        full_prompt="Continue",
+        session_id="session-1",
+        runtime_paths=paths,
+        config=config,
+        execution_identity=None,
+        storage=storage,
     )
-    runtime = await tool_job_runtime(tmp_path)
-    instance = pin_background_tool_jobs(config, paths)
-    register_background_runtime(paths, runtime)
-    release_job = asyncio.Event()
-    queued = Message(role="user", content="A newer message is waiting.", meta=MessageMeta(queued_message_notice=True))
-    fold_inputs: list[ModelRequest] = []
 
-    def capture_request(state: LoopState) -> None:
-        if state.request_index == 1:
-            fold_inputs.append(state.request())
-
-    async def job() -> BackgroundOutcome:
-        await release_job.wait()
-        return BackgroundOutcome("completed", "Job result")
-
-    async def finish_job() -> str:
-        """Let the background job end while this tool batch is running."""
-        release_job.set()
-        await wait_for_status(runtime, "job_a", "completed")
-        return "Finished waiting."
-
-    def add_queued_notice(state: LoopState) -> None:
-        if state.request_index == 1:
-            state.messages.append(queued)
-
-    try:
-        await start_job(
-            runtime,
-            "job_a",
-            tool_name="job_probe",
-            depth=0,
-            adapter={},
-            owner=context.execution_identity,
-            operation=job,
-        )
-        with tool_runtime_context(context), job_notice_context(JobNotices()):
-            await _run(
-                _scoped_agent(
-                    model,
-                    config,
-                    paths,
-                    storage,
-                    tools=[finish_job],
-                    extra_toolkits=(_compact_context_toolkit(config, paths),),
-                    before_request=(
-                        _before_each_request(add_queued_notice),
-                        job_notice_hook(context.recipient),
-                        _before_each_request(capture_request),
-                    ),
-                ),
-                [
-                    Message(role="user", content="Recorded working context. " * 380),
-                    Message(role="user", content="Finish work and compact"),
-                ],
-            )
-    finally:
-        await runtime.shutdown()
-        release_background_tool_jobs(paths, instance)
-
-    _, after_first_fold, after_second_fold = model.requests
-    summary, notice, queued_last = after_first_fold.messages[-3:]
-    assert is_scope_summary(summary)
-    assert is_ephemeral_turn_context(notice)
-    assert '<item key="background_jobs" cache_policy="volatile">' in str(notice.content)
-    assert "`job_a` (job_probe) completed" in str(notice.content)
-    assert queued_last == queued
-    [before_fold] = fold_inputs
-    assert before_fold.messages[-2:] == (notice, queued)
-    sizer = request_sizer(model, config, "default")
-    without_notice = replace(before_fold, messages=(*before_fold.messages[:-2], queued))
-    # The 4,000-token window minus the 500-token reserve fits the exchange, but not the added notice.
-    assert sizer.size(without_notice).tokens < 3500 < sizer.size(before_fold).tokens
-    assert is_scope_summary(after_second_fold.messages[-2])
-    assert after_second_fold.messages[-1] == queued
-    assert all("job_a" not in str(message.content) for message in after_second_fold.messages)
-    assert len(summary_calls.inputs) == 2
-    assert all("job_a" not in summary_input for summary_input in summary_calls.inputs)
+    assert blocker in summary_calls.inputs[0]
 
 
 @pytest.mark.asyncio

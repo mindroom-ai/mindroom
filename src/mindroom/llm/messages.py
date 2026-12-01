@@ -53,14 +53,14 @@ def _media_list[T](decode: Callable[[Mapping[str, Any]], T], items: list[Mapping
     return [decode(item) for item in items]
 
 
+def is_ephemeral_turn_context(message: Message) -> bool:
+    """Return whether this turn context can fold into a summary once seen."""
+    return message.is_turn_context and message.meta.ephemeral_turn_context
+
+
 def is_parent_steering_message(message: Message) -> bool:
     """Return whether this input was sent by the parent of a delegated turn."""
     return message.meta.parent_steering
-
-
-def is_ephemeral_turn_context(message: Message) -> bool:
-    """Return whether a mid-turn fold can retire this context once the model has seen it."""
-    return message.is_turn_context and message.meta.ephemeral_turn_context
 
 
 def is_queued_notice_message(message: Message) -> bool:
@@ -300,23 +300,6 @@ def _stored_call_ids(data: Mapping[str, Any], message_id: str) -> tuple[Any, Any
     return tool_call_id, tool_calls
 
 
-def turn_context_messages(retained_text: str, ephemeral_text: str) -> tuple[Message, ...]:
-    """Build separate messages for retained turn context and for notices that can be retired once seen."""
-    messages = []
-    if retained_text:
-        messages.append(Message(role="user", content=retained_text, is_turn_context=True))
-    if ephemeral_text:
-        messages.append(
-            Message(
-                role="user",
-                content=ephemeral_text,
-                is_turn_context=True,
-                meta=MessageMeta(ephemeral_turn_context=True),
-            ),
-        )
-    return tuple(messages)
-
-
 def system_texts(messages: Sequence[Message]) -> tuple[str, ...]:
     """Return the text of each system message in ``messages``, in order.
 
@@ -429,6 +412,5 @@ __all__ = [
     "system_text",
     "system_texts",
     "tool_result_view",
-    "turn_context_messages",
     "with_joined_system",
 ]

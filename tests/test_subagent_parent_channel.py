@@ -12,9 +12,6 @@ import pytest
 
 from mindroom import ai
 from mindroom.agent_cli.protocol import ToolCallOperation
-from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopState
-from mindroom.agent_loop.spec import RunContext, UnstoredSession
-from mindroom.agent_loop.tools import PreparedTools
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.delegate import DelegateTools
@@ -28,8 +25,7 @@ from mindroom.delegation.lifecycle import (
     prepare_child_turn,
     start_child_turn,
 )
-from mindroom.llm.messages import Message, is_ephemeral_turn_context
-from mindroom.llm.runs import RunRecord, ToolExecution
+from mindroom.llm.messages import Message
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.tool_jobs.conversation import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_event
@@ -389,29 +385,10 @@ async def test_minimal_child_hands_off_png_and_accepts_steering_from_a_fresh_par
             assert listed[0]["parent_updates"][0]["message"] == "See PNG"
             assert listed[0]["attachment_ids"] == [artifact]
             assert "attachment_ids" not in listed[0]["parent_updates"][0]
-            record = RunRecord(run_id="parent")
-            state = LoopState(
-                messages=[first],
-                offered=PreparedTools(functions={}),
-                tools=(),
-                run=RunContext(run_id=record.run_id, session=UnstoredSession(fresh.session_id)),
-                record=record,
-                request_index=0,
-                request_template=EMPTY_REQUEST,
-            )
-            await hook(state)
-            assert state.messages == [first]  # A fresh opening request leaves notices to turn-start enrichment.
-            assert "See PNG" in str(await JobTools(paths).job(action="list"))
-            # A resume can have completed tools on its first request and must not skip delivery.
-            record.tools = [ToolExecution(tool_call_id="resumed", tool_name="first_tool")]
-            await hook(state)
-            result, notice = state.messages
-            assert result.content == "step one"
-            assert is_ephemeral_turn_context(notice)
-            assert "See PNG" in notice.get_content_string()
-            next_request = replace(state, messages=[second], request_index=1)
-            await hook(next_request)
-            assert next_request.messages == [second]
+            await hook([first], ())
+            await hook([second], ())
+            assert "See PNG" in str(first.content)
+            assert second.content == "step two"
             assert fresh.runtime_attachment_ids == [artifact]
             assert "See PNG" not in str(await JobTools(paths).job(action="list"))
             delegate = DelegateTools("leader", paths, config, tmp_path, owner, calls_as_jobs=True)

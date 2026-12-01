@@ -8,9 +8,6 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopState, SendRequest
-from mindroom.agent_loop.spec import RunContext, UnstoredSession
-from mindroom.agent_loop.tools import PreparedTools
 from mindroom.agents import team_background_jobs
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, TeamConfig
@@ -25,8 +22,7 @@ from mindroom.delegation.lifecycle import (
 )
 from mindroom.delegation.state import PersonaSourceKind, SubagentPersona
 from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, ToolBeforeCallContext, hook
-from mindroom.llm.messages import Message, is_ephemeral_turn_context
-from mindroom.llm.runs import RunRecord
+from mindroom.llm.messages import Message
 from mindroom.loop_hooks import HookTurn, leader_loop_hooks
 from mindroom.teams.members import _team_member, build_team_spec, resolve_exact_team_members
 from mindroom.teams.spec import TeamMode
@@ -83,8 +79,8 @@ from tests.tool_job_helpers import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.agent_loop.model_loop import LoopHooks
     from mindroom.constants import RuntimePaths
+    from mindroom.llm.runs import RunRecord
     from mindroom.tool_jobs.execution import JobActor
 
 pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
@@ -453,23 +449,6 @@ def test_a_plugin_toolkit_named_job_still_asks_for_approval(tmp_path: Path) -> N
     assert functions["run_job"].gate is ToolGate.POLICY
 
 
-async def _notices_sent_after_tool_batch(hooks: LoopHooks) -> list[str]:
-    result = Message(role="tool", tool_call_id="call", content="result")
-    state = LoopState(
-        messages=[result],
-        offered=PreparedTools(functions={}),
-        tools=(),
-        run=RunContext(run_id="run", session=UnstoredSession("session-1")),
-        record=RunRecord(run_id="run"),
-        request_index=1,
-        request_template=EMPTY_REQUEST,
-    )
-    for before_request in hooks.before_request:
-        assert isinstance(await before_request(state), SendRequest)
-    assert result.content == "result"
-    return [message.get_content_string() for message in state.messages if is_ephemeral_turn_context(message)]
-
-
 @pytest.mark.asyncio
 async def test_a_team_built_with_jobs_on_gets_its_leaders_job_controls_and_notices(
     tmp_path: Path,
@@ -546,9 +525,11 @@ async def test_a_team_built_with_jobs_on_gets_its_leaders_job_controls_and_notic
         )
         await start_job(runtime, "ended", tool_name="report", depth=0, adapter={}, owner=identity, operation=operation)
         await wait_for_status(runtime, "ended", "completed")
+        messages = [Message(role="tool", tool_call_id="call", content="delegated")]
         with tool_runtime_context(context), job_notice_context(JobNotices()):
-            [notice] = await _notices_sent_after_tool_batch(hooks)
-        assert "`ended` (report) completed" in notice
+            for hook in hooks.after_tool_batch:
+                await hook(messages, messages)
+        assert "`ended` (report) completed" in str(messages[0].content)
     finally:
         await runtime.shutdown()
 
@@ -687,9 +668,14 @@ async def test_the_member_that_posts_an_ad_hoc_teams_replies_hears_when_its_jobs
         }
         await start_job(runtime, "ended", tool_name="report", depth=0, adapter={}, owner=identity, operation=operation)
         await wait_for_status(runtime, "ended", "completed")
+        heard = {}
         with tool_runtime_context(context), job_notice_context(JobNotices()):
-            assert await _notices_sent_after_tool_batch(hooks["zeta"]) == []
-            [notice] = await _notices_sent_after_tool_batch(hooks["alpha"])
-        assert "`ended` (report) completed" in notice
+            for name in ("zeta", "alpha"):
+                messages = [Message(role="tool", tool_call_id="call", content="result")]
+                for hook in hooks[name].after_tool_batch:
+                    await hook(messages, messages)
+                heard[name] = str(messages[0].content)
+        assert heard["zeta"] == "result"
+        assert "`ended` (report) completed" in heard["alpha"]
     finally:
         await runtime.shutdown()

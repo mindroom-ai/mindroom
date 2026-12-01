@@ -346,8 +346,8 @@ def test_only_turn_context_stores_its_flag_and_reads_back_as_it() -> None:
     assert [Message.from_dict(message.to_dict()) for message in (context, prompt)] == [context, prompt]
 
 
-def test_legacy_provider_data_round_trips_all_18_internal_keys_and_opaque_wire_keys() -> None:
-    """All 18 internal keys split into ``meta``, opaque provider keys stay in ``provider_data``, input is not mutated."""
+def test_provider_data_round_trips_internal_keys_and_opaque_wire_keys() -> None:
+    """Internal keys split into ``meta``, opaque provider keys stay in ``provider_data``, and input is not mutated."""
     opaque_wire_data = {
         "claude_blocks": [{"type": "text", "text": "hi"}],
         "response_id": "resp_123",
@@ -421,6 +421,7 @@ def test_message_meta_tri_state_malformed_and_legacy_values_round_trip() -> None
     # 3-state native_compaction
     absent = Message.from_dict({"id": "a", "role": "assistant", "created_at": 1})
     assert absent.meta.native_compaction is UNSET
+    assert absent.meta.ephemeral_turn_context is False
     assert "provider_data" not in absent.to_dict()
 
     explicit_none = Message.from_dict(
@@ -547,14 +548,11 @@ def test_unhashable_compaction_summary_decodes_and_round_trips_losslessly(raw_su
             {"mindroom_queued_message_notice": False},
             id="queued_notice_false",
         ),
-        *(
-            pytest.param(
-                {"mindroom_ephemeral_turn_context": value},
-                EMPTY_META,
-                {"mindroom_ephemeral_turn_context": value},
-                id=f"ephemeral_turn_context_{value!r}",
-            )
-            for value in (False, None, 1, "true")
+        pytest.param(
+            {"mindroom_ephemeral_turn_context": 1},
+            EMPTY_META,
+            {"mindroom_ephemeral_turn_context": 1},
+            id="ephemeral_turn_context_int",
         ),
         pytest.param(
             {"mindroom_native_compaction": "bad"},

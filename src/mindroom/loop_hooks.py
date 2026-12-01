@@ -229,13 +229,13 @@ def _loop_hooks(
     compaction's sizing see the definitions the request sends; the participation gate decides next, so a reply that
     stays silent never compacts or requests; the bound approval receipt then joins the messages of a run that reads
     it, before its first request as a reader; in-turn tool-image pruning next batch-prunes older seen tool images
-    unless the route enforces strict thinking prefixes or a fallback already answered in this turn. New job
-    notices and any parent steering join before mid-turn compaction sizes the request, so unread updates count
-    toward the budget but are kept verbatim. The checkpoint then saves the run as that request finds it, and
-    again before each tool batch runs.
-    Queued-message notices follow every tool batch and a resume's entry when ``queued_notices`` is on, and a
-    ``steering`` run ends at such a batch for a message that steers it instead. ``skill_review_capture`` records
-    the run's final request.
+    unless the route enforces strict thinking prefixes or a fallback already answered in this turn. Any parent
+    steering joins the request before mid-turn compaction sizes it, so unread updates count toward the budget but
+    are kept verbatim. The checkpoint then
+    saves the run as that request finds it, and again before each tool batch runs. Queued-message notices
+    follow every tool batch and a resume's entry when ``queued_notices`` is on, and a ``steering`` run ends at such a
+    batch for a message that steers it instead; the run hears of the ended jobs of
+    ``job_notices_for`` after each batch; ``skill_review_capture`` records the run's final request.
     """
     before_request: list[BeforeRequestHook] = []
     if job_definitions is not None:
@@ -244,8 +244,6 @@ def _loop_hooks(
         before_request.append(participation_hook(participation, model))
     before_request.append(approval_receipt_hook)
     before_request.append(_prune_in_turn_tool_images_hook(model))
-    if job_notices_for is not None:
-        before_request.append(job_notice_hook(job_notices_for))
     before_request.extend(before_compaction)
     before_request.append(
         mid_turn_compaction_hook(
@@ -286,9 +284,10 @@ def _loop_hooks(
         rewrite_tool_calls=resolve_call_tool_calls if deferred_tools.portable else None,
         before_dispatch=checkpoint.before_dispatch if checkpoint is not None else None,
         tool_middleware=tool_middleware,
-        after_tool_batch=(ai_runtime.queued_notice_after_tool_batch(notice_text, steering=steering),)
-        if queued_notices
-        else (),
+        after_tool_batch=(
+            *((ai_runtime.queued_notice_after_tool_batch(notice_text, steering=steering),) if queued_notices else ()),
+            *((job_notice_hook(job_notices_for),) if job_notices_for is not None else ()),
+        ),
         on_resume_entry=(
             (ai_runtime.queued_notice_on_resume_entry(notice_text, steering=steering),) if queued_notices else ()
         ),

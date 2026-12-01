@@ -511,14 +511,16 @@ def _job_turn(
         toolkits=(AdaptedToolkit(name="tools", functions=functions, instructions=None),),
     )
     hooks = LoopHooks(
-        # Job definitions precede the participation gate; notices are separate context added only to a request we send.
+        # The job definitions project before the participation gate decides, as an agent's turn installs them.
         before_request=(
             job_definitions_hook(actor),
             *((participation_hook(participation, model),) if participation is not None else ()),
-            job_notice_hook(actor.name),
         ),
         tool_middleware=with_job_admission(actor, middleware),
-        after_tool_batch=(queued_notice_after_tool_batch(queued_notice),) if queued_notice is not None else (),
+        after_tool_batch=(
+            *((queued_notice_after_tool_batch(queued_notice),) if queued_notice is not None else ()),
+            job_notice_hook(actor.name),
+        ),
     )
     session = ConversationSession(
         session_id=session_id,

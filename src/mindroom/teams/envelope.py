@@ -32,9 +32,8 @@ from mindroom.history.native import with_native_history
 from mindroom.history.request_messages import build_request, replayed_history
 from mindroom.history.runtime import note_prepared_history_timing
 from mindroom.history.session_context import load_bound_scope_session
-from mindroom.hooks import render_system_enrichment_block
-from mindroom.hooks.enrichment import render_turn_context_blocks
-from mindroom.llm.messages import turn_context_messages
+from mindroom.hooks import render_enrichment_block, render_system_enrichment_block, render_transient_context
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, RequestOverrides
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
 from mindroom.llm.runs import RunStatus, run_tool_executions
@@ -78,7 +77,7 @@ from mindroom.teams.presentation import (
 )
 from mindroom.teams.resume import TeamResume, continued_team_pause, drive_team_delegations, settle_quiet_team_answer
 from mindroom.teams.runtime import leader_tool_specs, team_usage
-from mindroom.tool_jobs.notices import append_turn_start_job_note
+from mindroom.tool_jobs.notices import turn_start_job_context_message
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
 from mindroom.tool_system.events import FailedReply, StructuredStreamChunk
@@ -94,7 +93,6 @@ if TYPE_CHECKING:
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import CompactionLifecycle, PreparedHistoryState, ScopeSummary
     from mindroom.knowledge.utils import KnowledgeAvailabilityDetail
-    from mindroom.llm.messages import Message
     from mindroom.llm.runs import AnyRunRecord, TeamRunRecord
     from mindroom.llm.usage import RunMetrics
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -172,9 +170,9 @@ async def prepare_materialized_team_execution(
     """Prepare one built team's turn: its prompt and unseen context, the scope's history, and the run metadata."""
     spec = built.spec
     leader = spec.leader
-    ctx = replace(
-        ctx,
-        transient_enrichment_items=await append_turn_start_job_note(ctx.transient_enrichment_items),
+    turn_start_job_message = await turn_start_job_context_message()
+    transient_turn_context = render_transient_context(
+        (render_enrichment_block(list(ctx.transient_enrichment_items)),),
     )
     prepared_execution = await prepare_bound_team_run_context(
         ctx,
@@ -183,7 +181,12 @@ async def prepare_materialized_team_execution(
         leader_tools=leader_tool_specs(spec),
         model=leader.model,
         prompt=message,
-        transient_context_messages=turn_context_messages(*render_turn_context_blocks(ctx.transient_enrichment_items)),
+        transient_context_messages=(
+            (Message(role="user", content=transient_turn_context, is_turn_context=True),)
+            if transient_turn_context
+            else ()
+        )
+        + ((turn_start_job_message,) if turn_start_job_message is not None else ()),
         thread_history=thread_history,
         runtime_paths=runtime_paths,
         config=config,

@@ -7,11 +7,10 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.delegation.parent_updates import render_parent_handoff, undelivered_updates
 from mindroom.hooks.enrichment import render_enrichment_block, render_transient_context
 from mindroom.hooks.types import EnrichmentItem
-from mindroom.llm.messages import Message, MessageMeta, is_queued_notice_message
+from mindroom.llm.messages import Message, MessageMeta
 from mindroom.tool_jobs.conversation import current_conversation, current_ended_jobs
 from mindroom.tool_jobs.runtime import describe_job, parent_channel
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
@@ -19,7 +18,7 @@ from mindroom.tool_system.runtime_context import get_tool_runtime_context
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
-    from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState
+    from mindroom.agent_loop.model_loop import AfterToolBatchHook
     from mindroom.tool_jobs.runtime import BackgroundJob
 
 
@@ -127,33 +126,38 @@ async def append_turn_start_job_note(items: Sequence[EnrichmentItem]) -> tuple[E
     return (*items, EnrichmentItem(key="background_jobs", text=note, cache_policy="volatile", persist=False))
 
 
-def job_notice_hook(entity_name: str) -> BeforeRequestHook:
-    """Add new job notices before compaction sizes the request, separately from any tool results it may fold.
+async def turn_start_job_context_message() -> Message | None:
+    """Build the turn-start background-jobs context message, marked ephemeral so compaction can fold it once seen."""
+    items = await append_turn_start_job_note(())
+    if not items:
+        return None
+    content = render_transient_context((render_enrichment_block(list(items)),))
+    return Message(
+        role="user",
+        content=content,
+        is_turn_context=True,
+        meta=MessageMeta(ephemeral_turn_context=True),
+    )
 
-    Only the answering entity hears the notice: an agent, a configured team's leader, or the member whose
-    account posts an ad hoc team's replies. A fold keeps unread notices and retires the ones the model answered.
+
+def job_notice_hook(entity_name: str) -> AfterToolBatchHook:
+    """Return the loop hook that appends, after each tool batch, the notice of jobs that ended meanwhile.
+
+    The notice goes on the batch's last tool result, and only the answering entity ``entity_name`` hears it: an
+    agent, or a configured team's leader, never a member it delegated to; an ad hoc team answers as the agent whose
+    account posts its replies, so that member hears it.
     """
 
-    async def before_request(state: LoopState) -> SendRequest:
-        if state.request_index == 0 and not state.record.tools:
-            return SendRequest()  # The turn-start enrichment owns fresh turns' opening notices.
+    async def after_tool_batch(messages: list[Message], _results: Sequence[Message]) -> None:
         notices = _NOTICES.get()
         context = get_tool_runtime_context()
         if notices is None or context is None or context.recipient != entity_name:
-            return SendRequest()
+            return
+        result = next((message for message in reversed(messages) if message.role == "tool"), None)
+        if result is None or not isinstance(result.content, str | None):
+            return
         text = await _unnoticed_notice(notices)
-        if text is None:
-            return SendRequest()
-        item = EnrichmentItem(key="background_jobs", text=text, cache_policy="volatile", persist=False)
-        content = render_transient_context((render_enrichment_block([item]),))
-        messages = state.messages
-        index = len(messages)
-        while index and is_queued_notice_message(messages[index - 1]):
-            index -= 1
-        messages.insert(
-            index,
-            Message(role="user", content=content, is_turn_context=True, meta=MessageMeta(ephemeral_turn_context=True)),
-        )
-        return SendRequest()
+        if text is not None:
+            result.content = f"{result.content}\n\n{text}" if result.content else text
 
-    return before_request
+    return after_tool_batch
