@@ -6,16 +6,20 @@ A read-only open of a SQLite database in WAL mode can still create its -wal and 
 
 from __future__ import annotations
 
-import gzip
 import json
 import sqlite3
-import zlib
+import sys
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, LiteralString, cast
+
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
 
 if TYPE_CHECKING:
     from typing import TextIO
@@ -391,9 +395,9 @@ def _llm_request_log_paths(log_dir: Path) -> list[Path]:
             (
                 path
                 for path in log_dir.iterdir()
-                if path.name.startswith("llm-requests-") and path.name.endswith((".jsonl", ".jsonl.gz"))
+                if path.name.startswith("llm-requests-") and path.name.endswith((".jsonl", ".jsonl.zst"))
             ),
-            key=lambda path: (path.name.removesuffix(".gz"), path.suffix != ".gz"),
+            key=lambda path: (path.name.removesuffix(".zst"), path.suffix != ".zst"),
         )
     except (FileNotFoundError, NotADirectoryError):
         if log_dir.exists():
@@ -402,8 +406,8 @@ def _llm_request_log_paths(log_dir: Path) -> list[Path]:
 
 
 def _open_jsonl(path: Path) -> TextIO:
-    if path.suffix == ".gz":
-        return gzip.open(path, "rt", encoding="utf-8", errors="replace")
+    if path.suffix == ".zst":
+        return zstd.open(path, "rt", encoding="utf-8", errors="replace")
     return path.open(encoding="utf-8", errors="replace")
 
 
@@ -412,7 +416,7 @@ def _open_jsonl_with_rotation_fallback(path: Path, existing: set[Path]) -> tuple
         return path, _open_jsonl(path)
     except FileNotFoundError:
         if path.suffix == ".jsonl":
-            archive = path.with_suffix(".jsonl.gz")
+            archive = path.with_suffix(".jsonl.zst")
             if archive not in existing and archive.is_file():
                 return archive, _open_jsonl(archive)
         raise
@@ -459,7 +463,7 @@ def _read_jsonl_records(paths: Sequence[Path], ids: _DebugReportIds, *, location
                 for record in _matching_jsonl_records(handle, ids, needles):
                     matches += 1
                     kept.append(record)
-        except (OSError, EOFError, zlib.error) as error:
+        except (OSError, EOFError, zstd.ZstdError) as error:
             failures.append(f"{result.paths[index]}: {_describe_error(error)}")
     if failures:
         result.error = "; ".join(failures)

@@ -13,9 +13,9 @@ and reads ``--since`` and ``--until`` without an offset as UTC, the form ``date 
 from __future__ import annotations
 
 import argparse
-import gzip
 import json
 import os
+import sys
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -52,9 +52,20 @@ def _tool_names(body: dict[str, Any]) -> list[str | None]:
 
 
 def _open_jsonl(path: Path) -> TextIO:
-    if path.suffix == ".gz":
-        return gzip.open(path, "rt", encoding="utf-8", errors="replace")
-    return path.open(encoding="utf-8", errors="replace")
+    if path.suffix != ".zst":
+        return path.open(encoding="utf-8", errors="replace")
+    if sys.version_info >= (3, 14):
+        from compression import zstd  # noqa: PLC0415
+    else:
+        try:
+            # A fully qualified import identifies the missing submodule in ModuleNotFoundError.
+            import backports.zstd as zstd  # noqa: PLC0415, PLR0402
+        except ModuleNotFoundError as error:
+            if error.name not in {"backports", "backports.zstd"}:
+                raise
+            msg = "Reading .jsonl.zst request logs requires Python 3.14+ or backports.zstd."
+            raise RuntimeError(msg) from error
+    return zstd.open(path, "rt", encoding="utf-8", errors="replace")
 
 
 def _open_log(path: Path, listed: set[Path]) -> TextIO:
@@ -62,8 +73,8 @@ def _open_log(path: Path, listed: set[Path]) -> TextIO:
         return _open_jsonl(path)
     except FileNotFoundError:
         if path.suffix == ".jsonl":
-            archive = path.with_suffix(".jsonl.gz")
-            if archive not in listed:
+            archive = path.with_suffix(".jsonl.zst")
+            if archive not in listed and archive.is_file():
                 return _open_jsonl(archive)
         raise
 
@@ -72,8 +83,8 @@ def requests(log_dir: Path) -> list[tuple[datetime, dict[str, Any]]]:
     """Return every logged request with its UTC time, oldest first; response records carry no body and are skipped."""
     found = []
     paths = sorted(
-        [*log_dir.glob("*.jsonl.gz"), *log_dir.glob("*.jsonl")],
-        key=lambda path: (path.name.removesuffix(".gz"), path.suffix != ".gz"),
+        [*log_dir.glob("*.jsonl.zst"), *log_dir.glob("*.jsonl")],
+        key=lambda path: (path.name.removesuffix(".zst"), path.suffix != ".zst"),
     )
     listed = set(paths)
     for path in paths:

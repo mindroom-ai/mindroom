@@ -219,8 +219,8 @@ class DebugConfig(BaseModel):
         ge=0,
         strict=True,
         description=(
-            "Days of closed daily LLM request logs to keep; past days are gzip-compressed and files older than "
-            "this many days are deleted (0 keeps compressed closed days indefinitely)"
+            "Days of closed daily LLM request logs to keep; past days are zstd-compressed (.jsonl.zst) "
+            "and files older than this many days are deleted (0 keeps compressed closed days indefinitely)"
         ),
     )
 

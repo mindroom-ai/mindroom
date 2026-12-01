@@ -22,11 +22,6 @@ from mindroom.llm.usage import ProviderCall
 from mindroom.logging_config import get_logger
 from mindroom.model_usage import metrics_context_tokens
 from mindroom.providers.names import ROUTE_PROVIDERS, is_openrouter_gemini_model
-from mindroom.providers.pipeline.request_log_retention import (
-    acquire_active_log_path,
-    release_active_log_path,
-    schedule_request_log_maintenance,
-)
 from mindroom.redaction import redact_sensitive_data
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
@@ -228,6 +223,8 @@ def _write_line(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _release_log_path(path: Path) -> None:
+    from mindroom.providers.pipeline.request_log_retention import release_active_log_path  # noqa: PLC0415
+
     release_active_log_path(path, today=datetime.now().astimezone().date())
 
 
@@ -422,6 +419,12 @@ async def logged_stream(inner: ModelProvider, request: ModelRequest, *, log: Req
         current_attempt = attempt
 
         def write() -> None:
+            # Keep Zstandard out of the provider import path until request logging is used.
+            from mindroom.providers.pipeline.request_log_retention import (  # noqa: PLC0415
+                acquire_active_log_path,
+                schedule_request_log_maintenance,
+            )
+
             now = datetime.now().astimezone()
             log_path = _daily_log_path(log.debug.llm_request_log_dir, log.storage_root, now)
             # A symlinked directory is fine, but a leaf symlink must not redirect writes or retention elsewhere.

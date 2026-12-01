@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import gzip
 import os
 import re
 import shutil
 import stat
+import sys
 import tempfile
 import threading
 from contextlib import suppress
@@ -17,6 +17,11 @@ from typing import TYPE_CHECKING
 
 from mindroom.file_locks import release_file_lock, try_exclusive_file_lock
 from mindroom.logging_config import get_logger
+
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -30,8 +35,10 @@ __all__ = [
 ]
 
 logger = get_logger(__name__)
-_DAILY_LOG = re.compile(r"llm-requests-(\d{4}-\d{2}-\d{2})\.jsonl(?:\.gz)?")
-_TEMP_LOG = re.compile(r"\.llm-requests-\d{4}-\d{2}-\d{2}\.jsonl\.gz\..+\.tmp")
+_DAILY_LOG = re.compile(r"llm-requests-(\d{4}-\d{2}-\d{2})\.jsonl(?:\.zst)?")
+_TEMP_LOG = re.compile(r"\.llm-requests-\d{4}-\d{2}-\d{2}\.jsonl\.zst\..+\.tmp")
+_ZSTD_COMPRESSION_LEVEL = 6
+_ZSTD_MAX_WINDOW_LOG = 27  # 128 MiB, the default streaming decoder limit.
 _active_lock = threading.Lock()
 _active_log_paths: dict[Path, int] = {}
 
@@ -117,11 +124,22 @@ def _archive_exists(target: Path) -> bool:
     return False
 
 
+def _zstd_options(source_size: int) -> dict[zstd.CompressionParameter, int]:
+    min_window_log, max_window_log = zstd.CompressionParameter.window_log.bounds()
+    needed_window_log = (source_size - 1).bit_length() if source_size > 0 else min_window_log
+    window_log = min(_ZSTD_MAX_WINDOW_LOG, max_window_log, max(min_window_log, needed_window_log))
+    return {
+        zstd.CompressionParameter.compression_level: _ZSTD_COMPRESSION_LEVEL,
+        zstd.CompressionParameter.enable_long_distance_matching: 1,
+        zstd.CompressionParameter.window_log: window_log,
+    }
+
+
 def _compress(path: Path) -> None:
     with _active_lock:
         if path in _active_log_paths:
             return
-    target = path.with_suffix(".jsonl.gz")
+    target = path.with_suffix(".jsonl.zst")
     if _archive_exists(target):
         return
     before = path.stat(follow_symlinks=False)
@@ -136,11 +154,16 @@ def _compress(path: Path) -> None:
             delete=False,
         ) as tmp:
             tmp_path = Path(tmp.name)
+            # The backport takes Mapping[int, int], whose key type is invariant.
+            options: dict[int, int] = {int(key): value for key, value in _zstd_options(before.st_size).items()}
             with (
                 path.open("rb") as source,
-                gzip.GzipFile(filename="", mode="wb", compresslevel=1, fileobj=tmp) as archive,
+                zstd.ZstdFile(tmp, mode="wb", options=options) as archive,
             ):
                 shutil.copyfileobj(source, archive, length=1024 * 1024)
+                if archive.tell() == 0:
+                    # Closing without a write would skip the empty frame.
+                    archive.write(b"")
             tmp.flush()
             os.fsync(tmp.fileno())
         # Check and commit under the same lock that admits in-process writers.
@@ -181,7 +204,7 @@ def maintain_request_logs(log_dir: Path, *, today: date, retention_days: int) ->
                             path.unlink(missing_ok=True)
                 else:
                     _compress(path)
-            except OSError:
+            except (OSError, zstd.ZstdError):
                 logger.warning("Failed to maintain LLM request log file", path=str(path), exc_info=True)
     finally:
         release_file_lock(lock_file)

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gzip
 import importlib.util
 import json
 import os
@@ -16,6 +15,11 @@ import pytest
 
 from evals.memory_recall.turns import extract_turns
 from mindroom.llm.messages import Message
+
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
 
 if TYPE_CHECKING:
     from types import ModuleType
@@ -55,14 +59,14 @@ def test_load_request_rows_handles_concatenated_json_objects(tmp_path: Path) -> 
     assert stats.decode_error_count == 0
 
 
-def test_request_log_tools_read_live_and_gzip_logs(tmp_path: Path) -> None:
+def test_request_log_tools_read_live_and_zstd_logs(tmp_path: Path) -> None:
     """Live-test, cache review, and recall extraction all read the same mixed-format request logs."""
     log_dir = tmp_path / "logs" / "llm_requests"
     log_dir.mkdir(parents=True)
     paths = []
     for day, name in [(2, "newest-archive"), (2, "live"), (1, "older-archive")]:
         archive = name != "live"
-        path = log_dir / (f"llm-requests-2026-04-0{day}.jsonl" + (".gz" if archive else ""))
+        path = log_dir / (f"llm-requests-2026-04-0{day}.jsonl" + (".zst" if archive else ""))
         record = {
             "timestamp": f"2026-04-0{day}T11:00:00Z",
             "request_log_id": name,
@@ -74,7 +78,7 @@ def test_request_log_tools_read_live_and_gzip_logs(tmp_path: Path) -> None:
         payload = json.dumps(record).encode() + b"\n"
         if archive:
             payload += json.dumps({**record, "agent_id": "beta", "session_id": "ignored"}).encode() + b"\n"
-        path.write_bytes(gzip.compress(payload) if archive else payload)
+        path.write_bytes(zstd.compress(payload) if archive else payload)
         paths.append(path)
     newest_archive, live, older_archive = paths
     expected = ["older-archive", "newest-archive", "live"]
@@ -114,12 +118,12 @@ def test_live_request_reader_follows_rotation_and_skips_pruned_files(
         payload = {"request_log_id": name, "timestamp": f"2026-04-0{day}T11:00:00Z", "body": {}}
         path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
     paired = plain_paths["paired"]
-    paired.with_suffix(".jsonl.gz").write_bytes(gzip.compress(paired.read_bytes()))
+    paired.with_suffix(".jsonl.zst").write_bytes(zstd.compress(paired.read_bytes()))
     open_jsonl = live_test._open_jsonl
 
     def change_before_open(path: Path) -> TextIO:
         if path == plain_paths["rotated"]:
-            path.with_suffix(".jsonl.gz").write_bytes(gzip.compress(path.read_bytes()))
+            path.with_suffix(".jsonl.zst").write_bytes(zstd.compress(path.read_bytes()))
             path.unlink()
         elif path in (plain_paths["pruned"], paired):
             path.unlink()
@@ -128,6 +132,18 @@ def test_live_request_reader_follows_rotation_and_skips_pruned_files(
     monkeypatch.setattr(live_test, "_open_jsonl", change_before_open)
     records = live_test.requests(tmp_path)
     assert [record["request_log_id"] for _, record in records] == ["rotated", "paired", "live"]
+
+
+@pytest.mark.skipif(sys.version_info >= (3, 14), reason="Python 3.14+ uses the standard library for Zstandard")
+def test_live_request_reader_only_needs_backports_for_archives(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The standalone script reads plain logs without requiring backports.zstd."""
+    monkeypatch.setitem(sys.modules, "backports.zstd", None)
+    live_test = _load_script(".claude/skills/live-test/scripts/llm_requests.py")
+    (tmp_path / "requests.jsonl").write_text('{"timestamp":"2026-04-01T00:00:00Z","body":{}}\n', encoding="utf-8")
+    assert len(live_test.requests(tmp_path)) == 1
+    (tmp_path / "requests.jsonl.zst").write_bytes(zstd.compress(b"{}\n"))
+    with pytest.raises(RuntimeError, match=r"requires Python 3\.14\+ or backports\.zstd"):
+        live_test.requests(tmp_path)
 
 
 def _claude_row(second: int, messages: list[dict[str, object]]) -> dict[str, object]:

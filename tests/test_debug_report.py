@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import dataclasses
-import gzip
 import json
 import os
 import sqlite3
@@ -55,6 +54,11 @@ from tests.conftest import postgres_journal_schema_url, seed_session, test_runti
 from tests.history_helpers import store_fold
 from tests.session_storage.agno_layout import recorded_owner
 from tests.session_storage.goldens import golden_stores
+
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -575,9 +579,9 @@ def test_debug_report_reads_archived_and_live_request_logs_in_order(tmp_path: Pa
     sources.llm_request_log_dir.mkdir(parents=True)
     paths = []
     for day, archived in [(3, False), (2, False), (1, False), (2, True)]:
-        path = sources.llm_request_log_dir / (f"llm-requests-2026-10-{day:02}.jsonl" + (".gz" if archived else ""))
+        path = sources.llm_request_log_dir / (f"llm-requests-2026-10-{day:02}.jsonl" + (".zst" if archived else ""))
         record = json.dumps({"correlation_id": "$user", "request_log_id": path.name}).encode() + b"\n"
-        path.write_bytes(gzip.compress(record) if archived else record)
+        path.write_bytes(zstd.compress(record) if archived else record)
         paths.append(path)
     result = build_debug_report(sources, collect_ids(None, event_ids=["$user"]), generated_at="now")
     source = result["sources"]["llm_requests"]
@@ -620,18 +624,18 @@ def test_jsonl_reader_handles_a_log_rotating_between_discovery_and_open(
 ) -> None:
     """Follow a newly published archive, but do not reread an archive already in the source list."""
     plain = tmp_path / "llm-requests-2026-10-03.jsonl"
-    archive = plain.with_suffix(".jsonl.gz")
+    archive = plain.with_suffix(".jsonl.zst")
     payload = b'{"request_log_id":"rotating","correlation_id":"$user"}\n'
     plain.write_bytes(payload)
     paths = [plain]
     if archive_listed:
-        archive.write_bytes(gzip.compress(payload))
+        archive.write_bytes(zstd.compress(payload))
         paths.insert(0, archive)
     open_jsonl = debug_report_module._open_jsonl
 
     def rotate_before_open(path: Path) -> TextIO:
         if path == plain:
-            archive.write_bytes(gzip.compress(payload))
+            archive.write_bytes(zstd.compress(payload))
             plain.unlink()
         return open_jsonl(path)
 
@@ -647,10 +651,11 @@ def test_jsonl_reader_handles_a_log_rotating_between_discovery_and_open(
 @pytest.mark.parametrize("healthy", [True, False])
 def test_jsonl_reader_isolates_each_corrupt_archive(tmp_path: Path, *, healthy: bool) -> None:
     """A truncated archive and an invalid header must not hide records in a separate readable file."""
-    corrupt = tmp_path / "invalid.jsonl.gz"
-    corrupt.write_bytes(b"not gzip")
-    truncated = tmp_path / "truncated.jsonl.gz"
-    truncated.write_bytes(gzip.compress(b"{}\n")[:-8])
+    corrupt = tmp_path / "invalid.jsonl.zst"
+    truncated = tmp_path / "truncated.jsonl.zst"
+    frame = zstd.compress(b"{}\n")
+    corrupt.write_bytes(b"\x00" + frame[1:])
+    truncated.write_bytes(frame[:-1])
     good = tmp_path / "valid.jsonl"
     if healthy:
         good.write_text('{"correlation_id":"$user","request_log_id":"healthy"}\n', encoding="utf-8")

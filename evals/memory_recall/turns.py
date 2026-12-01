@@ -6,16 +6,21 @@ the first request carrying a given block in a given session.
 
 from __future__ import annotations
 
-import gzip
 import json
 import os
 import re
 import subprocess
+import sys
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from mindroom.token_counting.families import load_o200k
+
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable, Iterator, Sequence
@@ -103,8 +108,8 @@ def _records(log_paths: Sequence[Path], agents: Collection[str]) -> Iterator[dic
     patterns = [arg for needle in needles for arg in ("-e", needle)]
     env = {**os.environ, "LC_ALL": "C"}
     for path in log_paths:
-        if path.suffix == ".gz":
-            with gzip.open(path, "rt", encoding="utf-8", errors="replace") as archive:
+        if path.suffix == ".zst":
+            with zstd.open(path, "rt", encoding="utf-8", errors="replace") as archive:
                 matching = (line for line in archive if any(needle in line for needle in needles))
                 yield from _agent_records(matching, agents)
             continue

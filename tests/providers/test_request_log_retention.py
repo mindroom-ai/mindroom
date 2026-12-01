@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import errno
-import gzip
 import json
 import stat
+import sys
 import threading
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
@@ -23,6 +23,11 @@ from mindroom.providers.pipeline import request_log_retention as retention
 from mindroom.providers.pipeline.request_log import RequestLog, logged_stream
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from tests.fakes.scripted_model import ScriptedModel, usage
+
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -49,9 +54,9 @@ def test_prunes_expired_files_before_compressing_closed_days(
     """Both formats expire strictly before the cutoff; non-expired closed files compress oldest first."""
     for age in [8, 7, 2, 1, 0, -1]:
         _log(tmp_path, age).write_bytes(_DATA)
-    archived = _log(tmp_path, 9).with_suffix(".jsonl.gz")
-    archived.write_bytes(gzip.compress(_DATA))
-    orphan = tmp_path / ".llm-requests-2026-01-01.jsonl.gz.leftover.tmp"
+    archived = _log(tmp_path, 9).with_suffix(".jsonl.zst")
+    archived.write_bytes(zstd.compress(_DATA))
+    orphan = tmp_path / ".llm-requests-2026-01-01.jsonl.zst.leftover.tmp"
     orphan.write_bytes(b"unfinished")
     copy = retention.shutil.copyfileobj
     copied = []
@@ -69,34 +74,59 @@ def test_prunes_expired_files_before_compressing_closed_days(
     retention.maintain_request_logs(tmp_path, today=_TODAY, retention_days=days)
     assert copied == [str(_log(tmp_path, age).resolve()) for age in sorted(kept, reverse=True)]
     for age in kept:
-        assert gzip.decompress(_log(tmp_path, age).with_suffix(".jsonl.gz").read_bytes()) == _DATA
+        assert zstd.decompress(_log(tmp_path, age).with_suffix(".jsonl.zst").read_bytes()) == _DATA
     assert {path.name for path in tmp_path.glob("*.jsonl")} == {_log(tmp_path, age).name for age in [0, -1]}
     assert not list(tmp_path.glob(".*.tmp"))
+
+
+@pytest.mark.parametrize(
+    ("source_size", "window_log"),
+    [(0, None), (1, None), (1025, 11), (1 << 26, 26), ((1 << 26) + 1, 27), ((1 << 27) + 1, 27)],
+)
+def test_zstd_options_size_the_window(source_size: int, window_log: int | None) -> None:
+    """Cover the source size within the codec's minimum and default decoder limit."""
+    minimum, _ = zstd.CompressionParameter.window_log.bounds()
+    assert retention._zstd_options(source_size) == {
+        zstd.CompressionParameter.compression_level: 6,
+        zstd.CompressionParameter.enable_long_distance_matching: 1,
+        zstd.CompressionParameter.window_log: minimum if window_log is None else window_log,
+    }
+
+
+def test_empty_closed_log_archives_as_a_real_frame(tmp_path: Path) -> None:
+    """Even a zero-byte closed file produces a complete, readable Zstandard frame."""
+    log = _log(tmp_path, 1)
+    log.touch()
+    retention.maintain_request_logs(tmp_path, today=_TODAY, retention_days=7)
+    assert not log.exists()
+    frame = log.with_suffix(".jsonl.zst").read_bytes()
+    assert zstd.get_frame_size(frame) == len(frame)
+    assert zstd.decompress(frame) == b""
 
 
 def test_maintenance_skips_unrelated_entries_and_never_overwrites_an_archive(tmp_path: Path) -> None:
     """Keep late appends, dangling archive links, unrelated files, and non-regular entries intact."""
     live = _log(tmp_path, 1)
     live.write_bytes(b"late append\n")
-    archived = live.with_suffix(".jsonl.gz")
-    archived.write_bytes(gzip.compress(_DATA))
+    archived = live.with_suffix(".jsonl.zst")
+    archived.write_bytes(zstd.compress(_DATA))
     unrelated = tmp_path / "llm-requests-2025-02-30.jsonl"
     unrelated.write_bytes(_DATA)
     symlink = _log(tmp_path, 30)
     symlink.symlink_to(unrelated)
     folder = _log(tmp_path, 31)
     folder.mkdir()
-    orphan = tmp_path / ".llm-requests-2026-01-01.jsonl.gz.leftover.tmp"
+    orphan = tmp_path / ".llm-requests-2026-01-01.jsonl.zst.leftover.tmp"
     orphan.write_bytes(b"unfinished")
     temp_symlink = orphan.with_name(orphan.name.replace("leftover", "symlink"))
     temp_symlink.symlink_to(unrelated)
-    dangling = _log(tmp_path, 2).with_suffix(".jsonl.gz")
+    dangling = _log(tmp_path, 2).with_suffix(".jsonl.zst")
     dangling.symlink_to(tmp_path / "missing")
     _log(tmp_path, 2).write_bytes(_DATA)
 
     retention.maintain_request_logs(tmp_path, today=_TODAY, retention_days=7)
     assert live.read_bytes() == b"late append\n"
-    assert gzip.decompress(archived.read_bytes()) == _DATA
+    assert zstd.decompress(archived.read_bytes()) == _DATA
     assert unrelated.read_bytes() == _DATA
     assert symlink.is_symlink()
     assert folder.is_dir()
@@ -106,14 +136,13 @@ def test_maintenance_skips_unrelated_entries_and_never_overwrites_an_archive(tmp
     assert _log(tmp_path, 2).read_bytes() == _DATA
 
 
-@pytest.mark.parametrize("modified", [True, False])
+@pytest.mark.parametrize("error_type", [None, OSError, zstd.ZstdError])
 def test_failed_compression_discards_temp_and_continues(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    modified: bool,
+    error_type: type[Exception] | None,
 ) -> None:
-    """An append or write error mid-copy must leave the original and not block compression of the next day."""
+    """An append or compression failure must leave the source and not block compression of the next day."""
     first, second = _log(tmp_path, 2), _log(tmp_path, 1)
     first.write_bytes(_DATA)
     second.write_bytes(_DATA)
@@ -122,19 +151,19 @@ def test_failed_compression_discards_temp_and_continues(
     def interrupt(source: BinaryIO, target: BinaryIO, length: int) -> None:
         copy(source, target, length)
         if source.name == str(first.resolve()):
-            if not modified:
+            if error_type is not None:
                 msg = "simulated compression error"
-                raise OSError(msg)
+                raise error_type(msg)
             with first.open("ab") as handle:
                 handle.write(b"late append\n")
 
     monkeypatch.setattr(retention.shutil, "copyfileobj", interrupt)
     retention.maintain_request_logs(tmp_path, today=_TODAY, retention_days=7)
-    assert first.read_bytes() == _DATA + (b"late append\n" if modified else b"")
-    assert not first.with_suffix(".jsonl.gz").exists()
+    assert first.read_bytes() == _DATA + (b"late append\n" if error_type is None else b"")
+    assert not first.with_suffix(".jsonl.zst").exists()
     assert not list(tmp_path.glob(".*.tmp"))
     assert not second.exists()
-    assert gzip.decompress(second.with_suffix(".jsonl.gz").read_bytes()) == _DATA
+    assert zstd.decompress(second.with_suffix(".jsonl.zst").read_bytes()) == _DATA
 
 
 def test_lock_contention_does_not_retry_on_every_request(tmp_path: Path) -> None:
@@ -159,7 +188,7 @@ def test_no_work_creates_no_lock_and_caches_the_scan(tmp_path: Path, monkeypatch
     tmp_path = tmp_path.resolve()
     _log(tmp_path, 0).write_bytes(_DATA)
     _log(tmp_path, -1).write_bytes(_DATA)
-    _log(tmp_path, 1).with_suffix(".jsonl.gz").write_bytes(gzip.compress(_DATA))
+    _log(tmp_path, 1).with_suffix(".jsonl.zst").write_bytes(zstd.compress(_DATA))
 
     retention.schedule_request_log_maintenance(tmp_path, today=_TODAY, retention_days=7)
     assert retention.wait_for_request_log_maintenance(tmp_path)
@@ -174,12 +203,12 @@ def test_no_work_creates_no_lock_and_caches_the_scan(tmp_path: Path, monkeypatch
 
 
 def test_archive_is_owner_only_even_when_source_is_group_readable(tmp_path: Path) -> None:
-    """Gzip archives are private, regardless of the source's mode."""
+    """Zstandard archives are private, regardless of the source's mode."""
     log = _log(tmp_path, 1)
     log.write_bytes(_DATA)
     log.chmod(0o640)
     retention.maintain_request_logs(tmp_path, today=_TODAY, retention_days=7)
-    assert stat.S_IMODE(log.with_suffix(".jsonl.gz").stat().st_mode) == 0o600
+    assert stat.S_IMODE(log.with_suffix(".jsonl.zst").stat().st_mode) == 0o600
 
 
 def test_release_without_work_does_not_create_a_lock(tmp_path: Path) -> None:
@@ -249,7 +278,7 @@ async def test_request_write_schedules_maintenance_and_coalesces_a_config_change
         assert await asyncio.to_thread(retention.wait_for_request_log_maintenance, tmp_path)
     assert passes == [7, 1]
     assert not closed.exists()
-    assert not closed.with_suffix(".jsonl.gz").exists()
+    assert not closed.with_suffix(".jsonl.zst").exists()
 
 
 @pytest.mark.asyncio
@@ -262,9 +291,9 @@ async def test_midnight_release_preserves_logs_under_the_reloaded_policy(
     monkeypatch.setattr(request_log_stage, "datetime", SimpleNamespace(now=lambda: now))
     oct_2 = tmp_path / "llm-requests-2026-10-02.jsonl"
     oct_2.write_bytes(_DATA)
-    oct_2_archive = oct_2.with_suffix(".jsonl.gz")
+    oct_2_archive = oct_2.with_suffix(".jsonl.zst")
     oct_3 = tmp_path / "llm-requests-2026-10-03.jsonl"
-    oct_3_archive = oct_3.with_suffix(".jsonl.gz")
+    oct_3_archive = oct_3.with_suffix(".jsonl.zst")
     loop_thread = threading.get_ident()
     has_work = retention._has_maintenance_work
     resolve = type(tmp_path).resolve
@@ -293,9 +322,9 @@ async def test_midnight_release_preserves_logs_under_the_reloaded_policy(
         assert not oct_3_archive.exists()
 
     assert await asyncio.to_thread(retention.wait_for_request_log_maintenance, tmp_path)
-    assert gzip.decompress(oct_2_archive.read_bytes()) == _DATA
+    assert zstd.decompress(oct_2_archive.read_bytes()) == _DATA
     assert not oct_3.exists()
-    request, response = (json.loads(line) for line in gzip.decompress(oct_3_archive.read_bytes()).splitlines())
+    request, response = (json.loads(line) for line in zstd.decompress(oct_3_archive.read_bytes()).splitlines())
     assert response["record"] == "response"
     assert response["request_log_id"] == request["request_log_id"]
 
@@ -308,8 +337,8 @@ async def test_lazy_fallback_cannot_reinstate_its_retention_policy(
     """A fallback built after reload from an older snapshot cannot delete an archive the newer config keeps."""
     now = datetime(2026, 10, 3, 23, 59).astimezone()
     monkeypatch.setattr(request_log_stage, "datetime", SimpleNamespace(now=lambda: now))
-    oct_2_archive = tmp_path / "llm-requests-2026-10-02.jsonl.gz"
-    oct_2_archive.write_bytes(gzip.compress(_DATA))
+    oct_2_archive = tmp_path / "llm-requests-2026-10-02.jsonl.zst"
+    oct_2_archive.write_bytes(zstd.compress(_DATA))
     older_log = _request_log(tmp_path, 1)
     provider_a = ScriptedModel([[TextDelta("A, first turn")]])
     events = [event async for event in logged_stream(provider_a, _request(), log=older_log)]
@@ -332,7 +361,7 @@ async def test_lazy_fallback_cannot_reinstate_its_retention_policy(
     events = [event async for event in logged_stream(fallback, _request(), log=fallback_log)]
     assert events == [TextDelta("A, fallback")]
     assert await asyncio.to_thread(retention.wait_for_request_log_maintenance, tmp_path)
-    assert gzip.decompress(oct_2_archive.read_bytes()) == _DATA
+    assert zstd.decompress(oct_2_archive.read_bytes()) == _DATA
 
 
 @pytest.mark.asyncio
@@ -419,7 +448,7 @@ async def test_full_disk_does_not_stop_expired_log_pruning(tmp_path: Path, monke
     ]
     assert await asyncio.to_thread(retention.wait_for_request_log_maintenance, tmp_path)
     assert not past.exists()
-    assert not past.with_suffix(".jsonl.gz").exists()
+    assert not past.with_suffix(".jsonl.zst").exists()
 
 
 @pytest.mark.asyncio
@@ -486,4 +515,4 @@ async def test_cancelled_request_keeps_its_claim_until_the_thread_write_finishes
             await task
         assert await asyncio.to_thread(retention.wait_for_request_log_maintenance, tmp_path)
     assert not path.exists()
-    assert path.with_suffix(".jsonl.gz").is_file()
+    assert path.with_suffix(".jsonl.zst").is_file()

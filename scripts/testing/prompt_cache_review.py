@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import gzip
 import json
 import os
 import sys
@@ -17,6 +16,11 @@ from pathlib import Path
 from typing import cast
 
 import yaml
+
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_ROOT = REPO_ROOT / "src"
@@ -321,8 +325,8 @@ def find_latest_jsonl(storage_root: Path) -> Path:
     """Return the newest LLM request JSONL file under the storage root."""
     log_dir = llm_request_log_dir(None, storage_root)
     latest = max(
-        [*log_dir.glob("*.jsonl.gz"), *log_dir.glob("*.jsonl")],
-        key=lambda path: (path.name.removesuffix(".gz"), path.suffix != ".gz"),
+        [*log_dir.glob("*.jsonl.zst"), *log_dir.glob("*.jsonl")],
+        key=lambda path: (path.name.removesuffix(".zst"), path.suffix != ".zst"),
         default=None,
     )
     if latest is None:
@@ -358,8 +362,8 @@ def load_request_rows(
     decode_error_count = 0
 
     with (
-        gzip.open(jsonl_path, "rt", encoding="utf-8", errors="replace")
-        if jsonl_path.suffix == ".gz"
+        zstd.open(jsonl_path, "rt", encoding="utf-8", errors="replace")
+        if jsonl_path.suffix == ".zst"
         else jsonl_path.open(encoding="utf-8", errors="replace")
     ) as handle:
         for _line_count, raw_line in enumerate(handle, start=1):
