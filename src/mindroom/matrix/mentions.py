@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_left
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from mindroom.entity_resolution import current_entity_id, entity_identity_registry
@@ -23,9 +23,9 @@ if TYPE_CHECKING:
 
 _ENTITY_MENTION_PATTERN = re.compile(r"(?<![\w])@(?P<localpart>\w+)(?::[^\s]+)?", flags=re.IGNORECASE)
 _FULL_MATRIX_ID_CANDIDATE_PATTERN = re.compile(r"(?<![-A-Za-z0-9._=/+])@\S+")
-_BACKTICK_RUN_PATTERN = re.compile(r"(\\*)`+")
+_BACKTICK_RUN_PATTERN = re.compile(r"`+")
 # Code spans never cross a blank line, which ends the paragraph.
-_BLANK_LINE_PATTERN = re.compile(r"\n[ \t]*\n")
+_BLANK_LINE_PATTERN = re.compile(r"(?:\r\n|\n|\r(?!\n))[ \t]*(?:\r\n|\n|\r)")
 # Matrix user IDs are at most 255 bytes, so no longer prefix of a token can be one.
 _MAX_MATRIX_USER_ID_LENGTH = 255
 # The longest token prefix shaped like a current-grammar user ID, so each token is validated once.
@@ -43,6 +43,7 @@ class _MentionToken:
     localpart: str
     has_server_name: bool = False
     explicit_user_id: str | None = None
+    unwrap_backticks: bool = False
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,7 @@ class _MentionResolution:
 class _MentionReplacement(_MentionResolution):
     start: int
     end: int
+    unwrap_backticks: bool = False
 
 
 def parse_mentions_in_text(
@@ -159,21 +161,22 @@ def _scan_mention_tokens(text: str) -> list[_MentionToken]:
         return []
 
     code_ranges = _markdown_code_ranges(text)
-    tokens = [token for token in _scan_explicit_matrix_id_tokens(text) if not _is_in_code(token, code_ranges)]
-    tokens.extend(
-        token
-        for token in _scan_entity_alias_tokens(text, occupied_ranges=[(token.start, token.end) for token in tokens])
-        if not _is_in_code(token, code_ranges)
-    )
+    tokens = _visible_mention_tokens(_scan_explicit_matrix_id_tokens(text), code_ranges)
+    aliases = _scan_entity_alias_tokens(text, occupied_ranges=[(token.start, token.end) for token in tokens])
+    tokens.extend(_visible_mention_tokens(aliases, code_ranges))
     return sorted(tokens, key=lambda token: token.start)
 
 
-def _is_in_code(token: _MentionToken, code_ranges: list[tuple[int, int]]) -> bool:
-    """Return whether a token sits in code, except a mention that is a whole single-backtick span."""
-    index = bisect_left(code_ranges, (token.end,)) - 1
-    if index < 0 or token.start >= code_ranges[index][1]:
-        return False
-    return code_ranges[index] != (token.start - 1, token.end + 1)
+def _visible_mention_tokens(tokens: list[_MentionToken], code_ranges: list[tuple[int, int]]) -> list[_MentionToken]:
+    """Keep mentions outside code or occupying a whole single-backtick span."""
+    visible = []
+    for token in tokens:
+        index = bisect_left(code_ranges, (token.end,)) - 1
+        if index < 0 or token.start >= code_ranges[index][1]:
+            visible.append(token)
+        elif code_ranges[index] == (token.start - 1, token.end + 1):
+            visible.append(replace(token, unwrap_backticks=True))
+    return visible
 
 
 def _markdown_code_ranges(text: str) -> list[tuple[int, int]]:
@@ -190,26 +193,34 @@ def _markdown_code_ranges(text: str) -> list[tuple[int, int]]:
 
 def _inline_code_ranges(text: str, start: int, end: int) -> list[tuple[int, int]]:
     """Return CommonMark code span ranges in ``text[start:end]``, never pairing backticks across blank lines."""
+    if text.find("`", start, end) == -1:
+        return []
+
     ranges: list[tuple[int, int]] = []
     blank_lines = list(_BLANK_LINE_PATTERN.finditer(text, start, end))
     paragraph_starts = [start, *(blank.end() for blank in blank_lines)]
     paragraph_ends = [*(blank.start() for blank in blank_lines), end]
     for paragraph_start, paragraph_end in zip(paragraph_starts, paragraph_ends, strict=True):
-        runs = [
-            (run.start(), run.end(), len(run.group(1)))
-            for run in _BACKTICK_RUN_PATTERN.finditer(text, paragraph_start, paragraph_end)
-        ]
+        runs = [run.span() for run in _BACKTICK_RUN_PATTERN.finditer(text, paragraph_start, paragraph_end)]
+        # Backslashes are literal inside code, so closers use the full run length.
         run_indexes_by_length: dict[int, list[int]] = {}
-        for index, (run_start, run_end, backslashes) in enumerate(runs):
-            run_indexes_by_length.setdefault(run_end - run_start - backslashes, []).append(index)
+        for index, (run_start, run_end) in enumerate(runs):
+            run_indexes_by_length.setdefault(run_end - run_start, []).append(index)
         next_by_length = dict.fromkeys(run_indexes_by_length, 0)
         index = 0
         while index < len(runs):
-            run_start, run_end, backslashes = runs[index]
+            run_start, run_end = runs[index]
+            backslash_start = run_start
+            while backslash_start > paragraph_start and text[backslash_start - 1] == "\\":
+                backslash_start -= 1
+            backslashes = run_start - backslash_start
             # An escaped backtick is literal, so the opener starts one backtick later.
-            opener_start = run_start + backslashes + backslashes % 2
+            opener_start = run_start + backslashes % 2
+            if opener_start == run_end:
+                index += 1
+                continue
             closer_index = _next_run_index(run_indexes_by_length, next_by_length, run_end - opener_start, index)
-            if opener_start == run_end or closer_index is None:
+            if closer_index is None:
                 index += 1
                 continue
             ranges.append((opener_start, runs[closer_index][1]))
@@ -305,6 +316,7 @@ def _resolve_mention_tokens(
                 plain_text=resolution.plain_text,
                 markdown_text=resolution.markdown_text,
                 user_id=resolution.user_id,
+                unwrap_backticks=token.unwrap_backticks,
             ),
         )
     return replacements
@@ -500,7 +512,7 @@ def _apply_replacements(
     for replacement in replacements:
         start = replacement.start
         end = replacement.end
-        if _is_wrapped_in_single_backticks(text, replacement.start, replacement.end):
+        if replacement.unwrap_backticks:
             start -= 1
             end += 1
         parts.append(text[last_end:start])
@@ -508,11 +520,6 @@ def _apply_replacements(
         last_end = end
     parts.append(text[last_end:])
     return "".join(parts)
-
-
-def _is_wrapped_in_single_backticks(text: str, start: int, end: int) -> bool:
-    """Return whether one replacement is wrapped as exactly one inline code token."""
-    return start > 0 and end < len(text) and text[start - 1] == "`" and text[end] == "`"
 
 
 def _parse_visible_mentions(text: str, config: Config, runtime_paths: RuntimePaths) -> tuple[str, list[str], str]:
