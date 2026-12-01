@@ -269,9 +269,8 @@ class _Conversation:
                 or entry.stopped_reply
                 or (gate is not None and gate.is_stopping_message(message))
             )
-            if message.is_ambient_for(self.active_requester_id) and not (
-                steering or entry.stopped_reply or entry.admitted_for_active_requester or entry.explicit_steer
-            ):
+            kept = entry.stopped_reply or entry.admitted_for_active_requester or entry.explicit_steer
+            if message.is_ambient_for(self.active_requester_id) and not (steering or kept):
                 continue
             for display_id in message.display_event_ids:
                 if steering:
@@ -313,7 +312,7 @@ class _Conversation:
         requester = self.active_requester_id
         if entry.signaling and requester is not None and entry.message.requester_id == requester:
             entry.admitted_for_active_requester = True
-            entry.explicit_steer = entry.message.mode is MidTurnMode.STEER
+            entry.explicit_steer |= entry.message.mode is MidTurnMode.STEER
 
     @property
     def pending_human_messages(self) -> int:
@@ -343,8 +342,10 @@ class _Conversation:
         mentions_nobody: bool = False,
         mode: MidTurnMode = MidTurnMode.AUTO,
         visible_event_ids: tuple[str, ...] | None = None,
+        rearm_held: bool = False,
     ) -> bool:
-        if source_event_id in self._waiting_entries:
+        entry = self._waiting_entries.get(source_event_id)
+        if entry is not None and (entry.signaling or not rearm_held):
             return False
         message = QueuedMessage(
             event_id=source_event_id,
@@ -355,7 +356,13 @@ class _Conversation:
             mode=mode,
             visible_event_ids=visible_event_ids,
         )
-        entry = self._waiting_entries[source_event_id] = _WaitingEntry(message)
+        if entry is None:
+            entry = self._waiting_entries[source_event_id] = _WaitingEntry(message)
+        else:
+            # The follow-up reached its own lock wait. Refresh what the running reply sees, not the earlier stop.
+            entry.message = message
+            entry.signaling = True
+            entry.hidden = False
         self._remember_requester_message(entry)
         self._notify_changed()
         self._notify_activity()
@@ -792,6 +799,7 @@ class ResponseLifecycleCoordinator:
             requester_id=response_envelope.requester_id,
             mode=mid_turn_mode,
             visible_event_ids=visible_event_ids,
+            rearm_held=True,
         ):
             return None
         return response_envelope.source_event_id
@@ -840,10 +848,9 @@ class ResponseLifecycleCoordinator:
     ) -> _LockedResponseResult:
         """Run one locked response operation with shared queued-message bookkeeping.
 
-        ``notices`` are this turn's own waiting-message reservations; they stay
-        active across lock wait and are released once this turn acquires the
-        lock (or synchronously in ``finally`` before releasing the reservation
-        if lock acquisition never completes).
+        ``notices`` are this turn's own waiting-message reservations. Close
+        them on lock acquisition, or before releasing the reservation if
+        lock acquisition never completes.
         """
         reservation: _ResponseLifecycleReservation | None = None
         try:
@@ -868,9 +875,10 @@ class ResponseLifecycleCoordinator:
             await reservation.wait_until_acquired()
             if pipeline_timing is not None:
                 pipeline_timing.mark("lock_acquired")
-            reservation._consume_notice()
+            # Keep any stop on an ingress notice that shares the re-armed lock-wait entry.
             for notice in notices:
                 notice.release()
+            reservation._consume_notice()
             conversation.mid_turn_gate = mid_turn_gate
             conversation.bind_active_requester(response_envelope.origin.active_human_requester_id)
             if mid_turn_gate is not None:

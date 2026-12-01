@@ -2787,6 +2787,112 @@ async def _steers_after_tool_batch(queue: _Conversation) -> tuple[bool | None, l
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "stopped_earlier", "stops_job", "cancel"),
+    [
+        pytest.param(MidTurnMode.AUTO, True, False, False, id="keeps-earlier-stop"),
+        pytest.param(MidTurnMode.STEER, False, True, False, id="steers-job-at-batch"),
+        pytest.param(MidTurnMode.AUTO, False, True, False, id="keeps-new-judge-stop"),
+        pytest.param(MidTurnMode.AUTO, False, False, True, id="cancelled-lock-wait"),
+        pytest.param(MidTurnMode.AUTO, True, False, True, id="cancelled-lock-wait-keeps-stop"),
+    ],
+)
+async def test_held_follow_up_only_signals_again_when_its_own_dispatch_waits_for_the_lock(
+    mode: MidTurnMode,
+    *,
+    stopped_earlier: bool,
+    stops_job: bool,
+    cancel: bool,
+) -> None:
+    """A split holds Bob's notice through edits, but his dispatch can stop an intervening job reply."""
+    lifecycle = ResponseLifecycleCoordinator()
+    bob = request_envelope(thread_id="$thread", reply_to_event_id="$bob", user_id=_OTHER, prompt="Use the other file")
+    alice = request_envelope(thread_id="$thread", reply_to_event_id="$alice", user_id=_REQUESTER)
+    queue = lifecycle._conversation_for(bob.target)
+
+    queue.begin_response_turn()
+    notice = lifecycle.reserve_waiting_human_message(target=bob.target, response_envelope=bob, mode=mode)
+    assert notice is not None
+    if stopped_earlier:
+        queue.mark_stopped_reply(queue.interrupting_snapshot())
+    queue.finish_response_turn()
+    notice.disarm()
+
+    async def split_reply() -> None:
+        changed = queue._changed
+        assert lifecycle.reserve_waiting_human_message(target=bob.target, response_envelope=bob, mode=mode) is None
+        if not stopped_earlier:
+            notice.update(replace(bob, body="Use the other file, please"), mentions_nobody=True)
+        assert not notice.active
+        assert queue.pending_human_messages == 0
+        assert not changed.is_set()
+
+    await lifecycle.run_locked_response(
+        target=alice.target,
+        response_envelope=alice,
+        pipeline_timing=None,
+        locked_operation=split_reply,
+    )
+
+    job = follow_up_envelope(
+        ConversationKey("test_agent", bob.target.room_id, "$thread", _OTHER, silent=False),
+        follow_up_id="job-follow-up:1",
+        sender_id="@test_agent:localhost",
+        prompt="Background job finished",
+    )
+    job_running, finish_batch = asyncio.Event(), asyncio.Event()
+
+    async def can_wait(_request: JudgmentRequest) -> bool:
+        return not stops_job
+
+    async def job_reply() -> None:
+        job_running.set()
+        await finish_batch.wait()
+        ended, _ = await _steers_after_tool_batch(queue)
+        assert (ended is True) is stops_job
+
+    async def bobs_reply() -> None:
+        assert not queue._waiting_entries
+        assert notice.stopped_reply is (stopped_earlier or stops_job)
+
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(
+            lifecycle.run_locked_response(
+                target=job.target,
+                response_envelope=job,
+                pipeline_timing=None,
+                locked_operation=job_reply,
+                mid_turn_gate=MidTurnGate(active_text=job.body, evaluate=can_wait, requester_id=_OTHER),
+            ),
+        )
+        await asyncio.wait_for(job_running.wait(), JOB_TEST_TIMEOUT)
+        assert queue.pending_human_messages == 0  # Bob's job can take the lock while his message is still in prep.
+        dispatch = replace(bob, body="Final prepared prompt")
+        waiting = tasks.create_task(
+            lifecycle.run_locked_response(
+                target=dispatch.target,
+                response_envelope=dispatch,
+                pipeline_timing=None,
+                locked_operation=bobs_reply,
+                notices=(notice,),
+                mid_turn_mode=mode,
+            ),
+        )
+        await asyncio.sleep(0)  # Give dispatch its first synchronous slice, which ends waiting for the busy lock.
+        assert queue.pending_human_messages == 1
+        (pending,) = queue.pending_message_snapshot()
+        assert pending.text == dispatch.body
+        assert queue.requester_steer_snapshot() == ((pending,) if mode is MidTurnMode.STEER else ())
+        if cancel:
+            waiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiting
+            assert not queue._waiting_entries
+            assert notice.stopped_reply is stopped_earlier
+        finish_batch.set()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("judge", [False, True], ids=["no_judge", "judge"])
 async def test_requester_steer_returns_batch_stop_without_notice_or_queue_consumption(*, judge: bool) -> None:
     """The requester's Steer ends an owning run once its batch's results are recorded, unannounced and unjudged.
