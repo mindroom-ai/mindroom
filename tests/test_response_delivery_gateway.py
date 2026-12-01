@@ -39,6 +39,7 @@ from mindroom.delivery_gateway import (
     DeliveryGateway,
     DeliveryGatewayDeps,
     DeliveryStage,
+    EditTextRequest,
     FinalDeliveryRequest,
     FinalizeStreamedResponseRequest,
     ResponseIdentity,
@@ -5299,9 +5300,11 @@ async def test_durable_send_transient_http_status_logs_deferred_warning(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["send", "edit"])
 @pytest.mark.parametrize("room_cached", [False, True])
 async def test_text_reply_does_not_expand_absent_aliases_without_a_complete_roster(
     tmp_path: Path,
+    operation: str,
     *,
     room_cached: bool,
 ) -> None:
@@ -5317,21 +5320,17 @@ async def test_text_reply_does_not_expand_absent_aliases_without_a_complete_rost
         room = nio.MatrixRoom(_ROOM_ID, client.user_id)
         room.add_member(ids["agent"].full_id, None, None)
         client.rooms[_ROOM_ID] = room
-    with patch(
-        "mindroom.delivery_gateway.send_message_outcome",
-        new=AsyncMock(
-            side_effect=delivered_matrix_side_effect("$sent"),
-        ),
-    ) as send:
-        assert (
-            await gateway.send_text(
-                SendTextRequest(MessageTarget.resolve(_ROOM_ID, None, "$cause"), "@agent can ask @hidden."),
-            )
-            == "$sent"
-        )
-    call = send.await_args
+    outcome = AsyncMock(side_effect=delivered_matrix_side_effect("$sent"))
+    target = MessageTarget.resolve(_ROOM_ID, None, "$cause")
+    text = "@agent can ask @hidden."
+    with patch(f"mindroom.delivery_gateway.{operation}_message_outcome", new=outcome):
+        if operation == "send":
+            assert await gateway.send_text(SendTextRequest(target, text)) == "$sent"
+        else:
+            assert await gateway.edit_text(EditTextRequest(target, "$reply", text))
+    call = outcome.await_args
     assert call is not None
-    content = call.args[2]
+    content = call.args[2 if operation == "send" else 3]
     assert "@hidden" in content["body"]
     assert ids["hidden"].full_id not in content["formatted_body"]
     assert content.get("m.mentions", {}).get("user_ids", []) == ([ids["agent"].full_id] if room_cached else [])

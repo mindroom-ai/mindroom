@@ -12,7 +12,6 @@ from mindroom.constants import (
     EXACT_MENTIONS_KEY,
     NON_TURN_META_NOTICE_CONTENT_KEYS,
     ROUTER_AGENT_NAME,
-    SKIP_MENTIONS_KEY,
     TEAM_MEMBERS_CONTENT_KEY,
     THREAD_SUMMARY_CONTENT_KEY,
     TODO_POKE_CONTENT_KEY,
@@ -24,7 +23,7 @@ from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND, source_
 from mindroom.entity_resolution import entity_identity_registry, persisted_owner_matrix_id
 from mindroom.matrix.mentions import resolve_mentioned_user_ids_from_text
 from mindroom.matrix.room_membership import room_membership_is_complete
-from mindroom.matrix.visible_body import visible_content_from_content
+from mindroom.matrix.visible_body import skips_mentions, visible_content_from_content
 from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
 
 if TYPE_CHECKING:
@@ -83,15 +82,16 @@ class RoomMentionAnalysis:
         return cls([], [], [], False, False)
 
 
-def _should_skip_mentions(content: dict[str, Any] | None) -> bool:
-    """Return whether mentions in this message content should be ignored."""
-    if not isinstance(content, dict):
-        return False
-    if content.get(SKIP_MENTIONS_KEY):
-        return True
-
-    new_content = content.get("m.new_content")
-    return isinstance(new_content, dict) and bool(new_content.get(SKIP_MENTIONS_KEY))
+def merge_mention_analyses(facts: Iterable[RoomMentionAnalysis]) -> RoomMentionAnalysis:
+    """Union mention facts in source order, keeping each target only once."""
+    analyses = tuple(facts)
+    return RoomMentionAnalysis(
+        list(dict.fromkeys(agent for fact in analyses for agent in fact.mentioned_agents)),
+        list(dict.fromkeys(agent for fact in analyses for agent in fact.unjoined_mentioned_agents)),
+        list(dict.fromkeys(agent for fact in analyses for agent in fact.raw_mentioned_agents)),
+        any(fact.am_i_mentioned for fact in analyses),
+        any(fact.has_non_agent_mentions for fact in analyses),
+    )
 
 
 def _extract_mentioned_user_ids(
@@ -116,7 +116,7 @@ def history_mentioned_user_ids(
     runtime_paths: RuntimePaths,
 ) -> list[str]:
     """Return the user IDs a thread message counts as mentioning when a later message reads the thread's history."""
-    if not _should_skip_mentions(content):
+    if not skips_mentions(content):
         return _extract_mentioned_user_ids(content, config, runtime_paths)
     # A skip-marked message mentions nobody, but a thread-move copy keeps whom its original mentioned.
     copied = content.get(COPIED_MENTIONS_KEY)
@@ -181,7 +181,7 @@ def analyze_message_mentions(
 ) -> RoomMentionAnalysis:
     """Resolve managed and human room mentions, failing closed on incomplete membership."""
     raw_content = event_source.get("content", {})
-    if _should_skip_mentions(raw_content):
+    if skips_mentions(raw_content):
         return RoomMentionAnalysis.empty()
     content = visible_content_from_content(raw_content) if isinstance(raw_content, dict) else {}
     all_mentioned_ids = _extract_mentioned_user_ids(content, config, runtime_paths)
@@ -211,32 +211,9 @@ def unjoined_mentions_in_contents(
     runtime_paths: RuntimePaths,
 ) -> list[MatrixID]:
     """Collect absent mentions from independent visible message sources, in source order."""
-    return list(
-        dict.fromkeys(
-            agent
-            for content in contents
-            for agent in analyze_message_mentions(
-                {"content": content},
-                None,
-                config,
-                runtime_paths,
-                room=room,
-            ).unjoined_mentioned_agents
-        ),
-    )
-
-
-def check_agent_mentioned(
-    event_source: dict,
-    agent_id: MatrixID | None,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    *,
-    room: nio.MatrixRoom,
-) -> tuple[list[MatrixID], bool, bool]:
-    """Return live managed mentions, explicit self-targeting, and whether a non-agent was mentioned."""
-    analysis = analyze_message_mentions(event_source, agent_id, config, runtime_paths, room=room)
-    return analysis.mentioned_agents, analysis.am_i_mentioned, analysis.has_non_agent_mentions
+    return merge_mention_analyses(
+        analyze_message_mentions({"content": content}, None, config, runtime_paths, room=room) for content in contents
+    ).unjoined_mentioned_agents
 
 
 def mentions_owner_alone(content: Mapping[str, Any], config: Config, runtime_paths: RuntimePaths) -> bool:

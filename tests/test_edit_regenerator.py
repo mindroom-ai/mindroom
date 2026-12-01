@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.matrix.identity import MatrixID
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_runner import ResponseRunner
     from mindroom.response_sources import SourceFate
@@ -413,13 +414,20 @@ async def test_simple_edit_regenerates_and_records_new_response(tmp_path: Path) 
     assert recorded.conversation_target == record.conversation_target
 
 
+_ABSENT_RESEARCH_NOTE = "Research was mentioned but is not in this room and cannot see this message."
+
+
+def _register_absent_research(harness: _Harness) -> MatrixID:
+    harness.config.agents["research"] = AgentConfig(display_name="Research")
+    harness.room.members_synced = True
+    return entity_ids(harness.config, harness.runtime_paths)["research"]
+
+
 @pytest.mark.asyncio
 async def test_edit_regeneration_keeps_current_absent_mention_context(tmp_path: Path) -> None:
     """An edited mention contributes a transient model note to the regenerated answer."""
     harness = _harness(tmp_path, turn_record=_turn_record())
-    harness.config.agents["research"] = AgentConfig(display_name="Research")
-    research = entity_ids(harness.config, harness.runtime_paths)["research"]
-    harness.room.members_synced = True
+    research = _register_absent_research(harness)
     event, event_info = _edit_event(new_body="Would @research have an answer?")
     analysis = analyze_message_mentions(event.source, None, harness.config, harness.runtime_paths, room=harness.room)
     assert analysis.unjoined_mentioned_agents == [research]
@@ -431,7 +439,7 @@ async def test_edit_regeneration_keeps_current_absent_mention_context(tmp_path: 
     assert call is not None
     [note] = call.args[0].transient_enrichment_items
     assert note.key == ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY
-    assert note.text == "Research was mentioned but is not in this room and cannot see this message."
+    assert note.text == _ABSENT_RESEARCH_NOTE
     assert not note.persist
 
 
@@ -538,9 +546,7 @@ async def test_coalesced_edit_keeps_an_unedited_siblings_absent_mention(
         thread_id=THREAD_ID if source == "thread-history" else None,
     )
     harness = _harness(tmp_path, turn_record=record)
-    harness.config.agents["research"] = AgentConfig(display_name="Research")
-    research = entity_ids(harness.config, harness.runtime_paths)["research"]
-    harness.room.members_synced = True
+    research = _register_absent_research(harness)
     mention_content: dict[str, object] = {
         "body": sibling_body,
         "msgtype": "m.text",
@@ -579,11 +585,7 @@ async def test_coalesced_edit_keeps_an_unedited_siblings_absent_mention(
 
     call = harness.generate_response.await_args
     assert call is not None
-    expected = (
-        []
-        if source == "missing-event"
-        else ["Research was mentioned but is not in this room and cannot see this message."]
-    )
+    expected = [] if source == "missing-event" else [_ABSENT_RESEARCH_NOTE]
     assert [note.text for note in call.args[0].transient_enrichment_items] == expected
 
 

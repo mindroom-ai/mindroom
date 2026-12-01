@@ -68,7 +68,7 @@ from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn_judgment import create_mid_turn_gate
 from mindroom.participation import ParticipationDecision, ParticipationGate
-from mindroom.reply_turn.enrichment import absent_mentioned_entities_item
+from mindroom.reply_turn.enrichment import absent_mentioned_entities_items
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.reply_turn.request import ResponseRequest, response_typing_indicator
 from mindroom.response_lifecycle import answer_suppression
@@ -114,6 +114,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.contacts.store import ContactStatus
     from mindroom.final_delivery import FinalDeliveryOutcome
+    from mindroom.hooks import EnrichmentItem
     from mindroom.response_turn import ResponseTurnContext
 
 CAROL = "@carol:localhost"
@@ -733,27 +734,18 @@ def test_contact_counterparty_cannot_enrich_a_reply_with_the_owners_private_agen
     envelope = replace(_request(CONTACT_ROOM).response_envelope, body="Ask @bob_private")
     absent = [current_entity_id("bob_private", paths)]
     index = AgentReplyMembershipIndex()
-    assert (
-        absent_mentioned_entities_item(
+
+    def notes(message: MessageEnvelope) -> tuple[EnrichmentItem, ...]:
+        return absent_mentioned_entities_items(
             absent,
-            envelope=envelope,
+            envelope=message,
             config=config,
             runtime_paths=paths,
             membership_index=index,
         )
-        is None
-    )
-    owner = replace(envelope, origin=message_origin(sender_id=CO_OWNER, requester_id=CO_OWNER))
-    assert (
-        absent_mentioned_entities_item(
-            absent,
-            envelope=owner,
-            config=config,
-            runtime_paths=paths,
-            membership_index=index,
-        )
-        is not None
-    )
+
+    assert notes(envelope) == ()
+    assert notes(replace(envelope, origin=message_origin(sender_id=CO_OWNER, requester_id=CO_OWNER)))
 
 
 @dataclass

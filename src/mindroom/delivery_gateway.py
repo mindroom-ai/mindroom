@@ -79,14 +79,13 @@ from mindroom.matrix.large_messages import (
     fit_reasoning_to_ordinary_event,
     prepare_large_message,
 )
-from mindroom.matrix.mentions import format_message_with_mentions
+from mindroom.matrix.mentions import room_message_formatter
 from mindroom.matrix.message_builder import build_message_content, build_reaction_content
 from mindroom.matrix.room_history_reads import (
     find_outbox_delivery_event_id_via_room_messages,
     find_route_event_id_via_room_messages,
     missing_outbox_delivery_copy_indices_via_room_messages,
 )
-from mindroom.matrix.room_membership import joined_mention_entity_names
 from mindroom.matrix.segmented_messages import first_segment_target_bytes, segment_matrix_content
 from mindroom.matrix.state_failures import is_transient_homeserver_status
 from mindroom.message_target import MessageTarget
@@ -1781,21 +1780,18 @@ class DeliveryGateway:
                 thread_id=effective_thread_id,
                 reply_to_event_id=resolved_target.reply_to_event_id,
             )
-        content = format_message_with_mentions(
+        content = room_message_formatter(
+            self.deps.runtime.client,
+            resolved_target.room_id,
             config,
             self.deps.runtime_paths,
+        )(
             request.response_text,
             thread_event_id=effective_thread_id,
             reply_to_event_id=resolved_target.reply_to_event_id,
             latest_thread_event_id=latest_thread_event_id,
             tool_trace=request.tool_trace,
             extra_content=request.extra_content,
-            allowed_entity_names=joined_mention_entity_names(
-                self.deps.runtime.client,
-                resolved_target.room_id,
-                config,
-                self.deps.runtime_paths,
-            ),
         )
         if request.skip_mentions:
             content[SKIP_MENTIONS_KEY] = True
@@ -1872,18 +1868,10 @@ class DeliveryGateway:
             new_text, tool_trace = _reply_body(request.new_text, request.tool_trace, request.reply_write.shown)
             request = replace(request, new_text=new_text, tool_trace=tool_trace)
         # The edit envelope discards any pre-existing relation before adding m.replace.
-        content = format_message_with_mentions(
-            config,
-            self.deps.runtime_paths,
+        content = room_message_formatter(self.deps.runtime.client, target.room_id, config, self.deps.runtime_paths)(
             request.new_text,
             tool_trace=request.tool_trace,
             extra_content=request.extra_content,
-            allowed_entity_names=joined_mention_entity_names(
-                self.deps.runtime.client,
-                target.room_id,
-                config,
-                self.deps.runtime_paths,
-            ),
         )
 
         outcome = await self._edit_content(request, target.room_id, content)

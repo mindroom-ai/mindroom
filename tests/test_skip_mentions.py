@@ -133,51 +133,17 @@ async def test_send_response_with_skip_mentions(tmp_path: Path) -> None:
     """Test that the delivery gateway's send_text adds metadata when skip_mentions is True."""
     bot = _context_bot(tmp_path)
 
-    # Mock the format_message_with_mentions to return a dict we can check
-    mock_content = {"body": "test", "msgtype": "m.text"}
+    target = MessageTarget.resolve("!test:server", None, "$event123")
+    with patch(
+        "mindroom.delivery_gateway.send_message_outcome",
+        new=AsyncMock(side_effect=delivered_matrix_side_effect("$response123")),
+    ) as mock_send:
+        await bot._delivery_gateway.send_text(
+            SendTextRequest(target=target, response_text="✅ Scheduled. Will notify @email_agent", skip_mentions=True),
+        )
 
-    # Create a test room and event
-    room = nio.MatrixRoom(room_id="!test:server", own_user_id="@bot:server")
-    event = nio.RoomMessageText.from_dict(
-        {
-            "content": {
-                "body": "!schedule in 5 minutes check email",
-                "msgtype": "m.text",
-            },
-            "sender": "@user:server",
-            "event_id": "$event123",
-            "room_id": "!test:server",
-            "origin_server_ts": 123456789,
-        },
-    )
-
-    # Patch the function to capture what was passed
-
-    with patch("mindroom.delivery_gateway.format_message_with_mentions") as mock_create:
-        mock_create.return_value = mock_content.copy()
-        with patch(
-            "mindroom.delivery_gateway.send_message_outcome",
-            new=AsyncMock(side_effect=delivered_matrix_side_effect("$response123")),
-        ) as mock_send:
-            # Call the actual delivery gateway send_text with skip_mentions=True
-            target = bot._conversation_resolver.build_message_target(
-                room_id=room.room_id,
-                thread_id=None,
-                reply_to_event_id=event.event_id,
-                event_source=event.source,
-            )
-            await bot._delivery_gateway.send_text(
-                SendTextRequest(
-                    target=target,
-                    response_text="✅ Scheduled. Will notify @email_agent",
-                    skip_mentions=True,
-                ),
-            )
-
-            # Check that send_message was called with content that has skip_mentions
-            mock_send.assert_called_once()
-            sent_content = mock_send.call_args[0][2]  # Third argument is content
-            assert sent_content.get(SKIP_MENTIONS_KEY) is True
+    mock_send.assert_awaited_once()
+    assert mock_send.call_args.args[2][SKIP_MENTIONS_KEY] is True
 
 
 @pytest.mark.asyncio

@@ -29,7 +29,7 @@ from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.large_messages import prepare_large_message
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.scheduling.tasks import ScheduledWorkflow
-from mindroom.thread_utils import check_agent_mentioned, history_mentioned_user_ids
+from mindroom.thread_utils import analyze_message_mentions, history_mentioned_user_ids
 from tests.bot_helpers import make_test_agent_bot
 from tests.conftest import (
     TEST_PASSWORD,
@@ -126,14 +126,14 @@ async def _sent_card(
 
 def _mentioned(config: Config, content: dict[str, Any]) -> list[str]:
     """Return whom an agent reading ``content`` takes it to mention."""
-    mentioned_agents, _, _ = check_agent_mentioned(
+    mentions = analyze_message_mentions(
         {"content": content},
         None,
         config,
         runtime_paths_for(config),
         room=_room_with(ALPHA, BETA),
     )
-    return [agent.full_id for agent in mentioned_agents]
+    return [agent.full_id for agent in mentions.mentioned_agents]
 
 
 @pytest.mark.asyncio
@@ -191,7 +191,7 @@ async def test_card_that_wakes_no_one_keeps_its_mentions_but_activates_no_agent(
 
     listed = [ALPHA, BETA] if mentions is None else mentions
     assert content["m.mentions"] == {"user_ids": listed}
-    mentioned_agents, am_i_mentioned, has_non_agent_mentions = check_agent_mentioned(
+    analysis = analyze_message_mentions(
         {"content": content},
         MatrixID.parse(ALPHA),
         config,
@@ -199,9 +199,9 @@ async def test_card_that_wakes_no_one_keeps_its_mentions_but_activates_no_agent(
         room=_room_with(ALICE, ALPHA, BETA, ROUTER),
     )
     woken = [user_id for user_id in listed if user_id != ALICE] if wake_mentioned else []
-    assert [agent.full_id for agent in mentioned_agents] == woken
-    assert am_i_mentioned is (ALPHA in woken)
-    assert has_non_agent_mentions is (ALICE in listed)
+    assert [agent.full_id for agent in analysis.mentioned_agents] == woken
+    assert analysis.am_i_mentioned is (ALPHA in woken)
+    assert analysis.has_non_agent_mentions is (ALICE in listed)
     expected_history = listed if wake_mentioned else [user_id for user_id in listed if user_id == ALICE]
     assert history_mentioned_user_ids(content, config, runtime_paths_for(config)) == expected_history
 
@@ -221,14 +221,14 @@ async def test_card_that_wakes_no_one_still_mentions_a_person_it_only_links(
         text=f"Please review, [Alice](https://matrix.to/#/{ALICE})",
     )
 
-    _, _, has_non_agent_mentions = check_agent_mentioned(
+    analysis = analyze_message_mentions(
         {"content": content},
         MatrixID.parse(ALPHA),
         config,
         runtime_paths_for(config),
         room=_room_with(ALICE, ALPHA, BETA, ROUTER),
     )
-    assert has_non_agent_mentions is True
+    assert analysis.has_non_agent_mentions is True
 
 
 @pytest.mark.asyncio

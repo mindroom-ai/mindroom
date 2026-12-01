@@ -578,6 +578,31 @@ async def test_mentioning_two_agents_forms_explicit_team_for_owner_only(config: 
     assert other_plan.kind == "ignore"
 
 
+def _with_event_mentions(
+    policy: TurnPolicy,
+    room: nio.MatrixRoom,
+    event: nio.RoomMessageText,
+    context: MessageContext,
+) -> MessageContext:
+    """Build a policy-test context from the room's real mention analysis."""
+    deps = policy.deps
+    mentions = analyze_message_mentions(
+        event.source,
+        deps.matrix_id,
+        deps.runtime.config,
+        deps.runtime_paths,
+        room=room,
+    )
+    return replace(
+        context,
+        mentioned_agents=mentions.mentioned_agents,
+        am_i_mentioned=mentions.am_i_mentioned,
+        has_non_agent_mentions=mentions.has_non_agent_mentions,
+        unjoined_mentioned_agents=mentions.unjoined_mentioned_agents,
+        raw_mentioned_agent_groups=(tuple(mentions.raw_mentioned_agents),),
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tags_owner", [False, True])
 async def test_dm_auto_team_with_an_absent_mention(config: Config, *, tags_owner: bool) -> None:
@@ -591,9 +616,8 @@ async def test_dm_auto_team_with_an_absent_mention(config: Config, *, tags_owner
     owner_id = persisted_owner_matrix_id(paths)
     assert owner_id is not None
     event = _text_event(f"{owner_id} @absent check this" if tags_owner else "@absent check this")
-    mentions = analyze_message_mentions(event.source, policy.deps.matrix_id, config, paths, room=room)
-    assert mentions.unjoined_mentioned_agents == [_entity_id(config, "absent")]
-    context = replace(_context(), has_non_agent_mentions=mentions.has_non_agent_mentions)
+    context = _with_event_mentions(policy, room, event, _context())
+    assert context.unjoined_mentioned_agents == [_entity_id(config, "absent")]
     with patch("mindroom.turn_policy.is_dm_room", new=AsyncMock(return_value=True)) as is_dm_room:
         plan = await _plan(policy, room, _dispatch(context, agent_name="general"))
 
@@ -1335,20 +1359,8 @@ async def test_an_absent_mention_follows_the_rooms_ordinary_reply_rules(
     room.members_synced = True
     names = entity.split("+")
     event = _text_event("What about " + " ".join(f"@{name}" for name in names) + "?")
-    analysis = analyze_message_mentions(
-        event.source,
-        policy.deps.matrix_id,
-        config,
-        runtime_paths_for(config),
-        room=room,
-    )
-    assert analysis.unjoined_mentioned_agents == [_entity_id(config, name) for name in names]
-    context = replace(
-        _context(thread_id=thread_id),
-        mentioned_agents=analysis.mentioned_agents,
-        unjoined_mentioned_agents=analysis.unjoined_mentioned_agents,
-        raw_mentioned_agent_groups=(tuple(analysis.raw_mentioned_agents),),
-    )
+    context = _with_event_mentions(policy, room, event, _context(thread_id=thread_id))
+    assert context.unjoined_mentioned_agents == [_entity_id(config, name) for name in names]
     dispatch = _dispatch(context, agent_name="general")
 
     assert policy.not_for_this_agent(room, event.source, dispatch.target, dispatch.envelope) == (expected == "ignore")
@@ -1401,22 +1413,18 @@ async def test_off_room_team_requests_reject_once_without_disclosing_hidden_agen
     for name in ("backup", "general", ROUTER_AGENT_NAME):
         policy = _policy_for(config, name)
         policy = replace(policy, deps=replace(policy.deps, agent_reply_memberships=index))
-        analysis = analyze_message_mentions(
-            event.source,
-            policy.deps.matrix_id,
-            config,
-            runtime_paths_for(config),
-            room=room,
-        )
-        context = replace(
+        context = _with_event_mentions(
+            policy,
+            room,
+            event,
             _context(
                 thread_id="$thread" if threaded else None,
                 thread_history=history if threaded else None,
                 full_history=case != "degraded-thread",
             ),
-            mentioned_agents=analysis.mentioned_agents,
-            raw_mentioned_agent_groups=(tuple(analysis.raw_mentioned_agents),),
         )
+        if case == "adaptive-thread" and name == "backup":
+            assert policy.adaptive_participation(context=context, room=room, requester_user_id=_SENDER) is None
         dispatch = _dispatch(context, agent_name=name, room_id=room.room_id)
         if name != ROUTER_AGENT_NAME:
             assert policy.not_for_this_agent(room, event.source, dispatch.target, dispatch.envelope) == (
@@ -1451,17 +1459,8 @@ async def test_unlisted_mention_rejection_does_not_advertise_an_absent_room_cand
     assert index.is_current_room_member(_SENDER, room_id, config, runtime_paths_for(config))
     policy = _policy_for(config, "general")
     policy = replace(policy, deps=replace(policy.deps, agent_reply_memberships=index))
-    analysis = analyze_message_mentions(
-        _text_event("@general @research can you help?").source,
-        policy.deps.matrix_id,
-        config,
-        runtime_paths_for(config),
-        room=room,
-    )
-    context = replace(
-        _context(mentioned=analysis.mentioned_agents, am_i_mentioned=True),
-        raw_mentioned_agent_groups=(tuple(analysis.raw_mentioned_agents),),
-    )
+    event = _text_event("@general @research can you help?")
+    context = _with_event_mentions(policy, room, event, _context())
 
     plan = await policy.plan_turn(
         room,
@@ -1474,6 +1473,25 @@ async def test_unlisted_mention_rejection_does_not_advertise_an_absent_room_cand
     assert plan.response_action.rejection_message is not None
     assert "I'm not one of its agents" in plan.response_action.rejection_message
     assert "Research" not in plan.response_action.rejection_message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("joined", [False, True])
+async def test_only_joined_unlisted_team_members_get_the_managed_room_notice(config: Config, *, joined: bool) -> None:
+    """An invited member gets a normal rejection; a joined but unlisted member gets the room-rule explanation."""
+    config.agents["general"].rooms = [_ROOM_ID]
+    policy = _policy_for(config, "general")
+    room = _room_with_members(_SENDER, policy.deps.matrix_id.full_id)
+    room.add_member(_entity_id(config, "research").full_id, None, None, invited=not joined)
+    room.members_synced = True
+    context = _with_event_mentions(policy, room, _text_event("@general @research compare these"), _context())
+
+    plan = await _plan(policy, room, _dispatch(context, agent_name="general"))
+
+    assert plan.response_action is not None
+    assert plan.response_action.kind == "reject"
+    assert plan.response_action.rejection_message is not None
+    assert ("Research isn't one of its agents" in plan.response_action.rejection_message) is joined
 
 
 @pytest.mark.asyncio

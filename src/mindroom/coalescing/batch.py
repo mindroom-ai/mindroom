@@ -316,10 +316,7 @@ def _render_coalesced_prompt(
     )
 
 
-def _batch_payload_metadata(
-    pending_events: list[PendingEvent],
-    source_event_prompts: Mapping[str, str],
-) -> DispatchPayloadMetadata:
+def _batch_payload_metadata(pending_events: list[PendingEvent]) -> DispatchPayloadMetadata:
     """Aggregate canonical per-event payload metadata for one prepared turn.
 
     Mentions come only from events that do not ask receivers to ignore them, so a
@@ -330,9 +327,7 @@ def _batch_payload_metadata(
             pending_event.event.source,
             trust_internal_metadata=pending_event.event.payload_trusted or pending_event.facts.sender_is_managed,
             media_caption=(
-                source_event_prompts[pending_event.event.event_id]
-                if pending_event.event.raw_event is not None
-                else None
+                dispatch_prompt_for_event(pending_event.event) if pending_event.event.raw_event is not None else None
             ),
         )
         for pending_event in pending_events
@@ -530,7 +525,7 @@ def build_prepared_turn(
         coalescing_key=key,
         active_follow_up=active_follow_up,
         stopped_reply=any(event.notice.stopped_reply for event in ordered_pending_events if event.notice is not None),
-        payload=_batch_payload_metadata(ordered_pending_events, source_event_prompts),
+        payload=_batch_payload_metadata(ordered_pending_events),
         current_prompt_is_structured=prompt_rendering.is_structured,
         media_events=tuple(
             pending_event.event.raw_event

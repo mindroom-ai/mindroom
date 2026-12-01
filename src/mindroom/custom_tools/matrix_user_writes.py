@@ -46,9 +46,8 @@ from mindroom.matrix.client_delivery import (
     send_file_message_outcome,
     send_message_outcome,
 )
-from mindroom.matrix.mentions import format_message_with_mentions
+from mindroom.matrix.mentions import room_message_formatter
 from mindroom.matrix.message_builder import build_reaction_content
-from mindroom.matrix.room_membership import joined_mention_entity_names
 
 if TYPE_CHECKING:
     import nio
@@ -384,15 +383,12 @@ async def _send_into(
             raise MatrixRequestError(msg)
         written.event_id = _delivered(outcome)
         return {"room_id": room_id, "event_id": written.event_id}
-    content = format_message_with_mentions(
-        turn.config,
-        turn.runtime_paths,
+    content = room_message_formatter(turn.client, room_id, turn.config, turn.runtime_paths)(
         str(write.message).strip(),
         thread_event_id=write.thread_id,
         reply_to_event_id=write.event_id if write.thread_id is not None else None,
         latest_thread_event_id=latest,
         extra_content=marker,
-        allowed_entity_names=joined_mention_entity_names(turn.client, room_id, turn.config, turn.runtime_paths),
     )
     if write.event_id is not None and write.thread_id is None:
         # A reply that every client shows as one, not MindRoom's own unquoted kind.
@@ -442,11 +438,8 @@ async def _event_write(
         )
     else:
         text = str(write.message).strip()
-        new_content = format_message_with_mentions(
-            turn.config,
-            turn.runtime_paths,
+        new_content = room_message_formatter(turn.client, room_id, turn.config, turn.runtime_paths)(
             text,
-            allowed_entity_names=joined_mention_entity_names(turn.client, room_id, turn.config, turn.runtime_paths),
         )
         # ``extra_content`` puts the marker on both layers, as history keeps the edit's replacement content.
         content = build_edit_event_content(

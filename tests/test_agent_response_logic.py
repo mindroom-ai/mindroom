@@ -32,7 +32,7 @@ from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.message_target import MessageTarget
 from mindroom.teams.formation import TeamIntent, TeamMemberStatus, TeamOutcome, TeamResolution, TeamResolutionMember
 from mindroom.teams.spec import TeamMode
-from mindroom.thread_utils import check_agent_mentioned, get_agents_in_thread
+from mindroom.thread_utils import analyze_message_mentions, get_agents_in_thread
 from mindroom.turn_policy import PreparedDispatch, ResponseAction, TurnPolicy, _ResponderAvailability
 from tests.authorization_helpers import (
     make_test_turn_policy_deps,
@@ -902,7 +902,7 @@ class TestAgentResponseLogic:
             },
         }
 
-        mentioned_agents, am_i_mentioned, has_non_agent_mentions = check_agent_mentioned(
+        mentions = analyze_message_mentions(
             event_source,
             router_id,
             self.config,
@@ -910,9 +910,9 @@ class TestAgentResponseLogic:
             room=create_mock_room(config=self.config),
         )
 
-        assert mentioned_agents == []
-        assert am_i_mentioned is False
-        assert has_non_agent_mentions is True
+        assert mentions.mentioned_agents == []
+        assert mentions.am_i_mentioned is False
+        assert mentions.has_non_agent_mentions is True
 
     def test_unsynced_member_cache_treats_any_human_mention_as_suppressing(self) -> None:
         """A failed membership refresh must degrade to silence, not to an interjection."""
@@ -926,7 +926,7 @@ class TestAgentResponseLogic:
         }
 
         room.members_synced = False
-        _, _, unsynced_has_non_agent_mentions = check_agent_mentioned(
+        unsynced = analyze_message_mentions(
             event_source,
             self.agent_id("calculator"),
             self.config,
@@ -934,7 +934,7 @@ class TestAgentResponseLogic:
             room=room,
         )
         room.members_synced = True
-        _, _, synced_has_non_agent_mentions = check_agent_mentioned(
+        synced = analyze_message_mentions(
             event_source,
             self.agent_id("calculator"),
             self.config,
@@ -942,8 +942,8 @@ class TestAgentResponseLogic:
             room=room,
         )
 
-        assert unsynced_has_non_agent_mentions is True
-        assert synced_has_non_agent_mentions is False
+        assert unsynced.has_non_agent_mentions is True
+        assert synced.has_non_agent_mentions is False
 
     def test_explicit_target_agent_mention_still_works_in_multi_agent_thread(self) -> None:
         """Explicitly mentioning the target agent overrides multi-agent follow-up suppression."""

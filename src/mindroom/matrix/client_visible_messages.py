@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Collection, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, TypeIs
 
@@ -11,7 +13,7 @@ import nio
 from nio.responses import Response, verify
 from nio.schemas import Schemas
 
-from mindroom.constants import STREAM_STATUS_KEY
+from mindroom.constants import STREAM_STATUS_KEY, UNREADABLE_EDIT_NOTICE, UNREADABLE_SIDECAR_NOTICE
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.event_info import EventInfo, reply_to_event_id_from_content
@@ -718,7 +720,7 @@ class RawRoomEventResponse(Response):
         return cls(event)
 
 
-async def read_visible_message(client: nio.AsyncClient, room_id: str, event_id: str) -> ResolvedVisibleMessage | None:
+async def _read_visible_message(client: nio.AsyncClient, room_id: str, event_id: str) -> ResolvedVisibleMessage | None:
     """Read one optional visible message, folding the same-sender replacement bundled by Matrix."""
     try:
         method, path = nio.Api.room_get_event(client.access_token, room_id, event_id)
@@ -742,6 +744,31 @@ async def read_visible_message(client: nio.AsyncClient, room_id: str, event_id: 
         return None
 
 
+_OPTIONAL_SOURCE_READ_TIMEOUT_SECONDS = 10.0
+
+
+async def latest_visible_sources(
+    client: nio.AsyncClient | None,
+    room_id: str,
+    event_ids: Sequence[str],
+    history: Sequence[ResolvedVisibleMessage],
+) -> dict[str, ResolvedVisibleMessage]:
+    """Read source revisions from folded history first, then from Matrix's event and bundled edit."""
+    sources = {message.event_id: message for message in history if message.event_id in event_ids}
+    if client is not None:
+        with suppress(TimeoutError):
+            async with asyncio.timeout(_OPTIONAL_SOURCE_READ_TIMEOUT_SECONDS):
+                for event_id in event_ids:
+                    if event_id not in sources and (message := await _read_visible_message(client, room_id, event_id)):
+                        sources[event_id] = message
+    return {
+        event_id: message
+        for event_id in event_ids
+        if (message := sources.get(event_id)) is not None
+        and not message.body.endswith((UNREADABLE_SIDECAR_NOTICE, UNREADABLE_EDIT_NOTICE))
+    }
+
+
 __all__ = [
     "EditCandidates",
     "RawRoomEventResponse",
@@ -754,8 +781,8 @@ __all__ = [
     "extract_visible_edit_body",
     "has_redaction_marker",
     "is_visible_room_message",
+    "latest_visible_sources",
     "message_preview",
-    "read_visible_message",
     "replace_visible_message",
     "resolve_latest_visible_messages",
     "resolve_visible_event_source",

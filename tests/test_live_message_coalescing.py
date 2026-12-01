@@ -4398,6 +4398,24 @@ def test_room_level_batch_preserves_plain_reply_relation_without_thread_target()
     assert not EventInfo.from_event(batch.event.source).can_be_thread_root
 
 
+def test_batch_does_not_use_an_uploads_filename_as_a_mention_source() -> None:
+    """The media mention source uses its normalized caption rather than a filename resembling an alias."""
+    room = _make_room()
+    image = _image_event(event_id="$image", body="@general.png")
+    batch = build_prepared_turn(
+        CoalescingKey(room.room_id, None, RequesterCoalescingOwner(image.sender)),
+        [make_pending_event(image, room, source_kind=IMAGE_SOURCE_KIND)],
+        queues_other_run=nothing_else_queued,
+    )
+    assert batch.payload.mention_sources is not None
+    [content] = batch.payload.mention_sources
+    assert content["body"] == "[Attached image]"
+
+
+def _assert_batch_mentions(batch: PreparedTurn, user_id: str) -> None:
+    assert {"user_ids": [user_id]} in [source.get("m.mentions") for source in batch.payload.mention_sources or ()]
+
+
 def test_room_level_turn_preserves_mentions_without_rewriting_physical_relation() -> None:
     """Mention metadata and canonical target stay separate from physical relation evidence."""
     room = _make_room()
@@ -4415,10 +4433,7 @@ def test_room_level_turn_preserves_mentions_without_rewriting_physical_relation(
     )
 
     assert batch.coalescing_key.thread_id is None
-    assert batch.payload.mention_sources is not None
-    assert any(
-        source.get("m.mentions") == {"user_ids": ["@agent:localhost"]} for source in batch.payload.mention_sources
-    )
+    _assert_batch_mentions(batch, "@agent:localhost")
     assert batch.event.source["content"]["m.relates_to"]["event_id"] == "$stale-thread"
 
 
@@ -4440,10 +4455,7 @@ def test_room_level_mention_batch_preserves_plain_reply_relation() -> None:
 
     content = batch.event.source["content"]
     assert content["m.relates_to"] == {"m.in_reply_to": {"event_id": "$old-reply"}}
-    assert batch.payload.mention_sources is not None
-    assert any(
-        source.get("m.mentions") == {"user_ids": ["@agent:localhost"]} for source in batch.payload.mention_sources
-    )
+    _assert_batch_mentions(batch, "@agent:localhost")
     assert not EventInfo.from_event(batch.event.source).can_be_thread_root
 
 
@@ -4497,10 +4509,7 @@ def test_single_mentioned_followup_turn_uses_canonical_key_without_rewriting_sou
 
     assert batch.coalescing_key.thread_id == "$new-thread"
     assert batch.event.source["content"]["m.relates_to"]["event_id"] == "$old-thread"
-    assert batch.payload.mention_sources is not None
-    assert any(
-        source.get("m.mentions") == {"user_ids": ["@agent:localhost"]} for source in batch.payload.mention_sources
-    )
+    _assert_batch_mentions(batch, "@agent:localhost")
 
 
 def test_single_followup_batch_uses_coalescing_thread_relation() -> None:
@@ -6204,11 +6213,7 @@ def test_prepared_turn_merges_mentions_across_events() -> None:
         ],
         queues_other_run=nothing_else_queued,
     )
-    assert batch.payload.mention_sources is not None
-    assert any(
-        source.get("m.mentions") == {"user_ids": ["@mindroom_test_agent:localhost"]}
-        for source in batch.payload.mention_sources
-    )
+    _assert_batch_mentions(batch, "@mindroom_test_agent:localhost")
 
 
 def test_prepared_turn_preserves_voice_fallback_metadata() -> None:

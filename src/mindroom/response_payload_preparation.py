@@ -19,13 +19,13 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from mindroom.attachments.ids import merge_attachment_ids
-from mindroom.conversation_resolver import latest_visible_sources
 from mindroom.inbound_turn_normalizer import (
     BatchMediaAttachmentRequest,
     DispatchPayloadWithAttachmentsRequest,
 )
+from mindroom.matrix.client_visible_messages import latest_visible_sources
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
-from mindroom.reply_turn.enrichment import absent_mentioned_entities_item
+from mindroom.reply_turn.enrichment import absent_mentioned_entities_items
 from mindroom.reply_turn.request import correlation_id_for_request
 from mindroom.room_settings import room_instructions_item
 from mindroom.thread_utils import unjoined_mentions_in_contents
@@ -154,7 +154,7 @@ class ResponsePayloadPreparer:
                 runtime.config,
                 deps.runtime_paths,
             )
-        absent_note = absent_mentioned_entities_item(
+        absent_items = absent_mentioned_entities_items(
             unjoined,
             envelope=preparation.dispatch.envelope,
             config=runtime.config,
@@ -193,7 +193,7 @@ class ResponsePayloadPreparer:
             response_envelope=prepared_payload.envelope,
             transient_enrichment_items=(
                 *request.transient_enrichment_items,
-                *((absent_note,) if absent_note else ()),
+                *absent_items,
                 *prepared_payload.transient_enrichment_items,
             ),
             requires_model_history_refresh=False,

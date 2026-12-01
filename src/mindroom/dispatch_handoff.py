@@ -23,7 +23,7 @@ from mindroom.matrix.media import (
     is_matrix_media_dispatch_event,
     is_video_message_event,
 )
-from mindroom.matrix.visible_body import visible_content_from_content
+from mindroom.matrix.visible_body import skips_mentions, visible_content_from_content
 from mindroom.tool_system.events import body_without_tool_markers
 
 # Voice messages are normalized into PreparedIngress before coalescing, so
@@ -129,27 +129,17 @@ def payload_metadata_from_source(
     visible_content = visible_content_from_content(content)
     if media_caption is not None:
         visible_content["body"] = media_caption
-    if trust_internal_metadata and (content.get(SKIP_MENTIONS_KEY) or visible_content.get(SKIP_MENTIONS_KEY)):
+    if trust_internal_metadata and skips_mentions(content):
         mention_sources: tuple[dict[str, object], ...] = ()
     else:
         visible_content.pop(SKIP_MENTIONS_KEY, None)
         mention_sources = (visible_content,)
-    if not trust_internal_metadata:
-        return DispatchPayloadMetadata(
-            attachment_ids=(),
-            original_sender=None,
-            raw_audio_fallback=False,
-            voice_transcript=False,
-            mention_sources=mention_sources,
-        )
-
-    original_sender = content.get(ORIGINAL_SENDER_KEY)
-    raw_audio_fallback = content.get(VOICE_RAW_AUDIO_FALLBACK_KEY)
-    voice_transcript = content.get(VOICE_TRANSCRIPT_KEY)
+    trusted = content if trust_internal_metadata else {}
+    original_sender = trusted.get(ORIGINAL_SENDER_KEY)
     return DispatchPayloadMetadata(
-        attachment_ids=tuple(parse_attachment_ids_from_event_source(source)),
+        attachment_ids=tuple(parse_attachment_ids_from_event_source(source)) if trust_internal_metadata else (),
         original_sender=original_sender if isinstance(original_sender, str) else None,
-        raw_audio_fallback=raw_audio_fallback is True,
-        voice_transcript=voice_transcript is True,
+        raw_audio_fallback=trusted.get(VOICE_RAW_AUDIO_FALLBACK_KEY) is True,
+        voice_transcript=trusted.get(VOICE_TRANSCRIPT_KEY) is True,
         mention_sources=mention_sources,
     )

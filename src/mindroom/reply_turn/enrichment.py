@@ -87,25 +87,23 @@ def _cached_room_display_name(runtime: BotRuntimeView, room_id: str) -> str | No
     return room.display_name
 
 
-def absent_mentioned_entities_item(
+def absent_mentioned_entities_items(
     unjoined_mentioned_agents: Sequence[MatrixID],
     *,
     envelope: MessageEnvelope,
     config: Config,
     runtime_paths: RuntimePaths,
     membership_index: AgentReplyMembershipIndex,
-) -> EnrichmentItem | None:
+) -> tuple[EnrichmentItem, ...]:
     """Tell the model about absent mentions the human requester may address outside this room."""
-    if not unjoined_mentioned_agents or not envelope.origin.may_answer_interactive_prompt:
-        return None
-    # A contact turn uses the agent owner's authority, not the counterparty's view of its agents.
-    if envelope.origin.acts_for_requester and contact_room(
-        config,
-        runtime_paths,
-        envelope.room_id,
-        envelope.agent_name,
+    # A contact counterparty must not use the agent owner's authority to discover its private agents.
+    origin = envelope.origin
+    if (
+        not unjoined_mentioned_agents
+        or not origin.may_answer_interactive_prompt
+        or (origin.acts_for_requester and contact_room(config, runtime_paths, envelope.room_id, envelope.agent_name))
     ):
-        return None
+        return ()
     visible = filter_responders_by_sender_permissions(
         unjoined_mentioned_agents,
         envelope.requester_id,
@@ -115,15 +113,17 @@ def absent_mentioned_entities_item(
         room_id=None,
     )
     if not visible:
-        return None
+        return ()
     names = responder_display_names(list(dict.fromkeys(visible)), config, runtime_paths)
     absence = "was mentioned but is" if len(names) == 1 else "were mentioned but are"
-    return EnrichmentItem(
-        key=ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY,
-        text=f"{join_names(names, 'and')} {absence} not in this room and cannot see this message.",
-        cache_policy="volatile",
-        persist=False,
-        minimal_required=True,
+    return (
+        EnrichmentItem(
+            key=ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY,
+            text=f"{join_names(names, 'and')} {absence} not in this room and cannot see this message.",
+            cache_policy="volatile",
+            persist=False,
+            minimal_required=True,
+        ),
     )
 
 

@@ -42,7 +42,7 @@ from mindroom.hooks.enrichment import is_transient_context
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import Message, system_text
 from mindroom.memory.functions import MemoryPromptParts
-from mindroom.reply_turn.enrichment import absent_mentioned_entities_item
+from mindroom.reply_turn.enrichment import absent_mentioned_entities_items
 from mindroom.run_storage import RunStorage
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -635,7 +635,7 @@ async def test_prepared_minimal_prompt_moves_optional_enrichment_to_context(
     mentions = [registry.current_id(name) for name in ("current", "calendar", "research", "personal", "calendar")]
 
     def absent_note(envelope):
-        return absent_mentioned_entities_item(
+        return absent_mentioned_entities_items(
             mentions,
             envelope=envelope,
             config=config,
@@ -644,14 +644,12 @@ async def test_prepared_minimal_prompt_moves_optional_enrichment_to_context(
         )
 
     envelope = request_envelope(room_id="!grant:example.com", user_id=requester)
-    note = absent_note(envelope)
-    assert note is not None
+    [note] = absent_note(envelope)
     assert note.text == "Calendar and Research were mentioned but are not in this room and cannot see this message."
     assert not note.persist
     assert note.cache_policy == "volatile"
-    assert absent_note(request_envelope(user_id=requester, source_kind=HOOK_SOURCE_KIND)) is None
-    personal_note = absent_note(request_envelope(user_id=other))
-    assert personal_note is not None
+    assert absent_note(request_envelope(user_id=requester, source_kind=HOOK_SOURCE_KIND)) == ()
+    [personal_note] = absent_note(request_envelope(user_id=other))
     assert personal_note.text == "Personal was mentioned but is not in this room and cannot see this message."
 
     async def fail_memory_recall(*_args: object, **_kwargs: object) -> MemoryPromptParts:

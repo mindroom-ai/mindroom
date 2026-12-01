@@ -145,7 +145,7 @@ from mindroom.scheduling.tasks import ScheduledWorkflow
 from mindroom.steward_duties import runs_room_hooks
 from mindroom.teams.spec import TeamMode
 from mindroom.thread_models import resolve_thread_model_override
-from mindroom.thread_utils import check_agent_mentioned
+from mindroom.thread_utils import analyze_message_mentions
 from mindroom.tool_system.runtime_context import ToolRuntimeSupport
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import PreparedDispatch, ResponseAction, TurnPolicy
@@ -9933,8 +9933,8 @@ async def test_steward_routes_only_participants_and_answers_or_relays_with_exact
         assert route["entity"] == _entity_user_id(config, owner)
         assert route.get("entities") == ([_entity_user_id(config, name) for name in names] if team else None)
         routed = _route_as_delivered(config, content, steward=steward)
-        mentions, _, _ = check_agent_mentioned(routed.source, None, config, runtime_paths_for(config), room=room)
-        assert [member.full_id for member in mentions] == [
+        analysis = analyze_message_mentions(routed.source, None, config, runtime_paths_for(config), room=room)
+        assert [member.full_id for member in analysis.mentioned_agents] == [
             _entity_user_id(config, name) for name in (names if team else (owner,))
         ]
         responder = _build_harness(config, tmp_path, agent_name=owner, thread_history=history)
@@ -10064,8 +10064,7 @@ async def test_routed_answer_reads_visible_absent_mentions_without_publishing_th
     for name in ("general", "research", "visible"):
         config.agents[name].rooms = [_ROOM_ID]
     persist_entity_accounts(config, runtime_paths_for(config))
-    room = _room_with_members(config, "general", "research", ROUTER_AGENT_NAME)
-    room.members_synced = True
+    room = _joined_room(config, "general", "research", ROUTER_AGENT_NAME, requester=_SENDER)
     visible, hidden = (_entity_user_id(config, name) for name in ("visible", "hidden"))
     room.add_member(visible, None, None, invited=True)
     router = _build_harness(config, tmp_path, agent_name=ROUTER_AGENT_NAME)
@@ -10189,8 +10188,7 @@ async def test_a_batch_keeps_each_sources_mention_rules(config: Config, tmp_path
     config.agents["dev"] = AgentConfig(display_name="Dev")
     persist_entity_accounts(config, runtime_paths_for(config))
     harness = _build_harness(config, tmp_path)
-    room = _room_with_members(config, "general")
-    room.members_synced = True
+    room = _joined_room(config, "general", requester=_SENDER)
     first = _text_event("@dev @research compare these" if case == "team" else "@dev check this", event_id="$first")
     last = _text_event("use latest figures", event_id="$last", origin_server_ts=1_000_001)
     if case == "mixed":

@@ -60,7 +60,6 @@ from mindroom.mid_turn import mid_turn_mode
 from mindroom.model_selection import model_selection_names_runtime, model_selection_targets_other_runtime
 from mindroom.thread_utils import (
     analyze_message_mentions,
-    check_agent_mentioned,
     mentions_another_participant,
 )
 from mindroom.timing import (
@@ -339,14 +338,14 @@ class TurnIngress:
         final_reply = self.deps.ingress.entity_final_reply(event)
         if final_reply is None:
             return None
-        _mentioned_agents, am_i_mentioned, _has_non_agent_mentions = check_agent_mentioned(
+        mentions = analyze_message_mentions(
             final_reply.source,
             self.deps.matrix_id,
             self.deps.runtime.config,
             self.deps.runtime_paths,
             room=room,
         )
-        return final_reply if am_i_mentioned else None
+        return final_reply if mentions.am_i_mentioned else None
 
     async def _handle_edit_event(
         self,

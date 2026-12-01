@@ -39,6 +39,7 @@ from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import (
     AgentBotTestBase,
     _attachment_record_stub,
+    _matrix_room,
     _room_send_response,
     _runtime_bound_config,
     _wrap_extracted_collaborators,
@@ -121,6 +122,14 @@ def _registered_pdf(tmp_path: Path, room_id: str, event_id: str) -> AttachmentRe
 def mock_agent_user() -> AgentMatrixUser:
     """Mock agent user for testing."""
     return make_mock_agent_user()
+
+
+def _router_room(router_id: str) -> nio.MatrixRoom:
+    return _matrix_room(
+        "!test:localhost",
+        router_id,
+        user_ids=(router_id, "@mindroom_calculator:localhost", "@mindroom_general:localhost", "@user:localhost"),
+    )
 
 
 class TestAgentBot(AgentBotTestBase):
@@ -710,15 +719,7 @@ class TestAgentBot(AgentBotTestBase):
         _wrap_extracted_collaborators(bot)
         bot.client = AsyncMock()
 
-        room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
-        for user_id in (
-            bot.matrix_id.full_id,
-            "@mindroom_calculator:localhost",
-            "@mindroom_general:localhost",
-            "@user:localhost",
-        ):
-            room.add_member(user_id, None, None)
-        room.members_synced = True
+        room = _router_room(bot.matrix_id.full_id)
 
         text_event = self._make_handler_event("message", sender="@user:localhost", event_id="$route_text")
         text_event.body = "help me"
@@ -765,15 +766,7 @@ class TestAgentBot(AgentBotTestBase):
         _wrap_extracted_collaborators(bot)
         bot.client = AsyncMock()
 
-        room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
-        for user_id in (
-            bot.matrix_id.full_id,
-            "@mindroom_calculator:localhost",
-            "@mindroom_general:localhost",
-            "@user:localhost",
-        ):
-            room.add_member(user_id, None, None)
-        room.members_synced = True
+        room = _router_room(bot.matrix_id.full_id)
         event = self._make_handler_event(
             "message",
             sender="@mindroom_router:localhost",

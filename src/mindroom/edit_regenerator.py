@@ -7,14 +7,13 @@ from typing import TYPE_CHECKING
 
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.coalescing.batch import coalesced_prompt, tagged_coalesced_prompt
-from mindroom.conversation_resolver import latest_visible_sources
 from mindroom.entity_resolution import persisted_bot_user_ids
 from mindroom.hooks import hook_ingress_policy
 from mindroom.logging_config import get_logger
-from mindroom.matrix.client_visible_messages import extract_visible_edit_body
+from mindroom.matrix.client_visible_messages import extract_visible_edit_body, latest_visible_sources
 from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.reply_lifecycle import ReplyState
-from mindroom.reply_turn.enrichment import absent_mentioned_entities_item
+from mindroom.reply_turn.enrichment import absent_mentioned_entities_items
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_sources import ResponseSources, Unclaimed
@@ -351,15 +350,14 @@ class EditRegenerator:
             )
             await self.deps.turn_store.remove_stale_runs_for_edit(turn_record=record, requester_user_id=requester_id)
 
-        absent_mentions_item = absent_mentioned_entities_item(
-            await self._unjoined_mentions(room, record, context, edited),
-            envelope=envelope,
-            config=self.deps.runtime.config,
-            runtime_paths=self.deps.runtime_paths,
-            membership_index=self.deps.runtime.agent_reply_memberships,
-        )
         return ResponseRequest(
-            transient_enrichment_items=() if absent_mentions_item is None else (absent_mentions_item,),
+            transient_enrichment_items=absent_mentioned_entities_items(
+                await self._unjoined_mentions(room, record, context, edited),
+                envelope=envelope,
+                config=self.deps.runtime.config,
+                runtime_paths=self.deps.runtime_paths,
+                membership_index=self.deps.runtime.agent_reply_memberships,
+            ),
             thread_history=context.thread_history,
             member_display_names=room_member_display_names(room),
             prompt=prompt,

@@ -55,8 +55,7 @@ async def send_hook_message(
 ) -> str | None:
     """Send one hook-originated Matrix message."""
     # why-lazy: mentions imports config during hooks facade startup.
-    from mindroom.matrix.mentions import format_message_with_mentions  # noqa: PLC0415
-    from mindroom.matrix.room_membership import joined_mention_entity_names  # noqa: PLC0415
+    from mindroom.matrix.mentions import room_message_formatter  # noqa: PLC0415
 
     content_extra = dict(extra_content or {})
     content_extra[SOURCE_KIND_KEY] = HOOK_DISPATCH_SOURCE_KIND if trigger_dispatch else HOOK_SOURCE_KIND
@@ -66,14 +65,11 @@ async def send_hook_message(
         room_id=room_id,
         thread_id=thread_id,
     )
-    content = format_message_with_mentions(
-        config,
-        runtime_paths,
+    content = room_message_formatter(client, room_id, config, runtime_paths)(
         body,
         thread_event_id=thread_id,
         latest_thread_event_id=latest_thread_event_id,
         extra_content=content_extra,
-        allowed_entity_names=joined_mention_entity_names(client, room_id, config, runtime_paths),
     )
     if mentions is not None:
         # Names in the text still render as pills, but only the caller's list mentions anyone.

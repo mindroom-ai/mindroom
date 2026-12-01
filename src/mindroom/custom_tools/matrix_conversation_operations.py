@@ -39,9 +39,8 @@ from mindroom.matrix.client_visible_messages import (
 from mindroom.matrix.conversation_reads import complete_thread_history
 from mindroom.matrix.guarded_rooms import allowed_send
 from mindroom.matrix.inline_media import strip_inline_media_from_content
-from mindroom.matrix.mentions import format_message_with_mentions
+from mindroom.matrix.mentions import room_message_formatter
 from mindroom.matrix.message_builder import build_reaction_content
-from mindroom.matrix.room_membership import joined_mention_entity_names
 from mindroom.matrix.thread_fork_access import authorize_cross_room_fork_access
 from mindroom.matrix.thread_forks import with_fork_prefix
 from mindroom.requester_identity import is_human_requester_id
@@ -223,19 +222,11 @@ class MatrixMessageOperations:
                 extra_content[ACTING_REQUESTER_KEY] = context.requester_id
         if attachment_ids:
             extra_content[ATTACHMENT_IDS_KEY] = attachment_ids
-        content = format_message_with_mentions(
-            context.config,
-            context.runtime_paths,
+        content = room_message_formatter(context.client, room_id, context.config, context.runtime_paths)(
             f"{recipient_user_id} {text}".strip() if recipient_user_id else text,
             thread_event_id=thread_id,
             latest_thread_event_id=latest_thread_event_id,
             extra_content=extra_content or None,
-            allowed_entity_names=joined_mention_entity_names(
-                context.client,
-                room_id,
-                context.config,
-                context.runtime_paths,
-            ),
         )
         if recipient_user_id is not None:
             # Formatting also finds names in quoted task text. Only the explicit
@@ -723,16 +714,8 @@ class MatrixMessageOperations:
             return contact_verdict
         if contact_verdict is not None:
             formatted_text = contact_verdict.text
-        content = format_message_with_mentions(
-            context.config,
-            context.runtime_paths,
+        content = room_message_formatter(context.client, room_id, context.config, context.runtime_paths)(
             formatted_text,
-            allowed_entity_names=joined_mention_entity_names(
-                context.client,
-                room_id,
-                context.config,
-                context.runtime_paths,
-            ),
         )
         with _policy_approved(contact_verdict):
             delivered = await edit_message_result(

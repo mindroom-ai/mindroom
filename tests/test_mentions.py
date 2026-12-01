@@ -22,7 +22,7 @@ from mindroom.matrix.mentions import (
     resolve_mentioned_user_ids_from_text,
 )
 from mindroom.matrix.state import MatrixState
-from mindroom.thread_utils import check_agent_mentioned
+from mindroom.thread_utils import RoomMentionAnalysis, analyze_message_mentions
 from mindroom.tool_system.events import _TOOL_TRACE_KEY, ToolTraceEntry
 from tests.cpu_budget_helpers import cpu_budget
 from tests.identity_helpers import entity_ids, persist_actual_entity_accounts
@@ -648,6 +648,16 @@ class TestMentionParsing:
         assert f"<code>{literal}</code>" in content["formatted_body"]
         assert "<code>@code</code>" in content["formatted_body"]
         assert "@actual_code:localhost" not in content["formatted_body"]
+        markdown = mentions_module.visible_markdown(
+            config,
+            _runtime_paths_for(config),
+            text,
+            allowed_entity_names={"calculator"},
+        )
+        assert f"`{literal}`" in markdown
+        assert "`@code`" in markdown
+        assert "https://matrix.to/#/@actual_calculator:localhost" in markdown
+        assert "@actual_code:localhost" not in markdown
 
     @pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
     def test_inline_code_spans_cross_single_but_not_blank_lines(self, newline: str) -> None:
@@ -1045,7 +1055,7 @@ def test_owner_mention_counts_as_non_agent_mention() -> None:
     room.add_member(owner_id, None, None)
     room.members_synced = True
 
-    facts = check_agent_mentioned(
+    facts = analyze_message_mentions(
         {"content": {"body": "hi", "m.mentions": {"user_ids": [owner_id]}}},
         None,
         config,
@@ -1053,4 +1063,4 @@ def test_owner_mention_counts_as_non_agent_mention() -> None:
         room=room,
     )
 
-    assert facts == ([], False, True)
+    assert facts == RoomMentionAnalysis([], [], [], False, True)

@@ -84,7 +84,7 @@ from mindroom.tool_system.events import (
 from mindroom.tool_system.runtime_context import WorkerProgressEvent, get_worker_progress_pump
 from mindroom.workers.models import WorkerReadyProgress
 from tests.access_schema_support import with_current_room_member_access
-from tests.bot_helpers import make_test_agent_bot
+from tests.bot_helpers import _matrix_room, make_test_agent_bot
 from tests.conftest import (
     SETTLE_TIMEOUT_SECONDS,
     TEST_PASSWORD,
@@ -470,10 +470,11 @@ class TestStreamingBehavior:
         mock_stream_agent_response.side_effect = answer
 
         # Set up room
-        mock_room = nio.MatrixRoom("!test:localhost", helper_bot.matrix_id.full_id)
-        for user_id in ("@user:localhost", helper_bot.matrix_id.full_id, calc_bot.matrix_id.full_id):
-            mock_room.add_member(user_id, None, None)
-        mock_room.members_synced = True
+        mock_room = _matrix_room(
+            "!test:localhost",
+            helper_bot.matrix_id.full_id,
+            user_ids=("@user:localhost", helper_bot.matrix_id.full_id, calc_bot.matrix_id.full_id),
+        )
         helper_bot.client.rooms[mock_room.room_id] = mock_room
         calc_bot.client.rooms[mock_room.room_id] = mock_room
 
@@ -578,10 +579,11 @@ class TestStreamingBehavior:
         mock_stream_agent_response.side_effect = _answer_stream("4")
 
         # Set up room
-        mock_room = nio.MatrixRoom("!test:localhost", calc_bot.matrix_id.full_id)
-        mock_room.add_member(calc_bot.matrix_id.full_id, None, None)
-        mock_room.add_member("@mindroom_helper:localhost", None, None)
-        mock_room.members_synced = True
+        mock_room = _matrix_room(
+            "!test:localhost",
+            calc_bot.matrix_id.full_id,
+            user_ids=(calc_bot.matrix_id.full_id, "@mindroom_helper:localhost"),
+        )
 
         # Helper sends initial complete message mentioning calculator
         initial_event = MagicMock()
