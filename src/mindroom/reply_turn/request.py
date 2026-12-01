@@ -110,6 +110,7 @@ class ResponseRequest:
     interactive_span_id: str | None = None
     # Set for a follow-up: the conversation whose ended background jobs it reports in a new reply.
     follow_up_key: ConversationKey | None = None
+    follow_up_prompt_folded: bool = False
     user_id: str | None = None
     media: MediaInputs | None = None
     attachment_ids: tuple[str, ...] | None = None

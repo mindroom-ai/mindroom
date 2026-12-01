@@ -229,7 +229,7 @@ class TestAgentBot(AgentBotTestBase):
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
     ) -> None:
-        """A team turn without a requesting user names the identity it runs as, and its members' room target."""
+        """A team gets its room target, but never a room activity note, even with Matrix messaging members."""
         config = self._config_for_storage(tmp_path)
         config.defaults.show_stop_button = False
         # One member that can post to the room is enough for the team to be told where it answers.
@@ -241,6 +241,12 @@ class TestAgentBot(AgentBotTestBase):
         team_stream = scripted_team_stream("Team reply")
 
         with (
+            patch.object(
+                coordinator,
+                "_with_room_activity",
+                new_callable=AsyncMock,
+                side_effect=lambda ctx: ctx,
+            ) as activity,
             patch(
                 "mindroom.delivery_gateway.send_message_outcome",
                 new=AsyncMock(side_effect=delivered_matrix_side_effect("$team")),
@@ -270,6 +276,8 @@ class TestAgentBot(AgentBotTestBase):
         _spec, ctx = team_stream.call_args.args
         assert ctx.requester_id is not None
         assert ctx.requester_id == ctx.execution_identity.requester_id
+        activity.assert_not_awaited()
+        assert not ctx.runtime_context_messages
         assert MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY in {item.key for item in ctx.transient_enrichment_items}
 
     @pytest.mark.asyncio

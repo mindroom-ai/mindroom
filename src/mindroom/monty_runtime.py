@@ -9,7 +9,7 @@ import re
 import site
 import sys
 import sysconfig
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from importlib import metadata as importlib_metadata
@@ -273,15 +273,33 @@ class MontyExecutionError(Exception):
 
 
 @asynccontextmanager
+async def _checkout_deadline(seconds: float | None, message: str, *, worker_failed: bool) -> AsyncIterator[None]:
+    if seconds is None:
+        yield
+        return
+
+    import pydantic_monty as monty  # noqa: PLC0415 - optional extra
+
+    try:
+        async with asyncio.timeout(seconds):
+            yield
+    except (TimeoutError, monty.MontyCrashedError):
+        raise MontyExecutionError(message, worker_failed=worker_failed) from None
+
+
+@asynccontextmanager
 async def monty_checkout(
     label: str,
     seconds: float,
     memory_bytes: int,
     *,
-    timeout_grace: float = 0.0,
+    wall_timeout: float | None,
     os_policy: monty.OSPolicy | None = None,
 ) -> AsyncIterator[monty.AsyncMontySession]:
-    """Check out one disposable sandbox, translating worker errors but not a missing installation."""
+    """Check out one disposable sandbox, optionally bounding the entire run's wall time.
+
+    With no wall deadline, bound admission and startup but let host calls wait on their own timeouts.
+    """
     import pydantic_monty as monty  # noqa: PLC0415 - optional extra
 
     timeout = f"TimeoutError: {label} reached its time limit."
@@ -292,33 +310,42 @@ async def monty_checkout(
         raise
     except OSError:
         raise MontyExecutionError(worker_error, worker_failed=True) from None
+    startup_timeout = seconds if wall_timeout is None else None
+    busy_error = f"{label} is busy; try again shortly."
     try:
-        async with (
-            asyncio.timeout(seconds + timeout_grace),
-            _sandbox_slots(),
-            monty.AsyncMonty(
-                binary_path=binary_path,
-                min_processes=0,
-                pre_warm=0,
-                max_processes=1,
-                max_checkouts_per_worker=1,
-                execution_clock="cpu" if sys.platform == "linux" else "wall",
-                request_timeout=seconds + max(1.0, timeout_grace - 1.0),
-                feed_duration_limit_grace=1.0,
-                turn_duration_limit_grace=1.0,
-            ) as pool,
-            pool.checkout(
-                limits={
-                    "max_memory": memory_bytes,
-                    "max_feed_duration_secs": seconds,
-                    "max_turn_duration_secs": seconds,
-                    "max_recursion_depth": 200,
-                    "max_suspensions": 200,
-                    "max_total_sleep_secs": 0.0,
-                },
-                os_policy=os_policy,
-            ) as session,
-        ):
+        async with AsyncExitStack() as stack:
+            if wall_timeout is not None:
+                await stack.enter_async_context(asyncio.timeout(wall_timeout))
+            async with _checkout_deadline(startup_timeout, busy_error, worker_failed=False):
+                await stack.enter_async_context(_sandbox_slots())
+            async with _checkout_deadline(startup_timeout, worker_error, worker_failed=True):
+                pool = await stack.enter_async_context(
+                    monty.AsyncMonty(
+                        binary_path=binary_path,
+                        min_processes=0,
+                        pre_warm=0,
+                        max_processes=1,
+                        max_checkouts_per_worker=1,
+                        execution_clock="cpu" if sys.platform == "linux" else "wall",
+                        # Per IPC turn, with headroom for worker scheduling and limit reporting.
+                        request_timeout=seconds + 5.0,
+                        feed_duration_limit_grace=1.0,
+                        turn_duration_limit_grace=1.0,
+                    ),
+                )
+                session = await stack.enter_async_context(
+                    pool.checkout(
+                        limits={
+                            "max_memory": memory_bytes,
+                            "max_feed_duration_secs": seconds,
+                            "max_turn_duration_secs": seconds,
+                            "max_recursion_depth": 200,
+                            "max_suspensions": 200,
+                            "max_total_sleep_secs": 0.0,
+                        },
+                        os_policy=os_policy,
+                    ),
+                )
             yield session
     except (monty.MontySyntaxError, monty.MontyRuntimeError) as exc:
         detail = exc.exception()
