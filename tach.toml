@@ -1493,8 +1493,8 @@ depends_on = ["mindroom.llm", "mindroom.providers.names", "mindroom.model_defaul
 # The request that proves a provider key valid, for doctor and the dashboard's provider setup.
 [[modules]]
 path = "mindroom.providers.key_checks"
-depends_on = ["mindroom.model_defaults"]
-visibility = ["mindroom.cli.doctor", "mindroom.cli.setup_detection", "mindroom.api.provider_setup"]
+depends_on = ["mindroom.model_defaults", "mindroom.providers.names"]
+visibility = ["mindroom.cli.doctor", "mindroom.cli.setup_detection", "mindroom.api.provider_setup", "mindroom.usage.provider_limits"]
 
 [[modules]]
 path = "mindroom.metadata_merge"
@@ -3271,6 +3271,7 @@ depends_on = [
     "mindroom.providers.key_checks",
     "mindroom.providers.names",
     "mindroom.logging_config",
+    "mindroom.model_defaults",
 ]
 
 [[modules]]
@@ -14414,6 +14415,8 @@ visibility = ["mindroom.usage.provider_limits"]
 path = "mindroom.usage.provider_limits"
 depends_on = [
     "mindroom.ai_policy",
+    "mindroom.providers.key_checks",
+    "mindroom.providers.openai",
     "mindroom.usage.limit_store",
     "mindroom.usage.provider_accounts",
     "mindroom.usage.provider_analytics",

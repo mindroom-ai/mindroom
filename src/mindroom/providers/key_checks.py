@@ -5,6 +5,7 @@ Each is one cheap, non-billable authenticated read the provider rejects for a ke
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -16,11 +17,13 @@ from mindroom.model_defaults import (
     OPENAI_BASE_URL_DEFAULT,
     OPENROUTER_BASE_URL_DEFAULT,
 )
+from mindroom.providers.names import provider_route
 
 if TYPE_CHECKING:
+    from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
 
-__all__ = ["PROVIDER_KEY_CHECKS", "ProviderKeyCheck", "provider_endpoint_variables"]
+__all__ = ["PROVIDER_KEY_CHECKS", "ProviderKeyCheck", "model_uses_probe_endpoint", "provider_endpoint_variables"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -61,6 +64,36 @@ PROVIDER_KEY_CHECKS: dict[str, ProviderKeyCheck] = {
     "cerebras": _bearer(f"{CEREBRAS_HOST_DEFAULT}/v1/models"),
     "groq": _bearer(f"{GROQ_HOST_DEFAULT}/openai/v1/models"),
 }
+
+
+def model_uses_probe_endpoint(
+    model: ModelConfig,
+    default_base_url: str,
+    *,
+    runtime_base_url: str | None = None,
+) -> bool:
+    """Check that a configured route uses the endpoint the credential probe represents."""
+    settings = model.extra_kwargs or {}
+    client = settings.get("client_params")
+    if client is None:
+        client = {}
+    if not isinstance(client, Mapping):
+        return False
+    # Anthropic passes client_params through to its SDK, including an explicit null base_url.
+    if provider_route(model.provider) == "anthropic" and "base_url" in client:
+        authored = client["base_url"]
+    else:
+        authored = client.get("base_url") or settings.get("base_url")
+    endpoint = (runtime_base_url or default_base_url) if authored is None else authored
+    return all(
+        isinstance(url, str) and url.strip().rstrip("/") == default_base_url
+        for url in (
+            endpoint,
+            model.host or default_base_url,
+            settings.get("host") or default_base_url,
+            client.get("host") or default_base_url,
+        )
+    )
 
 
 def provider_endpoint_variables(env_key: str, runtime_paths: RuntimePaths) -> list[str]:

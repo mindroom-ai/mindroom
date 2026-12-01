@@ -200,7 +200,7 @@ export function MemoryConfig() {
     updateMemoryConfig({
       ...memory,
       embedder: {
-        ...memory.embedder,
+        // Policy tags were assigned to the old destination, not the new provider.
         provider,
         // An empty host lets the runtime pick the server, such as OLLAMA_HOST for Ollama.
         config: { model: DEFAULT_MODELS[provider] || "", host: "" },

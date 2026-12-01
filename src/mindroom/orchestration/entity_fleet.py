@@ -236,7 +236,7 @@ class EntityFleet:
         slots = self._existing(entity_names)
         if not slots:
             return
-        await self._prepare_change(slots)
+        await self._prepare_change(slots, intent)
         bots = [slot.bot for slot in slots.values()]
         cancellations: list[asyncio.CancelledError] = []
         quiesce_results = await _phase(cancellations, *(bot.quiesce_matrix_ingestion() for bot in bots))
@@ -288,7 +288,7 @@ class EntityFleet:
         slots = self._existing(entity_names)
         if not slots:
             return set()
-        await self._prepare_change(slots)
+        await self._prepare_change(slots, intent)
         failures: list[BaseException] = []
         cancellations: list[asyncio.CancelledError] = []
         prepare_results = await _phase(
@@ -421,7 +421,15 @@ class EntityFleet:
     def _existing(self, entity_names: Iterable[str]) -> dict[str, _EntitySlot]:
         return {name: self._slots[name] for name in sorted(set(entity_names)) if name in self._slots}
 
-    async def _prepare_change(self, slots: dict[str, _EntitySlot]) -> None:
+    def disallow_call_mem0_extraction(self, entity_names: Iterable[str]) -> None:
+        """Fence retiring call managers before any observer teardown can revoke a grant."""
+        for name in entity_names:
+            if (slot := self._slots.get(name)) is not None:
+                slot.bot.disallow_call_mem0_extraction()
+
+    async def _prepare_change(self, slots: dict[str, _EntitySlot], intent: RuntimeShutdownIntent) -> None:
+        if not intent.allow_mem0_extraction:
+            self.disallow_call_mem0_extraction(slots)
         for slot in slots.values():
             await cancel_task(slot.retry_task)
             slot.retry_task = None

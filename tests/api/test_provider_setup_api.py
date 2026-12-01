@@ -262,7 +262,7 @@ def test_connect_refuses_without_an_allowed_default_endpoint(
     assert _credentials(client).load_credentials(provider) is None
 
 
-@pytest.mark.parametrize("own_key", ["inline", "client_params", "dashboard"])
+@pytest.mark.parametrize("own_key", ["inline", "client_params", "dashboard", "authorization", "x-api-key"])
 def test_connect_does_not_use_a_public_model_with_its_own_key_to_probe_a_shared_proxy_key(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -279,6 +279,10 @@ def test_connect_does_not_use_a_public_model_with_its_own_key_to_probe_a_shared_
         public.api_key = "public-key"
     elif own_key == "client_params":
         public.extra_kwargs = {"client_params": {"api_key": "public-key"}}
+    elif own_key == "authorization":
+        public.extra_kwargs = {"default_headers": {"Authorization": "Bearer public-key"}}
+    elif own_key == "x-api-key":
+        public.extra_kwargs = {"client_params": {"default_headers": {"X-API-Key": "public-key"}}}
     else:
         _credentials(client).save_credentials("model:public", {"api_key": "public-key", "_source": "ui"})
     config.models["public"] = public
@@ -296,6 +300,42 @@ def test_connect_does_not_use_a_public_model_with_its_own_key_to_probe_a_shared_
     assert response.status_code == 403
     assert checks == []
     assert _credentials(client).load_credentials("openai") is None
+
+
+@pytest.mark.parametrize("endpoint_source", ["base_url", "client_params", "runtime_env"])
+def test_connect_allows_explicit_official_endpoint_under_policy(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint_source: str,
+) -> None:
+    """An explicitly selected official endpoint is still the shared key's permitted destination."""
+    config = _hosted_config()
+    model = config.models["default"]
+    model.provider = "openai"
+    model.tags = ["trusted"]
+    config.ai_policy = AIPolicyConfig(default=["trusted"])
+    endpoint = "https://api.openai.com/v1"
+    if endpoint_source == "base_url":
+        model.extra_kwargs = {"base_url": endpoint}
+    elif endpoint_source == "client_params":
+        model.extra_kwargs = {"client_params": {"base_url": f"{endpoint}/"}, "base_url": "https://unused.example/v1"}
+    else:
+        snapshot = api_snapshot(app)
+        paths = snapshot.runtime_paths
+        snapshot.runtime_paths = replace(paths, env_file_values={**paths.env_file_values, "OPENAI_BASE_URL": endpoint})
+    publish_api_config(app, config)
+    checks: list[str] = []
+
+    def verify(request: httpx.Request) -> httpx.Response:
+        checks.append(str(request.url))
+        return httpx.Response(200)
+
+    _mock_provider(monkeypatch, verify)
+    response = client.post("/api/provider-setup/connect", json={"provider": "openai", "api_key": "public-key"})
+
+    assert response.status_code == 200
+    assert checks == [f"{endpoint}/models"]
+    assert _credentials(client).load_credentials("openai") == {"api_key": "public-key", "_source": "ui"}
 
 
 def test_connect_anthropic_uses_models_endpoint_and_reports_remaining_openrouter_models(

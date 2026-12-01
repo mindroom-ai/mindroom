@@ -155,6 +155,26 @@ def _network_or_code(tool: ToolMetadata) -> bool:
     return tool.executes_code or (not tool.requires_room_context and (data or connects))
 
 
+def _room_model_sites(
+    config: Config,
+    agent: AgentConfig,
+    site: _Site,
+    *,
+    context: str,
+) -> Iterator[_Site | _Warning]:
+    unresolved_room_id = False
+    for room, ref in config.room_models.items():
+        if any(authored_rooms_match(room, own) for own in agent.rooms):
+            yield site._replace(name=f"{site.name}.room_models.{room}", target=ref)
+        elif any(room.startswith("!") != own.startswith("!") for own in agent.rooms):
+            unresolved_room_id = True
+    if unresolved_room_id:
+        yield _Warning(
+            f"{site.name}: offline audit cannot match opaque room IDs to aliases or managed room names between "
+            f"room_models and this agent's rooms for inherited {context} destinations.",
+        )
+
+
 def _skill_review_sites(config: Config, agent: AgentConfig, site: str, cheap: str | None) -> Iterator[_Site | _Warning]:
     learning = agent.skill_learning
     if not learning.enabled:
@@ -165,33 +185,25 @@ def _skill_review_sites(config: Config, agent: AgentConfig, site: str, cheap: st
         return
     yield _Site(f"{review}.cheap_model", "memory", cheap)
     yield _Site(f"{review}.budgets.fallback_model", "memory", config.budgets.fallback_model if config.budgets else None)
-    unresolved_room_id = False
-    for room, ref in config.room_models.items():
-        if any(authored_rooms_match(room, own) for own in agent.rooms):
-            yield _Site(f"{review}.room_models.{room}", "memory", ref)
-        elif any(room.startswith("!") != own.startswith("!") for own in agent.rooms):
-            unresolved_room_id = True
-    if unresolved_room_id:
-        yield _Warning(
-            f"{review}: offline audit cannot match opaque room IDs to aliases or managed room names between "
-            "room_models and this agent's rooms for inherited skill-review destinations.",
-        )
+    yield from _room_model_sites(config, agent, _Site(review, "memory", None), context="skill-review")
 
 
 def _participation_sites(
     config: Config,
     site: str,
     settings: ParticipationConfig | None,
-    reply_model: str,
-) -> Iterator[_Site]:
+    agent: AgentConfig,
+) -> Iterator[_Site | _Warning]:
     if settings is None:
         return
     name = f"{site}.participation"
     if (judge := judgments.participation_judgment(config, settings)) is None:
-        yield _Site(name, "judgment", reply_model)
+        reply = _Site(name, "judgment", agent.model)
     else:
         yield _judgment(name, judge)
-        yield _Site(f"{name}.reply_model", "judgment", reply_model, fallback_of=name)
+        reply = _Site(f"{name}.reply_model", "judgment", agent.model, fallback_of=name)
+    yield reply
+    yield from _room_model_sites(config, agent, reply, context="participation")
 
 
 def _agent_sites(config: Config) -> Iterator[_Site | _Warning | tuple[str, str]]:
@@ -213,7 +225,7 @@ def _agent_sites(config: Config) -> Iterator[_Site | _Warning | tuple[str, str]]
             yield _Site(f"{site}.memory.auto_flush", "memory", agent.model)
         yield _Site(f"{site}.cheap_model", "chat", cheap)
         participation, mid_turn = judgments.participation(config, name), judgments.mid_turn(config, name)
-        yield from _participation_sites(config, site, participation, agent.model)
+        yield from _participation_sites(config, site, participation, agent)
         for feature, judge in (
             ("mid_turn", judgments.mid_turn_judgment(config, mid_turn) if mid_turn else None),
             ("cold_cache", judgments.cold_cache_judgment(config, *cold_cache) if cold_cache else None),

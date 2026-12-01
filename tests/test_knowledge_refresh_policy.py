@@ -408,6 +408,28 @@ async def test_reindex_existing_base_rejects_snapshot_disagreement(
 
 
 @pytest.mark.asyncio
+async def test_policy_off_reindex_preserves_the_newer_request_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An API commit can switch a base to files before the orchestrator publishes that config."""
+    live = _config(tmp_path)
+    assert live.knowledge_bases["docs"].mode == "semantic"
+    saved = live.model_copy(deep=True)
+    saved.knowledge_bases["docs"].mode = "files"
+    ready = KnowledgeRefreshResult(1, True, KnowledgeAvailability.READY)
+    refresh = AsyncMock(return_value=ready)
+    monkeypatch.setattr(refresh_runner_module, "refresh_knowledge_binding_in_subprocess", refresh)
+    scheduler = KnowledgeRefreshScheduler(config_provider=lambda: live)
+
+    result = await scheduler.refresh_now("docs", config=saved, runtime_paths=test_runtime_paths(tmp_path))
+
+    assert result == ready
+    refresh.assert_awaited_once()
+    assert refresh.await_args.kwargs["config"] is saved
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("patch_vector_store")
 async def test_agreeing_snapshots_can_refresh_without_invoking_the_context_model(
     tmp_path: Path,

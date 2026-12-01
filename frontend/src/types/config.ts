@@ -47,6 +47,7 @@ export interface MemoryConfig {
   backend?: MemoryBackend;
   embedder: {
     provider: string;
+    tags?: string[];
     config: {
       model: string;
       credentials_service?: string;

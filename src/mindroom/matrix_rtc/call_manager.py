@@ -833,10 +833,15 @@ class CallManager:
                 requester_ids=sorted(requester_ids),
             )
 
+    def disallow_mem0_extraction(self) -> None:
+        """Keep call teardown local once the incoming config has forbidden extraction."""
+        self._allow_mem0_extraction = False
+
     async def shutdown(self, *, allow_mem0_extraction: bool = True) -> None:
         """Leave every active call."""
         self._shutting_down = True
-        self._allow_mem0_extraction &= allow_mem0_extraction
+        if not allow_mem0_extraction:
+            self.disallow_mem0_extraction()
         room_calls = list(self._rooms.values())
         self._rooms.clear()
         starting_calls = [room_call.starting_call for room_call in room_calls if room_call.starting_call is not None]

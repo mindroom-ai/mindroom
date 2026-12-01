@@ -606,6 +606,40 @@ async def test_ai_policy_reload_blocks_provider_limit_probes_but_keeps_attribute
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("settings", "allowed"),
+    [
+        ({"base_url": "http://127.0.0.1:4000"}, False),
+        ({"client_params": {"base_url": "http://127.0.0.1:4000"}}, False),
+        ({"base_url": "https://chatgpt.com/backend-api/codex/"}, True),
+    ],
+)
+async def test_policy_checks_the_codex_endpoint_before_probing_limits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settings: dict[str, Any],
+    allowed: bool,
+) -> None:
+    """Permission for a loopback Codex model is not permission to contact ChatGPT for the same account."""
+    config = Config(
+        ai_policy=AIPolicyConfig(default=["local"]),
+        models={"default": ModelConfig(provider="codex", id="test", tags=["local"], extra_kwargs=settings)},
+    )
+    probe = AsyncMock(return_value=provider_probes.ProbeResult(succeeded=True))
+    monkeypatch.setattr(provider_limits, "probe_codex", probe)
+
+    snapshot = await get_provider_usage_snapshot(
+        config=config,
+        runtime_paths=test_runtime_paths(tmp_path),
+        now=FIXED_NOW,
+    )
+
+    assert probe.await_count == int(allowed)
+    [account] = snapshot.accounts
+    assert account.unavailable_reason == (None if allowed else "unsupported")
+
+
+@pytest.mark.asyncio
 async def test_claude_code_fake_cli_isolation_rejection_and_timeout(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

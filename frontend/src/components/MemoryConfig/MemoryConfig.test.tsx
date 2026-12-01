@@ -290,6 +290,28 @@ describe("MemoryConfig", () => {
     });
   });
 
+  it("does not transfer local AI policy tags to a different embedder provider", async () => {
+    mockStore({
+      memory: {
+        embedder: {
+          provider: "ollama",
+          tags: ["local"],
+          config: { model: "nomic-embed-text" },
+        },
+      },
+    });
+    render(<MemoryConfig />);
+
+    fireEvent.click(document.getElementById("provider")!);
+    fireEvent.click(await screen.findByText("OpenAI"));
+
+    expect(mockUpdateMemoryConfig).toHaveBeenCalledOnce();
+    expect(mockUpdateMemoryConfig.mock.calls[0][0].embedder).toEqual({
+      provider: "openai",
+      config: { model: "text-embedding-3-small", host: "" },
+    });
+  });
+
   it("changes provider to sentence-transformers and clears host", async () => {
     const configWithHost: Partial<Config> = {
       memory: {

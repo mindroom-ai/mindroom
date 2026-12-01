@@ -4082,7 +4082,8 @@ async def test_call_transcript_memory_is_charged_to_the_callers_call(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("allow_mem0", [True, False], ids=["ordinary-shutdown", "kill-switch-reload"])
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("allow_mem0", [True, False], ids=["ordinary-shutdown", "grant-revoked-during-reload"])
 async def test_mem0_call_ended_by_shutdown_flushes_transcript_and_honors_policy(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -4097,7 +4098,17 @@ async def test_mem0_call_ended_by_shutdown_flushes_transcript_and_honors_policy(
     client = _client()
     client.room_get_state.return_value = _state_response(_remote_member_event(), _agent_call_state_event())
     bridge = FakeBridge()
-    manager = _manager(client, bridge, tmp_path, config=config, tool_support=_origin_tool_support())
+    memberships = await _grant_room_memberships(config, client, tmp_path) if not allow_mem0 else None
+    gate = ResponseAdmissionGate()
+    manager = _manager(
+        client,
+        bridge,
+        tmp_path,
+        config=config,
+        tool_support=_origin_tool_support(),
+        agent_reply_memberships=memberships,
+        response_admission_gate=gate,
+    )
     await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
     transcript = _record_two_minute_exchange(bridge)
 
@@ -4114,9 +4125,23 @@ async def test_mem0_call_ended_by_shutdown_flushes_transcript_and_honors_policy(
         bot = AgentBot(agent_user, rooms=[ROOM_ID], orchestrator=runtime)
         bot._call_manager = manager
         runtime.fleet.add(bot.agent_name, bot)
+        quiesce_matrix_ingestion = bot.quiesce_matrix_ingestion
+
+        async def quiesce_and_revoke_grant() -> None:
+            await quiesce_matrix_ingestion()
+            assert memberships is not None
+            _leave_grant_room(memberships, config)
+            await bot.revoke_reply_authorized_calls()
+            assert bridge.closed  # Teardown happened before AgentBot.stop().
+
+        monkeypatch.setattr(bot, "quiesce_matrix_ingestion", quiesce_and_revoke_grant)
         incoming = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
         plan = ConfigUpdatePlan(new_config=incoming, restart=frozenset({bot.agent_name}))
-        await runtime._stop_replaced_entities(config, plan)
+        assert gate.close_if_idle()
+        try:
+            await runtime._stop_replaced_entities(config, plan)
+        finally:
+            gate.reopen()
         assert runtime.config is config  # Its new policy has not been published yet.
     await _drain_background_tasks(manager)
 

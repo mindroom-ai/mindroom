@@ -16,6 +16,8 @@ from weakref import WeakKeyDictionary
 
 from mindroom.ai_policy import is_model_allowed
 from mindroom.logging_config import get_logger
+from mindroom.providers.key_checks import model_uses_probe_endpoint
+from mindroom.providers.openai.codex_auth import CODEX_BASE_URL
 from mindroom.usage.limit_store import PassiveWindow, format_utc_iso, get_passive_windows
 from mindroom.usage.provider_accounts import AccountSpec, discover_accounts
 from mindroom.usage.provider_analytics import (
@@ -260,8 +262,14 @@ def _usage_sources_signature(config: Config) -> str:
 
 async def _probe_account(account: AccountSpec, now: datetime, config: Config) -> ProbeResult:
     # Discovery binds each probe to its configured models; only official OpenRouter endpoints receive that probe kind.
-    if account.probe_kind in {"codex", "claude_code", "openrouter"} and not any(
-        is_model_allowed(config.ai_policy, config.models, name, purpose="chat") for name in account.model_keys
+    if (
+        config.ai_policy is not None
+        and account.probe_kind in {"codex", "claude_code", "openrouter"}
+        and not any(
+            is_model_allowed(config.ai_policy, config.models, name, purpose="chat")
+            and (account.probe_kind != "codex" or model_uses_probe_endpoint(config.models[name], CODEX_BASE_URL))
+            for name in account.model_keys
+        )
     ):
         return ProbeResult(unavailable_reason="unsupported")
     if account.probe_kind == "codex":

@@ -613,6 +613,29 @@ def test_audit_classifies_the_reply_model_as_a_participation_judgment_destinatio
     assert reply["fallback_of"] == ("agents.mind.participation" if has_judge else None)
 
 
+@pytest.mark.parametrize("has_judge", [False, True])
+def test_audit_checks_room_model_overrides_for_adaptive_participation(tmp_path: Path, has_judge: bool) -> None:
+    """The model used in the agent's room can be blocked for judgment even though chat and its default model are allowed."""
+    source = _audit_source() | {"room_models": {"work": "cloud"}}
+    source["agents"]["mind"].update(rooms=["#work:example.org"], participation={})
+    source["models"]["default"]["tags"].append("judge")
+    source["models"]["cloud"]["tags"] = ["local"]
+    source["ai_policy"]["purposes"] = {"judgment": ["judge"]}
+    if has_judge:
+        source["judgments"] = {"default": {"provider": "typesafe", "tags": ["judge"]}}
+
+    report = _strict_report(_write_config(tmp_path, source), exit_code=int(not has_judge))
+
+    [room] = [
+        row
+        for row in report["entries"]
+        if row["site"].endswith(".room_models.work") and row["destination"] == "models.cloud"
+    ]
+    assert (room["purpose"], room["destination"]) == ("judgment", "models.cloud")
+    assert room["verdict"] == ("EXCLUDED" if has_judge else "BLOCK")
+    assert report["blocked_primary_count"] == int(not has_judge)
+
+
 @pytest.mark.parametrize(
     ("rooms", "override", "learning", "warns"),
     [

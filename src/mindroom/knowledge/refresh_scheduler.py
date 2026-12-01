@@ -272,26 +272,25 @@ class KnowledgeRefreshScheduler:
 
     def _current_config(self, target: KnowledgeRefreshTarget, request: _ScheduledRefresh) -> Config:
         saved = request.config
-        live = self.config_provider() if self.config_provider is not None else saved
-        if live is saved:
-            return live
+        live = self.config_provider() if self.config_provider is not None else None
+        if live is None or live is saved or (live.ai_policy is None and saved.ai_policy is None):
+            return saved
         base_id = target.base_id
         saved_base = saved.knowledge_bases.get(base_id)
         # Check any existing live base before reattaching the request's overlay.
         live_base = live.knowledge_bases.get(base_id)
-        if saved.ai_policy is not None or live.ai_policy is not None:
-            saved_model = saved_base.chunk_context_model if saved_base else None
-            live_model = live_base.chunk_context_model if live_base else None
-            model = saved_model or live_model
-            refs = (model, *fallback_references(live.models, model)) if model and model in live.models else (model,)
-            if (
-                saved.ai_policy != live.ai_policy
-                or saved.memory.embedder != live.memory.embedder
-                or (saved_base and live_base and (saved_base.mode, saved_model) != (live_base.mode, live_model))
-                or any(saved.models.get(ref) != live.models.get(ref) for ref in refs if ref is not None)
-            ):
-                hint = "AI destinations or policy changed; retry after reload."
-                raise AIPolicyError(purpose="embedding", destination=base_id, tags=(), accepted=frozenset(), hint=hint)
+        saved_model = saved_base.chunk_context_model if saved_base else None
+        live_model = live_base.chunk_context_model if live_base else None
+        model = saved_model or live_model
+        refs = (model, *fallback_references(live.models, model)) if model and model in live.models else (model,)
+        if (
+            saved.ai_policy != live.ai_policy
+            or saved.memory.embedder != live.memory.embedder
+            or (saved_base and live_base and (saved_base.mode, saved_model) != (live_base.mode, live_model))
+            or any(saved.models.get(ref) != live.models.get(ref) for ref in refs if ref is not None)
+        ):
+            hint = "AI destinations or policy changed; retry after reload."
+            raise AIPolicyError(purpose="embedding", destination=base_id, tags=(), accepted=frozenset(), hint=hint)
         if (overlay := saved.runtime_knowledge_base_overlay(base_id)) is not None:
             live = live.with_runtime_knowledge_base_overlay(base_id, overlay)
         elif live_base is None and saved_base is not None:

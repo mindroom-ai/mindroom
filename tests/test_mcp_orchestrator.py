@@ -23,7 +23,7 @@ from mindroom.mcp.manager import MCPServerManager
 from mindroom.orchestration.config_updates import ConfigUpdatePlan, build_config_update_plan, configured_entity_names
 from mindroom.orchestration.entity_fleet import EntityStartResults
 from mindroom.orchestrator import _MultiAgentOrchestrator
-from mindroom.runtime_shutdown import SYNC_RESTART_SHUTDOWN, RuntimeShutdownIntent
+from mindroom.runtime_shutdown import ENTITY_REMOVED_SHUTDOWN, SYNC_RESTART_SHUTDOWN, RuntimeShutdownIntent
 from mindroom.slack.integration import bound_slack_runtime
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, install_bots, published_config_load, swap_fleet_bot
 from tests.identity_helpers import persist_entity_accounts
@@ -915,7 +915,8 @@ async def test_update_config_removes_and_stops_entities_before_publishing_and_sy
     def record(event: str) -> None:
         events.append(f"{event}@{'new' if orchestrator.config is updated_config else 'old'}")
 
-    async def remove(entity_names: set[str]) -> set[str]:
+    async def remove(entity_names: set[str], *, intent: RuntimeShutdownIntent = ENTITY_REMOVED_SHUTDOWN) -> set[str]:
+        assert intent == ENTITY_REMOVED_SHUTDOWN
         record(f"remove:{','.join(sorted(entity_names))}")
         # Its approval settlement failed once, so the reload settles it again once the removal is published.
         return set(entity_names)

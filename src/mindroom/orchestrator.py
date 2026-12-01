@@ -1444,6 +1444,9 @@ class _MultiAgentOrchestrator:
             is_mem0_extraction_allowed(snapshot, plan.new_config.ai_policy)
             for snapshot in (current_config, plan.new_config)
         )
+        if not allow_mem0:
+            # Removing one entity's observer can revoke a grant on a different entity that's about to restart.
+            self.fleet.disallow_call_mem0_extraction(plan.remove | plan.restart | plan.stop)
         # Remove first, while these bots can still edit their approval cards and before the owner can kick them.
         unsettled = await self.fleet.remove(
             plan.remove,
