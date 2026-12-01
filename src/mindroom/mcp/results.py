@@ -46,17 +46,24 @@ def _summarize_resource_link(block: ResourceLink) -> str:
     return " | ".join(details)
 
 
-def _compact_structured_content(result: CallToolResult) -> str | None:
-    if result.structured_content is None:
-        return None
-    return json.dumps(result.structured_content, sort_keys=True, ensure_ascii=True)
+def _compact_json(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
-def _text_lines_from_blocks(content_blocks: Iterable[object]) -> list[str]:
+def _mirrors_structured_content(text: str, structured: str) -> bool:
+    try:
+        # Compare canonical JSON so values such as true and 1 are not treated as equal.
+        return text == structured or _compact_json(json.loads(text)) == structured
+    except (ValueError, RecursionError):
+        return False
+
+
+def _text_lines_from_blocks(content_blocks: Iterable[object], structured: str | None) -> list[str]:
     lines: list[str] = []
     for block in content_blocks:
         if isinstance(block, TextContent):
-            lines.append(block.text)
+            if structured is None or not _mirrors_structured_content(block.text, structured):
+                lines.append(block.text)
         elif isinstance(block, EmbeddedResource):
             lines.append(_summarize_embedded_resource(block))
         elif isinstance(block, ResourceLink):
@@ -73,14 +80,14 @@ def _mcp_block_data_as_bytes(data: str) -> bytes:
 
 def tool_value_from_call_result(server_id: str, result: CallToolResult) -> ToolValue:
     """Convert one MCP call result into a tool value."""
-    lines = _text_lines_from_blocks(result.content)
-    structured = _compact_structured_content(result)
+    structured = _compact_json(result.structured_content) if result.structured_content is not None else None
+    lines = _text_lines_from_blocks(result.content, structured)
     if result.is_error:
         if structured is not None:
             lines.append(f"structuredContent={structured}")
         message = "\n".join(line for line in lines if line) or "MCP tool call failed"
         raise MCPToolCallError(server_id, message)
-    if structured is not None and structured not in lines:
+    if structured is not None:
         lines.append(structured)
     content = "\n\n".join(line for line in lines if line).strip() or "MCP tool completed successfully."
     return ToolValue(

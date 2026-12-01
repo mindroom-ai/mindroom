@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import base64
 import json
+from typing import TYPE_CHECKING
 
 import pytest
 from mcp.types import (
     AudioContent,
     BlobResourceContents,
     CallToolResult,
+    ContentBlock,
     EmbeddedResource,
     ImageContent,
     ResourceLink,
@@ -20,7 +22,11 @@ from mcp.types import (
 from mindroom.mcp.errors import MCPToolCallError
 from mindroom.mcp.results import tool_value_from_call_result
 from mindroom.tool_system.invocation import client_tool_result
+from mindroom.tool_system.output_files import ToolOutputFilePolicy, finalize_tool_output_file, prepare_tool_output_file
 from mindroom.tool_system.progress import structured_tool_result
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_tool_value_from_call_result_converts_text_images_and_resources() -> None:
@@ -53,7 +59,7 @@ def test_tool_value_from_call_result_converts_text_images_and_resources() -> Non
     )
     assert result.content == (
         "hello\n\nEmbedded resource file:///tmp/demo.txt: embedded text\n\n"
-        'Resource link: file:///tmp/other.txt | title=Other | description=linked resource\n\n{"ok": true}'
+        'Resource link: file:///tmp/other.txt | title=Other | description=linked resource\n\n{"ok":true}'
     )
     assert result.images
     assert result.images[0].content == image_bytes
@@ -65,8 +71,8 @@ def test_tool_value_from_call_result_converts_text_images_and_resources() -> Non
 @pytest.mark.parametrize("payload", [{}, {"items": [{"name": "café", "value": None}]}])
 def test_mcp_explicit_payload_requires_opt_in_at_projection(payload: dict[str, object]) -> None:
     """Keep MCP presentation text unless the client explicitly asks for JSON, regardless of execution scope."""
-    presentation = json.dumps(payload, sort_keys=True, ensure_ascii=True)
-    blocks = [TextContent(type="text", text=presentation)]
+    presentation = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    blocks: list[ContentBlock] = [TextContent(type="text", text=presentation)]
     result = tool_value_from_call_result("demo", CallToolResult(content=blocks, structured_content=payload))
     text_only = tool_value_from_call_result("demo", CallToolResult(content=blocks))
     assert result.structured_content == payload
@@ -76,6 +82,28 @@ def test_mcp_explicit_payload_requires_opt_in_at_projection(payload: dict[str, o
     assert client_tool_result(result, structured=True) == payload
     assert client_tool_result(text_only, structured=True) == presentation
     assert client_tool_result(presentation, structured=True) == presentation
+
+
+def test_mirrored_structured_content_writes_one_json_document(tmp_path: Path) -> None:
+    """SDK-style pretty JSON mirrors stay out of the presentation and its redirected file."""
+    payload = {"ok": True, "items": [{"name": "café", "count": 1}]}
+    mirror = TextContent(type="text", text=json.dumps(payload, indent=2, ensure_ascii=False))
+    result = tool_value_from_call_result("demo", CallToolResult(content=[mirror, mirror], structured_content=payload))
+
+    assert result.content == r'{"items":[{"count":1,"name":"caf\u00e9"}],"ok":true}'
+    assert result.structured_content == payload
+    request = prepare_tool_output_file(ToolOutputFilePolicy(tmp_path), tool_name="demo", output_path="result.json")
+    assert not isinstance(request, dict)
+    finalize_tool_output_file(request, result)
+    assert json.loads((tmp_path / "result.json").read_text()) == payload
+
+
+@pytest.mark.parametrize("text", ["The operation completed.", '{"ok": 1}'])
+def test_distinct_text_is_preserved_with_structured_content(text: str) -> None:
+    """Keep prose and differing JSON values even when another text block mirrors the structured payload."""
+    blocks: list[ContentBlock] = [TextContent(type="text", text=text), TextContent(type="text", text='{"ok": true}')]
+    result = tool_value_from_call_result("demo", CallToolResult(content=blocks, structured_content={"ok": True}))
+    assert result.content == f'{text}\n\n{{"ok":true}}'
 
 
 def test_tool_value_from_call_result_raises_on_error() -> None:
@@ -93,7 +121,7 @@ def test_tool_value_from_call_result_raises_on_error() -> None:
             ),
         )
     assert error.value.server_id == "demo"
-    assert str(error.value) == 'tool exploded\nstructuredContent={"code": "boom"}'
+    assert str(error.value) == 'tool exploded\nstructuredContent={"code":"boom"}'
 
 
 def test_tool_value_from_call_result_summarizes_binary_embedded_resources() -> None:

@@ -998,7 +998,7 @@ async def test_tool_search_lists_only_the_deferred_mcp_functions_the_run_offers(
     built: dict[str, Toolkit] = {}
     build_agent_toolkit = toolkit_builder.build_agent_toolkit
 
-    def fake_build_agent_toolkit(tool_name: str, **kwargs: object) -> Toolkit | None:
+    def fake_build_agent_toolkit(tool_name: str, **kwargs: Any) -> Toolkit | None:  # noqa: ANN401
         if tool_name == "mcp_demo":
             built[tool_name] = MindRoomMCPToolkit(
                 server_id="demo",
@@ -1164,6 +1164,22 @@ async def test_portable_tool_search_returns_rendered_toolkit_instructions(
         instruction_marker not in (function.description or "")
         for function in _toolkit(agent, "update_awareness").functions
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offer_code_mode", [True, False])
+async def test_tool_search_suggests_code_mode_only_when_offered(tmp_path: Path, offer_code_mode: bool) -> None:
+    """An authored Code Mode toolkit is not enough if the run filters out its function."""
+    raw = _base_config_data()
+    raw["agents"]["code"]["tools"] = ["code_mode", {"calculator": {"defer": True}}]  # type: ignore[index]
+    agent = _code_agent(
+        _validated_config(tmp_path, raw),
+        tmp_path,
+        tool_function_filter=lambda function: offer_code_mode or function.name != "code_mode",
+    )
+
+    assert ("code_mode" in _function_names(agent)) is offer_code_mode
+    assert ("prefer one code_mode snippet" in str((await _search(agent, "calculator"))["usage"])) is offer_code_mode
 
 
 @pytest.mark.parametrize(

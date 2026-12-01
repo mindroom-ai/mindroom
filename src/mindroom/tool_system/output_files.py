@@ -49,8 +49,7 @@ _AUTO_SAVE_NAME = re.compile(
     r"(?:[A-Za-z0-9_-]{1,80}-auto-[0-9a-f]{32}\.(?:txt|json|bin)|shell-spill-[0-9a-f]{32}\.txt)",
 )
 _AUTO_SAVE_READ_HINT = (
-    "Do not read this whole file into the conversation. Read a line range with read_file offset/limit, "
-    "or use grep or sed to inspect just what you need."
+    "Use the preview first. If you can access the file, inspect only the relevant line range or fields."
 )
 _TEXT_FALLBACK_HEADER = (
     "MindRoom tool output serialized with text fallback because the result was not JSON-normalizable.\n\n"

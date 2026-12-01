@@ -922,7 +922,7 @@ async def test_wrapped_shell_spills_both_streams_once(
     assert stat.S_IMODE(saved.stat().st_mode) == 0o600
     shown_path = saved if stderr_cap else saved.relative_to(tmp_path)
     assert receipt["path"] == str(shown_path)
-    assert "read_file offset/limit" in str(receipt["hint"])
+    assert "Use the preview first" in str(receipt["hint"])
     assert len(preview.encode("utf-8")) <= min(8192, budget)
     assert (
         saved.read_text()

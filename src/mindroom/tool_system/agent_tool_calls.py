@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from difflib import get_close_matches
 from functools import wraps
 from typing import TYPE_CHECKING, Literal
 
@@ -394,6 +395,16 @@ class PreparedAgentToolCatalog:
         matches = [known for known in self._bindings if known.toolkit == toolkit]
         return matches[0] if len(matches) == 1 else None
 
+    def _unknown_toolkit_message(self, name: str) -> str:
+        # Suggest only namespaces exposed by this run's catalog, not from global config or the registry.
+        names = self._deferred.keys() | {key.toolkit for key in self._bindings}
+        msg = f"No toolkit {name!r}"
+        if (prefixed := f"mcp_{name}") in names:
+            return f"{msg}; did you mean {prefixed!r}?"
+        if matches := get_close_matches(name, sorted(names), n=1):
+            return f"{msg}; did you mean {matches[0]!r}?"
+        return msg
+
     def _lookup_binding(self, key: ToolKey | str) -> PreparedAgentToolBinding:
         if isinstance(key, str):
             matches = [binding for known, binding in self._bindings.items() if known.toolkit == key]
@@ -403,7 +414,7 @@ class PreparedAgentToolCatalog:
                 functions = sorted(binding.key.function for binding in matches)
                 msg = f"Toolkit {key!r} has multiple functions: {', '.join(functions)}; specify TOOLKIT.FUNCTION"
             else:
-                msg = f"No toolkit {key!r}"
+                msg = self._unknown_toolkit_message(key)
             raise UnknownToolError(msg)
         binding = self._bindings.get(key)
         if binding is None:
@@ -411,7 +422,7 @@ class PreparedAgentToolCatalog:
             if functions:
                 msg = f"Toolkit {key.toolkit!r} has no function {key.function!r}; its functions: {', '.join(functions)}"
             else:
-                msg = f"No toolkit {key.toolkit!r}"
+                msg = self._unknown_toolkit_message(key.toolkit)
             raise UnknownToolError(msg)
         return binding
 

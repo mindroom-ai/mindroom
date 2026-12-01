@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -336,6 +336,7 @@ async def test_oauth_mcp_toolkit_bridge_passes_requester_scope_to_manager(tmp_pa
             output_schema=None,
         ),
     )
+    catalog = replace(catalog, instructions="List projects first.\nAuthorization: Bearer secret\n" + "more " * 500)
     manager = _RequesterAwareManager(catalog)
     credentials_manager = CredentialsManager(tmp_path / "credentials")
     worker_target = _worker_target()
@@ -357,6 +358,11 @@ async def test_oauth_mcp_toolkit_bridge_passes_requester_scope_to_manager(tmp_pa
     )
 
     assert tools_payload["tools"][0]["name"] == "echo"
+    assert tools_payload["instructions"] == toolkit.instructions
+    assert toolkit.instructions is not None
+    assert toolkit.instructions.startswith("List projects first.")
+    assert len(toolkit.instructions) <= 500
+    assert "secret" not in toolkit.instructions
     assert result.content == "ok"
     assert manager.catalog_requests == [
         ("demo", credentials_manager, worker_target),

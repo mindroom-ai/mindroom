@@ -1316,6 +1316,14 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         assert assembly is not None
         return assembly.deferred_toolkits
 
+    def code_mode_offered() -> bool:
+        assert assembly is not None
+        return any(
+            function.name == function.registered_toolkit == "code_mode"
+            for entry in assembly.entries
+            for function in entry.adapted.functions
+        )
+
     local_tool_names: list[str] = []
     worker_routed_tool_names: list[str] = []
     persona_built: dict[str, frozenset[str]] = {}
@@ -1339,6 +1347,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
                 refresh_scheduler=refresh_scheduler,
                 persona=persona,
                 deferred_toolkits=None if sandboxed else searched_toolkits,
+                code_mode_offered=code_mode_offered,
                 calls_as_jobs=toolkit_calls_as_jobs,
                 worker_sandbox=worker_sandbox,
                 delegation_executor=delegation_executor,

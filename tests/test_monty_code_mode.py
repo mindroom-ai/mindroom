@@ -36,6 +36,7 @@ from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, h
 from mindroom.llm.events import ToolProgress
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.mcp.errors import MCPToolCallError
 from mindroom.message_target import MessageTarget
 from mindroom.session_storage.types import ConversationSession
 from mindroom.teams.members import _as_member
@@ -716,6 +717,60 @@ print(refusal(lambda: tool('data.fail'), 'invalid arguments did not raise'))
     assert "hunter" not in result
     assert "Invalid tool arguments" in result
     assert len(result) < 700
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (
+            MCPToolCallError("demo", "RateLimited: 429\nAuthorization: Bearer secret\n" + "retry " * 500),
+            "RateLimited: 429",
+        ),
+        (KeyError("secret"), "Tool data.fail failed or rejected its arguments"),
+        (PermissionError("secret"), "Tool data.fail failed or rejected its arguments"),
+        (ToolOutcome(content="secret", is_error=True, refused_by="approval"), "Tool data.fail failed"),
+    ],
+    ids=["mcp-error", "host-error", "permission-error", "policy-refusal"],
+)
+async def test_guest_failure_details_are_limited_to_remote_mcp_errors(
+    authority: DetachedRequesterContext,
+    error: Exception | ToolOutcome,
+    expected: str,
+) -> None:
+    """The guest can act on a remote failure without seeing credentials or arbitrary host exception text."""
+
+    def fail() -> ToolOutcome:
+        if isinstance(error, Exception):
+            raise error
+        return error
+
+    result = await _script_result(
+        f"{_REFUSAL}\nerror = refusal(lambda: tool('data.fail'), 'tool did not raise')\nassert len(error) <= 500\nerror",
+        authority,
+        adapt_toolkit(Toolkit(name="data", tools=[fail]), key="data"),
+    )
+    assert f"Result: {expected}" in result
+    assert "secret" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "hint"),
+    [
+        ("call_tool", "Inside Code Mode use tool('toolkit.function', **kwargs), not call_tool."),
+        ("__import__", "Use normal 'import <module>' syntax (e.g. 'import json'), not '__import__'."),
+        ("typo", "Available helpers: tool, batch, list_tools, search_tools, describe_tool."),
+    ],
+)
+async def test_unknown_guest_function_names_recover_with_hints(
+    authority: DetachedRequesterContext,
+    name: str,
+    hint: str,
+) -> None:
+    """The guest sees the unavailable helper name and how to correct the call."""
+    result = await _script_result(f"{name}()", authority, error=True)
+    assert f"NameError: Unknown Code Mode function {name!r}. {hint}" in result
 
 
 @pytest.mark.asyncio

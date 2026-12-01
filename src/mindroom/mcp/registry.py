@@ -87,6 +87,7 @@ def _tool_metadata(server_id: str, server_config: MCPServerConfig) -> ToolMetada
             or (auth.display_name if auth is not None else None)
             or f"MCP {server_id.replace('_', ' ').title()}"
         ),
+        # Live MCP instructions belong to the built toolkit, not registry listings.
         description=server_config.summary or "Tools provided by this MCP server",
         icon=server_config.icon,
         category=ToolCategory.DEVELOPMENT,

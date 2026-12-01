@@ -12,7 +12,8 @@ if TYPE_CHECKING:
 PYTHON_CLI_NOTE = (
     "For 3+ calls or to filter large output, use `mindroom-agent python`: "
     "`tool()`, `foreach()`, `parallel()`, `search_tools()`, and `describe_tool()` are pre-imported. "
-    "Run `mindroom-agent python --help` for examples."
+    'Example: `mindroom-agent python -c \'print(tool("toolkit.function", arg="value"))\'`. '
+    "Copy the exact toolkit and function names from discovery."
 )
 
 

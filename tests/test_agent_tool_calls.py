@@ -432,6 +432,23 @@ async def _never_materialized() -> AdaptedToolkit:
 
 
 @pytest.mark.asyncio
+async def test_unknown_toolkit_hints_use_only_the_turn_catalog(tmp_path: Path) -> None:
+    """Unknown bare and qualified names can suggest a visible deferred toolkit without loading it."""
+
+    def hidden() -> None:
+        pytest.fail("a filtered function must not run")
+
+    catalog = await _catalog(tmp_path, [_toolkit("mcp_hidden", hidden)], include=lambda _function: False)
+    catalog.add_deferred(agent_tool_calls.DeferredAgentToolkit("mcp_ops", "Operations", _never_materialized))
+
+    for key in ("ops", ToolKey("mcp_osp", "check")):
+        with pytest.raises(UnknownToolError, match=r"did you mean 'mcp_ops'\?$"):
+            await catalog.bind(key)
+    with pytest.raises(UnknownToolError, match=r"^No toolkit 'hidden'$"):
+        await catalog.bind("hidden")
+
+
+@pytest.mark.asyncio
 async def test_lazy_metadata_and_single_materialization(tmp_path: Path) -> None:
     """Discovery stays lazy and concurrent describe builds only once."""
     builds = []
