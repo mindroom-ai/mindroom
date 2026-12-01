@@ -1603,6 +1603,8 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.approval.execution"
 depends_on = [
+    "mindroom.turn_origin",
+    "mindroom.history.interrupted_replay",
     "mindroom.agent_loop.build",
     "mindroom.agent_cli.cli_approval_recovery",
     "mindroom.helper_usage",
@@ -5109,6 +5111,8 @@ depends_on = [
     "mindroom.redaction",
 ]
 visibility = [
+    "mindroom.approval.execution",
+    "mindroom.history.run_checkpoint",
     "mindroom.agent_cli.cli_approval_recovery",
     "mindroom.ai",
     "mindroom.history.turn_recorder",
@@ -5191,7 +5195,7 @@ depends_on = ["mindroom.hooks.types"]
 
 [[modules]]
 path = "mindroom.hooks.enrichment"
-depends_on = []
+depends_on = ["mindroom.hooks.types", "mindroom.llm"]
 
 [[modules]]
 path = "mindroom.hooks.execution"
@@ -5839,6 +5843,7 @@ depends_on = [
     "mindroom.run_telemetry",
     "mindroom.turn_plan",
     "mindroom.reply_turn.workflow",
+    "mindroom.llm",
 ]
 
 [[modules]]
@@ -7715,7 +7720,7 @@ path = "mindroom.room_activity.note"
 depends_on = [
     "mindroom.config.resolution",
     "mindroom.constants",
-    "mindroom.hooks",
+    "mindroom.hooks.enrichment",
     "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.conversation_reads",
     "mindroom.thread_summary.state",
@@ -14298,6 +14303,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.agent_cli.cli_approval_recovery"
 depends_on = [
+    "mindroom.turn_origin",
     "mindroom.agent_cli.session",
     "mindroom.agent_cli.delegation",
     "mindroom.agent_cli.events",
@@ -14318,6 +14324,7 @@ depends_on = [
     "mindroom.agent_loop.build",
     "mindroom.llm",
     "mindroom.session_storage.store",
+    "mindroom.history.types",
     "mindroom.media_inputs",
     "mindroom.history.tool_output_lookup",
 ]
@@ -14504,7 +14511,7 @@ visibility = ["mindroom.orchestration.tool_job_runtime"]
 path = "mindroom.tool_jobs.notices"
 depends_on = [
     "mindroom.delegation.parent_updates",
-    "mindroom.hooks.types",
+    "mindroom.hooks.enrichment",
     "mindroom.tool_jobs.conversation",
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_system.runtime_context",
@@ -15523,6 +15530,7 @@ visibility = [
 [[modules]]
 path = "mindroom.history.run_checkpoint"
 depends_on = [
+    "mindroom.history.interrupted_replay",
     "mindroom.agent_loop",
     "mindroom.ai_run_metadata",
     "mindroom.constants",

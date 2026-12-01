@@ -458,9 +458,11 @@ class TestAgentBot(AgentBotTestBase):
                 ),
             )
 
-        items = mock_ai.call_args.args[0].transient_enrichment_items
-        (note,) = [item for item in items if item.key == "room_activity"]
-        assert "- (thread $other): bob; 1 new message, last 1 min ago" in note.text.splitlines()
+        (note,) = mock_ai.call_args.args[0].runtime_context_messages
+        assert note.meta.runtime_event == "notice"
+        text = note.get_content_string()
+        assert 'key="room_activity"' in text
+        assert "- (thread $other): bob; 1 new message, last 1 min ago" in text.splitlines()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("forked", [True, False], ids=["fork", "plain-thread"])
