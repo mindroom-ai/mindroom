@@ -517,6 +517,9 @@ async def test_final_card_edit_is_receivable_in_an_encrypted_room(tmp_path: Path
         await stack.engine.close()
 
 
+_COMPETITION_MODELS = [f"Model {letter}" for letter in "ABCDEF"]
+
+
 @pytest.mark.asyncio
 async def test_encrypted_terminal_edit_keeps_all_35_calls_in_declared_fanout_order(tmp_path: Path) -> None:
     """A realistic nested workload fits in one replacement; scheduling cannot reorder the declared branches."""
@@ -527,10 +530,25 @@ async def test_encrypted_terminal_edit_keeps_all_35_calls_in_declared_fanout_ord
         expected: dict[str, tuple[str, str, list[int], str | None]] = {}
         grouped: dict[str, tuple[str, list[int], tuple[str, ...]]] = {}
 
-        def group(key: str, kind: str, label: str, suffixes: list[str], branch: int = 0) -> tuple[str, ...]:
+        def group(
+            key: str,
+            kind: str,
+            label: str,
+            suffixes: list[str],
+            branch: int = 0,
+            *,
+            inferred: bool = False,
+        ) -> tuple[str, ...]:
             lane, idx = split_key(key)
             members = tuple(f"{lane}/{idx}:{suffix}" for suffix in suffixes)
-            saved = _complete_node(stack, key, "group", {"op": kind}, label=label, members=members)
+            saved = _complete_node(
+                stack,
+                key,
+                "group",
+                {"op": kind},
+                label=kind if inferred else label,
+                members=members,
+            )
             grouped[f"n{saved.seq}"] = (label, [branch, idx], members)
             return members
 
@@ -540,6 +558,7 @@ async def test_encrypted_terminal_edit_keeps_all_35_calls_in_declared_fanout_ord
             branch: int,
             *,
             phase: str,
+            name: str | None = None,
             is_shell: bool = False,
             sandbox: bool = False,
         ) -> None:
@@ -554,6 +573,7 @@ async def test_encrypted_terminal_edit_keeps_all_35_calls_in_declared_fanout_ord
                 "All four baseline rows match; the final draft explains why each sample retained its expected score."
             )
             kind = "tool" if is_shell else "agent"
+            explicit_label = f"Sample {branch + 1} · shell" if sandbox else None
             saved = _complete_node(
                 stack,
                 key,
@@ -561,19 +581,24 @@ async def test_encrypted_terminal_edit_keeps_all_35_calls_in_declared_fanout_ord
                 request,
                 phase=phase,
                 links=links,
-                label=f"Sample {branch + 1} · shell" if sandbox else node_label(kind, request),
+                name=name,
+                label=explicit_label or node_label(kind, request, name),
                 result={"output": output} if is_shell else output,
                 started_at="2026-11-22T10:00:00+00:00",
                 ended_at="2026-11-22T10:05:00+00:00",
             )
-            shown_label = f"Sample {branch + 1} · shell" if sandbox else (f"Shell · {label}" if is_shell else label)
-            expected[f"n{saved.seq}"] = (kind, shown_label, [branch, saved.idx], output)
+            expected[f"n{saved.seq}"] = (
+                kind,
+                explicit_label or (f"Shell · {label}" if is_shell else name or label),
+                [branch, saved.idx],
+                output,
+            )
 
         batches = group("@0", "foreach", "Candidate batches", ["b3", "a2", "e7", "d4", "c5", "f1"])
-        for batch, lane in reversed(list(enumerate(batches))):
-            variants = group(f"{lane}@0", "parallel", "Independent candidates", ["p0", "p1", "p2"], batch)
-            for variant, child in enumerate(variants):
-                call(f"{child}@0", f"Draft candidate {variant + 1} for batch {batch + 1}", variant, phase="Draft")
+        for batch, (lane, model) in reversed(list(enumerate(zip(batches, _COMPETITION_MODELS, strict=True)))):
+            variants = group(f"{lane}@0", "parallel", model, ["p0", "p1", "p2"], batch, inferred=True)
+            for variant, (child, task) in enumerate(zip(variants, ("code", "logic", "poem"), strict=True)):
+                call(f"{child}@0", f"Draft a {task} candidate", variant, phase="Draft", name=f"{model} {task}")
         for i in range(6):
             saved = _complete_node(stack, f"@{i + 1}", "value", {"op": "random"}, phase="Draft", result=i / 6)
             expected[f"n{saved.seq}"] = ("value", "random", [0, i + 1], None)
@@ -599,7 +624,7 @@ async def test_encrypted_terminal_edit_keeps_all_35_calls_in_declared_fanout_ord
         assert {
             row["id"]: (row["kind"], row["label"], row["order"], row.get("preview")) for row in graph["nodes"]
         } == expected
-        assert {row["id"]: (row["label"], row["order"], row["branches"]) for row in graph["groups"]} == {
+        assert {row["id"]: (row.get("label"), row["order"], row["branches"]) for row in graph["groups"]} == {
             node_id: (label, order, len(members)) for node_id, (label, order, members) in grouped.items()
         }
         sandboxed = [row for row in graph["nodes"] if row.get("sandbox")]

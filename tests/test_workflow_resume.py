@@ -933,30 +933,40 @@ async def test_cached_node_restamps_phase_on_reuse_without_invalidating_result(s
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["foreach", "parallel", "shell"])
+@pytest.mark.parametrize("operation", ["foreach", "parallel", "shell", "named-shell"])
 async def test_cached_label_changes_without_rerunning(stack: WorkflowStack, operation: str) -> None:
-    """Adding or changing display-only names keeps the cached node and its subsequent calls."""
-    if operation == "shell":
+    """Renaming or removing a branch label or a shell name leaves replay identity alone."""
+    named = operation == "named-shell"
+    lane = "" if named else "/0:sample"
+    key, following = f"{lane}@0", f"{lane}@1"
+    if lane:
+        await _group(stack, "@0", [lane])
+    meta: dict[str, object] = {}
+    if operation in ("shell", "named-shell"):
         kind, args = "tool", tool_args("shell", "run_shell_command", args="echo sample")
-        meta: dict[str, object] = {"label": "Old"}
+        fallback = "Shell"
     else:
         kind, args = "group", {"op": operation}
-        meta = {"members": ["sample"]}
-        if operation == "parallel":
-            meta["label"] = "Old"
-    result = await stack.result("@0", kind, args, meta)
-    before = _node(stack, "@0")
-    assert before.label == meta.get("label", operation)
-    await stack.result("@1", "tool", _A)
-    await _resume(stack)
+        meta["members"] = [f"{lane}/0:part"]
+        fallback = operation
+    suffix = " · shell" if operation == "shell" else ""
+    original_name = {"name": "Old"} if named else {}
+    result = await stack.result(key, kind, args, {**meta, **original_name, "label": f"Old{suffix}"})
+    before = _node(stack, key)
+    assert (before.label, before.name) == (f"Old{suffix}", original_name.get("name"))
+    await stack.result(following, "tool", _A)
 
-    reused = await stack.submit("@0", kind, args, {**meta, "label": "Updated"})
-    saved = _node(stack, "@0")
-    assert (reused.cached, reused.result, saved.label) == (True, result, "Updated")
-    assert (saved.handle, saved.generation, saved.digest) == (before.handle, before.generation, before.digest)
-    assert (await stack.submit("@1", "tool", _A)).cached
-
-    await _resume(stack)
-    meta.pop("label", None)
-    assert (await stack.submit("@0", kind, args, meta)).cached
-    assert _node(stack, "@0").label == "Updated"
+    for label in (f"Updated{suffix}", None):
+        await _resume(stack)
+        if lane:
+            await _group(stack, "@0", [lane])
+        name = label if named else None
+        replay_meta = {**meta, "label": label} if label is not None else meta
+        if name is not None:
+            replay_meta["name"] = name
+        reused = await stack.submit(key, kind, args, replay_meta)
+        saved = _node(stack, key)
+        assert (reused.cached, reused.result) == (True, result)
+        assert (saved.label, saved.name) == (label or fallback, name)
+        assert (saved.handle, saved.generation, saved.digest) == (before.handle, before.generation, before.digest)
+        assert (await stack.submit(following, "tool", _A)).cached

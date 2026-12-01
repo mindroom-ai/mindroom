@@ -270,6 +270,82 @@ def test_rows_have_exactly_the_pinned_fields() -> None:
     assert graph.log == ["a line"]
 
 
+@pytest.mark.parametrize(
+    ("op", "label", "expected"),
+    [
+        ("parallel", "", "Model A"),
+        ("parallel", " group ", "Model A"),
+        ("parallel", "parallel", "Model A"),
+        ("parallel", "Independent candidates", "Independent candidates"),
+        ("workflow", "workflow", None),
+    ],
+)
+def test_group_label_uses_only_current_direct_call_names(op: str, label: str, expected: str | None) -> None:
+    """Only unnamed fan-outs may derive a label, without consulting stale or nested calls or groups."""
+    nodes = [
+        _group(1, "@0", op, label=label),
+        _node(2, "/0:p0@0", name="Model A code"),
+        _node(3, "/0:p1@0", name="Model A logic"),
+        _node(4, "/0:p2@0", name="Model A poem"),
+        _group(5, "/0:p0@1"),
+        _node(6, "/0:p0/1:a@0"),
+        _node(7, "/0:p2@1", stale=True),
+    ]
+    assert graph_rows(nodes, {}, [], []).groups[0].get("label") == expected
+
+
+@pytest.mark.parametrize("names", [("Model A code",), (None, None), ("Model A code", "Model A logic", " ")])
+def test_group_label_requires_multiple_explicit_child_names(names: tuple[str | None, ...]) -> None:
+    """Neither call labels nor prompts can stand in for a missing name."""
+    nodes = [_group(1, "@0", "parallel")]
+    nodes.extend(
+        _node(i + 2, f"/0:p{i}@0", name=name, label=f"Task {i}", request={"prompt": f"Prompt {i}"})
+        for i, name in enumerate(names)
+    )
+    assert "label" not in graph_rows(nodes, {}, [], []).groups[0]
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        ("Model A\u2014code", "Model A \u2013 logic", "Model A"),
+        ("Model A-code", "Model A: logic", "Model A"),
+        ("Model A/code", "Model A · logic", "Model A"),
+        ("Model A | code", "  Model A logic  ", "Model A"),
+        ("Model: A/B (v2.1) / code", "Model: A/B (v2.1) | logic", "Model: A/B (v2.1)"),
+        ("Model Alpha code", "Model Alpine logic", "Model"),
+        ("Alpha code", "Alpine logic", None),
+        ("Unit:East", "Unit:West", None),
+        ("Model A", "Model A code", "Model"),
+        ("Model A code", "Model A code", "Model A"),
+        ("ModelA", "ModelA", None),
+    ],
+)
+def test_group_label_is_longest_prefix_at_a_proper_boundary(first: str, second: str, expected: str | None) -> None:
+    """The prefix ends at a delimiter in both names and leaves each with a suffix."""
+    nodes = [_group(1, "@0"), _node(2, "/0:a@0", name=first), _node(3, "/0:b@0", name=second)]
+    assert graph_rows(nodes, {}, [], []).groups[0].get("label") == expected
+
+
+def test_inferred_group_label_is_redacted_and_capped() -> None:
+    """An inferred label has the same text limits as an explicitly labelled group."""
+    prefix = 'api_key="sk-inventedinventedinvented1234" ' + "x" * 100
+    nodes = [_group(1, "@0"), _node(2, "/0:a@0", name=f"{prefix} code"), _node(3, "/0:b@0", name=f"{prefix} logic")]
+    label = graph_rows(nodes, {}, [], []).groups[0].get("label", "")
+    assert "sk-invented" not in label
+    assert len(label) == 80
+
+
+def test_inferred_group_label_redacts_full_names_before_splitting() -> None:
+    """Splitting a URL at a hyphen can lose the @ that identifies its password to the redactor."""
+    nodes = [
+        _group(1, "@0"),
+        _node(2, "/0:a@0", name="https://sample:fictionalPass123-east@fixture.test code"),
+        _node(3, "/0:b@0", name="https://sample:fictionalPass123-west@fixture.test logic"),
+    ]
+    assert graph_rows(nodes, {}, [], []).groups[0].get("label") == "https://***@fixture.test"
+
+
 def test_sibling_order_survives_an_append_to_another_branch() -> None:
     """Order comes from the declared lanes, not from the number or submission order of sibling rows."""
     group = _group(1, "@0", "parallel", label="parallel", members=("/0:p1", "/0:p0"))

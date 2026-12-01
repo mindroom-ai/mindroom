@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_left
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
+from os.path import commonprefix
 from typing import TYPE_CHECKING, Any
 
-from mindroom.redaction import MAX_CANONICAL_JSON_INTEGER, redact_sensitive_text
+from mindroom.redaction import MAX_CANONICAL_JSON_INTEGER, REDACTION_FAILED, redact_sensitive_text
 from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowNodeState, display_run_status
 from mindroom.workflow_runs.replay import parent_group
 
@@ -36,6 +37,7 @@ _USAGE = ("input_tokens", "output_tokens", "tool_calls", "cost_usd")
 _AS_FAILED = frozenset({WorkflowNodeState.FAILED, WorkflowNodeState.CANCELLED, WorkflowNodeState.INDETERMINATE})
 AGENT_KINDS = frozenset({"agent", "turn"})
 _PREVIEW_KINDS = frozenset({"agent", "turn", "tool"})
+_GROUP_LABEL_DELIMITER = re.compile(r" *(?:[\u2013\u2014/·|-] *|: +)| +")
 _SHELL_SETUP = frozenset({"set", "export", "cd", "mkdir", "mktemp", "echo", "base64", "cat"})
 _SHELL_CONTROL = re.compile(r"if|then|elif|else|fi|for|while|until|case|esac|do|done|function|select|coproc")
 _SHELL_SEPARATOR = frozenset({"&&", "||", ";", "|"})
@@ -224,6 +226,41 @@ def _compact(row: _Row) -> _Row:
     return {key: value for key, value in row.items() if value is not None}
 
 
+def _child_names_by_group(nodes: Iterable[WorkflowNode]) -> dict[str, list[str]]:
+    by_group: dict[str, list[str]] = defaultdict(list)
+    for node in nodes:
+        if node.kind != "group" and (parent := parent_group(node.lane)) is not None:
+            by_group[parent].append((node.name or "").strip())
+    return by_group
+
+
+def _shared_name_prefix(names: Sequence[str]) -> str | None:
+    if len(names) < 2 or not all(names):
+        return None
+    # Splitting first could remove context that identifies a credential, such as the @ in a URL.
+    safe_names = [redact_sensitive_text(name) for name in names]
+    if REDACTION_FAILED in safe_names or not (shared := commonprefix(safe_names)):
+        return None
+    # The same split must leave a delimiter and a nonempty suffix in every child name.
+    boundaries = (
+        {m.start() for m in _GROUP_LABEL_DELIMITER.finditer(name) if m.start() <= len(shared) and m.end() < len(name)}
+        for name in safe_names
+    )
+    common = next(boundaries)
+    for child_boundaries in boundaries:
+        common.intersection_update(child_boundaries)
+        if not common:
+            return None
+    return shared[: max(common, default=0)] or None
+
+
+def _group_label(node: WorkflowNode, kind: str, names: Sequence[str]) -> str | None:
+    label = node.label.strip()
+    if not label or label in (kind, "group"):
+        label = _shared_name_prefix(names) if kind in ("parallel", "foreach") else None
+    return redact_sensitive_text(label, max_length=_NAME_CHARS) if label else None
+
+
 def graph_rows(
     nodes: Iterable[WorkflowNode],
     usage_by_node: Mapping[str, Mapping[str, object]],
@@ -246,6 +283,7 @@ def graph_rows(
     phase_index = {phase: i for i, phase in enumerate(phases)}
     group_nodes = {node.key: node for node in current if node.kind == "group"}
     member_index = {key: {lane: i for i, lane in enumerate(node.members or ())} for key, node in group_nodes.items()}
+    child_names = _child_names_by_group(current)
 
     def _sibling_order(node: WorkflowNode, parent: str) -> list[int] | None:
         branch = member_index.get(parent, {}).get(node.lane)
@@ -259,7 +297,6 @@ def graph_rows(
         parent = parent_group(node.lane)
         # A nested run displays under its caller, but lane order still comes from its enclosing group.
         under = node.lane if kind == "workflow" else parent
-        label = node.label.strip()
         groups[node.key] = _compact(
             {
                 "id": ids[node.key],
@@ -270,9 +307,7 @@ def graph_rows(
                 "failed": 0,
                 "phase": phase_index.get(node.phase) if node.phase else None,
                 "parent": ids.get(under or ""),
-                "label": redact_sensitive_text(label, max_length=_NAME_CHARS)
-                if label and label not in {kind, "group"}
-                else None,
+                "label": _group_label(node, kind, child_names.get(node.key, ())),
                 "branches": len(node.members) if node.members else None,
             },
         )

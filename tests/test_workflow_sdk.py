@@ -589,18 +589,25 @@ def test_fan_out_inside_a_lane_opens_lanes_below_it(gateway: FakeWorkflowGateway
 def test_labels_follow_immediate_lanes_in_nested_fan_outs(gateway: FakeWorkflowGateway, sdk: ModuleType) -> None:
     """Groups and shell get their immediate branch labels, never a label from an outer lane."""
     gateway.respond = lambda _request: completed({"exit_code": 0, "output": "ok"})
-    batch = {"name": "two\nlines", "label": False, "title": "  Batch  ", "id": 42}
-    parts = [" Part ", {"id": 7.5}, 7.5, "", "x" * 61]
+    batch = {"id": 42}
+    labels_by_part = {"a": " Part ", "b": None, "c": 7.5, "d": " \t "}
+    parts = list(labels_by_part)
+    labeled = []
+
+    def part_label(part: str) -> str | float | None:
+        labeled.append(part)
+        return labels_by_part[part]
 
     def _collect_parts() -> list[object]:
-        return sdk.foreach(parts, lambda _: sdk.shell("echo ok"))
+        return sdk.foreach(parts, lambda _: sdk.shell("echo ok"), item_label=part_label)
 
     def both(_batch: object) -> list[object]:
         sdk.tool("files", "read", path="a.txt")
         return sdk.parallel([_collect_parts, lambda: sdk.foreach([False], lambda _: sdk.shell("echo other"))])
 
-    sdk.foreach([batch], both)
+    sdk.foreach([batch], both, item_label=lambda _: " Batch ")
 
+    assert labeled == parts
     outer = f"/0:{_item(batch)}"
     named, unnamed = f"{outer}/1:p0", f"{outer}/1:p1"
     leaves = [f"{named}/0:{_item(part)}" for part in parts]
@@ -614,61 +621,48 @@ def test_labels_follow_immediate_lanes_in_nested_fan_outs(gateway: FakeWorkflowG
     tools = gateway.nodes_of_kind("tool")
     labels = {node["key"]: cast("dict[str, object]", node["meta"]).get("label") for node in tools}
     assert labels == {f"{outer}@0": None, f"{other}@0": None} | dict(
-        zip((f"{lane}@0" for lane in leaves), ["Part · shell", None, "7.5 · shell", None, None], strict=True),
+        zip((f"{lane}@0" for lane in leaves), ["Part · shell", None, "7.5 · shell", None], strict=True),
     )
 
 
 @pytest.mark.usefixtures("in_main")
-@pytest.mark.parametrize(
-    ("item", "label"),
-    [
-        ("Contact alias@example.test", None),
-        ("Read https://example.test", None),
-        ("Visit www.example.test", None),
-        ("Call tel:+12025550123", None),
-        (123456789012345678, None),
-        ("abcdefghijklmnop", None),
-        ("ABC-123-XYZ", None),
-        ("abcdef012345", None),
-        ("zwqx9K3qJp7V", None),
-        ("c2FtcGxlIQ==", None),
-        ("VGhpcyBpcyBh", None),
-        ("MTIzNA==", None),
-        ("Basic Zml4dHVyZTpub3Rl", None),
-        ("Bearer sample-token-1", None),
-        ({"name": "alias@example.test", "label": " Model A ", "title": "Ignored"}, "Model A"),
-        ({"name": "Haiku", "label": "Ignored", "title": "Ignored"}, "Haiku"),
-        ({"title": "https://example.test", "id": "Internal"}, None),
-        ("Gemini 4 Neon", "Gemini 4 Neon"),
-        ("stage-1", "stage-1"),
-        ("auth.py", "auth.py"),
-        ("us-west-1", "us-west-1"),
-        ("Planning", "Planning"),
-        ({"title": "Documentation"}, "Documentation"),
-        ("deadbeefcafe", None),
-        ("Monthly review notes", "Monthly review notes"),
-        (42, "42"),
-    ],
-)
-def test_foreach_item_labels_only_show_display_values(
-    gateway: FakeWorkflowGateway,
-    sdk: ModuleType,
-    item: object,
-    label: str | None,
-) -> None:
-    """Only display values become labels on nested groups and shell calls."""
+def test_foreach_does_not_promote_inputs_to_labels_by_default(gateway: FakeWorkflowGateway, sdk: ModuleType) -> None:
+    """Both ordinary and private-looking inputs stay out of group and shell display metadata."""
     gateway.respond = lambda _request: completed({"exit_code": 0, "output": "ok"})
+    items = ["Planning", "(202) 555-0147", "604231", "4111 1111 1111 1111", {"title": "Private draft"}]
 
-    def inspect_item(_item_value: object) -> None:
+    def inspect_item(item: object) -> object:
         sdk.parallel([])
         sdk.shell("echo ok")
+        return item
 
-    sdk.foreach([item], inspect_item)
+    assert sdk.foreach(items, inspect_item) == items
+    assert all("label" not in cast("dict[str, object]", node["meta"]) for node in gateway.nodes)
 
-    root, nested, shell = gateway.nodes
-    assert [node["kind"] for node in (root, nested, shell)] == ["group", "group", "tool"]
-    assert cast("dict[str, object]", nested["meta"]).get("label") == label
-    assert cast("dict[str, object]", shell["meta"]).get("label") == (f"{label} · shell" if label else None)
+
+@pytest.mark.usefixtures("in_main")
+def test_durable_foreach_rejects_noncallable_item_label(gateway: FakeWorkflowGateway, sdk: ModuleType) -> None:
+    """Bad label callbacks fail before a durable group is registered."""
+    with pytest.raises(sdk.WorkflowError, match=r"item_label.*callable"):
+        sdk.foreach(["left"], str.upper, item_label="not callable")
+    assert gateway.nodes == []
+
+
+def test_inline_foreach_does_not_call_item_label(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Inline fan-out has no display labels and does not evaluate their callbacks."""
+    monkeypatch.delenv(RUN_ID_ENV, raising=False)
+
+    def unused(_item: str) -> str:
+        pytest.fail("Inline foreach must not call item_label.")
+
+    assert workflow_sdk.foreach(["left", "right"], str.upper, item_label=unused) == ["LEFT", "RIGHT"]
+
+
+def test_inline_foreach_rejects_noncallable_item_label(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Inline fan-out validates the callback even though it does not invoke it."""
+    monkeypatch.delenv(RUN_ID_ENV, raising=False)
+    with pytest.raises(workflow_sdk.WorkflowError, match=r"item_label.*callable"):
+        workflow_sdk.foreach(["left"], str.upper, item_label="not callable")
 
 
 @pytest.mark.usefixtures("in_main")
@@ -692,7 +686,7 @@ def test_renaming_labels_keeps_the_same_arguments_and_digests(
     gateway: FakeWorkflowGateway,
     run_source: Callable[[str], None],
 ) -> None:
-    """Changing a display name on replay cannot change any of the three call identities."""
+    """Changing explicit or item labels on replay cannot change call identities."""
     gateway.respond = lambda _request: completed({"exit_code": 0, "output": "ok"})
     for name in ("Initial", "alias@example.test"):
         gateway.args = name
@@ -700,14 +694,20 @@ def test_renaming_labels_keeps_the_same_arguments_and_digests(
 from mindroom.workflow import foreach, parallel, shell
 
 def main(name):
-    foreach(["Part"], lambda _: shell("echo ok", name=name), name=name)
+    def calls(_):
+        shell("echo ok", name=name)
+        shell("echo sample")
+    foreach(["Part"], calls, name=name, item_label=lambda _: name)
     parallel([], name=name)
 """)
 
-    assert len(gateway.nodes) == 6
-    for original, renamed in zip(gateway.nodes[:3], gateway.nodes[3:], strict=True):
-        assert cast("dict[str, object]", original["meta"])["label"] == "Initial"
-        assert cast("dict[str, object]", renamed["meta"])["label"] == "alias@example.test"
+    original_nodes, renamed_nodes = gateway.nodes[:4], gateway.nodes[4:]
+    for name, nodes in (("Initial", original_nodes), ("alias@example.test", renamed_nodes)):
+        metadata = [cast("dict[str, object]", node["meta"]) for node in nodes]
+        assert [meta["label"] for meta in metadata] == [name, name, f"{name} · shell", name]
+        assert metadata[1]["name"] == name
+        assert "name" not in metadata[2]
+    for original, renamed in zip(original_nodes, renamed_nodes, strict=True):
         assert (original["key"], original["kind"]) == (renamed["key"], renamed["kind"])
         args = cast("dict[str, object]", original["args"])
         renamed_args = cast("dict[str, object]", renamed["args"])

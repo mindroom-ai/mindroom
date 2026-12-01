@@ -143,6 +143,7 @@ class _ShellExecutionPlan:
 
 class _ReuseStamp(TypedDict, total=False):
     label: str
+    name: str | None
     phase: str | None
     members: tuple[str, ...] | None
 
@@ -382,13 +383,23 @@ async def _reuse_saved(
 ) -> NodeReceipt:
     """Adopt a saved node for this attempt (`hit`, `attach`, or `raise_indeterminate`)."""
     extra: _ReuseStamp = {}
+    shell = saved.kind == "tool" and (saved.request.get("toolkit"), saved.request.get("function")) == (
+        _SHELL_COMMAND.toolkit_name,
+        _SHELL_COMMAND.function_name,
+    )
+    # Shell and fan-out labels belong to this attempt, even when no label is authored now.
+    authoritative = shell or (saved.kind == "group" and saved.request.get("op") in ("foreach", "parallel"))
+    can_relabel = action != "raise_indeterminate"
+    authored_label = meta.get("label")
     if (
-        action != "raise_indeterminate"
-        and (authored_label := meta.get("label"))
-        and (label := node_label(saved.kind, saved.request, authored_label))
-        and label != saved.label
+        can_relabel
+        and (authoritative or authored_label)
+        and (label := node_label(saved.kind, saved.request, authored_label)) != saved.label
+        and (authoritative or label)
     ):
         extra["label"] = label
+    if can_relabel and shell and (name := cast("str | None", meta.get("name"))) != saved.name:
+        extra["name"] = name
     if (phase := cast("str | None", meta.get("phase"))) != saved.phase:
         extra["phase"] = phase
     if regrouped := members != saved.members:

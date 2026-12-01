@@ -14,7 +14,6 @@ import hashlib
 import json
 import math
 import os
-import re
 import sys
 import threading
 import time
@@ -38,6 +37,7 @@ from mindroom.script_sdk import MindRoomToolCallError, MindRoomTools
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
+    from typing import Any
 
     from mindroom.agent_cli.workflow_bridge import CliBackend
 
@@ -92,7 +92,6 @@ _MAX_ACTIVE_LANES = 256
 _MAX_RUN_DEPTH = 8
 # How many failures a PartialFailure names in its message; `errors` holds them all.
 _MAX_NAMED_FAILURES = 5
-_MAX_ITEM_LABEL_CHARS = 60
 _NOT_FUNCTIONS = (
     "parallel() takes functions. Write parallel([lambda: agent(a), lambda: agent(b)]) or use foreach(items, fn)."
 )
@@ -494,13 +493,19 @@ def foreach(
     *,
     max_concurrent: int | None = None,
     name: str | None = None,
+    item_label: Callable[[Any], str] | None = None,
 ) -> list[object]:
     """Call fn(item) for every item in parallel and return the results in item order.
 
     When calls fail, the others still finish, then PartialFailure is raised.
     Finished items are remembered by value, so adding or reordering items on resume reuses them.
     Items that are not JSON values are remembered by position. `name` labels the group in the run view.
+    Items are not used as labels by default. `item_label` labels branches in durable runs only;
+    return only safe display text because labels are visible in the room.
     """
+    if item_label is not None and not callable(item_label):
+        msg = "foreach() item_label must be callable."
+        raise WorkflowError(msg)
     durable = _durable_mode()
     if durable:
         _current_lane()
@@ -513,7 +518,11 @@ def foreach(
         return _inline_fan_out(calls, values, max_concurrent)
     seen: dict[str, int] = {}
     names = [_item_key(item, position, seen) for position, item in enumerate(values)]
-    labels = [_item_label(item) for item in values]
+    labels: list[str | None] = [None] * len(values)
+    if item_label is not None:
+        for position, item in enumerate(values):
+            if (label := item_label(item)) is not None:
+                labels[position] = str(label).strip() or None
     return _fan_out("foreach", calls, names, values, max_concurrent, name=name, branch_labels=labels)
 
 
@@ -545,36 +554,6 @@ def parallel(
     names = [f"p{position}" for position in range(len(calls))]
     labels = _parallel_branch_labels(calls)
     return _fan_out("parallel", calls, names, None, max_concurrent, name=name, branch_labels=labels)
-
-
-def _item_label(item: object) -> str | None:
-    candidates = (item.get(field) for field in ("name", "label", "title")) if isinstance(item, dict) else (item,)
-    for value in candidates:
-        if not isinstance(value, (str, int, float)) or isinstance(value, bool):
-            continue
-        try:
-            label = str(value).strip()
-        except ValueError:  # Python can refuse to render a very large integer.
-            continue
-        if len(label) > _MAX_ITEM_LABEL_CHARS or _looks_private_label(label):
-            continue
-        if label and len(label.splitlines()) == 1:
-            return label
-    return None
-
-
-def _looks_private_label(label: str) -> bool:
-    if "@" in label or "://" in label or re.search(r"\b(?:www\.\w|tel:\+?\d)", label, re.IGNORECASE):
-        return True
-    if any(char.isspace() for char in label):
-        return re.fullmatch(r"(?:basic|bearer)\s+\S+", label, re.IGNORECASE) is not None
-    if len(label) >= 16 or re.fullmatch(r"(?=.*[A-Z])(?=.*[0-9])(?=.*-)[A-Z0-9-]+", label):
-        return True
-    if re.fullmatch(r"[A-Za-z0-9+/_]{12,}", label):
-        # Plain words also fit the Base64 alphabet; keep them unless they look like hex.
-        plain_word = label.isalpha() and (label.islower() or label.istitle())
-        return not plain_word or re.fullmatch(r"[A-Fa-f]+", label) is not None
-    return len(label) % 4 == 0 and re.fullmatch(r"[A-Za-z0-9+/_-]{2,}={1,2}", label) is not None
 
 
 def _parallel_branch_labels(calls: Sequence[Callable[[], object]]) -> list[str | None]:
@@ -823,10 +802,11 @@ def shell(
     }
     arguments: dict[str, object] = {"args": command, "timeout": timeout, "tail": tail, **extra}
     if _durable_mode():
-        label = str(name) if name is not None else None
+        authored_name = str(name) if name is not None else None
+        label = authored_name
         if label is None and (branch_label := _current_lane().branch_label):
             label = f"{branch_label} · shell"
-        result = _tool_call("shell", "run_shell_command", arguments, cached=cached, label=label)
+        result = _tool_call("shell", "run_shell_command", arguments, cached=cached, label=label, name=authored_name)
     else:
         result = tool("shell", "run_shell_command", cached=cached, **arguments)
     if isinstance(result, dict) and type(exit_code := result.get("exit_code")) is int and "output" in result:
@@ -861,8 +841,15 @@ def _tool_call(
     *,
     cached: bool,
     label: str | None = None,
+    name: str | None = None,
 ) -> object:
-    return _call("tool", {"toolkit": toolkit, "function": function, "arguments": arguments}, cached=cached, label=label)
+    return _call(
+        "tool",
+        {"toolkit": toolkit, "function": function, "arguments": arguments},
+        cached=cached,
+        label=label,
+        name=name,
+    )
 
 
 def _script_tool_error_kind(exc: MindRoomToolCallError) -> str:

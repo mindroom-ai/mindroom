@@ -167,13 +167,17 @@ from mindroom.workflow import foreach, parallel, shell
 
 
 def _collect_samples():
-    return foreach(["First", {"title": "Second"}], lambda _: shell("printf sample").ok)
+    return foreach(
+        ["First", {"title": "Second"}],
+        lambda _: shell("printf sample").ok,
+        item_label=lambda item: item if isinstance(item, str) else item["title"],
+    )
 
 
 def main(args):
     return foreach(["West", "East"], lambda _: parallel([
         _collect_samples, lambda: shell("printf sample", name="Tail check").ok,
-    ]), name="Sample collection")
+    ]), name="Sample collection", item_label=str)
 """)
     done = await local_stack.engine.wait(run.run_id)
     assert (done.state, done.result) == (WorkflowRunState.COMPLETED, [[[True, True], True]] * 2)
@@ -192,6 +196,25 @@ def main(args):
         assert [(row["order"], row["label"]) for row in graph.nodes if row["group"] == middle["id"]] == [
             ([1, 0], "Tail check"),
         ]
+
+
+@pytest.mark.asyncio
+async def test_foreach_inputs_do_not_become_persisted_labels(local_stack: LocalWorkflowStack) -> None:
+    """A real workflow keeps raw items out of its stored display labels by default."""
+    run = await local_stack.start(
+        """\
+from mindroom.workflow import foreach, shell
+
+def main(args):
+    return foreach(args["items"], lambda _: shell("printf sample").ok)
+""",
+        args={"items": ["(202) 555-0147", "604231", "4111 1111 1111 1111"]},
+    )
+    done = await local_stack.engine.wait(run.run_id)
+    assert (done.state, done.result) == (WorkflowRunState.COMPLETED, [True] * 3)
+    graph = graph_rows(local_stack.store.nodes(run.run_id, light=True), {}, (), ())
+    assert "label" not in graph.groups[0]
+    assert [row["label"] for row in graph.nodes] == ["Shell · printf"] * 3
 
 
 @pytest.mark.asyncio
