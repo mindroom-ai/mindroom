@@ -2541,10 +2541,13 @@ depends_on = []
 [[modules]]
 path = "mindroom.custom_tools.memory"
 depends_on = [
+    "mindroom.ai_policy",
+    "mindroom.config.resolution",
     "mindroom.embeddings.errors",
     "mindroom.failure_text",
     "mindroom.memory",
     "mindroom.tool_system.authoring",
+    "mindroom.tool_system.runtime_context",
     "mindroom.logging_config",
     "mindroom.redaction",
 ]

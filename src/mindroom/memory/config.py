@@ -10,7 +10,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
-from mindroom.ai_policy import require_embedder_allowed, require_tags_allowed
+from mindroom.ai_policy import require_embedder_allowed, require_mem0_llm_allowed
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.sync import get_api_key_for_provider, get_ollama_host, get_openai_base_url
 from mindroom.embeddings.errors import EmbedderRequestError, embedder_request_error, openai_embedder_error
@@ -345,12 +345,7 @@ async def create_memory_instance(
     """
     require_embedder_allowed(config)
     if needs_llm:
-        require_tags_allowed(
-            config.ai_policy,
-            purpose="memory",
-            destination="memory.llm",
-            tags=llm.tags if (llm := config.memory.llm) is not None else (),
-        )
+        require_mem0_llm_allowed(config)
     config_dict = _get_memory_config(store_root, config, runtime_paths, needs_llm=needs_llm)
     store_path = config_dict["vector_store"]["config"]["path"]
     store_lock = _STORE_LOCKS.setdefault(store_path, threading.Lock())

@@ -15,6 +15,7 @@ from structlog.testing import capture_logs
 
 import mindroom.embeddings.signatures as embedder_signatures
 import mindroom.knowledge.rerank as rerank_module
+import mindroom.memory._file_backend as file_memory_module
 import mindroom.memory.config as memory_module
 import mindroom.providers.claude_code.builder as claude_builder
 import mindroom.providers.github_copilot.builder as copilot_builder
@@ -30,6 +31,7 @@ from mindroom.config.calls import CascadedCallProfile, LiveCallProfile, Realtime
 from mindroom.config.main import Config
 from mindroom.constants import ATTACHMENT_IDS_KEY, VOICE_RAW_AUDIO_FALLBACK_KEY
 from mindroom.credentials import sync as credential_keys
+from mindroom.custom_tools.memory import MemoryTools
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.embeddings.embedder_health import probe_embedder
 from mindroom.embeddings.errors import EmbedderRequestError
@@ -62,7 +64,7 @@ from mindroom.response_sources import ResponseSources
 from mindroom.token_counting import families
 from mindroom.tool_system import dependencies, metadata, tool_hooks
 from mindroom.tool_system.agent_tools import resolve_agent_tools
-from mindroom.tool_system.invocation import ToolCall, ToolCallContext
+from mindroom.tool_system.invocation import ToolCall, ToolCallContext, execute_tool_call
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolFunction
@@ -820,6 +822,143 @@ async def test_ai_tool_retag_cannot_authorize_a_retained_endpoint(
         await middleware(call, retained_entrypoint)
     retained_entrypoint.assert_not_awaited()
     assert blocked.value.destination_tags == (("cloud",) if originally_tagged else ())
+    assert forbid_outbound_network == []
+
+
+async def _retained_memory_call(
+    config: Config,
+    live: Config,
+    runtime_paths: RuntimePaths,
+    arguments: dict[str, str],
+) -> str:
+    active_config = config
+    context = _retained_tool_context(config, runtime_paths, lambda: active_config)
+    toolkit = MemoryTools("agent", config, runtime_paths, context.execution_identity)
+    offered = replace(toolkit_offers(toolkit, "memory"), registered_toolkit="memory")
+    middleware = tool_hooks.build_tool_hook_middleware(HookBindings(), config, runtime_paths)
+    active_config = live
+    with tool_runtime_context(context):
+        outcome = await execute_tool_call(
+            offered,
+            arguments,
+            ToolCallContext(run_id="run", session_id="session", user_id=None),
+            middleware=(middleware,),
+        )
+    return outcome.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arguments", "change", "denied"),
+    [
+        ({"action": "search", "query": "notes"}, "embedding-policy", "memory.embedder"),
+        ({"action": "search", "query": "notes"}, "embedder-tags", "memory.embedder"),
+        ({"action": "search", "query": "notes"}, "embedder-host", "memory.embedder"),
+        ({"action": "search", "query": "notes"}, "unrestricted-embedder-host", None),
+        ({"action": "list"}, "embedder-tags", "memory.embedder"),
+        ({"action": "get", "memory_id": "entry"}, "embedder-tags", "memory.embedder"),
+        ({"action": "update", "memory_id": "entry", "content": "notes"}, "embedder-tags", "memory.embedder"),
+        ({"action": "delete", "memory_id": "entry"}, "embedder-tags", "memory.embedder"),
+        ({"action": "add", "content": "notes"}, "memory-policy", "memory.llm"),
+        ({"action": "add", "content": "notes"}, "llm-tags", "memory.llm"),
+    ],
+)
+async def test_retained_memory_tool_checks_live_mem0_policy(
+    runtime_paths: RuntimePaths,
+    forbid_outbound_network: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    arguments: dict[str, str],
+    change: str,
+    denied: str | None,
+) -> None:
+    """Deny before setting up clients; an unrestricted call still reads its pinned collection."""
+    config = Config.model_validate(
+        {
+            "agents": {"agent": {"display_name": "Agent"}},
+            "ai_policy": {"default": ["trusted"]},
+            "memory": {
+                "backend": "mem0",
+                "embedder": {"tags": ["trusted"], "config": {"host": "https://old-embedder.example.test"}},
+                "llm": {"provider": "openai", "tags": ["trusted"]},
+            },
+        },
+    )
+    live = config.model_copy(deep=True)
+    assert live.ai_policy is not None
+    assert live.memory.llm is not None
+    match change:
+        case "embedding-policy":
+            live.ai_policy.purposes["embedding"] = []
+        case "embedder-tags":
+            live.memory.embedder.tags.clear()
+        case "embedder-host" | "unrestricted-embedder-host":
+            live.memory.embedder.config.host = "https://new-embedder.example.test"
+            if denied is None:
+                live.ai_policy.purposes["embedding"] = "any"
+        case "memory-policy":
+            live.ai_policy.purposes["memory"] = []
+        case "llm-tags":
+            live.memory.llm.tags.clear()
+    prepare = Mock(wraps=memory_module._get_memory_config)
+    monkeypatch.setattr(memory_module, "_get_memory_config", prepare)
+
+    result = await _retained_memory_call(config, live, runtime_paths, arguments)
+
+    if denied is not None:
+        assert f"{denied} is blocked for " in result
+        prepare.assert_not_called()
+        assert forbid_outbound_network == []
+        return
+    prepare.assert_called_once()
+    retained = prepare.call_args.args[1]
+    name = memory_module.mem0_collection_name
+    assert name(retained) == name(config) != name(live)
+    assert retained.memory.embedder.config.host == config.memory.embedder.config.host
+    assert retained.ai_policy is live.ai_policy
+    assert forbid_outbound_network == ["ensure_optional_deps"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["embedder", "reranker"])
+async def test_retained_file_memory_search_applies_live_destination_tags(
+    runtime_paths: RuntimePaths,
+    forbid_outbound_network: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+) -> None:
+    """Revoking an embedder falls back to keyword search; revoking a reranker keeps the semantic order."""
+    config = Config.model_validate(
+        {
+            "agents": {"agent": {"display_name": "Agent"}},
+            "ai_policy": {"default": ["trusted"]},
+            "memory": {
+                "backend": "file",
+                "search": {"mode": "semantic", "rerank": True},
+                "embedder": {"tags": ["trusted"]},
+            },
+            "reranker": {"provider": "cohere", "model": "test", "tags": ["trusted"]},
+        },
+    )
+    live = config.model_copy(deep=True)
+    if target == "reranker":
+        assert live.reranker is not None
+        live.reranker.tags.clear()
+    else:
+        live.memory.embedder.tags.clear()
+    search = AsyncMock(return_value=[{"id": "entry", "memory": "Existing note", "score": 0.9}])
+    monkeypatch.setattr(file_memory_module, "search_semantic_file_memories", search)
+    submit = Mock(side_effect=AssertionError("reranker construction reached"))
+    monkeypatch.setattr(rerank_module._rerank_thread, "submit", submit)
+
+    result = await _retained_memory_call(config, live, runtime_paths, {"action": "search", "query": "notes"})
+
+    if target == "reranker":
+        assert "Existing note" in result
+        search.assert_awaited_once()
+    else:
+        assert "memory.embedder is blocked for embedding" in result
+        search.assert_not_awaited()
+    submit.assert_not_called()
     assert forbid_outbound_network == []
 
 

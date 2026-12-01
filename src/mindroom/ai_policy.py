@@ -24,6 +24,7 @@ __all__ = [
     "is_model_allowed",
     "model_tags",
     "require_embedder_allowed",
+    "require_mem0_llm_allowed",
     "require_tags_allowed",
     "require_tool_allowed",
     "reset_reported_blocks",
@@ -118,6 +119,16 @@ def require_embedder_allowed(config: Config) -> None:
         purpose="embedding",
         destination="memory.embedder",
         tags=config.memory.embedder.tags,
+    )
+
+
+def require_mem0_llm_allowed(config: Config) -> None:
+    """Refuse to use the configured or implicit Mem0 extraction model."""
+    require_tags_allowed(
+        config.ai_policy,
+        purpose="memory",
+        destination="memory.llm",
+        tags=llm.tags if (llm := config.memory.llm) is not None else (),
     )
 
 
