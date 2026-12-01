@@ -1113,6 +1113,7 @@ class ApprovalContinuationRunner:
             msg = "Approval final delivery is not acknowledged"
             raise RuntimeError(msg)
         event_id = delivery.edits_event_id or acknowledged_event_id
+        assert delivery.payload is not None
         payload = dict(delivery.payload)
         nested = payload.get("m.new_content")
         visible = cast("dict[str, Any]", nested) if isinstance(nested, dict) else payload

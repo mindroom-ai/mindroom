@@ -1813,7 +1813,8 @@ class FakeOutbox:
         stage: DeliveryStage,
         room_id: str,
         thread_id: str | None,
-        payload: Mapping[str, object],
+        payload: Mapping[str, object] | None = None,
+        response_intent: Mapping[str, object] | None = None,
         result: Mapping[str, object] | None = None,
         event_type: str = "m.room.message",
         edits_event_id: str | None = None,
@@ -1833,6 +1834,10 @@ class FakeOutbox:
         may already have made visible.
 
         """
+        if (payload is None) == (response_intent is None):
+            msg = "A Matrix delivery requires exactly one of payload or response_intent"
+            raise ValueError(msg)
+        frozen = None if payload is None else matrix_delivery_payload(self.principal_id, delivery_id, stage, payload)
         membership_epoch = await self.membership_epoch(room_id)
         existing_owner = next(
             (
@@ -1857,7 +1862,8 @@ class FakeOutbox:
                 existing,
                 room_id=room_id,
                 thread_id=thread_id,
-                payload=matrix_delivery_payload(self.principal_id, delivery_id, stage, payload),
+                payload=frozen,
+                response_intent=response_intent,
                 result=dict(result) if result is not None else None,
                 event_type=event_type,
                 edits_event_id=edits_event_id,
@@ -1875,7 +1881,8 @@ class FakeOutbox:
             membership_epoch=membership_epoch,
             thread_id=thread_id,
             transaction_id=transaction_id,
-            payload=matrix_delivery_payload(self.principal_id, delivery_id, stage, payload),
+            payload=frozen,
+            response_intent=response_intent,
             result=dict(result) if result is not None else None,
             edits_event_id=edits_event_id,
             acknowledged_event_id=None,
@@ -1900,11 +1907,11 @@ class FakeOutbox:
         row = self.rows.get(key)
         if row is None or row.retired or row.permanently_failed:
             return None
-        if (
-            stage is DeliveryStage.INITIAL
-            and not row.attempted
-            and (delivery_id, DeliveryStage.FINAL.value) in self.rows
-        ):
+        final = self.rows.get((delivery_id, DeliveryStage.FINAL.value))
+        if stage is DeliveryStage.INITIAL and not row.attempted and final is not None and not final.edit_target_pending:
+            del self.rows[key]
+            return None
+        if row.payload is None:
             return None
         initial = self.rows.get((delivery_id, DeliveryStage.INITIAL.value))
         if (
@@ -1939,24 +1946,37 @@ class FakeOutbox:
         """Return one delivery without claiming it."""
         return self.rows.get((delivery_id, stage.value))
 
-    async def update_unattempted_matrix_delivery(
+    async def materialize_matrix_delivery(
         self,
         *,
         delivery_id: str,
         stage: DeliveryStage,
+        expected_response_intent: Mapping[str, object],
         payload: Mapping[str, object],
         result: Mapping[str, object] | None,
-    ) -> None:
-        """Install a prepared payload only while the delivery is live and unclaimed."""
+        edits_event_id: str | None = None,
+    ) -> bool:
+        """Install a payload only for the exact pending intent."""
         key = (delivery_id, stage.value)
         row = self.rows.get(key)
-        if row is None or row.attempted or row.resolved:
-            return
+        if (
+            row is None
+            or row.attempted
+            or row.resolved
+            or row.payload is not None
+            or row.response_intent != expected_response_intent
+            or (row.edit_target_pending and edits_event_id is None)
+        ):
+            return False
         self.rows[key] = replace(
             row,
             payload=matrix_delivery_payload(self.principal_id, delivery_id, stage, payload),
             result=result,
+            response_intent=None,
+            edits_event_id=edits_event_id or row.edits_event_id,
+            edit_target_pending=False,
         )
+        return True
 
     async def record_permanent_matrix_delivery_failure(
         self,
@@ -1964,6 +1984,7 @@ class FakeOutbox:
         delivery_id: str,
         stage: DeliveryStage,
         reason: str,
+        expected_response_intent: Mapping[str, object] | None = None,
     ) -> PermanentDeliveryFailure:
         """Stop retrying one definitively refused immutable payload, or report its ACK."""
         if not reason:
@@ -1973,7 +1994,10 @@ class FakeOutbox:
         row = self.rows.get(key)
         if row is None or row.acknowledged_event_id is not None:
             return PermanentDeliveryFailure(acknowledged_event_id=None if row is None else row.acknowledged_event_id)
-        if not row.retired and not row.permanently_failed:
+        if not row.resolved and (
+            expected_response_intent is None
+            or (not row.attempted and row.payload is None and row.response_intent == expected_response_intent)
+        ):
             self.rows[key] = replace(row, permanent_failure_reason=reason)
         return PermanentDeliveryFailure()
 
@@ -2002,7 +2026,8 @@ class FakeOutbox:
         delivery_id: str,
         room_id: str,
         thread_id: str | None,
-        payload: Mapping[str, object],
+        payload: Mapping[str, object] | None = None,
+        response_intent: Mapping[str, object] | None = None,
         turn_key: str | None,
         result: Mapping[str, object] | None = None,
         event_type: str = "m.room.message",
@@ -2023,6 +2048,7 @@ class FakeOutbox:
             room_id=room_id,
             thread_id=thread_id,
             payload=payload,
+            response_intent=response_intent,
             result=result,
             event_type=event_type,
             edits_event_id=edits_event_id,
@@ -2162,7 +2188,8 @@ class DiesAfterAcknowledgement:
         stage: DeliveryStage,
         room_id: str,
         thread_id: str | None,
-        payload: Mapping[str, object],
+        payload: Mapping[str, object] | None = None,
+        response_intent: Mapping[str, object] | None = None,
         result: Mapping[str, object] | None = None,
         event_type: str = "m.room.message",
         edits_event_id: str | None = None,
@@ -2175,6 +2202,7 @@ class DiesAfterAcknowledgement:
             room_id=room_id,
             thread_id=thread_id,
             payload=payload,
+            response_intent=response_intent,
             result=result,
             event_type=event_type,
             edits_event_id=edits_event_id,
@@ -2187,7 +2215,8 @@ class DiesAfterAcknowledgement:
         delivery_id: str,
         room_id: str,
         thread_id: str | None,
-        payload: Mapping[str, object],
+        payload: Mapping[str, object] | None = None,
+        response_intent: Mapping[str, object] | None = None,
         turn_key: str | None,
         result: Mapping[str, object] | None = None,
         event_type: str = "m.room.message",
@@ -2200,6 +2229,7 @@ class DiesAfterAcknowledgement:
             room_id=room_id,
             thread_id=thread_id,
             payload=payload,
+            response_intent=response_intent,
             turn_key=turn_key,
             result=result,
             event_type=event_type,
@@ -2243,20 +2273,24 @@ class DiesAfterAcknowledgement:
         """Return one delivery without claiming it."""
         return await self.inner.load_matrix_delivery(delivery_id=delivery_id, stage=stage)
 
-    async def update_unattempted_matrix_delivery(
+    async def materialize_matrix_delivery(
         self,
         *,
         delivery_id: str,
         stage: DeliveryStage,
+        expected_response_intent: Mapping[str, object],
         payload: Mapping[str, object],
         result: Mapping[str, object] | None,
-    ) -> None:
+        edits_event_id: str | None = None,
+    ) -> bool:
         """Install a prepared payload before the wrapped store claims it."""
-        await self.inner.update_unattempted_matrix_delivery(
+        return await self.inner.materialize_matrix_delivery(
             delivery_id=delivery_id,
             stage=stage,
+            expected_response_intent=expected_response_intent,
             payload=payload,
             result=result,
+            edits_event_id=edits_event_id,
         )
 
     async def record_permanent_matrix_delivery_failure(
@@ -2265,12 +2299,14 @@ class DiesAfterAcknowledgement:
         delivery_id: str,
         stage: DeliveryStage,
         reason: str,
+        expected_response_intent: Mapping[str, object] | None = None,
     ) -> PermanentDeliveryFailure:
         """Stop retrying one definitively refused immutable payload, or report its ACK."""
         return await self.inner.record_permanent_matrix_delivery_failure(
             delivery_id=delivery_id,
             stage=stage,
             reason=reason,
+            expected_response_intent=expected_response_intent,
         )
 
     async def retire_matrix_delivery(

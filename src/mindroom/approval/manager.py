@@ -723,7 +723,9 @@ class ApprovalManager:
             send=send,
             event_type=_EVENT_TYPE,
             resend_after_reconciliation_miss=lambda delivery: (
-                delivery.payload.get("status") == "approved" and delivery.payload.get("approvable") is False
+                delivery.payload is not None
+                and delivery.payload.get("status") == "approved"
+                and delivery.payload.get("approvable") is False
             ),
             sending_device_id=device_id,
             resolve_delivered=resolve_delivered,
@@ -929,6 +931,7 @@ class ApprovalManager:
         if delivery is not None and (
             delivery.room_id != room_id
             or delivery.event_type != _EVENT_TYPE
+            or delivery.payload is None
             or delivery.payload.get("approval_id") != delivery_id
         ):
             return None

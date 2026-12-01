@@ -514,7 +514,8 @@ class MatrixDeliveryView(_MembershipEpochView):
         stage: DeliveryStage,
         room_id: str,
         thread_id: str | None,
-        payload: Mapping[str, object],
+        payload: Mapping[str, object] | None = None,
+        response_intent: Mapping[str, object] | None = None,
         result: Mapping[str, object] | None = None,
         event_type: str = "m.room.message",
         edits_event_id: str | None = None,
@@ -536,6 +537,7 @@ class MatrixDeliveryView(_MembershipEpochView):
             room_id=room_id,
             thread_id=thread_id,
             payload=payload,
+            response_intent=response_intent,
             result=result,
             edits_event_id=edits_event_id,
             permanent_failure_reason=permanent_failure_reason,
@@ -547,7 +549,8 @@ class MatrixDeliveryView(_MembershipEpochView):
         delivery_id: str,
         room_id: str,
         thread_id: str | None,
-        payload: Mapping[str, object],
+        payload: Mapping[str, object] | None = None,
+        response_intent: Mapping[str, object] | None = None,
         turn_key: str | None,
         result: Mapping[str, object] | None = None,
         event_type: str = "m.room.message",
@@ -570,6 +573,7 @@ class MatrixDeliveryView(_MembershipEpochView):
             room_id=room_id,
             thread_id=thread_id,
             payload=payload,
+            response_intent=response_intent,
             result=result,
             edits_event_id=edits_event_id,
             permanent_failure_reason=permanent_failure_reason,
@@ -634,21 +638,25 @@ class MatrixDeliveryView(_MembershipEpochView):
         """Return one delivery without claiming it."""
         return await self._read(outbox.load, delivery_id=delivery_id, stage=stage)
 
-    async def update_unattempted_matrix_delivery(
+    async def materialize_matrix_delivery(
         self,
         *,
         delivery_id: str,
         stage: DeliveryStage,
+        expected_response_intent: Mapping[str, object],
         payload: Mapping[str, object],
         result: Mapping[str, object] | None,
-    ) -> None:
-        """Install a prepared payload only while the delivery is live and unclaimed."""
-        await self._write(
-            outbox.update_unattempted_payload,
+        edits_event_id: str | None = None,
+    ) -> bool:
+        """Install a wire payload only if the exact intent prepared is still pending."""
+        return await self._write(
+            outbox.materialize_intent,
             delivery_id=delivery_id,
             stage=stage,
+            expected_response_intent=expected_response_intent,
             payload=payload,
             result=result,
+            edits_event_id=edits_event_id,
         )
 
     async def record_permanent_matrix_delivery_failure(
@@ -657,6 +665,7 @@ class MatrixDeliveryView(_MembershipEpochView):
         delivery_id: str,
         stage: DeliveryStage,
         reason: str,
+        expected_response_intent: Mapping[str, object] | None = None,
     ) -> PermanentDeliveryFailure:
         """Stop retrying one definitively refused immutable payload, or report its ACK.
 
@@ -668,6 +677,7 @@ class MatrixDeliveryView(_MembershipEpochView):
             delivery_id=delivery_id,
             stage=stage,
             reason=reason,
+            expected_response_intent=expected_response_intent,
         )
 
     async def retire_matrix_delivery(

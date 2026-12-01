@@ -48,7 +48,8 @@ def enqueue_delivery(
     event_type: str,
     room_id: str,
     thread_id: str | None,
-    payload: Mapping[str, object],
+    payload: Mapping[str, object] | None = None,
+    response_intent: Mapping[str, object] | None = None,
     result: Mapping[str, object] | None,
     edits_event_id: str | None,
     permanent_failure_reason: str | None,
@@ -124,6 +125,7 @@ def enqueue_delivery(
         membership_epoch=membership_epoch,
         thread_id=thread_id,
         payload=payload,
+        response_intent=response_intent,
         result=result,
         edits_event_id=edits_event_id,
         edit_target_pending=edit_target_pending,
@@ -143,7 +145,8 @@ def enqueue_final_answer(
     event_type: str,
     room_id: str,
     thread_id: str | None,
-    payload: Mapping[str, object],
+    payload: Mapping[str, object] | None = None,
+    response_intent: Mapping[str, object] | None = None,
     result: Mapping[str, object] | None,
     edits_event_id: str | None,
     permanent_failure_reason: str | None,
@@ -164,6 +167,7 @@ def enqueue_final_answer(
         room_id=room_id,
         thread_id=thread_id,
         payload=payload,
+        response_intent=response_intent,
         result=result,
         edits_event_id=edits_event_id,
         permanent_failure_reason=permanent_failure_reason,
@@ -215,6 +219,7 @@ def record_permanent_failure(
     delivery_id: str,
     stage: DeliveryStage,
     reason: str,
+    expected_response_intent: Mapping[str, object] | None = None,
 ) -> PermanentDeliveryFailure:
     """Stop retrying one refused payload, applying the rule of every reply row the refusal fails."""
     failed_rows, acknowledged = outbox.record_permanent_failure(
@@ -223,6 +228,7 @@ def record_permanent_failure(
         delivery_id=delivery_id,
         stage=stage,
         reason=reason,
+        expected_response_intent=expected_response_intent,
     )
     effects: list[PostCommitEffect] = []
     for failed_id, failed_stage in failed_rows:
@@ -455,6 +461,7 @@ def enqueue_reply_row(
             membership_epoch=reply.membership_epoch,
             thread_id=reply.thread_id,
             payload=prepared.payload,
+            response_intent=prepared.response_intent,
             result=prepared.result,
             edits_event_id=edits_event_id,
             edit_target_pending=edit_target_pending,
@@ -474,6 +481,7 @@ def enqueue_reply_row(
             room_id=reply.room_id,
             thread_id=reply.thread_id,
             payload=prepared.payload,
+            response_intent=prepared.response_intent,
             result=prepared.result,
             edits_event_id=edits_event_id,
             permanent_failure_reason=prepared.permanent_failure_reason,

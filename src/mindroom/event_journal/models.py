@@ -11,6 +11,7 @@ from mindroom.reply_lifecycle import WriteStage
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from typing import Any
     from uuid import UUID
 
     from mindroom.reply_lifecycle import Reply
@@ -436,7 +437,7 @@ class MatrixDelivery:
     membership_epoch: int
     thread_id: str | None
     transaction_id: str
-    payload: Mapping[str, object]
+    payload: Mapping[str, Any] | None
     edits_event_id: str | None
     acknowledged_event_id: str | None
     # The scan key recovery pages on. Without it a pass that fails a whole page
@@ -471,6 +472,7 @@ class MatrixDelivery:
     reply_row: ReplyRowFacts | None = None
     # An earlier create must bind the edit target before this row can be claimed.
     edit_target_pending: bool = False
+    response_intent: Mapping[str, Any] | None = None
 
     @property
     def permanently_failed(self) -> bool:
@@ -485,7 +487,7 @@ class MatrixDelivery:
     @property
     def has_interactive_prompt(self) -> bool:
         """Return whether this frozen payload carries an interactive prompt."""
-        return INTERACTIVE_PROMPT_KEY in self.payload
+        return self.payload is not None and INTERACTIVE_PROMPT_KEY in self.payload
 
 
 @dataclass(frozen=True, slots=True)

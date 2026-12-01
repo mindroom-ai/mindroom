@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -14,6 +15,7 @@ from nio import crypto
 from structlog.testing import capture_logs
 
 from mindroom.delivery_gateway import _matrix_delivery_failure_reason
+from mindroom.event_journal import DeliveryStage
 from mindroom.matrix.client_delivery import (
     DeliveredMatrixEvent,
     MatrixDeliveryFailure,
@@ -31,6 +33,8 @@ from mindroom.matrix.large_messages import _MATRIX_EVENT_HARD_LIMIT, _calculate_
 if TYPE_CHECKING:
     from collections.abc import Callable
     from io import BytesIO
+
+    from mindroom.event_journal import EventJournalStore
 
 
 def _mock_client(*, encrypted: bool = False) -> AsyncMock:
@@ -723,3 +727,49 @@ def test_gateway_failure_vocabulary_covers_every_failure_kind() -> None:
     assert len(set(reasons.values())) == len(MatrixDeliveryFailureKind)
     assert all("detail" in reason for reason in reasons.values())
     assert _matrix_delivery_failure_reason(None) == "matrix delivery failed"
+
+
+@pytest.mark.asyncio
+async def test_materialization_cas_protects_against_concurrent_preparers(
+    journal_database: Callable[[], EventJournalStore],
+) -> None:
+    """Only the current intent can be installed or failed, and only one payload can win."""
+    first, second = journal_database(), journal_database()
+    try:
+        one, two = first.principal("@agent:localhost"), second.principal("@agent:localhost")
+        key = {"delivery_id": "response", "stage": DeliveryStage.FINAL}
+        old = {"content": {"body": "old"}}
+        new = {"content": {"body": "new"}}
+        await one.enqueue_matrix_delivery(**key, room_id="!room:localhost", thread_id=None, response_intent=old)
+        assert await one.claim_matrix_delivery(**key) is None
+        await two.enqueue_matrix_delivery(**key, room_id="!room:localhost", thread_id=None, response_intent=new)
+        await one.record_permanent_matrix_delivery_failure(**key, expected_response_intent=old, reason="stale refusal")
+        assert not await one.materialize_matrix_delivery(
+            **key,
+            expected_response_intent=old,
+            payload={"body": "stale"},
+            result=None,
+        )
+        winners = await asyncio.gather(
+            *(
+                contender.materialize_matrix_delivery(
+                    **key,
+                    expected_response_intent=new,
+                    payload={"body": label},
+                    result={"winner": label},
+                )
+                for contender, label in ((one, "one"), (two, "two"))
+            ),
+        )
+        winner = "one" if winners == [True, False] else "two"
+        assert sum(winners) == 1
+        await one.record_permanent_matrix_delivery_failure(**key, expected_response_intent=new, reason="late refusal")
+        claimed = await one.claim_matrix_delivery(**key)
+        assert claimed is not None
+        assert claimed.payload is not None
+        assert claimed.response_intent is None
+        assert claimed.payload["body"] == winner
+        assert claimed.result == {"winner": winner}
+    finally:
+        await first.close()
+        await second.close()
