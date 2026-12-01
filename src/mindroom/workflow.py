@@ -36,10 +36,11 @@ from mindroom.script_runs.transport import (
 from mindroom.script_sdk import MindRoomToolCallError, MindRoomTools
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from contextlib import AbstractContextManager
     from typing import Any
 
-    from mindroom.agent_cli.workflow_bridge import CliBackend
+    from mindroom.agent_cli.workflow_bridge import CallRecorder, CliBackend
 
 __all__ = [
     "AgentError",
@@ -59,6 +60,7 @@ __all__ = [
     "parallel",
     "phase",
     "random",
+    "record_inline_calls",
     "run",
     "run_workflow",
     "search_tools",
@@ -118,7 +120,20 @@ class ToolError(WorkflowError):
     """Tool failures include failed, denied, cancelled, unavailable, and result_unavailable.
 
     For indeterminate calls, check their effects before retrying.
+    Inline `call_id` and `status`, when known, describe the call, not result delivery.
     """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: str = "failed",
+        call_id: str | None = None,
+        status: str | None = None,
+    ) -> None:
+        super().__init__(message, kind=kind)
+        self.call_id = call_id
+        self.status = status
 
 
 class PartialFailure(WorkflowError):  # noqa: N818 - the name the workflow's author catches.
@@ -822,20 +837,42 @@ def shell(
     raise ToolError(msg, kind="indeterminate")
 
 
-def tool(toolkit: str, function: str, /, *, cached: bool = True, **arguments: object) -> object:
-    """Call one of the owner's tools and return its JSON result; `cached` only applies to durable workflows."""
-    if _durable_mode():
+def tool(
+    toolkit: str,
+    function: str | None = None,
+    tool_arguments: Mapping[str, object] | None = None,
+    /,
+    *,
+    cached: bool = True,
+    **arguments: object,
+) -> object:
+    """Call an owner's tool and return its JSON result. Inline only: TOOLKIT.FUNCTION or a single-function TOOLKIT.
+
+    Keyword `cached` controls durable replay and is ignored inline and in background scripts.
+    Use the optional third positional mapping for a tool argument named `cached` in any mode.
+    Other keys cannot be repeated in both the mapping and tool keywords.
+    """
+    mode = "durable" if _durable_mode() else "background" if _has_script_entry("script") else "inline"
+    if tool_arguments is not None:
+        if repeated := arguments.keys() & tool_arguments.keys():
+            msg = f"tool() got duplicate tool arguments: {', '.join(sorted(repeated))}"
+            raise TypeError(msg)
+        arguments = {**tool_arguments, **arguments}
+    if mode == "inline":
+        return _inline_backend().tool(toolkit, function, arguments)
+    if function is None:
+        msg = "tool() requires separate toolkit and function arguments outside inline Python"
+        raise TypeError(msg)
+    if mode == "durable":
         return _tool_call(toolkit, function, arguments, cached=cached)
-    if _has_script_entry("script"):
-        try:
-            client = MindRoomTools(structured_shell=True)
-        except RuntimeError as exc:
-            raise ToolError(str(exc), kind="unavailable") from exc
-        try:
-            return client.call(toolkit, function, **arguments)
-        except MindRoomToolCallError as exc:
-            raise ToolError(str(exc), kind=_script_tool_error_kind(exc)) from exc
-    return _inline_backend().tool(toolkit, function, arguments)
+    try:
+        client = MindRoomTools(structured_shell=True)
+    except RuntimeError as exc:
+        raise ToolError(str(exc), kind="unavailable") from exc
+    try:
+        return client.call(toolkit, function, **arguments)
+    except MindRoomToolCallError as exc:
+        raise ToolError(str(exc), kind=_script_tool_error_kind(exc)) from exc
 
 
 def _tool_call(
@@ -864,6 +901,13 @@ def _script_tool_error_kind(exc: MindRoomToolCallError) -> str:
         "invalid_tool_result": "result_unavailable",
         "result_too_large": "result_unavailable",
     }.get(exc.kind, "failed")
+
+
+def record_inline_calls() -> AbstractContextManager[CallRecorder]:
+    """Install the call recorder for the inline CLI runner, not for durable scripts."""
+    from mindroom.agent_cli.workflow_bridge import record_calls  # noqa: PLC0415 - Only inline runs install this.
+
+    return record_calls()
 
 
 def _inline_backend(*, discovery: bool = False) -> CliBackend:

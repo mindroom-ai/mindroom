@@ -261,12 +261,14 @@ expose = [
 path = "mindroom.agent_cli.context"
 depends_on = []
 visibility = [
+    "mindroom.agent_cli.cli_shell_window",
     "mindroom.agent_cli.minimal_agent",
 ]
 
 [[interfaces]]
 from = ["mindroom.agent_cli.context"]
 expose = [
+    "PYTHON_CLI_NOTE",
     "minimal_system_message",
 ]
 
@@ -14195,6 +14197,7 @@ visibility = ["mindroom.ai"]
 [[modules]]
 path = "mindroom.agent_cli.cli_shell_window"
 depends_on = [
+    "mindroom.agent_cli.context",
     "mindroom.agent_cli.lifetime",
     "mindroom.agent_cli.shell_access",
     "mindroom.agent_cli.shell_contract",
