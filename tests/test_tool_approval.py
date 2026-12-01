@@ -267,6 +267,7 @@ async def test_deadline_sweep_starts_once_and_live_actions_do_not_wake_it(tmp_pa
     follow = cards.approvals.signals.follow_decided_cards
     sleeps: asyncio.Queue[float] = asyncio.Queue()
     tick = asyncio.Event()
+    sleep = asyncio.sleep
 
     async def gated_sleep(delay: float) -> None:
         sleeps.put_nowait(delay)
@@ -276,7 +277,7 @@ async def test_deadline_sweep_starts_once_and_live_actions_do_not_wake_it(tmp_pa
     interval = approval_manager._DEADLINE_SWEEP_SECONDS
     try:
         with (
-            patch.object(approval_manager, "asyncio", wraps=asyncio, sleep=gated_sleep),
+            patch.object(approval_manager.asyncio, "sleep", gated_sleep),
             patch.object(manager, "recover_cards_on_startup", new_callable=AsyncMock) as recover,
             patch.object(manager, "_worker", return_value=worker),
         ):
@@ -296,7 +297,7 @@ async def test_deadline_sweep_starts_once_and_live_actions_do_not_wake_it(tmp_pa
                 sender_id="@approver:localhost",
                 authorize_responder=lambda _name: True,
             )
-            await asyncio.sleep(0)
+            await sleep(0)
 
             assert result.consumed
             assert manager._deadline_task is task
@@ -316,7 +317,7 @@ async def test_deadline_sweep_starts_once_and_live_actions_do_not_wake_it(tmp_pa
 
 @pytest.mark.asyncio
 async def test_deadline_sweep_cannot_restart_during_or_after_shutdown(tmp_path: Path) -> None:
-    """Shutdown unsubscribes from decisions before awaiting recovery cleanup."""
+    """Shutdown unsubscribes and cancels the deadline task before awaiting recovery cleanup."""
     cards = MagicMock()
     follow = cards.approvals.signals.follow_decided_cards
     manager = approval_manager_for_test(test_runtime_paths(tmp_path), cards=cards)
@@ -326,8 +327,9 @@ async def test_deadline_sweep_cannot_restart_during_or_after_shutdown(tmp_path: 
 
     async def close() -> None:
         follow.return_value.assert_called_once_with()
+        assert task.cancelling()
         manager.ensure_deadline_sweep()
-        assert manager._deadline_task is task
+        assert manager._deadline_task is None
         follow.assert_called_once()
 
     manager.recovery = MagicMock(close=close)
@@ -2268,15 +2270,51 @@ def test_get_approval_store_returns_initialized_store(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_cancelled_shutdown_releases_approval_store(tmp_path: Path) -> None:
-    manager = initialize_approval_store_for_test(test_runtime_paths(tmp_path))
+    """Cancellation cannot release the manager until its active retry and deadline tasks stop."""
+    recovery = ApprovalRecovery(deliver_unavailable_notice=AsyncMock())
+    manager = initialize_approval_store_for_test(test_runtime_paths(tmp_path), cards=MagicMock(), recovery=recovery)
+    retry_stopping = asyncio.Event()
+    release_retry = asyncio.Event()
 
-    with (
-        patch.object(manager, "shutdown", side_effect=asyncio.CancelledError),
-        pytest.raises(asyncio.CancelledError),
-    ):
-        await shutdown_approval_runtime()
+    async def retry_until_cancelled() -> None:
+        try:
+            await asyncio.Future()
+        finally:
+            retry_stopping.set()
+            await release_retry.wait()
 
-    assert get_approval_store() is None
+    with patch.object(recovery, "_run_startup_cleanup_after_delay", new=retry_until_cancelled):
+        recovery._schedule_startup_cleanup_retry()
+    retry = recovery._startup_cleanup_retry
+    assert retry is not None
+    manager.ensure_deadline_sweep()
+    deadline = manager._deadline_task
+    assert deadline is not None
+
+    await asyncio.sleep(0)  # Let both tasks start before cancelling either one.
+    shutdown = asyncio.create_task(shutdown_approval_runtime())
+    try:
+        await asyncio.wait_for(retry_stopping.wait(), timeout=5)
+        shutdown.cancel()
+        await asyncio.sleep(0)
+        assert not retry.done()
+        assert not shutdown.done()
+        assert get_approval_store() is manager
+
+        release_retry.set()
+        with pytest.raises(asyncio.CancelledError):
+            await shutdown
+
+        assert get_approval_store() is None
+        assert retry.done()
+        assert deadline.done()
+        manager.ensure_deadline_sweep()
+        assert manager._deadline_task is None
+    finally:
+        release_retry.set()
+        retry.cancel()
+        deadline.cancel()
+        await asyncio.gather(shutdown, retry, deadline, return_exceptions=True)
 
 
 @pytest.mark.asyncio

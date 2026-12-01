@@ -16,6 +16,7 @@ from weakref import WeakValueDictionary
 from yaml import YAMLError
 
 from mindroom.approval.events import card_approvable
+from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.contacts.parties import party_name, resolve_target
 from mindroom.entity_resolution import owner_matrix_id
@@ -1239,16 +1240,17 @@ class ApprovalManager:
         stop_decided_cards, self._stop_decided_cards = self._stop_decided_cards, None
         if stop_decided_cards is not None:
             stop_decided_cards()
-        if self.recovery is not None:
-            await self.recovery.close()
         task = self._deadline_task
         self._deadline_task = None
         if task is not None:
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
         flushes = tuple(self._decided_flushes)
         for flush in flushes:
             flush.cancel()
+        if self.recovery is not None:
+            await self.recovery.close()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
         await asyncio.gather(*flushes, return_exceptions=True)
 
     def _has_live_work(self) -> bool:
@@ -1374,6 +1376,6 @@ async def shutdown_approval_manager() -> None:
     manager = _MANAGER
     if manager is not None:
         try:
-            await manager.shutdown()
+            await run_coroutine_until_complete(manager.shutdown())
         finally:
             _MANAGER = None
