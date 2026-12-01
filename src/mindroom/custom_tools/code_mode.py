@@ -12,8 +12,6 @@ from functools import partial
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from pydantic import StrictFloat  # noqa: TC002 - the tool's runtime schema uses this annotation.
-
 from mindroom import monty_runtime
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
@@ -57,6 +55,7 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+_COMPUTE_TIMEOUT_SECONDS = 30.0
 _MAX_CALLS = 64
 _UNAVAILABLE = "Code Mode requires an authenticated native agent run with `code_mode` enabled."
 _BLOCKED_TOOLKITS = {
@@ -64,7 +63,7 @@ _BLOCKED_TOOLKITS = {
     "filesystem",
     "python_sandbox",  # Both Monty toolkits share a semaphore; the guest already holds a slot.
     "shell",
-    "workflow_peers",  # A script timeout catches cancellation and can leave the agent running outside its yielded slot.
+    "workflow_peers",  # Native workflow waits can yield the agent's workflow slot.
 }
 _BLOCKED_FUNCTIONS = {
     ("daytona", "daytona_run"),
@@ -470,7 +469,7 @@ class CodeModeTools(Toolkit):
         return replace(function, bind_run=_bind_code_mode_run)
 
     @tool
-    async def code_mode(self, code: str, timeout: StrictFloat | None = None) -> ToolOutcome:  # noqa: ASYNC109
+    async def code_mode(self, code: str) -> ToolOutcome:
         """Compose offered tools and process their results in sandboxed Python. Only prints and the final value are shown.
 
         Call tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs). Failed calls raise RuntimeError.
@@ -479,12 +478,10 @@ class CodeModeTools(Toolkit):
         describe_tool(toolkit, function=None). The latter returns one schema for a function or a list for a toolkit.
         batch(calls, max_concurrent=8) runs a list of (toolkit, function, kwargs) triples concurrently, returning one
         {"ok": True, "result": ...} or {"ok": False, "error": ...} per item in input order. Failures don't undo other calls.
-        No direct OS access, shell, or approval-gated tools. Timeout is in seconds (default 30, maximum 120).
+        No direct OS access, shell, or approval-gated tools.
         """
-        if error := monty_runtime.sandbox_input_error(code, timeout, label="Code Mode"):
+        if error := monty_runtime.sandbox_input_error(code, None, label="Code Mode"):
             return ToolOutcome(content=error, is_error=True)
-        if timeout is not None and timeout > 120:
-            return ToolOutcome(content="Code Mode timeout must be at most 120 seconds.", is_error=True)
         code_session = _SESSION.get()
         if code_session is None:
             return ToolOutcome(content=_UNAVAILABLE, is_error=True)
@@ -501,8 +498,12 @@ class CodeModeTools(Toolkit):
         calls = _ScriptCalls(code_session.host, catalog, target)
         error, value, worker_failed = "", None, False
         try:
-            limit = 30.0 if timeout is None else timeout
-            async with monty_runtime.monty_checkout("Code Mode", limit, 64 * 1024**2) as session:
+            async with monty_runtime.monty_checkout(
+                "Code Mode",
+                _COMPUTE_TIMEOUT_SECONDS,
+                64 * 1024**2,
+                wall_timeout=None,
+            ) as session:
                 value = await _drive(await session.feed_start(code, print_callback=calls.collect_print), calls)
         except (ImportError, FileNotFoundError):
             return ToolOutcome(
