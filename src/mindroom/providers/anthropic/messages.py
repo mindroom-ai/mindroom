@@ -539,14 +539,22 @@ class ClaudeProvider:
                 # Only tool-search results matter here, so the thinking mode does not affect the count.
                 prefix, _ = native_replay_messages_for_route(prefix, route=replay.route, manual_thinking=False)
             loaded -= claude_loaded_tool_names(prefix)
+        effective = sdk_request_body(body.kwargs, _SDK_OPTION_KEYS)
         claude_body_parts(
-            sdk_request_body(body.kwargs, _SDK_OPTION_KEYS),
+            effective,
             body.messages,
             parts,
             loaded=loaded,
             static=not start,
         )
         parts.flag(body.flags)
+        parts.flag(
+            (
+                (effective.get("output_config") or {}).get("format"),
+                effective.get("tool_choice"),
+                self.settings.extended_cache_time,
+            ),
+        )
 
     def _request_body(self, request: ModelRequest) -> _RequestBody:
         """Build the wire body of one request, without its client."""

@@ -921,6 +921,8 @@ async def test_wire_openrouter_claude_prompt_hold_fork_is_read_only(tmp_path: Pa
     )
     m2 = (_msg("system", "System v2."), u1, t1.message, u2)
     t2 = await complete(model, ModelRequest(messages=m2, tools=(_TOOL,), prompt_hold=hold_path))
+    # The model loop, not the wire adapter, stamps cache routing on the completed answer.
+    t2.message.meta = replace(t2.message.meta, cache_routing=cache_routing_digest(model.model_params))
     assert hold_path.exists()
     os.utime(hold_path, (time.time() - 10.0, time.time() - 10.0))
     before = (hold_path.read_bytes(), hold_path.stat().st_mtime_ns)
@@ -978,7 +980,12 @@ async def test_wire_codex_fork_preserves_prompt_cache_key_and_session_id(tmp_pat
         "!room:example.org:$t",
     )
     active = make_codex(exec_id, respond)
-    unbound = make_codex(None, lambda req: (unbound_bodies.append(json.loads(req.content)), respond(req))[1])
+
+    def respond_unbound(request: httpx.Request) -> httpx.Response:
+        unbound_bodies.append(json.loads(request.content))
+        return respond(request)
+
+    unbound = make_codex(None, respond_unbound)
     live = ModelRequest(messages=(*_SYS, _msg("user", "Explain caching.")))
     turn = await complete(active, live)
     stamp_request_identity(turn.message, active, live)

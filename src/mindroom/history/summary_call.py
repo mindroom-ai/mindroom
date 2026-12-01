@@ -324,7 +324,7 @@ async def request_native_compaction(
     request: ModelRequest,
     timeout_seconds: float,
     on_usage: SummaryUsageRecorder,
-) -> tuple[dict[str, Any], MessageMetrics] | None:
+) -> tuple[dict[str, Any], MessageMetrics]:
     """Request one replayable checkpoint and reject incomplete, rewritten, or non-compaction replies."""
     assert request.native_compaction is not None
     turn = await request_compaction_turn(
@@ -333,15 +333,17 @@ async def request_native_compaction(
         timeout_seconds=timeout_seconds,
         on_usage=on_usage,
     )
+    item = on_demand_checkpoint_item(checkpoint_items(turn.message, request.native_compaction.route))
     if (
-        turn.stop_reason not in {None, "end", "compaction"}
+        item is None
+        or turn.stop_reason not in {None, "end", "compaction"}
         or turn.tool_calls
         or turn.message.meta.attempt_rewritten
         or turn.message.meta.fallback_model is not None
     ):
-        return None
-    item = on_demand_checkpoint_item(checkpoint_items(turn.message, request.native_compaction.route))
-    return (item, turn.usage) if item is not None else None
+        msg = "The provider did not return a valid native compaction checkpoint."
+        raise CompactionSummaryIncompleteError(msg)
+    return item, turn.usage
 
 
 async def request_compaction_summary(

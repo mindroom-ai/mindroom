@@ -109,7 +109,7 @@ def _utterance_line(said: Utterance) -> TranscriptLine:
     )
 
 
-def compaction_transcript(runs: Sequence[AnyRunRecord]) -> tuple[TranscriptLine, ...]:
+def _compaction_transcript(runs: Sequence[AnyRunRecord]) -> tuple[TranscriptLine, ...]:
     """Return what was said in ``runs``, oldest first, as compaction hooks read it."""
     return tuple(_utterance_line(said) for run in runs for said in utterances(run))
 
@@ -161,10 +161,10 @@ def projected_messages_transcript(
                     seen_stored_ids.add(msg.id)
                     lines.extend(stored_lines_by_msg_id[msg.id])
             else:
-                lines.extend(compaction_transcript([RunRecord(run_id="", messages=[msg])]))
+                lines.extend(_compaction_transcript([RunRecord(run_id="", messages=[msg])]))
     if current_messages:
         lines.extend(
-            compaction_transcript(
+            _compaction_transcript(
                 [
                     RunRecord(
                         run_id="",
@@ -288,7 +288,7 @@ async def compact_scope_history(
         resolved_workspace = await emit_compaction_hook(
             event_name=EVENT_COMPACTION_BEFORE,
             scope=scope,
-            transcript=compaction_transcript(included_runs) if hooks_registered else (),
+            transcript=_compaction_transcript(included_runs) if hooks_registered else (),
             session_id=session.session_id,
             token_count_before=before_tokens,
             kind=kind,
@@ -302,7 +302,7 @@ async def compact_scope_history(
         remaining_runs: Sequence[AnyRunRecord],
     ) -> None:
         if hooks_registered:
-            compacted_transcript.extend(compaction_transcript(chunk.included_runs))
+            compacted_transcript.extend(_compaction_transcript(chunk.included_runs))
         if progress is None or not remaining_runs:
             return
         snapshot = replace(
@@ -543,7 +543,7 @@ async def compact_running_turn(
         messages=list(fold.messages),
         metadata=fold.run.metadata,
     )
-    transcript = compaction_transcript([*basis.runs, folded_run]) if compaction_hooks_registered() else ()
+    transcript = _compaction_transcript([*basis.runs, folded_run]) if compaction_hooks_registered() else ()
     resolved_workspace = await emit_compaction_hook(
         event_name=EVENT_COMPACTION_BEFORE,
         scope=scope,
@@ -632,7 +632,6 @@ __all__ = [
     "compact_running_turn",
     "compact_scope_history",
     "compaction_hooks_registered",
-    "compaction_transcript",
     "emit_compaction_hook",
     "iso_utc_now",
     "projected_messages_transcript",

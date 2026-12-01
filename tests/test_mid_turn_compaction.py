@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Never
 from uuid import uuid4
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.agent_loop.model_loop import LoopHooks, LoopState, SendRequest
 from mindroom.agent_loop.run import run_agent
@@ -544,7 +545,13 @@ async def test_client_triggered_native_route_folds_warm_tool_loop_at_trigger(
         capabilities=Capabilities(native_compaction_client_triggered=True, prompt_cache=ELASTIC_PROMPT_CACHE),
     )
     install_model_providers(monkeypatch, {"default": model})
-    await _run(_Agent(model, config, paths, native_compaction=native), "Do the task")
+    with capture_logs() as logs:
+        await _run(_Agent(model, config, paths, native_compaction=native), "Do the task")
+
+    (fold_log,) = [
+        event for event in logs if event["event"] == "Client-triggered mid-turn compaction used a text summary"
+    ]
+    assert fold_log["log_level"] == "info"
 
     original, fork, resumed = model.requests
     assert original.native_compaction == fork.native_compaction == native

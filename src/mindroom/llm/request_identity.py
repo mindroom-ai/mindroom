@@ -30,12 +30,23 @@ _UNSENT_FIELDS = frozenset({"id", "created_at", "from_history", "metrics"})
 
 
 def cache_routing_digest(model_params: Mapping[str, Any]) -> str | None:
-    """Return the SHA-256 hex digest of ``(prompt_cache_key, session_id)`` when either is set, else ``None``."""
+    """Fingerprint the cache key, session, and retention when the provider uses them."""
     key = model_params.get("prompt_cache_key")
     session_id = model_params.get("session_id")
-    if key is None and session_id is None:
+    extended = model_params.get("extended_cache_time")
+    params = model_params.get("request_params") or {}
+    extra = params.get("extra_body", model_params.get("extra_body")) or {}
+    retention = extra.get(
+        "prompt_cache_retention",
+        params.get("prompt_cache_retention", model_params.get("prompt_cache_retention")),
+    )
+    if key is None and session_id is None and extended is None and retention is None:
         return None
-    return hashlib.sha256(stable_serialize([key, session_id]).encode("utf-8", "surrogatepass")).hexdigest()
+    # Keep existing cache-key/session stamps interoperable when the route has no retention setting.
+    routing = [key, session_id]
+    if extended is not None or retention is not None:
+        routing += [extended, retention]
+    return hashlib.sha256(stable_serialize(routing).encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def request_prefixes(

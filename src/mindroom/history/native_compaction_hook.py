@@ -17,7 +17,7 @@ from mindroom.history.request_size import RequestSizer, request_sizer
 from mindroom.hooks import EVENT_COMPACTION_AFTER
 from mindroom.logging_config import get_logger
 from mindroom.model_usage import context_input_tokens_from_counts, message_context_tokens
-from mindroom.native_compaction import extract_native_checkpoint, native_replay
+from mindroom.native_compaction import after_checkpoint_items, extract_native_checkpoint, native_replay
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -63,7 +63,7 @@ def native_compaction_after_turn_hook(
                 sizer=sizer,
             )
             runs = session_runs if isinstance(session_runs, Sequence) else session_runs()
-            transcript = _native_transcript(
+            transcript = native_transcript(
                 sent_request,
                 state.record,
                 checkpoint.route,
@@ -125,7 +125,7 @@ async def _token_count_after(
     return await asyncio.to_thread(model.request_tokens, state.request())
 
 
-def _native_transcript(
+def native_transcript(
     sent_request: ModelRequest,
     record: AnyRunRecord,
     route: str,
@@ -135,15 +135,16 @@ def _native_transcript(
     session_runs: Sequence[AnyRunRecord] = (),
 ) -> tuple[TranscriptLine, ...]:
     """Project the pre-compaction messages covered by this native checkpoint into compaction transcript lines."""
-    replayed = native_replay(
-        sent_request.messages,
-        route,
-        reset_scope=reset_scope,
-        stripped=stripped,
-    ).messages
+    replay = native_replay(sent_request.messages, route, reset_scope=reset_scope, stripped=stripped)
+    replayed = replay.messages
+    if 0 <= replay.boundary < len(sent_request.messages):
+        anchor = sent_request.messages[replay.boundary]
+        if after_checkpoint_items(anchor, route):
+            # The wire uses this message as the checkpoint carrier, not as a repeat of the original answer.
+            replayed = [message for message in replayed if message is not anchor]
     history = [msg for msg in replayed if msg.from_history]
     current = [msg for msg in replayed if not msg.from_history]
     return projected_messages_transcript(history, current, record=record, session_runs=session_runs)
 
 
-__all__ = ["native_compaction_after_turn_hook"]
+__all__ = ["native_compaction_after_turn_hook", "native_transcript"]

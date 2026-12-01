@@ -175,6 +175,8 @@ class ResponsesAdapter:
             static=not start,
         )
         parts.flag(request.native_compaction.route if request.native_compaction is not None else None)
+        if (retention := body.get("prompt_cache_retention")) is not None:
+            parts.flag(retention)
 
     def _marked(self, failure: ProviderError) -> ProviderError:
         """Mark OpenRouter's rejection of encrypted replay items, as an HTTP 400 or as a failed response's error."""

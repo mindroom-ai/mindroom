@@ -13,15 +13,17 @@ import httpx
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.agent_loop.model_loop import LoopHooks
 from mindroom.config.agent import TeamConfig
 from mindroom.config.models import CompactionConfig, CompactionOverrideConfig, ModelConfig
 from mindroom.config.resolution import entity_model_name
 from mindroom.history.compaction import ConversationChangedError
 from mindroom.history.idle_compaction import compact_idle_scope
+from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.native import configure_native_history, restore_native_history, with_native_history
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.replay import compaction_marker
-from mindroom.history.request_messages import scope_history_messages
+from mindroom.history.request_messages import replayed_history, scope_history_messages
 from mindroom.history.request_size import request_sizer
 from mindroom.history.runtime import (
     _ScopeCompactionLifecycleResult,
@@ -34,8 +36,14 @@ from mindroom.history.summarizer import SummaryModel, summarize_chunk
 from mindroom.history.summary_call import CompactionSummaryIncompleteError, SummaryBudgetExceededError
 from mindroom.history.summary_fork import remember_fork_frame, warm_frame_key
 from mindroom.history.summary_message import compaction_summary_message
-from mindroom.history.types import HistoryScope, ScopeSummary
-from mindroom.hooks import EVENT_COMPACTION_AFTER, CompactionHookContext, HookRegistry, hook
+from mindroom.history.types import (
+    CompactionLifecycleFailure,
+    CompactionLifecycleStart,
+    CompactionOutcome,
+    HistoryScope,
+    ScopeSummary,
+)
+from mindroom.hooks import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE, CompactionHookContext, HookRegistry, hook
 from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.messages import EMPTY_META, Message, MessageMeta
 from mindroom.llm.provider import ModelRequest, NativeCompactionReplay
@@ -56,9 +64,11 @@ from mindroom.native_compaction import (
 from mindroom.providers.assistant_turn import stamp_model
 from mindroom.providers.openai.responses_wire import conversation_digest
 from mindroom.providers.registry import build_model_provider
+from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_agent_state_storage, create_state_storage
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from tests.agent_loop.helpers import run_loop, spec
 from tests.conftest import install_model_providers, request_frame, runtime_paths_for, seed_session
 from tests.fakes.scripted_model import tool_call
 from tests.fakes.summary_model import summary_model
@@ -98,7 +108,6 @@ if TYPE_CHECKING:
     from mindroom.history.runtime import PreparedScopeHistory
     from mindroom.history.types import (
         CompactionLifecycle,
-        CompactionOutcome,
         HistoryPreparationInputs,
         NativeHistory,
         PreparedHistoryState,
@@ -1087,7 +1096,13 @@ def _native_scope_fixture(
                 Message(role="tool", tool_call_id=call["id"], tool_name="read_file", content=prefix_text),
             ),
         )
-    earlier_messages.append(Message(role="assistant", content="Original earlier answer."))
+    earlier_answer = Message(role="assistant", content="Original earlier answer.", created_at=_WARM_AT - 60)
+    stamp_request_identity(
+        earlier_answer,
+        model,
+        ModelRequest(messages=tuple(earlier_messages), native_compaction=native),
+    )
+    earlier_messages.append(earlier_answer)
     earlier = _completed_run("earlier", messages=earlier_messages)
     current = Message(role="user", content="Please confirm completion.")
     counts = TokenCounts(input_tokens=reported_tokens, output_tokens=10, cache_read_tokens=min(2_000, reported_tokens))
@@ -1326,7 +1341,7 @@ async def test_foreground_claude_does_not_dispatch_a_tiny_or_oversized_prefix(
     oversized: bool,
 ) -> None:
     """A huge incoming turn cannot by itself justify native compaction; an unfit prefix cannot be sent."""
-    wire = Wire()
+    wire = Wire(sse_reply([{"type": "text", "text": "Answer the new prompt."}]))
     model = route_provider("anthropic", tmp_path, wire)
     native = native_settings(model, threshold=10_000)
     assert native is not None
@@ -1340,8 +1355,43 @@ async def test_foreground_claude_does_not_dispatch_a_tiny_or_oversized_prefix(
     portable = summary_model("Fallback summary.")
     install_model_providers(monkeypatch, {"default": portable})
     frame = _FRAME if oversized else request_frame("Incoming prompt. " * 5_000)
-    await _prepare(model, config, context, frame=frame)
+    prepared = await _prepare(model, config, context, frame=frame)
     assert not wire.requests
+    if oversized:
+        return
+
+    resolved = finalize_history_preparation(prepared_scope_history=prepared, frame=frame, pipeline_timing=None)
+    assert resolved.compaction_decision.reason == "trigger_unreachable"
+    settings = prepared.resolved_inputs.history_settings
+    session = context.session
+    assert session is not None
+    history, summary = replayed_history(session, _SCOPE, settings, resolved.replay_plan)
+    first = frame.request(history=history, summary=summary, native=resolved.native_history)
+    assert first.native_compaction is not None
+    before_request = mid_turn_compaction_hook(
+        config=config,
+        runtime_paths=runtime_paths_for(config),
+        scope=_SCOPE,
+        model_name="default",
+        model=model,
+        history_settings=settings,
+        storage=RunStorage(store=context.storage, session=session, scope=_SCOPE),
+        replay_plan=resolved.replay_plan,
+        prompt_id=frame.turn.prompt.id,
+        lifecycle=None,
+        turn_recorder=None,
+        inputs=prepared.resolved_inputs,
+    )
+    await run_loop(
+        spec(model),
+        list(first.messages),
+        hooks=LoopHooks(before_request=(before_request,)),
+        request_template=first,
+    )
+    assert not portable.requests
+    assert len(wire.requests) == 1
+    assert "Brief prior work." in str(wire.body()["messages"])
+    assert "compaction" not in wire.body()
 
 
 @pytest.mark.asyncio
@@ -1361,7 +1411,8 @@ async def test_direct_claude_foreground_compacts_the_persisted_prefix_or_falls_b
     config, context, _warm = _native_scope_fixture(tmp_path, model, native)
     portable = summary_model("Portable fallback.")
     install_model_providers(monkeypatch, {"default": portable})
-    prepared = await _prepare(model, config, context)
+    lifecycle = RecordingCompactionLifecycle()
+    prepared = await _prepare(model, config, context, lifecycle=lifecycle)
     assert len(wire.requests) == 1
     assert "Continue" not in str(wire.body()["messages"])  # the new user prompt was not summarized
     session = context.session
@@ -1378,6 +1429,124 @@ async def test_direct_claude_foreground_compacts_the_persisted_prefix_or_falls_b
         assert session.summary is not None
         assert session.summary.text == "Portable fallback."
         assert prepared.compaction_reply_outcome == "success"
+        (failure,) = [event for event in lifecycle.events if isinstance(event, CompactionLifecycleFailure)]
+        assert "valid native compaction checkpoint" in failure.failure_reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("notices", [True, False])
+async def test_foreground_native_provider_failure_reports_the_error_and_falls_back(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    notices: bool,
+) -> None:
+    """A failed native call falls back whether or not the reply can show compaction notices."""
+    wire = Wire(
+        httpx.Response(
+            529,
+            json={
+                "type": "error",
+                "error": {
+                    "type": "overloaded_error",
+                    "message": "The compaction endpoint is overloaded.",
+                },
+            },
+        ),
+    )
+    model = route_provider("anthropic", tmp_path, wire)
+    native = native_settings(model, threshold=10_000)
+    assert native is not None
+    config, context, _warm = _native_scope_fixture(tmp_path, model, native)
+    lifecycle = RecordingCompactionLifecycle() if notices else None
+    portable = summary_model("Portable fallback.")
+    install_model_providers(monkeypatch, {"default": portable})
+
+    prepared = await _prepare(model, config, context, lifecycle=lifecycle)
+
+    assert prepared.compaction_reply_outcome == "success"
+    assert len(wire.requests) == len(portable.requests) == 1
+    if lifecycle is not None:
+        (failure,) = [event for event in lifecycle.events if isinstance(event, CompactionLifecycleFailure)]
+        assert failure.status == "failed"
+        assert "compaction endpoint is overloaded" in failure.failure_reason
+        assert completed_outcome(lifecycle).summary == "Portable fallback."
+
+
+@pytest.mark.asyncio
+async def test_ineligible_native_anchor_does_not_start_a_foreground_notice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a newer user message makes the assistant ineligible, only the portable attempt reports a lifecycle."""
+    wire = Wire()
+    model = route_provider("anthropic", tmp_path, wire)
+    native = native_settings(model, threshold=10_000)
+    assert native is not None
+    config, context, _warm = _native_scope_fixture(tmp_path, model, native)
+    assert context.session is not None
+    trailing_user = _completed_run("last", messages=[Message(role="user", content="Please also check the test.")])
+    context.storage.save_run(context.session, trailing_user, record_usage=False)
+    lifecycle = RecordingCompactionLifecycle()
+    install_model_providers(monkeypatch, {"default": summary_model("Portable summary.")})
+
+    await _prepare(model, config, context, lifecycle=lifecycle)
+
+    assert [type(event) for event in lifecycle.events] == [CompactionLifecycleStart, CompactionOutcome]
+    assert not wire.requests
+
+
+@pytest.mark.asyncio
+async def test_successive_native_checkpoint_hooks_see_only_new_work(tmp_path: Path) -> None:
+    """Both hooks observe only the active replay; the earlier checkpoint's carrier is not the old answer."""
+    wire = Wire(httpx.Response(200, json=claude_message([_SIGNED], stop_reason="compaction")))
+    model = route_provider("anthropic", tmp_path, wire)
+    config, paths = _make_config(
+        tmp_path,
+        defaults_compaction=CompactionConfig(threshold_tokens=8_000),
+        models={"default": ModelConfig(provider="anthropic", id=model.identity.id, context_window=120_000)},
+    )
+    db = create_agent_state_storage("test_agent", tmp_path)
+    session = _session("session")
+    context = ScopeSessionContext(_SCOPE, db, session, session.session_id, lambda: db)
+    observed: list[CompactionHookContext] = []
+
+    @hook(EVENT_COMPACTION_BEFORE)
+    async def before(event: CompactionHookContext) -> None:
+        observed.append(event)
+
+    @hook(EVENT_COMPACTION_AFTER)
+    async def after(event: CompactionHookContext) -> None:
+        observed.append(event)
+
+    registry = HookRegistry.from_plugins([_plugin("native-observers", [before, after])])
+    runtime = _hook_runtime_context(
+        config=config,
+        runtime_paths=paths,
+        registry=registry,
+        session_id=session.session_id,
+    )
+    with tool_runtime_context(runtime):
+        for label in ("a", "b"):
+            run = _completed_run(
+                label,
+                messages=[
+                    Message(role="user", content=f"Run {label} details. {_LONG_PREFIX}"),
+                    Message(role="assistant", content=f"Answer {label}."),
+                ],
+            )
+            run.user_id = f"@{label}:localhost"
+            db.save_run(session, run, record_usage=False)
+            await _prepare(model, config, context)
+
+    assert len(wire.requests) == 2
+    assert len(observed) == 4
+    for pair, label in ((observed[:2], "a"), (observed[2:], "b")):
+        for event in pair:
+            question, answer = event.transcript
+            assert question.sender == f"@{label}:localhost"
+            assert question.text.startswith(f"Run {label} details.")
+            assert answer.text == f"Answer {label}."
 
 
 @pytest.mark.asyncio
@@ -1524,3 +1693,72 @@ async def test_native_idle_frame_is_skipped_after_summary_model_hot_reload(tmp_p
         )
     assert any(log.get("fork_skip_reason") == "native_compaction_active" for log in logs)
     assert not wire.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", ["format", "tool_choice", "retention"])
+async def test_queued_claude_native_compaction_refuses_cache_policy_drift(tmp_path: Path, changed: str) -> None:
+    """The same route is not a warm cache proof after its shaping settings or retention were reloaded."""
+    old, new = {
+        "format": (
+            {
+                "request_params": {
+                    "extra_body": {
+                        "output_config": {
+                            "format": {
+                                "type": "json_schema",
+                                "schema": {"type": "object"},
+                            },
+                        },
+                    },
+                },
+            },
+            {},
+        ),
+        "tool_choice": ({"request_params": {"tool_choice": {"type": "any"}}}, {}),
+        "retention": ({"extended_cache_time": False}, {"extended_cache_time": True}),
+    }[changed]
+    wire = Wire()
+    original = route_provider("anthropic", tmp_path, wire, extra_kwargs=old)
+    model = route_provider("anthropic", tmp_path, wire, extra_kwargs=new)
+    native = native_settings(original, threshold=32_000)
+    assert native is not None
+    config, context, warm = _native_scope_fixture(tmp_path, original, native)
+    assert context.session is not None
+    request = replace(warm, messages=tuple(message for run in context.session.runs for message in run.messages))
+    assert request_sizer(original, config, "default").size(request, now=_WARM_AT + 10).cache.is_warm
+    age = 3_000 if changed == "retention" else 10
+    sizing = request_sizer(model, config, "default").size(request, now=_WARM_AT + age)
+    assert not sizing.cache.is_warm
+    if changed == "retention":
+        assert sizing.cache.is_cold
+
+    async def commit(append: Callable[[], Awaitable[bool]]) -> bool:
+        return await append()
+
+    assert (
+        await compact_idle_scope(
+            context,
+            _inputs(config),
+            model,
+            config,
+            idle_threshold=8_000,
+            guard_commit=commit,
+            clock=lambda: _WARM_AT + age,
+        )
+        is None
+    )
+    assert not wire.requests
+
+
+def test_responses_cache_key_includes_effective_retention(tmp_path: Path) -> None:
+    """A raw retention override must change request identity without changing token counts."""
+    original = responses_adapter(tmp_path, prompt_cache_retention="in_memory")
+    reloaded = responses_adapter(
+        tmp_path,
+        prompt_cache_retention="in_memory",
+        request_params={"extra_body": {"prompt_cache_retention": "24h"}},
+    )
+    request = ModelRequest(messages=(Message(role="user", content="Same input."),))
+    assert original.context_key(request) != reloaded.context_key(request)
+    assert original.request_tokens(request) == reloaded.request_tokens(request)
