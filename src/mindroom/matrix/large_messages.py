@@ -611,23 +611,6 @@ def _create_preview(
     return _prefix_by_bytes(text, target_bytes) + continuation_indicator
 
 
-def _build_file_content(
-    preview_text: str,
-    size_limit: int,
-    file_info: dict[str, Any] | None,
-) -> dict[str, Any]:
-    """Build an ``m.file`` preview for a full-content JSON sidecar."""
-    preview = _create_preview(preview_text, size_limit - _LARGE_MESSAGE_PREVIEW_OVERHEAD_BYTES)
-    modified_content: dict[str, Any] = {
-        "msgtype": "m.file",
-        "body": preview,
-        "filename": "message-content.json",
-    }
-    if file_info is not None:
-        modified_content["info"] = file_info
-    return modified_content
-
-
 def _sidecar_upload_has_common_metadata(file_info: dict[str, Any]) -> bool:
     size = file_info.get("size")
     mimetype = file_info.get("mimetype")
@@ -833,34 +816,14 @@ async def upload_json_sidecar(
     return mxc_uri, file_info
 
 
-def _build_text_fallback_content(
-    source_content: dict[str, Any],
-    preview_text: str,
-    size_limit: int,
-    *,
-    sidecar_required: bool,
-    formatted_body: str | None = None,
-    truncate_to_preview_limit: bool = True,
-) -> dict[str, Any]:
-    """Build a text preview when the full-content sidecar is unavailable, unless the message must keep its sidecar."""
-    if sidecar_required:
-        msg = "Large message needs a sidecar, which could not be used"
-        raise MatrixEventTooLargeError(msg)
-    body = preview_text
-    if truncate_to_preview_limit:
-        preview_limit = max(0, size_limit - _LARGE_MESSAGE_PREVIEW_OVERHEAD_BYTES)
-        body = _create_preview(preview_text, preview_limit, continuation_indicator=_SIDECAR_UPLOAD_FALLBACK_INDICATOR)
-    preview_content: dict[str, Any] = {
+def _text_preview_base(source_content: dict[str, Any], body: str) -> dict[str, Any]:
+    """Build the text and metadata shared by minimum envelopes and fallback previews."""
+    preview: dict[str, Any] = {
         "msgtype": "m.notice" if source_content.get("msgtype") == "m.notice" else "m.text",
         "body": body,
     }
-    _copy_preview_metadata(source_content, preview_content)
-    if isinstance(formatted_body, str):
-        preview_content.update(
-            format="org.matrix.custom.html",
-            formatted_body=formatted_body if body == preview_text else markdown_to_html(body),
-        )
-    return preview_content
+    _copy_preview_metadata(source_content, preview)
+    return preview
 
 
 def _ensure_minimum_preview_can_fit(
@@ -880,9 +843,7 @@ def _ensure_minimum_preview_can_fit(
     if "body" not in source_content:
         msg = f"Matrix event without text exceeds the event size limit in room {room_id}"
         raise MatrixEventTooLargeError(msg)
-    preview_msgtype = "m.notice" if source_content.get("msgtype") == "m.notice" else "m.text"
-    minimum_preview: dict[str, Any] = {"msgtype": preview_msgtype, "body": ""}
-    _copy_preview_metadata(source_content, minimum_preview)
+    minimum_preview = _text_preview_base(source_content, "")
 
     if is_edit:
         minimum_event = _wrap_large_edit(content, source_content, minimum_preview)
@@ -947,16 +908,21 @@ def _fit_large_message_text_fallback(
     calculate_event_size: Callable[[dict[str, Any]], int],
 ) -> dict[str, Any]:
     """Prefer a complete answer to a truncated one; keep HTML when completeness is equal."""
+    if sidecar_required:
+        msg = "Large message needs a sidecar, which could not be used"
+        raise MatrixEventTooLargeError(msg)
 
     def fit(formatted_body: str | None, *, truncate_to_preview_limit: bool) -> dict[str, Any]:
-        preview = _build_text_fallback_content(
-            source_content,
-            fallback_text,
-            size_limit,
-            sidecar_required=sidecar_required,
-            formatted_body=formatted_body,
-            truncate_to_preview_limit=truncate_to_preview_limit,
-        )
+        body = fallback_text
+        if truncate_to_preview_limit:
+            body = _create_preview(
+                fallback_text,
+                max(0, size_limit - _LARGE_MESSAGE_PREVIEW_OVERHEAD_BYTES),
+                continuation_indicator=_SIDECAR_UPLOAD_FALLBACK_INDICATOR,
+            )
+        preview = _text_preview_base(source_content, body)
+        if formatted_body is not None:
+            preview.update(format="org.matrix.custom.html", formatted_body=formatted_body)
         return _fit_large_message_preview(
             content,
             source_content,
@@ -1259,8 +1225,7 @@ async def prepare_large_message(
     )
 
     mxc_uri, file_info = await upload_sidecar()
-    modified_content = _build_file_content(preview_text, size_limit, file_info)
-
+    modified_content = None
     sidecar_usable = sidecar_upload_is_usable(
         mxc_uri,
         file_info,
@@ -1269,9 +1234,13 @@ async def prepare_large_message(
 
     fallback_log = "large_message_sidecar_unavailable_using_text_fallback"
     if sidecar_usable:
-        if source_content.get("msgtype") == "m.notice":
-            # A notice's preview stays a notice, so the push rule that keeps notices quiet still matches it.
-            modified_content["msgtype"] = "m.notice"
+        modified_content = {
+            # Keep notice previews quiet under the existing push rule.
+            "msgtype": "m.notice" if source_content.get("msgtype") == "m.notice" else "m.file",
+            "body": _create_preview(preview_text, size_limit - _LARGE_MESSAGE_PREVIEW_OVERHEAD_BYTES),
+            "filename": "message-content.json",
+            "info": file_info,
+        }
         _copy_preview_metadata(source_content, modified_content)
         _add_sidecar_metadata(
             modified_content,
@@ -1299,10 +1268,10 @@ async def prepare_large_message(
         except MatrixEventTooLargeError:
             # The server chooses the final MXC URI, so its exact sidecar envelope cannot be proven before upload.
             # The empty text envelope was proven above; fall back instead of uploading again on the next attempt.
-            sidecar_usable = False
+            modified_content = None
             fallback_log = "large_message_sidecar_envelope_too_large_using_text_fallback"
 
-    if not sidecar_usable:
+    if modified_content is None:
         logger.warning(
             fallback_log,
             room_id=room_id,

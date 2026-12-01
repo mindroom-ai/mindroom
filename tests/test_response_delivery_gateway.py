@@ -1941,7 +1941,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         uploaded = healthy.upload.await_args.kwargs["data_provider"](None, None).read()
         full = json.loads(decrypt_attachment(uploaded, file["key"]["k"], file["hashes"]["sha256"], file["iv"]))
         assert (full["m.new_content"] if existing_event_id is not None else full) == original
-        assert not await alice.update_unattempted_matrix_delivery(
+        await alice.update_unattempted_matrix_delivery(
             delivery_id=frozen.delivery_id,
             stage=frozen.stage,
             payload={"body": "must not replace"},

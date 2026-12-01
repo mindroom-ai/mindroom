@@ -194,7 +194,7 @@ class _PreparedWirePayload:
     continuation_payloads: tuple[dict[str, Any], ...] = ()
     # Whether the content is a preview of a message too large for one event, not the message itself.
     previews: bool = False
-    deferred: bool = False
+    deferred: MatrixDeliveryFailure | None = None
 
 
 def _result_with_segment_payloads(
@@ -203,7 +203,7 @@ def _result_with_segment_payloads(
 ) -> dict[str, object] | None:
     """Store preparation state in the local outbox result, never on Matrix."""
     if isinstance(prepared, _PreparedWirePayload):
-        if prepared.deferred:
+        if prepared.deferred is not None:
             return {**(result or {}), _WIRE_PREPARATION_PENDING_KEY: True}
         if prepared.continuation_payloads:
             return {**(result or {}), _SEGMENT_PAYLOADS_RESULT_KEY: list(prepared.continuation_payloads)}
@@ -1045,7 +1045,7 @@ class DeliveryGateway:
             preparation_failure = None
             content = prepared.content
         delivery_result = _result_with_segment_payloads(request.delivery_result, prepared)
-        defer_send = isinstance(prepared, _PreparedWirePayload) and prepared.deferred
+        deferred = prepared.deferred if isinstance(prepared, _PreparedWirePayload) else None
 
         try:
             event_id = await self._response_delivery(send, handoff=self.deps.turn_handoff).deliver(
@@ -1059,20 +1059,13 @@ class DeliveryGateway:
                     _matrix_delivery_failure_reason(preparation_failure) if preparation_failure is not None else None
                 ),
                 turn_key=request.delivery_turn_key,
-                defer_send=defer_send,
+                defer_send=deferred is not None,
             )
         except _DeliveryRefusedError as exc:
             return exc.failure
         if event_id is None:
             # A deferred row is owed to recovery. A withdrawn or permanently failed row is not.
-            return (
-                MatrixDeliveryFailure(
-                    MatrixDeliveryFailureKind.SEND_EXCEPTION,
-                    "Failed to upload Matrix message sidecar",
-                )
-                if defer_send
-                else preparation_failure
-            )
+            return deferred or preparation_failure
         if requested_delivery is not None and requested_delivery.event_id == event_id:
             return requested_delivery
         # The delivery was already acknowledged, so nothing was sent and the
@@ -1163,7 +1156,7 @@ class DeliveryGateway:
                 permanent_failure_reason=failure_reason,
                 # Wrapped when the row is claimed, if the reply's create binds an event by then.
                 new_text=wrapped_text if not edits and stage is not DeliveryStage.INITIAL else None,
-                defer_send=isinstance(prepared, _PreparedWirePayload) and prepared.deferred,
+                defer_send=isinstance(prepared, _PreparedWirePayload) and prepared.deferred is not None,
             )
 
         recorded: list[ReplyRowEnqueue] = []
@@ -2639,11 +2632,8 @@ class DeliveryGateway:
             )
             return _PreparedWirePayload(content=prepared, previews=prepared is not wire_content)
         except MatrixSidecarUploadError as error:
-            return (
-                _PreparedWirePayload(content=wire_content, deferred=True)
-                if not for_recovery
-                else MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, str(error))
-            )
+            failure = MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, str(error))
+            return failure if for_recovery else _PreparedWirePayload(content=wire_content, deferred=failure)
         except MatrixEventTooLargeError as error:
             return MatrixDeliveryFailure(MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE, str(error))
 

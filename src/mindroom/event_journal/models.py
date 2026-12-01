@@ -478,6 +478,11 @@ class MatrixDelivery:
         return self.permanent_failure_reason is not None
 
     @property
+    def resolved(self) -> bool:
+        """Return whether delivery was acknowledged, permanently refused, or retired."""
+        return self.acknowledged_event_id is not None or self.permanently_failed or self.retired
+
+    @property
     def has_interactive_prompt(self) -> bool:
         """Return whether this frozen payload carries an interactive prompt."""
         return INTERACTIVE_PROMPT_KEY in self.payload

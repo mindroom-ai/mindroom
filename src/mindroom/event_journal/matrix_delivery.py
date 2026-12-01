@@ -463,13 +463,7 @@ class MatrixDeliveryWorker:
         if self.prepare_before_claim is None:
             return None
         pending = await self.store.load_matrix_delivery(delivery_id=delivery_id, stage=stage)
-        if (
-            pending is None
-            or pending.attempted
-            or pending.retired
-            or pending.permanently_failed
-            or pending.acknowledged_event_id is not None
-        ):
+        if pending is None or pending.attempted or pending.resolved:
             return None
         try:
             if await self.prepare_before_claim(pending):
@@ -523,12 +517,7 @@ class MatrixDeliveryWorker:
         )
         if claimed.reply_id is not None and self.reply_row_resolved is not None:
             stored = await self.store.load_matrix_delivery(delivery_id=delivery_id, stage=stage)
-            if (
-                stored is None
-                or stored.acknowledged_event_id is not None
-                or stored.permanently_failed
-                or stored.retired
-            ):
+            if stored is None or stored.resolved:
                 self.reply_row_resolved(claimed.reply_id)
         return outcome
 

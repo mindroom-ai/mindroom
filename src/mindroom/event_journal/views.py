@@ -641,9 +641,9 @@ class MatrixDeliveryView(_MembershipEpochView):
         stage: DeliveryStage,
         payload: Mapping[str, object],
         result: Mapping[str, object] | None,
-    ) -> bool:
+    ) -> None:
         """Install a prepared payload only while the delivery is live and unclaimed."""
-        return await self._write(
+        await self._write(
             outbox.update_unattempted_payload,
             delivery_id=delivery_id,
             stage=stage,

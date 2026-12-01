@@ -1946,24 +1946,17 @@ class FakeOutbox:
         stage: DeliveryStage,
         payload: Mapping[str, object],
         result: Mapping[str, object] | None,
-    ) -> bool:
+    ) -> None:
         """Install a prepared payload only while the delivery is live and unclaimed."""
         key = (delivery_id, stage.value)
         row = self.rows.get(key)
-        if (
-            row is None
-            or row.attempted
-            or row.retired
-            or row.acknowledged_event_id is not None
-            or row.permanently_failed
-        ):
-            return False
+        if row is None or row.attempted or row.resolved:
+            return
         self.rows[key] = replace(
             row,
             payload=matrix_delivery_payload(self.principal_id, delivery_id, stage, payload),
             result=result,
         )
-        return True
 
     async def record_permanent_matrix_delivery_failure(
         self,
@@ -2257,9 +2250,9 @@ class DiesAfterAcknowledgement:
         stage: DeliveryStage,
         payload: Mapping[str, object],
         result: Mapping[str, object] | None,
-    ) -> bool:
+    ) -> None:
         """Install a prepared payload before the wrapped store claims it."""
-        return await self.inner.update_unattempted_matrix_delivery(
+        await self.inner.update_unattempted_matrix_delivery(
             delivery_id=delivery_id,
             stage=stage,
             payload=payload,
