@@ -42,9 +42,8 @@ from mindroom.matrix.provisioning_env import (
     provisioning_url_from_env,
     registration_token_from_env,
 )
-from mindroom.model_defaults import ANTHROPIC_BASE_URL_DEFAULT
 from mindroom.providers.credentials import (
-    anthropic_auth_header_overrides_key,
+    env_auth_header_override,
     model_uses_own_credential,
     unset_api_key_variable,
 )
@@ -735,23 +734,27 @@ def _check_shared_key(
         # `_check_providers` already warned about the missing variable.
         return 0, 0, 0
     variables = _endpoint_variables(env_key, runtime_paths)
-    if provider == "anthropic" and anthropic_auth_header_overrides_key(runtime_paths):
-        variables.append("ANTHROPIC_CUSTOM_HEADERS")
+    for model in models.values():
+        client_params = (model.extra_kwargs or {}).get("client_params")
+        if variable := env_auth_header_override(provider, runtime_paths, client_params):
+            variables.append(variable)
+            break
+    consumers = _models_reading_shared_key(models, runtime_paths, policy_enabled=policy_enabled)
     consumer_settings = [
-        _endpoint_settings({"host": model.host, "extra_kwargs": model.extra_kwargs}, f"models.{name}")
-        for name, model in _models_reading_shared_key(models, runtime_paths, policy_enabled=policy_enabled).items()
-        if not (
-            require_binding
-            and provider == "anthropic"
-            and not model_uses_probe_endpoint(model, ANTHROPIC_BASE_URL_DEFAULT)
-        )
+        (model, _endpoint_settings({"host": model.host, "extra_kwargs": model.extra_kwargs}, f"models.{name}"))
+        for name, model in consumers.items()
     ]
-    # A missing consumer (empty list) is not evidence of a default endpoint.
-    if require_binding and (variables or all(consumer_settings)):
+    if require_binding and (
+        variables
+        or not any(
+            not reasons and model_uses_probe_endpoint(model, runtime_paths=runtime_paths)
+            for model, reasons in consumer_settings
+        )
+    ):
         return _skip_unbound_shared_key(provider)
     if _report_key_not_checked(provider, provider, key_name, variables):
         return 0, 0, 1
-    skipped = sum(_report_key_not_checked(provider, provider, key_name, reasons) for reasons in consumer_settings)
+    skipped = sum(_report_key_not_checked(provider, provider, key_name, reasons) for _, reasons in consumer_settings)
     if skipped and skipped == len(consumer_settings):
         return 0, 0, skipped
     passed, failed, warnings = _check_api_key(provider, provider, api_key, key_name)
@@ -820,8 +823,8 @@ def _check_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tuple[int,
         print_literal("[yellow]![/yellow] ", f"{subject}: API key not checked (Vertex AI uses ADC)")
         return 0, 0, 1
     route = provider_route(llm.provider)
-    if route == "anthropic" and anthropic_auth_header_overrides_key(runtime_paths):
-        print_literal("[yellow]![/yellow] ", f"{subject}: API key not checked (auth set by ANTHROPIC_CUSTOM_HEADERS)")
+    if route == "anthropic" and (variable := env_auth_header_override(route, runtime_paths)):
+        print_literal("[yellow]![/yellow] ", f"{subject}: API key not checked (auth set by {variable})")
         return 0, 0, 1
     env_key = env_key_for_provider(llm.provider)
     configured_key = llm.config.get("api_key")
@@ -845,9 +848,10 @@ def _check_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tuple[int,
     if env_key:
         reasons = _endpoint_settings(llm.config, "memory.llm.config")
         reasons += _endpoint_variables(env_key, runtime_paths)
-        mem0_key = runtime_paths.process_env.get("OPENROUTER_API_KEY")
-        if route in {"openai", "openrouter"} and mem0_key and not (route == "openrouter" and mem0_key == api_key):
-            reasons.append("OPENROUTER_API_KEY")
+        if route in {"openai", "openrouter"}:
+            mem0_key = runtime_paths.process_env.get("OPENROUTER_API_KEY")
+            gateway = "OPENROUTER_API_KEY" if mem0_key and (route == "openai" or mem0_key != api_key) else None
+            reasons.extend(filter(None, (env_auth_header_override(route, runtime_paths), gateway)))
         if _report_key_not_checked(subject, llm.provider, key_name, reasons):
             return 0, 0, 1
     return _check_api_key(subject, llm.provider, api_key or "", key_name)
