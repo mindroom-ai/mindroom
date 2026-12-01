@@ -130,6 +130,8 @@ class ResponseRequest:
     current_timestamp_ms: float | None = None
     current_prompt_is_structured: bool = False
     mid_turn_mode: MidTurnMode = MidTurnMode.AUTO
+    # Override which events show that this response waits, without changing which sources it owns.
+    visible_event_ids: tuple[str, ...] | None = None
     # Runs once the response holds its conversation's lock, so its dispatcher knows the turn left the lane.
     on_lifecycle_lock_acquired: Callable[[], None] | None = None
     # This turn's own queued-human notices, held across pre-lock dispatch until the conversation lock is acquired

@@ -47,14 +47,16 @@ from mindroom.dispatch_source import (
     VOICE_SOURCE_KIND,
     source_kind_bypasses_coalescing,
 )
+from mindroom.event_journal.approval_signals import PausedReply
 from mindroom.execution_preparation import _messages_with_current_prompt
 from mindroom.matrix.segmented_messages import SEGMENT_COUNT_KEY
-from mindroom.mid_turn import MID_TURN_MODE_KEY
+from mindroom.message_target import MessageTarget
+from mindroom.mid_turn import MID_TURN_MODE_KEY, MidTurnGate, MidTurnMode, MidTurnOutcome
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
-from mindroom.response_lifecycle import QueuedHumanNoticeReservation
+from mindroom.response_lifecycle import QueuedHumanNoticeReservation, ResponseLifecycleCoordinator
 from mindroom.runtime_shutdown import SYNC_RESTART_SHUTDOWN
 from mindroom.timestamp_formatting import format_timestamp_ms
-from tests.conftest import live_turn_claim, make_ingress_facts, make_pending_event, turn_claim_is_live
+from tests.conftest import live_turn_claim, make_ingress_facts, make_pending_event, request_envelope, turn_claim_is_live
 from tests.turn_dispatch_helpers import nothing_else_queued
 
 if TYPE_CHECKING:
@@ -2458,6 +2460,108 @@ async def test_active_follow_up_turn_carries_the_notices_of_follow_ups_still_que
     await gate.drain_all()
 
     assert flushed == [(["$a1:localhost"], (notices["$b1:localhost"],)), (["$b1:localhost"], ())]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "addressing", "active_requester_id"),
+    [
+        pytest.param(MidTurnMode.QUEUE, None, "@bob:localhost", id="unmentioned-queue"),
+        pytest.param(MidTurnMode.STEER, None, "@alice:localhost", id="explicit-steer"),
+        pytest.param(MidTurnMode.AUTO, None, "@bob:localhost", id="judged-correction"),
+        pytest.param(MidTurnMode.AUTO, True, "@bob:localhost", id="admitted-team-request"),
+        pytest.param(MidTurnMode.AUTO, None, "@alice:localhost", id="active-requesters-auto"),
+        pytest.param(MidTurnMode.AUTO, None, None, id="approval-hold-auto"),
+    ],
+)
+async def test_held_follow_ups_keep_their_indicators_and_fifo_order_across_requesters(
+    mode: MidTurnMode,
+    addressing: bool | None,
+    active_requester_id: str | None,
+) -> None:
+    """A handoff releases interruption notices, not the live indicators for the still-queued follow-ups."""
+    room = nio.MatrixRoom("!room:localhost", "@mindroom:localhost")
+    key = active_follow_up_coalescing_key(room.room_id, "$thread")
+    target = MessageTarget.resolve(room.room_id, key.thread_id, "$active")
+    alice, bob = "@alice:localhost", "@bob:localhost"
+    lifecycle = ResponseLifecycleCoordinator()
+    conversation = lifecycle._conversation_for(target)
+    conversation.bind_active_requester(active_requester_id)
+    lifecycle._hold_for_approval(PausedReply("principal", "approval", room.room_id, key.thread_id))
+    during_bob: list[tuple[dict[str, str], ...]] = []
+
+    async def dispatch_batch(batch: PreparedTurn) -> None:
+        for notice in (*batch.queued_follow_up_notices, *batch.notices):
+            notice.release()
+        if batch.handled_turn.source_event_ids == ("$bob",):
+            conversation.bind_active_requester(bob)
+            assert conversation.pending_message_snapshot() == ()
+            during_bob.append(snapshot())
+
+    gate = CoalescingGate(
+        dispatch_turn=dispatch_batch,
+        debounce_seconds=lambda: 0.0,
+        is_shutting_down=lambda: False,
+        wait_for_thread_response_idle=lifecycle.wait_for_thread_idle,
+    )
+    lifecycle.queued_follow_up_notices = gate.queued_follow_up_notices
+    snapshot = lifecycle.pending_mid_turn_callback(target)
+    assert snapshot is not None
+    for event_id, requester, send_mode, mentions in (
+        ("$bob", bob, MidTurnMode.QUEUE, False),
+        ("$alice", alice, mode, addressing),
+        ("$later", alice, MidTurnMode.QUEUE, None),
+    ):
+        event = _text_event(event_id, "Update the report for May", 1_000_000)
+        event.source["content"][MID_TURN_MODE_KEY] = send_mode.value
+        envelope = request_envelope(target=target, reply_to_event_id=event_id, prompt=event.body, user_id=requester)
+        notice = lifecycle.reserve_waiting_human_message(
+            target=target,
+            response_envelope=envelope,
+            mentions_nobody=mentions is None,
+            mode=send_mode,
+        )
+        assert notice is not None
+        pending = make_pending_event(
+            event,
+            room,
+            source_kind=MESSAGE_SOURCE_KIND,
+            requester_user_id=requester,
+            notice=notice,
+        )
+        pending.event = replace(pending.event, for_another_participant=mentions)
+        await _admit_ready(gate, key, pending)
+
+    if active_requester_id is None:
+        # Alice resumes the approval after both people queued messages; her requester was unbound on admission.
+        conversation.bind_active_requester(alice)
+    judge = None
+    if mode is MidTurnMode.AUTO and addressing is None and active_requester_id == bob:
+        judge = MidTurnGate(
+            active_text="Update the report for April",
+            evaluate=AsyncMock(return_value=False),
+            on_stop=conversation.mark_stopped_reply,
+        )
+        conversation.mid_turn_gate = judge
+        outcome = await judge.decide(conversation.interrupting_snapshot(), current=lambda: True)
+        assert outcome is MidTurnOutcome.CANNOT_WAIT
+    before_handoff = snapshot()
+    if judge is not None:
+        judge.report_stop()
+    conversation.mid_turn_gate = None
+    conversation.bind_active_requester(None)  # The active reply clears this before the coalescer releases notices.
+    lifecycle._release_approval_hold("approval")
+    await gate.drain_all()
+
+    alice_queued = {"event_id": "$alice", "state": "queued"}
+    later_queued = {"event_id": "$later", "state": "queued"}
+    assert during_bob == [(alice_queued, later_queued)]
+    assert before_handoff == (
+        {"event_id": "$bob", "state": "queued"},
+        {**alice_queued, "state": "steering" if judge is not None or mode is MidTurnMode.STEER else "queued"},
+        later_queued,
+    )
+    assert snapshot() == ()
 
 
 @pytest.mark.asyncio

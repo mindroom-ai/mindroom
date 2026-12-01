@@ -119,7 +119,7 @@ from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.media_inputs import MediaInputs
 from mindroom.message_target import MessageTarget, ResponseLifecycleKey
-from mindroom.mid_turn import MidTurnGate, MidTurnMode, MidTurnOutcome, QueuedMessage
+from mindroom.mid_turn import MidTurnGate, MidTurnOutcome, QueuedMessage
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome, apply_post_response_effects
 from mindroom.reply_presentation import Presentation, Segment, encode_presentation
 from mindroom.reply_turn.enrichment import prepare_memory_and_model_context
@@ -256,7 +256,7 @@ if TYPE_CHECKING:
     from mindroom.hooks import MessageEnvelope
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.reply_scope import ReplyRuntime, SpanHandle
-    from mindroom.response_lifecycle import ResponseLifecycle, _Conversation
+    from mindroom.response_lifecycle import ResponseLifecycle
     from mindroom.response_runner import ResponseRunner
     from mindroom.response_sources import SourceFate
     from mindroom.streaming import ProgressPublisher
@@ -2623,19 +2623,8 @@ async def test_approval_resume_queued_behind_follow_up_does_not_signal_human_inp
     begin_response_turn_notice = lifecycle._begin_response_turn_notice
     run_approval_continuation = AsyncMock(return_value=False)
 
-    def observe_response_turn_start(
-        *,
-        conversation: _Conversation,
-        response_envelope: MessageEnvelope,
-        signal_queued_message: bool,
-        mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
-    ) -> str | None:
-        notice = begin_response_turn_notice(
-            conversation=conversation,
-            response_envelope=response_envelope,
-            signal_queued_message=signal_queued_message,
-            mid_turn_mode=mid_turn_mode,
-        )
+    def observe_response_turn_start(*, response_envelope: MessageEnvelope, **kwargs: Any) -> str | None:  # noqa: ANN401
+        notice = begin_response_turn_notice(response_envelope=response_envelope, **kwargs)
         if response_envelope.source_event_id == "$source":
             resume_entered.set()
         return notice

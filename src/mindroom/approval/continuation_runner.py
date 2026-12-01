@@ -929,6 +929,7 @@ class ApprovalContinuationRunner:
                 show_tool_calls=claimed.show_tool_calls,
                 extra_content=merge_response_extra_content(provisional_ai_run, claimed.attachment_ids),
                 visible_progress_callback=self.lifecycle_coordinator.visible_progress_callback(target),
+                pending_mid_turn_callback=self.lifecycle_coordinator.pending_mid_turn_callback(target),
             )
             if not request.quiet
             and await should_use_streaming(

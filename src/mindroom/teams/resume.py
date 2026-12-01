@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, cast
 
 from mindroom.ai import run_delegated_child_response
 from mindroom.ai_run_metadata import prior_usage_by_run
+from mindroom.ai_runtime import reply_ended_for_follow_up
 from mindroom.approval.receipt_readers import add_approval_receipt_reader
 from mindroom.approval.resume import approval_decisions, with_resumed_turn_log_context
 from mindroom.approval.tool_owners import require_original_toolkit, required_approval_tool_names
@@ -575,6 +576,7 @@ async def continue_paused_team_run(
                     status=continued.status,
                     # The usage of the turn's attempts before the paused run, which its record carries across the pause.
                     prior_usage=tuple(prior_usage_by_run(persisted.metadata).values()),
+                    ended_for_follow_up=reply_ended_for_follow_up(),
                 ),
             )
     finally:

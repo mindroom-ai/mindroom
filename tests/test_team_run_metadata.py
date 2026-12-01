@@ -10,19 +10,23 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from mindroom.ai_runtime import queued_message_signal_context
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import AI_RUN_METADATA_KEY, TEAM_MEMBERS_CONTENT_KEY, resolve_runtime_paths
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
+from mindroom.mid_turn import MidTurnMode
 from mindroom.providers.registry import build_model_provider
+from mindroom.response_lifecycle import _Conversation
 from mindroom.teams.attempt import TeamAttempt
 from mindroom.teams.presentation import TeamStreamPresentation
 from mindroom.tool_system.events import FailedReply
 from tests.fakes.scripted_model import Await, ScriptStep, answer, calls, tool_call, usage
 from tests.team_turn_helpers import (
     PROBE_TOOL,
+    REQUESTER_ID,
     ProbeToolkit,
     TeamTurn,
     authored_team_config,
@@ -34,6 +38,8 @@ from tests.teams.squad import resolved_members, scripted, team_spec
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator, Sequence
     from pathlib import Path
+
+    from mindroom.response_turn import CompletedAttempt
 
 
 @pytest.fixture(autouse=True)
@@ -81,6 +87,23 @@ def _delegate(metrics: Any) -> list[ScriptStep]:  # noqa: ANN401
         tool_call("delegate_task_to_member", "call-team", member_id="general", task="Analyze"),
         metrics=metrics,
     )
+
+
+@pytest.mark.asyncio
+async def test_lazy_team_run_metadata_retains_steer_ending(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A team reply keeps its steering marker when run metadata is built outside its signal context."""
+    team = _team(tmp_path, monkeypatch, leader=[_delegate(usage(40, 4))], general=[answer("Member answer")])
+    queue = _Conversation()
+    queue.bind_active_requester(REQUESTER_ID)
+    queue.add_waiting_human_message("$steer", text="Use X", requester_id=REQUESTER_ID, mode=MidTurnMode.STEER)
+    completed: list[CompletedAttempt] = []
+
+    with queued_message_signal_context(queue):
+        await team.respond(on_completed=completed.append)
+
+    [attempt] = completed
+    assert attempt.build_run_metadata is not None
+    assert attempt.build_run_metadata()[AI_RUN_METADATA_KEY]["ended_for"] == "steer"
 
 
 @pytest.mark.asyncio

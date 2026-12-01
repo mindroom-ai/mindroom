@@ -32,7 +32,7 @@ def test_postgres_port_url_uses_explicit_loopback_binding(mocker: MockerFixture)
 
 def test_postgres_server_keeps_its_data_directory_off_disk() -> None:
     """The image's declared volume must be covered, or every run orphans one."""
-    command = conftest._postgres_run_command("docker", "postgres-test", "run-id")
+    command = conftest._postgres_run_command("docker", "postgres-test", "run-id", conftest._POSTGRES_JOURNAL_IMAGE)
 
     tmpfs = command[command.index("--tmpfs") + 1]
     assert tmpfs.startswith(f"{conftest._POSTGRES_JOURNAL_DATA_DIR}:")
@@ -42,7 +42,7 @@ def test_postgres_server_keeps_its_data_directory_off_disk() -> None:
 
 def test_postgres_server_watches_the_run_that_owns_it() -> None:
     """A killed run reaches no teardown, so its server must end itself instead."""
-    command = conftest._postgres_run_command("docker", "postgres-test", "run-id")
+    command = conftest._postgres_run_command("docker", "postgres-test", "run-id", conftest._POSTGRES_JOURNAL_IMAGE)
     owner_pipe_dir = conftest._owner_pipe_dir("run-id")
 
     assert f"{owner_pipe_dir}:{conftest._POSTGRES_OWNER_MOUNT_DIR}:ro" in command

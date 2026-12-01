@@ -1450,6 +1450,8 @@ visibility = [
     "mindroom.response_runner",
     "mindroom.response_turn",
     "mindroom.reply_turn.locked_turn",
+    "mindroom.teams",
+    "mindroom.approval.execution",
 ]
 
 [[modules]]
@@ -1608,6 +1610,7 @@ depends_on = [
     "mindroom.agents",
     "mindroom.ai",
     "mindroom.ai_run_metadata",
+    "mindroom.ai_runtime",
     "mindroom.approval.receipt_readers",
     "mindroom.approval.resume",
     "mindroom.approval.tool_owners",
@@ -5940,6 +5943,7 @@ depends_on = [
     "mindroom.agents",
     "mindroom.ai",
     "mindroom.ai_run_metadata",
+    "mindroom.ai_runtime",
     "mindroom.approval.receipt_readers",
     "mindroom.approval.resume",
     "mindroom.approval.tool_owners",
@@ -18680,6 +18684,7 @@ visibility = [
 path = "mindroom.browser.page_forms"
 depends_on = []
 visibility = [
+    "mindroom.browser.cdp_targeting",
     "mindroom.browser.page_act",
 ]
 
@@ -18719,7 +18724,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.browser.cdp_targeting"
-depends_on = []
+depends_on = ["mindroom.browser.page_forms"]
 visibility = [
     "mindroom.browser.page_act",
     "mindroom.browser.page_snapshot",

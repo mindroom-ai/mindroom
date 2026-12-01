@@ -942,6 +942,7 @@ def publish_error_run_metadata(
         provisional=provisional,
     )[AI_RUN_METADATA_KEY]
     merged = {**terminal, **collector.get(AI_RUN_METADATA_KEY, {}), "status": "error"}
+    merged.pop("ended_for", None)
     if error_info is not None:
         merged["error"] = dict(error_info)
     collector[AI_RUN_METADATA_KEY] = merged

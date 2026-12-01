@@ -26,7 +26,7 @@ from mindroom.ai_run_metadata import (
     prior_usage_by_run,
     with_prior_usage,
 )
-from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
+from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE, reply_ended_for_follow_up
 from mindroom.approval.resume import resume_from_session
 from mindroom.budgets.pricing import model_prices
 from mindroom.config.resolution import memory_backend as agent_memory_backend
@@ -396,6 +396,7 @@ def agent_run_metadata_content(
     prepared_history: PreparedHistoryState | None,
     prior_usage: Sequence[RunMetrics] = (),
     error_info: Mapping[str, Any] | None = None,
+    ended_for_follow_up: bool = False,
 ) -> dict[str, Any]:
     """Return the run metadata an agent reply or approval resume publishes for its final run ``record``.
 
@@ -419,6 +420,7 @@ def agent_run_metadata_content(
         tool_count=len(record.tools or ()) if record is not None else 0,
         prepared_history=prepared_history,
         error_info=error_info,
+        ended_for_follow_up=ended_for_follow_up,
     )
 
 
@@ -447,6 +449,7 @@ def _attempt_run_metadata_builder(
         prepared_history=prepared.prepared_history,
         prior_usage=prior_usage,
         error_info=error_info,
+        ended_for_follow_up=reply_ended_for_follow_up(),
     )
 
 

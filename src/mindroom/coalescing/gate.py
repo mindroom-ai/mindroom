@@ -59,6 +59,7 @@ from .policy import (
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping
 
+    from mindroom.response_lifecycle import QueuedHumanNoticeReservation
     from mindroom.turn_store import TurnClaim
     from mindroom.turns.facts import RunIdentity
 
@@ -369,6 +370,19 @@ class CoalescingGate:
         """Return the unclaimed events still queued under one coalescing key."""
         gate = self._gates.get(key)
         return tuple(queued.pending_event for queued in gate.queue) if gate is not None else ()
+
+    def queued_follow_up_notices(
+        self,
+        room_id: str,
+        thread_id: str | None,
+    ) -> tuple[QueuedHumanNoticeReservation, ...]:
+        """Return the notices of admitted follow-ups still queued for this agent, in FIFO order."""
+        key = active_follow_up_coalescing_key(room_id, thread_id)
+        return tuple(
+            pending.notice
+            for pending in self.queued_pending_events(key)
+            if pending.for_this_agent and pending.notice is not None
+        )
 
     def queues_other_run(self, key: CoalescingKey, run_identity: RunIdentity) -> bool:
         """Return whether a queue still holds a run other than this run identity's own messages for this agent."""

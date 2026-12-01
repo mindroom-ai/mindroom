@@ -12,9 +12,10 @@ from typing import Any
 
 import pytest
 
+from tests.conftest import ensure_docker_library_image
 from tests.test_helm_instance_worker_isolation import _render_chart, _resource, _run_helm_template, _values_files
 
-_NGINX_IMAGE = "mirror.gcr.io/library/nginx:alpine"
+_NGINX_IMAGE = "nginx:alpine"
 _IMMUTABLE = "public, max-age=31536000, immutable"
 
 
@@ -57,8 +58,9 @@ def _serve(
         ],
     )
 
+    image = ensure_docker_library_image(docker, _NGINX_IMAGE)
     completed = subprocess.run(
-        [docker, "run", "--rm", "-i", _NGINX_IMAGE, "sh", "-c", script],
+        [docker, "run", "--rm", "-i", image, "sh", "-c", script],
         input=nginx_conf,
         check=False,
         capture_output=True,
@@ -383,6 +385,7 @@ def test_client_chart_nginx_logs_only_requests_when_it_starts_serves_and_stops(t
         ],
     )
 
+    image = ensure_docker_library_image(docker, _NGINX_IMAGE)
     # Like the pod: its user, a read-only root, no capabilities, and emptyDirs that its fsGroup can write.
     completed = subprocess.run(
         [
@@ -401,7 +404,7 @@ def test_client_chart_nginx_logs_only_requests_when_it_starts_serves_and_stops(t
             "--tmpfs",
             f"/var/cache/nginx:uid={uid},gid={gid}",
             *mounts,
-            _NGINX_IMAGE,
+            image,
             "sh",
             "-c",
             script,

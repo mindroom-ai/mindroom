@@ -670,6 +670,13 @@ class ResponseRunner:
                             signal_queued_message=signal_queued_message and not request.quiet,
                             notices=request.notices,
                             mid_turn_mode=request.mid_turn_mode,
+                            # The journal sorts discovery aliases; only the prompt sources retain route order.
+                            visible_event_ids=(
+                                request.prompt_source_event_ids or None
+                                if request.visible_event_ids is None
+                                and request.response_envelope.origin.intent is TurnIntent.ROUTER_HANDOFF
+                                else request.visible_event_ids
+                            ),
                             # Contacts are excluded, and a hosted ad hoc team does not write the host's history.
                             notify_response_finished=request.contact is None
                             and (response_kind != "team" or self.deps.agent_name in self.deps.runtime.config.teams),
@@ -2425,6 +2432,9 @@ class ResponseRunner:
                         pipeline_timing=request.pipeline_timing,
                         visible_event_id_callback=progress.note_delivery_started,
                         visible_progress_callback=self.lifecycle_coordinator.visible_progress_callback(
+                            runtime.tool_context.target,
+                        ),
+                        pending_mid_turn_callback=self.lifecycle_coordinator.pending_mid_turn_callback(
                             runtime.tool_context.target,
                         ),
                         allow_new_terminal_message=lambda: participation is None or participation.approved,

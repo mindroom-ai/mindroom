@@ -15,6 +15,7 @@ from mindroom.agent_loop.build import tool_owners_by_agent
 from mindroom.agents import create_agent
 from mindroom.ai import agent_run_metadata_content, run_delegated_child_response, stream_agent_response
 from mindroom.ai_run_metadata import ai_run_error_from_metadata, model_payload, prior_usage_by_run
+from mindroom.ai_runtime import reply_ended_for_follow_up
 from mindroom.approval.receipt_readers import add_approval_receipt_reader
 from mindroom.approval.resume import ResumeRunner
 from mindroom.approval.tool_owners import (
@@ -304,6 +305,7 @@ async def _continue_persisted_agent(
             # An approval resume prepares no history of its own.
             prepared_history=None,
             prior_usage=tuple(spent.values()),
+            ended_for_follow_up=reply_ended_for_follow_up(),
         ),
     )
     return await _stream_continuation_turn(

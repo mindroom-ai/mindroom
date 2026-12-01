@@ -93,6 +93,7 @@ from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer,
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _plain_request, _target
 from tests.scripted_agent_helpers import registered_toolkit, stored_runs
+from tests.streaming_metadata_helpers import ai_run
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
@@ -621,7 +622,9 @@ async def test_a_completed_agent_reply(
         assert turn.homeserver.statuses == ["pending", "completed"]
     final = await turn.final()
     assert final is not None
+    assert final.payload is not None
     assert (_body(final.payload), final.payload[STREAM_STATUS_KEY]) == (body, "completed")
+    assert "ended_for" not in (ai_run(final.payload) or {})
     # A streamed reply runs final_response_transform and skips before_response; a reply delivered whole the reverse.
     assert turn.hooks.names == (["transform", "after"] if streaming else ["before", "after"])
     assert turn.hooks.payload("after") == {"text": body, "event_id": "$sent0", "delivery_kind": "edited", "kind": "ai"}
@@ -712,7 +715,9 @@ async def test_a_user_stop_mid_stream_cancels_the_streamed_reply(
     assert (turn.homeserver.bodies[-1], turn.homeserver.statuses[-1]) == (shown, "cancelled")
     final = await turn.final()
     assert final is not None
+    assert final.payload is not None
     assert (_body(final.payload), final.payload[STREAM_STATUS_KEY]) == (shown, "cancelled")
+    assert "ended_for" not in (ai_run(final.payload) or {})
     # A stopped stream writes no final answer of its own, so final_response_transform does not run on it.
     assert turn.hooks.fired == [
         ("cancelled", {"event_id": "$sent0", "failure_reason": "cancelled_by_user", "kind": "ai"}),
@@ -812,7 +817,9 @@ async def test_a_user_stop_while_a_whole_delivery_runs_the_model(
     ]
     final = await turn.final()
     assert final is not None
+    assert final.payload is not None
     assert (_body(final.payload), final.payload[STREAM_STATUS_KEY]) == (_CANCEL_NOTE, "cancelled")
+    assert "ended_for" not in (ai_run(final.payload) or {})
     assert turn.hooks.fired == [
         ("cancelled", {"event_id": "$sent0", "failure_reason": "cancelled_by_user", "kind": "ai"}),
     ]
@@ -939,7 +946,9 @@ async def test_a_model_failure(
     assert (turn.homeserver.bodies[-1], turn.homeserver.statuses[-1]) == (shown, "completed")
     final = await turn.final()
     assert final is not None
+    assert final.payload is not None
     assert final.payload[STREAM_STATUS_KEY] == "completed"
+    assert "ended_for" not in (ai_run(final.payload) or {})
     # CHARACTERIZATION: current behavior; after_response, not message:cancelled, reports the failed reply.
     assert turn.hooks.names == (["transform", "after"] if streaming else ["before", "after"])
     assert turn.hooks.payload("after")["text"] == shown

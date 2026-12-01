@@ -67,6 +67,22 @@ def test_headscale_e2e_triggers_on_shell_admission_and_worker_changes() -> None:
     }.issubset(paths)
 
 
+@pytest.mark.parametrize("event", ["push", "pull_request"])
+def test_chat_contract_e2e_triggers_on_shared_fixtures(event: str) -> None:
+    """Changes to the shared fixtures, generator, or its helpers must run the Chat contract checks."""
+    paths = _load_workflow("chat-contract.yml")["on"][event]["paths"]
+    assert {
+        "tests/authorization_helpers.py",
+        "tests/chat_ui_contract_fixture.py",
+        "tests/fixtures/provider_usage_contract.json",
+        "tests/fixtures/thread-workflow-cases.json",
+        "tests/fixtures/tool-positions-v1.json",
+        "tests/identity_helpers.py",
+        "tests/live_frames/fixtures/**",
+        "tests/runtime_fixture_helpers.py",
+    }.issubset(paths)
+
+
 @pytest.mark.parametrize("workflow_path", sorted(WORKFLOW_DIR.glob("*.yml")), ids=lambda path: path.name)
 def test_every_workflow_job_declares_token_permissions(workflow_path: Path) -> None:
     """A job without a permissions block would get whatever the repository default grants."""

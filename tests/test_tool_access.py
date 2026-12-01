@@ -6,6 +6,7 @@ from dataclasses import replace
 from typing import Optional
 
 import pytest
+from pydantic import ValidationError, validate_call
 
 from mindroom.llm.provider import ToolSpec
 from mindroom.tool_system.authoring import passthrough_tool
@@ -183,6 +184,44 @@ def test_validate_tool_arguments_reports_safe_field_details(schema: dict, argume
     with pytest.raises(InvalidToolArgumentsError) as exc:
         validate_tool_arguments(schema, arguments)
     assert str(exc.value) == f"Invalid tool arguments: {detail}"
+
+
+@pytest.mark.parametrize(
+    ("parameters", "detail"),
+    [
+        ({"properties": {"room_id": {}}}, 'Unexpected property "roomd" at $; did you mean "room_id"?'),
+        ({"properties": {"roomd": {}}}, None),
+        ({"properties": {}}, 'Unexpected property "roomd" at $'),
+        ({}, 'Unexpected property "roomd" at $'),
+    ],
+)
+def test_unexpected_keyword_error_uses_only_offered_properties(parameters: dict, detail: str | None) -> None:
+    """Do not report unoffered names as hints, and never include the input value."""
+
+    @validate_call
+    def lookup(room_id: str = "") -> str:
+        return room_id
+
+    arguments = {"roomd": "private-value"}
+    with pytest.raises(ValidationError) as exc:
+        lookup(**arguments)
+
+    error = InvalidToolArgumentsError.from_unexpected_keyword(parameters, arguments, exc.value)
+    assert (str(error) if error is not None else None) == (f"Invalid tool arguments: {detail}" if detail else None)
+    assert InvalidToolArgumentsError.from_unexpected_keyword(parameters, {}, exc.value) is None
+
+
+def test_unexpected_keyword_error_ignores_other_failures() -> None:
+    """A normal type error, even on an originally supplied key, is not a keyword rejection."""
+
+    @validate_call
+    def lookup(count: int) -> int:
+        return count
+
+    with pytest.raises(ValidationError) as exc:
+        lookup(count="wrong")
+    assert InvalidToolArgumentsError.from_unexpected_keyword({}, {"count": "wrong"}, exc.value) is None
+    assert InvalidToolArgumentsError.from_unexpected_keyword({}, {}, RuntimeError("internal")) is None
 
 
 def test_validate_tool_arguments_does_not_echo_large_values_or_keys() -> None:

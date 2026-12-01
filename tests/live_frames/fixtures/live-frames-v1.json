@@ -524,6 +524,89 @@
           }
         }
       }
+    },
+    {
+      "name": "snapshot with pending mid-turn indicators",
+      "before": null,
+      "after": {
+        "md": "x",
+        "reasoning": "",
+        "tools": [],
+        "status": "streaming",
+        "activity": "",
+        "pending_mid_turn": [
+          {
+            "event_id": "$steer:example.org",
+            "state": "steering"
+          },
+          {
+            "event_id": "$queue:example.org",
+            "state": "queued"
+          }
+        ]
+      },
+      "frame": {
+        "v": 1,
+        "reply": "$reply:example.org",
+        "sid": "1761858000123-0a1b2c3d",
+        "seq": 12,
+        "snapshot": {
+          "md": "x",
+          "reasoning": "",
+          "tools": [],
+          "status": "streaming",
+          "activity": "",
+          "segments": [],
+          "compactions": [],
+          "pending_mid_turn": [
+            {
+              "event_id": "$steer:example.org",
+              "state": "steering"
+            },
+            {
+              "event_id": "$queue:example.org",
+              "state": "queued"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "delta clears pending mid-turn indicators",
+      "before": {
+        "md": "x",
+        "reasoning": "",
+        "tools": [],
+        "status": "streaming",
+        "activity": "",
+        "pending_mid_turn": [
+          {
+            "event_id": "$steer:example.org",
+            "state": "steering"
+          },
+          {
+            "event_id": "$queue:example.org",
+            "state": "queued"
+          }
+        ]
+      },
+      "after": {
+        "md": "x",
+        "reasoning": "",
+        "tools": [],
+        "status": "streaming",
+        "activity": "",
+        "pending_mid_turn": []
+      },
+      "frame": {
+        "v": 1,
+        "reply": "$reply:example.org",
+        "sid": "1761858000123-0a1b2c3d",
+        "seq": 13,
+        "delta": {
+          "pending_mid_turn": []
+        }
+      }
     }
   ]
 }

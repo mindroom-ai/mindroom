@@ -1577,8 +1577,10 @@ async def test_acknowledging_a_queued_message_is_one_best_effort_attempt_per_eve
     with capture_logs() as logs:
         await gate.acknowledge_queued(QueuedMessage("$queued", "Later, please"))
         await gate.acknowledge_queued(QueuedMessage("$queued", "Later, please, edited"))
-        await gate.acknowledge_queued(QueuedMessage("$other", "Also later"))
-    assert attempts == ["$queued", "$other"]
+        await gate.acknowledge_queued(QueuedMessage("$route", "Also later", visible_event_ids=("$photo", "$caption")))
+        await gate.acknowledge_queued(QueuedMessage("$route", "Also later, edited", visible_event_ids=("$revised",)))
+        await gate.acknowledge_queued(QueuedMessage("$hidden", None, visible_event_ids=()))
+    assert attempts == ["$queued", "$caption"]
     assert [log["event"] for log in logs] == ["mid_turn_reaction_failed"] * 2
 
 
@@ -1811,6 +1813,96 @@ async def test_one_verdict_for_several_peoples_new_messages_marks_none() -> None
     queue.add_waiting_human_message("$stop", text="Stop, wrong file", requester_id=_REQUESTER, mentions_nobody=True)
     assert await _wraps_up_after_tool_batch(queue)
     assert queue.stopped_reply_event_ids == set()
+
+
+@pytest.mark.asyncio
+async def test_pending_mid_turn_snapshot_tracks_admission_verdict_and_consumption() -> None:
+    """A bystander's remark stays hidden; the judge's verdict appears before it is reported for handoff."""
+    lifecycle = ResponseLifecycleCoordinator()
+    target = MessageTarget.resolve("!room:localhost", "$thread", "$active")
+    assert lifecycle.pending_mid_turn_callback(target) is None
+    queue = lifecycle._conversation_for(target)
+    queue.bind_active_requester(_REQUESTER)
+    snapshot = lifecycle.pending_mid_turn_callback(target)
+    assert snapshot is not None  # Explicit Queue and Steer do not need a configured judge.
+    queue.add_waiting_human_message("$queue", requester_id=_OTHER, mentions_nobody=True, mode=MidTurnMode.QUEUE)
+    queue.add_waiting_human_message("$remark", requester_id=_OTHER, mentions_nobody=True)
+    queue.add_waiting_human_message("$auto", text="Wrong file", requester_id=_REQUESTER)
+    queue.add_waiting_human_message("$steer", requester_id=_REQUESTER, mode=MidTurnMode.STEER)
+    queued = {"event_id": "$queue", "state": "queued"}
+    auto = {"event_id": "$auto", "state": "queued"}
+    steer = {"event_id": "$steer", "state": "steering"}
+    assert snapshot() == (queued, auto, steer)
+    queue.consume_waiting_human_message("$steer")
+
+    async def cannot_wait(_request: JudgmentRequest) -> bool:
+        return False
+
+    gate = MidTurnGate(active_text="Do the task", evaluate=cannot_wait, on_stop=queue.mark_stopped_reply)
+    queue.mid_turn_gate = gate
+    pending = tuple(message for message in queue.pending_message_snapshot() if message.event_id == "$auto")
+    assert (await gate.decide(pending, current=lambda: True)) is MidTurnOutcome.CANNOT_WAIT
+    assert not queue.stopped_reply_event_ids
+    judged = {**auto, "state": "steering"}
+    assert snapshot() == (queued, judged)
+
+    gate.report_stop()
+    queue.mid_turn_gate = None
+    assert snapshot() == (queued, judged)
+    queue.consume_waiting_human_message("$auto")
+    queue.consume_waiting_human_message("$queue")
+    assert snapshot() == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [MidTurnMode.AUTO, MidTurnMode.STEER])
+async def test_pending_mid_turn_shows_a_bystanders_judged_correction_but_not_their_small_talk(
+    mode: MidTurnMode,
+) -> None:
+    """A correction judged urgent shows as steering even when it did not mention the agent."""
+    verdicts = iter((True, False))
+
+    async def evaluate(_request: JudgmentRequest) -> bool:
+        return next(verdicts)
+
+    gate = MidTurnGate(active_text="Update the report", evaluate=evaluate, requester_id=_REQUESTER)
+    queue = _Conversation(active_requester_id=_REQUESTER, mid_turn_gate=gate)
+    queue.add_waiting_human_message(
+        "$remark",
+        text="Lunch anyone?",
+        requester_id=_OTHER,
+        mentions_nobody=True,
+        mode=mode,
+    )
+    assert await gate.decide(queue.interrupting_snapshot(), current=lambda: True) is MidTurnOutcome.WAIT
+    assert queue.pending_mid_turn_snapshot() == ()
+
+    queue.add_waiting_human_message(
+        "$fix",
+        text="That report is for May",
+        requester_id=_OTHER,
+        mentions_nobody=True,
+        mode=mode,
+    )
+    assert queue.pending_mid_turn_snapshot() == ()
+    assert await gate.decide(queue.interrupting_snapshot(), current=lambda: True) is MidTurnOutcome.CANNOT_WAIT
+    assert queue.pending_mid_turn_snapshot() == ({"event_id": "$fix", "state": "steering"},)
+
+
+def test_active_requesters_queue_badge_survives_rebinding_before_release() -> None:
+    """A queued remark previously made for the active reply stays visible without steering the next one."""
+    queue = _Conversation(active_requester_id=_REQUESTER)
+    queue.add_waiting_human_message("$next", requester_id=_REQUESTER, mentions_nobody=True)
+    queue.bind_active_requester(_OTHER)
+    assert queue.pending_mid_turn_snapshot() == ({"event_id": "$next", "state": "queued"},)
+
+
+def test_pending_mid_turn_omits_synthetic_rerun_ids() -> None:
+    """A rerun waiting for the lock still queues internally but cannot receive a Matrix badge."""
+    queue = _Conversation()
+    queue.add_waiting_human_message("rerun:$reaction", visible_event_ids=())
+    assert queue.pending_human_messages == 1
+    assert queue.pending_mid_turn_snapshot() == ()
 
 
 @pytest.mark.asyncio
@@ -2518,7 +2610,11 @@ async def test_requester_steer_releases_wait_during_an_unresolved_auto_judgment(
     answer_judgment.set()
     gate.report_stop()
     assert queue.stopped_reply_event_ids == set()
-    assert queue.requester_steer_event_ids == {"$steer"}
+    assert {
+        message.event_id
+        for message in queue.pending_message_snapshot()
+        if QueuedHumanNoticeReservation(queue, message.event_id).stopped_reply
+    } == {"$steer"}
 
 
 @pytest.mark.asyncio
@@ -2599,7 +2695,8 @@ async def test_other_requesters_steer_uses_auto_wait_policy() -> None:
     assert not waiter.done()
     assert len(judged) == 1
     assert queue.requester_steer_snapshot() == ()
-    assert queue.requester_steer_event_ids == set()
+    assert not bob.stopped_reply
+    assert not QueuedHumanNoticeReservation(queue, "$later").stopped_reply
     queue.mid_turn_gate.report_stop()
     assert not bob.stopped_reply
     bob.release()
@@ -2614,15 +2711,16 @@ def test_binding_a_requester_latches_only_their_waiting_steers() -> None:
     queue.add_waiting_human_message("$mine", text="Use X", requester_id=_REQUESTER, mode=MidTurnMode.STEER)
     queue.add_waiting_human_message("$theirs", text="Use Y", requester_id=_OTHER, mode=MidTurnMode.STEER)
     queue.add_waiting_human_message("$auto", text="Use Z", requester_id=_REQUESTER)
+    notices = [QueuedHumanNoticeReservation(queue, event_id) for event_id in ("$mine", "$theirs", "$auto")]
     # Admitted while no reply holds the lock, a Steer is not yet anyone's direct one.
-    assert queue.requester_steer_event_ids == set()
+    assert not any(notice.stopped_reply for notice in notices)
     assert queue.requester_steer_snapshot() == ()
     queue.bind_active_requester(_REQUESTER)
-    assert queue.requester_steer_event_ids == {"$mine"}
+    assert [notice.stopped_reply for notice in notices] == [True, False, False]
     assert [message.event_id for message in queue.requester_steer_snapshot()] == ["$mine"]
     queue.bind_active_requester(None)
     assert queue.requester_steer_snapshot() == ()
-    assert QueuedHumanNoticeReservation(queue, "$mine").stopped_reply
+    assert [notice.stopped_reply for notice in notices] == [True, False, False]
 
 
 async def _steers_after_tool_batch(queue: _Conversation) -> tuple[bool | None, list[Message]]:

@@ -236,6 +236,7 @@ async def _prepare_rerun(  # noqa: C901, PLR0911 - one status per refusal
         turn_id=rerun_id,
         scheduled_model=model_name,
         rerun_of_event_id=target_id,
+        visible_event_ids=(),
         current_prompt_is_structured=structured,
         prepare_source_turn=prepare,
     )

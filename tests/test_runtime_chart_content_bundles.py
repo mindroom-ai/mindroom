@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from tests.conftest import ensure_docker_library_image
 from tests.test_helm_instance_worker_isolation import _init_container, _render_chart, _resource, _values_files
 
 if TYPE_CHECKING:
@@ -381,7 +382,7 @@ def test_sync_fills_directories_that_end_up_read_only_without_root(
         assert _snapshot(target) == _snapshot(source)
 
 
-_BUSYBOX_IMAGE = "mirror.gcr.io/library/busybox:1.36"
+_BUSYBOX_IMAGE = "busybox:1.36"
 # Runs as root in the bundle image: builds a root-owned bundle, then starts the init twice as nobody, as a pod whose
 # securityContext sets a non-root user does, and compares the trees.
 _NON_ROOT_INIT = """
@@ -417,9 +418,10 @@ def test_a_non_root_init_copies_a_root_owned_bundle_without_ownership_errors(
     if docker is None or subprocess.run([docker, "info"], check=False, capture_output=True).returncode:
         pytest.skip("Docker is required to run the init in a BusyBox bundle image")
 
+    image = ensure_docker_library_image(docker, _BUSYBOX_IMAGE)
     completed = subprocess.run(
         # --quiet keeps a first pull's progress off stderr.
-        [docker, "run", "--rm", "--quiet", "-i", _BUSYBOX_IMAGE, "sh", "-c", _NON_ROOT_INIT],
+        [docker, "run", "--rm", "--quiet", "-i", image, "sh", "-c", _NON_ROOT_INIT],
         input=bundle_inits["sync"]["args"][0],
         check=False,
         capture_output=True,
