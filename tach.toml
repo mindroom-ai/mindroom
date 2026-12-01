@@ -251,6 +251,7 @@ visibility = [
 [[interfaces]]
 from = ["mindroom.agent_cli.client"]
 expose = [
+    "MAX_LONG_POLL_SECONDS",
     "AgentCliClient",
     "AgentCliRefusedError",
     "AgentCliUnavailableError",
