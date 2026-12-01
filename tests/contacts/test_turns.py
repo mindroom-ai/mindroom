@@ -54,6 +54,7 @@ from mindroom.hooks import (
     render_system_enrichment_block,
 )
 from mindroom.hooks.context import ResponseDraft
+from mindroom.llm.messages import is_stable_turn_context
 from mindroom.logging_config import get_logger
 from mindroom.matrix.guarded_rooms import guarded_room, send_refused
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
@@ -956,8 +957,10 @@ async def test_acceptance_kickoff_gives_only_its_room_to_the_dispatched_model(
     await drain_coalescing(bot)
 
     [request] = model.requests
+    kickoff_context = f"Contact room ID: {CONTACT_ROOM}"
+    [message] = [message for message in request.messages if kickoff_context in str(message.content)]
+    assert is_stable_turn_context(message)
     prompt = "\n".join(str(message.content) for message in request.messages)
-    assert f"Contact room ID: {CONTACT_ROOM}" in prompt
     assert "!unrelated:localhost" not in prompt
     assert CONTACT_ROOM not in json.dumps(content)
 

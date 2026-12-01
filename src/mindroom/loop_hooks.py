@@ -231,11 +231,11 @@ def _loop_hooks(
     it, before its first request as a reader; in-turn tool-image pruning next batch-prunes older seen tool images
     unless the route enforces strict thinking prefixes or a fallback already answered in this turn. Any parent
     steering joins the request before mid-turn compaction sizes it, so unread updates count toward the budget but
-    are kept verbatim. The checkpoint then
-    saves the run as that request finds it, and again before each tool batch runs. Queued-message notices
-    follow every tool batch and a resume's entry when ``queued_notices`` is on, and a ``steering`` run ends at such a
-    batch for a message that steers it instead; the run hears of the ended jobs of
-    ``job_notices_for`` after each batch; ``skill_review_capture`` records the run's final request.
+    are kept verbatim. New notices for ``job_notices_for`` join after compaction so the model can see them before
+    they fold. The checkpoint then saves the run as that request finds it, and again before each tool batch runs.
+    Queued-message notices follow every tool batch and a resume's entry when ``queued_notices`` is on, and a
+    ``steering`` run ends at such a batch for a message that steers it instead. ``skill_review_capture`` records
+    the run's final request.
     """
     before_request: list[BeforeRequestHook] = []
     if job_definitions is not None:
@@ -263,6 +263,8 @@ def _loop_hooks(
             pruned_tool_output_version=turn.pruned_tool_output_version,
         ),
     )
+    if job_notices_for is not None:
+        before_request.append(job_notice_hook(job_notices_for))
     checkpoint = checkpoint_hooks(turn.storage, on_saved=acknowledge_saved_run) if turn.checkpoints else None
     if checkpoint is not None:
         before_request.append(checkpoint.before_request)
@@ -284,10 +286,9 @@ def _loop_hooks(
         rewrite_tool_calls=resolve_call_tool_calls if deferred_tools.portable else None,
         before_dispatch=checkpoint.before_dispatch if checkpoint is not None else None,
         tool_middleware=tool_middleware,
-        after_tool_batch=(
-            *((ai_runtime.queued_notice_after_tool_batch(notice_text, steering=steering),) if queued_notices else ()),
-            *((job_notice_hook(job_notices_for),) if job_notices_for is not None else ()),
-        ),
+        after_tool_batch=(ai_runtime.queued_notice_after_tool_batch(notice_text, steering=steering),)
+        if queued_notices
+        else (),
         on_resume_entry=(
             (ai_runtime.queued_notice_on_resume_entry(notice_text, steering=steering),) if queued_notices else ()
         ),

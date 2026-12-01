@@ -515,12 +515,10 @@ def _job_turn(
         before_request=(
             job_definitions_hook(actor),
             *((participation_hook(participation, model),) if participation is not None else ()),
-        ),
-        tool_middleware=with_job_admission(actor, middleware),
-        after_tool_batch=(
-            *((queued_notice_after_tool_batch(queued_notice),) if queued_notice is not None else ()),
             job_notice_hook(actor.name),
         ),
+        tool_middleware=with_job_admission(actor, middleware),
+        after_tool_batch=(queued_notice_after_tool_batch(queued_notice),) if queued_notice is not None else (),
     )
     session = ConversationSession(
         session_id=session_id,

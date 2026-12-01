@@ -21,7 +21,8 @@ from mindroom.custom_tools.read_tool_output import READ_TOOL_OUTPUT_NAME
 from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_failure_message
 from mindroom.failure_text import failure_text
 from mindroom.hooks import render_enrichment_block, render_system_enrichment_block, render_transient_context
-from mindroom.llm.messages import Message, system_text
+from mindroom.hooks.enrichment import render_turn_context_blocks
+from mindroom.llm.messages import Message, system_text, turn_context_messages
 from mindroom.tool_system.agent_tool_calls import HeadlessToolAuthority
 from mindroom.tool_system.runtime_context import (
     current_execution_identity,
@@ -65,8 +66,13 @@ class MinimalTurn:
     """One minimal turn's prompt: the system messages, the transient context, and the documents Bash can read."""
 
     system_messages: tuple[Message, ...]
-    transient_context: str
     context_documents: dict[str, str]
+    transient_context_messages: tuple[Message, ...] = ()
+
+    @property
+    def transient_context(self) -> str:
+        """Return the model-facing context as text."""
+        return "\n\n".join(str(message.content) for message in self.transient_context_messages)
 
 
 def minimal_context_documents(build: AgentBuild) -> dict[str, str]:
@@ -145,7 +151,6 @@ def minimal_turn(
         turn = join_sections((build.prompt.turn_context,))
         return MinimalTurn(
             system_messages=tuple(Message(role="system", content=text) for text in (bootstrap, turn) if text),
-            transient_context="",
             context_documents={},
         )
     bootstrap = minimal_system_message(
@@ -169,8 +174,8 @@ def minimal_turn(
     documents["enrichment"] = render_enrichment_block([*system_enrichment, *transient_enrichment])
     return MinimalTurn(
         system_messages=tuple(Message(role="system", content=text) for text in (bootstrap, turn) if text),
-        transient_context=render_transient_context(
-            (render_enrichment_block([item for item in transient_enrichment if item.minimal_required]),),
+        transient_context_messages=turn_context_messages(
+            *render_turn_context_blocks([item for item in transient_enrichment if item.minimal_required]),
         ),
         context_documents=documents,
     )

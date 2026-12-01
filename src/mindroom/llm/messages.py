@@ -58,6 +58,11 @@ def is_parent_steering_message(message: Message) -> bool:
     return message.meta.parent_steering
 
 
+def is_stable_turn_context(message: Message) -> bool:
+    """Return whether the message holds context that stays relevant throughout its turn."""
+    return message.is_turn_context and message.meta.stable_turn_context
+
+
 def is_queued_notice_message(message: Message) -> bool:
     """Return whether a message is a queued-message notice MindRoom wrote."""
     marker = message.meta.queued_message_notice
@@ -295,6 +300,18 @@ def _stored_call_ids(data: Mapping[str, Any], message_id: str) -> tuple[Any, Any
     return tool_call_id, tool_calls
 
 
+def turn_context_messages(stable_text: str, volatile_text: str) -> tuple[Message, ...]:
+    """Build separate messages for turn-invariant context and for snapshots that can go stale."""
+    messages = []
+    if stable_text:
+        messages.append(
+            Message(role="user", content=stable_text, is_turn_context=True, meta=MessageMeta(stable_turn_context=True)),
+        )
+    if volatile_text:
+        messages.append(Message(role="user", content=volatile_text, is_turn_context=True))
+    return tuple(messages)
+
+
 def system_texts(messages: Sequence[Message]) -> tuple[str, ...]:
     """Return the text of each system message in ``messages``, in order.
 
@@ -400,11 +417,13 @@ __all__ = [
     "is_own_model_message",
     "is_parent_steering_message",
     "is_queued_notice_message",
+    "is_stable_turn_context",
     "media_items",
     "stable_serialize",
     "stored_tool_call",
     "system_text",
     "system_texts",
     "tool_result_view",
+    "turn_context_messages",
     "with_joined_system",
 ]

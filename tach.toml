@@ -906,6 +906,7 @@ depends_on = [
     "mindroom.history.session_context",
     "mindroom.history.types",
     "mindroom.hooks",
+    "mindroom.hooks.enrichment",
     "mindroom.knowledge.utils",
     "mindroom.llm",
     "mindroom.loop_hooks",
@@ -4726,6 +4727,7 @@ visibility = [
     "mindroom.history.request_messages",
     "mindroom.history.summary_fork",
     "mindroom.participation_hook",
+    "mindroom.tool_jobs.notices",
 ]
 
 [[modules]]
@@ -5929,6 +5931,7 @@ depends_on = [
     "mindroom.history.runtime",
     "mindroom.history.session_context",
     "mindroom.hooks",
+    "mindroom.hooks.enrichment",
     "mindroom.knowledge.utils",
     "mindroom.llm",
     "mindroom.loop_hooks",
@@ -14229,6 +14232,7 @@ depends_on = [
     "mindroom.tool_system.tool_access",
     "mindroom.agent_loop.build",
     "mindroom.hooks",
+    "mindroom.hooks.enrichment",
     "mindroom.llm",
     "mindroom.failure_text",
     "mindroom.error_handling",
@@ -14359,8 +14363,12 @@ visibility = ["mindroom.orchestration.tool_job_runtime"]
 [[modules]]
 path = "mindroom.tool_jobs.notices"
 depends_on = [
+    "mindroom.agent_loop",
     "mindroom.delegation.parent_updates",
+    "mindroom.history.summary_message",
+    "mindroom.hooks.enrichment",
     "mindroom.hooks.types",
+    "mindroom.llm",
     "mindroom.tool_jobs.conversation",
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_system.runtime_context",

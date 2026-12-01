@@ -56,14 +56,11 @@ from mindroom.history.runtime import note_prepared_history_timing
 from mindroom.history.session_context import ScopeSessionContext, load_scope_session
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import (
-    render_enrichment_block,
-    render_system_enrichment_block,
-    render_transient_context,
-)
+from mindroom.hooks import render_system_enrichment_block
+from mindroom.hooks.enrichment import render_turn_context_blocks
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import ReasoningDelta, RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
-from mindroom.llm.messages import Message, stable_serialize
+from mindroom.llm.messages import Message, stable_serialize, turn_context_messages
 from mindroom.llm.prompt_cache import PromptCachePolicy
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
 from mindroom.llm.request_identity import cache_routing_digest
@@ -1040,15 +1037,18 @@ async def _prepare_agent_and_prompt(
             system_enrichment=ctx.system_enrichment_items,
             transient_enrichment=ctx.transient_enrichment_items,
         )
-        system_messages, transient_turn_context, cli_context = (
+        system_messages, transient_context_messages, cli_context = (
             minimal.system_messages,
-            minimal.transient_context,
+            minimal.transient_context_messages,
             minimal.context_documents,
         )
     else:
         system_messages = _turn_system_messages(build, ctx, prompt_parts.session_preamble)
-        transient_turn_context = render_transient_context(
-            (prompt_parts.transient_turn_context, render_enrichment_block(list(ctx.transient_enrichment_items))),
+        transient_context_messages = turn_context_messages(
+            *render_turn_context_blocks(
+                ctx.transient_enrichment_items,
+                transient_memory=prompt_parts.transient_turn_context,
+            ),
         )
     prepared_execution = await prepare_agent_execution_context(
         ctx,
@@ -1057,11 +1057,7 @@ async def _prepare_agent_and_prompt(
         build=presented_build(build) if build.surface.mode == "minimal" else build,
         system_messages=system_messages,
         prompt=current_turn_prompt,
-        transient_context_messages=(
-            (Message(role="user", content=transient_turn_context, is_turn_context=True),)
-            if transient_turn_context
-            else ()
-        ),
+        transient_context_messages=transient_context_messages,
         thread_history=ctx.thread_history,
         runtime_paths=runtime_paths,
         config=config,

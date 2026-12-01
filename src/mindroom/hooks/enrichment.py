@@ -90,6 +90,15 @@ def is_transient_context(text: object) -> bool:
     )
 
 
+def render_turn_context_blocks(items: Sequence[EnrichmentItem], *, transient_memory: str = "") -> tuple[str, str]:
+    """Render stable enrichment separately from volatile enrichment and recalled memories."""
+    stable_items = [item for item in items if item.cache_policy == "stable"]
+    volatile_items = [item for item in items if item.cache_policy != "stable"]
+    stable_block = render_transient_context((render_enrichment_block(stable_items),))
+    volatile_block = render_transient_context((transient_memory, render_enrichment_block(volatile_items)))
+    return stable_block, volatile_block
+
+
 def render_system_enrichment_block(items: Sequence[EnrichmentItem]) -> str:
     """Render system enrichment items with deterministic cache-aware ordering."""
     if not items:

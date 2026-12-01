@@ -122,11 +122,13 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
         "_prune_in_turn_tool_images_hook",
         "child_steering_before_request_hook",
         "mid_turn_compaction_hook",
+        "job_notice_hook",
     ]
     assert _stages(leader.before_request) == [
         "approval_receipt_hook",
         "_prune_in_turn_tool_images_hook",
         "mid_turn_compaction_hook",
+        "job_notice_hook",
     ]
     assert _stages(agent.continue_after_text) == ["child_steering_continue_hook"]
     assert leader.continue_after_text == ()
@@ -139,7 +141,7 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
     assert agent.tool_middleware[1:] == leader.tool_middleware == (_middleware,)
     for hooks in (agent, leader):
         assert _stages(hooks.after_turn) == ["native_compaction_after_turn_hook"]
-        assert _stages(hooks.after_tool_batch) == ["queued_notice_after_tool_batch", "job_notice_hook"]
+        assert _stages(hooks.after_tool_batch) == ["queued_notice_after_tool_batch"]
         assert _stages(hooks.on_resume_entry) == ["queued_notice_on_resume_entry"]
     assert agent.on_loop_end is not None
     assert leader.on_loop_end is None
