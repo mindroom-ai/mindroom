@@ -226,8 +226,7 @@ async def interrupt_child(
     """Settle retained descendants and preserve any already completed child outcome."""
     retained = await load_retained_subagent_turn(child, runtime_paths)
     if retained is not None:
-        child.run_id = retained.run_id
-        child.model_name = retained.model_name
+        child.adopt_retained_attempt(retained)
         # What the saved turn cost so far stands too; a settlement below adds only what it settles.
         child.cost_usd, child.subagents_cost_usd = retained.cost_usd, retained.subagents_cost_usd
         child.own_cost_unknown = retained.own_cost_unknown

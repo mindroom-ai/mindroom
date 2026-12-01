@@ -34,7 +34,6 @@ from mindroom.delegation.lifecycle import (
     original_prompt,
     prepare_child_turn,
     reserve_child_turn,
-    running_child_id,
     settle_child_response,
     start_child_turn,
 )
@@ -782,7 +781,6 @@ async def _run_job_child(  # noqa: C901
                 await start_child_turn(
                     child,
                     parent_run_id=parent_run_id,
-                    parent_delegation_id=running_child_id(),
                     config=config,
                     runtime_paths=runtime_paths,
                     caller_execution_identity=owner,
@@ -1257,7 +1255,6 @@ async def advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
                     await start_child_turn(
                         child,
                         parent_run_id=caller_run_id,
-                        parent_delegation_id=running_child_id(),
                         config=config,
                         runtime_paths=runtime_paths,
                         caller_execution_identity=caller_identity,

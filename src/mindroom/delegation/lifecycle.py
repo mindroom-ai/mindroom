@@ -268,8 +268,7 @@ async def reserve_child_turn(
         ):
             msg = "Delegation worker placement no longer matches its retained session"
             raise RuntimeError(msg)
-        child.run_id = retained.run_id
-        child.model_name = retained.model_name
+        child.adopt_retained_attempt(retained)
 
 
 def note_child_run_id(
@@ -296,9 +295,9 @@ async def start_child_turn(
     config: Config,
     runtime_paths: RuntimePaths,
     caller_execution_identity: ToolExecutionIdentity | None,
-    parent_delegation_id: str | None = None,
 ) -> None:
     """Create and bind the audit record before startup cancellation can propagate."""
+    parent_delegation_id = running_child_id()
 
     async def create_record() -> None:
         locator = await start_child_record(

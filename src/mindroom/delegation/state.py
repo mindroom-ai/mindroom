@@ -246,6 +246,15 @@ class DelegationChild:
     workflow_node_key: str | None = None
     workflow_generation: int | None = None
 
+    def adopt_retained_attempt(self, retained: DelegationChild) -> None:
+        """Reconcile attempt identity after the caller matches the delegation_id.
+
+        Matching the subagent_id alone would allow adoption of a later follow-up turn.
+        """
+        self.run_id = retained.run_id
+        self.model_name = retained.model_name
+        self.requested_model_name = retained.requested_model_name
+
     @property
     def cost_unknown(self) -> bool:
         """Whether this turn or one of its received children has incomplete spend."""

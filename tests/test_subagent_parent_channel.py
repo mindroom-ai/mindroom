@@ -208,7 +208,6 @@ async def test_foreground_blocker_then_bounded_idle_wakes(  # noqa: PLR0915
                     config=config,
                     runtime_paths=paths,
                     caller_execution_identity=ctx.execution_identity,
-                    parent_delegation_id=child.delegation_id,
                 )
                 async with child_run_context(nested, config=config, runtime_paths=paths) as local:
                     tools = SubagentParentTools.build(enabled=True)
