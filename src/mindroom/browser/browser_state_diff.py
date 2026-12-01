@@ -20,7 +20,7 @@ type _QueryKey = tuple[str, bool, str | None, int, int]
 
 @dataclass(frozen=True, slots=True)
 class SnapshotBaseline:
-    """Previous snapshot state retained per tab for opt-in incremental diffing."""
+    """Previous snapshot state retained per tab for incremental diffing."""
 
     url: str
     origin: str
@@ -156,9 +156,9 @@ def compute_snapshot_diff(
     selector: str | None,
     limit: int = 200,
     depth: int = 12,
-    diff_enabled: bool = False,
+    diff_enabled: bool = True,
 ) -> BrowserSnapshotDiffResult:
-    """Compute a full snapshot or opt-in compact incremental delta against ``previous``."""
+    """Compute a full snapshot or compact incremental delta against ``previous``."""
     revision = 1 if previous is None else previous.revision + 1
     origin = _url_origin(url)
     query_key: _QueryKey = (snapshot_format, interactive, selector, limit, depth)

@@ -721,12 +721,19 @@ async def test_full_action_parity_act_dialog_console_snapshot_screenshot_pdf_nav
     target_id = str(opened.payload["targetId"])
     page = context.pages[-1]
     assert opened.payload["url"] == "https://example.com"
+    assert ("bring_to_front",) not in page.actions
+    assert "[e1] button: Submit" in str(opened.payload["snapshot"])
+    assert opened.payload["diff"] is False
 
-    # Snapshot populates refs (e1 -> #submit, e2 -> #email).
+    # Default snapshot right after open returns incremental diff; diff=False returns full snapshot.
     snap = await provider.execute("snapshot", {"targetId": target_id})
     assert snap.payload["targetId"] == target_id
     assert snap.payload["mode"] == "profile"
-    assert "[e1] button: Submit" in str(snap.payload["snapshot"])
+    assert snap.payload["diff"] is True
+    assert "no changes" in str(snap.payload["snapshot"])
+    full_snap = await provider.execute("snapshot", {"targetId": target_id, "diff": False})
+    assert full_snap.payload["diff"] is False
+    assert "[e1] button: Submit" in str(full_snap.payload["snapshot"])
 
     aria_snap = await provider.execute("snapshot", {"targetId": target_id, "snapshotFormat": "aria"})
     assert aria_snap.payload["format"] == "aria"
@@ -768,6 +775,7 @@ async def test_full_action_parity_act_dialog_console_snapshot_screenshot_pdf_nav
         {"targetId": target_id, "request": {"kind": "evaluate", "fn": "document.title"}},
     )
     assert eval_res.payload["result"] == "eval-ok"
+    assert "snapshot" not in eval_res.payload
 
     assert ("click", "#submit", {"click_count": 2}) in page.actions
     assert ("fill", "#email", "a@b.com") in page.actions
@@ -803,10 +811,26 @@ async def test_full_action_parity_act_dialog_console_snapshot_screenshot_pdf_nav
     assert len(entries) == 1
     assert "boom" in entries[0]["text"]
 
-    # Navigate updates bound tab URL.
+    # Navigate updates bound tab URL and returns a full snapshot by default (resetting diff baseline).
     nav = await provider.execute("navigate", {"targetId": target_id, "targetUrl": "https://example.org/next"})
     assert nav.payload["url"] == "https://example.org/next"
     assert nav.payload["targetId"] == target_id
+    assert nav.payload["diff"] is False
+    assert "[e1] button: Submit" in str(nav.payload["snapshot"])
+
+    # Explicit focus=True on open activates the tab, and observation="none" omits snapshot; closing closes warm CDP.
+    fg_opened = await provider.execute(
+        "open",
+        {"targetUrl": "https://example.org/fg", "focus": True, "observation": "none"},
+    )
+    fg_id = str(fg_opened.payload["targetId"])
+    fg_tab = provider.registry.tabs[fg_id]
+    assert ("bring_to_front",) in fg_tab.page.actions
+    assert "snapshot" not in fg_opened.payload
+    fg_tab.cdp_session._session = SimpleNamespace(detach=AsyncMock())  # type: ignore[assignment]
+    await provider.execute("close", {"targetId": fg_id})
+    assert fg_tab.cdp_session._session is None
+    assert fg_tab.cdp_session._closed is True
 
     # PDF writes a 0o600 artifact inside output_dir/pdfs.
     pdf_res = await provider.execute("pdf", {"targetId": target_id})

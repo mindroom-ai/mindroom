@@ -413,6 +413,9 @@ class LocalPlaywrightDesktopBrowser:
                 self._stopping = False
 
     async def _teardown_handles(self) -> None:
+        warm_sessions = [tab.cdp_session for tab in self.registry.tabs.values()]
+        if warm_sessions:
+            await asyncio.gather(*(session.close(fast=True) for session in warm_sessions), return_exceptions=True)
         context, browser, playwright, proxy, relay = self._clear_live_handles()
         target = context if self._mode == "profile" else browser
         try:
@@ -498,6 +501,12 @@ class LocalPlaywrightDesktopBrowser:
     async def list_tabs(self) -> list[dict[str, Any]]:
         """List live tabs, including unattached attachable tabs in extension mode."""
         return await (self._extension.list_tabs() if self._extension is not None else self.registry.list_tabs())
+
+    async def activate_tab(self, target_id: str, page: Page) -> None:
+        """Explicitly bring ``page`` (and its extension tab/window in extension mode) to the front."""
+        await page.bring_to_front()
+        if self._extension is not None:
+            await self._extension.activate_tab(target_id)
 
     async def close_unattached_tab(self, target_id: str | None) -> str | None:
         """Close an unattached extension tab directly without attaching the Chrome debugger."""

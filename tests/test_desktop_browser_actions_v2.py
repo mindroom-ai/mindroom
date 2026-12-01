@@ -213,7 +213,7 @@ async def test_batch_form_with_observation_snapshot_and_partial_failure_recovery
         assert still_there.payload["result"] is True
 
         # Mid-batch failure: step 0 removes #vanish, step 1 tries to click it again -> stops & attaches fresh snapshot!
-        refreshed = await provider.execute("snapshot", {"targetId": target_id})
+        refreshed = await provider.execute("snapshot", {"targetId": target_id, "diff": False})
         vanish_ref = _ref_for_name(str(refreshed.payload["snapshot"]), "Vanish Soon")
         partial = await provider.execute(
             "act",
@@ -580,8 +580,7 @@ async def test_stale_and_removed_ref_error_attaches_fresh_snapshot_and_updates_r
         opened = await provider.execute("open", {"targetUrl": f"{base_url}/"})
         target_id = str(opened.payload["targetId"])
         _set_tab_timeout(provider, target_id, 1_500)
-        snap = await provider.execute("snapshot", {"targetId": target_id})
-        old_ref = _ref_for_name(str(snap.payload["snapshot"]), "Old Button")
+        old_ref = _ref_for_name(str(opened.payload["snapshot"]), "Old Button")
 
         # Case 1: Unknown snapshot ref e999 fails immediately with fresh snapshot attached.
         t0 = time.monotonic()
@@ -742,9 +741,8 @@ async def test_act_settle_waits_for_delayed_spa_dom_mutation_and_keeps_static_cl
     ):
         opened = await provider.execute("open", {"targetUrl": f"{base_url}/"})
         target_id = str(opened.payload["targetId"])
-        snap = await provider.execute("snapshot", {"targetId": target_id})
-        load_ref = _ref_for_name(str(snap.payload["snapshot"]), "Load Async")
-        static_ref = _ref_for_name(str(snap.payload["snapshot"]), "Static Ping")
+        load_ref = _ref_for_name(str(opened.payload["snapshot"]), "Load Async")
+        static_ref = _ref_for_name(str(opened.payload["snapshot"]), "Static Ping")
 
         res = await provider.execute(
             "act",
@@ -866,9 +864,7 @@ async def test_batch_and_settle_integrate_with_cdp_shadow_dom_refs_and_untargeta
         opened = await provider.execute("open", {"targetUrl": f"{base_url}/"})
         target_id = str(opened.payload["targetId"])
         _set_tab_timeout(provider, target_id, 1_500)
-
-        snap = await provider.execute("snapshot", {"targetId": target_id})
-        snap_text = str(snap.payload["snapshot"])
+        snap_text = str(opened.payload["snapshot"])
         tab = provider.registry.tabs[target_id]
 
         main_note_ref = _ref_for_name(snap_text, "Main Note")
@@ -1087,8 +1083,7 @@ async def test_batch_prevalidation_rejects_malformed_fill_fields_and_invalid_cli
     async with _loopback_app({"/": html}) as base_url, _local_browser(tmp_path) as provider:
         opened = await provider.execute("open", {"targetUrl": f"{base_url}/"})
         target_id = str(opened.payload["targetId"])
-        snap = await provider.execute("snapshot", {"targetId": target_id})
-        snap_text = str(snap.payload["snapshot"])
+        snap_text = str(opened.payload["snapshot"])
         tab = provider.registry.tabs[target_id]
 
         first_ref = _ref_for_name(snap_text, "First Field")
@@ -1621,3 +1616,315 @@ async def test_hidden_tab_drag_missing_end_ref_triggers_stale_ref_recovery_and_t
                 settle_ms=0,
             )
         assert stale_exc.value.snapshot_obs is not None
+
+
+@pytest.mark.asyncio
+async def test_cdp_click_shadow_root_hit_test_modal_obstruction_and_user_gesture_fallback(
+    tmp_path: Path,
+) -> None:
+    """Warm CDP click pierces open/closed ShadowRoots, refuses modal/ancestor-hidden blockers, and uses userGesture fallback."""
+    html = """<!doctype html><html><head><title>CDP Click Hit Test</title><style>
+      #modal { position: fixed; inset: 0; z-index: 9999; background: rgba(0, 0, 0, 0.5); display: none; }
+      #hidden-cb { display: none; }
+      #zero-btn { width: 0; height: 0; padding: 0; border: 0; overflow: hidden; }
+    </style></head><body>
+      <button id="main-btn" type="button" style="padding:10px 20px;">Main Action</button>
+      <div id="open-host"></div>
+      <div id="closed-host"></div>
+      <label for="hidden-cb" style="display:inline-block;padding:8px;">Hidden Toggle Label</label>
+      <input id="hidden-cb" type="checkbox" />
+      <button id="zero-btn" type="button">Zero Size</button>
+      <div id="hidden-parent" style="display:none;"><button id="inside-hidden" type="button">Inside Hidden</button></div>
+      <div id="modal">Modal Blocker</div>
+      <script>
+        window.__clicks = { main: 0, open: 0, closed: 0, zero: 0, zeroActive: false, insideHidden: 0 };
+        document.getElementById("main-btn").addEventListener("click", (e) => { if (e.isTrusted) window.__clicks.main += 1; });
+        const openRoot = document.getElementById("open-host").attachShadow({ mode: "open" });
+        openRoot.innerHTML = `
+          <div style="position:relative;display:inline-block;">
+            <button id="open-btn" type="button" style="padding:10px 20px;">Open Shadow Button</button>
+            <div id="shadow-cover" style="position:absolute;inset:0;display:none;">Cover</div>
+          </div>`;
+        openRoot.getElementById("open-btn").addEventListener("click", (e) => {
+          if (e.isTrusted) window.__clicks.open += 1;
+        });
+        window.__toggleShadowCover = (show) => { openRoot.getElementById("shadow-cover").style.display = show ? "block" : "none"; };
+        const closedRoot = document.getElementById("closed-host").attachShadow({ mode: "closed" });
+        closedRoot.innerHTML = `<button id="closed-btn" type="button" style="padding:10px 20px;">Closed Shadow Button</button>`;
+        closedRoot.getElementById("closed-btn").addEventListener("click", (e) => {
+          if (e.isTrusted) window.__clicks.closed += 1;
+        });
+        document.getElementById("zero-btn").addEventListener("click", () => {
+          window.__clicks.zero += 1;
+          window.__clicks.zeroActive = Boolean(navigator.userActivation?.isActive);
+        });
+        document.getElementById("inside-hidden").addEventListener("click", () => { window.__clicks.insideHidden += 1; });
+      </script>
+    </body></html>"""
+
+    async with _loopback_app({"/": html}) as base_url, _local_browser(tmp_path) as provider:
+        opened = await provider.execute("open", {"targetUrl": f"{base_url}/"})
+        target_id = str(opened.payload["targetId"])
+        snap_text = str(opened.payload["snapshot"])
+        tab = provider.registry.tabs[target_id]
+
+        main_ref = _ref_for_name(snap_text, "Main Action")
+        open_ref = _ref_for_name(snap_text, "Open Shadow Button")
+        closed_ref = _ref_for_name(snap_text, "Closed Shadow Button")
+        assert tab.ref_targets[main_ref].needs_cdp_targeting is False
+        assert tab.ref_targets[main_ref].has_cdp_target is True
+        assert tab.ref_targets[open_ref].needs_cdp_targeting is True
+        assert tab.ref_targets[closed_ref].needs_cdp_targeting is True
+
+        # Spy on warm CDP Runtime.callFunctionOn to confirm userGesture=True on fallback clicks.
+        session, _ = await tab.cdp_session.acquire(timeout_s=5.0)
+        orig_send = session.send
+        user_gesture_calls: list[dict[str, Any]] = []
+
+        async def _spy_send(method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            if method == "Runtime.callFunctionOn" and params and params.get("userGesture") is True:
+                user_gesture_calls.append(dict(params))
+            return await (orig_send(method, params) if params is not None else orig_send(method))
+
+        session.send = _spy_send  # type: ignore[method-assign]
+
+        # 1. Unobstructed light-DOM, open ShadowRoot, and closed ShadowRoot clicks all dispatch trusted mouse clicks.
+        for ref in (main_ref, open_ref, closed_ref):
+            await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": ref}})
+
+        # 2. Resolve CDP backendNodeIds for hidden toggle, zero-size button, and display:none-ancestor button.
+        for ref_key, selector in (("e90", "#hidden-cb"), ("e91", "#zero-btn"), ("e92", "#inside-hidden")):
+            ev = await orig_send("Runtime.evaluate", {"expression": f"document.querySelector({selector!r})"})
+            obj_id = ev["result"]["objectId"]
+            try:
+                bid = int((await orig_send("DOM.describeNode", {"objectId": obj_id}))["node"]["backendNodeId"])
+            finally:
+                await orig_send("Runtime.releaseObject", {"objectId": obj_id})
+            tab.ref_targets[ref_key] = pc.ResolvedRef(ref=ref_key, selector=selector, backend_dom_node_id=bid)
+
+        # Unobstructed hidden checkbox and unpositioned plain left-click succeed via userGesture=True fallback.
+        await provider.execute(
+            "act",
+            {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": "e90"}},
+        )
+        await provider.execute(
+            "act",
+            {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": "e91"}},
+        )
+        assert len(user_gesture_calls) == 2
+        assert await tab.page.evaluate("() => document.getElementById('hidden-cb').checked") is True
+
+        # Non-plain click on unpositioned button & plain click inside display:none ancestor are refused.
+        with pytest.raises(PlaywrightBrowserError, match="not visible"):
+            await provider.execute(
+                "act",
+                {
+                    "targetId": target_id,
+                    "observation": "none",
+                    "request": {"kind": "click", "ref": "e91", "button": "right"},
+                },
+            )
+        with pytest.raises(PlaywrightBrowserError, match="not visible"):
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": "e92"}},
+            )
+
+        # 3. Shadow-internal overlay blocks open shadow button.
+        await tab.page.evaluate("() => window.__toggleShadowCover(true)")
+        with pytest.raises(PlaywrightBrowserError, match="intercepts pointer events"):
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": open_ref}},
+            )
+        await tab.page.evaluate("() => window.__toggleShadowCover(false)")
+
+        # 4. Light-DOM modal overlay refuses clicks on main button, open/closed shadow buttons, and hidden toggle!
+        await tab.page.evaluate(
+            """() => {
+              document.getElementById("hidden-cb").checked = false;
+              document.getElementById("modal").style.display = "block";
+            }""",
+        )
+        for blocked_ref in (main_ref, open_ref, closed_ref, "e90"):
+            with pytest.raises(PlaywrightBrowserError, match="intercepts pointer events"):
+                await provider.execute(
+                    "act",
+                    {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": blocked_ref}},
+                )
+        clicks = await tab.page.evaluate("() => window.__clicks")
+        assert clicks == {"main": 1, "open": 1, "closed": 1, "zero": 1, "zeroActive": True, "insideHidden": 0}
+        assert await tab.page.evaluate("() => document.getElementById('hidden-cb').checked") is False
+
+
+@pytest.mark.asyncio
+async def test_scroll_act_viewport_container_validation_and_batch(tmp_path: Path) -> None:
+    """First-class scroll supports viewport, container/ancestor refs, batch steps, and strict schema validation."""
+    html = """<!doctype html><html><head><title>Scrollable Page</title><style>
+      body { margin: 0; width: 2200px; height: 2400px; }
+      #pane { width: 320px; height: 180px; overflow: auto; border: 1px solid #999; }
+      #pane-inner { width: 900px; height: 1000px; padding: 12px; }
+    </style></head><body>
+      <div id="pane"><div id="pane-inner"><button id="pane-btn" type="button">Pane Item</button></div></div>
+      <div style="margin-top: 1500px;"><button id="bottom-btn" type="button">Bottom Button</button></div>
+    </body></html>"""
+
+    async with _loopback_app({"/": html}) as base_url, _local_browser(tmp_path) as provider:
+        opened = await provider.execute("open", {"targetUrl": f"{base_url}/"})
+        target_id = str(opened.payload["targetId"])
+        pane_btn_ref = _ref_for_name(str(opened.payload["snapshot"]), "Pane Item")
+
+        # 1. Viewport vertical + horizontal scroll returns metrics and default observation snapshot.
+        down = await provider.execute(
+            "act",
+            {"targetId": target_id, "request": {"kind": "scroll", "direction": "down"}},
+        )
+        assert down.payload["direction"] == "down"
+        assert down.payload["pages"] == 1.0
+        assert int(str(down.payload["scrollY"])) > 0
+        assert down.payload["atTop"] is False
+        assert "snapshot" in down.payload
+
+        right = await provider.execute(
+            "act",
+            {
+                "targetId": target_id,
+                "observation": "none",
+                "request": {"kind": "scroll", "direction": "right", "pages": 0.5},
+            },
+        )
+        assert int(str(right.payload["scrollX"])) > 0
+        assert "snapshot" not in right.payload
+
+        up = await provider.execute(
+            "act",
+            {
+                "targetId": target_id,
+                "observation": "none",
+                "request": {"kind": "scroll", "direction": "up", "pages": 2},
+            },
+        )
+        assert up.payload["atTop"] is True
+        assert up.payload["scrollY"] == 0
+
+        # 2. Ref pointing to a child inside a scrollable container walks up and scrolls that container.
+        pane_scroll = await provider.execute(
+            "act",
+            {
+                "targetId": target_id,
+                "observation": "none",
+                "request": {"kind": "scroll", "direction": "down", "ref": pane_btn_ref},
+            },
+        )
+        assert int(str(pane_scroll.payload["scrollY"])) > 0
+        assert int(str(pane_scroll.payload["maxScrollY"])) > 500
+        assert await provider.registry.tabs[target_id].page.evaluate("() => window.scrollY") == 0
+
+        # 3. Scroll inside batch succeeds.
+        batch = await provider.execute(
+            "act",
+            {
+                "targetId": target_id,
+                "request": {
+                    "kind": "batch",
+                    "steps": [
+                        {"kind": "scroll", "direction": "down", "pages": 0.5},
+                        {"kind": "scroll", "direction": "left", "pages": 1},
+                    ],
+                },
+            },
+        )
+        assert batch.payload["completedSteps"] == 2
+        assert "snapshot" in batch.payload
+
+        # 4. Validation rejects bad direction, out-of-range/bool/NaN pages, empty ref, and stale ref.
+        for bad_req, pattern in (
+            ({"kind": "scroll", "direction": "diagonal"}, "direction"),
+            ({"kind": "scroll", "direction": "down", "pages": 0}, "pages"),
+            ({"kind": "scroll", "direction": "down", "pages": 11}, "pages"),
+            ({"kind": "scroll", "direction": "down", "pages": True}, "pages"),
+            ({"kind": "scroll", "direction": "down", "pages": float("nan")}, "pages"),
+            ({"kind": "scroll", "direction": "down", "ref": "  "}, "valid request.ref"),
+        ):
+            with pytest.raises(PlaywrightBrowserError, match=pattern):
+                await provider.execute("act", {"targetId": target_id, "request": bad_req})
+
+        with pytest.raises(PlaywrightBrowserError, match="Fresh page snapshot"):
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "request": {"kind": "scroll", "direction": "down", "ref": "e999"}},
+            )
+
+
+@pytest.mark.asyncio
+async def test_default_auto_observation_on_open_navigate_act_opt_out_and_evaluate_default_none(
+    tmp_path: Path,
+) -> None:
+    """open/navigate/interactive act auto-return snapshots (diff=True after baseline), evaluate defaults to 'none', and opt-out works."""
+    html_a = """<!doctype html><html><head><title>Page A</title></head><body>
+      <button id="add" onclick="const b=document.createElement('button');b.textContent='Added';document.body.appendChild(b);">Add</button>
+      <button id="k1">Keep 1</button>
+      <button id="k2">Keep 2</button>
+      <button id="k3">Keep 3</button>
+      <button id="k4">Keep 4</button>
+    </body></html>"""
+    html_b = """<!doctype html><html><head><title>Page B</title></head><body>
+      <button id="next">Next Page Button</button>
+    </body></html>"""
+
+    async with _loopback_app({"/a": html_a, "/b": html_b}) as base_url, _local_browser(tmp_path) as provider:
+        # open returns full snapshot by default; observation="none" omits snapshot.
+        open_no_obs = await provider.execute("open", {"targetUrl": f"{base_url}/a", "observation": "none"})
+        assert "snapshot" not in open_no_obs.payload
+
+        opened = await provider.execute("open", {"targetUrl": f"{base_url}/a"})
+        tid = str(opened.payload["targetId"])
+        assert opened.payload["diff"] is False
+        assert opened.payload["revision"] == 1
+        add_ref = _ref_for_name(str(opened.payload["snapshot"]), "Add")
+
+        # Interactive act auto-returns incremental diff snapshot by default.
+        clicked = await provider.execute("act", {"targetId": tid, "request": {"kind": "click", "ref": add_ref}})
+        assert clicked.payload["diff"] is True
+        assert "+ [" in str(clicked.payload["snapshot"])
+        assert "Added" in str(clicked.payload["snapshot"])
+
+        # observation="none" omits snapshot on interactive act.
+        clicked_no_obs = await provider.execute(
+            "act",
+            {"targetId": tid, "observation": "none", "request": {"kind": "click", "ref": add_ref}},
+        )
+        assert "snapshot" not in clicked_no_obs.payload
+
+        # evaluate defaults to observation="none", but allows explicit observation="snapshot".
+        eval_default = await provider.execute(
+            "act",
+            {"targetId": tid, "request": {"kind": "evaluate", "fn": "document.title"}},
+        )
+        assert eval_default.payload["result"] == "Page A"
+        assert "snapshot" not in eval_default.payload
+
+        eval_snap = await provider.execute(
+            "act",
+            {"targetId": tid, "observation": "snapshot", "request": {"kind": "evaluate", "fn": "document.title"}},
+        )
+        assert "snapshot" in eval_snap.payload
+
+        # navigate resets baseline and returns full snapshot by default; observation="none" omits it.
+        nav = await provider.execute("navigate", {"targetId": tid, "targetUrl": f"{base_url}/b"})
+        assert nav.payload["diff"] is False
+        assert nav.payload["revision"] == 1
+        assert "Next Page Button" in str(nav.payload["snapshot"])
+
+        nav_no_obs = await provider.execute(
+            "navigate",
+            {"targetId": tid, "targetUrl": f"{base_url}/a", "observation": "none"},
+        )
+        assert "snapshot" not in nav_no_obs.payload
+
+        # act(kind="close") omits snapshot and closes warm CDP session.
+        tab = provider.registry.tabs[tid]
+        closed = await provider.execute("act", {"targetId": tid, "request": {"kind": "close"}})
+        assert "snapshot" not in closed.payload
+        assert tab.cdp_session._session is None
+        assert tab.cdp_session._closed is True

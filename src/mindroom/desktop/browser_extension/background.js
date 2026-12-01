@@ -196,6 +196,7 @@ async function attachTabDebugger(tabId) {
   }
   try {
     const info = await chrome.debugger.sendCommand({ tabId }, "Target.getTargetInfo", {});
+    await chrome.debugger.sendCommand({ tabId }, "Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {});
     return info?.targetInfo || {};
   } catch (err) {
     if (attachedTabs.delete(tabId)) { updateBadge(); emitStateChanged(); }
@@ -241,7 +242,7 @@ async function handleRpc(method, params = {}) {
     case "tabs.create": {
       if (paused) throw new Error("MindRoom Browser Control is paused.");
       const url = typeof params.url === "string" && params.url ? params.url : "about:blank";
-      const tab = await chrome.tabs.create({ url, active: params.active !== false });
+      const tab = await chrome.tabs.create({ url, active: params.active === true });
       if (typeof tab.id !== "number") throw new Error("Failed to create browser tab.");
       return { tabId: tab.id, windowId: tab.windowId, targetInfo: await attachTabDebugger(tab.id) };
     }
@@ -275,7 +276,6 @@ async function handleRpc(method, params = {}) {
     }
     case "debugger.sendCommand": {
       const { tabId, sessionId, method: cdpMethod, params: cdpParams } = params;
-      if (cdpMethod === "Page.bringToFront") await activateTabAndWindow(tabId).catch(() => {});
       const debuggee = sessionId ? { tabId, sessionId } : { tabId };
       return (await chrome.debugger.sendCommand(debuggee, cdpMethod, cdpParams || {})) ?? {};
     }
