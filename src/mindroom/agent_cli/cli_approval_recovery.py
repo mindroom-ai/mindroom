@@ -315,6 +315,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
     for entry in presentation.tool_trace:
         if entry.tool_call_id not in known_ids:
             (completed_trace if entry.type == "tool_call_completed" else interrupted_trace).append(entry)
+    turn_input = stored_turn_input(persisted.messages)
     snapshot = build_interrupted_replay_snapshot(
         user_message=continuation.request_body,
         user_message_is_structured=False,
@@ -324,7 +325,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         run_metadata=persisted.metadata,
         response_event_id=continuation.response_event_id,
         # The paused run's metadata marks the thread messages its turn read seen, so the replay run keeps its input.
-        turn_input=stored_turn_input(persisted.messages),
+        turn_input=turn_input,
     )
     # The replay run and the state the recovered call left commit together.
     await write_with_session_state(
@@ -340,7 +341,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
     )
     decision = continuation_decision_from_tools(
         controls,
-        original_prompt=continuation.request_body,
+        original_prompt="" if turn_input.prompt_folded else continuation.request_body,
         continuation_count=continuation.continuation_count,
     )
     # A config reload that refused a call of the command, in this recovery or before the restart as the saved run
@@ -353,6 +354,11 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             tool_trace_collector.extend(presentation.tool_trace)
         return CompletedApprovalRun(response_text=presentation.final_text(), metadata_content={})
     switch = decision.continuation
+    follow_up_prompt = continuation.request_body
+    if follow_up_prompt and turn_input.prompt_folded:
+        follow_up_prompt = (
+            "[SYSTEM NOTICE - CLI APPROVAL RECOVERY] Continue from the compacted history and saved tool outcome above."
+        )
     # Denied, outer-Bash and delegated outcomes changed the presentation without a live event.
     await presentation.publish(progress)
     return CliFollowUpTurn(
@@ -369,7 +375,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             ),
         ),
         presentation=presentation,
-        prompt=continuation.request_body if switch is None else switch.prompt,
+        prompt=follow_up_prompt if switch is None else switch.prompt,
         reusable_build=build if switch is None else None,
         initial_continuation_count=continuation.continuation_count + int(switch is not None),
         delegation_depth=payload.delegation_depth,

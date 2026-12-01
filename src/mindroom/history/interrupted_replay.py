@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field, replace
 from itertools import chain, takewhile
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY, MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.history.storage import run_folded_tool_call_ids
 from mindroom.history.summary_message import is_compaction_summary, mark_summary_follows, summary_follows
 from mindroom.llm.messages import (
     Message,
+    MessageMeta,
     is_consumable_runtime_event,
     is_media_follow_up,
     is_own_model_message,
@@ -52,7 +53,8 @@ class TurnInput:
     """A turn's input around its prompt as a run of the turn stores it, which the turn's interrupted record keeps.
 
     ``context`` holds the thread messages sent before the prompt that no mid-turn fold took, whose events the run's
-    metadata marks seen, and ``summary`` the summary the run's own fold made of what it took, which follows the prompt.
+    metadata marks seen, and ``summary`` the summary the run's own fold made, usually after the prompt. An unread wake
+    can follow that summary instead.
     ``scope_summary_follows`` says a fold into the scope's summary marked the stored prompt, so that summary replays
     right after it.
     """
@@ -61,6 +63,8 @@ class TurnInput:
     summary: tuple[Message, ...] = ()
     scope_summary_follows: bool = False
     prompt_folded: bool = False
+    prompt_runtime_event: Literal["wake"] | None = None
+    summary_before_prompt: bool = False
 
 
 NO_TURN_INPUT = TurnInput()
@@ -79,11 +83,17 @@ def stored_turn_input(messages: Sequence[Message]) -> TurnInput:
         for message in turn_input
         if not is_compaction_summary(message) and not is_standing_turn_context(message)
     ]
+    prompt = before_summary[-1] if before_summary else None
+    summary = tuple(message for message in turn_input if is_compaction_summary(message))
     return TurnInput(
         context=tuple(before_summary[:-1]),
-        summary=tuple(message for message in turn_input if is_compaction_summary(message)),
-        scope_summary_follows=bool(before_summary) and summary_follows(before_summary[-1]),
-        prompt_folded=bool(non_system) and not before_summary,
+        summary=summary,
+        scope_summary_follows=prompt is not None and summary_follows(prompt),
+        prompt_folded=bool(non_system) and prompt is None,
+        prompt_runtime_event="wake" if prompt is not None and prompt.meta.runtime_event == "wake" else None,
+        summary_before_prompt=(
+            prompt is not None and bool(summary) and turn_input.index(summary[-1]) < turn_input.index(prompt)
+        ),
     )
 
 
@@ -310,24 +320,33 @@ def _build_interrupted_replay_run(
     The session names the run's session, its owner, and whether it is a team's.
     """
     content = _render_interrupted_replay_content(snapshot)
-    messages = list(snapshot.turn_input.context)
-    if snapshot.user_message and not snapshot.turn_input.prompt_folded:
+    turn_input = snapshot.turn_input
+    messages = list(turn_input.context)
+    if turn_input.summary_before_prompt:
+        messages.extend(turn_input.summary)
+    if snapshot.user_message and not turn_input.prompt_folded:
         requester_id = snapshot.run_metadata.get("requester_id")
         source_event_id = snapshot.run_metadata.get(MATRIX_EVENT_ID_METADATA_KEY)
         user_content = snapshot.user_message
         if (
-            not snapshot.user_message_is_structured
+            turn_input.prompt_runtime_event is None
+            and not snapshot.user_message_is_structured
             and isinstance(requester_id, str)
             and requester_id
             and isinstance(source_event_id, str)
             and source_event_id
         ):
             user_content = render_msg_tag(sender=requester_id, body=user_content, event_id=source_event_id)
-        prompt = Message(role="user", content=user_content)
-        if snapshot.turn_input.scope_summary_follows:
+        prompt = Message(
+            role="user",
+            content=user_content,
+            meta=MessageMeta(runtime_event=turn_input.prompt_runtime_event),
+        )
+        if turn_input.scope_summary_follows:
             mark_summary_follows(prompt)
         messages.append(prompt)
-    messages.extend(snapshot.turn_input.summary)
+    if not turn_input.summary_before_prompt:
+        messages.extend(turn_input.summary)
     messages.append(Message(role="assistant", content=content))
     metadata = {
         **snapshot.run_metadata,

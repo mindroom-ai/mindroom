@@ -153,9 +153,15 @@ class _Layout:
     # This turn's folded messages, oldest first, with each tool batch whole.
     folded: tuple[Message, ...]
     prompt: Message | None
-    prompt_kept: bool
+    prompt_before_summary: bool
     prompt_folded: bool
+    handoff_folded: bool
     previous_run_local_summary: str | None
+
+    @property
+    def prompt_remains(self) -> bool:
+        """Whether the prompt stays verbatim, even if it moves after the summary."""
+        return self.prompt is not None and not self.prompt_folded
 
     @property
     def kept(self) -> tuple[Message, ...]:
@@ -501,7 +507,7 @@ async def _summarize(
                 ),
                 layout.previous_run_local_summary,
                 snapshots,
-                fork=_mid_turn_fork(policy, live_request, prompt_kept=layout.prompt_kept),
+                fork=_mid_turn_fork(policy, live_request, prompt_kept=layout.prompt_remains),
                 max_summary_tokens=None if budget_limit is None else max(0, budget_limit - kept_tokens),
                 model=compaction.model,
             )
@@ -534,7 +540,11 @@ async def _summarize(
                     compacted_run_count=compacted_run_count,
                 )
                 if compaction.turn_recorder is not None:
-                    compaction.turn_recorder.record_folded_tool_calls((), prompt_folded=layout.prompt_folded)
+                    compaction.turn_recorder.record_folded_tool_calls(
+                        (),
+                        prompt_folded=layout.prompt_folded,
+                        handoff_folded=layout.handoff_folded,
+                    )
                 _apply_rewrite(messages, rewritten, to_mark, layout, record)
                 await emit_compaction_hook(
                     event_name=EVENT_COMPACTION_AFTER,
@@ -616,7 +626,7 @@ async def _compact_scope(
         scope=scope,
         pruned_tool_outputs=basis.pruned_tool_outputs,
     )
-    fork = _mid_turn_fork(policy, live_request, prompt_kept=layout.prompt_kept) if basis_matches else None
+    fork = _mid_turn_fork(policy, live_request, prompt_kept=layout.prompt_remains) if basis_matches else None
     if not basis_matches:
         logger.info(
             "Mid-turn compaction fork skipped; falling back to XML summary",
@@ -645,7 +655,11 @@ async def _compact_scope(
         summary_message, rewritten, to_mark = prepared
         committed_summary.append(summary_message)
         if compaction.turn_recorder is not None:
-            compaction.turn_recorder.record_folded_tool_calls(folded_calls, prompt_folded=layout.prompt_folded)
+            compaction.turn_recorder.record_folded_tool_calls(
+                folded_calls,
+                prompt_folded=layout.prompt_folded,
+                handoff_folded=layout.handoff_folded,
+            )
         _apply_rewrite(messages, rewritten, to_mark, layout, record)
 
     plan = inputs.execution_plan
@@ -785,8 +799,9 @@ def _layout(messages: list[Message], prompt_id: str | None, *, scoped: bool) -> 
         history=tuple(history),
         folded=tuple(folded),
         prompt=prompt,
-        prompt_kept=prompt is not None and any(message is prompt for message in before_summary),
+        prompt_before_summary=prompt is not None and any(message is prompt for message in before_summary),
         prompt_folded=any(message.meta.runtime_event == "wake" for message in folded),
+        handoff_folded=any(message.meta.runtime_event == "handoff" for message in folded),
         previous_run_local_summary=previous,
     )
 
@@ -822,7 +837,7 @@ def _current_prompt(messages: Sequence[Message], prompt_id: str | None) -> Messa
             and not message.is_turn_context
             and not is_compaction_summary(message)
             and not is_queued_notice_message(message)
-            and not is_consumable_runtime_event(message)
+            and (not is_consumable_runtime_event(message) or message.meta.runtime_event == "wake")
             and not is_own_thread_message(message)
             and not is_media_follow_up(message)
             and not message.meta.thread_context_note
@@ -844,7 +859,7 @@ def _snapshots(record: AnyRunRecord, layout: _Layout, inputs: HistoryPreparation
     for index, message in enumerate(layout.folded):
         lead = (
             (_prompt_context(layout.prompt, budget_tokens),)
-            if index == 0 and layout.prompt_kept and layout.prompt is not None
+            if index == 0 and layout.prompt_before_summary and layout.prompt is not None
             else ()
         )
         # The run's metadata is the same for every message, so only the first snapshot shows it to the summarizer.

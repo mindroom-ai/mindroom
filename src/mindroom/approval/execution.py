@@ -32,6 +32,7 @@ from mindroom.delegation.execution import (
 from mindroom.delegation.state import DelegationExecutor
 from mindroom.error_handling import StructuredReplyError
 from mindroom.helper_usage import helper_usage_context
+from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope
 from mindroom.llm.events import TextDelta, ToolCompleted, ToolProgress, ToolStarted
@@ -238,6 +239,7 @@ async def _continue_persisted_agent(
         storage=storage,
         user_id=continuation.requester_id,
         steering=True,
+        turn_recorder=turn_recorder,
         on_usage_updated=on_usage_updated,
     )
     native_events, driver_calls = resume_from_approval(persisted, continuation.calls, runner)
@@ -306,10 +308,17 @@ async def _continue_persisted_agent(
             prior_usage=tuple(spent.values()),
         ),
     )
+    prompt_folded = (
+        (turn_recorder is not None and turn_recorder.prompt_folded)
+        or stored_turn_input(persisted.messages).prompt_folded
+        or stored_turn_input(response.messages).prompt_folded
+    )
+    if prompt_folded and turn_recorder is not None:
+        turn_recorder.prompt_folded = True
     return await _stream_continuation_turn(
         _continuation_turn_context(continuation, model_name=model_name, metadata=response.metadata),
         presentation,
-        prompt=continuation.request_body,
+        prompt="" if prompt_folded else continuation.request_body,
         resume=TurnResume(attempt, continuation_count=continuation.continuation_count, prior_usage=spent),
         config=config,
         runtime_paths=runtime_paths,

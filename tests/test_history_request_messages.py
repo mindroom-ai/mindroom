@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.history import message_content
 from mindroom.history.interrupted_replay import (
     _build_interrupted_replay_run,
@@ -599,6 +600,36 @@ def test_summary_follows_the_prompt_a_mid_turn_compaction_placed_it_after() -> N
     ]
 
 
+@pytest.mark.parametrize("wake_folded", [False, True])
+@pytest.mark.parametrize("limit", [2, 20])
+def test_message_window_preserves_the_summary_stem_only_when_it_keeps_the_start(wake_folded: bool, limit: int) -> None:
+    prompt = [] if wake_folded else [Message(role="user", content="long task", meta=_SUMMARY_FOLLOWS)]
+    standing = Message(role="user", content="standing context", meta=_SUMMARY_FOLLOWS, is_turn_context=True)
+    tail = [Message(role="user", content="second task"), Message(role="assistant", content="second answer")]
+    messages = [*prompt, standing, Message(role="assistant", content="first answer"), *tail]
+    runs: list[AnyRunRecord] = [_agent_run("folded", messages=messages)]
+    turn = TurnMessages(prompt=Message(role="user", content="next request"))
+
+    windowed = _request(summary=_SUMMARY, history=_replay(runs, num_history_messages=limit), turn=turn)
+
+    if limit == 20:
+        unlimited = _request(summary=_SUMMARY, history=_replay(runs), turn=turn)
+        assert _shape(windowed) == _shape(unlimited)
+        assert _contents(windowed[: len(prompt) + 3]) == [
+            "Be precise.",
+            *_contents(prompt),
+            standing.content,
+            _rendered_summary(_SUMMARY.text),
+        ]
+    else:
+        assert _contents(windowed) == [
+            "Be precise.",
+            _rendered_summary(_SUMMARY.text),
+            *_contents(tail),
+            "next request",
+        ]
+
+
 def test_a_replayed_run_local_summary_does_not_replace_the_scope_summary() -> None:
     run_local = Message(
         role="user",
@@ -812,6 +843,29 @@ def test_a_run_s_turn_input_holds_its_own_fold_summary_in_place_of_the_context_t
     turn_input = stored_turn_input(stored)
     assert turn_input.context == ()
     assert [message.id for message in turn_input.summary] == [summary.id]
+
+
+def test_interrupted_replay_keeps_an_unread_wake_after_the_run_local_summary() -> None:
+    wake = Message(role="user", content="Collect the completed job.", meta=MessageMeta(runtime_event="wake"))
+    summary = compaction_summary_message("An earlier exchange was folded.", run_local=True)
+    turn_input = stored_turn_input([_system(), summary, wake])
+    snapshot = build_interrupted_replay_snapshot(
+        user_message=wake.get_content_string(),
+        user_message_is_structured=False,
+        partial_text="",
+        completed_tools=(),
+        interrupted_tools=(),
+        run_metadata={"requester_id": "@alice:hs", MATRIX_EVENT_ID_METADATA_KEY: "$wake"},
+        turn_input=turn_input,
+    )
+    replay = _build_interrupted_replay_run(
+        snapshot=snapshot,
+        run_id="stopped",
+        session=new_scope_session(session_id="s", scope=_AGENT),
+    )
+
+    assert _shape(replay.messages[:2]) == _shape([summary, wake])
+    assert replay.messages[2].role == "assistant"
 
 
 @pytest.mark.parametrize("run_local", [False, True])

@@ -27,7 +27,7 @@ class JobNotices:
     """The ended jobs one reply has told its model about, across all of its attempts."""
 
     noticed: set[str] = field(default_factory=set)
-    # The note every attempt of the reply opens with, once the first attempt has looked.
+    # The note each attempt opens with until a compaction folds it.
     start_note: str | None = None
     started: bool = False
 
@@ -61,7 +61,8 @@ async def _unnoticed_notice(notices: JobNotices) -> str | None:
     if context is None:
         return None
     jobs = [job for job in await current_ended_jobs() if job.job_id not in notices.noticed]
-    notes = []
+    blockers: list[str] = []
+    notes: list[str] = []
     if jobs:
         notices.noticed.update(job.job_id for job in jobs)
         notes.append(_job_notice_text(jobs, context.current_config.get_prompt("BACKGROUND_JOBS_ENDED_NOTICE")))
@@ -71,14 +72,15 @@ async def _unnoticed_notice(notices: JobNotices) -> str | None:
             if updates := undelivered_updates(parent_channel(job)):
                 await runtime.acknowledge_parent_updates(job.job_id, updates[-1].seq)
                 subagent_id = job.adapter["child"]["subagent_id"]
-                notes.append(
+                destination = blockers if any(note.kind == "blocker" for note in updates) else notes
+                destination.append(
                     render_parent_handoff(
                         updates,
                         [aid for note in updates for aid in note.attachment_ids],
                         heading=f"Running subagent `{subagent_id}`, job {describe_job(job)}:",
                     ),
                 )
-    return "\n\n".join(notes) or None
+    return "\n\n".join([*blockers, *notes]) or None
 
 
 def _continued_jobs() -> list[BackgroundJob]:
@@ -98,8 +100,7 @@ def _continued_jobs() -> list[BackgroundJob]:
 async def _turn_start_job_note() -> str | None:
     """Describe the conversation's jobs that ended before this reply, once per reply.
 
-    Every attempt of the reply asks again and gets the same note, since no later attempt replays an earlier one's
-    turn context.
+    A later attempt still needs the same note unless compaction has folded it into history.
     """
     notices = _NOTICES.get()
     if notices is None:

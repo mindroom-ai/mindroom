@@ -4,17 +4,28 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Never
+from unittest.mock import AsyncMock
 
 import pytest
 
 from mindroom import ai
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
+from mindroom.delegation.parent_updates import (
+    PARENT_CHANNEL_KEY,
+    ParentChannelState,
+    record_parent_update,
+    serialize_parent_channel,
+)
+from mindroom.history.summary_input import build_summary_input
 from mindroom.history.turn_recorder import TurnRecorder
+from mindroom.llm.runs import RunRecord
 from mindroom.prompts import BACKGROUND_JOBS_ENDED_NOTICE
 from mindroom.response_turn import TurnContinuationRunState
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.token_counting.counts import utf8_byte_bound
 from mindroom.tool_jobs.consumption import set_consumption_storage
 from mindroom.tool_jobs.conversation import ConversationKey
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
@@ -49,7 +60,6 @@ if TYPE_CHECKING:
 
     from mindroom.agent_modes import AgentMode
     from mindroom.llm.messages import Message
-    from mindroom.llm.runs import RunRecord
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_jobs.runtime import ToolJobRuntime
@@ -309,6 +319,60 @@ async def test_a_turn_starts_with_a_note_for_jobs_that_ended_before_it(tmp_path:
             # Every attempt of the reply opens with the same note, which its tool results then do not repeat.
             assert await _turn_start_job_note() == note
         assert notices.noticed == {"finished", "cancelled"}
+    finally:
+        await conversation.runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_blockers_lead_background_job_notices_and_survive_an_oversized_summary_input(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Neither routine updates within the handoff nor an earlier ended job can bury its blocker."""
+    conversation = await _conversation(tmp_path)
+    try:
+        await conversation.start("finished")
+        await conversation.end("finished")
+        job = await lookup(conversation.runtime, "finished", owner=conversation.owner, depth=0)
+        state = ParentChannelState()
+        for index in range(7):
+            state, _ = record_parent_update(
+                state,
+                message=f"Progress {index}: " + "x" * 3_980,
+                attachment_ids=[],
+                kind="update",
+                created_at="now",
+            )
+        for message in ("Need permission to proceed.", "Please choose a destination."):
+            state, _ = record_parent_update(state, message=message, attachment_ids=[], kind="blocker", created_at="now")
+        subagent = replace(
+            job,
+            adapter={"child": {"subagent_id": "child"}, PARENT_CHANNEL_KEY: serialize_parent_channel(state)},
+        )
+        runtime = SimpleNamespace(
+            active_parent_update_jobs=AsyncMock(return_value=[subagent]),
+            acknowledge_parent_updates=AsyncMock(),
+            stopped_by_restart=lambda _key: (),
+        )
+        monkeypatch.setattr("mindroom.tool_jobs.notices.current_conversation", lambda: (runtime, None))
+
+        with tool_runtime_context(conversation.context), job_notice_context(JobNotices()):
+            handoff = await turn_start_job_context_message()
+
+        assert handoff is not None
+        text = handoff.get_content_string()
+        assert text.index("Need permission") < text.index("Please choose") < text.index("Progress 0")
+        assert text.index("Progress 0") < text.index("Progress 1") < text.index("`finished` (tool_finished) completed")
+        summary, included = build_summary_input(
+            previous_summary=None,
+            compacted_runs=[RunRecord(run_id="folded", messages=[handoff])],
+            max_input_tokens=4096,
+            history_settings=conversation.context.config.resolve_scope("leader").history_settings,
+            token_estimator=utf8_byte_bound,
+        )
+        assert len(included) == 1
+        assert "Run truncated to fit compaction budget." in summary
+        assert "Need permission to proceed." in summary
     finally:
         await conversation.runtime.shutdown()
 

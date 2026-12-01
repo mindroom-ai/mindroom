@@ -42,6 +42,7 @@ from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.mid_turn_compaction import without_run_usage
 from mindroom.history.run_checkpoint import STOPPED_BY_USER_NOTE, is_recovered_run
 from mindroom.history.storage import remove_history_of_redacted_events
+from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.hooks import EnrichmentItem
 from mindroom.llm.errors import ProviderError
@@ -52,6 +53,7 @@ from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecutio
 from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnMode
+from mindroom.prompts import BACKGROUND_JOBS_FOLLOW_UP_PROMPT
 from mindroom.reply_presentation import Presentation, Segment, decode_presentation, encode_presentation
 from mindroom.response_runner import _paused_with_committed_presentation
 from mindroom.response_turn import (
@@ -1233,6 +1235,7 @@ async def _approve_add(
     system_enrichment_items: tuple[EnrichmentItem, ...] = (),
     *,
     turn_recorder: TurnRecorder | None = None,
+    request_body: str = "Add them.",
 ) -> CompletedApprovalRun | PausedAttempt:
     """Approve ``paused``'s addition ``call_id`` through a response runner built after the pause, as after a restart.
 
@@ -1257,7 +1260,7 @@ async def _approve_add(
                 arguments_digest=approval_arguments_digest({"action": "add", "a": 2, "b": 3}),
             ),
         ),
-        request_body="Add them.",
+        request_body=request_body,
         show_tool_calls=False,
         continuation_count=paused.continuation_count,
     )
@@ -1395,6 +1398,48 @@ async def test_a_fresh_attempt_after_an_approved_run_sends_its_resume_s_system_e
     assert result.response_text.endswith("Done.")
     *_, fresh = model.requests
     assert instruction.text in system_text(fresh.messages)
+
+
+@pytest.mark.asyncio
+async def test_a_model_switch_after_approval_does_not_repeat_a_folded_wake(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The approval resumes its stored request, and a fresh model continues without the spent wake."""
+    paths, config = _usage_config(tmp_path)
+    identity = _identity("folded-wake-approval")
+    model = _CheckedModel([_add("approved", 10, 1), _continue_call("continue"), answer("Done.")])
+    install_model_providers(monkeypatch, {"default": model})
+    paused = await _paused_turn(config, paths, identity, BACKGROUND_JOBS_FOLLOW_UP_PROMPT, show_tool_calls=False)
+    store = create_session_storage("general", config, paths, identity)
+    session = store.load_session(identity.session_id)
+    record = store.get_run(paused.run_id)
+    assert session is not None
+    assert isinstance(record, RunRecord)
+    summary = compaction_summary_message("The job was collected before the approval.", run_local=True)
+    record.messages = [summary if message.role == "user" else message for message in record.messages]
+    assert store.save_run(session, record, record_usage=False) == "written"
+    recorder = TurnRecorder()
+
+    result = await _approve_add(
+        tmp_path,
+        config,
+        paths,
+        identity,
+        paused,
+        "approved",
+        turn_recorder=recorder,
+        request_body=BACKGROUND_JOBS_FOLLOW_UP_PROMPT,
+    )
+
+    assert isinstance(result, CompletedApprovalRun)
+    assert result.response_text.endswith("Done.")
+    assert recorder.prompt_folded
+    _, resumed, fresh = model.requests
+    assert any(message.content == summary.content for message in resumed.messages)
+    assert "MODEL SWITCH TOOL CALL COMPLETED" in fresh.messages[-1].get_content_string()
+    for request in (resumed, fresh):
+        assert all(BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in message.get_content_string() for message in request.messages)
 
 
 @pytest.mark.asyncio

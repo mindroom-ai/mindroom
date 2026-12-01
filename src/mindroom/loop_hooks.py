@@ -88,9 +88,9 @@ class HookTurn:
     ``storage`` is where the run stores, and ``replay_plan`` is the plan the run's requests replay the scope's stored
     history under, so a fold lands in the scope when they replay some; a run without a scope or a plan compacts within
     itself. ``model_name`` is the configured name of the model the run resolved, and ``prompt_id`` the turn's prompt;
-    ``lifecycle`` and ``turn_recorder`` are the turn's compaction lifecycle and recorder, which a resume and a team
-    member lack. ``checkpoints`` is off for a run that saves no checkpoint: a voice call's, and an approved run's
-    resume, whose paused row is what settles it when it is cut short, unless a job runs it as its subagent.
+    ``lifecycle`` and ``turn_recorder`` are the turn's compaction lifecycle and recorder, when the caller owns one.
+    ``checkpoints`` is off for a run that saves no checkpoint: a voice call's, and an approved run's resume, whose
+    paused row is what settles it when it is cut short, unless a job runs it as its subagent.
     ``memory_copy`` is the file of the MEMORY.md copy this turn's system prompt holds
     (``memory._entrypoint_snapshots``), None for a turn that sends none and for a resume, which may send a copy the
     file no longer holds.

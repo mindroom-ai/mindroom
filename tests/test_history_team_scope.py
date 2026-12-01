@@ -184,9 +184,11 @@ async def test_a_team_turn_prepares_its_scope_once_on_the_leader_model(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("handoff_folded", [False, True])
 async def test_the_team_turn_frames_its_requests_with_the_leader_prompt_and_every_tool_it_offers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    handoff_folded: bool,
 ) -> None:
     """Preparation frames the leader's prompt and the tools its requests offer, the delegation tool among them."""
     config, runtime_paths = _pair_config(tmp_path, teams={"pair": _PAIR})
@@ -209,6 +211,8 @@ async def test_the_team_turn_frames_its_requests_with_the_leader_prompt_and_ever
         execution_identity=None,
         team_name="pair",
     )
+    start_note = AsyncMock(return_value=None)
+    monkeypatch.setattr("mindroom.teams.envelope.turn_start_job_context_message", start_note)
     await prepare_materialized_team_execution(
         make_turn_context("pair", session_id="session-1"),
         scope_context=scope_context,
@@ -220,7 +224,9 @@ async def test_the_team_turn_frames_its_requests_with_the_leader_prompt_and_ever
         runtime_model=turn_model(config, runtime_paths, "pair", "default"),
         response_sender_id=None,
         current_sender_id=None,
+        handoff_folded=handoff_folded,
     )
+    assert start_note.await_count == (0 if handoff_folded else 1)
     events = start_team(
         built.spec,
         [Message(role="user", content="Current prompt")],

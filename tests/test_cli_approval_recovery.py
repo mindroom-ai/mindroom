@@ -37,6 +37,7 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.delegation.cost import SubagentCost
 from mindroom.event_journal import ApprovalCall, ApprovalDecision, approval_arguments_digest
+from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.types import HistoryScope
 from mindroom.hooks import EnrichmentItem
 from mindroom.knowledge.read_protocol import SearchHit
@@ -47,6 +48,7 @@ from mindroom.llm.messages import Message, system_text
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
+from mindroom.prompts import BACKGROUND_JOBS_FOLLOW_UP_PROMPT
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import (
     CompletedApprovalRun,
@@ -221,11 +223,12 @@ def _approval_execution(tmp_path: Path, runtime: ToolRuntimeContext, monkeypatch
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-@pytest.mark.parametrize("continuation_count", [2, 4])
+@pytest.mark.parametrize(("continuation_count", "folded"), [(2, False), (2, True), (4, False)])
 async def test_recovered_model_switch_call_retains_response_lifecycle(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     continuation_count: int,
+    folded: bool,
 ) -> None:
     """Recovery preserves knowledge, cancellation registration and the remaining budget.
 
@@ -262,6 +265,7 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
 
     monkeypatch.setattr(response_owner, "agent_cli_shell_env", shell_env)
     store = create_session_storage("helper", runtime.config, runtime.runtime_paths, identity)
+    prompt = BACKGROUND_JOBS_FOLLOW_UP_PROMPT if folded else "Keep this model and answer using knowledge"
     _saved(
         store,
         runtime.session_id,
@@ -271,7 +275,11 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
             agent_id="helper",
             status=RunStatus.cancelled,
             metadata={"agent_mode": "minimal"},
-            messages=[Message(role="user", content="Keep this model and answer using knowledge")],
+            messages=[
+                compaction_summary_message("Job was already collected.", run_local=True)
+                if folded
+                else Message(role="user", content=prompt),
+            ],
         ),
     )
     switch_arguments = {"action": "switch", "model_name": "default", "when": "after-toolcall"}
@@ -293,7 +301,7 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
         requester_id=runtime.requester_id,
         sources=ResponseSources((runtime.reply_to_event_id,), (runtime.reply_to_event_id,)),
         state="claimed",
-        request_body="Keep this model and answer using knowledge",
+        request_body=prompt,
         continuation_count=continuation_count,
         calls=(
             ApprovalCall(
@@ -348,6 +356,8 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
         assert "Recovered with knowledge." in result.response_text
         assert len(model.requests) == 1
         assert carries_approval_receipt(model.requests[0])
+        if folded:
+            assert all(prompt not in message.get_content_string() for message in model.requests[0].messages)
         assert instruction.text in system_text(model.requests[0].messages)
         assert len(builds) == 2
         # The fresh minimal turn is built with the knowledge the recovery resolved.
@@ -956,7 +966,14 @@ async def test_a_recovered_approval_saves_no_tool_call_its_fold_already_summariz
     persisted, session = _saved(
         store,
         "session",
-        RunRecord(run_id="run", session_id="session", agent_id="helper", status=RunStatus.cancelled, tools=[folded]),
+        RunRecord(
+            run_id="run",
+            session_id="session",
+            agent_id="helper",
+            status=RunStatus.cancelled,
+            tools=[folded],
+            messages=[compaction_summary_message("Job was already collected.", run_local=True)],
+        ),
     )
     presentation = CollectedStreamPresentation(show_tool_calls=True, track_hidden_tools=True)
     for execution, parent in ((folded, None), (nested, "folded-bash")):
@@ -971,6 +988,7 @@ async def test_a_recovered_approval_saves_no_tool_call_its_fold_already_summariz
         room_id=runtime.room_id,
         requester_id=runtime.requester_id,
         response_event_id="$response",
+        request_body=BACKGROUND_JOBS_FOLLOW_UP_PROMPT,
         state="claimed",
         calls=(
             ApprovalCall(
@@ -996,7 +1014,7 @@ async def test_a_recovered_approval_saves_no_tool_call_its_fold_already_summariz
     )
 
     with tool_runtime_context(runtime):
-        await cli_approval_recovery.continue_cli_approval(
+        follow_up = await cli_approval_recovery.continue_cli_approval(
             build,
             continuation,
             CliApprovalCall.from_dict(continuation.cli_call),
@@ -1019,6 +1037,10 @@ async def test_a_recovered_approval_saves_no_tool_call_its_fold_already_summariz
     assert "Denied" in saved
     assert "folded shell output" not in saved
     assert "nested tool output" not in saved
+    assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in saved
+    assert isinstance(follow_up, cli_approval_recovery.CliFollowUpTurn)
+    assert follow_up.prompt.startswith("[SYSTEM NOTICE - CLI APPROVAL RECOVERY]")
+    assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in follow_up.prompt
 
 
 async def _checkpointed_batch(

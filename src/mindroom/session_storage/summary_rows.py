@@ -277,6 +277,21 @@ def append_summary(
     return row_id
 
 
+def has_folded_wake(storage: ConversationStore, *, session_id: str, run_id: str) -> bool:
+    """Return whether a scoped fold took this run's wake, even if its replay view has no messages left."""
+    names = storage.names
+    with storage.transaction(write=False) as connection:
+        return (
+            connection.execute(
+                f"SELECT 1 FROM {quote_identifier(names.log_messages)} WHERE folded_by IS NOT NULL AND run_id = "  # noqa: S608
+                f"(SELECT run_id FROM {quote_identifier(names.log_runs)} WHERE session_id = ? AND run_id = ?) "
+                "AND json_extract(data, '$.provider_data.mindroom_runtime_event') = 'wake' LIMIT 1",
+                (session_id, run_id),
+            ).fetchone()
+            is not None
+        )
+
+
 def folded_tool_call_ids(storage: ConversationStore, *, session_id: str, run_id: str) -> set[str]:
     """Return the tool calls the mid-turn folds of ``run_id`` summarized, from the rows they flagged.
 

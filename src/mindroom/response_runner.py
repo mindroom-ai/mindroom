@@ -1243,6 +1243,7 @@ class ResponseRunner:
             prompt_meta=(
                 MessageMeta(runtime_event="wake")
                 if request.response_envelope.origin.intent is TurnIntent.JOB_FOLLOW_UP
+                and not request.follow_up_prompt_folded
                 else EMPTY_META
             ),
             current_timestamp_ms=request.current_timestamp_ms,
@@ -1404,6 +1405,12 @@ class ResponseRunner:
                 event_ids={*request.sources.pending_event_ids, *request.sources.logical_source_event_ids},
                 natively=restarts <= _NATIVE_RECOVERY_LIMIT,
             )
+            if turn.prompt_folded and request.response_envelope.origin.intent is TurnIntent.JOB_FOLLOW_UP:
+                prompt = (
+                    "[SYSTEM NOTICE - INTERRUPTED TURN RESUMED] Continue from the compacted history "
+                    "and interrupted attempt record below."
+                )
+                request = replace(request, prompt=prompt, model_prompt=prompt, follow_up_prompt_folded=True)
             if turn.attempts:
                 runtime = get_background_runtime(self.deps.runtime_paths)
                 journal = self.deps.runtime.orchestrator.event_journal_store
@@ -2106,7 +2113,6 @@ class ResponseRunner:
                 runtime.tool_context,
             ),
         )
-        team_turn_ctx = await self._with_room_activity(team_turn_ctx)
 
         def stream(
             _runtime: PreparedResponseRuntime,

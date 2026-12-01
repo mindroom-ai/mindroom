@@ -1149,6 +1149,7 @@ async def _prepare_agent_run_context(
     if (
         ctx.delegation_depth == 0
         and ctx.agent_mode != "minimal"
+        and not turn_recorder.handoff_folded
         and (job_message := await turn_start_job_context_message()) is not None
     ):
         ctx = replace(ctx, runtime_context_messages=(*ctx.runtime_context_messages, job_message))

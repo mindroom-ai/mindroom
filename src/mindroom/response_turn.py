@@ -306,8 +306,8 @@ class TurnContinuationRunState:
             active_model_name=None,
         )
 
-    def advance(self, *, continuation_prompt: str, active_model_name: str) -> TurnContinuationRunState:
-        """Return the continuation state for one more same-turn attempt, on the model a switch moved the turn to."""
+    def advance(self, *, continuation_prompt: str, active_model_name: str | None) -> TurnContinuationRunState:
+        """Return a fresh same-turn attempt with a new prompt and the model it should use."""
         return replace(
             self.next_attempt(),
             active_prompt=continuation_prompt,
@@ -1136,7 +1136,17 @@ def _settle_completed_attempt(
         return _CompletionSettle(keep_going=False, continuation=continuation)
     if resolution.is_empty:
         if _settle_empty_run(ctx, run, resolution, continuation_count=continuation_count):
-            return _CompletionSettle(keep_going=True, continuation=continuation.next_attempt())
+            retry = (
+                continuation.advance(
+                    continuation_prompt=(
+                        "[SYSTEM NOTICE - EMPTY RESPONSE RETRY] Continue and complete your reply from the compacted history above."
+                    ),
+                    active_model_name=continuation.active_model_name,
+                )
+                if run.record.prompt_folded
+                else continuation.next_attempt()
+            )
+            return _CompletionSettle(keep_going=True, continuation=retry)
         # The notice falls through: run metadata and recorder completion
         # still apply to this notice-only turn.
         return _CompletionSettle(

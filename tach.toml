@@ -1598,6 +1598,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.approval.execution"
 depends_on = [
+    "mindroom.history.interrupted_replay",
     "mindroom.agent_loop.build",
     "mindroom.agent_cli.cli_approval_recovery",
     "mindroom.helper_usage",
@@ -5090,6 +5091,8 @@ depends_on = [
     "mindroom.redaction",
 ]
 visibility = [
+    "mindroom.approval.execution",
+    "mindroom.history.run_checkpoint",
     "mindroom.agent_cli.cli_approval_recovery",
     "mindroom.ai",
     "mindroom.history.turn_recorder",
@@ -15401,6 +15404,7 @@ visibility = [
 [[modules]]
 path = "mindroom.history.run_checkpoint"
 depends_on = [
+    "mindroom.history.interrupted_replay",
     "mindroom.agent_loop",
     "mindroom.ai_run_metadata",
     "mindroom.constants",

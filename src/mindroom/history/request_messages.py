@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from itertools import dropwhile, islice
+from itertools import dropwhile, islice, takewhile
 from typing import TYPE_CHECKING
 
 from mindroom.history.message_content import project_history_media_for_replay, with_tool_calls
@@ -64,7 +64,7 @@ def scope_history_messages(
     narrow from the configured policy. The run limit applies before the message limit, which counts only messages that
     replay; a tool result whose call the message limit cut off is dropped, since it cannot replay without that call.
     Turn context (``is_turn_context=True``) replays where it was sent, except under a message limit, which counts
-    conversation only, so turn context neither takes a slot in its window nor opens it without its prompt.
+    conversation only. The marked stem preceding a scope summary stays if the window still starts there.
     Each message is a copy marked ``from_history``, so a request never changes a stored run and is never stored again.
     Prompt messages never replay. Tool calls beyond ``max_tool_calls_from_history`` are left out, as is every media
     item except the newest viewed images.
@@ -78,7 +78,11 @@ def scope_history_messages(
     if num_history_messages is not None:
         conversation = [message for message in selected if not message.is_turn_context]
         newest = conversation[-num_history_messages:] if num_history_messages > 0 else []
-        selected = list(dropwhile(lambda message: message.role == "tool", newest))
+        newest = list(dropwhile(lambda message: message.role == "tool", newest))
+        if num_history_messages > 0 and len(newest) == len(conversation):
+            stem = list(takewhile(summary_follows, selected))
+            newest = [*stem, *(message for message in selected[len(stem) :] if not message.is_turn_context)]
+        selected = newest
     history = [_history_copy(message) for message in selected]
     if pruned_tool_outputs:
         history = apply_pruned_tool_outputs(history, pruned_tool_outputs)

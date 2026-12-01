@@ -167,11 +167,12 @@ async def prepare_materialized_team_execution(
     compaction_lifecycle: CompactionLifecycle | None = None,
     thread_history_render_limits: ThreadHistoryRenderLimits | None = None,
     pipeline_timing: DispatchPipelineTiming | None = None,
+    handoff_folded: bool = False,
 ) -> PreparedTeamExecution:
     """Prepare one built team's turn: its prompt and unseen context, the scope's history, and the run metadata."""
     spec = built.spec
     leader = spec.leader
-    if (job_message := await turn_start_job_context_message()) is not None:
+    if not handoff_folded and (job_message := await turn_start_job_context_message()) is not None:
         ctx = replace(ctx, runtime_context_messages=(*ctx.runtime_context_messages, job_message))
     transient_turn_context = render_transient_context(
         (render_enrichment_block(list(ctx.transient_enrichment_items)),),
@@ -479,6 +480,7 @@ class _TeamTurn:
             compaction_lifecycle=self.ctx.compaction_lifecycle,
             thread_history_render_limits=_MATRIX_TEAM_THREAD_HISTORY_RENDER_LIMITS,
             pipeline_timing=self.ctx.pipeline_timing,
+            handoff_folded=run.record.handoff_folded,
         )
         if live_ai_run is not None:
             live_ai_run.set_prepared_context(
