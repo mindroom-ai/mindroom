@@ -48,7 +48,8 @@ from tests.terminal.conftest import agent_toolkit, primary_paths, serve_runner
 from tests.test_workers_run_control import _make_owner
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
+    from contextvars import Context
     from pathlib import Path
 
     from mindroom.agent_cli.turn import LiveTurnTools
@@ -177,11 +178,17 @@ async def _stack(tmp_path: Path, mode: str = "forkserver") -> AsyncIterator[_Sta
             bash = asyncio.create_task(
                 owner.execute_bash(ToolKey("shell", "run_shell_command"), {"args": "outer"}, _WINDOW),
             )
-            async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
-                await entered.wait()
             try:
+                async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+                    await entered.wait()
                 yield _Stack(url, token, owner, registry)
-            finally:
+            except BaseException:
+                # Cancel Bash and its admitted calls instead of waiting for them to drain.
+                bash.cancel()
+                with suppress(asyncio.CancelledError):
+                    await bash
+                raise
+            else:
                 release.set()
                 await bash
     finally:
@@ -210,6 +217,35 @@ async def _until(done, *, what: str) -> None:
 async def _pid(path: Path) -> int:
     await _until(lambda: path.exists() and path.read_text().strip(), what=f"{path.name} was never written")
     return int(path.read_text())
+
+
+class _AttachTimeout(float):
+    """Tag the attach delay by identity without changing its value."""
+
+
+def _capture_attach_timer(monkeypatch: pytest.MonkeyPatch) -> list[Callable[[], object]]:
+    """Capture only the stream attach timer, leaving its expiration up to the test."""
+    attach_timeout = _AttachTimeout(turn._STREAM_ATTACH_SECONDS)
+    monkeypatch.setattr(turn, "_STREAM_ATTACH_SECONDS", attach_timeout)
+    loop = asyncio.get_running_loop()
+    real_call_later = loop.call_later
+    timers: list[Callable[[], object]] = []
+
+    def call_later(
+        delay: float,
+        callback: Callable[..., object],
+        *args: object,
+        context: Context | None = None,
+    ) -> asyncio.TimerHandle:
+        if delay is not attach_timeout:
+            return real_call_later(delay, callback, *args, context=context)
+        timers.append(lambda: callback(*args))
+        handle = real_call_later(0, lambda: None)
+        handle.cancel()
+        return handle
+
+    monkeypatch.setattr(loop, "call_later", call_later)
+    return timers
 
 
 def _running_calls(owner: LiveTurnTools) -> int:
@@ -467,12 +503,15 @@ async def test_only_the_calls_own_reply_reads_its_stream_or_writes_its_stdin(tmp
 
 async def test_a_streamed_call_nobody_reads_is_cancelled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A call that asked to stream and whose reader never comes does not run on unread."""
-    monkeypatch.setattr(turn, "_STREAM_ATTACH_SECONDS", 0.5)
+    attach_timers = _capture_attach_timer(monkeypatch)
     leader = tmp_path / "leader"
     async with _stack(tmp_path) as stack, httpx.AsyncClient(base_url=stack.url, timeout=60) as http:
         operation = stack.submit(f"echo $$ > {leader}; sleep 300", stream=True)
         assert (await http.post("/api/agent-cli/operations", headers=stack.headers, json=operation)).status_code == 200
         pid = await _pid(leader)
+        assert len(attach_timers) == 1
+        assert _alive(pid)
+        attach_timers[0]()
         await _until(lambda: not _alive(pid), what="the unread command kept running")
         # The call ends once the runner said its command stopped.
         route = f"/api/agent-cli/calls/{operation['call_id']}"
@@ -792,7 +831,7 @@ async def test_a_stream_that_was_asked_for_is_the_calls_one_reader_and_must_star
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Asking for the stream claims it, before any of it is sent; a reader that then never reads is none."""
-    monkeypatch.setattr(turn, "_STREAM_ATTACH_SECONDS", 1.0)
+    attach_timers = _capture_attach_timer(monkeypatch)
     leader = tmp_path / "leader"
     async with _stack(tmp_path) as stack, httpx.AsyncClient(base_url=stack.url, timeout=60) as http:
         operation = stack.submit(f"echo $$ > {leader}; sleep 300", stream=True)
@@ -803,6 +842,9 @@ async def test_a_stream_that_was_asked_for_is_the_calls_one_reader_and_must_star
         route = f"/api/agent-cli/calls/{operation['call_id']}/stream"
         assert (await http.get(route, headers=stack.headers)).status_code == 409
         pid = await _pid(leader)
+        assert len(attach_timers) == 1
+        assert _alive(pid)
+        attach_timers[0]()
         await _until(lambda: not _alive(pid), what="the command of a stream that never started kept running")
         await never_read.aclose()
 
