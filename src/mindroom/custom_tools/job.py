@@ -207,7 +207,7 @@ class JobTools(Toolkit):
             limit: Maximum number of jobs to list, from 1 to 100; active jobs first.
             offset: Number of accessible jobs to skip, at least zero.
             wait_timeout: Seconds to wait; omit `wait_timeout` (null) to wait until completion instead of polling.
-                MindRoom automatically wakes you on a newer user message or blocker. Use 0 to check immediately.
+                MindRoom wakes you on a newer user message or a new blocker from that job. Use 0 to check immediately.
 
         Returns:
             Scoped job summaries, the original result, or an error message.

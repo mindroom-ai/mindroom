@@ -105,9 +105,12 @@ _MANAGED_RUN_NOTE = (
     'The command continues until done, `timeout`, or `job(action="cancel")`.'
 )
 _UNMANAGED_RUN_NOTE = (
-    "Waits up to 120s in the foreground. If still running with `timeout` omitted or >120s, it moves to the "
-    "background with PID/log/wait/stop commands and stops at `timeout` (if set) or when the turn ends. "
+    "Turn-scoped calls wait up to 120s in the foreground. If still running with `timeout` omitted or >120s, the command "
+    "moves to the background with PID/log/wait/stop commands and stops at `timeout` (if set) or when the turn ends. "
+    f"For these calls: {_TIMEOUT_GUIDANCE} "
     "Detach servers meant to outlive the turn with `nohup cmd > out.log 2>&1 &`. "
+    "Without a turn scope, there is no handoff and omitting `timeout` stops the command at 120s. "
+    "Set `timeout` above 120s for longer unscoped calls. "
     "Wait in one command (`until <check>; do sleep 10; done`), not in repeated tool calls."
 )
 _SAVE_OUTPUT_NOTE = "`mindroom_output_path` saves full output (up to the byte limit, ignoring `tail`) on completion."
@@ -450,15 +453,15 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             notes = (cwd_note, _WORKING_METHOD_NOTE) if self.base_dir is not None else (_WORKING_METHOD_NOTE,)
             description = function.description or ""
             managed = f"{_MANAGED_RUN_NOTE} {_TIMEOUT_GUIDANCE}"
-            unmanaged = f"{_UNMANAGED_RUN_NOTE} {_TIMEOUT_GUIDANCE}"
+            unmanaged = _UNMANAGED_RUN_NOTE
             if self._local_sandbox_active:
                 description = (
                     f"Run a command using the local sandbox ({self._local_sandbox}; network: {self._local_sandbox_network}). "
-                    "The command stays inline in its tool call."
+                    "The command stays in the foreground of its call (don't detach)."
                 )
                 unmanaged = (
                     "The command stops at `timeout` if set, otherwise at 120s. Set `timeout` above 120s for "
-                    "builds, tests, or remote commands that need longer; don't detach."
+                    "builds, tests, or remote commands that need longer."
                 )
                 if not job_owns_execution():
                     notes = (
@@ -748,7 +751,8 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             Args:
                 args: Shell command string or argv list.
                 justification: Why this exact command needs host access outside the sandbox.
-                tail: Last lines of each stream to return, or null for the default inline limits.
+                tail: Omit (null) to let large output auto-spill to writable storage with a preview.
+                    Set only for the last N lines of each stream.
                 timeout: Stop after this many seconds, bounded by the foreground limit.
                 workdir: Existing directory for this call.
 

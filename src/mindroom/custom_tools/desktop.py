@@ -697,8 +697,8 @@ class DesktopTools(Toolkit):
         Args:
             args: Shell command string (preferred; cd, &&, pipes, redirects), or argv list (no shell syntax).
             tail: Output lines to return.
-            timeout: Hard-kill the remote command after N seconds. Omit (null) unless it may hang;
-                unmanaged calls stop after 120s without `timeout`.
+            timeout: Hard-kill the remote command after N seconds. For managed jobs, omit (null) unless it may hang.
+                Unmanaged calls stop after 120s without `timeout`; set `timeout` above 120s for longer runs.
             cwd: Optional absolute local working directory (defaults to local home; does not confine the command).
 
         Returns:

@@ -1423,11 +1423,9 @@ def test_the_shell_offers_named_workers_only_to_an_agent_that_may_run_them(
     assert {"args", "tail", "timeout", "workdir"} <= offered
     description = function.description or ""
     assert ("mindroom-agent workers run" in description) is enabled
-    cold_start_note = (
-        "Cold pod startup counts toward the foreground `background_after` wait "
-        "(`timeout` applies inside the worker after boot)."
-    )
-    assert (cold_start_note in description) is enabled
+    assert ("`timeout` applies inside the worker after boot" in description) is enabled
+    assert ("Cold pod startup counts toward `background_after`" in (function.managed_description or "")) is enabled
+    assert "background_after" not in description
 
 
 @pytest.mark.parametrize("named_workers", [0, 2])

@@ -159,10 +159,12 @@ With `mindroom_output_path`, the complete output is saved to that file instead, 
 A successful command saves its stdout alone, and when it also printed to stderr, the receipt gives its size as `stderr_bytes`; add `2>&1` to the command to save that text too.
 
 `timeout` stops the command and its process group after N seconds and returns output so far after `Stopped after <timeout>s.`.
-For builds, tests, and remote commands, omit `timeout` unless the command may hang or it needs longer in an [unmanaged local sandbox](#workers-vs-local-os-sandbox).
+For managed jobs or for turn-scoped calls outside the [local sandbox](#workers-vs-local-os-sandbox), omit `timeout` for builds, tests, and remote commands unless they may hang.
 A [managed job](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) that is still running when `background_after` elapses (120 seconds by default) returns a job handle and continues until completion, `timeout`, or cancellation.
-Outside a managed job or local sandbox, a turn-scoped shell call still running after 120 seconds moves to the background with its PID and a bounded live log of both streams under `.mindroom/shell/`, and stops when `timeout` expires or the turn ends.
+Outside a managed job or local sandbox, a turn-scoped shell call still running at 120 seconds moves to the background if `timeout` is omitted or above 120 seconds.
+The handoff returns the PID and a path to the bounded live log of both streams, normally under `.mindroom/shell/`; the command stops when `timeout` expires or the turn ends.
 The returned `Wait:` command waits up to 110 seconds for the background process, then prints the last 200 lines of its log, even from a different `workdir`.
+Without a turn scope or a managed job, there is no handoff and omitting `timeout` stops the command at 120 seconds; set `timeout` above 120 seconds for longer commands.
 A managed top-level job still saves `mindroom_output_path` when it completes; a command stopped at its timeout or backgrounded in the current turn does not save an explicit redirect.
 An inline timeout can still auto-save large output captured before the stop.
 While a job's command runs, `job(action="list")` shows the last lines of its output, and cancelling the job stops the command.
