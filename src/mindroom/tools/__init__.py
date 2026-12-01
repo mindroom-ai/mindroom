@@ -1,7 +1,7 @@
 """Built-in tool registrations.
 
 Importing this package registers every built-in tool: it imports each tool's decorated factory,
-or the module itself for a tool registered as metadata only, and registers three tools below.
+or the module itself for a tool registered directly, and registers three tools below.
 Factories are imported by name, not through their modules, because privata counts only imports
 from other modules as uses and would otherwise report those factories as private.
 """
@@ -22,6 +22,7 @@ from mindroom.tool_system.declarations import (
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tools import (
     agent_manager,
+    code_mode,
     compact_context,
     contacts,
     delegate,

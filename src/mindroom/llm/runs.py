@@ -295,6 +295,8 @@ class _RunRecordCommon:
     # How many of ``tools`` are refused calls that do not count toward the run's tool-call limit: a call naming no
     # offered function, one whose arguments do not decode, and one of a cut-off response. A resume counts the rest.
     uncounted_tool_calls: int = 0
+    # Nested calls count against the turn budget but have no individual tool message.
+    nested_tool_calls: int = 0
     # The tools whose calls that ran have been failing since their last success, by name; stored so a resume, which a
     # delegation's result can start without anyone deciding, keeps counting them.
     failing_tools: dict[str, FailingTool] = field(default_factory=dict)
@@ -306,6 +308,11 @@ class _RunRecordCommon:
     # The content a resumed run carried from its pause, set by the resume (``resumed_record``); the loop joins what the
     # model writes since to it. Never stored, so a loaded record has none.
     carried_content: str | None = field(default=None, compare=False, repr=False)
+
+    @property
+    def counted_tool_calls(self) -> int:
+        """Return the tool calls charged to the turn, including nested calls."""
+        return len(self.tools or ()) - self.uncounted_tool_calls + self.nested_tool_calls
 
     @property
     def requirements(self) -> list[RunRequirement]:
@@ -375,8 +382,9 @@ class _RunRecordCommon:
         # Written only when some call does not count, so a run whose every call counts stores no key; the same for
         # ``failing_tools``, written only while some tool is failing.
         uncounted = {"uncounted_tool_calls": self.uncounted_tool_calls} if self.uncounted_tool_calls else {}
+        nested = {"nested_tool_calls": self.nested_tool_calls} if self.nested_tool_calls else {}
         failing = {name: tool.to_dict() for name, tool in self.failing_tools.items()}
-        return tools | uncounted | ({"failing_tools": failing} if failing else {})
+        return tools | uncounted | nested | ({"failing_tools": failing} if failing else {})
 
 
 _TEXT_SEPARATOR = "\n\n"
@@ -412,6 +420,7 @@ def _common_from_dict(data: Mapping[str, Any]) -> dict[str, Any]:
         "messages": messages,
         "tools": None if tools is None else [ToolExecution.from_dict(tool) for tool in tools],
         "uncounted_tool_calls": data.get("uncounted_tool_calls", 0),
+        "nested_tool_calls": data.get("nested_tool_calls", 0),
         "failing_tools": {
             name: FailingTool.from_dict(tool) for name, tool in (data.get("failing_tools") or {}).items()
         },

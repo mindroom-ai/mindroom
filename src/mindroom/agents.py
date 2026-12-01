@@ -48,7 +48,7 @@ from mindroom.delegation.personas import (
     persona_tool_policy,
     require_built_persona_tools,
 )
-from mindroom.delegation.state import is_delegate_toolkit_function, is_delegation_function
+from mindroom.delegation.state import is_delegation_function
 from mindroom.desktop.credentials import has_ready_self_service_desktop
 from mindroom.egress_broker.env import egress_broker_serves_workers
 from mindroom.entity_resolution import entity_identity_registry
@@ -68,7 +68,7 @@ from mindroom.runtime_resolution import (
     resolve_agent_runtime,
     resolve_agent_storage,
 )
-from mindroom.scheduling.scheduled_tool_calls import bind_live_tools
+from mindroom.scheduling.scheduled_tool_calls import bind_live_tools, unschedulable_reason
 from mindroom.shared_directories.paths import describe_agent_pending_invitations, describe_agent_shared_directories
 from mindroom.system_prompt import render_session_context
 from mindroom.timing import timed, timed_block
@@ -1056,12 +1056,10 @@ _SCHEDULED_CALL_FUNCTIONS = frozenset({"schedule_tool_call", "run_scheduled_call
 
 def _is_schedulable_gated_function(function: ToolFunction) -> bool:
     """Return whether ``function`` is a non-scheduler approval-gated function that can be scheduled."""
+    # A scheduler function offered through a preset cannot make its own helpers visible.
     return (
-        function.toolkit not in {None, "scheduler"}
-        and function.registered_toolkit != "scheduler"
-        and not is_delegate_toolkit_function(function)
-        and not function.controls_run
-        and not function.require_explicit_approval
+        function.registered_toolkit != "scheduler"
+        and unschedulable_reason(function.name, function) is None
         and function.gate is not None
     )
 
@@ -1247,6 +1245,9 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     persona_tools = persona.tools if persona is not None else None
     hook_middleware = build_tool_hook_middleware(HookBindings(registry=plugins.hooks), config, runtime_paths)
     room_tools = turn_keeps_room_tools(execution_identity)
+    if minimal_mode or (execution_identity is not None and execution_identity.channel == "openai_compat"):
+        # Neither minimal CLI calls nor detached OpenAI-compatible turns have native dispatch authority.
+        disabled_tool_names |= {name for name, tool in agent_tools.tools.entries.items() if tool.requires_native_run}
     placement = tool_placement(runtime_paths, agent_tools.tools)
     if sandboxed:
         allowed = frozenset({"shell"}) if minimal_mode else SANDBOX_ALLOWED_TOOLKITS
@@ -2464,25 +2465,14 @@ def create_agent(
         output_file_policy=output_file_policy,
     )
     if agent_mode == "minimal":
-        # The roster names each toolkit by the registered tool the agent CLI reaches it under.
-        # Headless and narrowed builds list only the assembled toolkits, not configured room-only tools.
-        roster = list(
-            dict.fromkeys(
-                [
-                    *(
-                        agent_tools.toolkit_names(agent_tools.candidates())
-                        if persona is None
-                        and tool_names is None
-                        and (execution_identity is None or execution_identity.channel != "headless")
-                        else ()
-                    ),
-                    *tool_assembly.local_tool_names,
-                    *tool_assembly.worker_routed_tool_names,
-                ],
-            ),
+        # Name only the filtered toolkits the agent CLI can reach.
+        roster = (
+            *tool_assembly.local_tool_names,
+            *tool_assembly.worker_routed_tool_names,
+            *(entry.name for entry in tool_assembly.cli_deferred),
         )
-        if any(entry.is_tool_output_lookup for entry in tool_assembly.entries) and READ_TOOL_OUTPUT_NAME not in roster:
-            roster.append(READ_TOOL_OUTPUT_NAME)
+        if any(entry.is_tool_output_lookup for entry in tool_assembly.entries):
+            roster += (READ_TOOL_OUTPUT_NAME,)
         surface = replace(
             surface,
             identity=persona_prompt,
@@ -2493,7 +2483,7 @@ def create_agent(
                 tool_assembly.local_tool_names,
                 minimal=True,
             ),
-            toolkit_names=(*roster, *(deferred.name for deferred in tool_assembly.cli_deferred)),
+            toolkit_names=tuple(dict.fromkeys(roster)),
             memory_root=(
                 workspace.file_memory_path.relative_to(workspace.root)
                 if workspace.file_memory_path is not None

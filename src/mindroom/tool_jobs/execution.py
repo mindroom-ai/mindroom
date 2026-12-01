@@ -141,6 +141,7 @@ def approval_can_run_as_job(function: ToolFunction, toolkit: Toolkit) -> bool:
         isinstance(toolkit, JobTools | SubagentParentTools | WorkflowPeerTools | ManagedJobToolkit)
         or function.controls_run
         or function.require_explicit_approval
+        or function.requires_native_run
         # Collected jobs can save their results, so file-free functions need inline approvals too.
         or not function.allow_output_files
         # Mid-turn compaction acts on the enclosing model loop, never from a detached job.
@@ -174,6 +175,7 @@ def wait_mode(
     """
     if (
         isinstance(tool.toolkit, JobTools | SubagentParentTools | WorkflowPeerTools)
+        or tool.function.requires_native_run
         or tool.function.registered_toolkit == "compact_context"
         or (tool.function.registered_toolkit == "delegate" and tool.function.name == STEER_SUBAGENT)
         or not tool.function.allow_output_files  # Collecting a job can save its result to the workspace.

@@ -648,15 +648,22 @@ async def test_prepared_minimal_prompt_moves_optional_enrichment_to_context(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("defer_code_mode", [False, True], ids=["code-mode-eager", "code-mode-deferred"])
 async def test_deferred_catalog_uses_normal_builder_without_opening_unrelated_tools(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    defer_code_mode: bool,
 ) -> None:
-
     runtime = _runtime_context(tmp_path)
     runtime.config.agents["helper"] = AgentConfig(
         display_name="Helper",
-        tools=["shell", {"calculator": {"defer": True}}, {"duckduckgo": {"defer": True}}],
+        tools=[
+            "shell",
+            {"calculator": {"defer": True}},
+            {"duckduckgo": {"defer": True}},
+            {"code_mode": {"defer": defer_code_mode}},
+        ],
     )
     original = toolkit_builder.build_agent_toolkit
 
@@ -691,6 +698,7 @@ async def test_deferred_catalog_uses_normal_builder_without_opening_unrelated_to
         )
         try:
             metadata = catalog.metadata()
+            assert all(item["toolkit"] != "code_mode" for item in metadata)
             assert any(item["toolkit"] == "calculator" and item.get("deferred") for item in metadata)
             binding = await catalog.bind(ToolKey("calculator", "calculate"))
             assert binding.catalog.runtime_context.agent_name == "helper"
@@ -713,7 +721,7 @@ async def test_real_response_requests_only_bash_after_deferred_call_and_history(
     runtime.config.agents["helper"] = AgentConfig(
         display_name="Helper",
         role="optional long role " * 500,
-        tools=["shell", "thread_model", {"calculator": {"defer": True}}],
+        tools=["shell", "thread_model", {"calculator": {"defer": True}}, {"code_mode": {"defer": True}}],
         memory_backend="file",
     )
     registry = TurnToolRegistry()
@@ -783,6 +791,11 @@ async def test_real_response_requests_only_bash_after_deferred_call_and_history(
     with tool_runtime_context(runtime):
         result = await respond()
     assert "done" in result.text
+    first_prompt = system_text(models["default"].requests[0].messages)
+    assert "code_mode" not in first_prompt
+    prefix = "Toolkits callable through mindroom-agent: "
+    roster = next(line.removeprefix(prefix) for line in first_prompt.splitlines() if line.startswith(prefix))
+    assert {"shell", "calculator", "thread_model"} <= set(roster.split(", "))
     minimal_requests = models["default"].requests + models["other"].requests
     assert len(minimal_requests) == 2
     assert len(models["other"].requests) == (1 if switch_model else 0)

@@ -304,25 +304,29 @@ def test_binary_lookup_uses_user_script_scheme(
             monty_runtime.resolve_monty_binary()
 
 
-@pytest.mark.parametrize("binary_missing", [False, True], ids=["spawn-failure", "not-installed"])
+@pytest.mark.parametrize(
+    "lookup_error",
+    [None, FileNotFoundError, PermissionError],
+    ids=["spawn-failure", "not-installed", "lookup-permission"],
+)
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("monty")
 async def test_worker_failure_does_not_expose_host_path(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    binary_missing: bool,
+    lookup_error: type[OSError] | None,
 ) -> None:
     """Distinguish missing executables from worker startup errors without disclosing host paths."""
     broken_binary = tmp_path / "secret-monty-path"
 
     def resolve_binary() -> Path:
-        if binary_missing:
-            raise FileNotFoundError(broken_binary)
+        if lookup_error is not None:
+            raise lookup_error(broken_binary)
         return broken_binary
 
     monkeypatch.setattr(monty_runtime, "resolve_monty_binary", resolve_binary)
     result = _error(await PythonSandboxTools().python_sandbox("1"), counts_as_tool_failure=True)
-    assert ("reinstall" if binary_missing else "worker") in result
+    assert ("reinstall" if lookup_error is FileNotFoundError else "worker") in result
     assert broken_binary.name not in result
 
 

@@ -2,7 +2,8 @@
 
 MindRoom's **code mode** is programmatic tool calling: run Python with `mindroom-agent python` inside `shell` to discover tools, loop over calls with `foreach()` or fan out with `parallel()`, and filter raw structured results without loading intermediate payloads into the model context.
 Print only the final summary back to the model.
-Code mode is not a separate toolkit; eligible shells get it automatically in [standard mode and minimal mode](#standard-mode-and-minimal-mode).
+Eligible shells get CLI Code Mode automatically in [standard mode and minimal mode](#standard-mode-and-minimal-mode).
+For shell-free tool calling, enable the separate opt-in Monty [`code_mode`](https://docs.mindroom.chat/tools/execution-and-coding/#code_mode) toolkit.
 Use it for tool batches in a reply, not for a long-running process, a workflow that resumes, a scheduled poll, or computation that needs an isolated Python sandbox without tools.
 
 ## Choose The Right Python Mode

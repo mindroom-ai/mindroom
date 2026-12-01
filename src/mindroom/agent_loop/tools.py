@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import math
 import threading
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.llm.events import ToolProgress
@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.spec import RunContext
     from mindroom.llm.provider import ToolSpec
+    from mindroom.llm.runs import AnyRunRecord
     from mindroom.tool_system.invocation import ToolMiddleware
     from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolValue
 
@@ -71,6 +72,66 @@ class PreparedTools:
     def specs(self) -> tuple[ToolSpec, ...]:
         """Return the model-facing definitions in the order a request sends them (``sorted_specs``)."""
         return sorted_specs(function.definition() for function in self.functions.values())
+
+
+@dataclass(frozen=True, slots=True)
+class _NestedOutcome:
+    tool_name: str
+    is_error: bool
+    counts_as_tool_failure: bool
+    result: str | None
+
+
+@dataclass(slots=True)
+class NestedToolHost:
+    """The native run's tools, shared call budget, and batch-local breaker inputs."""
+
+    run: RunContext
+    toolkits: tuple[AdaptedToolkit, ...]
+    middleware: Sequence[ToolMiddleware]
+    _record: AnyRunRecord
+    _max_tool_calls_per_turn: int | None
+    _outcomes: list[_NestedOutcome] = field(default_factory=list, init=False, repr=False)
+    _refusals: set[str] = field(default_factory=set, init=False, repr=False)
+
+    @property
+    def failing_tools(self) -> Mapping[str, FailingTool]:
+        """Return the run's current breaker streaks for inspection."""
+        return self._record.failing_tools
+
+    def reserve_calls(self, count: int) -> bool:
+        """Charge all ``count`` calls or none against the budget shared with native calls."""
+        limit = self._max_tool_calls_per_turn
+        if count and limit is not None and self._record.counted_tool_calls + count > limit:
+            return False
+        self._record.nested_tool_calls += count
+        return True
+
+    def record_outcome(
+        self,
+        tool_name: str,
+        *,
+        is_error: bool,
+        counts_as_tool_failure: bool = True,
+        error: str | None = None,
+    ) -> None:
+        """Record one completed nested call for the breaker, without its payload."""
+        self._outcomes.append(_NestedOutcome(tool_name, is_error, counts_as_tool_failure, error))
+
+    def record_refusal(self, tool_name: str) -> None:
+        """Record a breaker refusal, counted once for this tool in this batch."""
+        self._refusals.add(tool_name)
+
+    def drain_failures(self) -> tuple[list[_NestedOutcome], set[str]]:
+        """Take this batch's outcomes and distinct breaker refusals."""
+        outcomes, self._outcomes = self._outcomes, []
+        refusals, self._refusals = self._refusals, set()
+        return outcomes, refusals
+
+    def clear(self) -> None:
+        """Discard any remaining breaker inputs at shutdown."""
+        self._outcomes.clear()
+        self._refusals.clear()
 
 
 def sorted_specs(definitions: Iterable[ToolSpec]) -> tuple[ToolSpec, ...]:
@@ -162,7 +223,10 @@ class ToolBatch:
         ]
 
 
-def count_tool_failures(failing_tools: dict[str, FailingTool], executions: Iterable[ToolExecution]) -> None:
+def count_tool_failures(
+    failing_tools: dict[str, FailingTool],
+    executions: Iterable[ToolExecution | _NestedOutcome],
+) -> None:
     """Fold one batch's calls that ran into ``failing_tools``, the run's failing tools by name.
 
     A tool with a call of the batch that succeeded leaves ``failing_tools``. A tool with only failed calls in the batch
@@ -191,10 +255,11 @@ def count_tool_failures(failing_tools: dict[str, FailingTool], executions: Itera
             tool.last_error = None if error is None else redact_sensitive_text(error, max_length=_MAX_QUOTED_ERROR)
 
 
-def count_tool_refusals(failing_tools: dict[str, FailingTool], batch: ToolBatch) -> None:
-    """Count a refusal for each tool ``batch`` refused for failing; several of one tool in a batch count once."""
-    for name in batch.refused_for_failures:
-        failing_tools[name].refusals += 1
+def count_tool_refusals(failing_tools: dict[str, FailingTool], names: Iterable[str]) -> None:
+    """Count each distinct breaker refusal unless a success in this batch cleared the streak."""
+    for name in set(names):
+        if (tool := failing_tools.get(name)) is not None:
+            tool.refusals += 1
 
 
 def ignored_refusal(failing_tools: Mapping[str, FailingTool]) -> str | None:
@@ -466,6 +531,7 @@ def media_follow_up(results: Sequence[Message]) -> Message | None:
 __all__ = [
     "MAX_CONSECUTIVE_TOOL_FAILURES",
     "NO_OUTPUT_TEXT",
+    "NestedToolHost",
     "PlannedCall",
     "PreparedTools",
     "RefusedCall",

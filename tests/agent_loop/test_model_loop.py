@@ -13,6 +13,7 @@ from structlog.testing import capture_logs
 
 from mindroom.agent_loop.model_loop import (
     EMPTY_REQUEST,
+    NO_HOOKS,
     EndRun,
     LoopEnded,
     LoopHooks,
@@ -20,13 +21,15 @@ from mindroom.agent_loop.model_loop import (
     SendRequest,
 )
 from mindroom.agent_loop.output_limit import CUT_OFF_TOOL_CALL_RESULT, output_limit_policy
-from mindroom.agent_loop.run import resumed_record, run_agent
+from mindroom.agent_loop.run import resume_agent, resumed_record, run_agent
 from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig
 from mindroom.constants import TOOL_TRACE_CONTENT_KEY, resolve_runtime_paths
 from mindroom.error_handling import describe_reply_error
+from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
+from mindroom.history.request_messages import build_resume_request
 from mindroom.llm.errors import (
     ContextWindowExceeded,
     ModelOutputLimitError,
@@ -47,11 +50,12 @@ from mindroom.tool_system.events import build_tool_trace_content, format_tool_co
 from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT, ToolCall, ToolNext
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.tool_function import ToolValue
+from mindroom.tool_system.tool_function import BoundToolRun, ToolGate, ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit
 from tests.agent_loop.helpers import (
     add,
     boom,
+    collect,
     context,
     echo,
     external,
@@ -68,7 +72,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.model_loop import LoopEvent
-    from mindroom.agent_loop.tools import PlannedCall
+    from mindroom.agent_loop.tools import NestedToolHost, PlannedCall
+    from mindroom.tool_system.tool_function import ToolkitClose
 
 pytestmark = pytest.mark.asyncio
 
@@ -454,6 +459,188 @@ async def test_the_tool_call_limit_refuses_counted_calls_and_caps_the_requests()
             "model_requests": 3,
         },
     ]
+
+
+@pytest.mark.parametrize("gate", [None, ToolGate.POLICY], ids=["immediate", "approved"])
+async def test_nested_calls_share_the_native_budget_through_an_approval_resume(gate: ToolGate | None) -> None:
+    def probe() -> str:
+        """Run the probe after the nested budget is reserved."""
+        return "reserved"
+
+    def bind(host: NestedToolHost) -> BoundToolRun:
+        async def reserve(call: ToolCall, call_next: ToolNext) -> object:
+            assert host.reserve_calls(0)
+            assert not host.reserve_calls(2)  # A refused batch must not spend the slot that remains.
+            if not host.reserve_calls(1):
+                return "refused"
+            host.record_outcome("nested_call", is_error=True, error="nested failure")
+            return await call_next(call.arguments)
+
+        return BoundToolRun(reserve)
+
+    async def wrap_probe(call: ToolCall, call_next: ToolNext) -> object:
+        return f"wrapped: {await call_next(call.arguments)}"
+
+    model = ScriptedModel(
+        [
+            calls(
+                tool_call("probe", "probe-1"),
+                tool_call("probe", "probe-2"),
+                tool_call("echo", "gated", text="approved"),
+                tool_call("missing", "uncounted"),
+            ),
+            calls(tool_call("echo", "over-limit", text="not approved")),
+            answer("done"),
+        ],
+    )
+    agent = spec(
+        model,
+        toolkit(probe, gate=gate, middleware=(wrap_probe,), bind_run=bind),
+        gated(echo),
+        max_tool_calls_per_turn=4,
+    )
+    _, paused = await collect(run_agent(agent, _prompt(), ctx=context(), persist=None, request_template=EMPTY_REQUEST))
+    assert paused.status is RunStatus.paused
+    assert paused.nested_tool_calls == (1 if gate is None else 0)
+
+    fields = paused.to_dict()
+    assert ("nested_tool_calls" in fields) is (gate is None)
+    stored = RunRecord.from_dict(fields)
+    waiting = [requirement.tool_execution for requirement in stored.requirements]
+    assert [call.tool_call_id for call in waiting] == (["gated"] if gate is None else ["probe-1", "probe-2", "gated"])
+    approved = [
+        ApprovalCall(
+            tool_call_id=call.tool_call_id,
+            tool_name=call.tool_name,
+            invoking_agent=agent.id,
+            toolkit_name="probes" if call.tool_name == "probe" else "gated",
+            arguments_digest=approval_arguments_digest(call.tool_args),
+            expires_at_ns=0,
+        )
+        for call in waiting
+    ]
+    _, finished = await collect(
+        resume_agent(
+            agent,
+            stored,
+            build_resume_request(paused=stored.messages, summary=None, history=[]),
+            approved=approved,
+            denied={},
+            external_results={},
+            context=context,
+            hooks=NO_HOOKS,
+            persist=None,
+            request_template=EMPTY_REQUEST,
+        ),
+    )
+    assert finished.status is RunStatus.completed
+    assert finished.nested_tool_calls == 1
+    assert finished.failing_tools == {"nested_call": FailingTool(failures=1, last_error="nested failure")}
+    # Two native probes and the gated echo leave one nested slot; the unknown call costs nothing.
+    assert {tool.result for tool in finished.tools or () if tool.tool_name == "probe"} == {
+        "wrapped: reserved",
+        "wrapped: refused",
+    }
+    answers = {message.tool_call_id: str(message.content) for message in model.requests[-1].messages}
+    assert answers["gated"] == "approved"
+    assert "limit" in answers["over-limit"]
+
+
+async def test_nested_outcomes_and_refusals_use_the_native_breaker() -> None:
+    limit = MAX_CONSECUTIVE_TOOL_FAILURES
+
+    def bind(host: NestedToolHost) -> BoundToolRun:
+        async def nested(call: ToolCall, call_next: ToolNext) -> object:
+            if (streak := host.failing_tools.get("boom")) is not None and streak.failures >= limit:
+                host.record_refusal("boom")
+                return "refused"
+            assert host.reserve_calls(1)
+            host.record_outcome(
+                "boom",
+                is_error=True,
+                counts_as_tool_failure=call.arguments["text"] != "reset",
+                error="nested failure",
+            )
+            return await call_next(call.arguments)
+
+        return BoundToolRun(nested)
+
+    model = ScriptedModel(
+        [
+            calls(tool_call("boom", "before-reset", reason="native failure")),
+            calls(tool_call("echo", "reset", text="reset")),
+            calls(tool_call("boom", "after-reset", reason="native failure")),
+            *(calls(tool_call("echo", f"nested-{i}", text="fail")) for i in range(limit - 1)),
+            calls(
+                tool_call("boom", "native-refusal", reason="not run"),
+                tool_call("echo", "nested-refusal", text="fail"),
+            ),
+            calls(tool_call("echo", "nested-retry", text="fail")),
+            answer("never sent"),
+        ],
+    )
+    agent = spec(model, toolkit(boom), toolkit(echo, bind_run=bind))
+
+    _, finished = await collect(
+        run_agent(agent, _prompt(), ctx=context(), persist=None, request_template=EMPTY_REQUEST),
+    )
+
+    assert len(model.turns) == 1
+    assert finished.nested_tool_calls == limit  # Includes the reset; neither nested refusal ran.
+    assert finished.failing_tools == {"boom": FailingTool(failures=limit, refusals=2, last_error="nested failure")}
+    assert finished.content == (
+        f"Stopped: tool boom failed in {limit} requests with no success in between. Its last error: nested failure"
+    )
+
+
+@pytest.mark.parametrize("bind_fails", [True, False], ids=["partial-binding", "close-error"])
+async def test_bound_run_cleanup_precedes_toolkit_cleanup(bind_fails: bool) -> None:
+    hosts: list[NestedToolHost] = []
+    closed: list[str] = []
+
+    async def forward(call: ToolCall, call_next: ToolNext) -> object:
+        return await call_next(call.arguments)
+
+    def bind_first(host: NestedToolHost) -> BoundToolRun:
+        hosts.append(host)
+
+        async def close() -> None:
+            host.record_outcome("nested_call", is_error=False)
+            host.record_refusal("nested_call")
+            closed.append("first")
+            if not bind_fails:
+                msg = "first close failed"
+                raise RuntimeError(msg)
+
+        return BoundToolRun(forward, close)
+
+    def bind_second(host: NestedToolHost) -> BoundToolRun:
+        assert host is hosts[0]
+        if bind_fails:
+            msg = "binding failed"
+            raise RuntimeError(msg)
+
+        async def close() -> None:
+            closed.append("second")
+            msg = "second close failed"
+            raise RuntimeError(msg)
+
+        return BoundToolRun(forward, close)
+
+    async def connect() -> ToolkitClose:
+        async def close() -> None:
+            assert hosts[0].drain_failures() == ([], set())
+            closed.append("toolkit")
+
+        return close
+
+    first = replace(toolkit(add, bind_run=bind_first), connect=connect)
+    agent = spec(ScriptedModel([answer("done")]), first, toolkit(echo, bind_run=bind_second))
+
+    with pytest.raises(RuntimeError, match="binding failed" if bind_fails else "first close failed"):
+        await collect(run_agent(agent, _prompt(), ctx=context(), persist=None, request_template=EMPTY_REQUEST))
+
+    assert closed == (["first", "toolkit"] if bind_fails else ["second", "first", "toolkit"])
 
 
 def flaky(ok: bool) -> str:

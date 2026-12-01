@@ -169,6 +169,8 @@ class PreparedAgentToolCatalog:
     middleware: Sequence[ToolMiddleware]
     max_tool_calls_per_turn: int | None
     record: RunRecord | None = None
+    enclosing_tool: str = SHELL_FUNCTION
+    allow_team_member: bool = False
     _bindings: dict[ToolKey, PreparedAgentToolBinding] = field(default_factory=dict, init=False)
     _deferred: dict[str, DeferredAgentToolkit] = field(default_factory=dict, init=False)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)

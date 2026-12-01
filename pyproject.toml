@@ -145,6 +145,9 @@ claude_agent = [
 clickup = [
   "requests",
 ]
+code_mode = [
+  "pydantic-monty>=1.7",
+]
 coding = []
 compact_context = []
 composio = [

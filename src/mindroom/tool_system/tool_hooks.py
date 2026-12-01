@@ -48,7 +48,7 @@ from mindroom.secret_requests import secret_holder, temporary_secrets
 from mindroom.timing import elapsed_ms_since, emit_timing_event
 from mindroom.tool_jobs.control import job_checkpoint
 from mindroom.tool_jobs.execution_authority import check_current_execution_authority
-from mindroom.tool_system.call_record import tool_call_recorder
+from mindroom.tool_system.call_record import record_call, tool_call_summary, tool_call_summary_only
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.progress import tool_progress_through
 from mindroom.tool_system.runtime_context import current_execution_identity, get_tool_runtime_context
@@ -405,18 +405,15 @@ async def _call_recorded_tool(
     agent_name: str | None,
 ) -> _ToolHookResult:
     """Run the tool, first recording the call where the work that makes it keeps its durable state."""
-    recorder = tool_call_recorder()
-    call_id = None if recorder is None else await recorder.started(tool_name, args)
+    finish_record = await record_call(tool_name, args)
     emit_timing_event("Tool hook dispatch timing", phase="tool_entry", tool_name=tool_name, agent_name=agent_name)
-    if recorder is None or call_id is None:
-        return await func(**args)
     try:
         result = await func(**args)
     except Exception as exc:
         # It ran and failed. A cancelled call stays started, since it may have taken effect.
-        await recorder.finished(call_id, tool_name, args, exc)
+        await finish_record(exc)
         raise
-    await recorder.finished(call_id, tool_name, args, result)
+    await finish_record(result)
     return result
 
 
@@ -578,11 +575,13 @@ def _record_answer(
     resolved_context: _ResolvedToolContext,
 ) -> None:
     """Record a call that answered: a failed outcome always, as a failure; a success when LLM requests are logged."""
+    summary_only = tool_call_summary_only()
+    arguments = {} if summary_only else args
     if _answered_failure(result):
         record_tool_failure(
             tool_name=tool_name,
-            arguments=args,
-            error=result.content,
+            arguments=arguments,
+            error=tool_call_summary(failed=True) if summary_only else result.content,
             timing=timing,
             **resolved_context.record_kwargs(),
         )
@@ -593,8 +592,8 @@ def _record_answer(
         return
     record_tool_success(
         tool_name=tool_name,
-        arguments=args,
-        result=result,
+        arguments=arguments,
+        result=tool_call_summary(failed=False) if summary_only else result,
         timing=timing,
         **resolved_context.record_kwargs(),
     )
@@ -608,11 +607,12 @@ def _record_failure(
     resolved_context: _ResolvedToolContext,
 ) -> None:
     """Record and log a failed call; a record that cannot be written never masks the tool's own error."""
+    summary_only = tool_call_summary_only()
     try:
         failure_record = record_tool_failure(
             tool_name=tool_name,
-            arguments=args,
-            error=error,
+            arguments={} if summary_only else args,
+            error=tool_call_summary(failed=True) if summary_only else error,
             timing=timing,
             **resolved_context.record_kwargs(),
         )
