@@ -7951,6 +7951,46 @@ def test_cached_handle_rebuilds_after_explicit_embedder_key_reload(
 
 
 @pytest.mark.asyncio
+async def test_cached_reader_rebuilds_when_the_same_embedder_credential_service_becomes_explicit(
+    tmp_path: Path,
+) -> None:
+    """A fresh search uses the new authored destination even when the resolved credential did not change."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "notes.md").write_text("Published notes about the project.", encoding="utf-8")
+    config = _config(tmp_path, bases={"docs": docs}, agent_bases=["docs"], memory={"embedder": {"tags": ["trusted"]}})
+    config.ai_policy = AIPolicyConfig(default=["trusted"])
+    paths = runtime_paths_for(config)
+    get_runtime_shared_credentials_manager(paths).save_credentials("embedder", {"api_key": "unchanged-key"})
+    await refresh_knowledge_binding("docs", config=config, runtime_paths=paths)
+    first = get_published_index("docs", config=config, runtime_paths=paths)
+    assert first.reader is not None
+    assert config.memory.embedder.config.credentials_service is None
+    signature = knowledge_registry._published_indexes[first.key].embedder_client_signature
+
+    live = config.model_copy(deep=True)
+    live.memory.embedder.config.credentials_service = "embedder"
+    second = get_published_index("docs", config=live, runtime_paths=paths)
+    assert second.key == first.key
+    assert second.publication == first.publication
+    assert knowledge_registry._published_indexes[second.key].embedder_client_signature == signature
+    knowledge = resolve_agent_knowledge_access("helper", live, paths).knowledge
+    assert knowledge is not None
+    authority = DetachedRequesterContext(
+        "@user:example.org",
+        live,
+        paths,
+        isolated_membership_index(),
+        lambda: live,
+        None,
+    )
+    with detached_requester_context(authority):
+        hits = await knowledge.asearch("notes")
+    assert [hit.content for hit in hits] == ["Published notes about the project."]
+    assert second.reader is not first.reader
+
+
+@pytest.mark.asyncio
 async def test_published_indexed_count_uses_persisted_metadata_without_collection_scan(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

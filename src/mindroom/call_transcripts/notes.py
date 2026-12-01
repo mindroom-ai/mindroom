@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel, Field
 
 from mindroom.agent_loop.helper import complete_prompt
+from mindroom.ai_policy import is_model_allowed
 from mindroom.call_transcripts.service import call_minutes
 from mindroom.helper_usage import record_system_usage
 from mindroom.providers import registry as provider_registry
@@ -49,6 +50,15 @@ class _CallNotes(BaseModel):
     open_questions: list[str] = Field(default_factory=list, description="Questions that came up and were not settled")
 
 
+def _notes_model(config: Config) -> str | None:
+    name = config.calls.transcripts.notes_model
+    return (
+        name
+        if name is not None and is_model_allowed(config.ai_policy, config.models, name, purpose="summary")
+        else None
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ModelNotesWriter:
     """Writes each call's notes with the model ``calls.transcripts.notes_model`` names, read again for every call."""
@@ -57,13 +67,13 @@ class ModelNotesWriter:
     runtime_paths: RuntimePaths
 
     def writes_notes(self) -> bool:
-        """Return whether ``calls.transcripts.notes_model`` names a model, read now."""
-        return self.config().calls.transcripts.notes_model is not None
+        """Return whether the configured notes model is allowed now."""
+        return _notes_model(self.config()) is not None
 
     async def write_notes(self, transcript: CallTranscript) -> str | None:
         """Return the call's notes in Markdown, recording the model's usage; raise when the model gives none."""
         config = self.config()
-        model_name = config.calls.transcripts.notes_model
+        model_name = _notes_model(config)
         if model_name is None:
             return None
         provider = provider_registry.build_model_provider(config, self.runtime_paths, model_name, purpose="summary")

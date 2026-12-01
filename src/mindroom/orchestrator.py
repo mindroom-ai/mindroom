@@ -1458,11 +1458,8 @@ class _MultiAgentOrchestrator:
         await self._emit_config_reloaded(plan, changed_entities)
 
     async def _stop_replaced_entities(self, current_config: Config, plan: ConfigUpdatePlan) -> set[str]:
-        # A stopped call still uses its retiring config. The incoming policy must allow both snapshots.
-        allow_mem0 = all(
-            is_mem0_extraction_allowed(snapshot, plan.new_config.ai_policy)
-            for snapshot in (current_config, plan.new_config)
-        )
+        # A stopped call still uses its retiring config. Trust in a replacement cannot authorize it.
+        allow_mem0 = is_mem0_extraction_allowed(current_config, plan.new_config)
         # Removing one entity's observer can revoke a grant on a different entity that's about to restart.
         restore_mem0 = (
             [] if allow_mem0 else self.fleet.disallow_call_mem0_extraction(plan.remove | plan.restart | plan.stop)

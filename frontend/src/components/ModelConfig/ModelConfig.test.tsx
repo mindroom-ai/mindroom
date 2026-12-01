@@ -1481,6 +1481,34 @@ describe("ModelConfig", () => {
       );
     });
 
+    it("clears Ollama trust tags when saving a changed Host in More settings", async () => {
+      const model = {
+        ...mockStore.config.models.default,
+        host: "http://trusted-ollama:11434",
+      };
+      addModels({ default: { ...model, tags: ["local"] } });
+      vi.mocked(useConfigSchema).mockReturnValue({
+        schema: configSchema as JsonSchema,
+        error: null,
+        retry: vi.fn(),
+      });
+      render(<ModelConfig />);
+      editRow("default");
+      fireEvent.click(
+        screen.getByRole("button", { name: /More settings for default/ }),
+      );
+      fireEvent.change(screen.getByLabelText("Host"), {
+        target: { value: "http://new-ollama:11434" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save All Changes" }));
+
+      await waitFor(() => expect(mockStore.saveConfig).toHaveBeenCalledOnce());
+      expect(mockStore.updateConfigValue).toHaveBeenLastCalledWith(
+        ["models", "default"],
+        { ...model, host: "http://new-ollama:11434" },
+      );
+    });
+
     const withEditedExtraKwargs = () => ({
       ...mockStore,
       config: {

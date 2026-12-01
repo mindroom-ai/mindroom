@@ -1978,18 +1978,21 @@ export function ModelConfig() {
               path={["models", editingRowId]}
               exclude={modelEditorFields(rowDraft.provider)}
               onFieldChange={(key, next) => {
-                if (key === "extra_kwargs") {
+                if (key === "extra_kwargs" || key === "host") {
                   const model = models[editingRowId];
-                  const changed = changedPaths(
-                    model.extra_kwargs ?? {},
-                    isPlainObject(next) ? next : {},
-                  );
-                  setPathsSetInEdit((current) => [...current, ...changed]);
+                  if (key === "extra_kwargs") {
+                    const changed = changedPaths(
+                      model.extra_kwargs ?? {},
+                      isPlainObject(next) ? next : {},
+                    );
+                    setPathsSetInEdit((current) => [...current, ...changed]);
+                  }
                   // Save All Changes can commit More settings without saving the row first.
                   const updated = setPathValue(model, [key], next);
                   if (
                     model.tags &&
-                    getModelBaseUrl(updated) !== getModelBaseUrl(model)
+                    ((updated.host ?? null) !== (model.host ?? null) ||
+                      getModelBaseUrl(updated) !== getModelBaseUrl(model))
                   ) {
                     delete updated.tags;
                     updateConfigValue(["models", editingRowId], updated);

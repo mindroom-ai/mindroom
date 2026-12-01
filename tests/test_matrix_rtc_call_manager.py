@@ -4081,15 +4081,37 @@ async def test_call_transcript_memory_is_charged_to_the_callers_call(
     await manager.shutdown()
 
 
+def _incoming_mem0_call_config(config: Config, reload: str) -> Config | None:
+    if reload == "none":
+        return None
+    if reload == "deny-all":
+        return config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+    config.ai_policy = AIPolicyConfig(default="any", purposes={"memory": ["trusted"], "embedding": ["trusted"]})
+    config.memory = MemoryConfig.model_validate(
+        {
+            "embedder": {"tags": ["trusted"], "config": {"host": "https://old-embedder.example.test"}},
+            "llm": {"provider": "ollama", "tags": ["trusted"]},
+        },
+    )
+    incoming = config.model_copy(deep=True)
+    if reload == "replace-embedder":
+        incoming.memory.embedder.config.host = "https://new-embedder.example.test"
+    elif reload == "replace-llm":
+        assert incoming.memory.llm is not None
+        incoming.memory.llm.config["host"] = "https://new-llm.example.test"
+    return incoming
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-@pytest.mark.parametrize("allow_mem0", [True, False], ids=["ordinary-shutdown", "grant-revoked-during-reload"])
+@pytest.mark.parametrize("reload", ["none", "deny-all", "replace-embedder", "replace-llm", "unchanged-trust"])
 async def test_mem0_call_ended_by_shutdown_flushes_transcript_and_honors_policy(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    allow_mem0: bool,
+    reload: str,
 ) -> None:
-    """Shutdown saves the transcript and preserves extraction when the incoming policy does not forbid it."""
+    """Shutdown saves the transcript, but incoming trust cannot authorize extraction at a replaced endpoint."""
+    allow_mem0 = reload in {"none", "unchanged-trust"}
     post, _ = _patch_call_writeback(monkeypatch)
     add_memory = AsyncMock()
     monkeypatch.setattr("mindroom.matrix_rtc.transcript.add_agent_memory", add_memory)
@@ -4098,7 +4120,8 @@ async def test_mem0_call_ended_by_shutdown_flushes_transcript_and_honors_policy(
     client = _client()
     client.room_get_state.return_value = _state_response(_remote_member_event(), _agent_call_state_event())
     bridge = FakeBridge()
-    memberships = await _grant_room_memberships(config, client, tmp_path) if not allow_mem0 else None
+    incoming = _incoming_mem0_call_config(config, reload)
+    memberships = await _grant_room_memberships(config, client, tmp_path) if incoming is not None else None
     gate = ResponseAdmissionGate()
     manager = _manager(
         client,
@@ -4112,7 +4135,7 @@ async def test_mem0_call_ended_by_shutdown_flushes_transcript_and_honors_policy(
     await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
     transcript = _record_two_minute_exchange(bridge)
 
-    if allow_mem0:
+    if incoming is None:
         await manager.shutdown()
     else:
         runtime = _MultiAgentOrchestrator(test_runtime_paths(tmp_path), config=config)
@@ -4130,28 +4153,25 @@ async def test_mem0_call_ended_by_shutdown_flushes_transcript_and_honors_policy(
         async def quiesce_and_revoke_grant() -> None:
             await quiesce_matrix_ingestion()
             assert memberships is not None
+            assert manager._allow_mem0_extraction is allow_mem0
             _leave_grant_room(memberships, config)
             await bot.revoke_reply_authorized_calls()
             assert bridge.closed  # Teardown happened before AgentBot.stop().
 
         monkeypatch.setattr(bot, "quiesce_matrix_ingestion", quiesce_and_revoke_grant)
-        incoming = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
         plan = ConfigUpdatePlan(new_config=incoming, restart=frozenset({bot.agent_name}))
         assert gate.close_if_idle()
         try:
             await runtime._stop_replaced_entities(config, plan)
         finally:
             gate.reopen()
-        assert runtime.config is config  # Its new policy has not been published yet.
     await _drain_background_tasks(manager)
 
     assert bridge.closed is True
     post.assert_not_awaited()
+    assert add_memory.await_count == int(allow_mem0)
     if allow_mem0:
-        add_memory.assert_awaited_once()
         assert "Book the train" in add_memory.await_args.args[0]
-    else:
-        add_memory.assert_not_called()
     text = transcript.path.read_text(encoding="utf-8")
     assert "Book the train\n" in text
     assert text.endswith("Booked\n")

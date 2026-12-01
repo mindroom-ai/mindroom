@@ -152,16 +152,20 @@ def require_mem0_llm_allowed(config: Config) -> None:
     )
 
 
-def is_mem0_extraction_allowed(config: Config, policy: AIPolicyConfig | None) -> bool:
-    """Check both Mem0 extraction destinations against the supplied policy, without running them."""
-    llm_tags = config.memory.llm.tags if config.memory.llm is not None else ()
+def is_mem0_extraction_allowed(config: Config, live: Config) -> bool:
+    """Check whether the incoming policy still allows both retained Mem0 extraction destinations."""
+    if (policy := live.ai_policy) is None:
+        return True
+    embedder = retained_destination(config.memory.embedder, live.memory.embedder)
+    llm = config.memory.llm
+    llm_tags = retained_destination(llm, live.memory.llm).tags if llm is not None else ()
     return (
         check_tags_allowed(policy, purpose="memory", destination="memory.llm", tags=llm_tags) is None
         and check_tags_allowed(
             policy,
             purpose="embedding",
             destination="memory.embedder",
-            tags=config.memory.embedder.tags,
+            tags=embedder.tags,
         )
         is None
     )

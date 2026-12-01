@@ -390,7 +390,11 @@ def get_published_index(
 def _cached_reader(key: PublishedIndexKey, *, config: Config, runtime_paths: RuntimePaths) -> PublishedIndexReader:
     signature = embedder_client_signature(config, runtime_paths)
     handle = _published_indexes.get(key)
-    if handle is None or handle.embedder_client_signature != signature:
+    if (
+        handle is None
+        or handle.embedder_client_signature != signature
+        or handle.reader.memory_config.embedder != config.memory.embedder
+    ):
         handle = _PublishedIndexHandle(
             reader=_build_published_index_reader(key, config=config, runtime_paths=runtime_paths),
             embedder_client_signature=signature,
