@@ -60,6 +60,7 @@ from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.invocation import current_tool_call
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.tool_function import ToolOutcome
 from tests.agent_tool_helpers import UnansweredCallTools
 from tests.ai_user_id_helpers import team_orchestrator
 from tests.approval_continuation_helpers import approval_continuation, decided_calls
@@ -97,6 +98,14 @@ def default_delegation_executor() -> DelegationExecutor:
         run_direct_child=ai.run_delegated_child_response,
         build_job=delegation_call_job,
     )
+
+
+def direct_failure_text(result: object) -> str:
+    """Assert a direct call marked its result as a tool failure and return the model-facing error text."""
+    assert isinstance(result, ToolOutcome)
+    assert result.is_error
+    assert result.counts_as_tool_failure
+    return result.content
 
 
 def _runtime_paths(storage_path: Path) -> RuntimePaths:

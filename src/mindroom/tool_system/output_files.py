@@ -661,9 +661,7 @@ async def _finalize_tool_output_file_async(request: ToolOutputFileRequest, resul
     if isinstance(result, ToolOutputFileHandled):
         return result.result
     if request.path is not None:
-        if not skips_explicit_output_redirect(result):
-            return await asyncio.to_thread(finalize_tool_output_file, request, result)
-        request = replace(request, path=None)
+        return await asyncio.to_thread(finalize_tool_output_file, request, result)
     if (serialized := _auto_save_payload(result, request.policy)) is None:
         return result
     finalized = await asyncio.to_thread(_publish_serialized, request, serialized, result)

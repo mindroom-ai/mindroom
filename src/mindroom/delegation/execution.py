@@ -658,10 +658,15 @@ def _prepare_delegation_output(
     return json.dumps(request) if isinstance(request, dict) else request
 
 
-def _finalize_delegation_output(result: str, request: ToolOutputFileRequest | None, *, failed: bool = False) -> str:
-    """Apply the shared file policy once and keep the child's result text-serializable."""
+def _delegation_output_request(request: ToolOutputFileRequest | None, *, failed: bool) -> ToolOutputFileRequest | None:
     if failed and request is not None and request.path is not None:
-        request = replace(request, path=None)
+        return replace(request, path=None)
+    return request
+
+
+def _finalize_delegation_output(result: str, request: ToolOutputFileRequest | None, *, failed: bool) -> str:
+    """Apply the shared file policy once and keep the child's result text-serializable."""
+    request = _delegation_output_request(request, failed=failed)
     formatted = finalize_tool_output_file(request, result) if request is not None else result
     return formatted if isinstance(formatted, str) else json.dumps(formatted)
 
@@ -674,10 +679,9 @@ def _finalize_managed_delegation_output(
     failed: bool,
 ) -> str:
     """Save the handoff with any file, but grant it only when a caller reads the job."""
+    request = _delegation_output_request(request, failed=failed)
     if request is None:
         return text
-    if failed and request.path is not None:
-        request = replace(request, path=None)
     state = parent_channel(job) if job is not None else ParentChannelState()
     handoff = parent_channel_result(replace(state, delivered_seq=0), text, grant=False)
     finalized = finalize_tool_output_file(request, handoff)
@@ -884,7 +888,7 @@ def delegation_call_job(
     """Return the job a prepared subagent call runs as, known as its child, or why the call cannot run.
 
     The job runs the child with the call's plugin hooks around it. The child's status decides the job's: the output
-    policy shapes only the text, so a saved or redirected failure still fails the job and the call. ``prompt`` is
+    policy shapes only the text, so a saved failure still fails the job and the call. ``prompt`` is
     what the child's first response is sent in place of its task, which stays its label; no other child receives it,
     nor ``receipts``, what its turn starts from having received (``child_run_context``). ``paused`` is the paused run
     of ``child``'s turn and the owners its job saved (`APPROVAL_TOOLKITS_KEY`): the job then resumes that turn

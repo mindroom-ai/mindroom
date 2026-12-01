@@ -21,6 +21,7 @@ from tests.delegation_helpers import (
     _saved_approval_calls,
     approval_executor,
     default_delegation_executor,
+    direct_failure_text,
     native_delegation_config,
     respond,
     respond_team,
@@ -86,9 +87,9 @@ async def test_default_subagent_target_keeps_caller_scope_and_policy(
         )
         with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=identity)):
             result = await toolkit.run_subagent(**arguments)
-        assert ("Self report" in result) == expect_child
-        if not expect_child:
-            assert "Cannot delegate" in result
+        text = result if expect_child else direct_failure_text(result)
+        assert isinstance(text, str)
+        assert ("Self report" if expect_child else "Cannot delegate") in text
     else:
         options = {"config": config, "runtime_paths": paths, "identity": identity}
         entity = "squad" if execution == "team" else "leader"

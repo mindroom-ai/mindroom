@@ -17,7 +17,13 @@ from mindroom.thread_models import set_thread_model_override
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from tests.agent_tool_helpers import toolkit_offers
-from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths, default_delegation_executor, respond
+from tests.delegation_helpers import (
+    _delegate_runtime_context,
+    _runtime_paths,
+    default_delegation_executor,
+    direct_failure_text,
+    respond,
+)
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
 from tests.test_delegation_direct_audit import _identity
@@ -114,7 +120,8 @@ async def test_subagent_model_selection(
                 execution_identity=identity,
                 delegation_executor=default_delegation_executor(),
             )
-            result = await toolkit.run_subagent(task="Report", agent_name=agent_name, model=model)
+            outcome = await toolkit.run_subagent(task="Report", agent_name=agent_name, model=model)
+            result = outcome if model in (None, "alternate", "alternate@high") else direct_failure_text(outcome)
 
     records = list(tmp_path.glob("agents/*/workspace/.mindroom/delegations/*/*/run.json"))
     handles = list((paths.storage_root / "subagent_sessions").glob("*.json"))

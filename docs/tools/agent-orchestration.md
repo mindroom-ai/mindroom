@@ -373,10 +373,10 @@ Job access requires the original requester, conversation, and current local tool
 A team member sees only its own jobs.
 Changing a tool's authored settings, other than for MCP tools, cancels its still-running jobs and blocks access to their saved results until the settings match again.
 Include/exclude filters remain checked per function.
-Output redirection and automatic output saving apply to the completed child result, while released waits return the job handle directly.
+Output redirection applies to completed child results, while released waits return the job handle directly.
+Subagent failures stay inline unless oversized, in which case they auto-save without writing to `mindroom_output_path`.
 `job(action="list")` rediscovers handles after compaction, later turns, and a restart.
-An agent's `job` tool also accepts `mindroom_output_path`: `wait` saves the returned result.
-Large supported results use the same configured automatic file-saving policy as other tools.
+An agent's `job` tool also accepts `mindroom_output_path` for `wait`, following the [same output rules as other tools](execution-and-coding.md#workspace-and-tool-output-files).
 Redirecting a stored result does not rerun the original tool or change its saved output.
 Removing a toolkit, changing its execution scope, the agent's `file_access`, or its provenance, or excluding a function revokes access.
 
