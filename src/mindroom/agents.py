@@ -2132,6 +2132,7 @@ def _create_sandbox_agent(
         else None
     )
     return AgentBuild(
+        model_name=model.model_name,
         spec=spec,
         prompt=prompt,
         request_template=ModelRequest(
@@ -2520,6 +2521,7 @@ def create_agent(
         else None
     )
     return AgentBuild(
+        model_name=model.model_name,
         spec=spec,
         prompt=prompt,
         request_template=ModelRequest(

@@ -124,12 +124,13 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         msg = "CLI payload no longer matches its exact native approval"
         raise ValueError(msg)
     call_approved = any(call.tool_call_id == call_id for call in approved)
+    active_model_name = build.model_name or continuation.runtime_model_name
     run = RunContext(
         run_id=continuation.run_id,
         user_id=continuation.requester_id,
         session=session,
         metadata=deepcopy(persisted.metadata),
-        model_name=continuation.runtime_model_name,
+        model_name=active_model_name,
         compaction_requests=None,
         tool_output_reader=bind_tool_output_reader(storage),
     )
@@ -359,7 +360,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         ctx=replace(
             turn,
             matrix_run_metadata=deepcopy(persisted.metadata),
-            active_model_name=continuation.runtime_model_name if switch is None else switch.model_name,
+            active_model_name=active_model_name if switch is None else switch.model_name,
             transient_enrichment_items=(
                 EnrichmentItem(
                     key="cli_approval_recovery",

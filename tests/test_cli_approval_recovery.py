@@ -34,6 +34,7 @@ from mindroom.approval import tool_owners as approval_tools
 from mindroom.approval.receipt_readers import approval_receipt_context
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
+from mindroom.config.models import ModelConfig
 from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.delegation.cost import SubagentCost
 from mindroom.event_journal import ApprovalCall, ApprovalDecision, approval_arguments_digest
@@ -64,9 +65,7 @@ from mindroom.tool_system.authoring import Toolkit, current_call
 from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.invocation import current_tool_call
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import (
-    tool_runtime_context,
-)
+from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_context
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolGate, ToolOutcome, ToolValue
 from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit
 from tests.approval_continuation_helpers import (
@@ -77,7 +76,7 @@ from tests.approval_continuation_helpers import (
     receipts,
 )
 from tests.conftest import install_model_providers, stored_session_state, unwrap_extracted_collaborator
-from tests.fakes.scripted_model import ScriptedModel, answer, usage
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.history_helpers import store_fold
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
@@ -446,6 +445,48 @@ async def test_a_recovered_call_s_follow_up_publishes_the_usage_its_turn_spent_b
     assert (published["input_tokens"], published["output_tokens"]) == (130, 8)
 
 
+@pytest.mark.asyncio
+async def test_a_reusable_build_only_serves_its_own_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first attempt uses the supplied build, but a later model switch builds and invokes the new provider."""
+    runtime = _helper_runtime(tmp_path, tools=["thread_model"])
+    config, paths = runtime.config, runtime.runtime_paths
+    config.models["alternate"] = ModelConfig(provider="openai", id="alternate-model")
+    switch = tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall")
+    default = ScriptedModel([calls(switch), answer("Wrong provider after switching.")])
+    alternate = ScriptedModel([answer("Switched provider.")])
+    install_model_providers(monkeypatch, {"default": default, "alternate": alternate})
+    build = agents.create_agent(
+        "helper",
+        config,
+        paths,
+        runtime.execution_identity,
+        model=turn_model(config, paths, "helper"),
+        plugins=config_plugins(config, paths),
+        knowledge=None,
+    )
+    built_models: list[str] = []
+
+    def create_agent(*args, **kwargs):
+        built_models.append(kwargs["model"].model_name)
+        return agents.create_agent(*args, **kwargs)
+
+    monkeypatch.setattr(ai, "create_agent", create_agent)
+    turn = replace(
+        _turn_context(),
+        execution_identity=runtime.execution_identity,
+        active_model_name="default",
+        prompt="Switch models, then answer.",
+        reusable_build=build,
+        show_tool_calls=False,
+    )
+    with tool_runtime_context(runtime):
+        result = await ai.ai_response(turn, paths, config)
+
+    assert result.text == "Switched provider."
+    assert built_models == ["alternate"]
+    assert len(default.requests) == len(alternate.requests) == 1
+
+
 def _actions(
     name: str,
     entrypoint,
@@ -657,6 +698,9 @@ async def test_a_later_save_of_the_recovered_session_keeps_the_state_the_recover
     def action(value: str) -> str:
         call = current_call()
         assert call is not None
+        context = get_tool_runtime_context()
+        assert context is not None
+        call.session_state["model"] = context.active_model_name
         call.session_state["recovered"] = value
         return "action result"
 
@@ -697,6 +741,7 @@ async def test_a_later_save_of_the_recovered_session_keeps_the_state_the_recover
         requester_id=runtime.requester_id,
         response_event_id="$response",
         state="claimed",
+        runtime_model_name=None,
         calls=(
             ApprovalCall(
                 "hidden",
@@ -741,7 +786,10 @@ async def test_a_later_save_of_the_recovered_session_keeps_the_state_the_recover
 
     await persist_to(store, session)(RunRecord(run_id="later", session_id="session", agent_id="helper"))
 
-    assert stored_session_state(store, "session") == {"recovered": "v"}
+    assert (stored_session_state(store, "session"), follow_up.ctx.active_model_name) == (
+        {"recovered": "v", "model": "default"},
+        "default",
+    )
 
 
 def _outer_bash_approval(arguments: dict[str, object]) -> RunRequirement:
