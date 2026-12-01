@@ -461,6 +461,7 @@ class QueuedHumanNoticeReservation:
     _active: bool = True
     _stopped_reply: bool = False
     _explicit_steer: bool = False
+    mentions_nobody: bool = field(default=False, kw_only=True)
     # Kept on release for live indicators only; it never makes a notice interrupt the next reply.
     admitted_for_active_requester: bool = field(default=False, init=False)
 
@@ -482,6 +483,7 @@ class QueuedHumanNoticeReservation:
 
         No verdict covered the edited text, so a released message also loses the verdict it kept, but not its Steer.
         """
+        self.mentions_nobody = mentions_nobody
         if not self._active:
             self._stopped_reply = False
             return
@@ -791,7 +793,11 @@ class ResponseLifecycleCoordinator:
             display_event_ids=display_event_ids,
         ):
             return None
-        return QueuedHumanNoticeReservation(conversation, response_envelope.source_event_id)
+        return QueuedHumanNoticeReservation(
+            conversation,
+            response_envelope.source_event_id,
+            mentions_nobody=mentions_nobody,
+        )
 
     def _begin_response_turn_notice(
         self,

@@ -1881,6 +1881,7 @@ async def test_editing_a_waiting_message_away_from_general_and_back_keeps_a_rele
     """
     research = AgentConfig(display_name="Research", rooms=[ROOM_ID])
     async with _general_answering_in_its_thread(tmp_path, research=research) as (bot, room, paths, running):
+        running.bind_active_requester(OTHER_HUMAN)
         await bot._turn_ingress.handle_text_event(room, _in_thread(paths, "$follow-up", "look at this", "general"))
         await _queued(bot, "$follow-up")
         (pending,) = bot._coalescing_gate.queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
@@ -1895,12 +1896,12 @@ async def test_editing_a_waiting_message_away_from_general_and_back_keeps_a_rele
         queued = ({"event_id": "$follow-up", "state": "queued"},)
         assert snapshot() == queued
 
-        for edit_id, assignee in (("$to-research", "research"), ("$back", "general")):
+        for edit_id, assignee in (("$to-research", "research"), ("$back", "general"), ("$unmentioned", None)):
             edit = {
                 "m.new_content": {
                     "body": "look at this",
                     "msgtype": "m.text",
-                    "m.mentions": {"user_ids": [_mention_id(paths, assignee)]},
+                    "m.mentions": {"user_ids": [_mention_id(paths, assignee)] if assignee is not None else []},
                 },
                 "m.relates_to": {"rel_type": "m.replace", "event_id": "$follow-up"},
             }
@@ -1953,9 +1954,10 @@ async def test_a_voice_message_waits_for_generals_running_response_once_transcri
     """General's running response hears of a voice message once it is transcribed; its judge reads the transcript.
 
     The message records whom the transcript mentions, as text does. One that cannot be transcribed waits unjudged, and
-    whom it mentions is unknown, so it counts as mentioning someone.
+    whom it mentions is unknown, so it stays visible as queued even after a requester handoff.
     """
     async with _general_answering_in_its_thread(tmp_path, voice=True) as (bot, room, _paths, running):
+        running.bind_active_requester(OTHER_HUMAN)
 
         async def transcribe(*_args: object, **_kwargs: object) -> str | None:
             assert not running.has_pending_human_messages()
@@ -1982,6 +1984,19 @@ async def test_a_voice_message_waits_for_generals_running_response_once_transcri
         assert [
             (message.event_id, message.text, message.mentions_nobody) for message in running.pending_message_snapshot()
         ] == [("$voice", judged_text, mentions_nobody)]
+
+        target = MessageTarget.resolve(ROOM_ID, THREAD_ID, "$running")
+        snapshot = bot._response_runner.lifecycle_coordinator.pending_mid_turn_callback(target)
+        assert snapshot is not None
+        expected = () if mentions_nobody else ({"event_id": "$voice", "state": "queued"},)
+        assert snapshot() == expected
+
+        (pending,) = bot._coalescing_gate.queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
+        assert pending.notice is not None
+        pending.notice.release()
+        running.bind_active_requester(ADMIN)
+        assert running.pending_message_snapshot() == ()
+        assert snapshot() == expected
 
 
 @pytest.mark.asyncio

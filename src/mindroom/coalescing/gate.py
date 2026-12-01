@@ -391,7 +391,7 @@ class CoalescingGate:
             if not keeps_visibility and is_ambient_auto_message(
                 requester_id,
                 pending.facts.run_requester_id,
-                mentions_nobody=event.for_another_participant is None,
+                mentions_nobody=notice.mentions_nobody,
                 mode=mid_turn_mode(event.source.get("content")),
             ):
                 ids.extend(event_id for event_id in display_ids if event_id in visible_event_ids)
