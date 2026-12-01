@@ -161,9 +161,12 @@ def _inherited_reply_models(
     site: _Site,
     *,
     context: str,
+    cheap_model: str | None,
     primary_suffix: str = "",
 ) -> Iterator[_Site | _Warning]:
     yield site._replace(name=f"{site.name}{primary_suffix}", target=agent.model)
+    if cheap_model is not None:
+        yield site._replace(name=f"{site.name}.cheap_model", target=cheap_model)
     if config.budgets:
         yield site._replace(name=f"{site.name}.budgets.fallback_model", target=config.budgets.fallback_model)
     unresolved_room_id = False
@@ -187,12 +190,12 @@ def _skill_review_sites(config: Config, agent: AgentConfig, site: str, cheap: st
     if learning.model is not None:
         yield _Site(f"{review}.model", "memory", learning.model)
         return
-    yield _Site(f"{review}.cheap_model", "memory", cheap)
     yield from _inherited_reply_models(
         config,
         agent,
         _Site(review, "memory", None),
         context="skill-review",
+        cheap_model=cheap,
         primary_suffix=".model",
     )
 
@@ -202,6 +205,7 @@ def _participation_sites(
     site: str,
     settings: ParticipationConfig | None,
     agent: AgentConfig,
+    cheap: str | None,
 ) -> Iterator[_Site | _Warning]:
     if settings is None:
         return
@@ -211,7 +215,7 @@ def _participation_sites(
     else:
         yield _judgment(name, judge)
         reply = _Site(f"{name}.reply_model", "judgment", None, fallback_of=name)
-    yield from _inherited_reply_models(config, agent, reply, context="participation")
+    yield from _inherited_reply_models(config, agent, reply, context="participation", cheap_model=cheap)
 
 
 def _agent_sites(config: Config) -> Iterator[_Site | _Warning | tuple[str, str]]:
@@ -233,7 +237,7 @@ def _agent_sites(config: Config) -> Iterator[_Site | _Warning | tuple[str, str]]
             yield _Site(f"{site}.memory.auto_flush", "memory", agent.model)
         yield _Site(f"{site}.cheap_model", "chat", cheap)
         participation, mid_turn = judgments.participation(config, name), judgments.mid_turn(config, name)
-        yield from _participation_sites(config, site, participation, agent)
+        yield from _participation_sites(config, site, participation, agent, cheap)
         for feature, judge in (
             ("mid_turn", judgments.mid_turn_judgment(config, mid_turn) if mid_turn else None),
             ("cold_cache", judgments.cold_cache_judgment(config, *cold_cache) if cold_cache else None),
@@ -350,10 +354,7 @@ def _memory_sites(config: Config) -> Iterator[_Site]:
             for name in config.agents
         )
         or any(base.mode == "semantic" for base in config.knowledge_bases.values())
-        or any(
-            agent.private and agent.private.knowledge and agent.private.knowledge.enabled
-            for agent in config.agents.values()
-        )
+        or any(policy.private_agent_knowledge_enabled for policy in config.get_agent_policies().values())
     ):
         model = rerank.model if isinstance(rerank, KnowledgeRerankerConfig) else rerank.provider
         host = rerank.url if rerank.provider == "cohere" else None

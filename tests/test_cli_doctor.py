@@ -36,6 +36,7 @@ from mindroom.constants import env_key_for_provider, resolve_primary_runtime_pat
 from mindroom.credentials.manager import CredentialsManager, get_runtime_shared_credentials_manager
 from mindroom.credentials.sync import get_api_key_for_provider, get_embedder_api_key
 from mindroom.llm.errors import ProviderError, ProviderUnavailable
+from mindroom.providers import credentials as provider_credentials
 from mindroom.providers.anthropic import messages as claude_messages
 from tests.providers.anthropic_family_support import ROUTE_CONFIGS, provider_for
 from tests.providers.golden_support import Wire
@@ -1011,6 +1012,32 @@ def test_doctor_does_not_probe_unbound_anthropic_keys_under_policy(
     assert _check_providers(config, runtime_paths) == (probes, 0, 0)
     assert len(sent) == probes
     assert ("no permitted destination" in capsys.readouterr().out) == (probes == 0)
+
+
+def test_doctor_does_not_read_credentials_for_blocked_models(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only permitted models on a route are checked for a model-specific credential."""
+    runtime_paths = _runtime_with_env(tmp_path, {"OPENAI_API_KEY": "shared"})
+    sent = _record_key_checks(monkeypatch)
+    looked_up: list[str] = []
+
+    def dashboard_key(model_name: str, _runtime_paths: RuntimePaths) -> None:
+        looked_up.append(model_name)
+
+    monkeypatch.setattr(provider_credentials, "dashboard_api_key", dashboard_key)
+    config = Config(
+        ai_policy=AIPolicyConfig(default=["trusted"]),
+        models={
+            "default": ModelConfig(provider="openai", id="allowed", tags=["trusted"]),
+            "blocked": ModelConfig(provider="openai", id="blocked"),
+        },
+    )
+
+    assert _check_providers(config, runtime_paths) == (1, 0, 0)
+    assert len(sent) == 1
+    assert set(looked_up) == {"default"}
 
 
 @pytest.mark.parametrize("headers", ["Authorization: Bearer gw-token", "X-Api-Key: custom-key"])

@@ -6,7 +6,6 @@ and saves a pasted provider key only after the provider accepts it.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from typing import TYPE_CHECKING, Literal
 
 import httpx
@@ -18,14 +17,17 @@ from mindroom.api import config_lifecycle
 from mindroom.api.credentials import save_dashboard_api_key
 from mindroom.logging_config import get_logger
 from mindroom.model_defaults import ANTHROPIC_BASE_URL_DEFAULT, OPENAI_BASE_URL_DEFAULT, OPENROUTER_BASE_URL_DEFAULT
-from mindroom.providers.credentials import missing_model_api_key_provider, model_uses_own_credential
+from mindroom.providers.credentials import (
+    missing_model_api_key_provider,
+    model_has_auth_header_override,
+    model_uses_own_credential,
+)
 from mindroom.providers.key_checks import PROVIDER_KEY_CHECKS, model_uses_probe_endpoint
 from mindroom.providers.names import provider_route
 
 if TYPE_CHECKING:
     from mindroom.config.ai_policy import AIPurpose
     from mindroom.config.main import Config
-    from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
 
 logger = get_logger(__name__)
@@ -41,7 +43,6 @@ _DEFAULT_ENDPOINTS = {
     "openai": OPENAI_BASE_URL_DEFAULT,
     "openrouter": OPENROUTER_BASE_URL_DEFAULT,
 }
-_AUTH_HEADERS = frozenset({"authorization", "x-api-key"})
 
 _KEY_CHECK_TIMEOUT_SECONDS = 10.0
 
@@ -94,27 +95,6 @@ def _missing_provider_keys(config: Config, runtime_paths: RuntimePaths) -> list[
     return [MissingProviderKey(provider=provider, models=models) for provider, models in models_by_provider.items()]
 
 
-def _has_auth_header_override(model: ModelConfig) -> bool:
-    """Refuse to infer that this model uses a shared key when headers could replace it."""
-    settings = model.extra_kwargs or {}
-    client = settings.get("client_params") or {}
-    request = settings.get("request_params") or {}
-    layers = (
-        settings.get("default_headers"),
-        settings.get("extra_headers"),
-        client.get("default_headers"),
-        request.get("extra_headers") if isinstance(request, Mapping) else None,
-    )
-    # Anthropic sends a bearer token alongside its key, unlike the OpenAI SDK's Authorization override.
-    auth_headers = {"x-api-key"} if provider_route(model.provider) == "anthropic" else _AUTH_HEADERS
-    return any(
-        any(isinstance(key, str) and key.casefold() in auth_headers for key in headers)
-        if isinstance(headers, Mapping)
-        else bool(headers)
-        for headers in layers
-    )
-
-
 def _can_verify_provider_key(config: Config, runtime_paths: RuntimePaths, provider: _ConnectableProvider) -> bool:
     if config.ai_policy is None:
         return True
@@ -132,7 +112,7 @@ def _can_verify_provider_key(config: Config, runtime_paths: RuntimePaths, provid
                 is_model_allowed(config.ai_policy, config.models, name, purpose="chat")
                 or is_model_allowed(config.ai_policy, config.models, name, purpose="routing")
             )
-            and not _has_auth_header_override(model)
+            and not model_has_auth_header_override(model)
             and not model_uses_own_credential(name, model, runtime_paths)
             for name, model in config.models.items()
         )

@@ -20,7 +20,7 @@ from dataclasses import dataclass, field, fields, replace
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import nio
 import pytest
@@ -28,6 +28,7 @@ from pydantic import ValidationError
 from structlog.testing import capture_logs
 
 from mindroom import constants, interactive
+from mindroom.ai_policy import AIPolicyError
 from mindroom.ai_runtime import queued_message_signal_context, queued_notice_after_tool_batch
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.authorization import ReplyMembershipPendingError
@@ -109,6 +110,7 @@ from mindroom.inbound_turn_normalizer import (
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.interactive_models import InteractivePrompt, interactive_prompt_content
 from mindroom.journal_dispatch import JournalCallbacks, JournalDispatcher, _route_as_message
+from mindroom.llm.media import Audio
 from mindroom.llm.messages import Message
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import build_edit_event_content
@@ -163,10 +165,12 @@ from mindroom.turns.interactive_selection import (
 )
 from mindroom.turns.queued_notice import mark_waiting_for_approval
 from mindroom.visible_response_reconciliation import VisibleResponseReconciler, VisibleResponseReconcilerDeps
+from mindroom.voice import handler as voice_handler
 from mindroom.voice.ingress import VoiceIngress, VoiceIngressDeps
 from mindroom.voice.readiness import VoiceReadiness
 from mindroom.voice.visible_voice_echo import VisibleVoiceEchoLifecycle
 from tests.access_schema_support import refresh_memberships, with_responder_access
+from tests.ai_policy_helpers import forbid_outbound_network as forbid_outbound_network  # noqa: PLC0414 - pytest fixture
 from tests.authorization_helpers import (
     make_test_turn_policy_deps,
 )
@@ -189,7 +193,7 @@ from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.journal_helpers import admit_dispatch_event
 from tests.reply_span_helpers import no_reply_jobs
 from tests.runtime_fakes import ReadyRuntime, ready_runtime
-from tests.turn_dispatch_helpers import make_test_turn, nothing_else_queued
+from tests.turn_dispatch_helpers import make_test_turn, mentioned_voice_event, nothing_else_queued
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Coroutine, Iterable, Mapping
@@ -3402,6 +3406,124 @@ async def test_voice_message_is_routed_on_its_transcript(
     carried = {event.event_id: spoken} if len(spoken) < constants.ROUTE_VOICE_TRANSCRIPTS_LIMIT else None
     assert route.get(constants.ROUTE_VOICE_TRANSCRIPTS_KEY) == carried
     assert route["body"] == spoken
+    assert harness.gateway.sent == []
+
+
+@pytest.fixture
+def voice_config(tmp_path: Path) -> Config:
+    """Block speech independently from the permitted chat destination."""
+    return bind_runtime_paths(
+        Config.model_validate(
+            {
+                "agents": {"general": {"display_name": "General"}, "research": {"display_name": "Research"}},
+                "voice": {"enabled": True},
+                "ai_policy": {"default": ["local"], "purposes": {"chat": "any"}},
+            },
+        ),
+        test_runtime_paths(tmp_path),
+    )
+
+
+@pytest.mark.asyncio
+async def test_voice_policy_notice_retries_without_preparing_audio(
+    voice_config: Config,
+    tmp_path: Path,
+    forbid_outbound_network: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A blocked event retries two failed notice sends, then settles without a turn or audio fallback."""
+    harness = _build_harness(voice_config, tmp_path)
+    room = _room_with_members(voice_config, "general")
+    bot_id = _entity_user_id(voice_config, "general")
+    event = mentioned_voice_event(room, mention=bot_id)
+    send = AsyncMock(side_effect=[None, RuntimeError("Matrix reply lost"), "$notice:localhost"])
+    download = AsyncMock(return_value=None)
+    retry = Mock()
+    settle = AsyncMock()
+    monkeypatch.setattr(harness.gateway, "send_text", send)
+    monkeypatch.setattr(harness.gate, "_on_undelivered_source", retry)
+    monkeypatch.setattr(harness.gate, "_on_intentionally_ignored_sources", settle)
+    harness.runtime.orchestrator.journal_store = harness.journal_store
+    monkeypatch.setattr(voice_handler, "_download_audio", download)
+
+    for attempt in range(3):
+        assert await harness.ingress.handle_media_event(room, event) is TurnDispatchOutcome.DEFERRED
+        await harness.gate.drain_all()
+        assert retry.call_count == min(attempt + 1, 2)
+        assert settle.await_count == (attempt == 2)
+
+    settle.assert_awaited_once_with((event.event_id,))
+    assert await harness.journal_store.room_event_owner(room.room_id, event.event_id, "voice_policy_blocked") == bot_id
+    assert send.await_count == 3
+    first, *repeats = [call.args[0] for call in send.await_args_list]
+    assert first.transaction_id
+    assert all(request.transaction_id == first.transaction_id for request in repeats)
+    assert first.response_text == "Audio wasn't processed because voice.stt is blocked by AI policy (speech)."
+    assert first.extra_content == {"msgtype": "m.notice"}
+    download.assert_not_awaited()
+    assert not harness.gate_batches
+    assert await harness.turn_store.prepared_voice_for_source(event.event_id) is None
+    assert forbid_outbound_network == []
+
+
+@pytest.mark.asyncio
+async def test_voice_disabled_dispatches_real_raw_audio_and_replays_its_checkpoint(
+    voice_config: Config,
+    tmp_path: Path,
+    forbid_outbound_network: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The chat path gets audio with no STT notice when voice transcription is disabled."""
+    voice_config.voice.enabled = False
+    harness = _build_harness(voice_config, tmp_path)
+    harness.runner.answers = False  # Keep the checkpoint until the simulated replay.
+    room = _room_with_members(voice_config, "general")
+    event = mentioned_voice_event(room, mention=_entity_user_id(voice_config, "general"))
+    download = AsyncMock(return_value=Audio(content=b"audio", mime_type="audio/ogg"))
+    monkeypatch.setattr(voice_handler, "_download_audio", download)
+
+    await harness.ingress.handle_media_event(room, event)
+    await harness.gate.drain_all()
+
+    [batch] = harness.gate_batches
+    prepared = batch.event
+    assert prepared.source["content"][constants.VOICE_RAW_AUDIO_FALLBACK_KEY] is True
+    [request] = harness.runner.requests
+    assert request.payload_preparation is not None
+    inputs = request.payload_preparation.payload_inputs
+    assert inputs.raw_audio_fallback
+    assert inputs.trusted_attachment_ids == tuple(prepared.source["content"][constants.ATTACHMENT_IDS_KEY])
+    assert harness.gateway.sent == []
+    checkpoint = await harness.turn_store.prepared_voice_for_source(event.event_id)
+    assert checkpoint is not None
+    args = {
+        "room": room,
+        "event": event,
+        "target": MessageTarget.resolve(room.room_id, checkpoint.coalescing_thread_id, event.event_id).with_thread_root(
+            checkpoint.thread_id,
+        ),
+        "coalescing_thread_id": checkpoint.coalescing_thread_id,
+        "dispatch_timing": None,
+    }
+    assert (await harness.voice.deps.readiness.prepare(**args)).source["content"] == prepared.source["content"]
+    voice_config.voice.enabled = True
+    with pytest.raises(AIPolicyError, match=r"voice\.stt"):
+        await harness.voice.deps.readiness.prepare(**args)
+    download.assert_awaited_once()
+    assert forbid_outbound_network == []
+
+
+@pytest.mark.asyncio
+async def test_voice_policy_notice_skips_unaddressed_ingress(
+    voice_config: Config,
+    tmp_path: Path,
+) -> None:
+    """An agent that was not addressed does not announce an STT refusal."""
+    harness = _build_harness(voice_config, tmp_path)
+    room = _room_with_members(voice_config, "general", "research")
+    elsewhere = mentioned_voice_event(room, mention=_entity_user_id(voice_config, "research"))
+    assert await harness.ingress.handle_media_event(room, elsewhere) is TurnDispatchOutcome.DEFERRED
+    await harness.gate.drain_all()
     assert harness.gateway.sent == []
 
 

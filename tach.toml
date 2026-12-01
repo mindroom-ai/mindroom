@@ -10718,6 +10718,11 @@ expose = [
 from = ["mindroom.providers.credentials"]
 
 [[interfaces]]
+expose = ["model_has_auth_header_override"]
+from = ["mindroom.providers.credentials"]
+visibility = ["mindroom.api.provider_setup"]
+
+[[interfaces]]
 expose = [
     "ScheduledWorkflowOutcome",
     "execute_scheduled_workflow",
@@ -11210,6 +11215,11 @@ expose = [
     "worker_progress_pump_scope",
 ]
 from = ["mindroom.tool_system.runtime_context"]
+
+[[interfaces]]
+expose = ["live_config_context"]
+from = ["mindroom.tool_system.runtime_context"]
+visibility = ["mindroom.api.openai_compat"]
 
 [[interfaces]]
 from = ["mindroom.tool_system.runtime_context"]

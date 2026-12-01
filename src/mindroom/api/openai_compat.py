@@ -14,8 +14,10 @@ import asyncio
 import hashlib
 import time
 import weakref
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Annotated, Any, cast
 from uuid import uuid4
 
@@ -96,6 +98,7 @@ from mindroom.tool_system.runtime_context import (
     detached_judgment_observation,
     detached_requester_context,
     detached_tool_scope,
+    live_config_context,
 )
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
@@ -110,7 +113,7 @@ from mindroom.turn_model import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+    from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Sequence
 
     from mindroom.api.openai_request_parsing import ChatCompletionRequest
     from mindroom.api.openai_streaming_protocol import ToolStreamState
@@ -447,6 +450,14 @@ def _parse_chat_request(
     return req, config, prompt, thread_history
 
 
+def _current_config(request: Request, runtime_paths: RuntimePaths) -> Config | None:
+    """Read the live config, not the request's pinned snapshot or a different runtime's config."""
+    api_state = config_lifecycle.require_api_state(request.app)
+    with api_state.config_lock:
+        snapshot = api_state.snapshot
+        return snapshot.runtime_config if snapshot.runtime_paths == runtime_paths else None
+
+
 def _requester_authority(
     request: Request,
     requester_id: str | None,
@@ -460,19 +471,13 @@ def _requester_authority(
     if not is_human_requester_id(requester_id, config, runtime_paths):
         return error_response(403, "API requester must be a human identity", code="permission_denied")
 
-    def current_config() -> Config | None:
-        api_state = config_lifecycle.require_api_state(request.app)
-        with api_state.config_lock:
-            snapshot = api_state.snapshot
-            return snapshot.runtime_config if snapshot.runtime_paths == runtime_paths else None
-
     runtime = config_lifecycle.app_state(request.app).runtime
     return DetachedRequesterContext(
         requester_id=requester_id,
         config=config,
         runtime_paths=runtime_paths,
         agent_reply_memberships=runtime.agent_reply_memberships,
-        config_provider=current_config,
+        config_provider=partial(_current_config, request, runtime_paths),
         budget_monitor=runtime.budget_monitor,
     )
 
@@ -626,7 +631,14 @@ async def chat_completions(
     authority = _requester_authority(request, caller.requester_id, config, runtime_paths)
     if isinstance(authority, JSONResponse):
         return authority
-    with detached_requester_context(authority):
+    config_provider = partial(_current_config, request, runtime_paths) if authority is None else None
+
+    @contextmanager
+    def request_context() -> Iterator[None]:
+        with detached_requester_context(authority), live_config_context(config_provider):
+            yield
+
+    with request_context():
         response = await _chat_completions(
             request,
             req,
@@ -641,7 +653,7 @@ async def chat_completions(
     if isinstance(response, StreamingResponse):
         body_iterator = response.body_iterator
         response.body_iterator = context_bound_async_stream(
-            context_factory=lambda: detached_requester_context(authority),
+            context_factory=request_context,
             stream_factory=lambda: aiter(body_iterator),
         )
     return response

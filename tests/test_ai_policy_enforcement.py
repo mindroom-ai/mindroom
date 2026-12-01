@@ -3,39 +3,29 @@
 from __future__ import annotations
 
 import asyncio
-import socket
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Never, cast
+from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, Mock
 
-import httpx
-import httpx2
-import nio
 import pytest
 from structlog.testing import capture_logs
 
 import mindroom.custom_tools.memory as memory_tool_module
-import mindroom.embeddings.signatures as embedder_signatures
 import mindroom.knowledge.rerank as rerank_module
 import mindroom.memory._file_backend as file_memory_module
 import mindroom.memory.config as memory_module
-import mindroom.providers.claude_code.builder as claude_builder
-import mindroom.providers.github_copilot.builder as copilot_builder
 from mindroom.ai import ai_response
 from mindroom.ai_policy import AIPolicyError
 from mindroom.avatar_generation import _generate_missing_avatars
-from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.budgets.monitor import budget_model
 from mindroom.call_transcripts.transcriber import SpeechTranscriber
 from mindroom.cli.doctor import _check_memory_config, _check_providers
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.calls import CascadedCallProfile, LiveCallProfile, RealtimeCallProfile
 from mindroom.config.main import Config
-from mindroom.constants import ATTACHMENT_IDS_KEY, VOICE_RAW_AUDIO_FALLBACK_KEY
 from mindroom.credentials import sync as credential_keys
 from mindroom.custom_tools.memory import MemoryTools
-from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.embeddings.embedder_health import probe_embedder
 from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.embeddings.factory import create_configured_embedder, embedder_client_signature
@@ -47,7 +37,6 @@ from mindroom.judgment.state import JudgmentMessage, JudgmentQuestion, JudgmentR
 from mindroom.knowledge.retrieval import Candidate, Selection, retrieve
 from mindroom.knowledge.utils import configured_reranker
 from mindroom.llm.errors import AuthenticationFailed, ProviderError
-from mindroom.llm.media import Audio
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, TurnCompleted
 from mindroom.matrix_rtc import call_backends
@@ -66,7 +55,7 @@ from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_runner import _participation_for_request
 from mindroom.response_sources import ResponseSources
 from mindroom.token_counting import families
-from mindroom.tool_system import dependencies, metadata, tool_hooks
+from mindroom.tool_system import metadata, tool_hooks
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.invocation import ToolCall, ToolCallContext, execute_tool_call
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -79,14 +68,12 @@ from mindroom.tool_system.runtime_context import (
 from mindroom.tool_system.tool_function import ToolFunction
 from mindroom.voice import handler as voice_handler
 from tests.agent_tool_helpers import call_entrypoint, toolkit_offers
+from tests.ai_policy_helpers import forbid_outbound_network as forbid_outbound_network  # noqa: PLC0414 - pytest fixture
 from tests.authorization_helpers import isolated_membership_index, make_test_tool_runtime_context
-from tests.conftest import bind_runtime_paths, make_turn_context, request_envelope, test_runtime_paths
-from tests.contacts.test_turns import CONTACT_ROOM, DAVE, DAVE_PERSON, _bot, _contact, _record
-from tests.contacts.test_turns import _setup as _setup_contacts
+from tests.conftest import make_turn_context, request_envelope, test_runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
 from tests.providers.bare_adapter import drain
-from tests.test_turns_focused import _build_harness, _entity_user_id, _room_with_members
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -96,37 +83,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.runtime_protocols import OrchestratorRuntime
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
-
-
-@pytest.fixture
-def forbid_outbound_network(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Fail each prohibited call and keep evidence even when a caller catches its error."""
-    calls: list[str] = []
-
-    def tripwire(name: str) -> Never:
-        calls.append(name)
-        raise AssertionError(name)
-
-    for package in (httpx, httpx2):
-        name = package.__name__
-
-        def send(*_args: object, _name: str = name, **_kwargs: object) -> Never:
-            tripwire(f"{_name}.Client.send")
-
-        async def asend(*_args: object, _name: str = name, **_kwargs: object) -> Never:
-            tripwire(f"{_name}.AsyncClient.send")
-
-        monkeypatch.setattr(package.Client, "send", send)
-        monkeypatch.setattr(package.AsyncClient, "send", asend)
-    monkeypatch.setattr(socket, "create_connection", lambda *_a, **_kw: tripwire("socket.create_connection"))
-    for module in (dependencies, memory_module, claude_builder, copilot_builder, embedder_signatures):
-        monkeypatch.setattr(module, "ensure_optional_deps", lambda *_a, **_kw: tripwire("ensure_optional_deps"))
-    monkeypatch.setattr(
-        copilot_builder,
-        "configured_copilot_token",
-        lambda *_a, **_kw: tripwire("Copilot token lookup"),
-    )
-    return calls
 
 
 @pytest.fixture
@@ -502,195 +458,6 @@ async def test_stt_and_call_transcripts_refuse_before_credentials_or_audio(
     assert connection[1] == "test-openai-key"
     assert await voice_handler.transcribe_speech(b"audio", config, runtime_paths) is None
     assert forbid_outbound_network == ["httpx.AsyncClient.send"]
-
-
-@pytest.fixture
-def voice_config(runtime_paths: RuntimePaths) -> Config:
-    """Block speech independently from the permitted chat destination."""
-    return bind_runtime_paths(
-        Config.model_validate(
-            {
-                "agents": {"general": {"display_name": "General"}, "research": {"display_name": "Research"}},
-                "voice": {"enabled": True},
-                "ai_policy": {"default": ["local"], "purposes": {"chat": "any"}},
-            },
-        ),
-        runtime_paths,
-    )
-
-
-def _voice_event(room: nio.MatrixRoom, *, sender: str = "@user:localhost", mention: str) -> nio.RoomMessageAudio:
-    event = nio.Event.parse_event(
-        {
-            "type": "m.room.message",
-            "event_id": "$voice:localhost",
-            "room_id": room.room_id,
-            "sender": sender,
-            "origin_server_ts": 1_000_000,
-            "content": {
-                "msgtype": "m.audio",
-                "body": "note.ogg",
-                "url": "mxc://localhost/audio",
-                "m.mentions": {"user_ids": [mention]},
-            },
-        },
-    )
-    assert isinstance(event, nio.RoomMessageAudio)
-    return event
-
-
-@pytest.mark.asyncio
-async def test_voice_policy_notice_retries_without_preparing_audio(
-    voice_config: Config,
-    tmp_path: Path,
-    forbid_outbound_network: list[str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A blocked event retries two failed notice sends, then settles without a turn or audio fallback."""
-    harness = _build_harness(voice_config, tmp_path)
-    room = _room_with_members(voice_config, "general")
-    bot_id = _entity_user_id(voice_config, "general")
-    event = _voice_event(room, mention=bot_id)
-    send = AsyncMock(side_effect=[None, RuntimeError("Matrix reply lost"), "$notice:localhost"])
-    download = AsyncMock(return_value=None)
-    retry = Mock()
-    settle = AsyncMock()
-    monkeypatch.setattr(harness.gateway, "send_text", send)
-    monkeypatch.setattr(harness.gate, "_on_undelivered_source", retry)
-    monkeypatch.setattr(harness.gate, "_on_intentionally_ignored_sources", settle)
-    harness.runtime.orchestrator.journal_store = harness.journal_store
-    monkeypatch.setattr(voice_handler, "_download_audio", download)
-
-    for attempt in range(3):
-        assert await harness.ingress.handle_media_event(room, event) is TurnDispatchOutcome.DEFERRED
-        await harness.gate.drain_all()
-        assert retry.call_count == min(attempt + 1, 2)
-        assert settle.await_count == (attempt == 2)
-
-    settle.assert_awaited_once_with((event.event_id,))
-    assert await harness.journal_store.room_event_owner(room.room_id, event.event_id, "voice_policy_blocked") == bot_id
-    assert send.await_count == 3
-    first, *repeats = [call.args[0] for call in send.await_args_list]
-    assert first.transaction_id
-    assert all(request.transaction_id == first.transaction_id for request in repeats)
-    assert first.response_text == "Audio wasn't processed because voice.stt is blocked by AI policy (speech)."
-    assert first.extra_content == {"msgtype": "m.notice"}
-    download.assert_not_awaited()
-    assert not harness.gate_batches
-    assert await harness.turn_store.prepared_voice_for_source(event.event_id) is None
-    assert forbid_outbound_network == []
-
-
-@pytest.mark.asyncio
-async def test_voice_disabled_dispatches_real_raw_audio_and_replays_its_checkpoint(
-    voice_config: Config,
-    tmp_path: Path,
-    forbid_outbound_network: list[str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The chat path gets audio with no STT notice when voice transcription is disabled."""
-    voice_config.voice.enabled = False
-    harness = _build_harness(voice_config, tmp_path)
-    harness.runner.answers = False  # Keep the checkpoint until the simulated replay.
-    room = _room_with_members(voice_config, "general")
-    event = _voice_event(room, mention=_entity_user_id(voice_config, "general"))
-    download = AsyncMock(return_value=Audio(content=b"audio", mime_type="audio/ogg"))
-    monkeypatch.setattr(voice_handler, "_download_audio", download)
-
-    await harness.ingress.handle_media_event(room, event)
-    await harness.gate.drain_all()
-
-    [batch] = harness.gate_batches
-    prepared = batch.event
-    assert prepared.source["content"][VOICE_RAW_AUDIO_FALLBACK_KEY] is True
-    [request] = harness.runner.requests
-    assert request.payload_preparation is not None
-    inputs = request.payload_preparation.payload_inputs
-    assert inputs.raw_audio_fallback
-    assert inputs.trusted_attachment_ids == tuple(prepared.source["content"][ATTACHMENT_IDS_KEY])
-    assert harness.gateway.sent == []
-    checkpoint = await harness.turn_store.prepared_voice_for_source(event.event_id)
-    assert checkpoint is not None
-    args = {
-        "room": room,
-        "event": event,
-        "target": MessageTarget.resolve(room.room_id, checkpoint.coalescing_thread_id, event.event_id).with_thread_root(
-            checkpoint.thread_id,
-        ),
-        "coalescing_thread_id": checkpoint.coalescing_thread_id,
-        "dispatch_timing": None,
-    }
-    assert (await harness.voice.deps.readiness.prepare(**args)).source["content"] == prepared.source["content"]
-    voice_config.voice.enabled = True
-    with pytest.raises(AIPolicyError, match=r"voice\.stt"):
-        await harness.voice.deps.readiness.prepare(**args)
-    download.assert_awaited_once()
-    assert forbid_outbound_network == []
-
-
-@pytest.mark.asyncio
-async def test_voice_policy_notice_skips_unaddressed_and_contact_room_ingress(
-    voice_config: Config,
-    tmp_path: Path,
-) -> None:
-    """Neither a different addressee nor an actual contact room may get this bot's refusal."""
-    harness = _build_harness(voice_config, tmp_path / "normal")
-    room = _room_with_members(voice_config, "general", "research")
-    elsewhere = _voice_event(room, mention=_entity_user_id(voice_config, "research"))
-    assert await harness.ingress.handle_media_event(room, elsewhere) is TurnDispatchOutcome.DEFERRED
-    await harness.gate.drain_all()
-    assert harness.gateway.sent == []
-
-    contact_config, paths = _setup_contacts(tmp_path / "contact")
-    contact_config.voice.enabled = True
-    contact_config.ai_policy = AIPolicyConfig(default=["local"])
-    _contact(paths, _record(requester=DAVE_PERSON))
-    bot = _bot(contact_config, paths)
-    assert bot.client is not None
-    bot_id = bot.client.user_id
-    room = nio.MatrixRoom(CONTACT_ROOM, bot_id)
-    room.add_member(DAVE, DAVE, None)
-    room.add_member(bot_id, bot_id, None)
-    addressed = _voice_event(room, sender=DAVE, mention=bot_id)
-    assert await bot._turn_ingress.handle_media_event(room, addressed) is TurnDispatchOutcome.DEFERRED
-    await bot._coalescing_gate.drain_all()
-    bot.client.room_send.assert_not_awaited()
-    journal = bot.orchestrator.event_journal_store()
-    assert await journal.room_event_owner(room.room_id, addressed.event_id, "voice_policy_blocked") is None
-
-
-@pytest.mark.asyncio
-async def test_voice_message_waiting_for_approval_in_contact_room_gets_an_hourglass(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """With policy off, the voice readiness task can still send its fixed waiting reaction to a contact."""
-    config, paths = _setup_contacts(tmp_path)
-    _contact(paths, _record(requester=DAVE_PERSON))
-    bot = _bot(config, paths)
-    assert bot.client is not None
-    bot_id = bot.client.user_id
-    room = nio.MatrixRoom(CONTACT_ROOM, bot_id)
-    room.add_member(DAVE, DAVE, None)
-    room.add_member(bot_id, bot_id, None)
-    event = _voice_event(room, sender=DAVE, mention=bot_id)
-    monkeypatch.setattr(bot._response_runner.lifecycle_coordinator, "approval_holds", lambda *_: True)
-    monkeypatch.setattr(
-        voice_handler,
-        "_download_audio",
-        AsyncMock(return_value=Audio(content=b"audio", mime_type="audio/ogg")),
-    )
-
-    assert await bot._turn_ingress.handle_media_event(room, event) is TurnDispatchOutcome.DEFERRED
-    await bot._coalescing_gate.drain_all()
-    assert await wait_for_background_tasks(10, owner=bot._turn_ingress.deps.runtime)
-
-    [reaction] = [
-        call.kwargs["content"]
-        for call in bot.client.room_send.await_args_list
-        if call.kwargs.get("message_type") == "m.reaction"
-    ]
-    assert reaction["m.relates_to"] == {"rel_type": "m.annotation", "event_id": event.event_id, "key": "⏳"}
 
 
 @pytest.mark.parametrize("blocked", ["realtime", "live", "stt", "tts"])

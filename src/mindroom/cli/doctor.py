@@ -221,15 +221,19 @@ def _check_config_valid(runtime_paths: RuntimePaths) -> tuple[Config | None, int
     return config, 1, 0, 0
 
 
-def _models_reading_shared_key(config: Config, env_key: str, runtime_paths: RuntimePaths) -> dict[str, ModelConfig]:
-    """Find shared-key consumers; if credential lookup fails, assume consumers only when policy is off."""
-    models = {name: model for name, model in config.models.items() if env_key_for_provider(model.provider) == env_key}
+def _models_reading_shared_key(
+    models: Mapping[str, ModelConfig],
+    runtime_paths: RuntimePaths,
+    *,
+    policy_enabled: bool,
+) -> Mapping[str, ModelConfig]:
+    """Find permitted shared-key consumers; if credential lookup fails, assume consumers only when policy is off."""
     try:
         return {
             name: model for name, model in models.items() if not model_uses_own_credential(name, model, runtime_paths)
         }
     except (OSError, ValueError):
-        return models if config.ai_policy is None else {}
+        return {} if policy_enabled else models
 
 
 def _shared_key(
@@ -541,11 +545,9 @@ def _probe_skipped(config: Config, purpose: AIPurpose, destination: str, tags: C
 def _check_providers(config: Config, runtime_paths: RuntimePaths) -> tuple[int, int, int]:
     """Print the providers by route and validate their API keys. Returns (passed, failed, warnings)."""
     routes: dict[str, dict[str, ModelConfig]] = defaultdict(dict)
-    permitted_names: set[str] = set()
     for name, model in config.models.items():
         if not _probe_skipped(config, "chat", f"models.{name}", model.tags):
             routes[provider_route(model.provider)][name] = model
-            permitted_names.add(name)
     if not routes:
         return 0, 0, 0
 
@@ -555,21 +557,17 @@ def _check_providers(config: Config, runtime_paths: RuntimePaths) -> tuple[int, 
     ]
     console.print(f"  Providers: {', '.join(parts)}")
 
-    # Report missing variables only for models doctor is allowed to probe.
+    # Check for missing variables only on models doctor is allowed to probe.
+    permitted = config.model_copy(
+        update={"models": {name: model for route in routes.values() for name, model in route.items()}},
+    )
     passed = failed = warnings = 0
-    for variable in find_missing_env_variables(config, runtime_paths):
-        if names := tuple(name for name in variable.model_names if name in permitted_names):
-            print_literal("[yellow]![/yellow] ", variable._replace(model_names=names).message)
-            warnings += 1
+    for variable in find_missing_env_variables(permitted, runtime_paths):
+        print_literal("[yellow]![/yellow] ", variable.message)
+        warnings += 1
 
     for provider, models in sorted(routes.items()):
-        p, f, w = _check_single_provider(
-            provider,
-            config,
-            runtime_paths,
-            models=models,
-            permitted_names=permitted_names,
-        )
+        p, f, w = _check_single_provider(provider, config, runtime_paths, models=models)
         passed += p
         failed += f
         warnings += w
@@ -601,7 +599,6 @@ def _check_single_provider(
     runtime_paths: RuntimePaths,
     *,
     models: Mapping[str, ModelConfig],
-    permitted_names: Collection[str],
 ) -> tuple[int, int, int]:
     """Validate permitted models on one canonical route. Returns (passed, failed, warnings)."""
     if provider == "vertexai_claude":
@@ -633,7 +630,7 @@ def _check_single_provider(
     if not env_key:
         return 0, 0, 0
 
-    return _check_shared_key(provider, env_key, config, runtime_paths, permitted_names)
+    return _check_shared_key(provider, env_key, config, runtime_paths, models)
 
 
 def _check_claude_code(models: Mapping[str, ModelConfig], runtime_paths: RuntimePaths) -> tuple[int, int, int]:
@@ -725,10 +722,11 @@ def _check_shared_key(
     env_key: str,
     config: Config,
     runtime_paths: RuntimePaths,
-    permitted_names: Collection[str],
+    models: Mapping[str, ModelConfig],
 ) -> tuple[int, int, int]:
     """Check a shared key at the provider's API; opted-in policy requires a permitted, unredirected consumer."""
-    require_binding = config.ai_policy is not None and provider in PROVIDER_KEY_CHECKS
+    policy_enabled = config.ai_policy is not None
+    require_binding = policy_enabled and provider in PROVIDER_KEY_CHECKS
     shared = _shared_key(provider, env_key, runtime_paths, allow_env_fallback=not require_binding)
     if shared is None:
         return _skip_unbound_shared_key(provider)
@@ -741,9 +739,8 @@ def _check_shared_key(
         variables.append("ANTHROPIC_CUSTOM_HEADERS")
     consumer_settings = [
         _endpoint_settings({"host": model.host, "extra_kwargs": model.extra_kwargs}, f"models.{name}")
-        for name, model in _models_reading_shared_key(config, env_key, runtime_paths).items()
-        if name in permitted_names
-        and not (
+        for name, model in _models_reading_shared_key(models, runtime_paths, policy_enabled=policy_enabled).items()
+        if not (
             require_binding
             and provider == "anthropic"
             and not model_uses_probe_endpoint(model, ANTHROPIC_BASE_URL_DEFAULT)

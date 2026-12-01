@@ -601,6 +601,22 @@ class CallOutputStream:
 _CALL_OUTPUT_STREAM: ContextVar[CallOutputStream | None] = ContextVar("call_output_stream", default=None)
 
 
+_LIVE_CONFIG_PROVIDER: ContextVar[Callable[[], Config | None] | None] = ContextVar(
+    "live_config_provider",
+    default=None,
+)
+
+
+@contextmanager
+def live_config_context(provider: Callable[[], Config | None] | None) -> Iterator[None]:
+    """Bind live config for a request without establishing requester authority."""
+    token = _LIVE_CONFIG_PROVIDER.set(provider)
+    try:
+        yield
+    finally:
+        _LIVE_CONFIG_PROVIDER.reset(token)
+
+
 def live_runtime_config() -> Config | None:
     """Return this conversation or detached request's current runtime config, if available."""
     if (context := get_tool_runtime_context()) is not None:
@@ -610,8 +626,10 @@ def live_runtime_config() -> Config | None:
             if isinstance(live := getattr(context.orchestrator, "config", None), Config):
                 return live
         return context.current_config
-    detached = get_detached_requester_context()
-    return detached.config_provider() if detached is not None else None
+    if (detached := get_detached_requester_context()) is not None:
+        return detached.config_provider()
+    provider = _LIVE_CONFIG_PROVIDER.get()
+    return provider() if provider is not None else None
 
 
 def require_tool_runtime_context() -> ToolRuntimeContext:
