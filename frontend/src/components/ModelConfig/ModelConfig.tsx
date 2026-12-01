@@ -180,7 +180,7 @@ function keySourceLabel(key: KeyStatus | null): string {
     : label;
 }
 
-function getOpenAIBaseUrl(modelConfig: {
+function getModelBaseUrl(modelConfig: {
   extra_kwargs?: Record<string, unknown>;
 }): string | null {
   const extraKwargs = modelConfig.extra_kwargs;
@@ -991,6 +991,11 @@ export function ModelConfig() {
     } else {
       delete nextModelConfig.extra_kwargs;
     }
+    if (
+      getModelBaseUrl(nextModelConfig) !== getModelBaseUrl(originalModelConfig)
+    ) {
+      delete nextModelConfig.tags;
+    }
     if (normalizedContextWindow != null) {
       nextModelConfig.context_window = normalizedContextWindow;
     } else {
@@ -1152,9 +1157,7 @@ export function ModelConfig() {
         providerKeys,
       );
       const openAIBaseUrl =
-        modelConfig.provider === "openai"
-          ? getOpenAIBaseUrl(modelConfig)
-          : null;
+        modelConfig.provider === "openai" ? getModelBaseUrl(modelConfig) : null;
 
       return {
         modelName,
@@ -1976,11 +1979,22 @@ export function ModelConfig() {
               exclude={modelEditorFields(rowDraft.provider)}
               onFieldChange={(key, next) => {
                 if (key === "extra_kwargs") {
+                  const model = models[editingRowId];
                   const changed = changedPaths(
-                    models[editingRowId].extra_kwargs ?? {},
+                    model.extra_kwargs ?? {},
                     isPlainObject(next) ? next : {},
                   );
                   setPathsSetInEdit((current) => [...current, ...changed]);
+                  // Save All Changes can commit More settings without saving the row first.
+                  const updated = setPathValue(model, [key], next);
+                  if (
+                    model.tags &&
+                    getModelBaseUrl(updated) !== getModelBaseUrl(model)
+                  ) {
+                    delete updated.tags;
+                    updateConfigValue(["models", editingRowId], updated);
+                    return;
+                  }
                 }
                 updateConfigValue(["models", editingRowId, key], next);
               }}

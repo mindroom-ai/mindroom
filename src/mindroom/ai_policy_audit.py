@@ -319,8 +319,7 @@ def _memory_sites(config: Config) -> Iterator[_Site]:
     backends.update(team_memory_backend(config, team.agents) for team in config.teams.values())
     uses_mem0 = "mem0" in (backends or {memory.backend})
     graph = bool(config.knowledge_graph_agents())
-    semantic = semantic_embedder_configured(config)
-    if graph or semantic:
+    if semantic_embedder_configured(config):
         embed = memory.embedder
         yield _Site(
             "memory.embedder",

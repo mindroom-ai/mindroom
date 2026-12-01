@@ -234,6 +234,29 @@ def test_file_backend_semantic_mode_uses_embedder() -> None:
     assert embedder_in_use(_config(memory={"backend": "file", "search": {"mode": "semantic"}}))
 
 
+def test_knowledge_graph_uses_embedder_with_keyword_file_memory() -> None:
+    """A graph-only deployment needs the embedder probe even without semantic search or knowledge bases."""
+    config = Config.model_validate(
+        {
+            "models": {"default": {"provider": "openai", "id": "test"}},
+            "memory": {"embedder": {"provider": "openai"}},
+            "agents": {
+                "helper": {
+                    "display_name": "Helper",
+                    "memory_backend": "file",
+                    "memory_search": {"mode": "keyword"},
+                    "knowledge_graph": True,
+                },
+            },
+            "knowledge_graph": {"model": "default"},
+        },
+    )
+
+    assert embedder_in_use(config)
+    config.agents["helper"].knowledge_graph = False
+    assert not embedder_in_use(config)
+
+
 def test_semantic_knowledge_base_uses_embedder(tmp_path: Path) -> None:
     """Any semantic knowledge base embeds."""
     config = _config(

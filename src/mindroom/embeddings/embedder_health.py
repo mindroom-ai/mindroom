@@ -47,8 +47,8 @@ def embedder_in_use(config: Config) -> bool:
 
 
 def semantic_embedder_configured(config: Config) -> bool:
-    """Return whether any memory backend or knowledge base needs the shared embedder."""
-    if any(base.mode == "semantic" for base in config.knowledge_bases.values()):
+    """Return whether memory, a knowledge base, or a knowledge graph uses the shared embedder."""
+    if config.knowledge_graph_agents() or any(base.mode == "semantic" for base in config.knowledge_bases.values()):
         return True
     for name in config.agents or (None,):
         backend = memory_backend(config, name)

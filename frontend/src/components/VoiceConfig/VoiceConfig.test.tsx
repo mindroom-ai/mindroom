@@ -121,38 +121,43 @@ describe("VoiceConfig", () => {
     expect(hostInput).toHaveValue("http://localhost:8080");
   });
 
-  it("uses default openai endpoint when base url is cleared", async () => {
-    const config = createConfig();
-    if (!config.voice) throw new Error("Expected voice config");
-    config.voice.stt.provider = "openai";
-    setMockStore(config);
+  it.each([
+    ["http://localhost:9292", "http://localhost:9292/v1/audio/transcriptions"],
+    ["", "https://api.openai.com/v1/audio/transcriptions"],
+  ])(
+    "updates the Base URL to %j and clears the previous endpoint's tags",
+    async (host, endpoint) => {
+      const config = createConfig();
+      if (!config.voice) throw new Error("Expected voice config");
+      config.voice.stt.provider = "openai";
+      config.voice.stt.tags = ["local"];
+      setMockStore(config);
 
-    render(<VoiceConfig />);
+      render(<VoiceConfig />);
 
-    const hostInput = document.getElementById(
-      "stt-base-url",
-    ) as HTMLInputElement;
-    fireEvent.change(hostInput, { target: { value: "" } });
+      const hostInput = document.getElementById(
+        "stt-base-url",
+      ) as HTMLInputElement;
+      fireEvent.change(hostInput, { target: { value: host } });
 
-    await waitFor(() => {
-      expect(mockUpdateConfigValue).toHaveBeenCalledWith(["voice"], {
-        enabled: true,
-        visible_router_echo: true,
-        stt: {
-          provider: "openai",
-          model: "whisper-1",
-          host: "",
-          api_key: "",
-        },
-        intelligence: {
-          model: "default",
-        },
+      await waitFor(() => {
+        expect(mockUpdateConfigValue).toHaveBeenCalledWith(["voice"], {
+          enabled: true,
+          visible_router_echo: true,
+          stt: {
+            provider: "openai",
+            model: "whisper-1",
+            host,
+            api_key: "",
+          },
+          intelligence: {
+            model: "default",
+          },
+        });
+        expect(screen.getByText(endpoint)).toBeInTheDocument();
       });
-      expect(
-        screen.getByText("https://api.openai.com/v1/audio/transcriptions"),
-      ).toBeInTheDocument();
-    });
-  });
+    },
+  );
 
   it("clears the old speech-to-text provider's trust tags on switch", async () => {
     const config = createConfig();
@@ -184,6 +189,9 @@ describe("VoiceConfig", () => {
 
     render(<VoiceConfig />);
 
+    fireEvent.change(document.getElementById("stt-model")!, {
+      target: { value: "local-whisper" },
+    });
     const saveButton = screen.getByRole("button", {
       name: "Save Voice Configuration",
     });
@@ -196,7 +204,7 @@ describe("VoiceConfig", () => {
         visible_router_echo: true,
         stt: {
           provider: "openai_compatible",
-          model: "whisper-1",
+          model: "local-whisper",
           host: "http://localhost:8080",
           tags: ["local"],
         },
