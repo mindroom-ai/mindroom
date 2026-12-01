@@ -21,7 +21,6 @@ import warnings
 import zlib
 from collections.abc import (
     AsyncGenerator,
-    AsyncIterator,
     Awaitable,
     Callable,
     Collection,
@@ -34,14 +33,14 @@ from collections.abc import (
 )
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, replace
 from functools import partial
 from itertools import count
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, NoReturn, cast
-from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
-from urllib.parse import unquote, urlsplit
+from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import urlsplit
 
 import aiohttp
 import aioresponses.core as aioresponses_core
@@ -104,7 +103,7 @@ from mindroom.config.load_attempt import ConfigLoad
 from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.config.resolution import entity_model_name
-from mindroom.config.runtime import load_config, validate_config_with_runtime
+from mindroom.config.runtime import load_config
 from mindroom.constants import ROUTE_EVENT_TYPE, ROUTER_AGENT_NAME, RuntimePaths, resolve_runtime_paths, safe_replace
 from mindroom.delivery_gateway import DeliveryGateway, EditTextRequest, FinalDeliveryRequest, SendTextRequest
 from mindroom.dispatch_handoff import (
@@ -232,6 +231,21 @@ from mindroom.workers.backends import static_runner as static_runner_module
 from mindroom.workers.compatibility import worker_health_payload
 from tests.fakes.scripted_model import estimate_only_model
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import (
+    _TEST_RUNTIME_PATHS_BY_CONFIG_ID,
+    TEST_ACCESS_TOKEN,
+    FakeMediaResponse,
+    FakeRelationStore,
+    _make_room_get_event_response,
+    bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_matrix_client_mock,
+    make_relation_lookup,
+    runtime_paths_for,
+    serve_media_download,
+    serve_media_from_download,
+    test_runtime_paths,
+)
 from tests.test_helpers import make_test_ca_pem
 
 if TYPE_CHECKING:
@@ -537,6 +551,7 @@ __all__ = [
     "FakeApprovalTransport",
     "FakeCredentialsManager",
     "FakeMediaResponse",
+    "_make_room_get_event_response",
     "activate_interactive_prompt",
     "agent_response_should_respond",
     "aioresponse",
@@ -560,6 +575,7 @@ __all__ = [
     "install_send_response_mock",
     "install_shutdown_drain_mocks",
     "load_config_yaml",
+    "make_conversation_reader_mock",
     "make_matrix_client_mock",
     "make_visible_message",
     "membership_epoch_is_active",
@@ -567,6 +583,7 @@ __all__ = [
     "normalize_console_output",
     "orchestrator_runtime_paths",
     "patch_response_runner_module",
+    "persist_entity_accounts",
     "prepare_history_for_run_for_test",
     "prepare_payload_via_seam",
     "replace_delivery_gateway_deps",
@@ -588,7 +605,6 @@ __all__ = [
     "write_config_yaml",
 ]
 
-_TEST_RUNTIME_PATHS_BY_CONFIG_ID: dict[int, RuntimePaths] = {}
 _VISIBLE_MESSAGE_IDS = count(1)
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _SOFT_WRAP_RE = re.compile(r"(?<=\S)\n(?=\S)")
@@ -1503,36 +1519,6 @@ def journal_store(journal_database: Callable[[], "EventJournalStore"]) -> "Event
     return journal_database()
 
 
-async def _empty_async_iterator() -> AsyncGenerator[object]:
-    """Yield nothing while preserving async-iterator semantics for nio relations APIs."""
-    if False:
-        yield None
-
-
-def _make_room_get_event_response(
-    event_id: str,
-    *,
-    sender: str = "@user:localhost",
-) -> nio.RoomGetEventResponse:
-    """Return a minimal RoomGetEventResponse containing one visible text event."""
-    event = MagicMock(spec=nio.RoomMessageText)
-    event.event_id = event_id
-    event.sender = sender
-    event.body = event_id
-    event.server_timestamp = 0
-    event.transaction_id = None
-    event.source = {
-        "type": "m.room.message",
-        "content": {
-            "msgtype": "m.text",
-            "body": event_id,
-        },
-    }
-    response = nio.RoomGetEventResponse()
-    response.event = event
-    return response
-
-
 def _outcome(
     ending: TurnEnding,
     event_id: str | None = None,
@@ -1555,84 +1541,6 @@ def _outcome(
         extra_content=dict(extra_content or {}),
         interactive_metadata=InteractiveMetadata._from_parts(option_map, options_list),
     )
-
-
-class _AutoRoomCache(MutableMapping[str, nio.MatrixRoom]):
-    """Mutable test room cache that lazily vends joined unencrypted rooms."""
-
-    def __init__(self, own_user_id: str) -> None:
-        self._own_user_id = own_user_id
-        self._rooms: dict[str, nio.MatrixRoom] = {}
-
-    def __getitem__(self, room_id: str) -> nio.MatrixRoom:
-        room = self._rooms.get(room_id)
-        if room is not None:
-            return room
-        if not room_id.startswith("!"):
-            raise KeyError(room_id)
-        room = nio.MatrixRoom(room_id, self._own_user_id)
-        self._rooms[room_id] = room
-        return room
-
-    def __setitem__(self, room_id: str, room: nio.MatrixRoom) -> None:
-        self._rooms[room_id] = room
-
-    def __delitem__(self, room_id: str) -> None:
-        del self._rooms[room_id]
-
-    def __iter__(self) -> Iterator[str]:
-        yield from self._rooms
-
-    def __len__(self) -> int:
-        return len(self._rooms)
-
-
-@dataclass
-class FakeMediaResponse:
-    """The part of an aiohttp response that a streamed Matrix media download reads."""
-
-    body: bytes
-    status: int = 200
-    headers: dict[str, str] = field(default_factory=dict)
-    streamed_bytes: int = 0
-    released: bool = False
-
-    @property
-    def content(self) -> "FakeMediaResponse":
-        """Stand in for the response's payload stream."""
-        return self
-
-    async def iter_chunked(self, size: int) -> AsyncIterator[bytes]:
-        """Yield the body in chunks, counting what the reader actually took."""
-        for start in range(0, len(self.body), size):
-            chunk = self.body[start : start + size]
-            self.streamed_bytes += len(chunk)
-            yield chunk
-
-    def release(self) -> None:
-        """Record that the reader gave the connection back."""
-        self.released = True
-
-
-async def serve_media_download(download: Callable[..., Awaitable[object]], path: str) -> FakeMediaResponse:
-    """Answer one streamed media download request from a test's ``download(mxc=...)`` fake."""
-    server_name, media_id = urlsplit(path).path.split("/")[-2:]
-    response = await download(mxc=f"mxc://{unquote(server_name)}/{unquote(media_id)}")
-    if isinstance(response, nio.DownloadResponse):
-        return FakeMediaResponse(response.body)
-    return FakeMediaResponse(b'{"errcode": "M_NOT_FOUND"}', status=404)
-
-
-def serve_media_from_download(client: AsyncMock) -> None:
-    """Answer streamed media requests on ``client.send`` from ``client.download`` as it is when each is sent."""
-
-    async def send(_method: str, path: str, *_args: object, **_kwargs: object) -> object:
-        if "/media/download/" not in path:
-            return DEFAULT
-        return await serve_media_download(client.download, path)
-
-    client.access_token = TEST_ACCESS_TOKEN
-    client.send = AsyncMock(side_effect=send)
 
 
 async def push_stream_chunk(streaming: "StreamingResponse", chunk: str, client: object) -> None:
@@ -1678,38 +1586,6 @@ def parsed_route(
     )
     assert isinstance(event, nio.UnknownEvent)
     return event
-
-
-def make_matrix_client_mock(*, user_id: str = "@mindroom_test:example.com") -> AsyncMock:
-    """Return an AsyncClient-shaped mock with safe defaults for sync nio APIs."""
-    client = AsyncMock(spec=nio.AsyncClient)
-    client.user_id = user_id
-    client.homeserver = "https://localhost"
-    # A logged-in client always has one, and delivery records it on every claim
-    # so a resend can tell whether its frozen transaction ID still deduplicates.
-    client.device_id = "TESTDEVICE"
-    client.olm = None
-    client.rooms = _AutoRoomCache(user_id)
-    client.invited_rooms = {}
-    client.next_batch = "s_test_token"
-    client.loaded_sync_token = ""
-    presence_response = MagicMock()
-    presence_response.presence = "offline"
-    presence_response.last_active_ago = 3_600_000
-    room_messages_response = nio.RoomMessagesResponse(room_id="!test:localhost", chunk=[], start="", end=None)
-    client.add_event_callback = MagicMock()
-    client.add_response_callback = MagicMock()
-    client.get_presence = AsyncMock(return_value=presence_response)
-    client.room_get_event = AsyncMock(
-        side_effect=lambda _room_id, event_id: _make_room_get_event_response(event_id, sender=user_id),
-    )
-    client.room_get_event_relations = MagicMock(return_value=_empty_async_iterator())
-    client.room_messages = AsyncMock(return_value=room_messages_response)
-    client.joined_rooms = AsyncMock(return_value=nio.JoinedRoomsResponse(rooms=[]))
-    client.list_direct_rooms = AsyncMock(return_value=nio.DirectRoomsErrorResponse("No direct rooms", "M_NOT_FOUND"))
-    serve_media_from_download(client)
-
-    return client
 
 
 def delivered_matrix_event(
@@ -2448,24 +2324,6 @@ async def ignore_delivered_projection(
     return ()
 
 
-@dataclass
-class FakeRelationStore:
-    """The journal's answer about which events it admitted, and their threads."""
-
-    threads: dict[str, str | None] = field(default_factory=dict)
-    asked: list[tuple[str, str]] = field(default_factory=list)
-    failure: Exception | None = None
-
-    async def admitted_thread_id(self, *, room_id: str, event_id: str) -> tuple[bool, str | None]:
-        """Return whether one event was admitted, and the thread it belongs to."""
-        self.asked.append((room_id, event_id))
-        if self.failure is not None:
-            raise self.failure
-        if event_id not in self.threads:
-            return False, None
-        return True, self.threads[event_id]
-
-
 def install_relation_lookup(
     bot: object,
     *,
@@ -2493,27 +2351,6 @@ def install_relation_lookup(
     resolver = unwrap_extracted_collaborator(bot._conversation_resolver)  # type: ignore[attr-defined]
     resolver.deps = replace(resolver.deps, relations=lookup)
     return store
-
-
-def make_relation_lookup(
-    *,
-    threads: dict[str, str | None] | None = None,
-    client: object | None = None,
-    failure: Exception | None = None,
-) -> RelationLookup:
-    """Return a real relation lookup over an in-memory set of admitted events.
-
-    The real object rather than a mock, so a caller that starts relying on the
-    journal-before-homeserver order, or on the per-turn memo, is tested against
-    the behaviour it will actually get. Without an explicit ``client`` the
-    homeserver serves a plain text event for any ID, which is what the old
-    cache double did.
-    """
-    resolved_client = SimpleNamespace(client=client) if client is not None else _serving_client()
-    return RelationLookup(
-        store=cast("RelationView", FakeRelationStore(threads=dict(threads or {}), failure=failure)),
-        runtime=resolved_client,  # type: ignore[arg-type]
-    )
 
 
 def event_serving_client(
@@ -2554,13 +2391,6 @@ def make_thread_reply_lookup(reply_event_id: str, thread_root_id: str) -> Relati
     return make_relation_lookup(client=thread_reply_client(reply_event_id, thread_root_id))
 
 
-def _serving_client() -> SimpleNamespace:
-    """Return a runtime whose homeserver answers any point lookup."""
-    client = MagicMock()
-    client.room_get_event = AsyncMock(side_effect=lambda _room_id, event_id: _make_room_get_event_response(event_id))
-    return SimpleNamespace(client=client)
-
-
 def make_latest_thread_event_id_mock(projected: str | None = None) -> AsyncMock:
     """Return a reply-fallback stand-in that follows the real precedence.
 
@@ -2584,23 +2414,6 @@ def make_latest_thread_event_id_mock(projected: str | None = None) -> AsyncMock:
         return known_latest_thread_event_id or projected or thread_id
 
     return AsyncMock(side_effect=_answer)
-
-
-def make_conversation_reader_mock() -> ConversationReader:
-    """Return a reader shaped like the projection one, serving an empty conversation."""
-    page = ConversationPage(messages=(), refresh_pending=(), next_cursor=None)
-    return cast(
-        "ConversationReader",
-        SimpleNamespace(
-            may_have_unread_history=AsyncMock(return_value=False),
-            hydration_was_truncated=AsyncMock(return_value=False),
-            read=AsyncMock(return_value=page),
-            read_strict=AsyncMock(return_value=page),
-            latest_thread_event_id=AsyncMock(return_value=None),
-            # A walk on the server again that read the whole conversation.
-            hydrator=SimpleNamespace(rewalk=AsyncMock(return_value=True)),
-        ),
-    )
 
 
 def make_membership_stub() -> PrincipalStore:
@@ -2806,25 +2619,6 @@ class FakeCredentialsManager:
 
 # Test credentials constants - not real credentials, safe for testing
 TEST_PASSWORD = "mock_test_password"  # noqa: S105
-TEST_ACCESS_TOKEN = "mock_test_token"  # noqa: S105
-
-
-def test_runtime_paths(tmp_root: Path) -> RuntimePaths:
-    """Create an isolated runtime context for one test config."""
-    tmp_root.mkdir(parents=True, exist_ok=True)
-    config_path = tmp_root / "config.yaml"
-    config_path.write_text("router:\n  model: default\n", encoding="utf-8")
-    return resolve_runtime_paths(
-        config_path=config_path,
-        storage_path=tmp_root / "mindroom_data",
-        process_env={
-            "MATRIX_HOMESERVER": "http://localhost:8008",
-            "MINDROOM_NAMESPACE": "",
-        },
-    )
-
-
-test_runtime_paths.__test__ = False
 
 
 def install_bots(orchestrator: "_MultiAgentOrchestrator", bots: Mapping[str, object]) -> None:
@@ -2998,40 +2792,6 @@ def plant_workspace_entry(path: Path, kind: str, victim: Path | None = None) -> 
     else:
         assert victim is not None
         path.symlink_to(victim, target_is_directory=victim.is_dir())
-
-
-def bind_runtime_paths(
-    config: Config,
-    runtime_paths: RuntimePaths,
-) -> Config:
-    """Return a runtime-bound copy of a test config.
-
-    Unless the test config authors them, a reply waits no coalescing debounce and starts no automatic thread summary.
-    A summary builds a model by name in the background, usually the reply's own ``default``, so it would take a turn
-    that the test scripted for the reply. A config that authors no models gets the ``default`` model its entities name.
-    """
-    data = config.authored_model_dump()
-    if not data.get("models"):
-        data["models"] = {"default": {"provider": "openai", "id": "test-model"}}
-    bound = validate_config_with_runtime(data, runtime_paths)
-    persist_entity_accounts(bound, runtime_paths)
-    authored_coalescing = config.defaults.coalescing
-    if "debounce_ms" not in authored_coalescing.model_fields_set:
-        bound.defaults.coalescing.debounce_ms = 0
-    if "thread_summary_first_threshold" not in config.defaults.model_fields_set:
-        # No test thread reaches this many messages.
-        bound.defaults.thread_summary_first_threshold = sys.maxsize
-    _TEST_RUNTIME_PATHS_BY_CONFIG_ID[id(bound)] = runtime_paths
-    return bound
-
-
-def runtime_paths_for(config: Config) -> RuntimePaths:
-    """Return the explicit runtime context previously bound to a test config."""
-    runtime_paths = _TEST_RUNTIME_PATHS_BY_CONFIG_ID.get(id(config))
-    if runtime_paths is None:
-        msg = "Test config is missing bound RuntimePaths"
-        raise KeyError(msg)
-    return runtime_paths
 
 
 def cached_plugin_entry(module_path: Path) -> plugin_imports._ModuleCacheEntry:
