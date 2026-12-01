@@ -431,7 +431,9 @@ class TurnIngress:
             event_source=event.source,
         )
         envelope = self.deps.resolver.build_envelope(event=event, facts=pending_event.facts, target=target)
-        if self.deps.turn_policy.not_for_this_agent(room, event.source, target, envelope):
+        for_this_agent = not self.deps.turn_policy.not_for_this_agent(room, event.source, target, envelope)
+        pending_event.for_this_agent = for_this_agent
+        if not for_this_agent:
             # A notice a split-off turn already released stays, so no later edit asks the next requester's turn to wrap up.
             if pending_event.notice is not None and pending_event.notice.active:
                 pending_event.notice.release()

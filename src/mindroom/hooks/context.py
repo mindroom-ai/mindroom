@@ -334,6 +334,8 @@ class MessageEnvelope:
     hook_source: str | None = None
     message_received_depth: int = 0
     dispatch_policy_source_kind: str | None = None
+    # The visible source events a steward's hidden route names; source_event_id still identifies the route.
+    routed_event_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         """Validate runtime invariants not enforced by dataclass typing."""

@@ -61,6 +61,22 @@ class MidTurnMode(StrEnum):
     AUTO = "auto"
 
 
+def is_ambient_auto_message(
+    active_requester_id: str | None,
+    requester_id: str | None,
+    *,
+    mentions_nobody: bool,
+    mode: MidTurnMode,
+) -> bool:
+    """Return whether an unmentioned Auto message is from someone other than the active requester."""
+    return (
+        mode is MidTurnMode.AUTO
+        and active_requester_id is not None
+        and requester_id != active_requester_id
+        and mentions_nobody
+    )
+
+
 class MidTurnOutcome(StrEnum):
     """What the gate decided for a queue: it can wait, the judge said it cannot, or the reply pauses without a verdict."""
 
@@ -129,6 +145,12 @@ class QueuedMessage:
     mentions_nobody: bool = False
     # The mode it was admitted with; an edit keeps it.
     mode: MidTurnMode = MidTurnMode.AUTO
+    routed_event_ids: tuple[str, ...] = ()
+
+    @property
+    def display_event_ids(self) -> tuple[str, ...]:
+        """Return the visible messages the queue indicator belongs to, not their hidden route."""
+        return self.routed_event_ids or (self.event_id,)
 
 
 @dataclass

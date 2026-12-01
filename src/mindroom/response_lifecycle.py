@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import Context, ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from mindroom import constants
@@ -52,7 +53,13 @@ from mindroom.hooks import (
 )
 from mindroom.logging_config import get_logger
 from mindroom.message_target import ResponseLifecycleKey
-from mindroom.mid_turn import MidTurnMode, MidTurnOutcome, QueuedMessage, message_text_for_judgment
+from mindroom.mid_turn import (
+    MidTurnMode,
+    MidTurnOutcome,
+    QueuedMessage,
+    is_ambient_auto_message,
+    message_text_for_judgment,
+)
 from mindroom.post_response_effects import apply_post_response_effects
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.scheduling.scheduled_run_records import record_silent_schedule_result_if_needed
@@ -247,26 +254,35 @@ class _Conversation:
         """Snapshot queued text in admission order without consuming any event."""
         return tuple(self._pending_messages.values())
 
-    def pending_mid_turn_snapshot(self) -> tuple[dict[str, str], ...]:
+    def pending_mid_turn_snapshot(
+        self,
+        queued_follow_ups: Callable[[str | None, Collection[str]], tuple[str, ...]] | None = None,
+    ) -> tuple[dict[str, str], ...]:
         """Return pending indicators in admission order, excluding ordinary Auto remarks between people."""
         gate = self.mid_turn_gate
-        entries: list[dict[str, str]] = []
+        entries: dict[str, str] = {}
         for message in self._pending_messages.values():
             steering = (
                 self._steers_directly(message)
                 or message.event_id in self.stopped_reply_event_ids
                 or (gate is not None and gate.is_stopping_message(message))
             )
-            if (
-                not steering
-                and message.mode is MidTurnMode.AUTO
-                and self.active_requester_id is not None
-                and message.mentions_nobody
-                and message.requester_id != self.active_requester_id
+            if not steering and is_ambient_auto_message(
+                self.active_requester_id,
+                message.requester_id,
+                mentions_nobody=message.mentions_nobody,
+                mode=message.mode,
             ):
                 continue
-            entries.append({"event_id": message.event_id, "state": "steering" if steering else "queued"})
-        return tuple(entries)
+            for event_id in message.display_event_ids:
+                if steering:
+                    entries[event_id] = "steering"
+                else:
+                    entries.setdefault(event_id, "queued")
+        if queued_follow_ups is not None:
+            # Start in the coalescer's FIFO order, then keep the stronger status of any active notice.
+            entries = dict.fromkeys(queued_follow_ups(self.active_requester_id, entries.keys()), "queued") | entries
+        return tuple({"event_id": event_id, "state": state} for event_id, state in entries.items())
 
     def interrupting_snapshot(self) -> tuple[QueuedMessage, ...]:
         """Snapshot the waiting messages that may interrupt the running reply: all but Queue ones."""
@@ -322,11 +338,12 @@ class _Conversation:
         requester_id: str | None = None,
         mentions_nobody: bool = False,
         mode: MidTurnMode = MidTurnMode.AUTO,
+        routed_event_ids: tuple[str, ...] = (),
     ) -> bool:
         if source_event_id in self._pending_messages:
             return False
         progress = self.mid_turn_gate.visible_response_text if self.mid_turn_gate is not None else ""
-        message = QueuedMessage(source_event_id, text, progress, requester_id, mentions_nobody, mode)
+        message = QueuedMessage(source_event_id, text, progress, requester_id, mentions_nobody, mode, routed_event_ids)
         self._pending_messages[source_event_id] = message
         if self._steers_directly(message):
             self.requester_steer_event_ids.add(source_event_id)
@@ -700,14 +717,7 @@ class ResponseLifecycleCoordinator:
         if queued_follow_ups is None:
             return conversation.pending_mid_turn_snapshot
 
-        def snapshot() -> tuple[dict[str, str], ...]:
-            pending = {entry["event_id"]: entry for entry in conversation.pending_mid_turn_snapshot()}
-            # Keep the coalescer's admission order and the statuses of any matching lifecycle notices.
-            event_ids = queued_follow_ups(key.room_id, key.thread_id, conversation.active_requester_id, pending.keys())
-            queued = [pending.pop(event_id, {"event_id": event_id, "state": "queued"}) for event_id in event_ids]
-            return (*queued, *pending.values())
-
-        return snapshot
+        return partial(conversation.pending_mid_turn_snapshot, partial(queued_follow_ups, key.room_id, key.thread_id))
 
     @staticmethod
     def _should_signal_queued_message(
@@ -752,6 +762,7 @@ class ResponseLifecycleCoordinator:
             requester_id=response_envelope.requester_id,
             mentions_nobody=mentions_nobody,
             mode=mode,
+            routed_event_ids=response_envelope.routed_event_ids,
         ):
             return None
         return QueuedHumanNoticeReservation(conversation, response_envelope.source_event_id)
@@ -774,6 +785,7 @@ class ResponseLifecycleCoordinator:
             text=message_text_for_judgment(response_envelope),
             requester_id=response_envelope.requester_id,
             mode=mid_turn_mode,
+            routed_event_ids=response_envelope.routed_event_ids,
         ):
             return None
         return response_envelope.source_event_id

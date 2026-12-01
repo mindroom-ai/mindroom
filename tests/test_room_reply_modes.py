@@ -26,7 +26,7 @@ from mindroom.commands.handler import CommandHandlerContext, handle_command
 from mindroom.commands.parsing import Command, CommandType, command_parser, get_command_help
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, RoomConfig, TeamConfig
 from mindroom.config.main import Config
-from mindroom.constants import ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY, tracking_dir
+from mindroom.constants import ORIGINAL_SENDER_KEY, ROUTE_EVENT_TYPE, ROUTER_AGENT_NAME, SOURCE_KIND_KEY, tracking_dir
 from mindroom.conversation_resolver import ConversationResolver
 from mindroom.dispatch_source import (
     EXTERNAL_TRIGGER_SOURCE_KIND,
@@ -37,6 +37,7 @@ from mindroom.dispatch_source import (
 )
 from mindroom.entity_resolution import current_entity_id
 from mindroom.event_journal import EventClass, EventKind, RoomMembershipPosition
+from mindroom.journal_dispatch import _route_as_message
 from mindroom.llm.media import Audio
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.matrix.state import MatrixState
@@ -68,6 +69,7 @@ from tests.conftest import (
     make_matrix_client_mock,
     make_visible_message,
     message_origin,
+    parsed_route,
     runtime_paths_for,
     test_runtime_paths,
 )
@@ -1823,6 +1825,49 @@ async def test_editing_a_waiting_message_handed_to_a_later_turn_asks_the_running
 
 
 @pytest.mark.asyncio
+async def test_a_routed_waiting_message_shows_live_under_its_visible_sources(tmp_path: Path) -> None:
+    """A steward's hidden route never becomes a badge target, even after its notice is released."""
+    research = AgentConfig(display_name="Research", rooms=[ROOM_ID])
+    async with _general_answering_in_its_thread(tmp_path, research=research) as (bot, room, paths, running):
+        room.add_member(OTHER_HUMAN, "Bob", None)
+        running.bind_active_requester(SENDER)
+        route = parsed_route(
+            {
+                "body": "Can you check this?",
+                ROUTE_EVENT_TYPE: {
+                    "entity": _mention_id(paths, "general"),
+                    "event_ids": ["$human", "$caption"],
+                    "thread_id": THREAD_ID,
+                },
+                SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+                ORIGINAL_SENDER_KEY: OTHER_HUMAN,
+            },
+            sender=_mention_id(paths, "research"),
+            room_id=ROOM_ID,
+        )
+        await bot._turn_ingress.handle_text_event(room, _route_as_message(route))
+        await _queued(bot, "$route")
+        assert [message.event_id for message in running.pending_message_snapshot()] == ["$route"]
+
+        target = MessageTarget.resolve(ROOM_ID, THREAD_ID, "$running")
+        snapshot = bot._response_runner.lifecycle_coordinator.pending_mid_turn_callback(target)
+        assert snapshot is not None
+        visible = ({"event_id": "$human", "state": "queued"}, {"event_id": "$caption", "state": "queued"})
+        assert snapshot() == visible
+
+        running.bind_active_requester(OTHER_HUMAN)
+        running.add_waiting_human_message("$human", requester_id=OTHER_HUMAN, mode=MidTurnMode.STEER)
+        assert snapshot() == ({"event_id": "$human", "state": "steering"}, visible[1])
+        running.consume_waiting_human_message("$human")
+
+        (pending,) = bot._coalescing_gate.queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
+        assert pending.notice is not None
+        pending.notice.release()
+        assert running.pending_message_snapshot() == ()
+        assert snapshot() == visible
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("released_by_split", [True, False], ids=["released-by-a-split", "still-waiting"])
 async def test_editing_a_waiting_message_away_from_general_and_back_keeps_a_released_notice_released(
     tmp_path: Path,
@@ -1836,32 +1881,34 @@ async def test_editing_a_waiting_message_away_from_general_and_back_keeps_a_rele
     """
     research = AgentConfig(display_name="Research", rooms=[ROOM_ID])
     async with _general_answering_in_its_thread(tmp_path, research=research) as (bot, room, paths, running):
-        await bot._turn_ingress.handle_text_event(room, _in_thread(paths, "$follow-up", "look at this"))
+        await bot._turn_ingress.handle_text_event(room, _in_thread(paths, "$follow-up", "look at this", "general"))
         await _queued(bot, "$follow-up")
-        keys = (
-            requester_coalescing_key(ROOM_ID, THREAD_ID, SENDER),
-            active_follow_up_coalescing_key(ROOM_ID, THREAD_ID),
-        )
-        (pending,) = [
-            pending
-            for key in keys
-            for pending in bot._coalescing_gate.queued_pending_events(key)
-            if pending.event.event_id == "$follow-up"
-        ]
-        assert pending.notice is not None
+        (pending,) = bot._coalescing_gate.queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
+        notice = pending.notice
+        assert notice is not None
         if released_by_split:
-            pending.notice.release()
+            notice.release()
 
-        for edit_id, mentions in (("$to-research", ("research",)), ("$back", ())):
+        target = MessageTarget.resolve(ROOM_ID, THREAD_ID, "$running")
+        snapshot = bot._response_runner.lifecycle_coordinator.pending_mid_turn_callback(target)
+        assert snapshot is not None
+        queued = ({"event_id": "$follow-up", "state": "queued"},)
+        assert snapshot() == queued
+
+        for edit_id, assignee in (("$to-research", "research"), ("$back", "general")):
             edit = {
                 "m.new_content": {
                     "body": "look at this",
                     "msgtype": "m.text",
-                    "m.mentions": {"user_ids": [_mention_id(paths, name) for name in mentions]},
+                    "m.mentions": {"user_ids": [_mention_id(paths, assignee)]},
                 },
                 "m.relates_to": {"rel_type": "m.replace", "event_id": "$follow-up"},
             }
             await bot._turn_ingress.handle_text_event(room, _text_message(paths, edit_id, "* look at this", **edit))
+            assert snapshot() == (queued if assignee == "general" else ())
+            if released_by_split:
+                assert pending.notice is notice
+                assert not notice.active
         assert running.has_pending_human_messages() is (not released_by_split)
 
 
