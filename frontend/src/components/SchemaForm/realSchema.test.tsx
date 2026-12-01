@@ -3,10 +3,12 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { Settings } from "@/components/Settings/Settings";
+import { VoiceConfig } from "@/components/VoiceConfig/VoiceConfig";
 import { resolveSettingsSections } from "@/components/Settings/settingsSections";
 import { useConfigSchema } from "@/hooks/useConfigSchema";
 import { useTools } from "@/hooks/useTools";
 import {
+  getPathValue,
   setObjectKey,
   setPathValue,
   type JsonSchema,
@@ -329,6 +331,107 @@ describe("forms rendered from the real configuration schema", () => {
     ).toBeInTheDocument();
     expect(screen.getByText("Field required")).toBeInTheDocument();
   });
+
+  it.each([
+    {
+      field: "provider",
+      start: { provider: "sentence_transformers", model: "local-ranker" },
+      input: "sentence_transformers",
+      next: "cohere",
+      result: "cohere",
+    },
+    {
+      field: "url",
+      start: {
+        provider: "cohere",
+        model: "ranker",
+        url: "https://trusted.example/rerank",
+      },
+      input: "https://trusted.example/rerank",
+      next: "https://other.example/rerank",
+      result: "https://other.example/rerank",
+    },
+    {
+      field: "threshold",
+      start: { provider: "cohere", model: "ranker", threshold: 0.3 },
+      input: "0.3",
+      next: "0.7",
+      result: 0.7,
+      preservesTags: true,
+    },
+  ])(
+    "keeps reranker tags scoped when editing $field",
+    ({ field, start, input, next, result, preservesTags }) => {
+      useConfigStore.setState((state) => ({
+        config: setPathValue(state.config, ["reranker"], {
+          ...start,
+          tags: ["trusted"],
+        }),
+      }));
+      render(<Settings />);
+      fireEvent.click(screen.getByRole("button", { name: /^Search/ }));
+      expect(
+        screen.getByDisplayValue("Cohere, Sentence Transformers or Vertex AI"),
+      ).toBeInTheDocument();
+
+      fireEvent.change(screen.getByDisplayValue(input), {
+        target: { value: next },
+      });
+
+      expect(
+        getPathValue(useConfigStore.getState().config, ["reranker"]),
+      ).toEqual({
+        ...start,
+        [field]: result,
+        ...(preservesTags ? { tags: ["trusted"] } : {}),
+      });
+    },
+  );
+
+  it.each([
+    ["stt", "host", "http://stt.local/v1", "https://other.example/stt", false],
+    ["tts", "host", "http://tts.local/v1", "https://other.example/tts", false],
+    ["tts", "provider", "openai", "openai_compatible", false],
+    ["tts", "model", "voice-model", "other-voice", true],
+  ] as const)(
+    "keeps cascaded call tags scoped when editing %s.%s",
+    (service, field, input, next, preservesTags) => {
+      const profile = {
+        backend: "cascaded",
+        stt: {
+          provider: "openai_compatible",
+          model: "transcriber",
+          host: "http://stt.local/v1",
+          tags: ["trusted-stt"],
+        },
+        tts: {
+          provider: "openai",
+          model: "voice-model",
+          host: "http://tts.local/v1",
+          tags: ["trusted-tts"],
+        },
+      };
+      const path = ["calls", "profiles", "local"] as const;
+      useConfigStore.setState((state) => ({
+        config: setPathValue(state.config, path, profile),
+      }));
+      render(<VoiceConfig />);
+      const { tags, ...original } = profile[service];
+
+      fireEvent.change(screen.getByDisplayValue(input), {
+        target: { value: next },
+      });
+
+      expect(getPathValue(useConfigStore.getState().config, path)).toEqual({
+        ...profile,
+        [service]: {
+          ...original,
+          [field]: next,
+          ...(preservesTags ? { tags } : {}),
+        },
+      });
+    },
+  );
 
   it("preserves judgment tags on field edits but not on a provider switch", () => {
     useConfigStore.setState((state) => ({

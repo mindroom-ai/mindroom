@@ -1481,23 +1481,46 @@ describe("ModelConfig", () => {
       );
     });
 
+    const openAIClient = { base_url: "http://trusted:9292/v1" };
+    const ollamaClient = { host: "http://trusted-ollama:11434" };
     it.each([
-      ["changes", { base_url: "https://gateway.example/v1" }, false],
-      ["clears", {}, false],
-      ["keeps", { base_url: "http://trusted:9292/v1", timeout: 20 }, true],
-    ] as const)(
-      "%s the client_params Base URL before Save All Changes",
-      async (_action, clientParams, preservesTags) => {
-        const model = mockStore.config.models.openai_local;
+      {
+        edit: "OpenAI client URL change",
+        provider: "openai",
+        before: { client_params: openAIClient },
+        after: { client_params: { base_url: "https://gateway.example/v1" } },
+      },
+      {
+        edit: "OpenAI client URL removal",
+        provider: "openai",
+        before: { client_params: openAIClient },
+        after: { client_params: {} },
+      },
+      {
+        edit: "Ollama client host change",
+        provider: "ollama",
+        before: { client_params: ollamaClient },
+        after: { client_params: { host: "http://other-ollama:11434" } },
+      },
+      {
+        edit: "Azure endpoint change",
+        provider: "azure",
+        before: { azure_endpoint: "https://trusted.openai.azure.com" },
+        after: { azure_endpoint: "https://other.openai.azure.com" },
+      },
+      {
+        edit: "Ollama client timeout change",
+        provider: "ollama",
+        before: { client_params: ollamaClient },
+        after: { client_params: { ...ollamaClient, timeout: 20 } },
+        preservesTags: true,
+      },
+    ])(
+      "applies trust tags after $edit before Save All Changes",
+      async ({ provider, before, after, preservesTags }) => {
+        const model = { provider, id: "test-model" };
         addModels({
-          openai_local: {
-            ...model,
-            extra_kwargs: {
-              ...model.extra_kwargs,
-              client_params: { base_url: "http://trusted:9292/v1" },
-            },
-            tags: ["local"],
-          },
+          gateway: { ...model, extra_kwargs: before, tags: ["trusted"] },
         });
         vi.mocked(useConfigSchema).mockReturnValue({
           schema: configSchema as JsonSchema,
@@ -1505,23 +1528,15 @@ describe("ModelConfig", () => {
           retry: vi.fn(),
         });
         render(<ModelConfig />);
-        editRow("openai_local");
+        editRow("gateway");
         fireEvent.click(
-          screen.getByRole("button", {
-            name: /More settings for openai_local/,
-          }),
+          screen.getByRole("button", { name: /More settings for gateway/ }),
         );
         fireEvent.click(
           screen.getByRole("button", { name: "Show extra kwargs" }),
         );
         const editor = screen.getByLabelText("Extra kwargs YAML");
-        const extraKwargs = {
-          ...model.extra_kwargs,
-          client_params: clientParams,
-        };
-        fireEvent.change(editor, {
-          target: { value: JSON.stringify(extraKwargs) },
-        });
+        fireEvent.change(editor, { target: { value: JSON.stringify(after) } });
         fireEvent.blur(editor);
         fireEvent.click(
           screen.getByRole("button", { name: "Save All Changes" }),
@@ -1535,13 +1550,13 @@ describe("ModelConfig", () => {
         );
         if (preservesTags) {
           expect(mockStore.updateConfigValue).toHaveBeenLastCalledWith(
-            ["models", "openai_local", "extra_kwargs"],
-            extraKwargs,
+            ["models", "gateway", "extra_kwargs"],
+            after,
           );
         } else {
           expect(mockStore.updateConfigValue).toHaveBeenLastCalledWith(
-            ["models", "openai_local"],
-            { ...model, extra_kwargs: extraKwargs },
+            ["models", "gateway"],
+            { ...model, extra_kwargs: after },
           );
         }
       },

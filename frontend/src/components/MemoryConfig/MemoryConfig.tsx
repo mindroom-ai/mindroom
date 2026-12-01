@@ -18,6 +18,7 @@ import {
 } from "@/components/ui/select";
 import { useConfigStore } from "@/store/configStore";
 import { SchemaSection } from "@/components/SchemaForm";
+import { withoutStaleDestinationTags } from "@/lib/destinationTags";
 
 const EMBEDDER_PROVIDERS = [
   { value: "openai", label: "OpenAI" },
@@ -211,15 +212,13 @@ export function MemoryConfig() {
   const updateEmbedderConfig = (
     updates: Partial<MemorySettings["embedder"]["config"]>,
   ) => {
-    const embedder = {
-      ...memory.embedder,
-      config: { ...memory.embedder.config, ...updates },
-    };
-    if (embedder.config.host !== memory.embedder.config.host)
-      delete embedder.tags;
+    const embedder = memory.embedder;
     updateMemoryConfig({
       ...memory,
-      embedder,
+      embedder: withoutStaleDestinationTags(embedder, {
+        ...embedder,
+        config: { ...embedder.config, ...updates },
+      }),
     });
   };
 

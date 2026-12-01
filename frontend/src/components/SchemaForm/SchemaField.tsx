@@ -24,6 +24,7 @@ import {
   type JsonSchema,
   type SchemaNode,
 } from "@/lib/configSchema";
+import { withoutStaleDestinationTags } from "@/lib/destinationTags";
 import {
   toolEntriesForNames,
   toolNames,
@@ -406,7 +407,10 @@ function ValueEditor({
           value={value}
           path={path}
           onFieldChange={(key, next) => {
-            const updated = setObjectKey(value, key, next);
+            const updated = withoutStaleDestinationTags(
+              value,
+              setObjectKey(value, key, next),
+            );
             // An emptied optional block falls back to its defaults.
             onChange(
               Object.keys(updated).length === 0 && !keepEmpty
@@ -529,7 +533,11 @@ function NestedValue({
         value={value}
         path={path}
         showOwnError
-        onFieldChange={(key, next) => onChange(setObjectKey(value, key, next))}
+        onFieldChange={(key, next) =>
+          onChange(
+            withoutStaleDestinationTags(value, setObjectKey(value, key, next)),
+          )
+        }
       />
     );
   }
@@ -863,6 +871,7 @@ function UnionEditor({
   if (node.discriminator != null) {
     const discriminator = node.discriminator;
     const selected = index >= 0 ? node.variants[index] : null;
+    const record = isPlainObject(effective) ? effective : {};
     // Discriminated variants are objects; keep fields both variants define
     // the same way, such as timeout_seconds, but not a free-form model ID that
     // would become a configured model name or trust tags for the old destination.
@@ -883,15 +892,18 @@ function UnionEditor({
           fromNode.hint.reference === toNode.hint.reference
         );
       };
-      const shared = Object.entries(
-        isPlainObject(effective) ? effective : {},
-      ).filter(
-        ([key]) => key !== discriminator && key !== "tags" && sameField(key),
+      const shared = Object.entries(record).filter(
+        ([key]) => key !== discriminator && sameField(key),
       );
-      onChange({
+      const updated = {
         ...(initialValue(target, root, references) as Record<string, unknown>),
         ...Object.fromEntries(shared),
-      });
+      };
+      onChange(
+        withoutStaleDestinationTags(effective, updated, {
+          variantChanged: true,
+        }),
+      );
     };
     return (
       <div className="space-y-4">
@@ -919,17 +931,22 @@ function UnionEditor({
             value={effective}
             // Pydantic reports discriminated-union errors under the tag value,
             // which a variant with a free tag takes from the entry itself.
-            path={[
-              ...path,
-              selected.errorTag ??
-                String((effective as Record<string, unknown>)[discriminator]),
-            ]}
+            path={[...path, selected.errorTag ?? String(record[discriminator])]}
             // A variant with a fixed tag sets it itself; the fallback variant lets the user type it.
             exclude={
               selected.discriminatorValue === undefined ? [] : [discriminator]
             }
             onFieldChange={(key, next) =>
-              onChange(setObjectKey(effective, key, next))
+              onChange(
+                withoutStaleDestinationTags(
+                  effective,
+                  setObjectKey(effective, key, next),
+                  {
+                    variantChanged:
+                      key === discriminator && next !== record[discriminator],
+                  },
+                ),
+              )
             }
           />
         )}

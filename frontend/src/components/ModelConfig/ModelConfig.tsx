@@ -54,6 +54,7 @@ import {
   setPathValue,
   type ConfigPath,
 } from "@/lib/configSchema";
+import { withoutStaleDestinationTags } from "@/lib/destinationTags";
 import { cn } from "@/lib/utils";
 import { useUnsavedDraft } from "@/hooks/useUnsavedDraft";
 import { ProviderLogo } from "./ProviderLogos";
@@ -195,18 +196,6 @@ function getModelBaseUrl(modelConfig: {
   return trimmed || null;
 }
 
-function modelBaseUrlChanged(
-  before: ModelConfigType,
-  after: ModelConfigType,
-): boolean {
-  // The SDK can take its endpoint from client_params instead of the row's Base URL.
-  const path: ConfigPath = ["extra_kwargs", "client_params", "base_url"];
-  return (
-    getModelBaseUrl(before) !== getModelBaseUrl(after) ||
-    (getPathValue(before, path) ?? null) !== (getPathValue(after, path) ?? null)
-  );
-}
-
 /** The paths of the leaf values that differ between two `extra_kwargs` maps. */
 function changedPaths(
   previous: Record<string, unknown>,
@@ -221,12 +210,12 @@ function changedPaths(
   });
 }
 
-/** Keep neither the old key nor its trust tags, and only More settings set at `paths` during the edit. */
+/** Keep neither the old key nor unedited More settings when the provider changes. */
 function keptOnProviderChange(
   modelConfig: ModelConfigType,
   paths: ConfigPath[],
 ): ModelConfigType {
-  const { api_key: _apiKey, tags: _tags, ...kept } = modelConfig;
+  const { api_key: _apiKey, ...kept } = modelConfig;
   const extraKwargs = modelConfig.extra_kwargs;
   if (extraKwargs) {
     kept.extra_kwargs = paths.reduce<Record<string, unknown>>((next, path) => {
@@ -1003,9 +992,6 @@ export function ModelConfig() {
     } else {
       delete nextModelConfig.extra_kwargs;
     }
-    if (modelBaseUrlChanged(originalModelConfig, nextModelConfig)) {
-      delete nextModelConfig.tags;
-    }
     if (normalizedContextWindow != null) {
       nextModelConfig.context_window = normalizedContextWindow;
     } else {
@@ -1017,7 +1003,10 @@ export function ModelConfig() {
     }
 
     // Replace the model so fields the row cleared are removed.
-    updateConfigValue(["models", targetModelName], nextModelConfig);
+    updateConfigValue(
+      ["models", targetModelName],
+      withoutStaleDestinationTags(originalModelConfig, nextModelConfig),
+    );
     if (renamed) {
       deleteModel(originalModelName);
     }
@@ -1988,26 +1977,20 @@ export function ModelConfig() {
               path={["models", editingRowId]}
               exclude={modelEditorFields(rowDraft.provider)}
               onFieldChange={(key, next) => {
-                if (key === "extra_kwargs" || key === "host") {
-                  const model = models[editingRowId];
-                  if (key === "extra_kwargs") {
-                    const changed = changedPaths(
-                      model.extra_kwargs ?? {},
-                      isPlainObject(next) ? next : {},
-                    );
-                    setPathsSetInEdit((current) => [...current, ...changed]);
-                  }
-                  // Save All Changes can commit More settings without saving the row first.
-                  const updated = setPathValue(model, [key], next);
-                  if (
-                    model.tags &&
-                    ((updated.host ?? null) !== (model.host ?? null) ||
-                      modelBaseUrlChanged(model, updated))
-                  ) {
-                    delete updated.tags;
-                    updateConfigValue(["models", editingRowId], updated);
-                    return;
-                  }
+                const model = models[editingRowId];
+                if (key === "extra_kwargs") {
+                  const changed = changedPaths(
+                    model.extra_kwargs ?? {},
+                    isPlainObject(next) ? next : {},
+                  );
+                  setPathsSetInEdit((current) => [...current, ...changed]);
+                }
+                // Save All Changes can commit More settings without saving the row first.
+                const edited = setPathValue(model, [key], next);
+                const updated = withoutStaleDestinationTags(model, edited);
+                if (updated !== edited) {
+                  updateConfigValue(["models", editingRowId], updated);
+                  return;
                 }
                 updateConfigValue(["models", editingRowId, key], next);
               }}

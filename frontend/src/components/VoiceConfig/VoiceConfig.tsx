@@ -28,6 +28,8 @@ import {
   SchemaUnavailable,
 } from "@/components/SchemaForm";
 import { useConfigSchema } from "@/hooks/useConfigSchema";
+import { setObjectKey } from "@/lib/configSchema";
+import { withoutStaleDestinationTags } from "@/lib/destinationTags";
 import { VoiceConfig as VoiceConfigType } from "@/types/config";
 
 const STT_EDITOR_FIELDS = ["provider", "model", "api_key", "host"] as const;
@@ -117,14 +119,10 @@ export function VoiceConfig() {
   };
 
   const handleSTTChange = (updates: Partial<VoiceConfigType["stt"]>) => {
-    const stt = { ...voiceConfig.stt, ...updates };
-    if (
-      stt.provider !== voiceConfig.stt.provider ||
-      stt.host !== voiceConfig.stt.host
-    ) {
-      delete stt.tags;
-    }
-    handleVoiceConfigChange({ stt });
+    const stt = voiceConfig.stt;
+    handleVoiceConfigChange({
+      stt: withoutStaleDestinationTags(stt, { ...stt, ...updates }),
+    });
   };
 
   const handleIntelligenceChange = (
@@ -435,9 +433,16 @@ export function VoiceConfig() {
             value={config?.voice?.stt}
             path={["voice", "stt"]}
             exclude={STT_EDITOR_FIELDS}
-            onFieldChange={(key, next) =>
-              updateConfigValue(["voice", "stt", key], next)
-            }
+            onFieldChange={(key, next) => {
+              const stt = config?.voice?.stt;
+              const edited = setObjectKey(stt, key, next);
+              const updated = withoutStaleDestinationTags(stt, edited);
+              if (updated !== edited) {
+                updateConfigValue(["voice", "stt"], updated);
+              } else {
+                updateConfigValue(["voice", "stt", key], next);
+              }
+            }}
           />
 
           {/* Save Button */}
