@@ -1375,6 +1375,55 @@ async def test_delegate_policy_denial_never_starts_child(tmp_path: Path, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_a_later_provider_batch_must_get_its_own_delegation_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even an identical delegation from the next model request needs a new gate decision."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths, child_tools=(), gate_delegation=True)
+    identity = _leader_identity()
+    delegation = tool_call("run_subagent", "same-id", agent_name="code", task="Write report")
+    leader = ScriptedModel([calls(delegation), calls(delegation), answer("Parent done")])
+    code = ScriptedModel([answer("First child done"), answer("Second child done")])
+    ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
+
+    paused = await respond(
+        "leader",
+        "delegate",
+        config=config,
+        runtime_paths=paths,
+        identity=identity,
+        run_id="parent-run",
+    )
+    assert isinstance(paused, PausedAttempt)
+    [first_card] = paused.tools
+    state = DelegationState.from_metadata(_parent_record(config, paths, identity, "parent-run").metadata)
+    result = await resume(
+        approval_executor(config, paths),
+        paused,
+        _saved_approval_calls(state),
+        agent_name="leader",
+        identity=identity,
+        config=config,
+        runtime_paths=paths,
+        decisions={"same-id": True},
+    )
+
+    assert isinstance(result, PausedAttempt)
+    [second_card] = result.tools
+    assert first_card.tool_call_id == second_card.tool_call_id == "same-id"
+    assert first_card.tool_args == second_card.tool_args
+    assert second_card.pause_id is not None
+    assert second_card.pause_id != first_card.pause_id
+    state = DelegationState.from_metadata(_parent_record(config, paths, identity, "parent-run").metadata)
+    [child] = state.children
+    assert child.status == "completed"
+    assert state.gates == {}
+    assert len(code.requests) == 1
+
+
+@pytest.mark.asyncio
 async def test_continue_subagent_prefix_projects_resolved_id_for_approval_policy_and_resume(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1672,6 +1721,53 @@ def test_a_reused_child_call_id_does_not_inherit_the_previous_tool_owner() -> No
     execution._pending_child(reprojected, child, execution._ChildOutcome(response, {}), previous)
 
     assert reprojected.pending_tool_sources[card_id].toolkit_name is None
+
+
+@pytest.mark.parametrize("same_attempt", [True, False], ids=["same-grandchild-run", "different-grandchild-run"])
+def test_reprojecting_a_nested_pause_matches_the_grandchild_attempt(same_attempt: bool) -> None:
+    """The outer projection retains an owner only for the exact grandchild call behind it."""
+    child = job_child("child")
+    grandchild = replace(job_child("grandchild"), child_agent_name="writer", run_id="grandchild-run", depth=2)
+    tool = ToolExecution(tool_call_id="write", tool_name="write_report", requires_confirmation=True)
+    grandchild_run = RunRecord(
+        run_id=grandchild.run_id,
+        session_id=grandchild.session_id,
+        status=RunStatus.paused,
+        tools=[tool],
+    )
+    nested = DelegationState()
+    execution._pending_child(
+        nested,
+        grandchild,
+        execution._ChildOutcome(grandchild_run, {("writer", "write_report"): "report"}),
+        None,
+    )
+    child_run = RunRecord(
+        run_id=child.run_id,
+        session_id=child.session_id,
+        status=RunStatus.paused,
+        metadata={DELEGATION_STATE_KEY: nested.to_dict()},
+    )
+    original = DelegationState()
+    execution._pending_child(original, child, execution._ChildOutcome(child_run, {}), None)
+    [card_id] = original.pending_tool_sources
+    assert original.pending_tool_sources[card_id].toolkit_name == "report"
+    previous = execution._PendingDelegationSnapshot(
+        original.pending_child_id,
+        tuple(original.pending_tools),
+        original.pending_tool_sources,
+    )
+
+    stored = nested.to_dict()
+    [source] = stored["pending_tool_sources"].values()
+    del source["toolkit_name"]
+    if not same_attempt:
+        source["child"]["run_id"] = "new-grandchild-run"
+    child_run.metadata = {DELEGATION_STATE_KEY: stored}
+    reprojected = DelegationState()
+    execution._pending_child(reprojected, child, execution._ChildOutcome(child_run, {}), previous)
+
+    assert reprojected.pending_tool_sources[card_id].toolkit_name == ("report" if same_attempt else None)
 
 
 @pytest.mark.asyncio

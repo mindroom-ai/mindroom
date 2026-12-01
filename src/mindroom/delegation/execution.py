@@ -129,9 +129,9 @@ if TYPE_CHECKING:
 class _PendingDelegationSnapshot:
     """The previous approval generation, isolated from mutations while advancing a child."""
 
-    pending_child_id: str | None
-    pending_tools: tuple[dict[str, object], ...]
-    pending_tool_sources: Mapping[str, DelegationPendingTool]
+    pending_child_id: str | None = None
+    pending_tools: tuple[dict[str, object], ...] = ()
+    pending_tool_sources: Mapping[str, DelegationPendingTool] = field(default_factory=dict)
 
 
 class _DelegationOptions(TypedDict):
@@ -621,9 +621,9 @@ def _pending_child(
             prior = previous.pending_tool_sources.get(projected.tool_call_id)
             if (
                 prior is not None
-                and prior.child.delegation_id == child.delegation_id
-                and prior.child.run_id == child.run_id
-                and prior.tool_call_id == tool.tool_call_id
+                and prior.child.delegation_id == source.child.delegation_id
+                and prior.child.run_id == source.child.run_id
+                and prior.tool_call_id == source.tool_call_id
                 and any(
                     prev_tool.get("tool_call_id") == projected.tool_call_id
                     and prev_tool.get("tool_name") == projected_dict.get("tool_name")
@@ -1541,8 +1541,12 @@ async def _drive_delegations[R: AnyRunRecord](
             on_event,
             paused=awaiting,
         )
+        # A provider can reuse call IDs in the next batch; decisions belong to the batch just answered.
         own = ResumeDecisions()
+        approval_calls = None
+        previous = _PendingDelegationSnapshot()
         state.clear_pending()
+        state.gates.clear()
         await _persist_delegation_state(storage.store, storage.session, response, state)
     return response
 
