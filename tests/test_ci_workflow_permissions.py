@@ -76,6 +76,30 @@ def test_every_workflow_job_declares_token_permissions(workflow_path: Path) -> N
         _job_permissions(workflow, job)
 
 
+@pytest.mark.parametrize(
+    "workflow_path",
+    sorted((*WORKFLOW_DIR.glob("*.yml"), *WORKFLOW_DIR.glob("*.yaml"))),
+    ids=lambda path: path.name,
+)
+def test_self_hosted_runner_routing_checks_the_pull_request_repository(workflow_path: Path) -> None:
+    """Require a guarded runner choice with a GitHub-hosted fallback for normal fork PRs."""
+    guard = re.escape(
+        "(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)",
+    )
+    matrix_gate = r"(?:matrix\.[\w-]+ == '[\w.-]+' && )?"
+    labels = r"""(?:'[\w.-]+'|fromJSON\('\[[\w.", -]+\]'\))"""
+
+    for job_name, job in _load_workflow(workflow_path.name)["jobs"].items():
+        runs_on = job.get("runs-on")
+        pytest_job = (workflow_path.name, job_name) == ("pytest.yml", "test")
+        if not pytest_job and "self-hosted" not in str(runs_on).lower():
+            continue
+        fallback = "ubuntu-latest" if pytest_job else r"(?:ubuntu|macos|windows)-(?:latest|\d+(?:\.\d+)?)"
+        assert isinstance(runs_on, str), (job_name, runs_on)
+        selector = rf"\$\{{\{{ {matrix_gate}{guard} && {labels} \|\| '{fallback}' \}}\}}"
+        assert re.fullmatch(selector, " ".join(runs_on.split())), (job_name, runs_on)
+
+
 @pytest.mark.parametrize(("workflow_name", "job"), _CODE_RUNNING_JOBS)
 def test_code_running_jobs_hold_no_write_scope_or_persisted_token(workflow_name: str, job: str) -> None:
     """Dependency code these jobs install must find neither a write token nor the checkout credential on disk."""

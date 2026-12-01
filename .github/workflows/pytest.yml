@@ -18,7 +18,14 @@ jobs:
   test:
     # The 3.13 full suite is split by test file into three shards so a lost runner loses only a third of the run.
     name: test (${{ matrix.python-version }}${{ matrix.shard && format(', shard {0}', matrix.shard) || '' }})
-    runs-on: ubuntu-latest
+    # 3.13 full-suite shards use ephemeral 8-vCPU AWS Spot; 3.14 and external fork PRs stay on GitHub-hosted ubuntu-latest.
+    runs-on: >-
+      ${{
+      matrix.python-version == '3.13' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      fromJSON('["self-hosted", "linux", "x64", "aws-8vcpu"]') ||
+      'ubuntu-latest'
+      }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -57,7 +64,10 @@ jobs:
       # Content-bundle init scripts must also run with BusyBox applets; those tests fail in CI without it.
       # The voice message tests need ffmpeg and ffprobe and are skipped without them.
       - name: Install BusyBox and ffmpeg for script and voice message tests
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends busybox ffmpeg
+        run: |
+          if ! command -v busybox >/dev/null || ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends busybox ffmpeg
+          fi
 
       # The root-squash cases run the init in an unprivileged user namespace, which Ubuntu's AppArmor blocks by default.
       - name: Allow unprivileged user namespaces for content-bundle script tests
