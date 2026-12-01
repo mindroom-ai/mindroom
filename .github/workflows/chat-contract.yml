@@ -11,6 +11,11 @@ on:
       - "hatch_build.py"
       - "pyproject.toml"
       - "src/**"
+      - "tests/chat_ui_contract_fixture.py"
+      - "tests/fixtures/provider_usage_contract.json"
+      - "tests/fixtures/thread-workflow-cases.json"
+      - "tests/fixtures/tool-positions-v1.json"
+      - "tests/live_frames/fixtures/**"
       - "uv.lock"
   pull_request:
     branches: [main]
@@ -20,6 +25,11 @@ on:
       - "hatch_build.py"
       - "pyproject.toml"
       - "src/**"
+      - "tests/chat_ui_contract_fixture.py"
+      - "tests/fixtures/provider_usage_contract.json"
+      - "tests/fixtures/thread-workflow-cases.json"
+      - "tests/fixtures/tool-positions-v1.json"
+      - "tests/live_frames/fixtures/**"
       - "uv.lock"
   workflow_dispatch:
     inputs:

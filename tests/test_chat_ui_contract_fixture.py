@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, get_args, get_type_hints
+import subprocess
+import sys
+from pathlib import Path
+from typing import get_args, get_type_hints
 
 import pytest
 
 from mindroom.custom_tools.chat_ui import ChatUITools
 from tests.chat_ui_contract_fixture import build_chat_ui_contract, serialize_chat_ui_contract
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 def _assert_page_preview(case: dict[str, object]) -> None:
@@ -119,3 +119,24 @@ async def test_contract_serialization_is_deterministic_and_formatter_compatible(
     assert first == second
     assert first.endswith("\n")
     assert json.dumps(json.loads(first), indent=2, sort_keys=True) + "\n" == first
+
+
+def test_contract_cli_exports_without_test_dependencies() -> None:
+    """The Chat workflow uses a no-dev environment to run this module as a CLI."""
+    result = subprocess.run(
+        [sys.executable, "-X", "importtime", "-m", "tests.chat_ui_contract_fixture", "--output", "-"],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr[-3000:]
+    imports = {
+        line.rsplit("|", 1)[-1].strip() for line in result.stderr.splitlines() if line.startswith("import time:")
+    }
+    assert not imports & {"aioresponses", "pytest", "pytest_asyncio", "tests.conftest"}
+    contract = json.loads(result.stdout)
+    assert contract["cases"]
+    assert result.stdout == serialize_chat_ui_contract(contract)
