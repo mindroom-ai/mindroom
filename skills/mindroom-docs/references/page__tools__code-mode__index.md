@@ -1,16 +1,14 @@
 # Code Mode
 
-MindRoom's **code mode** is programmatic tool calling: run Python with `mindroom-agent python` inside `shell` to discover tools, loop over calls with `foreach()` or fan out with `parallel()`, and filter raw structured results without loading intermediate payloads into the model context.
-Print only the final summary back to the model.
-Eligible shells get CLI Code Mode automatically in [standard mode and minimal mode](#standard-mode-and-minimal-mode).
-For shell-free tool calling, enable the separate opt-in Monty [`code_mode`](https://docs.mindroom.chat/tools/execution-and-coding/#code_mode) toolkit.
-Use it for tool batches in a reply, not for a long-running process, a workflow that resumes, a scheduled poll, or computation that needs an isolated Python sandbox without tools.
+MindRoom's **code mode** uses Python to batch tool calls and filter results before they reach the model.
+Run `mindroom-agent python` in an eligible [standard-mode or minimal-mode](#standard-mode-and-minimal-mode) shell, or enable the [Monty `code_mode` toolkit](https://docs.mindroom.chat/tools/execution-and-coding/#code_mode) to call tools without a shell.
 
 ## Choose The Right Python Mode
 
 | Mode | Tool or command | Calls MindRoom tools | Lifetime and replay | Use when |
 | --- | --- | --- | --- | --- |
 | Code mode (inline Python) | `mindroom-agent python` in `shell` | Yes, through the current shell's CLI grant | Lives with the shell command; no durable replay | Batch and filter tool results for the current reply |
+| [Code mode (Monty sandbox)](https://docs.mindroom.chat/tools/execution-and-coding/#code_mode) | `code_mode` | Yes, eligible non-shell, non-approval tools offered in the current native run | Fresh Monty sandbox per call (default 30s, max 120s); no saved state | Batch and filter tool results in one reply without shell access |
 | [Sandboxed Python](https://docs.mindroom.chat/tools/execution-and-coding/#python_sandbox) | `python_sandbox` | No | Fresh sandbox per call; no saved state | Parse or compute on data already in hand without shell access |
 | [Scheduled Python checks](https://docs.mindroom.chat/external-triggers/#scheduled-python-checks-actionwatch_script) | `triggers_write(action="watch_script")` | Yes, through the check's permitted tools | Fresh `check()` each tick; JSON `state` persists across ticks and restarts | Poll on a schedule and wake an agent only when needed |
 | [Durable workflows](https://docs.mindroom.chat/tools/workflows/) | `workflow` | Yes, including agent calls through the workflow SDK | Resumes after interruption and reuses saved calls | Orchestrate multiple steps or agents without repeating saved calls |
@@ -65,6 +63,8 @@ PYTHON
 ```
 
 Use `list_tools()` or `search_tools("website")` to find a function the current grant allows, then use `describe_tool()` to read its input schema before calling it.
+Search prefers exact names and uses BM25 scoring for text matches.
+`describe_tool()` returns `input_schema` and includes `output_schema` and `returns` when the tool declares them.
 
 ```bash
 mindroom-agent python -c 'describe_tool("website.website_read_url")'
@@ -83,13 +83,20 @@ The snippet and stdin forms print a non-`None` trailing expression as JSON when 
 The file form does not echo a trailing expression, so use `print()` for the summary.
 Run `mindroom-agent python --help` for usage.
 
+Pass `--max-output BYTES` before the source to cap Python text stdout in UTF-8 bytes, including the echoed expression.
+The default is `0` (no runner cap); the outer shell's limits still apply.
+On overflow, the runner saves up to 8 MiB of stdout in `.mindroom/ptc/` in the workspace and reports the spill path on stderr if it could save the file.
+The cap does not cover subprocess output or direct writes to the stdout file descriptor.
+If the script exits nonzero with recorded tool calls, stderr reports totals by status and the IDs of calls not marked `completed`.
+
 Use `mindroom-agent python` to run with MindRoom's installed SDK, the shell's CLI grant, and the helpers already imported.
 Bare `python3` does not pre-import the helpers and may not have the SDK installed.
 
 ### Keep raw results out of model context
 
 `tool()` returns the tool's raw JSON-compatible value to Python, not the formatted preview from `mindroom-agent tools call` or a result inserted into the model's context.
-A tool that returns a string still gives Python a string, even if it contains JSON.
+For MCP and plugin tools that provide structured content, `tool()` returns Python values such as dicts or lists directly.
+Text results remain strings; use `json.loads(...)` if a tool returns JSON as a string.
 Only the shell window that requested a raw result can read it.
 Raw results count against the [live-turn size limit](#limits-approvals-and-security) until the shell window closes.
 For results delivered by reference, Python releases that space earlier by acknowledging the result after decoding it.
@@ -97,7 +104,7 @@ For results delivered by reference, Python releases that space earlier by acknow
 When tool traces are shown in a streamed reply, each CLI tool call gets its own entry.
 For a tool that returns media, Python receives `{"content": ..., "attachments": [...]}` with attachment references rather than media bytes.
 The media itself attaches to the shell result even if the program prints no summary.
-If a completed call's result cannot be delivered, for example because it exceeded the size limit, `tool()` raises `ToolError` with `kind="indeterminate"` and the call ID in the message.
+If a completed call's result cannot be delivered, for example because it exceeded the size limit, `tool()` raises `ToolError` with `kind="indeterminate"` and `status="completed"`.
 Check the original call's effects before retrying, because an unavailable result does not undo what the tool did.
 
 ## Standard Mode And Minimal Mode
@@ -133,19 +140,23 @@ See [deployment requirements](https://docs.mindroom.chat/tools/agent-cli/#deploy
 
 ## Shared Python SDK
 
-Code mode pre-imports its helpers and error types from `mindroom.workflow`; background scripts and durable workflows import the helpers they use explicitly.
+`mindroom-agent python` pre-imports shared helpers and error types from `mindroom.workflow`, plus the CLI-only `shape()` helper.
+Background scripts and durable workflows import the shared helpers they use explicitly.
 `mindroom-agent python` cannot execute code inside a background script.
 
-| `mindroom.workflow` helper | Code Mode (`mindroom-agent python`) | Background Scripts (`script`) | Durable Workflows (`workflow`) |
+| Helper | CLI Code Mode (`mindroom-agent python`) | Background Scripts (`script`) | Durable Workflows (`workflow`) |
 | --- | --- | --- | --- |
 | `tool(toolkit, function, **arguments)` | Concurrent calls with the [raw-result cap](#limits-approvals-and-security) | Calls serialize per script; result cap about 64 KiB | Saves and reuses completed calls by default; `cached=False` runs them again on resume |
 | `shell(command, ...)` | `ShellResult(ok, exit_code, output)` | Same result type | Same result type with `cached=` replay control |
 | `foreach(items, fn, max_concurrent=None)` and `parallel(fns, max_concurrent=None)` | 16 threads by default, capped at 32 per batch | Same thread limit; tool calls still serialize | Up to 256 active replayable lanes per batch |
 | `list_tools()`, `search_tools(query, ...)`, `describe_tool(toolkit, function=None)` | Lists, searches, or reads descriptions and schemas | No | No |
+| `shape(value, max_depth=3)` | Previews dict keys, types, list lengths, and a sample item when depth allows; also recognizes JSON objects and arrays in strings | No | No |
 | `agent()`, `spawn()`, `ask_user()`, `sleep()`, `sleep_until()`, `phase()`, `log()`, `now()`, `random()`, `send()`, `inbox()`, `state`, `run()` | No | No | Yes, see the [workflow helper reference](https://docs.mindroom.chat/tools/workflows/#what-the-script-can-call) |
 | Error classes | `ToolError`, `PartialFailure`, `WorkflowError` | Same | Same, plus `AgentError` for agent calls |
 
-`tool()` takes `toolkit` and `function` positionally and tool arguments by keyword; `cached=` only affects durable workflows.
+Use `tool(toolkit, function, **arguments)` in all three modes or `tool("toolkit.function", **arguments)` in CLI Code Mode.
+The `cached=` keyword controls durable replay; pass a literal tool parameter named `cached` in a third positional mapping, as in `tool(toolkit, function, {"cached": False})`.
+For inline tool errors, `ToolError.call_id` and `ToolError.status` identify the call and its execution status when known, not whether the result was delivered.
 `shell()` returns a command's final nonzero exit code without raising for that exit, but can raise `ToolError` if the shell call fails or does not report a final exit status.
 The default is `tail=2000` with up to 50 KiB of inline output per stream (stdout and stderr separately); redirect to a file if you need the full output.
 Both fan-out helpers take `max_concurrent` by keyword and return results in input order.
@@ -159,5 +170,12 @@ MindRoom limits raw results to 8 MiB per call and 32 MiB of retained results acr
 Raw results do not survive a MindRoom restart.
 
 The CLI grant gives code the tools available to that agent for that reply and does not bypass [tool approval](https://docs.mindroom.chat/tool-approval/).
-Code mode runs with `shell` authority, not with the restrictions of `python_sandbox`; use a worker to isolate code from the primary runtime as described in the [security posture](https://docs.mindroom.chat/architecture/security-posture/).
+CLI Code Mode runs with `shell` authority, not with the restrictions of `python_sandbox`; use a worker to isolate code from the primary runtime as described in the [security posture](https://docs.mindroom.chat/architecture/security-posture/).
 For shared CLI call budgets, receipt limits, and shell lifetimes, see [Approvals, shells, and limits](https://docs.mindroom.chat/tools/agent-cli/#approvals-shells-and-limits).
+
+## Shell-Free Code Mode (`code_mode`)
+
+Unlike `mindroom-agent python`, [`code_mode`](https://docs.mindroom.chat/tools/execution-and-coding/#code_mode) runs each snippet in a fresh Monty sandbox without a shell grant.
+Discover tools with `list_tools()`, `search_tools()`, or `describe_tool()`, call one with `tool("toolkit.function", **arguments)`, or call several concurrently with `batch()`.
+Each snippet can make up to 64 tool calls within the remaining turn budget, with no shell or filesystem access, approvals, or interactive waits.
+Nested calls leave summaries in history, not their arguments or raw results.

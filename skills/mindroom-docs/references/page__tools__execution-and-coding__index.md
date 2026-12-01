@@ -577,7 +577,7 @@ calculate("is_prime", 97)
 
 Add `code_mode` to an agent's `tools` to call its other authorized tools from one Python snippet. No `shell` toolkit is needed.
 Each `code_mode(code, timeout=None)` call runs in a fresh Monty worker with no direct filesystem, network, environment, or subprocess access.
-Discover callable tools with `list_tools()`, `search_tools(query)`, or `describe_tool(toolkit, function)`.
+Discover callable tools with `list_tools()`, `search_tools(query)`, or `describe_tool(toolkit, function=None)` (also `describe_tool("toolkit.function")`), which returns `parameters` plus `output_schema` and `returns` when declared.
 Approval-gated tools, jobs, run controls, delegation, and recursive Code Mode calls are not available inside the script.
 The guest catalog excludes shell and filesystem tools, sandbox execution tools (but not inspection tools), and tools that wait for human input.
 Tools may return structured dicts or lists, or JSON strings you can parse with `json.loads(...)` when needed.
