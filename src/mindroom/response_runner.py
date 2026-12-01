@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import ChainMap
 from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -64,6 +65,7 @@ from mindroom.history.storage import has_queued_force_compaction, read_scope_sta
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_cache_model
+from mindroom.llm.messages import EMPTY_META, MessageMeta
 from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
 from mindroom.matrix.presence import should_use_streaming
 from mindroom.matrix.thread_forks import fork_parent_scopes
@@ -130,7 +132,7 @@ from mindroom.response_turn import (
     TurnSinks,
     collect_streamed_response_content,
 )
-from mindroom.room_activity.note import with_room_activity_note
+from mindroom.room_activity.note import room_activity_context_message
 from mindroom.room_tree.note import with_room_tree
 from mindroom.run_telemetry import TurnTelemetry, prior_provider_calls
 from mindroom.runtime_resolution import resolve_agent_storage
@@ -1253,6 +1255,12 @@ class ResponseRunner:
             scheduled_history_budget=request.scheduled_history_budget,
             redacted_history_events=partial(self.deps.redacted_history_events, target),
             prompt=prompt,
+            prompt_meta=(
+                MessageMeta(runtime_event="wake")
+                if request.response_envelope.origin.intent is TurnIntent.JOB_FOLLOW_UP
+                and not request.follow_up_prompt_folded
+                else EMPTY_META
+            ),
             current_timestamp_ms=request.current_timestamp_ms,
             current_prompt_is_structured=request.current_prompt_is_structured,
             thread_history=thread_history,
@@ -1261,6 +1269,19 @@ class ResponseRunner:
             show_reasoning=show_reasoning(self.deps.runtime.config, self.deps.agent_name),
             execution_identity=runtime.tool_context.execution_identity,
             pipeline_timing=request.pipeline_timing,
+        )
+
+    async def _with_room_activity(self, ctx: ResponseTurnContext) -> ResponseTurnContext:
+        """Attach the room activity notice once the turn's mode and tool access are known."""
+        message = await room_activity_context_message(
+            ctx,
+            runtime=self.deps.runtime,
+            runtime_paths=self.deps.runtime_paths,
+            reader=self.deps.resolver.deps.conversation_reader,
+            agent_user_id=self.deps.matrix_full_id,
+        )
+        return (
+            ctx if message is None else replace(ctx, runtime_context_messages=(*ctx.runtime_context_messages, message))
         )
 
     def _agent_turn_context(
@@ -1399,6 +1420,12 @@ class ResponseRunner:
                 event_ids={*request.sources.pending_event_ids, *request.sources.logical_source_event_ids},
                 natively=restarts <= _NATIVE_RECOVERY_LIMIT,
             )
+            if turn.prompt_folded and request.response_envelope.origin.intent is TurnIntent.JOB_FOLLOW_UP:
+                prompt = (
+                    "[SYSTEM NOTICE - INTERRUPTED TURN RESUMED] Continue from the compacted history "
+                    "and interrupted attempt record below."
+                )
+                request = replace(request, prompt=prompt, model_prompt=prompt, follow_up_prompt_folded=True)
             if turn.attempts:
                 runtime = get_background_runtime(self.deps.runtime_paths)
                 journal = self.deps.runtime.orchestrator.event_journal_store
@@ -2423,9 +2450,11 @@ class ResponseRunner:
                         existing_event_id=shown_event_id,
                         adopt_existing_placeholder=_shows_placeholder(request),
                         show_tool_calls=runtime.show_tool_calls,
-                        # The live collector dict: the turn driver fills it at terminal settle, before the stream's
-                        # final edit snapshots extra_content, so the ai_run metadata lands on the wire.
-                        extra_content=merge_response_extra_content(run_metadata_content, request.attachment_ids),
+                        # Keep the collector live until the stream snapshots settled metadata for the final edit.
+                        extra_content=ChainMap(
+                            merge_response_extra_content(None, request.attachment_ids) or {},
+                            run_metadata_content,
+                        ),
                         tool_trace_collector=tool_trace,
                         compactions=compactions,
                         streaming_cls=turn.streaming_cls,
@@ -2812,14 +2841,7 @@ class ResponseRunner:
                 ctx,
                 transient_enrichment_items=await with_room_tree(ctx.transient_enrichment_items, runtime.tool_context),
             )
-            transient_items = await with_room_activity_note(
-                ctx,
-                runtime=self.deps.runtime,
-                runtime_paths=self.deps.runtime_paths,
-                reader=self.deps.resolver.deps.conversation_reader,
-                agent_user_id=self.deps.matrix_full_id,
-            )
-            ctx = replace(ctx, transient_enrichment_items=transient_items)
+            ctx = await self._with_room_activity(ctx)
             response_stream = stream_agent_response(ctx, self.deps.runtime_paths, self.deps.runtime.config, sinks=sinks)
             async with closing_async_stream(response_stream):
                 async for chunk in response_stream:

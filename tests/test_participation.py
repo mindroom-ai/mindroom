@@ -14,7 +14,7 @@ from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
 from mindroom.agent_loop.run import run_agent
 from mindroom.judgment.state import JudgmentMessage
 from mindroom.llm.events import ToolStarted
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, MessageMeta
 from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay, RequestOverrides
 from mindroom.participation import ParticipationDecision, ParticipationGate
 from mindroom.participation_hook import parse_decision, participation_hook
@@ -338,12 +338,15 @@ async def test_an_external_decider_answers_plain_text_conversations_without_a_mo
 
 
 @pytest.mark.asyncio
-async def test_an_external_decider_never_reads_a_turns_stored_context() -> None:
-    """An earlier turn's stored context, such as an approval receipt cut off from its call, is not room text."""
+async def test_an_external_decider_sees_neither_stored_context_nor_runtime_events() -> None:
+    """Stored context, runtime wakes, steering, and queue state are not room text."""
     decider = AsyncMock(return_value=ParticipationDecision(action="respond", reason="Open question."))
     model = ScriptedModel([answer("Useful answer")])
     messages = [
         Message(role="user", content="Approval receipt: operate was approved.", is_turn_context=True),
+        Message(role="user", content="Collect the job.", meta=MessageMeta(runtime_event="wake")),
+        Message(role="user", content="Parent changed course.", meta=MessageMeta(parent_steering=True)),
+        Message(role="user", content="A newer request awaits.", meta=MessageMeta(queued_message_notice=True)),
         Message(role="assistant", content="Done."),
         Message(role="user", content="Can anyone explain this?"),
     ]

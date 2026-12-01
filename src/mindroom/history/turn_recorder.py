@@ -44,6 +44,7 @@ class TurnRecorder:
     folded_tool_call_ids: set[str] = field(default_factory=set)
     # The input around the prompt that an interrupted turn's run stores, which its record keeps.
     turn_input: TurnInput = NO_TURN_INPUT
+    prompt_folded: bool = False
 
     telemetry: TurnTelemetry | None = field(default=None, repr=False)
 
@@ -53,9 +54,10 @@ class TurnRecorder:
         self.user_message_is_structured = user_message_is_structured
         self.run_metadata = dict(run_metadata)
 
-    def record_folded_tool_calls(self, tool_call_ids: Iterable[str]) -> None:
-        """Remember tool calls a mid-turn compaction folded, so an interrupted record keeps only the work after it."""
+    def record_folded_tool_calls(self, tool_call_ids: Iterable[str], *, prompt_folded: bool = False) -> None:
+        """Remember which calls and whether the wake prompt were already summarized."""
         self.folded_tool_call_ids.update(tool_call_ids)
+        self.prompt_folded |= prompt_folded
 
     def record_completed(
         self,
@@ -125,4 +127,5 @@ class TurnRecorder:
             original_status=self.original_status or RunStatus.cancelled,
             folded_tool_call_ids=self.folded_tool_call_ids,
             turn_input=self.turn_input,
+            prompt_folded=self.prompt_folded,
         )

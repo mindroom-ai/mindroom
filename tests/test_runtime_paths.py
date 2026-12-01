@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 import pytest
@@ -12,6 +14,38 @@ from mindroom.runtime_env_policy import CONTROL_STATE_PATH_ENV
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from pathlib import Path
+
+
+@pytest.mark.parametrize("proxy_input", [False, True], ids=["dict", "mapping-proxy"])
+def test_runtime_paths_snapshots_environment_layers(tmp_path: Path, proxy_input: bool) -> None:
+    """Construction and replace both take ownership of the values behind an env mapping."""
+    process = {"PROCESS_KEY": "original"}
+    dotenv = {"DOTENV_KEY": "file-value"}
+    paths = constants.RuntimePaths(
+        config_path=tmp_path / "config.yaml",
+        config_dir=tmp_path,
+        env_path=tmp_path / ".env",
+        storage_root=tmp_path / "storage",
+        process_env=MappingProxyType(process) if proxy_input else process,
+        env_file_values=MappingProxyType(dotenv) if proxy_input else dotenv,
+    )
+    replacement = {"PROCESS_KEY": "replacement"}
+    updated = replace(paths, process_env=MappingProxyType(replacement) if proxy_input else replacement)
+    original_digest, updated_digest = paths.env_digest, updated.env_digest
+    assert original_digest != updated_digest
+
+    process["PROCESS_KEY"] = dotenv["DOTENV_KEY"] = replacement["PROCESS_KEY"] = "mutated"
+    assert paths.env_value("PROCESS_KEY") == "original"
+    assert updated.env_value("PROCESS_KEY") == "replacement"
+    for snapshot, expected_digest in ((paths, original_digest), (updated, updated_digest)):
+        assert snapshot.env_value("DOTENV_KEY") == "file-value"
+        assert snapshot.env_digest == expected_digest
+        # A new snapshot recomputes the digest from the frozen values, not a cached value.
+        assert replace(snapshot).env_digest == expected_digest
+        with pytest.raises(TypeError):
+            snapshot.process_env["PROCESS_KEY"] = "mutated"
+        with pytest.raises(TypeError):
+            snapshot.env_file_values["DOTENV_KEY"] = "mutated"
 
 
 def test_control_state_defaults_under_storage_root(tmp_path: Path) -> None:

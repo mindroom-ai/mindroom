@@ -1738,9 +1738,3 @@ def dashboard_config_schema() -> dict[str, Any]:
 def redact_authored_config(payload: dict[str, Any]) -> dict[str, Any]:
     """Redact one authored config payload for display, letting the config schema decide for typed fields."""
     return cast("dict[str, Any]", redact_config_for_display(payload, dashboard_config_schema()))
-
-
-def failed_config_source_fingerprint(exc: BaseException) -> str | None:
-    """Read optional source metadata attached by the config loader after parsing succeeds."""
-    fingerprint = getattr(exc, "config_source_fingerprint", None)
-    return fingerprint if isinstance(fingerprint, str) else None

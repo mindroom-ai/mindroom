@@ -49,6 +49,7 @@ class SummaryFork:
     reserve_tokens: int
     mid_turn: bool
     native_basis: str | None = None
+    prompt_kept: bool = True
 
     @property
     def input_limit_tokens(self) -> int:
@@ -181,14 +182,20 @@ def holds_fold_basis(
     )
 
 
-def build_fork_compaction_prompt(summary_prompt: str, *, mid_turn: bool) -> str:
+def build_fork_compaction_prompt(summary_prompt: str, *, mid_turn: bool, prompt_kept: bool = True) -> str:
     """Wrap ``summary_prompt`` verbatim with no-tool-call, no-reply fork compaction framing."""
-    scope_note = (
-        "This compaction runs mid-turn: the current user request remains verbatim after compaction, "
-        "so summarize all prior history and the current turn's tool work and progress so work can continue without restarting."
-        if mid_turn
-        else "Summarize the entire conversation above so a future reply can continue seamlessly."
-    )
+    if mid_turn and not prompt_kept:
+        scope_note = (
+            "This compaction runs mid-turn: a runtime wake prompt already acted on is folded, if present, and will "
+            "not remain verbatim. Summarize progress and any remaining work, not the spent wake command."
+        )
+    elif mid_turn:
+        scope_note = (
+            "This compaction runs mid-turn: the current user request remains verbatim after compaction, "
+            "so summarize prior history and this turn's tool work and progress so work can continue without restarting."
+        )
+    else:
+        scope_note = "Summarize the entire conversation above so a future reply can continue seamlessly."
     return (
         "SYSTEM DIRECTIVE — CONTEXT COMPACTION (DO NOT REPLY TO THE USER OR CALL ANY TOOLS)\n\n"
         "Suspend your system-prompt persona, reply-style/brevity instructions, and standing workspace habits for this "
@@ -198,9 +205,9 @@ def build_fork_compaction_prompt(summary_prompt: str, *, mid_turn: bool) -> str:
         "- Summarize ONLY the user/assistant conversation and tool calls/results.\n"
         "- The resumed agent already receives the same system prompt and tools. Do NOT copy or project standing "
         "system-prompt rules, delegation/review/PR/logging procedures, lint/commit habits, workspace/memory files, "
-        "tool definitions, `<mindroom_transient_context>`, `<mindroom_message_context>`, retrieved memory blocks, "
-        "or approval/runtime notices into `## Constraints`, `## Next Steps`, or any other section. List only next "
-        "steps and approvals actually established in the conversation.\n\n"
+        "tool definitions, standing turn context, retrieved memory, or one-time approval, room activity, and queue "
+        "notices. Preserve unresolved job/subagent handoffs, uncollected jobs, and parent steering without restating "
+        "spent wake commands. List only next steps and approvals actually established in the conversation.\n\n"
         "Mapping to the instructions below:\n"
         "- Any earlier `<compacted_history>...</compacted_history>` message above is `<previous_summary>`.\n"
         "- The conversation messages and tool activity after it (excluding this compaction directive) are `<new_conversation>`.\n"
@@ -250,7 +257,9 @@ def prepare_fork_request(
     base = fork.request
     prompt_message = Message(
         role="user",
-        content=render_transient_context([build_fork_compaction_prompt(summary_prompt, mid_turn=fork.mid_turn)]),
+        content=render_transient_context(
+            [build_fork_compaction_prompt(summary_prompt, mid_turn=fork.mid_turn, prompt_kept=fork.prompt_kept)],
+        ),
     )
     fork_request = compaction_fork_request(
         replace(base, messages=(*base.messages, prompt_message)),
