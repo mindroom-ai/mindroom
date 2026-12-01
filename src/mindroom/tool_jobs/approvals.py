@@ -20,7 +20,7 @@ from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.event_journal import tool_job_run_id
 from mindroom.llm.runs import ToolExecution
 from mindroom.tool_jobs.control import job_checkpoint, job_stopped_by_shutdown
-from mindroom.tool_jobs.runtime import BackgroundOutcome
+from mindroom.tool_jobs.runtime import PRE_EXECUTION_APPROVAL_KEY, BackgroundOutcome
 from mindroom.tool_system.tool_function import (
     EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
     POLICY_CONFIRMATION_APPROVAL_TYPE,
@@ -49,16 +49,22 @@ async def ask_job_approvals(
     config: Config,
     runtime_paths: RuntimePaths,
     response_event_id: str | None,
+    pre_execution: bool = False,
 ) -> tuple[tuple[bool, str | None], ...]:
     """Ask the requester about each planned call through cards the job owns, and wait for every decision.
 
     ``response_event_id`` names the reply event whose tool calls these are, which each card then names.
+    ``pre_execution`` marks an open wait for a standalone tool job that has not yet run its call.
     Returns each call's decision and denial reason, in order. Any exit before then, a cancellation or a failure,
     stops the card requests still open; the saves of the job's cancel request and end deny the cards already posted.
     """
     gated = any(call.decision is None for call in calls)
     if gated:
-        await runtime.set_awaiting_approval(job_id, awaiting=True)
+        await runtime.set_awaiting_approval(
+            job_id,
+            awaiting=True,
+            pre_execution_approval=True if pre_execution else None,
+        )
     decisions = [
         asyncio.ensure_future(
             _decide(
@@ -79,8 +85,8 @@ async def ask_job_approvals(
         # Cancellation or a failed card ends this wait; the job's end denies its cards, so none may post after it.
         await run_coroutine_until_complete(_end_wait(decisions))
         raise
-    if gated:
-        await runtime.set_awaiting_approval(job_id, awaiting=False)
+    # A relaunched workflow child may still be saved as waiting even if policy now decides every call.
+    await runtime.set_awaiting_approval(job_id, awaiting=False, pre_execution_approval=False if pre_execution else None)
     job_checkpoint(approval=True)
     return tuple(decided)
 
@@ -130,6 +136,7 @@ async def ask_tool_call_approval(
         config=config,
         runtime_paths=runtime_paths,
         response_event_id=response_event_id,
+        pre_execution=True,
     )
     return decision
 
@@ -188,7 +195,11 @@ async def _end_wait(decisions: Sequence[asyncio.Future[tuple[bool, str | None]]]
 
 def end_tool_call_approval(job: BackgroundJob) -> BackgroundOutcome | None:
     """Leave a stopped tool call unrun when a shutdown or restart stopped the job while it waited for its approval."""
-    if job.status == "awaiting_approval" and job_stopped_by_shutdown():
+    if (
+        job.status == "awaiting_approval"
+        and job.adapter.get(PRE_EXECUTION_APPROVAL_KEY) is True
+        and job_stopped_by_shutdown()
+    ):
         # The approval is the job's first phase, so unlike other interrupted work its call has no effects to check.
         return BackgroundOutcome("interrupted", _INTERRUPTED_APPROVAL_REASON)
     return None

@@ -1199,6 +1199,41 @@ async def test_message_the_mid_turn_judge_lets_wait_keeps_the_wait(
 
 
 @pytest.mark.asyncio
+async def test_cancelling_one_human_wait_does_not_leave_its_job_waiting(tmp_path: Path) -> None:
+    """An inner call can be cancelled without stopping the job that ran it."""
+    runtime = await tool_job_runtime(tmp_path)
+    entered, cancel_call, unwound, finish = (asyncio.Event() for _ in range(4))
+
+    async def wait_for_secret() -> None:
+        async with runtime.human_decision_wait("work", kind="secret"):
+            entered.set()
+            await asyncio.Event().wait()
+
+    async def operation() -> BackgroundOutcome:
+        async with asyncio.TaskGroup() as calls:
+            call = calls.create_task(wait_for_secret())
+            await cancel_call.wait()
+            call.cancel()
+        unwound.set()
+        await finish.wait()
+        return BackgroundOutcome("completed", "done")
+
+    owner = job_owner()
+    try:
+        await start_job(runtime, "work", tool_name="tool", depth=0, adapter={}, owner=owner, operation=operation)
+        await asyncio.wait_for(entered.wait(), JOB_TEST_TIMEOUT)
+        assert runtime.waiting_on_by_job() == {"work": "secret"}
+        cancel_call.set()
+        await asyncio.wait_for(unwound.wait(), JOB_TEST_TIMEOUT)
+        assert (await lookup(runtime, "work", owner=owner, depth=0)).status == "running"
+        assert runtime.waiting_on_by_job() == {}
+        finish.set()
+        await wait_for_status(runtime, "work", "completed")
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_a_job_change_keeps_the_mid_turn_judgment_its_wait_awaits(tmp_path: Path) -> None:
     """A job that changes while the judge decides keeps that one judgment, whose answer still releases the wait."""
     runtime = await tool_job_runtime(tmp_path)

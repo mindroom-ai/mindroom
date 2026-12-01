@@ -800,7 +800,8 @@ async def test_human_decision_wait_enters_during_slow_approval_inside_managed_jo
 
     class FakeJobRuntime:
         @asynccontextmanager
-        async def human_decision_wait(self, job_id: str) -> AsyncIterator[None]:
+        async def human_decision_wait(self, job_id: str, *, kind: str) -> AsyncIterator[None]:
+            assert kind == "desktop"
             events.append(f"enter:{job_id}")
             wait_entered.set()
             try:

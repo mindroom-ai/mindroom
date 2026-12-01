@@ -540,6 +540,7 @@ class ToolJobRuntimeCoordinator:
                 live if enabled else (),
                 awaited=runtime.awaited_job_ids(),
                 ended_rooms=ended_rooms,
+                waiting_on=runtime.waiting_on_by_job(),
             )
 
     async def stop(self) -> None:
@@ -583,6 +584,7 @@ class ToolJobRuntimeCoordinator:
             runtime.live_jobs(),
             awaited=runtime.awaited_job_ids(),
             ended_rooms=runtime.ended_rooms(),
+            waiting_on=runtime.waiting_on_by_job(),
         )
         await self._admit_follow_ups(self.runtime)
 

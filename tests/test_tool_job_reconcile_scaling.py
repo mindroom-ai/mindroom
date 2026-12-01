@@ -62,6 +62,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
     from pathlib import Path
 
+    from mindroom.tool_jobs.runtime import JobWaitingOn
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 type _Op = Callable[[], Awaitable[BackgroundOutcome]]
@@ -193,12 +194,16 @@ async def test_reconcile_scales_with_live_jobs_and_skips_idle_cleared_rooms(
         ret_c, st_c, cnt_c = [], [], []
         o_ret, o_st, o_cnt = rt.retained_jobs, publication._job_state, publication._jobs_state_content
         monkeypatch.setattr(rt, "retained_jobs", lambda: (ret_c.append(1), o_ret())[1])
-        monkeypatch.setattr(publication, "_job_state", lambda j: (st_c.append(j.job_id), o_st(j))[1])
+
+        def spy_state(job: BackgroundJob, *, waiting_on: JobWaitingOn | None = None) -> dict[str, object]:
+            st_c.append(job.job_id)
+            return o_st(job, waiting_on=waiting_on)
 
         def spy_cnt(jobs: Sequence[BackgroundJob], **kw: object) -> dict[str, object]:
             cnt_c.append((len(jobs), all(j.status not in TERMINAL_STATUSES for j in jobs)))
             return o_cnt(jobs, **kw)  # type: ignore[arg-type]
 
+        monkeypatch.setattr(publication, "_job_state", spy_state)
         monkeypatch.setattr(publication, "_jobs_state_content", spy_cnt)
 
         grants.clear()
@@ -369,7 +374,7 @@ async def test_index_transitions_lifecycle_claims_and_expiry(tmp_path: Path) -> 
         _, claim_a = await rt.start("job-a", tool_name="t", depth=0, adapter={"v": 1}, owner=owner_a, operation=op_a)
         await rt.set_awaiting_approval("job-a", awaiting=True)
         await rt.set_awaiting_approval("job-a", awaiting=False)
-        async with rt.human_decision_wait("job-a"):
+        async with rt.human_decision_wait("job-a", kind="user"):
             await _assert_indexes(rt)
         await rt.save_adapter("job-a", v=2)
 
@@ -647,6 +652,10 @@ class _FullScanOracle:
         retained = rt.retained_jobs()
         ended_rooms = await _expected_ended_rooms(rt)
         awaited = frozenset(jid for jid, e in rt._entries.items() if e.claim is not None)
+        # The randomized harness opens only approval-card waits.
+        waiting_on: dict[str, JobWaitingOn] = {
+            jid: "approval" for jid, e in rt._entries.items() if e.approval_cards_open
+        }
         writes: list[tuple[str, str, dict[str, object]]] = []
         groups: dict[tuple[str, str], list[BackgroundJob]] = {pair: [] for pair in self.published}
         for pair in ended_rooms:
@@ -657,7 +666,7 @@ class _FullScanOracle:
         for (agent, room_id), group in groups.items():
             pub = self.published.get((agent, room_id))
             listed = set() if pub is None else {str(item["job_id"]) for item in pub["jobs"]}  # type: ignore[attr-defined]
-            content = _jobs_state_content(group, awaited=awaited, listed_before=listed)
+            content = _jobs_state_content(group, awaited=awaited, listed_before=listed, waiting_on=waiting_on)
             has_terminal = (agent, room_id) in ended_rooms
             if pub is None and not has_terminal:
                 pub = _EMPTY
