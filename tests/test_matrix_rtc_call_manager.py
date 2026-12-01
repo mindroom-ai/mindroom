@@ -28,6 +28,7 @@ from structlog.testing import capture_logs
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.agent_reply_membership_sync import AgentReplyMembershipSync
+from mindroom.ai_policy import AIPolicyError
 from mindroom.bot import AgentBot
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
@@ -40,7 +41,7 @@ from mindroom.config.calls import (
     RealtimeCallProfile,
 )
 from mindroom.config.main import Config
-from mindroom.config.memory import MemoryConfig
+from mindroom.config.memory import MemoryConfig, MemorySearchConfig
 from mindroom.config.models import ModelConfig
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.voice import SpeechServiceConfig
@@ -4350,10 +4351,17 @@ async def test_late_call_finalization_uses_pinned_config_and_published_policy(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("deny_incoming", [False, True])
-async def test_shutdown_keeps_the_real_file_memory_reference(tmp_path: Path, deny_incoming: bool) -> None:
-    """A file-memory agent always records the relative transcript reference, even on a kill-switch restart."""
+async def test_shutdown_keeps_the_real_file_memory_reference(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    deny_incoming: bool,
+) -> None:
+    """Local call memory is always saved, but its semantic refresh must honor an incoming denial."""
     config = _config()
     config.agents["helper"].memory_backend = "file"
+    config.memory.search = MemorySearchConfig(mode="semantic", include=["calls/*.md"], include_entrypoint=True)
+    refresh = AsyncMock()
+    monkeypatch.setattr("mindroom.knowledge.refresh_runner.refresh_knowledge_binding_in_subprocess", refresh)
     client = _client()
     client.room_get_state.return_value = _state_response(_remote_member_event())
     bridge = FakeBridge()
@@ -4369,13 +4377,26 @@ async def test_shutdown_keeps_the_real_file_memory_reference(tmp_path: Path, den
     transcript = _record_two_minute_exchange(bridge)
 
     incoming = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
-    with incoming_reload_config(runtime, incoming) if deny_incoming else nullcontext():
-        await manager.shutdown()
+    scheduler = runtime._knowledge_refresh_scheduler
+    try:
+        with capture_logs() as logs, incoming_reload_config(runtime, incoming) if deny_incoming else nullcontext():
+            await manager.shutdown()
+            await asyncio.gather(*scheduler._tasks.values(), return_exceptions=True)
+    finally:
+        await scheduler.shutdown()
 
     assert transcript.path.read_text(encoding="utf-8").endswith("Booked\n")
     memory = (transcript.reference_root / "MEMORY.md").read_text(encoding="utf-8")
     assert f"Transcript: calls/{transcript.path.name}" in memory
     assert "Book the train" not in memory
+    if deny_incoming:
+        refresh.assert_not_awaited()
+        assert any(
+            log["event"] == "Background knowledge refresh failed" and isinstance(log.get("exc_info"), AIPolicyError)
+            for log in logs
+        )
+    else:
+        refresh.assert_awaited_once()
 
 
 @pytest.mark.asyncio

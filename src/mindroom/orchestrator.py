@@ -83,6 +83,7 @@ from mindroom.response_admission import ResponseAdmissionGate
 from mindroom.runtime_shutdown import (
     CONFIG_RELOAD_SHUTDOWN,
     ORDERLY_SHUTDOWN,
+    effective_policy_config,
     gather_shutdown_phase,
     incoming_reload_config,
     run_process_shutdown_closers,
@@ -395,7 +396,7 @@ class _MultiAgentOrchestrator:
             hook_bindings=self.service_hook_bindings,
         )
         self._knowledge_refresh_scheduler = runtime_refresh_scheduler(self.runtime_paths)
-        self._knowledge_refresh_scheduler.config_provider = lambda: self.config
+        self._knowledge_refresh_scheduler.config_provider = lambda: effective_policy_config(self, self.config)
         self._knowledge_source_watcher = KnowledgeSourceWatcher(self._knowledge_refresh_scheduler, self.runtime_paths)
         self.agent_reply_membership_sync = AgentReplyMembershipSync(
             self.agent_reply_memberships,
