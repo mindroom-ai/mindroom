@@ -159,7 +159,7 @@ def _native_anchor(
 
 type _Complete = Callable[[CompactionOutcome], Awaitable[CompactionOutcome]]
 type _Progress = Callable[[CompactionLifecycleProgress], Awaitable[None]]
-type NativeReplyAttempt = tuple[int, Callable[[_Progress | None, _Complete | None], Awaitable[CompactionOutcome]]]
+type _NativeReplyAttempt = tuple[int, Callable[[_Progress | None, _Complete | None], Awaitable[CompactionOutcome]]]
 
 
 async def prepare_native_before_reply(
@@ -169,7 +169,7 @@ async def prepare_native_before_reply(
     plan: ResolvedHistoryExecutionPlan,
     runs: Sequence[AnyRunRecord],
     request: ModelRequest,
-) -> NativeReplyAttempt | None:
+) -> _NativeReplyAttempt | None:
     """Preflight the persisted prefix before the caller starts any foreground compaction notices."""
     trigger, fit_limit, session = plan.trigger_tokens, plan.fit_limit_tokens, context.session
     if session is None or trigger is None or fit_limit is None:

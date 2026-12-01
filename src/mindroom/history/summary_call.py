@@ -291,7 +291,7 @@ async def _request_summary(
 
 
 @timed("system_prompt_assembly.history_prepare.compaction.summary_model_request")
-async def request_compaction_turn(
+async def _request_compaction_turn(
     *,
     model: ModelProvider,
     request: ModelRequest,
@@ -327,7 +327,7 @@ async def request_native_compaction(
 ) -> tuple[dict[str, Any], MessageMetrics]:
     """Request one replayable checkpoint and reject incomplete, rewritten, or non-compaction replies."""
     assert request.native_compaction is not None
-    turn = await request_compaction_turn(
+    turn = await _request_compaction_turn(
         model=model,
         request=request,
         timeout_seconds=timeout_seconds,
@@ -355,7 +355,7 @@ async def request_compaction_summary(
     reject_tool_calls: bool = False,
 ) -> str:
     """Return a completed text summary, never a provider-native checkpoint."""
-    turn = await request_compaction_turn(
+    turn = await _request_compaction_turn(
         model=model,
         request=request,
         timeout_seconds=timeout_seconds,
