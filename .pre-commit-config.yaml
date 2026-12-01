@@ -42,13 +42,6 @@ repos:
         files: ^(src/|vulture_whitelist\.py$)
         pass_filenames: false
 
-      - id: update-readme-docs
-        name: Update README documentation
-        entry: bash -c 'env -u VIRTUAL_ENV uv run --all-extras markdown-code-runner README.md'
-        language: system
-        pass_filenames: false
-        files: ^(src/mindroom/commands\.py|README\.md)$
-
       - id: sync-config-models
         name: Regenerate the hosted instance seed config from the config init starter
         entry: bash -c 'env -u VIRTUAL_ENV uv run --all-extras python scripts/sync_config.py'
@@ -61,7 +54,7 @@ repos:
         entry: bash -c 'TERM=dumb NO_COLOR=1 env -u VIRTUAL_ENV uv run --all-extras python docs/run_markdown_code_runner.py'
         language: system
         pass_filenames: false
-        files: ^(docs/|src/mindroom/|pyproject\.toml$|uv\.lock$)
+        files: ^(docs/|src/mindroom/|README\.md$|pyproject\.toml$|uv\.lock$)
 
       - id: generate-skill-references
         name: Regenerate mindroom-docs skill references
@@ -101,7 +94,7 @@ repos:
 
       - id: check-commit-attribution
         name: Reject AI agent attribution in commit messages
-        entry: python3 .github/scripts/check_commit_attribution.py
+        entry: uv run --no-project python .github/scripts/check_commit_attribution.py
         language: system
         stages: [commit-msg]
 
