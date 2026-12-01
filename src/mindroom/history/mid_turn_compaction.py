@@ -60,7 +60,12 @@ from mindroom.history.tool_pruning import (
 )
 from mindroom.history.types import owner_scope
 from mindroom.hooks import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE, TurnIntent
-from mindroom.llm.messages import is_ephemeral_turn_context, is_parent_steering_message, is_queued_notice_message
+from mindroom.llm.messages import (
+    is_ephemeral_turn_context,
+    is_media_follow_up,
+    is_parent_steering_message,
+    is_queued_notice_message,
+)
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.lanes import run_session_storage_operation
@@ -154,7 +159,8 @@ class _Layout:
     # This turn's folded messages, oldest first, with each tool batch whole.
     folded: tuple[Message, ...]
     prompt: Message | None
-    folded_wake_prompt: bool  # A job follow-up whose wake prompt folds now or has already folded.
+    prompt_kept: bool
+    prompt_folded: bool  # A job follow-up whose wake prompt folds now or has already folded.
     previous_run_local_summary: str | None
 
 
@@ -448,7 +454,7 @@ def _mid_turn_fork(policy: _Policy, live_request: ModelRequest, layout: _Layout)
         context_window=plan.compaction_context_window,
         reserve_tokens=plan.reserve_tokens,
         mid_turn=True,
-        prompt_kept=not layout.folded_wake_prompt,
+        prompt_kept=not layout.prompt_folded,
     )
 
 
@@ -530,6 +536,8 @@ async def _summarize(
                     compacted_run_count=compacted_run_count,
                 )
                 _apply_rewrite(messages, rewritten, prompt_to_mark, layout, record)
+                if compaction.turn_recorder is not None and layout.prompt_folded:
+                    compaction.turn_recorder.record_folded_tool_calls((), prompt_folded=True)
                 await emit_compaction_hook(
                     event_name=EVENT_COMPACTION_AFTER,
                     scope=compaction.scope,
@@ -639,7 +647,7 @@ async def _compact_scope(
         summary_message, rewritten, prompt_to_mark = prepared
         committed_summary.append(summary_message)
         if compaction.turn_recorder is not None:
-            compaction.turn_recorder.record_folded_tool_calls(folded_calls)
+            compaction.turn_recorder.record_folded_tool_calls(folded_calls, prompt_folded=layout.prompt_folded)
         _apply_rewrite(messages, rewritten, prompt_to_mark, layout, record)
 
     plan = inputs.execution_plan
@@ -770,13 +778,15 @@ def _layout(messages: list[Message], prompt_id: str | None, *, scoped: bool, fol
             history.extend(exchange)
         else:
             folded.extend(exchange)
+    prompt_kept = prompt is not None and any(message is prompt for message in kept)
     return _Layout(
         leading=leading,
         kept=tuple(kept),
         history=tuple(history),
         folded=tuple(folded),
         prompt=prompt,
-        folded_wake_prompt=fold_seen_prompt and not any(message is prompt for message in kept),
+        prompt_kept=prompt_kept,
+        prompt_folded=fold_seen_prompt and not prompt_kept,
         previous_run_local_summary=previous,
     )
 
@@ -800,11 +810,9 @@ def _exchanges(messages: Sequence[Message]) -> list[list[Message]]:
 
 
 def _current_prompt(messages: Sequence[Message], prompt_id: str | None) -> Message | None:
-    """Return the turn's current user message: the one bound by id, else the first stored user message of the turn."""
+    """Return the bound prompt, or infer it from the turn's messages only when there is no bound id."""
     if prompt_id is not None:
-        match = next((message for message in reversed(messages) if message.id == prompt_id), None)
-        if match is not None:
-            return match
+        return next((message for message in reversed(messages) if message.id == prompt_id), None)
     return next(
         (
             message
@@ -812,6 +820,7 @@ def _current_prompt(messages: Sequence[Message], prompt_id: str | None) -> Messa
             if message.role == "user"
             and not message.from_history
             and not message.is_turn_context
+            and not is_media_follow_up(message)
             and not is_compaction_summary(message)
             and not is_queued_notice_message(message)
             and not is_parent_steering_message(message)
@@ -831,13 +840,9 @@ def _snapshots(record: AnyRunRecord, layout: _Layout, inputs: HistoryPreparation
     """
     snapshots: list[RunRecord] = []
     budget_tokens = inputs.execution_plan.summary_input_budget_tokens or 0
-    folded = layout.folded
-    for index, message in enumerate(folded):
-        lead = (
-            (_prompt_context(layout.prompt, budget_tokens),)
-            if index == 0 and layout.prompt is not None and any(message is layout.prompt for message in layout.kept)
-            else ()
-        )
+    prompt = layout.prompt if layout.prompt_kept else None
+    for index, message in enumerate(layout.folded):
+        lead = (_prompt_context(prompt, budget_tokens),) if index == 0 and prompt is not None else ()
         # The run's metadata is the same for every message, so only the first snapshot shows it to the summarizer.
         metadata = deepcopy(record.metadata) if index == 0 else None
         snapshots.append(_snapshot_run(record, [*lead, message], metadata))

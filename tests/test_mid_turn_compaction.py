@@ -31,6 +31,7 @@ from mindroom.constants import (
 from mindroom.custom_tools.compact_context import CompactContextTools
 from mindroom.helper_usage import HelperUsageOwner, helper_usage_owner_context
 from mindroom.history import compaction, mid_turn_compaction
+from mindroom.history.interrupted_replay import persist_interrupted_replay_snapshot, stored_turn_input
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.replay import configured_replay_plan, estimate_summary_text_tokens, prompt_visible_history
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
@@ -63,9 +64,10 @@ from mindroom.hooks import (
     render_transient_context,
 )
 from mindroom.knowledge.utils import KnowledgeAvailability, KnowledgeAvailabilityDetail
+from mindroom.llm.errors import ProviderError
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import File, Image
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.messages import Message, MessageMeta, is_media_follow_up
 from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE
 from mindroom.llm.provider import (
     Capabilities,
@@ -94,12 +96,13 @@ from mindroom.tool_system.runtime_context import (
     detached_requester_context,
     tool_runtime_context,
 )
+from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_origin import TurnIntent
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY, run_usage_snapshot
 from tests.conftest import install_model_providers, prepare_history_for_run_for_test, seed_session
-from tests.fakes.scripted_model import ScriptedModel, answer, calls, estimate_only_model, tool_call, usage
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, estimate_only_model, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.history_helpers import (
     TEST_AGENT_SCOPE,
@@ -2454,11 +2457,16 @@ async def test_seen_job_wake_folds_without_replay(tmp_path: Path, summary_calls:
         """Read the finished job's result."""
         return "The build passed."
 
+    def render_chart() -> ToolValue:
+        """Render a chart of the finished job."""
+        return ToolValue(content="Build chart", images=(Image(content=b"image", mime_type="image/png"),))
+
     model = ScriptedModel(
         [
             calls(tool_call("collect_result", "collect")),
             calls(tool_call("compact_context", "compact-1")),
-            calls(tool_call("compact_context", "compact-2")),
+            # The chart's media follow-up arrives before the second fold but after the last assistant answer.
+            calls(tool_call("render_chart", "chart"), tool_call("compact_context", "compact-2")),
             answer("Build passed."),
             answer("You're welcome."),
         ],
@@ -2468,7 +2476,7 @@ async def test_seen_job_wake_folds_without_replay(tmp_path: Path, summary_calls:
         config,
         paths,
         storage,
-        tools=[collect_result],
+        tools=[collect_result, render_chart],
         extra_toolkits=(_compact_context_toolkit(config, paths),),
         system_messages=(system,),
     )
@@ -2480,6 +2488,7 @@ async def test_seen_job_wake_folds_without_replay(tmp_path: Path, summary_calls:
     assert initial.messages[-2:] == (retained, job)
     for request in (first_compacted, last_compacted):
         assert all(message.id not in {prompt.id, job.id} for message in request.messages)
+        assert not any(is_media_follow_up(message) for message in request.messages)
         leading, summary, standing = request.messages
         assert leading == system
         assert is_scope_summary(summary)
@@ -2493,6 +2502,11 @@ async def test_seen_job_wake_folds_without_replay(tmp_path: Path, summary_calls:
     first_fold, second_fold = folds_of(storage, TEST_AGENT_SCOPE.key)
     assert first_fold.run_id == second_fold.run_id == record.run_id
     assert first_fold.messages[:2] == [prompt.to_dict(), job.to_dict()]  # No summary_follows marker on the prompt.
+    [media] = [message for raw in second_fold.messages if is_media_follow_up(message := Message.from_dict(raw))]
+    assert media.images
+    assert not summary_follows(media)
+    # Legacy resumes without a bound prompt ID must also ignore tool media when inferring the prompt.
+    assert mid_turn_compaction._layout([media], None, scoped=True).prompt is None
 
     await _run(agent, "Thanks")
 
@@ -2500,6 +2514,68 @@ async def test_seen_job_wake_folds_without_replay(tmp_path: Path, summary_calls:
         model,
         last_compacted,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("summary_calls")
+@pytest.mark.parametrize("fold", ["unseen", "scoped", "run-local"])
+async def test_interrupted_job_follow_up_only_replays_an_unfolded_wake(tmp_path: Path, fold: str) -> None:
+    config, paths = _config(tmp_path, context_window=48_000)
+    storage = create_session_storage("test_agent", config, paths, execution_identity=None)
+    context, _ = _observed_compaction_hooks(config, paths)
+    system = Message(role="system", content="Help with the current task.")
+    wake = BACKGROUND_JOBS_FOLLOW_UP_PROMPT
+    metadata = {TURN_INTENT_RUN_METADATA_KEY: TurnIntent.JOB_FOLLOW_UP.value}
+    recorder = TurnRecorder()
+    recorder.start(user_message=wake, user_message_is_structured=False, run_metadata=metadata)
+
+    async def reject_request() -> Never:
+        msg = "Provider rejected the request"
+        raise ProviderError(msg, provider="Synthetic")
+
+    compact = [calls(tool_call("compact_context", "compact"))] if fold != "unseen" else []
+    model = ScriptedModel([*compact, [Await(reject_request)], answer("Continuing.")])
+    agent = _scoped_agent(
+        model,
+        config,
+        paths,
+        storage,
+        folds_into_scope=fold == "scoped",
+        extra_toolkits=(_compact_context_toolkit(config, paths),),
+        system_messages=(system,),
+        turn_recorder=recorder,
+    )
+    with tool_runtime_context(context), pytest.raises(ProviderError, match="Provider rejected"):
+        await _run(agent, wake, metadata=metadata)
+
+    [failed] = agent.records
+    recorder.record_interrupted(
+        run_id=failed.run_id,
+        run_metadata=failed.metadata,
+        assistant_text=None,
+        completed_tools=(),
+        interrupted_tools=(),
+        original_status=failed.status,
+        turn_input=stored_turn_input(failed.messages),
+    )
+    session = storage.load_session("session-1")
+    assert session is not None
+    persist_interrupted_replay_snapshot(
+        storage=storage,
+        session=session,
+        run_id=failed.run_id,
+        snapshot=recorder.interrupted_snapshot(),
+    )
+    await _run(agent, "What's next?")
+
+    messages = model.requests[-1].messages
+    assert any(message.content == wake for message in messages) is (fold == "unseen")
+    leading, wake_or_summary, interrupted, next_prompt = messages
+    assert leading == system
+    assert is_compaction_summary(wake_or_summary) is (fold != "unseen")
+    assert interrupted.role == "assistant"
+    assert "turn failed before completion" in interrupted.get_content_string()
+    assert next_prompt.content == "What's next?"
 
 
 @pytest.mark.asyncio

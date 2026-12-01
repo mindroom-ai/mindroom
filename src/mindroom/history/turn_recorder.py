@@ -26,8 +26,8 @@ type _TurnOutcome = Literal["pending", "completed", "skipped", "suspended", "int
 class TurnRecorder:
     """What one top-level turn was asked, how it ended, and what an interruption keeps of it.
 
-    Only the turn driver writes it, besides the run's mid-turn compaction, which notes the calls a fold summarized, and
-    a voice call, which seeds the transcript it answers; callers read it once the turn ended.
+    Only the turn driver writes it, besides mid-turn compaction, which notes a folded wake prompt and calls, and a voice
+    call, which seeds the transcript it answers; callers read it once the turn ended.
     """
 
     user_message: str = ""
@@ -42,6 +42,7 @@ class TurnRecorder:
     # Tool calls a mid-turn compaction folded into its summary; an interrupted record leaves these calls out. The stored
     # folds name the attempt that made them, so only this set knows the folds of the turn's earlier attempts.
     folded_tool_call_ids: set[str] = field(default_factory=set)
+    prompt_folded: bool = False
     # The input around the prompt that an interrupted turn's run stores, which its record keeps.
     turn_input: TurnInput = NO_TURN_INPUT
 
@@ -53,9 +54,10 @@ class TurnRecorder:
         self.user_message_is_structured = user_message_is_structured
         self.run_metadata = dict(run_metadata)
 
-    def record_folded_tool_calls(self, tool_call_ids: Iterable[str]) -> None:
-        """Remember tool calls a mid-turn compaction folded, so an interrupted record keeps only the work after it."""
+    def record_folded_tool_calls(self, tool_call_ids: Iterable[str], *, prompt_folded: bool = False) -> None:
+        """Keep a wake prompt and tool calls already folded into a summary out of interrupted replay."""
         self.folded_tool_call_ids.update(tool_call_ids)
+        self.prompt_folded = self.prompt_folded or prompt_folded
 
     def record_completed(
         self,
@@ -115,7 +117,7 @@ class TurnRecorder:
     def interrupted_snapshot(self, *, response_event_id: str | None = None) -> InterruptedReplaySnapshot:
         """Build one canonical interrupted snapshot from the recorded facts and the event the reply shows."""
         return build_interrupted_replay_snapshot(
-            user_message=self.user_message,
+            user_message=None if self.prompt_folded else self.user_message,
             user_message_is_structured=self.user_message_is_structured,
             partial_text=self.assistant_text,
             completed_tools=self.completed_tools,
