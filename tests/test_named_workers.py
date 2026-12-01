@@ -1273,7 +1273,7 @@ async def test_cli_catalog_explains_why_named_workers_are_not_offered(
                     call_id=uuid4(),
                     toolkit="shell",
                     function="run_shell_command",
-                    arguments={"args": ["true"], "timeout": 3600, "tail": 100} | hidden,
+                    arguments={"args": ["true"], "kill_after": 3600, "tail": 100} | hidden,
                 ),
             )
             receipt = await settled_receipt(owner, queued["call_id"])
@@ -1420,10 +1420,10 @@ def test_the_shell_offers_named_workers_only_to_an_agent_that_may_run_them(
 
     offered = set(function.parameters["properties"])
     assert ({"worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only"} <= offered) is enabled
-    assert {"args", "tail", "timeout", "workdir"} <= offered
+    assert {"args", "tail", "kill_after", "workdir"} <= offered
     description = function.description or ""
     assert ("mindroom-agent workers run" in description) is enabled
-    assert ("`timeout` applies inside the worker after boot" in description) is enabled
+    assert ("`kill_after` applies inside the worker after boot" in description) is enabled
     assert ("Cold pod startup counts toward `background_after`" in (function.managed_description or "")) is enabled
     assert "background_after" not in description
 

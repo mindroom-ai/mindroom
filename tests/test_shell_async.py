@@ -302,7 +302,7 @@ def test_run_shell_command_schema_accepts_string_or_string_array(tmp_path: Path)
     properties = parameters["properties"]
     args_schema = properties["args"]
 
-    assert list(properties)[:4] == ["args", "tail", "timeout", "workdir"]
+    assert list(properties)[:4] == ["args", "tail", "kill_after", "workdir"]
     assert properties["workdir"]["type"] == "string"
     assert parameters["required"] == ["args"]
     assert "worker" not in properties
@@ -424,7 +424,7 @@ async def test_run_shell_command_returns_after_foreground_exit_with_inherited_pi
     stop_file = tmp_path / "child.stopped"
     command = [sys.executable, "-c", _fork_child_holding_stdio_script(), str(pid_file), str(stop_file)]
     started = time.perf_counter()
-    task = asyncio.create_task(entrypoint(command, timeout=10))
+    task = asyncio.create_task(entrypoint(command, kill_after=10))
     child_pid: int | None = None
 
     try:
@@ -460,7 +460,7 @@ async def test_run_shell_command_nonzero_foreground_exit_with_inherited_pipe_chi
         str(stop_file),
     ]
     started = time.perf_counter()
-    task = asyncio.create_task(entrypoint(command, timeout=10))
+    task = asyncio.create_task(entrypoint(command, kill_after=10))
     child_pid: int | None = None
 
     try:
@@ -695,12 +695,12 @@ async def test_run_shell_command_workdir_changes_only_the_command_cwd(tmp_path: 
 
     result = await entrypoint(
         'printf "%s|%s" "$PWD" "$MINDROOM_AGENT_WORKSPACE"',
-        timeout=5,
+        kill_after=5,
         workdir=str(target) if absolute else target.name,
     )
 
     assert result == f"{target.resolve()}|{workspace.resolve()}"
-    assert await entrypoint(["pwd", "-P"], timeout=5) == str(workspace.resolve())
+    assert await entrypoint(["pwd", "-P"], kill_after=5) == str(workspace.resolve())
 
 
 @pytest.mark.asyncio
@@ -711,7 +711,7 @@ async def test_run_shell_command_relative_workdir_without_base(tmp_path: Path, m
     entrypoint = _get_toolkit(tmp_path).functions["run_shell_command"]
     monkeypatch.chdir(tmp_path)
 
-    assert await entrypoint(["pwd", "-P"], timeout=5, workdir=target.name) == str(target.resolve())
+    assert await entrypoint(["pwd", "-P"], kill_after=5, workdir=target.name) == str(target.resolve())
 
 
 @pytest.mark.asyncio
@@ -736,7 +736,7 @@ async def test_run_shell_command_workdir_uses_final_home(
     call_changes = {"configured": {}, "call": {"HOME": str(tmp_path / "call")}, "ambient": {"HOME": None}}
 
     with collected_tool_environment(ToolEnvironment(values=call_changes[home_source])):
-        result = await tool.functions["run_shell_command"](["pwd", "-P"], timeout=5, workdir=workdir)
+        result = await tool.functions["run_shell_command"](["pwd", "-P"], kill_after=5, workdir=workdir)
 
     assert result == str(target.resolve())
 
@@ -768,7 +768,7 @@ async def test_run_shell_command_refuses_invalid_workdir_before_spawn(
     tool = shell_tools()(base_dir=tmp_path, runtime_paths=_make_runtime_paths(tmp_path), allow_without_worker=True)
 
     with patch.object(type(tool), "_command_runner") as runner, structured_tool_result() as metadata:
-        result = await tool.functions["run_shell_command"](["pwd"], timeout=5, workdir=workdir)
+        result = await tool.functions["run_shell_command"](["pwd"], kill_after=5, workdir=workdir)
 
     assert isinstance(result, ToolOutcome)
     assert result.is_error
@@ -1149,7 +1149,7 @@ async def test_run_shell_command_stops_a_command_past_its_timeout(tmp_path: Path
     )
     entrypoint = tool.functions["run_shell_command"]
 
-    result = await entrypoint(["bash", "-c", "echo started; sleep 300"], timeout=1)
+    result = await entrypoint(["bash", "-c", "echo started; sleep 300"], kill_after=1)
 
     assert result == ToolOutcome(
         content="Stopped after 1s.\nOutput:\nstarted",
@@ -1263,7 +1263,7 @@ async def test_a_command_never_reads_the_terminal_mindroom_runs_in(tmp_path: Pat
     saved_stdin = os.dup(0)
     os.dup2(read_end, 0)
     try:
-        result = await entrypoint("read -r line; echo read:$?", timeout=5)
+        result = await entrypoint("read -r line; echo read:$?", kill_after=5)
     finally:
         os.dup2(saved_stdin, 0)
         for fd in (saved_stdin, read_end, write_end):
@@ -1279,10 +1279,10 @@ async def test_a_timeout_that_is_not_positive_is_rejected_before_the_command_run
     entrypoint = _get_run_shell_command_function(_get_toolkit(tmp_path)).entrypoint
     marker = tmp_path / "ran"
 
-    result = await entrypoint(["touch", str(marker)], timeout=seconds)
+    result = await entrypoint(["touch", str(marker)], kill_after=seconds)
 
     assert result == ToolOutcome(
-        content="Error: timeout must be a positive number of seconds; omit it for the default limit.",
+        content="Error: kill_after must be a positive number of seconds; omit it for the default limit.",
         is_error=True,
     )
     assert not marker.exists()
@@ -1342,7 +1342,7 @@ async def test_scoped_auto_background_untimed_streams_log_and_exits_cleanly(tmp_
         wait = next(line.removeprefix("Wait: ") for line in receipt.splitlines() if line.startswith("Wait: "))
         log_path = workspace.resolve() / rel_log
         assert wait.endswith(f"&& tail -n 200 -- {shlex.quote(str(log_path))}")
-        log_text = await fn.entrypoint(wait, workdir="build", timeout=5)
+        log_text = await fn.entrypoint(wait, workdir="build", kill_after=5)
         assert isinstance(log_text, str)
         assert all(text in log_text for text in ("before-out", "before-err", "after-out", "after-err"))
         assert "[MindRoom: exited with code 0]" in log_text
@@ -1443,7 +1443,7 @@ async def test_scoped_short_timeout_kills_inline_without_backgrounding(tmp_path:
 
     with patch("mindroom.shell.policy._DEFAULT_RUN_TIMEOUT_SECONDS", 2):
         async with shell_background_scope() as scope:
-            result = await fn.entrypoint(["bash", "-c", "echo start; sleep 10"], timeout=1)
+            result = await fn.entrypoint(["bash", "-c", "echo start; sleep 10"], kill_after=1)
             assert result == ToolOutcome(
                 content="Stopped after 1s.\nOutput:\nstart",
                 is_error=True,
@@ -1461,7 +1461,7 @@ async def test_scoped_long_timeout_backgrounds_then_kills_at_deadline(tmp_path: 
 
     with patch("mindroom.shell.policy._DEFAULT_RUN_TIMEOUT_SECONDS", 0.2):
         async with shell_background_scope():
-            receipt = await fn.entrypoint(["bash", "-c", "sleep 10"], timeout=1)
+            receipt = await fn.entrypoint(["bash", "-c", "sleep 10"], kill_after=1)
             assert isinstance(receipt, str)
             pid, rel_log = _parse_background_receipt(receipt)
             assert "It will be stopped after 1s total, or automatically when this turn ends." in receipt
@@ -1640,9 +1640,11 @@ def test_background_rejection_enforces_per_namespace_and_total_caps(monkeypatch:
 
 def test_shell_request_budget_caps_auto_background_wait() -> None:
     """auto_background=True caps foreground request budget at the default wait plus grace."""
-    assert shell_request_budget_seconds("shell", "run_shell_command", {"timeout": 600}) == 630.0
-    assert shell_request_budget_seconds("shell", "run_shell_command", {"timeout": 600}, auto_background=True) == 150.0
-    assert shell_request_budget_seconds("shell", "run_shell_command", {"timeout": 30}, auto_background=True) == 60.0
+    assert shell_request_budget_seconds("shell", "run_shell_command", {"kill_after": 600}) == 630.0
+    assert (
+        shell_request_budget_seconds("shell", "run_shell_command", {"kill_after": 600}, auto_background=True) == 150.0
+    )
+    assert shell_request_budget_seconds("shell", "run_shell_command", {"kill_after": 30}, auto_background=True) == 60.0
     assert shell_request_budget_seconds("shell", "run_shell_command", {}, auto_background=True) == 150.0
 
 
@@ -2048,7 +2050,7 @@ async def test_execute_tool_call_shell_outcome_boundaries(tmp_path: Path, monkey
     for target, args, flags, prefix in (
         (fn, {"args": "kill -KILL $$"}, (True, False), "Exit code -9"),
         (fn, {"args": ["/definitely-missing-xyz"], "worker": "build"}, (True, False), "Exit code 127\nStderr:\n"),
-        (fn, {"args": "echo hi", "timeout": 0}, (True, True), "Error: timeout"),
+        (fn, {"args": "echo hi", "kill_after": 0}, (True, True), "Error: kill_after"),
         (refused_fn, {"args": "echo hi"}, (True, True), "Error: Shell commands run only in a worker"),
         (fn, {"args": "echo ok; echo warn >&2"}, (False, True), "ok\nStderr:\nwarn"),
     ):

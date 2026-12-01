@@ -3714,7 +3714,7 @@ async def test_responses_wire_sets_strict_false_only_when_unset_strict_has_optio
 
     (bash_fn,) = minimal_bash_toolkit().functions
     assert bash_fn.strict is None
-    assert bash_fn.parameters["properties"]["timeout"]["type"] == "integer"
+    assert bash_fn.parameters["properties"]["kill_after"]["type"] == "integer"
 
     tools = [
         bash_fn.definition(),

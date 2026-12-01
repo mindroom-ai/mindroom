@@ -805,7 +805,7 @@ def shell(
         )
         if value is not None
     }
-    arguments: dict[str, object] = {"args": command, "timeout": timeout, "tail": tail, **extra}
+    arguments: dict[str, object] = {"args": command, "kill_after": timeout, "tail": tail, **extra}
     if _durable_mode():
         authored_name = str(name) if name is not None else None
         branch_label = _current_lane().branch_label if name is None else None

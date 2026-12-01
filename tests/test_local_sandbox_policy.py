@@ -551,7 +551,7 @@ async def test_local_sandbox_never_hands_off_to_the_turn_pid_registry(
     async with shell_background_scope() as scope:
         handoff = AsyncMock()
         monkeypatch.setattr(scope.registry, "run_or_background", handoff)
-        assert await function.entrypoint(args="true", timeout=180) == "finished"
+        assert await function.entrypoint(args="true", kill_after=180) == "finished"
         handoff.assert_not_awaited()
         assert not scope.had_backgrounded
     assert run.await_args.kwargs["timeout"] == 180

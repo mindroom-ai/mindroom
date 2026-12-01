@@ -945,7 +945,7 @@ def test_desktop_exposes_folder_actions_and_separate_run_desktop_shell_tool() ->
     shell_fn = toolkit_offers(DesktopTools(), "run_desktop_shell")
     shell_schema = shell_fn.parameters
     assert shell_schema["additionalProperties"] is False
-    assert set(shell_schema["properties"]) == {"args", "tail", "timeout", "cwd"}
+    assert set(shell_schema["properties"]) == {"args", "tail", "kill_after", "cwd"}
     assert shell_schema["required"] == ["args"]
     shell_desc = shell_fn.description or ""
     for phrase in (
