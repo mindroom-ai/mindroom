@@ -177,8 +177,7 @@ def render_parent_handoff(
     grant: bool = True,
 ) -> str:
     """Render notes and validated artifacts, granting them only when presenting a result to the caller."""
-    ordered = sorted(updates, key=lambda note: (note.kind != "blocker", note.seq))
-    lines = [heading, *(f"- {note.kind}: {note.message}" for note in ordered)] if ordered else []
+    lines = [heading, *(f"- {note.kind}: {note.message}" for note in updates)] if updates else []
     artifacts = [
         f"- {record.attachment_id}: {record.filename or record.kind}"
         for record in _parent_records(attachment_ids, grant=grant)

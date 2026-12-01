@@ -31,9 +31,11 @@ from mindroom.constants import (
     TURN_INTENT_RUN_METADATA_KEY,
 )
 from mindroom.custom_tools.compact_context import CompactContextTools
+from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal import approval_arguments_digest
 from mindroom.helper_usage import HelperUsageOwner, helper_usage_owner_context
 from mindroom.history import compaction, mid_turn_compaction
+from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.replay import configured_replay_plan, estimate_summary_text_tokens, prompt_visible_history
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
@@ -66,7 +68,7 @@ from mindroom.hooks import (
 )
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import File, Image
-from mindroom.llm.messages import Message, MessageMeta, is_consumable_runtime_event
+from mindroom.llm.messages import EMPTY_META, Message, MessageMeta, is_consumable_runtime_event
 from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE
 from mindroom.llm.provider import (
     Capabilities,
@@ -103,8 +105,14 @@ from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY, run_usage_sn
 from tests.agent_loop.helpers import collect, gated, spec
 from tests.agent_loop.helpers import context as loop_context
 from tests.approval_continuation_helpers import RECEIPT_CALLS, RECEIPT_TEXT
-from tests.conftest import install_model_providers, make_turn_context, prepare_history_for_run_for_test, seed_session
-from tests.fakes.scripted_model import ScriptedModel, answer, calls, estimate_only_model, tool_call, usage
+from tests.conftest import (
+    install_model_providers,
+    make_turn_context,
+    make_visible_message,
+    prepare_history_for_run_for_test,
+    seed_session,
+)
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, estimate_only_model, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.history_helpers import (
     TEST_AGENT_SCOPE,
@@ -776,7 +784,10 @@ async def test_wake_fold_is_committed_before_interruption(
             assert state.run.compaction_requests is not None
             state.run.compaction_requests.add(TEST_AGENT_SCOPE)
 
-    model = ScriptedModel([calls(tool_call("probe", "first")), answer("Done.")])
+    async def stop() -> None:
+        raise asyncio.CancelledError
+
+    model = ScriptedModel([calls(tool_call("probe", "first")), [Await(stop)]])
     agent = _scoped_agent(
         model,
         config,
@@ -788,17 +799,23 @@ async def test_wake_fold_is_committed_before_interruption(
         system_messages=(system,),
         before_request=(_before_each_request(force_after_answer),),
     )
-    if scoped:
-        with pytest.raises(asyncio.CancelledError):
-            await _run(agent, [wake, handoff])
-        assert len(model.requests) == 1  # No post-fold message survives to infer that the prompt was folded.
-    else:
+    with pytest.raises(asyncio.CancelledError):
         await _run(agent, [wake, handoff])
-        assert is_compaction_summary(model.requests[-1].messages[-1])
+
     assert len(summary_calls.inputs) == 1
-    assert recorder.prompt_folded
-    assert recorder.handoff_folded
-    assert not recorder.interrupted_snapshot().user_message
+    assert recorder.prompt_folded is scoped
+    assert recorder.handoff_folded is scoped
+    if scoped:
+        assert len(model.requests) == 1  # The persisted fold marks the turn before another request is sent.
+        assert not recorder.interrupted_snapshot().user_message
+    else:
+        # The attempt's own interrupted record, not a turn-wide flag, prevents rebuilding this folded wake.
+        [record] = agent.records
+        assert record.status is RunStatus.cancelled
+        turn_input = stored_turn_input(record.messages)
+        assert turn_input.prompt_folded
+        [summary] = turn_input.summary
+        assert summary.meta.compaction_summary == "run"
 
 
 @pytest.mark.asyncio
@@ -849,10 +866,12 @@ async def test_a_warm_fork_consumes_the_wake_and_can_fork_again(
 
 
 @pytest.mark.asyncio
-async def test_model_switch_and_empty_retry_do_not_repeat_the_folded_wake_or_handoff(
+@pytest.mark.parametrize("scoped", [True, False], ids=["scope", "run-local"])
+async def test_model_switch_and_empty_retry_keep_the_wake_and_handoff_not_replayed_by_history(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     summary_calls: SummaryCalls,
+    scoped: bool,
 ) -> None:
     config, paths = _config(tmp_path, context_window=48_000)
     config.memory.backend = "none"
@@ -868,10 +887,10 @@ async def test_model_switch_and_empty_retry_do_not_repeat_the_folded_wake_or_han
     install_model_providers(monkeypatch, {"default": original_model, "alternate": alternate})
     handoff = "Job 42 has ended."
 
-    async def start_note() -> str:
-        return handoff
+    async def start_notes() -> tuple[str, ...]:
+        return (handoff,)
 
-    monkeypatch.setattr("mindroom.tool_jobs.notices._turn_start_job_note", start_note)
+    monkeypatch.setattr("mindroom.tool_jobs.notices._turn_start_job_notes", start_notes)
     runtime = _hook_runtime_context(
         config=config,
         runtime_paths=paths,
@@ -884,24 +903,113 @@ async def test_model_switch_and_empty_retry_do_not_repeat_the_folded_wake_or_han
         execution_identity=runtime.execution_identity,
         prompt=BACKGROUND_JOBS_FOLLOW_UP_PROMPT,
         prompt_meta=MessageMeta(runtime_event="wake"),
+        scheduled_history_budget=None if scoped else ScheduledHistoryBudget(limit=0, source_event_id="$wake"),
     )
     with tool_runtime_context(runtime):
         result = await ai_response(ctx, paths, config, sinks=TurnSinks(turn_recorder=recorder))
 
     assert "Recovered reply." in result.text
-    assert recorder.prompt_folded
-    assert recorder.handoff_folded
+    assert recorder.prompt_folded is scoped
+    assert recorder.handoff_folded is scoped
     [xml] = summary_calls.inputs
     assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT in xml
     assert handoff in xml
     switched, retry = alternate.requests
-    for request, notice in ((switched, "MODEL SWITCH"), (retry, "EMPTY RESPONSE RETRY")):
-        assert any(is_scope_summary(message) for message in request.messages)
-        assert not any(is_consumable_runtime_event(message) for message in request.messages)
-        text = "\n".join(message.get_content_string() for message in request.messages)
-        assert notice in text
-        assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in text
-        assert handoff not in text
+    for request in (switched, retry):
+        assert any(is_compaction_summary(message) for message in request.messages) is scoped
+        events = [message.meta.runtime_event for message in request.messages if is_consumable_runtime_event(message)]
+        assert events == ([] if scoped else ["wake", "handoff"])
+        texts = [message.get_content_string() for message in request.messages]
+        [prompt] = [text for text in texts if "MODEL SWITCH" in text]
+        assert (BACKGROUND_JOBS_FOLLOW_UP_PROMPT in prompt) is not scoped
+        assert any(handoff in text for text in texts) is not scoped
+        assert all("EMPTY RESPONSE RETRY" not in text for text in texts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("summary_calls")
+async def test_empty_retry_of_a_scoped_folded_wake_sends_a_neutral_prompt_at_the_same_event(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, paths = _config(tmp_path, context_window=48_000)
+    config.memory.backend = "none"
+    ctx = replace(
+        make_turn_context(
+            "test_agent",
+            run_id="first-attempt",
+            reply_to_event_id="$wake",
+            requester_id="@user:localhost",
+        ),
+        prompt=BACKGROUND_JOBS_FOLLOW_UP_PROMPT,
+        model_prompt=f"{BACKGROUND_JOBS_FOLLOW_UP_PROMPT}\n\nUse short prose.",
+        prompt_meta=MessageMeta(runtime_event="wake"),
+        thread_history=(
+            make_visible_message(event_id="$wake", body=BACKGROUND_JOBS_FOLLOW_UP_PROMPT),
+            make_visible_message(event_id="$later", body="A message after the wake."),
+        ),
+    )
+
+    def continue_to_fold_wake(state: LoopState, can_request: bool) -> bool:
+        # Give the first attempt one more request for a real scope fold without a tool call that makes it nonempty.
+        if not can_request or state.record.run_id != ctx.run_id or state.request_index != 1:
+            return False
+        assert state.run.compaction_requests is not None
+        state.run.compaction_requests.add(TEST_AGENT_SCOPE)
+        return True
+
+    monkeypatch.setattr("mindroom.loop_hooks.child_steering_continue_hook", lambda: continue_to_fold_wake)
+    model = ScriptedModel([answer(""), answer(""), answer("Recovered reply.")])
+    install_model_providers(monkeypatch, {"default": model})
+
+    result = await ai_response(ctx, paths, config)
+
+    assert result.text == "Recovered reply."
+    _, folded, retry = model.requests
+    assert is_scope_summary(folded.messages[-1])
+    assert any(is_scope_summary(message) for message in retry.messages)
+    prompt = retry.messages[-1]
+    text = prompt.get_content_string()
+    assert "EMPTY RESPONSE RETRY" in text
+    assert "Use short prose." in text
+    assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in text
+    assert 'event_id="$wake"' in text
+    assert prompt.meta == EMPTY_META
+    assert not any(is_consumable_runtime_event(message) for message in retry.messages)
+    assert all("A message after the wake." not in message.get_content_string() for message in retry.messages)
+
+
+@pytest.mark.asyncio
+async def test_stop_while_binding_cli_before_the_first_request_keeps_the_wake(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, paths = _config(tmp_path, context_window=48_000)
+    config.memory.backend = "none"
+    config.agents["test_agent"].tools = ["shell"]
+    ctx = replace(
+        make_turn_context("test_agent", run_id="stopped-wake"),
+        agent_mode="minimal",
+        prompt=BACKGROUND_JOBS_FOLLOW_UP_PROMPT,
+        prompt_meta=MessageMeta(runtime_event="wake"),
+    )
+    model = ScriptedModel([answer("Unreachable.")])
+    install_model_providers(monkeypatch, {"default": model})
+
+    async def stop(*_args: object, **_kwargs: object) -> Never:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr("mindroom.ai.minimal_attempt", stop)
+    with pytest.raises(asyncio.CancelledError):
+        await ai_response(ctx, paths, config, sinks=TurnSinks(stopped_by_user=lambda: True))
+
+    assert not model.requests
+    store = create_session_storage("test_agent", config, paths, None)
+    record = store.get_run("stopped-wake")
+    assert record is not None
+    wake, _interruption = record.messages
+    assert wake.content == BACKGROUND_JOBS_FOLLOW_UP_PROMPT
+    assert wake.meta.runtime_event == "wake"
 
 
 @pytest.mark.asyncio

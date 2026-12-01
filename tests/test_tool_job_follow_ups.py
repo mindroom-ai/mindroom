@@ -58,7 +58,7 @@ from mindroom.tool_jobs.follow_ups import (
     follow_up_key,
 )
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
-from mindroom.tool_jobs.notices import JobNotices, _turn_start_job_note, job_notice_context
+from mindroom.tool_jobs.notices import JobNotices, job_notice_context, turn_start_job_context_messages
 from mindroom.tool_jobs.runtime import BackgroundOutcome, parent_channel, register_background_runtime
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_origin import TurnIntent
@@ -1098,15 +1098,15 @@ async def test_ended_jobs_of_a_lost_reply_are_visible_to_its_replay(tmp_path: Pa
                 assert (current.reply_id == reply.reply_id) == (viewer == "replay")
                 slot.handle = SpanHandle(bot._reply_runtime, live, current, Presentation())
             with tool_runtime_context(context), job_notice_context(JobNotices()):
-                note = await _turn_start_job_note()
+                notes = await turn_start_job_context_messages()
                 result = await JobTools(bot.runtime_paths).job(action="collect")
         if viewer in {"replay", "no_store"}:
-            assert note is not None
-            assert "work" in note
-            assert 'job(action="collect")' in note
+            [note] = notes
+            assert "work" in note.get_content_string()
+            assert 'job(action="collect")' in note.get_content_string()
             assert "the result" in result
         else:
-            assert note is None
+            assert notes == ()
             assert result == "No ended background jobs."
     finally:
         await runtime.shutdown()

@@ -539,12 +539,6 @@ async def _summarize(
                     mode=hook_mode,
                     compacted_run_count=compacted_run_count,
                 )
-                if compaction.turn_recorder is not None:
-                    compaction.turn_recorder.record_folded_tool_calls(
-                        (),
-                        prompt_folded=layout.prompt_folded,
-                        handoff_folded=layout.handoff_folded,
-                    )
                 _apply_rewrite(messages, rewritten, to_mark, layout, record)
                 await emit_compaction_hook(
                     event_name=EVENT_COMPACTION_AFTER,

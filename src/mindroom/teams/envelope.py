@@ -78,7 +78,7 @@ from mindroom.teams.presentation import (
 )
 from mindroom.teams.resume import TeamResume, continued_team_pause, drive_team_delegations, settle_quiet_team_answer
 from mindroom.teams.runtime import leader_tool_specs, team_usage
-from mindroom.tool_jobs.notices import turn_start_job_context_message
+from mindroom.tool_jobs.notices import turn_start_job_context_messages
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
 from mindroom.tool_system.events import FailedReply, StructuredStreamChunk
@@ -172,8 +172,8 @@ async def prepare_materialized_team_execution(
     """Prepare one built team's turn: its prompt and unseen context, the scope's history, and the run metadata."""
     spec = built.spec
     leader = spec.leader
-    if not handoff_folded and (job_message := await turn_start_job_context_message()) is not None:
-        ctx = replace(ctx, runtime_context_messages=(*ctx.runtime_context_messages, job_message))
+    if not handoff_folded and (job_messages := await turn_start_job_context_messages()):
+        ctx = replace(ctx, runtime_context_messages=(*ctx.runtime_context_messages, *job_messages))
     transient_turn_context = render_transient_context(
         (render_enrichment_block(list(ctx.transient_enrichment_items)),),
     )
@@ -434,6 +434,7 @@ class _TeamTurn:
         live_ai_run: ReplyAiRunProgress | None = None,
     ) -> tuple[TeamAttempt, AsyncIterator[TeamRunEvent]]:
         """Build the attempt's team and prepared input, and return its state with the run's event stream."""
+        continuation_state = continuation_state.after_wake_fold(prompt_folded=run.record.prompt_folded)
         members = self.members_for_attempt(continuation_state)
         config = self.config
         # Resolve the runtime model once here and hand it down so the team spec and the run metadata cannot disagree.
@@ -490,7 +491,10 @@ class _TeamTurn:
                 prior_usage=tuple(run.prior_usage.values()),
             )
         run.run_metadata = prepared.run_metadata
-        run.turn_input = TurnInput(context=prepared.turn.context)
+        run.turn_input = TurnInput(
+            context=prepared.turn.context,
+            prompt_runtime_event="wake" if prepared.turn.prompt.meta.runtime_event == "wake" else None,
+        )
         presentation = TeamStreamPresentation.new(
             members.requested_agent_names,
             members.display_names,

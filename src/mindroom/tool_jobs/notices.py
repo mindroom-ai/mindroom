@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from itertools import groupby
 from typing import TYPE_CHECKING
 
 from mindroom.delegation.parent_updates import render_parent_handoff, undelivered_updates
@@ -24,11 +25,11 @@ if TYPE_CHECKING:
 
 @dataclass
 class JobNotices:
-    """The ended jobs one reply has told its model about, across all of its attempts."""
+    """The job notices one reply has told its model about, across all of its attempts."""
 
     noticed: set[str] = field(default_factory=set)
-    # The note each attempt opens with until a compaction folds it.
-    start_note: str | None = None
+    # The notes each attempt opens with until a compaction folds them.
+    start_notes: tuple[str, ...] = ()
     started: bool = False
 
 
@@ -55,13 +56,12 @@ def _job_notice_text(jobs: Sequence[BackgroundJob], notice: str) -> str:
     return "\n".join([*lines, notice])
 
 
-async def _unnoticed_notice(notices: JobNotices) -> str | None:
-    """Describe this reply's ended jobs it was not told about yet, and count them as told."""
+async def _unnoticed_notice(notices: JobNotices) -> list[str]:
+    """Describe newly ended jobs and unread child updates, and count both as told."""
     context = get_tool_runtime_context()
     if context is None:
-        return None
+        return []
     jobs = [job for job in await current_ended_jobs() if job.job_id not in notices.noticed]
-    blockers: list[str] = []
     notes: list[str] = []
     if jobs:
         notices.noticed.update(job.job_id for job in jobs)
@@ -72,15 +72,13 @@ async def _unnoticed_notice(notices: JobNotices) -> str | None:
             if updates := undelivered_updates(parent_channel(job)):
                 await runtime.acknowledge_parent_updates(job.job_id, updates[-1].seq)
                 subagent_id = job.adapter["child"]["subagent_id"]
-                destination = blockers if any(note.kind == "blocker" for note in updates) else notes
-                destination.append(
-                    render_parent_handoff(
-                        updates,
-                        [aid for note in updates for aid in note.attachment_ids],
-                        heading=f"Running subagent `{subagent_id}`, job {describe_job(job)}:",
-                    ),
-                )
-    return "\n\n".join([*blockers, *notes]) or None
+                heading = f"Running subagent `{subagent_id}`, job {describe_job(job)}:"
+                # Keep routine updates together, but give each blocker its own summary unit.
+                for _, group in groupby(updates, key=lambda note: note.seq if note.kind == "blocker" else None):
+                    chunk = tuple(group)
+                    attachment_ids = [aid for note in chunk for aid in note.attachment_ids]
+                    notes.append(render_parent_handoff(chunk, attachment_ids, heading=heading))
+    return notes
 
 
 def _continued_jobs() -> list[BackgroundJob]:
@@ -97,40 +95,42 @@ def _continued_jobs() -> list[BackgroundJob]:
     return [job for job in runtime.stopped_by_restart(key) if job.source_event_id == context.membership_turn_id]
 
 
-async def _turn_start_job_note() -> str | None:
-    """Describe the conversation's jobs that ended before this reply, once per reply.
+async def _turn_start_job_notes() -> tuple[str, ...]:
+    """Describe the conversation's background work as the reply starts, once per reply.
 
-    A later attempt still needs the same note unless compaction has folded it into history.
+    A later attempt still needs the same notes unless compaction has folded them into history.
     """
     notices = _NOTICES.get()
     if notices is None:
-        return None
+        return ()
     if not notices.started:
         notices.started = True
         # Read before the ended jobs, so a job that ends between the two reads is in one of them.
         continued = _continued_jobs()
-        notes = [await _unnoticed_notice(notices)]
+        notes = await _unnoticed_notice(notices)
         continued = [job for job in continued if job.job_id not in notices.noticed]
         context = get_tool_runtime_context()
         if continued and context is not None:
             notice = context.current_config.get_prompt("BACKGROUND_JOBS_CONTINUED_NOTICE")
             notes.append(_job_notice_text(continued, notice))
-        notices.start_note = "\n\n".join(note for note in notes if note is not None) or None
-    return notices.start_note
+        notices.start_notes = tuple(notes)
+    return notices.start_notes
 
 
-async def turn_start_job_context_message() -> Message | None:
-    """Return the turn-start handoff when the reply has background work to pick up."""
-    note = await _turn_start_job_note()
-    if note is None:
-        return None
-    item = EnrichmentItem(key="background_jobs", text=note, cache_policy="volatile", persist=False)
-    return Message(
-        role="user",
-        content=render_transient_context((render_enrichment_block([item]),)),
-        is_turn_context=True,
-        meta=MessageMeta(runtime_event="handoff"),
-    )
+async def turn_start_job_context_messages() -> tuple[Message, ...]:
+    """Return separate turn-start handoffs for background work the reply can pick up."""
+    messages = []
+    for note in await _turn_start_job_notes():
+        item = EnrichmentItem(key="background_jobs", text=note, cache_policy="volatile", persist=False)
+        messages.append(
+            Message(
+                role="user",
+                content=render_transient_context((render_enrichment_block([item]),)),
+                is_turn_context=True,
+                meta=MessageMeta(runtime_event="handoff"),
+            ),
+        )
+    return tuple(messages)
 
 
 def job_notice_hook(entity_name: str) -> AfterToolBatchHook:
@@ -149,8 +149,7 @@ def job_notice_hook(entity_name: str) -> AfterToolBatchHook:
         result = next((message for message in reversed(messages) if message.role == "tool"), None)
         if result is None or not isinstance(result.content, str | None):
             return
-        text = await _unnoticed_notice(notices)
-        if text is not None:
+        if text := "\n\n".join(await _unnoticed_notice(notices)):
             result.content = f"{result.content}\n\n{text}" if result.content else text
 
     return after_tool_batch

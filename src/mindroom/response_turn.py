@@ -318,6 +318,18 @@ class TurnContinuationRunState:
             active_model_name=active_model_name,
         )
 
+    def after_wake_fold(self, *, prompt_folded: bool) -> TurnContinuationRunState:
+        """Use a neutral retry prompt without changing the attempt's history boundary."""
+        if not prompt_folded or self.active_prompt != self.original_prompt:
+            return self
+        return replace(
+            self,
+            active_prompt=(
+                "[SYSTEM NOTICE - EMPTY RESPONSE RETRY] Continue and complete your reply from the compacted history above."
+            ),
+            active_model_prompt=self.continuation_model_prompt_tail or None,
+        )
+
     def next_attempt(self) -> TurnContinuationRunState:
         """Return the state for one more attempt at the active prompt, which runs under a run id of its own.
 
@@ -528,8 +540,8 @@ class TurnRunState:
     """Driver-owned mutable state shared with the adapter attempt bodies.
 
     Attempt bodies must set ``run_metadata`` and ``turn_input`` once prepare
-    finishes; until then interruption recording falls back to rebuilt metadata
-    for ``run_metadata`` and to no input for ``turn_input``. They set
+    finishes. Until the first preparation finishes, interruption recording uses
+    rebuilt metadata and the original prompt's wake provenance, if any. They set
     ``attempt`` once their attempt starts, which tells the driver
     the attempt ran in the turn's scope; the driver drops it when the attempt is
     spent, so an interruption before the next attempt starts records none of the
@@ -1136,17 +1148,7 @@ def _settle_completed_attempt(
         return _CompletionSettle(keep_going=False, continuation=continuation)
     if resolution.is_empty:
         if _settle_empty_run(ctx, run, resolution, continuation_count=continuation_count):
-            retry = (
-                continuation.advance(
-                    continuation_prompt=(
-                        "[SYSTEM NOTICE - EMPTY RESPONSE RETRY] Continue and complete your reply from the compacted history above."
-                    ),
-                    active_model_name=continuation.active_model_name,
-                )
-                if run.record.prompt_folded
-                else continuation.next_attempt()
-            )
-            return _CompletionSettle(keep_going=True, continuation=retry)
+            return _CompletionSettle(keep_going=True, continuation=continuation.next_attempt())
         # The notice falls through: run metadata and recorder completion
         # still apply to this notice-only turn.
         return _CompletionSettle(
@@ -1256,7 +1258,11 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
     """
     # A replay's run metadata holds what the attempts a restart cut short spent, as a resume names its paused run's.
     prior_usage = merge_usage(prior_usage_by_run(ctx.matrix_run_metadata), resume.prior_usage)
-    run = TurnRunState(record=sinks.turn_recorder or TurnRecorder(), prior_usage=prior_usage)
+    run = TurnRunState(
+        record=sinks.turn_recorder or TurnRecorder(),
+        prior_usage=prior_usage,
+        turn_input=TurnInput(prompt_runtime_event="wake") if ctx.prompt_meta.runtime_event == "wake" else NO_TURN_INPUT,
+    )
     run.record.start(
         user_message=adapter.user_message,
         user_message_is_structured=ctx.current_prompt_is_structured,

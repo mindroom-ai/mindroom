@@ -416,7 +416,8 @@ class ApprovalContinuationRunner:
                 team_member_names=team_member_names,
                 team_member_model_names=paused.team_member_model_names,
                 team_mode=team_mode,
-                request_body=request.response_envelope.body,
+                # A restarted follow-up must not recover the wake its earlier attempt already folded.
+                request_body=request.prompt if request.follow_up_prompt_folded else request.response_envelope.body,
                 attachment_ids=tuple(request.attachment_ids or ()),
                 mentioned_agents=request.response_envelope.mentioned_agents,
                 hook_source=request.response_envelope.hook_source,

@@ -9,7 +9,7 @@ import json
 import time
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -223,12 +223,15 @@ def _approval_execution(tmp_path: Path, runtime: ToolRuntimeContext, monkeypatch
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-@pytest.mark.parametrize(("continuation_count", "folded"), [(2, False), (2, True), (4, False)])
+@pytest.mark.parametrize(
+    ("continuation_count", "prompt_state"),
+    [(2, "ordinary"), (2, "folded"), (2, "restarted"), (4, "ordinary")],
+)
 async def test_recovered_model_switch_call_retains_response_lifecycle(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     continuation_count: int,
-    folded: bool,
+    prompt_state: Literal["ordinary", "folded", "restarted"],
 ) -> None:
     """Recovery preserves knowledge, cancellation registration and the remaining budget.
 
@@ -265,7 +268,11 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
 
     monkeypatch.setattr(response_owner, "agent_cli_shell_env", shell_env)
     store = create_session_storage("helper", runtime.config, runtime.runtime_paths, identity)
-    prompt = BACKGROUND_JOBS_FOLLOW_UP_PROMPT if folded else "Keep this model and answer using knowledge"
+    prompt = {
+        "ordinary": "Keep this model and answer using knowledge",
+        "folded": BACKGROUND_JOBS_FOLLOW_UP_PROMPT,
+        "restarted": "[SYSTEM NOTICE - INTERRUPTED TURN RESUMED] Continue from the compacted history.",
+    }[prompt_state]
     _saved(
         store,
         runtime.session_id,
@@ -277,7 +284,7 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
             metadata={"agent_mode": "minimal"},
             messages=[
                 compaction_summary_message("Job was already collected.", run_local=True)
-                if folded
+                if prompt_state == "folded"
                 else Message(role="user", content=prompt),
             ],
         ),
@@ -356,8 +363,11 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
         assert "Recovered with knowledge." in result.response_text
         assert len(model.requests) == 1
         assert carries_approval_receipt(model.requests[0])
-        if folded:
-            assert all(prompt not in message.get_content_string() for message in model.requests[0].messages)
+        if prompt_state != "ordinary":
+            contents = [message.get_content_string() for message in model.requests[0].messages]
+            assert all(BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in text for text in contents)
+            if prompt_state == "restarted":
+                assert any(prompt in text and "MODEL SWITCH TOOL CALL COMPLETED" in text for text in contents)
         assert instruction.text in system_text(model.requests[0].messages)
         assert len(builds) == 2
         # The fresh minimal turn is built with the knowledge the recovery resolved.

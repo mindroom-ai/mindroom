@@ -67,6 +67,7 @@ from mindroom.response_turn import (
 )
 from mindroom.run_telemetry import TurnTelemetry
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.tool_jobs.conversation import ConversationKey
 from mindroom.tool_system.events import (
     CollectedStreamPresentation,
     StructuredStreamChunk,
@@ -89,6 +90,7 @@ from tests.conftest import (
 from tests.delegation_helpers import turn_tool_context
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.providers.golden_support import pipeline_provider
+from tests.reply_span_helpers import response_span
 from tests.response_runner_helpers import _bot
 from tests.scripted_agent_helpers import stop_turn, stored_runs
 from tests.usage_helpers import counted_total, counted_usage, usage_rows
@@ -1236,12 +1238,13 @@ async def _approve_add(
     *,
     turn_recorder: TurnRecorder | None = None,
     request_body: str = "Add them.",
+    continuation: ApprovalContinuation | None = None,
 ) -> CompletedApprovalRun | PausedAttempt:
     """Approve ``paused``'s addition ``call_id`` through a response runner built after the pause, as after a restart.
 
     The runner reads the paused run from storage alone, and resumes with ``system_enrichment_items``.
     """
-    continuation = approval_continuation(
+    continuation = continuation or approval_continuation(
         approval_id=f"approval-{call_id}",
         run_id=paused.run_id,
         session_id=identity.session_id,
@@ -1400,25 +1403,62 @@ async def test_a_fresh_attempt_after_an_approved_run_sends_its_resume_s_system_e
     assert instruction.text in system_text(fresh.messages)
 
 
+async def _suspend_restarted_follow_up(
+    tmp_path: Path,
+    identity: ToolExecutionIdentity,
+    paused: PausedAttempt,
+    prompt: str,
+) -> ApprovalContinuation:
+    """Journal the approval pause of a restarted job follow-up whose wake was already folded."""
+    runner = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
+    request = runner._job_follow_up_request(
+        ConversationKey("general", identity.room_id, identity.thread_id, identity.requester_id, silent=False),
+        "$wake",
+    )
+    request = replace(request, prompt=prompt, model_prompt=prompt, follow_up_prompt_folded=True)
+    async with response_span(runner, request, placeholder_event_id="$waiting", show_tool_calls=False):
+        await runner.approvals.suspend_for_approval(
+            paused,
+            request=request,
+            target=request.response_envelope.target,
+            execution_identity=identity,
+            entity_kind="agent",
+            history_scope=runner.deps.state_writer.history_scope(),
+            show_tool_calls=False,
+        )
+    continuation = await runner.deps.approval_store.approval_continuation_for_source("$wake")
+    assert continuation is not None
+    return continuation
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("restarted", [False, True], ids=["folded-in-run", "restarted-before-pause"])
 async def test_a_model_switch_after_approval_does_not_repeat_a_folded_wake(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    restarted: bool,
 ) -> None:
     """The approval resumes its stored request, and a fresh model continues without the spent wake."""
     paths, config = _usage_config(tmp_path)
     identity = _identity("folded-wake-approval")
     model = _CheckedModel([_add("approved", 10, 1), _continue_call("continue"), answer("Done.")])
     install_model_providers(monkeypatch, {"default": model})
-    paused = await _paused_turn(config, paths, identity, BACKGROUND_JOBS_FOLLOW_UP_PROMPT, show_tool_calls=False)
-    store = create_session_storage("general", config, paths, identity)
-    session = store.load_session(identity.session_id)
-    record = store.get_run(paused.run_id)
-    assert session is not None
-    assert isinstance(record, RunRecord)
-    summary = compaction_summary_message("The job was collected before the approval.", run_local=True)
-    record.messages = [summary if message.role == "user" else message for message in record.messages]
-    assert store.save_run(session, record, record_usage=False) == "written"
+    neutral = "[SYSTEM NOTICE - INTERRUPTED TURN RESUMED] Continue from the compacted history."
+    prompt = neutral if restarted else BACKGROUND_JOBS_FOLLOW_UP_PROMPT
+    paused = await _paused_turn(config, paths, identity, prompt, show_tool_calls=False)
+    continuation = None
+    if restarted:
+        continuation = await _suspend_restarted_follow_up(tmp_path / "suspend", identity, paused, neutral)
+    else:
+        store = create_session_storage("general", config, paths, identity)
+        session = store.load_session(identity.session_id)
+        record = store.get_run(paused.run_id)
+        assert session is not None
+        assert isinstance(record, RunRecord)
+        summary = compaction_summary_message("The job was collected before the approval.", run_local=True)
+        record.messages = [summary if message.role == "user" else message for message in record.messages]
+        assert store.save_run(session, record, record_usage=False) == "written"
     recorder = TurnRecorder()
 
     result = await _approve_add(
@@ -1430,14 +1470,19 @@ async def test_a_model_switch_after_approval_does_not_repeat_a_folded_wake(
         "approved",
         turn_recorder=recorder,
         request_body=BACKGROUND_JOBS_FOLLOW_UP_PROMPT,
+        continuation=continuation,
     )
 
     assert isinstance(result, CompletedApprovalRun)
     assert result.response_text.endswith("Done.")
-    assert recorder.prompt_folded
+    assert recorder.prompt_folded == (not restarted)
     _, resumed, fresh = model.requests
-    assert any(message.content == summary.content for message in resumed.messages)
-    assert "MODEL SWITCH TOOL CALL COMPLETED" in fresh.messages[-1].get_content_string()
+    fresh_prompt = fresh.messages[-1].get_content_string()
+    assert "MODEL SWITCH TOOL CALL COMPLETED" in fresh_prompt
+    if restarted:
+        assert neutral in fresh_prompt
+    else:
+        assert any(message.meta.compaction_summary == "run" for message in resumed.messages)
     for request in (resumed, fresh):
         assert all(BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in message.get_content_string() for message in request.messages)
 

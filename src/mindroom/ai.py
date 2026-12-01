@@ -117,7 +117,7 @@ from mindroom.run_storage import (
     without_terminal_record,
 )
 from mindroom.timing import DispatchPipelineTiming, emit_timing_event, timed, timed_block, timing_scope
-from mindroom.tool_jobs.notices import turn_start_job_context_message
+from mindroom.tool_jobs.notices import turn_start_job_context_messages
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_scope
 from mindroom.tool_system.context_bound_streams import closing_async_stream
@@ -519,7 +519,10 @@ def _begin_attempt(
     """Record one prepared attempt on the turn's run state, and return where it is stored and its request."""
     prepared_run = run_context.prepared_run
     run.run_metadata = run_context.metadata
-    run.turn_input = TurnInput(context=prepared_run.turn.context)
+    run.turn_input = TurnInput(
+        context=prepared_run.turn.context,
+        prompt_runtime_event="wake" if prepared_run.turn.prompt.meta.runtime_event == "wake" else None,
+    )
     storage = bind_turn_session(
         run,
         replays=lambda record: replays_as_turn(
@@ -1133,6 +1136,7 @@ async def _prepare_agent_run_context(
     on_model_resolved: Callable[[str], None] | None = None,
 ) -> _AgentRunContext:
     """Prepare one attempt of an agent response, as its ``continuation`` state asks, through metadata assembly."""
+    continuation = continuation.after_wake_fold(prompt_folded=turn_recorder.prompt_folded)
     ctx = replace(
         ctx,
         prompt=continuation.active_prompt,
@@ -1150,9 +1154,9 @@ async def _prepare_agent_run_context(
         ctx.delegation_depth == 0
         and ctx.agent_mode != "minimal"
         and not turn_recorder.handoff_folded
-        and (job_message := await turn_start_job_context_message()) is not None
+        and (job_messages := await turn_start_job_context_messages())
     ):
-        ctx = replace(ctx, runtime_context_messages=(*ctx.runtime_context_messages, job_message))
+        ctx = replace(ctx, runtime_context_messages=(*ctx.runtime_context_messages, *job_messages))
     prepared_run = await _prepare_agent_and_prompt(
         ctx,
         runtime_paths=runtime_paths,

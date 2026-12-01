@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock
 
@@ -23,14 +23,16 @@ from mindroom.constants import (
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationChild, DelegationPendingTool, DelegationState
 from mindroom.helper_usage import get_helper_usage_owner
 from mindroom.history import storage as history_storage
-from mindroom.history.interrupted_replay import NO_TURN_INPUT, TurnInput
+from mindroom.history.interrupted_replay import NO_TURN_INPUT, TurnInput, persist_interrupted_replay_snapshot
 from mindroom.history.session_context import ScopeSessionContext, load_scrubbed_scope_session
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, MessageMeta
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.participation import ParticipationGate
+from mindroom.participation_hook import _external_decision_messages
+from mindroom.prompts import BACKGROUND_JOBS_FOLLOW_UP_PROMPT
 from mindroom.providers.errors import missing_api_key_error
 from mindroom.response_turn import (
     AttemptResolved,
@@ -536,8 +538,18 @@ async def test_scope_session_loads_off_event_loop() -> None:
 
 
 @pytest.mark.asyncio
-async def test_cancel_during_scope_load_waits_for_the_load() -> None:
-    """Cancellation waits for an accepted scope load to finish and starts no attempt."""
+async def test_stopping_a_wake_during_scope_load_keeps_its_runtime_provenance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stop waits for the scope load and stores the wake as a runtime event even without an attempt."""
+    monkeypatch.setattr(
+        response_turn_module,
+        "persist_interrupted_replay_snapshot",
+        persist_interrupted_replay_snapshot,
+    )
+    scope = HistoryScope(kind="agent", scope_id="helper")
+    storage = create_state_storage("helper", tmp_path, scope)
     enter_started = threading.Event()
     allow_enter = threading.Event()
     loaded = threading.Event()
@@ -547,7 +559,13 @@ async def test_cancel_during_scope_load_waits_for_the_load() -> None:
         if not allow_enter.wait(timeout=5):
             pytest.fail("scope load was never released")
         loaded.set()
-        return _scope()
+        return ScopeSessionContext(
+            scope=scope,
+            storage=storage,
+            session=None,
+            session_id="session-1",
+            storage_factory=lambda: storage,
+        )
 
     async def _unexpected_attempt(
         _run: TurnRunState,
@@ -555,13 +573,15 @@ async def test_cancel_during_scope_load_waits_for_the_load() -> None:
     ) -> CompletedAttempt:
         pytest.fail("a cancelled scope load must not start an attempt")
 
+    ctx = _ctx(prompt=BACKGROUND_JOBS_FOLLOW_UP_PROMPT, prompt_meta=MessageMeta(runtime_event="wake"))
+    adapter = _streaming_adapter(_streamed(_unexpected_attempt), load_scope=_load_scope)
     turn_task = asyncio.create_task(
         _collect(
             stream_response_turn(
-                _ctx(),
-                _streaming_adapter(_streamed(_unexpected_attempt), load_scope=_load_scope),
-                TurnSinks(),
-                continuation=_continuation(),
+                ctx,
+                replace(adapter, user_message=ctx.prompt),
+                TurnSinks(stopped_by_user=lambda: True),
+                continuation=_continuation(ctx.prompt),
             ),
         ),
     )
@@ -572,6 +592,15 @@ async def test_cancel_during_scope_load_waits_for_the_load() -> None:
         await turn_task
 
     assert loaded.is_set()
+    record = storage.get_run("run-1")
+    assert record is not None
+    wake, interruption = record.messages
+    assert wake.role == "user"
+    assert wake.content == BACKGROUND_JOBS_FOLLOW_UP_PROMPT
+    assert wake.meta.runtime_event == "wake"
+    assert interruption.role == "assistant"
+    assert interruption.content == "(turn stopped before completion)"
+    assert _external_decision_messages(record.messages) == _external_decision_messages([interruption])
 
 
 def _history_run(run_id: str, *, team: bool, event_id: str, seen: list[str]) -> RunRecord | TeamRunRecord:
@@ -1133,24 +1162,38 @@ def test_a_stop_before_the_next_attempt_keeps_the_thread_messages_no_stored_turn
 def test_an_empty_run_s_retry_runs_under_a_run_id_of_its_own() -> None:
     """The retry never reuses the empty attempt's run id, whose usage the retry's save would replace.
 
-    The turn records the retry's run, the run that answered.
+    A scoped fold does not change the retry's prompt identity. The turn records the retry's run, the run that answered.
     """
     recorder = _FakeTurnRecorder()
-    run_ids: list[str | None] = []
+    attempts: list[TurnContinuationRunState] = []
 
-    async def _attempt(_run: TurnRunState, continuation: TurnContinuationRunState) -> CompletedAttempt:
-        run_ids.append(continuation.active_run_id)
-        if len(run_ids) == 1:
+    async def _attempt(run: TurnRunState, continuation: TurnContinuationRunState) -> CompletedAttempt:
+        attempts.append(continuation)
+        if len(attempts) == 1:
+            run.record.record_folded_tool_calls((), prompt_folded=True)
             return CompletedAttempt(is_empty=True, attempt_run_id=continuation.active_run_id)
         return CompletedAttempt(response_text="Answer.", attempt_run_id=continuation.active_run_id)
 
-    chunks = _run_turn(_streamed(_attempt), sinks=TurnSinks(turn_recorder=recorder))
+    chunks = _run_turn(
+        _streamed(_attempt),
+        sinks=TurnSinks(turn_recorder=recorder),
+        continuation=TurnContinuationRunState.initial(
+            prompt=BACKGROUND_JOBS_FOLLOW_UP_PROMPT,
+            model_prompt=None,
+            current_timestamp_ms=1_700_000_000_000,
+            current_prompt_is_structured=True,
+            current_event_id="$wake",
+            run_id="run-1",
+            continuation_model_prompt_tail="",
+        ),
+    )
 
     assert chunks == ["notice:Answer."]
-    [first, retry] = run_ids
-    assert first == "run-1"
-    assert retry not in (None, "run-1")
-    assert recorder.run_id == retry
+    first, retry = attempts
+    assert first.active_run_id == "run-1"
+    assert retry.active_run_id not in (None, "run-1")
+    assert replace(retry, active_run_id=first.active_run_id) == first
+    assert recorder.run_id == retry.active_run_id
 
 
 @pytest.mark.parametrize("hidden", [False, True])
