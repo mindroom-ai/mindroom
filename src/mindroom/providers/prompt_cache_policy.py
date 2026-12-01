@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
 from math import isfinite
 from typing import TYPE_CHECKING
 
@@ -52,8 +51,8 @@ def _ollama_prompt_cache(keep_alive: object) -> PromptCachePolicy | None:
 
 def _openai_prompt_cache(settings: ChatSettings | ResponsesSettings, *, auto_api: bool) -> PromptCachePolicy | None:
     retention = settings.effective_body_field("prompt_cache_retention", settings.prompt_cache_retention)
-    options = settings.effective_body_field("prompt_cache_options", settings.prompt_cache_options)
-    if not isinstance(options, Mapping):
+    options = settings.effective_prompt_cache_options()
+    if options is None:
         return FIXED_24H_PROMPT_CACHE if retention == "24h" else ELASTIC_PROMPT_CACHE
     if options.get("mode") == "explicit":
         # Chat has no authored breakpoints; Responses marks only the first system block, not the conversation.

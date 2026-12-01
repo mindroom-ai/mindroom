@@ -692,15 +692,16 @@ async def test_gemini_cache_route_distinguishes_empty_generation_api_version(tmp
 
 
 @pytest.mark.asyncio
-async def test_gemini_cache_route_tracks_the_vertex_collection_path(tmp_path: Path) -> None:
-    """A client URL changes the Vertex resource path even when generation chooses the host."""
-    urls: list[httpx.URL] = []
+@pytest.mark.parametrize("scope", [None, "collection"], ids=["shadowed", "collection"])
+async def test_gemini_cache_route_tracks_the_vertex_collection_path(tmp_path: Path, scope: str | None) -> None:
+    """The shadowed client URL changes the Vertex path only for collection-scoped requests with explicit auth."""
+    sent: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
-        urls.append(request.url)
+        sent.append(request)
         return gemini_sse(_gemini_chunk({"text": "ok"}))
 
-    gen_http = {"baseUrl": "https://generation.test/proxy", "baseUrlResourceScope": "COLLECTION"}
+    gen_http = {"baseUrl": "https://generation.test/proxy", "baseUrlResourceScope": scope}
     config = _config(GEMINI_VERTEX_CLIENT_PARAMS, generation_config={"httpOptions": gen_http})
     runtime = runtime_paths_for(tmp_path)
     default = _transported_gemini(config, respond, runtime)
@@ -713,15 +714,23 @@ async def test_gemini_cache_route_tracks_the_vertex_collection_path(tmp_path: Pa
         for adapter in (default, custom):
             _completed([event async for event in adapter.stream(_request())])
 
-    qualified, collection = urls
-    assert qualified.host == collection.host == "generation.test"
-    assert qualified.path.startswith("/proxy/projects/test-project/locations/us-central1/")
-    assert qualified.path == collection.path.replace("/proxy/", "/proxy/projects/test-project/locations/us-central1/")
-    assert default.cache_route_key != custom.cache_route_key
-    canonical = {"http_options": {"base_url": gen_http["baseUrl"], "base_url_resource_scope": ResourceScope.COLLECTION}}
-    assert replace(custom, settings=replace(custom.settings, generation_config=canonical)).cache_route_key == (
-        custom.cache_route_key
-    )
+    before, after = sent
+    assert before.content == after.content
+    if scope is None:
+        assert before.url == after.url
+        assert default.cache_route_key == custom.cache_route_key
+    else:
+        assert before.url.host == after.url.host == "generation.test"
+        prefix = "/proxy/projects/test-project/locations/us-central1/"
+        assert before.url.path.startswith(prefix)
+        assert before.url.path == after.url.path.replace("/proxy/", prefix)
+        assert default.cache_route_key != custom.cache_route_key
+        canonical = {
+            "http_options": {"base_url": gen_http["baseUrl"], "base_url_resource_scope": ResourceScope.COLLECTION},
+        }
+        assert replace(custom, settings=replace(custom.settings, generation_config=canonical)).cache_route_key == (
+            custom.cache_route_key
+        )
 
 
 @pytest.mark.asyncio
@@ -737,7 +746,10 @@ async def test_gemini_mcp_credentials_reach_the_wire_but_not_metadata_or_request
     credential = "secret-val"
     authorized = {
         **server,
-        "streamable_http_transport": {**server["streamable_http_transport"], "headers": {"X-Subscription": credential}},
+        "streamable_http_transport": {
+            "url": "https://u:p@mcp.test/v1/path-secret/mcp?api_key=query-secret#fragment",
+            "headers": {"X-Subscription": credential},
+        },
     }
     sdk_config = GenerateContentConfig.model_validate({"tools": [{"mcp_servers": [authorized]}]})
     config = _config(GEMINI, generation_config={"tools": sdk_config.tools})

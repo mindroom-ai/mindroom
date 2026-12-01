@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from dataclasses import fields
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel
 
@@ -95,13 +96,22 @@ def _without_mcp_credentials(server: object) -> object:
         server = server.model_dump(exclude_none=True)
     if not isinstance(server, Mapping):
         return server
-    return {
+    safe = {
         key: _without_mcp_credentials(value)
         if key in {"streamable_http_transport", "streamableHttpTransport"}
         else value
         for key, value in server.items()
         if key not in {"headers", "authorization"}
     }
+    for key in ("url", "server_url"):
+        if isinstance(value := safe.get(key), str):
+            try:
+                url = urlsplit(value)
+            except ValueError:
+                del safe[key]
+            else:
+                safe[key] = f"{url.scheme}://{url.netloc.rsplit('@', 1)[-1]}" if url.netloc else ""
+    return safe
 
 
 def _safe_tool(tool: object) -> object:
@@ -124,9 +134,10 @@ def strip_sensitive_tool_maps(body: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(tools := safe.get("tools"), list | tuple):
         safe["tools"] = [_safe_tool(tool) for tool in tools]
     if isinstance(items := safe.get("input"), list | tuple):
-        safe["input"] = [
-            strip_sensitive_tool_maps(item) if isinstance(item, Mapping) and "tools" in item else item for item in items
-        ]
+        safe["input"] = cleaned = []
+        for item in items:
+            row = item.model_dump(exclude_none=True) if isinstance(item, BaseModel) else item
+            cleaned.append(strip_sensitive_tool_maps(row) if isinstance(row, Mapping) and "tools" in row else item)
     for key in ("extra_body", "extraBody", "config"):
         if isinstance(nested := safe.get(key), Mapping):
             safe[key] = strip_sensitive_tool_maps(nested)

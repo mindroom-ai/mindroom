@@ -1292,7 +1292,11 @@ async def test_claude_dispatch_tracks_routing_headers_and_implicit_version(
 
 
 @pytest.mark.asyncio
-async def test_claude_workspace_id_overrides_client_headers_for_cache_routing(tmp_path: Path) -> None:
+@pytest.mark.parametrize("workspace_id", ["ws-B", ""], ids=["other", "empty"])
+async def test_claude_workspace_id_overrides_client_headers_for_cache_routing(
+    tmp_path: Path,
+    workspace_id: str,
+) -> None:
     """A bound workspace replaces the typed header, not the already shadowed environment default."""
     with isolated_provider_environment(), pytest.MonkeyPatch.context() as monkeypatch:
         monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "Anthropic-Workspace-Id: ws-A")
@@ -1301,11 +1305,13 @@ async def test_claude_workspace_id_overrides_client_headers_for_cache_routing(tm
             "anthropic",
             tmp_path,
             wire,
-            extra_kwargs={"request_params": {"workspace_id": "ws-B", "extra_body": {"workspace_id": "body-only"}}},
+            extra_kwargs={
+                "request_params": {"workspace_id": workspace_id, "extra_body": {"workspace_id": "body-only"}},
+            },
         )
         request = ModelRequest(messages=_user())
         await complete(provider, request)
-        assert wire.requests[-1].headers.get_list("anthropic-workspace-id") == ["ws-B"]
+        assert wire.requests[-1].headers.get_list("anthropic-workspace-id") == [workspace_id]
         assert wire.body()["workspace_id"] == "body-only"
 
         with bind_request_headers(lambda: {"anthropic-workspace-id": "ws-A"}):

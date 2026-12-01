@@ -89,6 +89,13 @@ class _WireSettings:
         """Return a body field after raw request parameters and the SDK's extra body override it."""
         return self.effective_extra_body().get(name, (self.request_params or {}).get(name, authored))
 
+    def effective_prompt_cache_options(self) -> Mapping[str, Any] | None:
+        """Return the effective cache options, ignoring diagnostic comparisons."""
+        options = self.effective_body_field("prompt_cache_options", self.prompt_cache_options)
+        if isinstance(options, Mapping):
+            return {key: value for key, value in options.items() if key != "comparison_response_id"} or None
+        return None
+
     def has_body_overrides(self, names: Collection[str]) -> bool:
         """Return whether any of these body fields is overridden, including a null override."""
         body, params = self.effective_extra_body(), self.request_params or {}
@@ -128,16 +135,13 @@ class _WireSettings:
         field = self.effective_body_field
         default_query = (self.client_params or {}).get("default_query", self.default_query)
         extra_query = (self.request_params or {}).get("extra_query", self.extra_query)
-        options = field("prompt_cache_options", self.prompt_cache_options)
-        if isinstance(options, Mapping):
-            options = {key: value for key, value in options.items() if key != "comparison_response_id"} or None
         return (
             field("model", model_id),
             headers,
             non_secret_routing_query(default_query, extra_query),
             field("prompt_cache_key", cache_key or None),
             field("prompt_cache_retention", self.prompt_cache_retention),
-            options,
+            self.effective_prompt_cache_options(),
             field("provider"),
             models or field("models"),
             field("route"),

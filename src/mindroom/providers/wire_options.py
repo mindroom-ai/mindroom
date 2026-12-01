@@ -59,6 +59,7 @@ _DYNAMIC_ROUTING_HEADERS = frozenset(
         "x-codex-window-id",
         "x-portkey-config",
         "x-portkey-provider",
+        "x-portkey-virtual-key",
     },
 )
 _CREDENTIAL_QUERY_KEYS = frozenset({"key", "api_key", "token", "access_token", "auth", "secret"})

@@ -145,9 +145,13 @@ class GeminiProvider:
         client_http = client["http_options"]
         gen_http = settings.resolved_generation_config()["http_options"]
         client_url = settings.effective_client_base_url
-        # Vertex uses the client URL to decide whether to clear project/location or send a COLLECTION path.
+        gen_url = gen_http.get("base_url")
+        scope = gen_http.get("base_url_resource_scope", client_http.get("base_url_resource_scope"))
+        collection = isinstance(scope, str) and scope.upper() == "COLLECTION"
+        # With explicit Vertex auth, a shadowed client URL matters only for a COLLECTION path.
+        explicit_auth = (client.get("project") and client.get("location")) or client.get("api_key")
         url_kind = None
-        if client["vertexai"] and client_url:
+        if client["vertexai"] and client_url and (not gen_url or collection or not explicit_auth):
             url_kind = "googleapis" if client_url.endswith(".googleapis.com") else "custom"
         return v2_digest(
             (
@@ -158,8 +162,8 @@ class GeminiProvider:
                 client.get("project"),
                 client.get("location"),
                 gen_http.get("api_version", settings.effective_client_api_version),
-                (gen_http.get("base_url") or client_url, url_kind),
-                gen_http.get("base_url_resource_scope", client_http.get("base_url_resource_scope")),
+                (gen_url or client_url, url_kind),
+                "COLLECTION" if collection else scope,
                 settings.cached_content,
                 settings.cache_system_prompt,
                 non_secret_routing_headers(merge_headers(client_http.get("headers"), gen_http.get("headers"))),
