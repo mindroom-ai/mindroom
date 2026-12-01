@@ -976,19 +976,18 @@ def config_ai_policy(
     strict: bool = typer.Option(False, "--strict", help="Exit 1 if any active primary destination is blocked."),
     blocked_only: bool = typer.Option(False, "--blocked-only", help="Show blocked primaries and excluded fallbacks."),
 ) -> None:
-    """Audit configured AI destinations without contacting providers or reading credentials."""
+    """Audit configured AI destinations offline."""
     from mindroom.ai_policy_audit import audit_ai_policy  # noqa: PLC0415
     from mindroom.config.main import CONFIG_LOAD_USER_ERROR_TYPES, Config  # noqa: PLC0415
     from mindroom.config.personal_agents import expand_personal_agents  # noqa: PLC0415
     from mindroom.config.yaml_includes import load_yaml_config_source  # noqa: PLC0415
     from mindroom.reactive_triggers.store import reactive_trigger_db_path  # noqa: PLC0415
 
-    config_path = constants.find_config_path(
-        process_env={"MINDROOM_CONFIG_PATH": str(path) if path else os.environ.get("MINDROOM_CONFIG_PATH", "")},
-    )
     # This command never reads the provider environment file. Respect explicit process path settings.
-    state = os.environ.get(constants.CONTROL_STATE_PATH_ENV, "").strip()
-    storage = os.environ.get("MINDROOM_STORAGE_PATH", "").strip()
+    process_env = _config_discovery_env(path)
+    config_path = constants.find_config_path(process_env=process_env)
+    state = process_env.get(constants.CONTROL_STATE_PATH_ENV, "").strip()
+    storage = process_env.get("MINDROOM_STORAGE_PATH", "").strip()
     if control_state_path is not None or state:
         control_state_root = config_path.parent / (control_state_path or Path(state)).expanduser()
     else:

@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import socket
 from dataclasses import replace
-from typing import TYPE_CHECKING, Never
-from unittest.mock import AsyncMock, Mock
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Never, cast
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import httpx
 import httpx2
@@ -72,6 +73,7 @@ from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import (
     DetachedRequesterContext,
     detached_requester_context,
+    live_runtime_config,
     tool_runtime_context,
 )
 from mindroom.tool_system.tool_function import ToolFunction
@@ -92,6 +94,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
+    from mindroom.runtime_protocols import OrchestratorRuntime
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 
@@ -165,6 +168,8 @@ def test_model_build_refuses_blocked_primary_without_blocking_token_counting(
         registry.build_model_provider(config, runtime_paths)
     assert not isinstance(denied.value, ProviderError)
     info = describe_reply_error(denied.value)
+    assert info.kind == "runtime_error"
+    assert info.code == "ai_policy_blocked"
     assert info.title == "Blocked by AI policy"
     assert not info.retryable
     assert all(text in info.summary for text in ("models.default", "chat", "zdr", "replaces default"))
@@ -731,6 +736,28 @@ def _retained_tool_context(
         conversation_reader=Mock(),
         relations=Mock(),
     )
+
+
+@pytest.mark.parametrize("orchestrator_kind", ["no_config", "mock_config", "live_config"])
+def test_live_runtime_config_requires_a_real_orchestrator_config(
+    runtime_paths: RuntimePaths,
+    orchestrator_kind: str,
+) -> None:
+    """Use a real live config when available, but never let an incomplete runtime stand-in hide the pinned policy."""
+    config = Config(ai_policy=AIPolicyConfig(default=["trusted"]))
+    live = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+    orchestrator = {
+        "no_config": SimpleNamespace(),
+        "mock_config": MagicMock(),
+        "live_config": SimpleNamespace(config=live),
+    }[orchestrator_kind]
+    context = replace(
+        _retained_tool_context(config, runtime_paths),
+        orchestrator=cast("OrchestratorRuntime", orchestrator),
+    )
+
+    with tool_runtime_context(context):
+        assert live_runtime_config() is (live if orchestrator_kind == "live_config" else config)
 
 
 @pytest.mark.asyncio

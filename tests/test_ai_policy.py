@@ -1111,12 +1111,14 @@ def test_strict_only_counts_judgments_used_by_persisted_active_triage(
 
 
 @pytest.mark.parametrize("storage_from_env", [False, True])
+@pytest.mark.parametrize("state_source", ["cli", "process_env"])
 def test_offline_audit_warns_about_dotenv_path_and_accepts_explicit_state_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     storage_from_env: bool,
+    state_source: str,
 ) -> None:
-    """The audit does not read .env but can inspect state at a config-relative CLI override."""
+    """The audit skips .env but accepts config-relative state paths from a flag or the process snapshot."""
     monkeypatch.delenv("MINDROOM_CONTROL_STATE_PATH", raising=False)
     if storage_from_env:
         monkeypatch.setenv("MINDROOM_STORAGE_PATH", str(tmp_path / "env-storage"))
@@ -1140,10 +1142,15 @@ def test_offline_audit_warns_about_dotenv_path_and_accepts_explicit_state_path(
     source = _audit_source() | {"judgments": {"cheap": {"provider": "typesafe", "tags": ["local"]}}}
     path = _write_config(tmp_path, source)
     runner = CliRunner()
-    args = ["config", "ai-policy", "-p", str(path), "--json"]
+    monkeypatch.setenv("MINDROOM_CONFIG_PATH", str(path))
+    args = ["config", "ai-policy", "--json"]
 
     implicit = runner.invoke(app, args)
-    explicit = runner.invoke(app, [*args, "--control-state-path", "custom-state"])
+    if state_source == "cli":
+        explicit = runner.invoke(app, [*args, "--control-state-path", "custom-state"])
+    else:
+        monkeypatch.setenv("MINDROOM_CONTROL_STATE_PATH", "custom-state")
+        explicit = runner.invoke(app, args)
 
     assert implicit.exit_code == explicit.exit_code == 0
     implicit_report, explicit_report = (json.loads(result.stdout) for result in (implicit, explicit))

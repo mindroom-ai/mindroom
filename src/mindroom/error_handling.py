@@ -45,7 +45,6 @@ _USER_REDACTED = "[redacted]"
 
 type _ReplyErrorKind = Literal[
     "safeguard_refusal",
-    "policy_blocked",
     "missing_api_key",
     "quota_exhausted",
     "authentication_failed",
@@ -332,7 +331,12 @@ def describe_reply_error(
     safe_error = _redact_user_error_text(raw_error, max_length=_MAX_ERROR_DETAIL_CHARS)
     safe_summary = _truncate_error_text(safe_error, _MAX_ERROR_SUMMARY_CHARS)
     if isinstance(error, AIPolicyError):
-        return _ReplyErrorInfo(kind="policy_blocked", title="Blocked by AI policy", summary=safe_summary)
+        return _ReplyErrorInfo(
+            kind="runtime_error",
+            title="Blocked by AI policy",
+            summary=safe_summary,
+            code="ai_policy_blocked",
+        )
     provider_error = error if isinstance(error, ProviderError) else None
     resolved_model = model_label.strip() if model_label and model_label.strip() else None
     model_text = resolved_model or "The model"

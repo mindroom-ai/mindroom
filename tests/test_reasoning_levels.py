@@ -336,19 +336,21 @@ def test_a_thread_summary_at_a_level_drops_its_model_s_temperature(
     runtime_paths: RuntimePaths,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    built: list[ModelConfig] = []
+    built: list[tuple[ModelConfig, str]] = []
     monkeypatch.setattr(
         "mindroom.providers.registry.build_model_provider",
-        lambda config, _paths, model_name: built.append(config.models[model_name]),
+        lambda config, _paths, model_name, *, purpose: built.append((config.models[model_name], purpose)),
     )
     config = _config(sol=_sol(extra_kwargs={"temperature": 0.9, "reasoning_summary": "auto"}))
 
     _summary_provider(config, runtime_paths, "sol@high")
 
-    assert isinstance(built[0], ModelConfig)
-    assert built[0].extra_kwargs == {"reasoning_summary": "auto"}
-    assert built[0].reasoning is not None
-    assert built[0].reasoning.default == "high"
+    [(model, purpose)] = built
+    assert purpose == "summary"
+    assert isinstance(model, ModelConfig)
+    assert model.extra_kwargs == {"reasoning_summary": "auto"}
+    assert model.reasoning is not None
+    assert model.reasoning.default == "high"
 
 
 @pytest.mark.parametrize(

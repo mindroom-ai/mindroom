@@ -208,8 +208,7 @@ Create, view, edit, and validate `config.yaml`.
 ╭─ Inspect ──────────────────────────────────────────────────────────────────────────────╮
 │ show              Display the current config file with syntax highlighting.            │
 │ validate          Validate config.yaml and check for common issues.                    │
-│ ai-policy         Audit configured AI destinations without contacting providers or     │
-│                   reading credentials.                                                 │
+│ ai-policy         Audit configured AI destinations offline.                            │
 │ resolve           Print the fully merged config YAML with all !include tags resolved.  │
 │ path              Show the resolved config file path and search locations.             │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
@@ -313,7 +312,7 @@ If `.env` sets your storage or control-state path, pass `--control-state-path` w
 
  Usage: root config ai-policy [OPTIONS]
 
- Audit configured AI destinations without contacting providers or reading credentials.
+ Audit configured AI destinations offline.
 
 ╭─ Options ──────────────────────────────────────────────────────────────────────────────╮
 │ --path                -p      PATH  Override auto-detection and use this config file   │
