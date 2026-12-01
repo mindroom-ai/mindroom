@@ -2461,6 +2461,34 @@
       "agent_override_fields": null,
       "auth_provider": null,
       "category": "development",
+      "config_fields": null,
+      "consumes_workspace_paths": false,
+      "default_execution_target": "primary",
+      "dependencies": [
+        "pydantic-monty"
+      ],
+      "description": "Compose the agent's available tools in sandboxed Python (Monty) and return only selected results",
+      "display_name": "Code Mode",
+      "docs_url": "https://docs.mindroom.chat/tools/execution-and-coding/#code_mode",
+      "executes_code": false,
+      "file_access": "none",
+      "function_names": [
+        "code_mode"
+      ],
+      "helper_text": null,
+      "icon": "FaCode",
+      "icon_color": "text-emerald-500",
+      "name": "code_mode",
+      "requires_conversation": true,
+      "requires_primary_runtime": true,
+      "requires_room_context": false,
+      "setup_type": "none",
+      "status": "available"
+    },
+    {
+      "agent_override_fields": null,
+      "auth_provider": null,
+      "category": "development",
       "config_fields": [],
       "consumes_workspace_paths": false,
       "default_execution_target": "primary",

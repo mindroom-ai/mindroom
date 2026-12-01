@@ -175,7 +175,7 @@ async def ask_child_question(
             return await _wait_child_question(engine, run_id, ask_key)
         jobs, jid = wait_job
         await jobs.save_adapter(jid, wait="user")
-        async with jobs.human_decision_wait(jid):
+        async with jobs.human_decision_wait(jid, kind="user"):
             return await _wait_child_question(engine, run_id, ask_key)
 
 

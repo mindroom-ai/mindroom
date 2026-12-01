@@ -82,8 +82,14 @@ from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
 from tests.budget_helpers import budget_monitor_with_spend, set_month_spend
-from tests.conftest import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup, test_runtime_paths
-from tests.fakes.scripted_model import ScriptedModel, answer
+from tests.conftest import (
+    bind_runtime_paths,
+    install_model_providers,
+    make_conversation_reader_mock,
+    make_relation_lookup,
+    test_runtime_paths,
+)
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.fakes.token_counter import fake_token_counter
 from tests.history_helpers import replay_settings
 from tests.tool_job_helpers import tool_job_runtime
@@ -347,7 +353,8 @@ def _cached_call_build(config: Config, runtime_paths: RuntimePaths, context: Too
         context=context,
         active_model_name=None,
     )
-    return cache._build(knowledge=None, refresh_scheduler=None)
+    build, _ = cache._build(knowledge=None, refresh_scheduler=None)
+    return build
 
 
 @pytest.mark.asyncio
@@ -534,7 +541,7 @@ async def test_call_agent_cache_build_cancellation_waits_for_the_build(
         build_finished.set()
         return _build()
 
-    async def render(_build: AgentBuild) -> str:
+    async def render(_build: AgentBuild, _refused: frozenset[str]) -> str:
         return "rendered"
 
     monkeypatch.setattr("mindroom.matrix_rtc.call_tools.create_agent", _create_agent)
@@ -2408,6 +2415,90 @@ async def test_build_call_tools_hides_offered_functions_needing_text_chat(
     )
 
     assert _tool_names(tooling.tools) == ["safe"]
+
+
+@pytest.mark.asyncio
+async def test_code_mode_stays_on_native_call_turns_but_not_direct_realtime_tools(tmp_path: Path) -> None:
+    """Only native call turns have the prepared run needed for Code Mode."""
+    runtime_paths = test_runtime_paths(tmp_path)
+    config = _ollama_config(runtime_paths, tools=["calculator", "code_mode"], include_default_tools=False)
+    context = _runtime_context(config=config, runtime_paths=runtime_paths, target=_room_target())
+    assert _functions(_cached_call_build(config, runtime_paths, context))["code_mode"].registered_toolkit == "code_mode"
+
+    tooling = await build_call_tools(
+        agent_name=AGENT,
+        config=config,
+        runtime_paths=runtime_paths,
+        tool_support=_tool_support(config, runtime_paths),  # type: ignore[arg-type]
+        room_id="!room:example.org",
+        requester_id=REQUESTER,
+        authorize_operation=_authorized_call_operation,
+    )
+
+    names = _tool_names(tooling.tools)
+    assert "calculate" in names
+    assert "code_mode" not in names
+
+
+@pytest.mark.asyncio
+async def test_native_call_code_mode_hides_authored_confirmation_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guests hide unconditional refusals and report conditional voice refusals as failed calls."""
+    pytest.importorskip("pydantic_monty")
+    runtime_paths = test_runtime_paths(tmp_path)
+    room_id = "!room:example.org"
+    config = _ollama_config(
+        runtime_paths,
+        tools=["code_mode", "self_config", "triggers"],
+        rooms=[room_id],
+        include_default_tools=False,
+    )
+    config.tool_approval.rules = [ApprovalRuleConfig(match="script_write", action="require_approval")]
+    watch = {"action": "watch_script", "prompt": "Alert", "source": "def check():\n    return None"}
+    script = f"""\
+names = [row['function'] for row in list_tools() if row['toolkit'] == 'self_config']
+write, gated, allowed = batch([
+    ('self_config', 'update_own_config', {{'display_name': 'Changed'}}),
+    ('triggers', 'triggers_write', {watch!r}),
+    ('triggers', 'triggers_write', {{
+        'action': 'create', 'trigger_id': 'voice-webhook', 'public_key': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+    }}),
+])
+assert gated == {{'ok': False, 'error': {_TEXT_CHAT_REQUIRED_MESSAGE!r}}}, gated
+assert allowed['ok'] and '/api/triggers/voice-webhook' in allowed['result'], allowed
+(names, write['ok'])
+"""
+    model = ScriptedModel(
+        [
+            calls(
+                tool_call("update_own_config", "direct", display_name="Changed"),
+                tool_call("triggers_write", "direct-alias", **watch),
+                tool_call("code_mode", "guest", code=script),
+            ),
+            answer("Done."),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    tooling = await build_call_tools(
+        agent_name=AGENT,
+        config=config,
+        runtime_paths=runtime_paths,
+        tool_support=_tool_support(config, runtime_paths),  # type: ignore[arg-type]
+        room_id=room_id,
+        requester_id=REQUESTER,
+        authorize_operation=_authorized_call_operation,
+        enable_responder=True,
+    )
+
+    assert tooling.responder is not None
+    assert (await tooling.responder("Show me the voice tools.", None)).text == "Done."
+    results = {
+        message.tool_call_id: message.content for message in model.requests[-1].messages if message.role == "tool"
+    }
+    assert results["direct"] == results["direct-alias"] == _TEXT_CHAT_REQUIRED_MESSAGE
+    assert "Result: (['get_own_config'], False)" in str(results["guest"])
 
 
 @pytest.mark.asyncio

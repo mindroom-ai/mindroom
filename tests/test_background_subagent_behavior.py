@@ -1226,7 +1226,7 @@ async def test_a_subagent_waiting_for_a_person_is_not_continued_after_a_restart(
             del cmd
             job_id = current_job_id()
             assert job_id is not None
-            async with conversation.runtime.human_decision_wait(job_id):
+            async with conversation.runtime.human_decision_wait(job_id, kind="secret"):
                 waiting.set()
                 await asyncio.Event().wait()
             return "never"

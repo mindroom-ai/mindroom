@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from mindroom.llm.messages import stable_serialize
 from mindroom.llm.provider import ModelIdentity, TurnCompleted
-from mindroom.llm.request_identity import request_prefixes
+from mindroom.llm.request_identity import plain_context_key, request_prefixes, v2_digest
 from mindroom.providers.assistant_turn import TurnTimer
 from mindroom.providers.claude_code.prompt import plan_continuation, rebuild_input
 from mindroom.providers.claude_code.session import SESSIONS
@@ -16,7 +16,7 @@ from mindroom.providers.claude_code.turn import ResultsOutrun, read_step
 from mindroom.providers.extra_kwargs import settings_params
 from mindroom.providers.tool_policy import disables_tools
 from mindroom.token_counting.families import counter_for_model
-from mindroom.token_counting.requests import plain_request_parts, route_context_key, route_request_tokens
+from mindroom.token_counting.requests import plain_request_parts, route_request_tokens
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -58,11 +58,6 @@ class ClaudeCodeProvider:
         """Claude's tokenizer estimate, whatever the configured model id looks like."""
         return counter_for_model(self.identity, family="claude")
 
-    def _context_parts(self, request: ModelRequest, start: int, parts: RequestParts) -> None:
-        """Keep the full tool and settings identity, even when the request does not offer tools."""
-        plain_request_parts(request, start, parts)
-        parts.flag([self.settings.effort, request.tool_choice, request.overrides.omit_thinking_setting])
-
     def _token_parts(self, request: ModelRequest, start: int, parts: RequestParts) -> None:
         """Count the rendered prompt text and the schemas of tools the route offers."""
         messages = request.messages[start:]
@@ -82,9 +77,18 @@ class ClaudeCodeProvider:
         """
         return route_request_tokens(self.token_counter, request, start, self._token_parts)
 
+    @property
+    def cache_route_key(self) -> str:
+        """Separate Claude Code routes by the conversation, executable, and launch settings."""
+        identity = self.identity
+        return v2_digest((identity.id, identity.provider, identity.endpoint, self._conversation, self.settings.effort))
+
     def context_key(self, request: ModelRequest) -> str:
-        """Identify the tools and settings of ``request``, which a Claude Code process is started with."""
-        return route_context_key(self.identity, self.token_counter, request, self._context_parts)
+        """Identify the tools and thinking policy a Claude Code process starts with."""
+        flags = (request.tool_choice, request.overrides.omit_thinking_setting, request.overrides.prompt_cache)
+        if disables_tools(request.tool_choice):
+            request = replace(request, tools=())
+        return plain_context_key(self.cache_route_key, request, flags=flags)
 
     @property
     def _launch_options(self) -> dict[str, Any]:

@@ -9,7 +9,6 @@ The shared selection and route rules live in :mod:`mindroom.native_compaction`.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final, Literal
 
@@ -28,7 +27,7 @@ from mindroom.providers.anthropic.legacy_stored_turns import current_claude_turn
 from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import NativeCompactionReplay
@@ -65,19 +64,13 @@ def managed_native_compaction_protocol(
     endpoint: str | None,
 ) -> Literal["compact-2026-09-04", "compact-2026-01-12"] | None:
     """Select the managed compaction beta, or leave the provider's request policy alone."""
-    params = settings.request_params or {}
-    extra = params.get("extra_body") or {}
-    sent = (params, extra)
     if (
         route not in _NATIVE_COMPACTION_ROUTES
         or not model_id.startswith(CLAUDE_NATIVE_COMPACTION_MODEL_PREFIXES)
         or settings.context_management is not None
-        or any("context_management" in body for body in sent)
+        or settings.has_body_overrides(("context_management",))
         # OpenRouter can switch to another model without notice.
-        or (
-            endpoint == ANTHROPIC_OPENROUTER_BASE_URL
-            and any(key in body for body in sent for key in ("models", "fallbacks"))
-        )
+        or (endpoint == ANTHROPIC_OPENROUTER_BASE_URL and settings.has_body_overrides(("models", "fallbacks")))
     ):
         return None
     if route == "vertexai_claude" or endpoint == ANTHROPIC_OPENROUTER_BASE_URL:
@@ -88,8 +81,8 @@ def managed_native_compaction_protocol(
     task_budget = (settings.effective_output_config() or {}).get("task_budget") or {}
     if (
         task_budget.get("remaining") is not None
-        or COMPACTION_BETA in settings.authored_beta_options()[1]
-        or any(isinstance(body, Mapping) and any(key in body for key in ("messages", "thread")) for body in sent)
+        or COMPACTION_BETA in settings.authored_beta_options(settings.authored_default_headers(route))[1]
+        or settings.has_body_overrides(("messages", "thread"))
     ):
         return None
     return ON_DEMAND_COMPACTION_BETA

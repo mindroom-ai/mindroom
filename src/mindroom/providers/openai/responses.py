@@ -11,9 +11,10 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.llm.errors import ENCRYPTED_REPLAY_REJECTED, InvalidRequest, ProviderError, RateLimited
 from mindroom.llm.provider import NativeCompactionReplay
-from mindroom.llm.request_context import with_request_headers
+from mindroom.llm.request_context import apply_request_headers, has_bound_request_headers
+from mindroom.llm.request_identity import v2_digest, wire_context_key
 from mindroom.native_compaction import native_compaction_route
-from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, finished_turn
+from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, cache_route_stamp, finished_turn
 from mindroom.providers.extra_kwargs import sdk_request_body, settings_params
 from mindroom.providers.openai.adapter_common import (
     SDKClients,
@@ -22,6 +23,7 @@ from mindroom.providers.openai.adapter_common import (
     with_large_fields_untyped,
 )
 from mindroom.providers.openai.chat_wire import SDK_OPTION_KEYS
+from mindroom.providers.openai.codex_auth import codex_account_id, codex_session_headers
 from mindroom.providers.openai.errors import provider_error, rejected_media, sdk_failures
 from mindroom.providers.openai.replay_estimate import (
     responses_body_parts,
@@ -38,8 +40,9 @@ from mindroom.providers.openai.responses_wire import (
     responses_stop_reason,
     usage_report,
 )
+from mindroom.providers.wire_options import merge_headers, non_secret_routing_headers
 from mindroom.token_counting.families import counter_for_model
-from mindroom.token_counting.requests import route_context_key, route_request_tokens
+from mindroom.token_counting.requests import route_request_tokens
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.usage.limit_store import normalize_codex_scope_key, record_codex_headers
 
@@ -56,6 +59,7 @@ if TYPE_CHECKING:
         StreamEvent,
         TokenCounter,
     )
+    from mindroom.providers.openai.responses_wire import ResponsesReplay
     from mindroom.providers.openai.settings import ResponsesSettings
     from mindroom.token_counting.requests import RequestParts
 
@@ -64,19 +68,21 @@ __all__ = ["ResponsesAdapter", "recover_sticky_replay"]
 # OpenRouter's rejection of encrypted replay items that its routing keeps from the upstream that created them.
 _STICKY_PROVIDER_ERROR = "can only be processed by the provider that created it"
 
-
-def _effective_organization(settings: ResponsesSettings) -> str | None:
-    """Return the configured organization the Responses wire sends, without exposing the header maps."""
-    client = settings.client_params or {}
-    extra = (settings.request_params or {}).get("extra_headers", settings.extra_headers)
-    defaults = client.get("default_headers", settings.default_headers)
-    for headers in (extra, defaults):
-        if isinstance(headers, Mapping):
-            for name, value in reversed(tuple(headers.items())):
-                if name.lower() == "openai-organization":
-                    return value if isinstance(value, str) else None
-    organization = client.get("organization", settings.organization)
-    return organization if isinstance(organization, str) else None
+_NON_CONTEXT_FIELDS = frozenset(
+    {
+        "input",
+        "stream",
+        "prompt_cache_options",  # The cache route already identifies these, excluding diagnostic comparisons.
+        "previous_response_id",
+        "max_output_tokens",
+        "max_tool_calls",
+        "temperature",
+        "top_p",
+        "metadata",
+        "user",
+        "truncation",
+    },
+)
 
 
 def recover_sticky_replay(
@@ -92,11 +98,8 @@ def recover_sticky_replay(
     slug in ``provider.only`` can cover several endpoints, so it does not prove the items came from one. An
     authored ``input`` the body sends in place of the replay would go unchanged, so such a request is not resent.
     """
-    params = settings.request_params or {}
-    # ``request_params.extra_body`` replaces the settings' ``extra_body`` (``responses_request_kwargs``).
-    extra_body = params.get("extra_body", settings.extra_body) or {}
     sticky = error.code == ENCRYPTED_REPLAY_REJECTED or isinstance(error, RateLimited)
-    if request.overrides.warm_cache_only or not sticky or "input" in params or "input" in extra_body:
+    if request.overrides.warm_cache_only or not sticky or settings.has_body_overrides(("input",)):
         return None
     if not replays_encrypted_state(request_replay(wire, request)):
         return None
@@ -121,12 +124,41 @@ class ResponsesAdapter:
     @property
     def model_params(self) -> dict[str, Any]:
         """The route's JSON-safe, non-secret settings."""
+        return settings_params(self.settings)
+
+    @property
+    def cache_route_key(self) -> str:
+        """Fingerprint the configured Responses route and its effective cache partition."""
+        return self._cache_route_key(self._routing_headers())
+
+    def _routing_headers(self, defaults: Mapping[str, Any] | None = None) -> dict[str, str]:
         settings = self.settings
-        organization = _effective_organization(settings)
-        params = settings.request_params
-        if params is not None and "extra_headers" in params:
-            params = {key: value for key, value in params.items() if key != "extra_headers"}
-        return settings_params(replace(settings, organization=organization, request_params=params))
+        session = {}
+        if self.wire.route == "codex":
+            if settings.session_id:
+                session = codex_session_headers(settings.session_id)
+            if (
+                defaults is None
+                and "default_headers" not in (settings.client_params or {})
+                and (account := codex_account_id(codex_home=settings.codex_home)) is not None
+            ):
+                session["ChatGPT-Account-ID"] = account
+        return settings.routing_headers(defaults=defaults, session=session)
+
+    def _cache_route_key(self, headers: Mapping[str, str]) -> str:
+        return v2_digest(
+            (
+                self.identity.id,
+                self.identity.provider,
+                self.identity.endpoint,
+                self.wire.route,
+                *self.settings.routing_parts(
+                    self.identity.id,
+                    headers,
+                    cache_key=self.settings.prompt_cache_key if self.wire.route == "codex" else None,
+                ),
+            ),
+        )
 
     @property
     def token_counter(self) -> TokenCounter:
@@ -182,32 +214,64 @@ class ResponsesAdapter:
         except InvalidRequest:
             return size()
 
-    def context_key(self, request: ModelRequest) -> str:
+    def context_key(self, request: ModelRequest) -> str | None:
         """Identify the instructions, tools, and settings the body ``stream`` sends for ``request``."""
-        return route_context_key(self.identity, self.token_counter, request, self._parts)
+        if self.settings.has_body_overrides(("input",)):
+            return None
+        if self.settings.effective_body_field("conversation") is not None:
+            # The server prepends hidden conversation history even during portable replay.
+            return None
+        cache_route_key = self.cache_route_key
+        if (
+            not request.portable_replay
+            and self.settings.has_body_overrides(("previous_response_id",))
+            and (
+                self.settings.effective_body_field("previous_response_id")
+                or self._possible_replay(request).previous_response_id
+            )
+        ):
+            # An authored continuation can point outside the typed history or detach a typed history suffix.
+            return None
+        rendered = replace(request, messages=(), portable_replay=True, compact_on_demand=False)
+        body = sdk_request_body(self._request_kwargs(rendered), SDK_OPTION_KEYS)
+        if request.native_compaction is not None:
+            # The replay route identifies the prefix, not the threshold of a future checkpoint.
+            if self.settings.has_body_overrides(("context_management",)):
+                body["context_management"] = self.settings.effective_body_field("context_management")
+            else:
+                body.pop("context_management", None)
+        return wire_context_key(
+            cache_route_key=cache_route_key,
+            body={key: value for key, value in body.items() if key not in _NON_CONTEXT_FIELDS},
+            request=request,
+            flags=(
+                request.native_compaction.route if request.native_compaction is not None else None,
+                self.wire.explicit_breakpoint and self.settings.cache_system_prompt and request.overrides.prompt_cache,
+                request.strip_encrypted_replay,
+            ),
+        )
 
     def _parts(self, request: ModelRequest, start: int, parts: RequestParts) -> None:
         # Each message replays as its own items, so the answer at ``start`` and what follows it render alone, and only
         # a whole request counts the instructions, tools, and settings (``static``).
-        chained = request_replay(self.wire, request).previous_response_id is not None
+        original = self._possible_replay(request)
         rendered = replace(request, portable_replay=True, compact_on_demand=False)
         if start:
             rendered = replace(rendered, messages=request.messages[start:])
-        body = sdk_request_body(self._request_kwargs(rendered), SDK_OPTION_KEYS)
+        kwargs, replay = self._request_args(rendered)
         responses_body_parts(
-            body,
-            request_replay(self.wire, rendered).history,
+            sdk_request_body(kwargs, SDK_OPTION_KEYS),
+            replay.history,
             parts,
             model_id=self.identity.id,
-            chained=chained,
+            chained=original.previous_response_id is not None,
             static=not start,
         )
-        parts.flag(request.native_compaction.route if request.native_compaction is not None else None)
-        reasoning, text = body.get("reasoning"), body.get("text")
-        effort = reasoning.get("effort") if isinstance(reasoning, Mapping) else None
-        output_format = text.get("format") if isinstance(text, Mapping) else None
-        if effort is not None or output_format is not None:
-            parts.flag((effort, output_format))
+
+    def _possible_replay(self, request: ModelRequest) -> ResponsesReplay:
+        # A bound route may still chain and carry server-side reasoning into the context. Only dispatch reads it.
+        route = None if has_bound_request_headers() else self.cache_route_key
+        return request_replay(self.wire, request, cache_route_key=route)
 
     def _marked(self, failure: ProviderError) -> ProviderError:
         """Mark OpenRouter's rejection of encrypted replay items, as an HTTP 400 or as a failed response's error."""
@@ -220,13 +284,18 @@ class ResponsesAdapter:
             failure.code = ENCRYPTED_REPLAY_REJECTED
         return failure
 
-    def _request_kwargs(self, request: ModelRequest) -> dict[str, Any]:
+    def _request_args(self, request: ModelRequest, route: str | None = None) -> tuple[dict[str, Any], ResponsesReplay]:
+        replay = request_replay(self.wire, request, cache_route_key=route)
+        return self._request_kwargs(request, replay), replay
+
+    def _request_kwargs(self, request: ModelRequest, replay: ResponsesReplay | None = None) -> dict[str, Any]:
         return responses_request_kwargs(
             model_id=self.identity.id,
             request=request,
             settings=request_settings(self.settings, request.overrides, self.capabilities),
             wire=self.wire,
             provider=self.identity.provider,
+            replay=replay,
         )
 
     async def _streamed(
@@ -257,18 +326,36 @@ class ResponsesAdapter:
             msg = "This Responses route does not support on-demand compaction."
             raise ValueError(msg)
         timer = TurnTimer()
-        kwargs = with_request_headers(await asyncio.to_thread(self._request_kwargs, request))
-        accumulator = ResponsesStream(
-            provider=self.identity.provider,
-            store=request_store(self.wire, request),
-            portable_replay=request.portable_replay,
-            native_compaction=request.native_compaction,
-            compact_on_demand=request.compact_on_demand,
-            conversation_digest=await asyncio.to_thread(conversation_digest, request.messages),
-            encrypted_replay_reset=self.wire.reset_scope if request.strip_encrypted_replay else None,
-        )
+        _, injected = apply_request_headers({})
+        codex = self.wire.route == "codex"
+        # Read the on-disk account before borrowing: the borrow may refresh or pick up a new login.
+        static = await asyncio.to_thread(self._routing_headers) if codex else self._routing_headers()
+        replay, kwargs = None, {}
         try:
             client = await self.clients.client()
+            headers = self._routing_headers(client.default_headers)
+            headers |= non_secret_routing_headers(injected, dynamic=True, tracked=headers)
+            dispatched = self._cache_route_key(headers)
+            cache_routing = cache_route_stamp(
+                self._cache_route_key(static),
+                dispatched,
+                warm_only=request.overrides.warm_cache_only,
+            )
+            # The Codex login can change during a stream, so keep its actual route even if unchanged.
+            if codex:
+                cache_routing = dispatched
+            kwargs, replay = await asyncio.to_thread(self._request_args, request, dispatched)
+            if injected:
+                kwargs["extra_headers"] = merge_headers(kwargs.get("extra_headers"), injected)
+            accumulator = ResponsesStream(
+                provider=self.identity.provider,
+                store=request_store(self.wire, request),
+                portable_replay=request.portable_replay,
+                native_compaction=request.native_compaction,
+                compact_on_demand=request.compact_on_demand,
+                conversation_digest=await asyncio.to_thread(conversation_digest, request.messages),
+                encrypted_replay_reset=self.wire.reset_scope if request.strip_encrypted_replay else None,
+            )
             await request.on_send(sdk_request_body(kwargs, SDK_OPTION_KEYS))
             events = self._streamed(client, kwargs, accumulator, timer)
             async with closing_async_stream(events):
@@ -278,16 +365,15 @@ class ResponsesAdapter:
             failure = self._marked(
                 provider_error(error, provider=self.identity.provider, endpoint=self.identity.endpoint),
             )
-            # A request that continues a stored response sends only the messages after it.
-            replay = request_replay(self.wire, request)
-            failure.rejected_media = rejected_media(
-                error,
-                kwargs,
-                replay.history[replay.sent_from :],
-                chat=False,
-                provider=self.identity.provider,
-                endpoint=self.identity.endpoint,
-            )
+            if replay is not None:
+                failure.rejected_media = rejected_media(
+                    error,
+                    kwargs,
+                    replay.history[replay.sent_from :],
+                    chat=False,
+                    provider=self.identity.provider,
+                    endpoint=self.identity.endpoint,
+                )
             raise failure from error
         except ProviderError as failure:
             # A response that failed in its stream raises its own error (``ResponsesStream.add``).
@@ -305,7 +391,7 @@ class ResponsesAdapter:
             reasoning=parts.reasoning,
             tool_calls=parts.tool_calls,
             provider_data=parts.provider_data,
-            meta=parts.meta,
+            meta=replace(parts.meta, cache_routing=cache_routing) if cache_routing is not None else parts.meta,
             usage=parts.usage,
             stop_reason=stop_reason,
             raw_stop_reason=(parts.incomplete_reason or parts.status if stop_reason in ABNORMAL_STOP_REASONS else None),

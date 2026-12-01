@@ -23,13 +23,11 @@ A stage that rewrites every request it streams the same way, with no state of it
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import inspect
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from mindroom.llm.errors import ProviderError, incomplete_stream_error
-from mindroom.llm.messages import stable_serialize
 from mindroom.llm.provider import (
     ReasoningDelta,
     ReportedUsage,
@@ -39,6 +37,7 @@ from mindroom.llm.provider import (
     TurnCompleted,
     UsageReported,
 )
+from mindroom.llm.request_identity import v2_digest
 from mindroom.llm.usage import add_usage
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
@@ -108,6 +107,11 @@ class WrappedProvider:
         """The wrapped provider's recorded settings."""
         return self.inner.model_params
 
+    @property
+    def cache_route_key(self) -> str:
+        """The wrapped provider's configured cache route."""
+        return self.inner.cache_route_key
+
     def request_tokens(self, request: ModelRequest, *, start: int = 0) -> int:
         """Size the request the wrapped provider is sent, from the message that ``start`` names in ``request``."""
         projected = self._projected(request)
@@ -116,22 +120,24 @@ class WrappedProvider:
             start = next(index for index, message in enumerate(projected.messages) if message is answer)
         return self.inner.request_tokens(projected, start=start)
 
-    def context_key(self, request: ModelRequest) -> str:
+    def context_key(self, request: ModelRequest) -> str | None:
         """Identify the request the wrapped provider is sent, with what the projection reads besides it or adds to it.
 
         So usage a provider reported for a request sent with added messages never sizes one sent without them.
         """
         projected = self._projected(request)
-        pieces = [self.inner.context_key(projected)]
+        inner_key = self.inner.context_key(projected)
+        if inner_key is None:
+            return None
+        pieces: list[object] = [inner_key]
         if self.projection is not None and self.projection.inputs is not None:
-            pieces.append(stable_serialize(self.projection.inputs(self.inner)))
+            pieces.append(self.projection.inputs(self.inner))
         if len(projected.messages) != len(request.messages):
             own = {id(message) for message in request.messages}
             added = [[at, message.content] for at, message in enumerate(projected.messages) if id(message) not in own]
-            pieces.append(stable_serialize(added))
-        if len(pieces) == 1:
-            return pieces[0]
-        return hashlib.sha256("\0".join(pieces).encode("utf-8", "surrogatepass")).hexdigest()
+            if added:
+                pieces.append(added)
+        return inner_key if len(pieces) == 1 else v2_digest(pieces)
 
     def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Run the stage around the wrapped provider's stream."""

@@ -669,7 +669,8 @@ async def test_approval_alias_grants_non_resumable_and_voice_responder(tmp_path:
         )
         assert chat.spec.functions["triggers_write"].gate is ToolGate.POLICY
         assert chat.spec.functions["triggers_read"].gate is (ToolGate.POLICY if read_gated else None)
-        return _refuse_text_chat_functions(chat, cfg, tools=registry)
+        voice, _ = _refuse_text_chat_functions(chat, cfg, agent_name="coder", tools=registry)
+        return voice
 
     voice = _voice_build(ctx.config)
     vread, vwrite, vmw = (
@@ -686,11 +687,9 @@ async def test_approval_alias_grants_non_resumable_and_voice_responder(tmp_path:
             call_ctx,
             middleware=vmw,
         )
-    assert (v_list.status, json.loads(str(v_list.value))["status"], v_ws.value) == (
-        "ok",
-        "ok",
-        _TEXT_CHAT_REQUIRED_MESSAGE,
-    )
+    assert (v_list.status, json.loads(str(v_list.value))["status"]) == ("ok", "ok")
+    assert v_ws.status == "failed"
+    assert v_ws.value == ToolOutcome(content=_TEXT_CHAT_REQUIRED_MESSAGE, is_error=True, counts_as_tool_failure=False)
 
     # When triggers_read and triggers_write themselves require approval, voice responder refuses list too
     cfg_trig = _cfg_with("triggers_read", "triggers_write")

@@ -34,7 +34,7 @@ from tests.tool_job_helpers import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.tool_jobs.runtime import JobClaim, ToolJobRuntime
+    from mindroom.tool_jobs.runtime import JobClaim, JobWaitingOn, ToolJobRuntime
 
 
 def _job(job_id: str, *, agent: str = "agent_a", room: str = "!room:test", status: str = "running") -> BackgroundJob:
@@ -77,6 +77,18 @@ def test_content_lists_live_jobs_without_arguments() -> None:
     assert jobs[0]["kind"] == "tool"
     assert jobs[0]["thread_id"] == "$thread"
     assert jobs[1]["status"] == "awaiting_approval"
+    assert "waiting_on" not in jobs[1]
+
+
+@pytest.mark.parametrize("status", ["running", "cancel_requested", "awaiting_approval"])
+def test_waiting_on_is_only_published_for_an_awaiting_job(status: str) -> None:
+    """A reason only describes an active human wait, not a running or stopping job."""
+    jobs = _jobs_state_content([_job("job_1", status=status)], waiting_on={"job_1": "user"})["jobs"]
+    assert isinstance(jobs, list)
+    if status == "awaiting_approval":
+        assert jobs[0]["waiting_on"] == "user"
+    else:
+        assert "waiting_on" not in jobs[0]
 
 
 def _aged(job: BackgroundJob, age: timedelta) -> BackgroundJob:
@@ -264,6 +276,49 @@ async def test_a_job_approved_in_its_first_seconds_stays_listed() -> None:
     content = put.await_args.kwargs["content"]
     assert [(listed["job_id"], listed["status"]) for listed in content["jobs"]] == [("job_1", "running")]
     assert content["total"] == 1
+
+
+@pytest.mark.asyncio
+async def test_the_coordinator_republishes_the_highest_priority_human_wait(tmp_path: Path) -> None:
+    """Changing the wait reason alone wakes the reconciler and rewrites room state."""
+    runtime = await tool_job_runtime(tmp_path)
+    owner = job_owner()
+    bot = _bot(owner.recipient)
+    bot.client.rooms = {owner.room_id: MagicMock()}
+    coordinator = job_coordinator(tmp_path, runtime, bot)
+    put = bot.client.room_put_state
+
+    async def forever() -> BackgroundOutcome:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    async def check(status: str, reason: JobWaitingOn | None) -> None:
+        assert runtime.changed.is_set()
+        runtime.changed.clear()
+        await coordinator._reconcile()
+        (state,) = put.await_args.kwargs["content"]["jobs"]
+        assert state["status"] == status
+        if reason is None:
+            assert "waiting_on" not in state
+        else:
+            assert state["waiting_on"] == reason
+
+    try:
+        await start_job(runtime, "job_1", tool_name="run_tests", depth=0, adapter={}, owner=owner, operation=forever)
+        await runtime.set_awaiting_approval("job_1", awaiting=True)
+        async with runtime.human_decision_wait("job_1", kind="desktop"):
+            async with runtime.human_decision_wait("job_1", kind="secret"):
+                await check("awaiting_approval", "approval")
+                await runtime.set_awaiting_approval("job_1", awaiting=False)
+                await check("awaiting_approval", "secret")
+                async with runtime.human_decision_wait("job_1", kind="secret"):
+                    assert not runtime.changed.is_set()
+                assert not runtime.changed.is_set()  # The first secret wait is still open.
+            await check("awaiting_approval", "desktop")
+        await check("running", None)
+        assert put.await_count == 4
+    finally:
+        await runtime.shutdown()
 
 
 async def _awaited_job_and_worker(

@@ -20,11 +20,12 @@ __all__ = [
     "REQUEST_ATTRIBUTION_FIELDS",
     "JSONValue",
     "RequestAttribution",
+    "apply_request_headers",
     "bind_llm_request_log_context",
     "bind_request_headers",
     "current_llm_request_log_context",
+    "has_bound_request_headers",
     "json_safe",
-    "with_request_headers",
 ]
 
 type _JSONScalar = str | int | float | bool | None
@@ -103,13 +104,19 @@ def bind_request_headers(headers: Callable[[], Mapping[str, str]] | None) -> Ite
         _REQUEST_HEADERS.reset(token)
 
 
-def with_request_headers(kwargs: dict[str, Any]) -> dict[str, Any]:
-    """Return one model request's SDK arguments with the bound headers over its own ``extra_headers``.
+def has_bound_request_headers() -> bool:
+    """Return whether dispatch has a header callback without calling it."""
+    return _REQUEST_HEADERS.get() is not None
+
+
+def apply_request_headers(kwargs: dict[str, Any]) -> tuple[dict[str, Any], Mapping[str, str]]:
+    """Return dispatch arguments with the bound headers applied, and the raw injected headers for route checks.
 
     The SDKs send a request's ``extra_headers`` over the client's default headers, so the bound headers win over
-    every header the model's config authors. Without bound headers the arguments are returned as they are.
+    every header the model's config authors. Read the callback once, only at dispatch.
     """
     headers = _REQUEST_HEADERS.get()
     if headers is None:
-        return kwargs
-    return {**kwargs, "extra_headers": {**(kwargs.get("extra_headers") or {}), **headers()}}
+        return kwargs, {}
+    injected = headers()
+    return {**kwargs, "extra_headers": {**(kwargs.get("extra_headers") or {}), **injected}}, injected

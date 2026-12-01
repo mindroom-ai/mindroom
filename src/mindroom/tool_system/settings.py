@@ -896,6 +896,7 @@ def export_tools_metadata(tool_metadata: Mapping[str, ToolMetadata]) -> list[dic
             tool_dict.pop("oauth_fallback_fields", None)
         if not metadata.requires_primary_runtime:
             tool_dict.pop("requires_primary_runtime", None)
+        tool_dict.pop("requires_native_run", None)
         tool_dict.pop("approval_aliases", None)
         tool_dict.pop("action_scoped_grants", None)
         tool_dict.pop("retired_functions", None)

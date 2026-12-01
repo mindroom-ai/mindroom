@@ -11,6 +11,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
+from mindroom.llm.errors import WarmCacheUnavailableError
 from mindroom.llm.messages import EMPTY_META, Message, MessageMeta, ModelProvenance
 from mindroom.llm.provider import ReasoningDelta, StreamProgress, TextDelta, ToolCallReady, TurnCompleted, UsageReported
 
@@ -24,6 +25,7 @@ __all__ = [
     "ABNORMAL_STOP_REASONS",
     "ThinkTagSplitter",
     "TurnTimer",
+    "cache_route_stamp",
     "finished_turn",
     "stamp_finished_turn",
     "stamp_model",
@@ -34,6 +36,16 @@ ABNORMAL_STOP_REASONS: frozenset[StopReason] = frozenset({"content_filter", "inc
 
 _THINK_OPEN = "<think>"
 _THINK_CLOSE = "</think>"
+
+
+def cache_route_stamp(static: str, dispatched: str, *, warm_only: bool) -> str | None:
+    """Record a changed dispatch route, or reject it before a warm-only request can leave."""
+    if dispatched == static:
+        return None
+    if warm_only:
+        reason = "routing_key_mismatch"
+        raise WarmCacheUnavailableError(reason)
+    return dispatched
 
 
 def stamp_model(message: Message, identity: ModelIdentity) -> None:

@@ -21,7 +21,7 @@ from mindroom.llm.prompt_cache import (
     assess_request_prompt_cache,
     carried_answered_audio,
 )
-from mindroom.llm.request_identity import request_prefixes
+from mindroom.llm.request_identity import is_v2_stamp, request_prefixes
 from mindroom.model_usage import message_context_tokens
 from mindroom.native_compaction import native_replay
 
@@ -134,6 +134,9 @@ class RequestSizer:
                 or recorded != prefixes[index]
                 or (sends_audio and carried_answered_audio(request.messages, index))
             ):
+                continue
+            routing = message.meta.cache_routing
+            if is_v2_stamp(routing) and routing != self.model.cache_route_key:
                 continue
             context = message_context_tokens(
                 message,

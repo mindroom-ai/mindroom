@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
@@ -27,6 +28,8 @@ from mindroom.secret_requests import (
     secret_holder,
     secret_request_registry,
 )
+from mindroom.tool_jobs.control import JobControl, job_control_context
+from mindroom.tool_jobs.runtime import ToolJobRuntime
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
@@ -182,6 +185,22 @@ async def test_asks_with_a_card_and_says_how_long_the_secret_is_kept(
     )
     for part in ("$SUDO_PASSWORD", f"{minutes} minutes", "printf '%s\\n' \"$SUDO_PASSWORD\"", "Never print"):
         assert part in result["note"]
+
+
+@pytest.mark.asyncio
+async def test_managed_job_marks_secret_card_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A managed job waiting for a secret card isn't waiting for tool-call approval."""
+    tool, context = _asking(tmp_path)
+    runtime = MagicMock(spec=ToolJobRuntime)
+    runtime.human_decision_wait.return_value = nullcontext()
+    monkeypatch.setattr(secret_request_cards, "get_background_runtime", lambda _paths: runtime)
+
+    with job_control_context(JobControl(job_id="job-42")):
+        task = _start(tool, context)
+    card = await _posted_card(context, task)
+    secret_request_registry().resolve(_request_id(card), "declined")
+    await task
+    runtime.human_decision_wait.assert_called_once_with("job-42", kind="secret")
 
 
 @pytest.mark.asyncio

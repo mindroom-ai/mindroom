@@ -554,6 +554,7 @@ expose = [
 path = "mindroom.agent_cli.shell_contract"
 depends_on = []
 visibility = [
+    "mindroom.custom_tools.code_mode",
     "mindroom.config.runtime",
     "mindroom.agent_cli.bash",
     "mindroom.agent_cli.cli_shell_window",
@@ -569,7 +570,6 @@ visibility = [
     "mindroom.tailnet_ssh.links",
     "mindroom.terminal.client",
     "mindroom.approval.tool_approval",
-    "mindroom.approval.tool_owners",
     "mindroom.tool_system.agent_tool_calls",
     "mindroom.tool_system.tool_environment",
     "mindroom.shell.output_capture",
@@ -1496,7 +1496,22 @@ depends_on = []
 # A configured model's identity, read from its config; every provider builder and pricing take it from here.
 [[modules]]
 path = "mindroom.providers.prompt_cache_policy"
-depends_on = ["mindroom.llm", "mindroom.providers.names", "mindroom.providers.openai.openrouter_cache"]
+depends_on = [
+    "mindroom.llm",
+    "mindroom.providers.anthropic.settings",
+    "mindroom.providers.names",
+    "mindroom.providers.ollama.settings",
+    "mindroom.providers.openai.openrouter_cache",
+    "mindroom.providers.openai.settings",
+]
+
+[[modules]]
+path = "mindroom.providers.wire_options"
+depends_on = []
+
+[[modules]]
+path = "mindroom.providers.openai.settings"
+depends_on = ["mindroom.providers.extra_kwargs", "mindroom.providers.wire_options"]
 
 [[modules]]
 path = "mindroom.providers.openai.openrouter_cache"
@@ -1676,7 +1691,6 @@ visibility = [
 [[modules]]
 path = "mindroom.approval.tool_owners"
 depends_on = [
-    "mindroom.agent_cli.shell_contract",
     "mindroom.approval.tool_approval",
     "mindroom.credentials.manager",
     "mindroom.desktop.credentials",
@@ -1687,6 +1701,7 @@ depends_on = [
     "mindroom.authorization",
 ]
 visibility = [
+    "mindroom.custom_tools.code_mode",
     "mindroom.agent_cli.cli_approval_recovery",
     "mindroom.delegation.execution",
     "mindroom.approval.execution",
@@ -4933,7 +4948,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.providers.anthropic.settings"
-depends_on = ["mindroom.providers.extra_kwargs"]
+depends_on = ["mindroom.providers.extra_kwargs", "mindroom.providers.wire_options"]
 
 [[modules]]
 path = "mindroom.providers.anthropic.repairs"
@@ -8713,6 +8728,7 @@ visibility = [
 path = "mindroom.tool_system.context_bound_streams"
 depends_on = ["mindroom.background_tasks"]
 visibility = [
+    "mindroom.custom_tools.code_mode",
     "mindroom.approval.execution",
     "mindroom.history.summary_call",
     "mindroom.approval.resume",
@@ -9142,6 +9158,7 @@ depends_on = ["mindroom.agent_cli.shell_contract", "mindroom.constants", "mindro
 path = "mindroom.tool_system.progress"
 depends_on = ["mindroom.redaction"]
 visibility = [
+    "mindroom.custom_tools.code_mode",
     "mindroom.agent_cli.turn",
     "mindroom.tool_system.agent_tool_calls",
     "mindroom.tool_system.invocation",
@@ -9162,8 +9179,9 @@ visibility = [
 
 [[modules]]
 path = "mindroom.tool_system.call_record"
-depends_on = []
+depends_on = ["mindroom.tool_system.tool_function"]
 visibility = [
+    "mindroom.custom_tools.code_mode",
     "mindroom.reply_scope",
     "mindroom.tool_jobs.execution",
     "mindroom.tool_jobs.runtime",
@@ -10101,6 +10119,8 @@ depends_on = [
     "mindroom.providers.prompt_cache_key",
     "mindroom.redaction",
     "mindroom.runtime_env_policy",
+    "mindroom.providers.openai.settings",
+    "mindroom.providers.wire_options",
 ]
 
 [[modules]]
@@ -10111,6 +10131,7 @@ depends_on = [
     "mindroom.constants",
     "mindroom.llm",
     "mindroom.model_usage",
+    "mindroom.providers.extra_kwargs",
     "mindroom.providers.names",
     "mindroom.tls_trust",
     "mindroom.tool_system.context_bound_streams",
@@ -12856,6 +12877,7 @@ depends_on = [
     "mindroom.token_counting.families",
     "mindroom.token_counting.requests",
     "mindroom.model_defaults",
+    "mindroom.providers.wire_options",
 ]
 
 [[modules]]
@@ -12875,6 +12897,7 @@ depends_on = [
     "mindroom.providers.ollama.errors",
     "mindroom.providers.ollama.settings",
     "mindroom.providers.tool_policy",
+    "mindroom.providers.wire_options",
     "mindroom.token_counting.families",
     "mindroom.token_counting.requests",
 ]
@@ -12888,7 +12911,7 @@ visibility = ["mindroom.embeddings.ollama_embedder", "mindroom.memory.config", "
 
 [[modules]]
 path = "mindroom.providers.ollama.settings"
-depends_on = ["mindroom.providers.extra_kwargs"]
+depends_on = ["mindroom.providers.extra_kwargs", "mindroom.providers.wire_options"]
 
 # Claude on the user's own subscription, through the Claude Code CLI; the SDK loads when its model is built.
 [[modules]]
@@ -14378,6 +14401,7 @@ depends_on = [
 ]
 
 visibility = [
+    "mindroom.custom_tools.code_mode",
     "mindroom.agent_cli.cli_shell_agent",
     "mindroom.agents",
     "mindroom.orchestration.tool_job_runtime",
@@ -17033,6 +17057,14 @@ path = "mindroom.tools.pubmed"
 depends_on = ["mindroom.custom_tools.pubmed", "mindroom.tool_system.declarations", "mindroom.tool_system.registration"]
 
 [[modules]]
+path = "mindroom.tools.code_mode"
+depends_on = [
+    "mindroom.custom_tools.code_mode",
+    "mindroom.tool_system.declarations",
+    "mindroom.tool_system.registration",
+]
+
+[[modules]]
 path = "mindroom.tools.python_sandbox"
 depends_on = [
     "mindroom.custom_tools.python_sandbox",
@@ -17944,13 +17976,35 @@ path = "mindroom.custom_tools.pubmed"
 depends_on = ["mindroom.tool_system.authoring", "mindroom.logging_config"]
 
 [[modules]]
+path = "mindroom.custom_tools.code_mode"
+depends_on = [
+    "mindroom.agent_cli.shell_contract",
+    "mindroom.agent_loop",
+    "mindroom.approval.tool_owners",
+    "mindroom.background_tasks",
+    "mindroom.custom_tools.job",
+    "mindroom.delegation.state",
+    "mindroom.monty_runtime",
+    "mindroom.redaction",
+    "mindroom.tool_system.agent_tool_calls",
+    "mindroom.tool_system.authoring",
+    "mindroom.tool_system.call_record",
+    "mindroom.tool_system.context_bound_streams",
+    "mindroom.tool_system.invocation",
+    "mindroom.tool_system.progress",
+    "mindroom.tool_system.runtime_context",
+    "mindroom.tool_system.tool_access",
+    "mindroom.tool_system.tool_function",
+]
+
+[[modules]]
 path = "mindroom.custom_tools.python_sandbox"
 depends_on = ["mindroom.monty_runtime", "mindroom.tool_system.authoring", "mindroom.tool_system.tool_function"]
 
 [[modules]]
 path = "mindroom.monty_runtime"
 depends_on = []
-visibility = ["mindroom.custom_tools.python_sandbox", "mindroom.reactive_triggers.monty_check"]
+visibility = ["mindroom.custom_tools.code_mode", "mindroom.custom_tools.python_sandbox", "mindroom.reactive_triggers.monty_check"]
 
 [[modules]]
 path = "mindroom.custom_tools.react"

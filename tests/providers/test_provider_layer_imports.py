@@ -14,6 +14,8 @@ OWNED_PROVIDER_MODULES = (
     "mindroom.providers.cache_ladder",
     "mindroom.providers.errors",
     "mindroom.providers.extra_kwargs",
+    "mindroom.providers.prompt_cache_policy",
+    "mindroom.providers.wire_options",
     "mindroom.providers.media_files",
     "mindroom.providers.pipeline.compose",
     "mindroom.providers.pipeline.guidance_retry",
@@ -76,6 +78,13 @@ def test_importing_the_registry_loads_no_provider_sdk() -> None:
     probe = f"import json, sys; import mindroom.providers.registry; print(json.dumps(sorted(set({_PROVIDER_SDKS!r}) & set(sys.modules))))"
     completed = subprocess.run([sys.executable, "-c", probe], check=True, capture_output=True, text=True)
     assert json.loads(completed.stdout.strip().splitlines()[-1]) == []
+
+
+@pytest.mark.parametrize("module", ["mindroom.providers.prompt_cache_policy", "mindroom.providers.wire_options"])
+def test_config_cache_modules_do_not_load_any_sdk(module: str) -> None:
+    """Cache policy is imported in config/idle-sweep paths that are independent of dispatch."""
+    probe = f"import sys; import {module}; assert not (set({(*_PROVIDER_SDKS, 'google')!r}) & set(sys.modules))"
+    subprocess.run([sys.executable, "-c", probe], check=True, capture_output=True, text=True)
 
 
 # Reports whether the family's SDK is loaded before and after the registry builds one model of that family.

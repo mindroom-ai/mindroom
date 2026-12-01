@@ -322,6 +322,8 @@ def test_memory_conversation_skips_turns_without_a_cached_system_prompt_to_keep(
     routed = replace(provider, model_params={"prompt_cache_key": "new routing key"})
     switched = _memory_conversation(ctx, config, scope_context, provider=routed)
     assert switched is not None
+    assert snapshot.route_key == provider.cache_route_key
+    assert switched.route_key == routed.cache_route_key
     assert switched.route_key != snapshot.route_key
     disabled = replace(
         provider,

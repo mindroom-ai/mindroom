@@ -81,9 +81,14 @@ def _count_cache_markers(body: dict[str, Any]) -> int:
     return count
 
 
-def _with_prompt_cache_ladder(body: dict[str, Any], cache_control: dict[str, str]) -> dict[str, Any]:
+def _with_prompt_cache_ladder(
+    body: dict[str, Any],
+    cache_control: dict[str, str],
+    *,
+    max_markers: int,
+) -> dict[str, Any]:
     """Add the message rungs, then the tools marker, within the API's marker budget."""
-    marker_budget = MAX_CACHE_MARKERS - _count_cache_markers(body)
+    marker_budget = max_markers - _count_cache_markers(body)
     if marker_budget <= 0:
         return body
     prepared = dict(body)
@@ -92,7 +97,7 @@ def _with_prompt_cache_ladder(body: dict[str, Any], cache_control: dict[str, str
         cache_control,
         min(MESSAGE_RUNG_COUNT, marker_budget),
     )
-    if _count_cache_markers(prepared) < MAX_CACHE_MARKERS:
+    if _count_cache_markers(prepared) < max_markers:
         marked_tools, tools_marked = mark_last_tool(prepared.get("tools"), cache_control)
         if tools_marked:
             prepared["tools"] = marked_tools
@@ -174,6 +179,7 @@ def prepare_request_body(
     extended_cache_time: bool,
     cache_system_prompt: bool,
     endpoint: str | None = None,
+    automatic_breakpoint: bool = False,
 ) -> dict[str, Any]:
     """Return the request body as it goes on the wire.
 
@@ -197,5 +203,9 @@ def prepare_request_body(
     cache_control = prompt_cache_control(extended_cache_time=extended_cache_time) if cache_system_prompt else None
     prepared = _with_system_prompt(prepared, system, cache_control)
     if cache_control is not None:
-        prepared = _with_prompt_cache_ladder(prepared, cache_control)
+        prepared = _with_prompt_cache_ladder(
+            prepared,
+            cache_control,
+            max_markers=MAX_CACHE_MARKERS - int(automatic_breakpoint),
+        )
     return prepared

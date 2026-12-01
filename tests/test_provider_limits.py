@@ -421,7 +421,10 @@ async def test_passive_hooks_codex_stream_and_claude_active_and_parked(tmp_path:
         async def close(self) -> None:
             return None
 
-    fake_client = SimpleNamespace(responses=SimpleNamespace(create=AsyncMock(return_value=_FakeStream())))
+    fake_client = SimpleNamespace(
+        default_headers={},
+        responses=SimpleNamespace(create=AsyncMock(return_value=_FakeStream())),
+    )
     adapter = ResponsesAdapter(
         identity=ModelIdentity(id="gpt-5.4", provider="OpenAI Codex", endpoint="https://chatgpt.com/backend-api/codex"),
         capabilities=Capabilities(structured_output="native"),

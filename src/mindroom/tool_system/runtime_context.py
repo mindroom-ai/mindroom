@@ -130,6 +130,7 @@ class ToolRuntimeContext:
     # The agent turn the calls run in, and in a delegated child's turn the turn that delegated it; None outside a turn.
     turn_id: str | None = None
     parent_turn_id: str | None = None
+    _delegated_child: bool | None = field(default=None, kw_only=True, repr=False, compare=False)
     # Vetted fork parent ``(room_id, thread_id)`` scopes loaded into this turn's history.
     fork_parent_scopes: frozenset[tuple[str, str]] = frozenset()
     automation_origin: str | None = None
@@ -141,6 +142,11 @@ class ToolRuntimeContext:
     def current_config(self) -> Config:
         """Return the managed runtime's current config or this detached snapshot."""
         return self.config_provider() if self.config_provider is not None else self.config
+
+    @property
+    def is_delegated_child(self) -> bool:
+        """Whether this turn is a delegated child for requester authorization."""
+        return self._delegated_child if self._delegated_child is not None else self.parent_turn_id is not None
 
     def judgment_observation(
         self,

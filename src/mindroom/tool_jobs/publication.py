@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol, cast
 
 import nio
@@ -15,10 +16,10 @@ from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.tool_jobs.runtime import TERMINAL_STATUSES, is_workflow_node_job
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Sequence
+    from collections.abc import Callable, Collection, Mapping, Sequence
 
     from mindroom.matrix.identity import MatrixID
-    from mindroom.tool_jobs.runtime import BackgroundJob
+    from mindroom.tool_jobs.runtime import BackgroundJob, JobWaitingOn
 
 logger = get_logger(__name__)
 # Agents meet new rooms without limit, so once the set is full, rooms outside it warn on every refused write.
@@ -44,10 +45,9 @@ class _PublishingBot(Protocol):
     def matrix_id(self) -> MatrixID: ...
 
 
-def _job_state(job: BackgroundJob) -> dict[str, object]:
-    # Room state is not encrypted, so it names the job and never carries its arguments, progress or results. Its only
-    # other fields are opaque IDs a client joins to what it already holds: a subagent job's child and run, which that
-    # child's live frames name, a tool job's call, which the reply's tool trace names, and a workflow job's run.
+def _job_state(job: BackgroundJob, *, waiting_on: JobWaitingOn | None = None) -> dict[str, object]:
+    # Room state is not encrypted, so it never carries arguments, progress or results. Besides job metadata, it carries
+    # opaque IDs a client joins to a child's live frames, a reply's tool trace, or a workflow run.
     state: dict[str, object] = {
         "job_id": job.job_id,
         "thread_id": job.owner.resolved_thread_id,
@@ -56,6 +56,8 @@ def _job_state(job: BackgroundJob) -> dict[str, object]:
         "status": job.status,
         "started_at": job.created_at,
     }
+    if job.status == "awaiting_approval" and waiting_on is not None:
+        state["waiting_on"] = waiting_on
     if job.kind == "delegation":
         child = job.adapter["child"]
         join_keys = {"subagent": child.get("subagent_id"), "run": child.get("delegation_id")}
@@ -72,6 +74,7 @@ def _jobs_state_content(
     *,
     awaited: Collection[str] = frozenset(),
     listed_before: Collection[str] = frozenset(),
+    waiting_on: Mapping[str, JobWaitingOn] = MappingProxyType({}),
 ) -> dict[str, object]:
     """Return the state content listing the newest live jobs among ``jobs`` that fit, oldest first, and their total.
 
@@ -97,7 +100,7 @@ def _jobs_state_content(
     listed: list[dict[str, object]] = []
     size = 0
     for job in reversed(live):
-        state = _job_state(job)
+        state = _job_state(job, waiting_on=waiting_on.get(job.job_id))
         size += len(json.dumps(state, separators=(",", ":"))) + 1
         if size > _MAX_LISTED_BYTES:
             break
@@ -123,20 +126,21 @@ class JobStatePublisher:
         *,
         awaited: Collection[str] = frozenset(),
         ended_rooms: Collection[tuple[str, str]] = (),
+        waiting_on: Mapping[str, JobWaitingOn] = MappingProxyType({}),
     ) -> None:
         """Rewrite the state of every agent and room whose live jobs changed; a failed write is retried next time.
 
         ``jobs`` are live jobs (or all retained jobs for callers that do not pass ``ended_rooms``) and
         ``ended_rooms`` names every ``(agent, room_id)`` retaining terminal jobs so a new process clears state left by
         a restart.
-        ``awaited`` names the jobs a call still waits for.
+        ``awaited`` names the jobs a call still waits for; ``waiting_on`` names the reasons jobs wait for people.
         """
         groups, ended = self._group_jobs(jobs, ended_rooms)
         for (agent, room_id), group in groups.items():
             published = self._published.get((agent, room_id))
             listed = [] if published is None else cast("list[dict[str, object]]", published["jobs"])
             listed_before = {str(job["job_id"]) for job in listed}
-            content = _jobs_state_content(group, awaited=awaited, listed_before=listed_before)
+            content = _jobs_state_content(group, awaited=awaited, listed_before=listed_before, waiting_on=waiting_on)
             # An earlier process's state can list only jobs it left, which are retained as ended, so a room with none
             # holds no listing to clear.
             if published is None and (agent, room_id) not in ended:

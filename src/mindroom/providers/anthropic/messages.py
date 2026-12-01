@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import functools
 import os
-import re
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -53,7 +52,8 @@ from mindroom.llm.provider import (
     hosted_tool_started,
     structured_output_tools,
 )
-from mindroom.llm.request_context import with_request_headers
+from mindroom.llm.request_context import apply_request_headers
+from mindroom.llm.request_identity import v2_digest, wire_context_key
 from mindroom.logging_config import get_logger
 from mindroom.model_defaults import ANTHROPIC_BASE_URL_DEFAULT
 from mindroom.native_compaction import native_compaction_route
@@ -79,6 +79,7 @@ from mindroom.providers.anthropic.settings import (
     ClaudeRouteKind,
     ClaudeSettings,
     parse_claude_settings,
+    predates_bedrock_api_2026,
 )
 from mindroom.providers.anthropic.wire import (
     assistant_message_from_response,
@@ -93,7 +94,13 @@ from mindroom.providers.anthropic.wire import (
     supports_structured_outputs,
     tool_call_from_block,
 )
-from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, stamp_finished_turn, turn_end
+from mindroom.providers.assistant_turn import (
+    ABNORMAL_STOP_REASONS,
+    TurnTimer,
+    cache_route_stamp,
+    stamp_finished_turn,
+    turn_end,
+)
 from mindroom.providers.claude_wire_blocks import SERVER_TOOL_USE_BLOCK_TYPE, as_dict
 from mindroom.providers.credentials import model_api_key
 from mindroom.providers.errors import (
@@ -112,11 +119,11 @@ from mindroom.providers.names import provider_route
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.runtime_env_policy import AWS_ENV_BY_KEY, VERTEXAI_CLAUDE_ENV_BY_KEY
 from mindroom.token_counting.families import counter_for_model
-from mindroom.token_counting.requests import route_context_key, route_request_tokens
+from mindroom.token_counting.requests import route_request_tokens
 from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dependency_environment
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Sequence
+    from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 
     import httpx2
     from anthropic.lib.bedrock import AsyncAnthropicBedrockMantle
@@ -150,17 +157,14 @@ _VERTEX_ENDPOINTS = {
 }
 # API version 2026-10-21, which every route of the SDK sends, rejects these on every model, even at their defaults.
 _SAMPLING_CONTROL_NAMES = ("temperature", "top_p", "top_k")
-# Bedrock serves 2026-10-21 for Claude 4.7 and later only
-# (https://platform.claude.com/docs/en/api/migration-2026-10-21#upgrade), so an older model there keeps 2023-06-01,
-# which takes sampling controls. A model id's first one or two short numbers after ``claude-`` are its version.
-_BEDROCK_LEGACY_API_VERSION = "2023-06-01"
-_FIRST_API_2026_BEDROCK_VERSION = (4, 7)
-_CLAUDE_VERSION_NUMBERS = re.compile(r"(?<![0-9])[0-9]{1,2}(?![0-9])")
 # The models whose dropped sampling controls were already logged, once each.
 _SAMPLING_WARNED: set[tuple[str, str]] = set()
 # The SDK's ``messages.stream`` arguments that are request options or headers, not body fields. The SDK adds its own
 # ``stream`` flag to the body, and its Vertex AI and Bedrock clients rewrite the body for their platform.
-_SDK_OPTION_KEYS = ("extra_headers", "extra_query", "extra_body", "timeout", "betas")
+_SDK_OPTION_KEYS = ("extra_headers", "extra_query", "extra_body", "timeout", "betas", "workspace_id")
+_NON_CONTEXT_FIELDS = frozenset(
+    {"messages", "stream", "max_tokens", "stop_sequences", "metadata", *_SAMPLING_CONTROL_NAMES},
+)
 
 
 def vertex_project_and_region(settings: ClaudeSettings) -> tuple[str | None, str | None]:
@@ -255,12 +259,26 @@ class ClaudeProvider:
     @property
     def keeps_legacy_api_version(self) -> bool:
         """Return whether the model is a Claude older than 4.7 on Bedrock, which sends API version 2023-06-01."""
-        return _keeps_legacy_api_version(self.route, self.identity.id, self.settings)
+        return self.settings.keeps_legacy_api_version(self.route, self.identity.id)
 
     @property
     def model_params(self) -> dict[str, Any]:
         """The route's JSON-safe, non-secret settings."""
         return settings_params(self.settings)
+
+    @property
+    def cache_route_key(self) -> str:
+        """Fingerprint the static, non-secret routing and cache policy of this Messages endpoint."""
+        return self._cache_route_key()
+
+    def _cache_route_key(
+        self,
+        injected: Mapping[str, str] | None = None,
+        dispatched_betas: Collection[str] | None = None,
+    ) -> str:
+        identity = self.identity
+        parts = self.settings.routing_parts(self.route, identity.id, identity.endpoint, injected, dispatched_betas)
+        return v2_digest((identity.id, identity.provider, *parts))
 
     @property
     def token_counter(self) -> TokenCounter:
@@ -306,7 +324,7 @@ class ClaudeProvider:
         """
         timer = TurnTimer()
         client, body = await asyncio.to_thread(self._prepare, request)
-        kwargs = with_request_headers(body.kwargs)
+        kwargs, routing = self._dispatch_kwargs(body.kwargs, warm_cache_only=request.overrides.warm_cache_only)
         try:
             await request.on_send(sdk_request_body(kwargs, _SDK_OPTION_KEYS))
             if request.compact_on_demand:
@@ -316,17 +334,18 @@ class ClaudeProvider:
                 timeout = client.timeout
                 kwargs.setdefault("timeout", 600.0 if timeout is None else timeout)
                 response = await client.beta.messages.create(**kwargs)
-                for ending in self._finished_turn(response, request, body, timer):
+                for ending in self._finished_turn(response, request, body, timer, cache_routing=routing):
                     yield ending
                 return
-            manager = client.beta.messages.stream(**kwargs) if body.beta else client.messages.stream(**kwargs)
+            beta = body.beta or "betas" in kwargs
+            manager = client.beta.messages.stream(**kwargs) if beta else client.messages.stream(**kwargs)
             async with manager as events:
                 async for event in events:
                     if event.type in _USAGE_EVENT_TYPES:
                         # The SDK has already added the event's usage to its accumulated message.
                         yield UsageReported(parse_claude_usage(events.current_message_snapshot.usage), final=False)
                     elif isinstance(event, (ParsedMessageStopEvent, ParsedBetaMessageStopEvent)):
-                        for ending in self._finished_turn(event.message, request, body, timer):
+                        for ending in self._finished_turn(event.message, request, body, timer, cache_routing=routing):
                             yield ending
                     elif (output := _output_event(event)) is not None:
                         yield timer.output(output)
@@ -339,12 +358,23 @@ class ClaudeProvider:
             failure.rejected_media = _rejected_media(error, request.messages)
             raise failure from error
 
+    def _dispatch_kwargs(self, static: dict[str, Any], *, warm_cache_only: bool) -> tuple[dict[str, Any], str | None]:
+        """Overlay the bound headers once and verify their effective routing before the request goes out."""
+        _, injected = apply_request_headers({})
+        kwargs, betas = self.settings.dispatch_headers(self.route, static, injected)
+        if not injected:
+            return kwargs, None
+        actual = self._cache_route_key(injected, betas)
+        return kwargs, cache_route_stamp(self.cache_route_key, actual, warm_only=warm_cache_only)
+
     def _finished_turn(
         self,
         response: AnthropicMessage | BetaMessage,
         request: ModelRequest,
         body: _RequestBody,
         timer: TurnTimer,
+        *,
+        cache_routing: str | None,
     ) -> list[StreamEvent]:
         """Return the events that end a finished response, its message stamped with provenance and timings."""
         message = assistant_message_from_response(
@@ -352,6 +382,8 @@ class ClaudeProvider:
             record_context_management=self.settings.context_management is not None,
         )
         stamp_finished_turn(message, self.identity, timer)
+        if cache_routing is not None:
+            message.meta = replace(message.meta, cache_routing=cache_routing)
         record_native_checkpoint_on(
             message,
             request.native_compaction,
@@ -449,7 +481,7 @@ class ClaudeProvider:
 
     def has_strict_thinking_prefix(self, request: ModelRequest) -> bool:
         """Return whether rewriting earlier in-turn messages would invalidate active signed thinking blocks."""
-        sent_model_id = _sent_model_id(self.identity.id, self.settings)
+        sent_model_id = self.settings.sent_model_id(self.identity.id)
         if not checks_thinking_prefix(sent_model_id, self.route):
             return False
         params = self._with_thinking_binding(self._authored_params(request), request)
@@ -486,10 +518,8 @@ class ClaudeProvider:
         params = self._with_thinking_binding(params, request)
         extra_body = params.get("extra_body") or {}
         compaction_edit = uses_compaction_edit(extra_body.get("context_management", params.get("context_management")))
-        extra_headers, betas = self.settings.authored_beta_options()
-        params.pop("extra_headers", None)
-        if extra_headers:
-            params["extra_headers"] = extra_headers
+        params.pop("betas", None)  # Configured and header-authored betas join the required ones at dispatch.
+        betas = []
         if output_format is not None or (strict_tools and self.route == "anthropic"):
             betas.append(_STRUCTURED_OUTPUTS_BETA)
         if request.compact_on_demand or (
@@ -502,18 +532,44 @@ class ClaudeProvider:
         if _sends_thinking_binding(params):
             betas.append(_THINKING_BINDING_BETA)
         if betas:
-            params["betas"] = list(dict.fromkeys(betas))
+            params["betas"] = betas
         if output_format is not None:
             params["output_config"] = {**(params.get("output_config") or {}), "format": output_format}
         return params
 
     def request_tokens(self, request: ModelRequest, *, start: int = 0) -> int:
         """Estimate what ``request`` gives the model, from the body ``stream`` sends for it."""
+        if self.settings.has_body_overrides(("messages",)):
+            # Raw messages replace the typed turns, but not the separately rendered system prompt.
+            system = tuple(message for message in request.messages if message.role == "system")
+            request = replace(request, messages=system)
         return route_request_tokens(self.token_counter, request, start, self._parts)
 
-    def context_key(self, request: ModelRequest) -> str:
-        """Identify the system prompt, tools, and settings the body ``stream`` sends for ``request``."""
-        return route_context_key(self.identity, self.token_counter, request, self._parts)
+    def context_key(self, request: ModelRequest) -> str | None:
+        """Fingerprint the wire context apart from its messages, or None when raw messages replace them."""
+        if self.settings.has_body_overrides(("messages",)):
+            return None
+        body = self._request_body(replace(request, messages=(), compact_on_demand=False))
+        effective = sdk_request_body(body.kwargs, _SDK_OPTION_KEYS)
+        effective = {key: value for key, value in effective.items() if key not in _NON_CONTEXT_FIELDS}
+        replay = request.native_compaction
+        if (
+            replay is not None
+            and replay.threshold is not None
+            and not self.capabilities.native_compaction_client_triggered
+            and not self.settings.has_body_overrides(("context_management",))
+        ):
+            # The automatic limit can move without invalidating replay of the same native history route.
+            if (authored := self.settings.effective_context_management()) is None:
+                effective.pop("context_management", None)
+            else:
+                effective["context_management"] = authored
+        return wire_context_key(
+            cache_route_key=self.cache_route_key,
+            body=effective,
+            request=request,
+            flags=(*body.flags, *sorted(set(body.kwargs.get("betas") or ()))),
+        )
 
     def _parts(self, request: ModelRequest, start: int, parts: RequestParts) -> None:
         """Add what the body for ``request`` gives the model, its messages from ``start`` on.
@@ -540,8 +596,6 @@ class ClaudeProvider:
             loaded=loaded,
             static=not start,
         )
-        parts.flag(body.flags)
-        parts.flag((effective.get("thinking"), effective.get("output_config"), effective.get("tool_choice")))
 
     def _request_body(self, request: ModelRequest) -> _RequestBody:
         """Build the wire body of one request, without its client."""
@@ -583,8 +637,9 @@ class ClaudeProvider:
             endpoint=self.identity.endpoint,
             deferred_tool_names=request.deferred_tools.names,
             tool_choice=request.tool_choice,
-            extended_cache_time=settings.extended_cache_time,
+            extended_cache_time=settings.effective_cache_ttl() == "1h",
             cache_system_prompt=settings.cache_system_prompt and overrides.prompt_cache,
+            automatic_breakpoint=settings.effective_cache_control() is not None,
         )
         if output_tool:
             body = {**body, "tool_choice": {"type": "tool", "name": STRUCTURED_OUTPUT_TOOL}}
@@ -595,7 +650,7 @@ class ClaudeProvider:
             messages=projected,
             # A strict tool uses the SDK's beta method, whose params take ``strict``; on the wire, Bedrock sends no beta
             # marker for it.
-            beta=bool(body.get("betas")) or "context_management" in body or strict_tools,
+            beta="context_management" in body or strict_tools,
             checkpoint_prefix=replays_checkpoint,
             flags=(route, manual_thinking, trailing_user, earlier_thinking),
         )
@@ -616,14 +671,12 @@ class ClaudeProvider:
         kwargs = _route_client_kwargs(self.route, settings)
         if settings.timeout is not None:
             kwargs["timeout"] = settings.timeout
-        kwargs.update(settings.client_params or {})
-        # The winning map replaces the one in ``client_params``, an explicit empty one included.
-        default_headers = dict(settings.authored_default_headers() or {})
-        if self.keeps_legacy_api_version:
-            default_headers = {"anthropic-version": _BEDROCK_LEGACY_API_VERSION, **default_headers}
-        kwargs["default_headers"] = default_headers
-        kwargs["http_client"] = self.http_client
-        kwargs["max_retries"] = 0
+        kwargs.update(
+            settings.client_params or {},
+            default_headers=settings.authored_default_headers(self.route, legacy_version=self.keeps_legacy_api_version),
+            http_client=self.http_client,
+            max_retries=0,
+        )
         if self.route == "anthropic":
             return _with_key_header(kwargs)
         if self.route == "vertexai_claude":
@@ -632,8 +685,8 @@ class ClaudeProvider:
             from anthropic.lib.bedrock import AsyncAnthropicBedrockMantle  # noqa: PLC0415 - optional aws_bedrock extra
 
             client = AsyncAnthropicBedrockMantle(**kwargs)
-        # SDK 2.7 adds ANTHROPIC_CUSTOM_HEADERS, meant for the direct API, to the platform clients, with no opt-out.
-        client._custom_headers = dict(default_headers)
+        # SDK 2.7 also imports direct API environment headers on the platform clients.
+        client._custom_headers = kwargs["default_headers"]
         return client
 
     def _vertex_client(self, kwargs: dict[str, Any]) -> AsyncAnthropicVertex:
@@ -806,6 +859,8 @@ def _with_key_header(kwargs: dict[str, Any]) -> AsyncAnthropic:
     elif key is not None and token is None:
         kwargs["api_key"] = ""
     client = AsyncAnthropic(**kwargs)
+    # Keep our case-insensitive defaults before layering in the API-key header.
+    client._custom_headers = kwargs["default_headers"]
     if provider and token is not None:
         _warn_token_shadows_provider()
         client.auth_token = token
@@ -832,29 +887,6 @@ def send_key_as_x_api_key[ClientT: anthropic.Anthropic | AsyncAnthropic](client:
     if key:
         client._custom_headers = {"X-Api-Key": key, **client._custom_headers}
     return client
-
-
-def predates_bedrock_api_2026(model_id: str) -> bool:
-    """Return whether a Claude model id names a model older than 4.7, which Bedrock serves on API version 2023-06-01.
-
-    The version is the first one or two short numbers after ``claude-``, as in ``anthropic.claude-haiku-4-5`` or
-    ``claude-3-5-sonnet-20240620``; a date, an ARN, or an id without a version counts as current.
-    """
-    _, found, name = model_id.casefold().partition("claude-")
-    numbers = [int(number) for number in _CLAUDE_VERSION_NUMBERS.findall(name.split(":")[0])[:2]] if found else []
-    return bool(numbers) and (numbers[0], numbers[1] if len(numbers) > 1 else 0) < _FIRST_API_2026_BEDROCK_VERSION
-
-
-def _sent_model_id(model_id: str, settings: ClaudeSettings) -> str:
-    """Return the model the body names: the raw ``model`` override, ``extra_body`` first as the SDK merges, else the id."""
-    request_params = settings.request_params or {}
-    sent_id = (request_params.get("extra_body") or {}).get("model", request_params.get("model"))
-    return str(sent_id) if sent_id is not None else model_id
-
-
-def _keeps_legacy_api_version(route: ClaudeRouteKind, model_id: str, settings: ClaudeSettings) -> bool:
-    """Return whether the request goes to a Claude older than 4.7 on Bedrock, which sends API version 2023-06-01."""
-    return route == "bedrock_claude" and predates_bedrock_api_2026(_sent_model_id(model_id, settings))
 
 
 def _sampling_in_extra_body(params: dict[str, Any], *, keep: bool) -> dict[str, Any]:
@@ -888,25 +920,21 @@ def _raw_request_params(settings: ClaudeSettings, *, omit_thinking_setting: bool
 def _bedrock_credentials(settings: ClaudeSettings) -> dict[str, Any]:
     """Return this request's AWS credentials; a boto3 session resolves rotating credentials every time."""
     if settings.session is None:
-        return {
-            "aws_access_key": settings.aws_access_key,
-            "aws_secret_key": settings.aws_secret_key,
-            "aws_session_token": settings.aws_session_token,
-            "aws_region": settings.aws_region,
-        }
-    resolved = settings.session.get_credentials()
-    if resolved is None:
-        msg = (
-            "boto3 session has no credentials. Check your AWS configuration "
-            "(environment variables, config files, IAM role, etc.)."
-        )
-        raise ValueError(msg)
-    credentials = resolved.get_frozen_credentials()
+        key, secret, token = settings.aws_access_key, settings.aws_secret_key, settings.aws_session_token
+    else:
+        if (resolved := settings.session.get_credentials()) is None:
+            msg = (
+                "boto3 session has no credentials. Check your AWS configuration "
+                "(environment variables, config files, IAM role, etc.)."
+            )
+            raise ValueError(msg)
+        credentials = resolved.get_frozen_credentials()
+        key, secret, token = credentials.access_key, credentials.secret_key, credentials.token
     return {
-        "aws_access_key": credentials.access_key,
-        "aws_secret_key": credentials.secret_key,
-        "aws_session_token": credentials.token,
-        "aws_region": settings.aws_region or settings.session.region_name,
+        "aws_access_key": key,
+        "aws_secret_key": secret,
+        "aws_session_token": token,
+        "aws_region": settings.bedrock_region(),
     }
 
 
@@ -955,7 +983,7 @@ def _claude_capabilities(
     model_id = model_config.id
     protocol = managed_native_compaction_protocol(
         route=route,
-        model_id=_sent_model_id(model_id, settings),
+        model_id=settings.sent_model_id(model_id),
         settings=settings,
         endpoint=endpoint,
     )
@@ -968,7 +996,7 @@ def _claude_capabilities(
         native_compaction_on_demand=on_demand,
         native_compaction_client_triggered=on_demand,
         # Only a model that keeps API version 2023-06-01 sends sampling controls (``_SAMPLING_CONTROL_NAMES``).
-        provider_default_sampling=not _keeps_legacy_api_version(route, model_id, settings),
+        provider_default_sampling=not settings.keeps_legacy_api_version(route, model_id),
         prompt_cache=configured_prompt_cache_policy(model_config),
     )
 
@@ -1087,7 +1115,7 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Cl
     if capabilities.provider_default_sampling:
         _warn_dropped_sampling(route, model_config.id, settings)
     provider = ClaudeProvider(identity=identity, capabilities=capabilities, route=route, settings=settings)
-    if not checks_thinking_prefix(_sent_model_id(model_config.id, settings), route):
+    if not checks_thinking_prefix(settings.sent_model_id(model_config.id), route):
         return provider
     return replace(
         provider,
@@ -1097,14 +1125,8 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Cl
 
 def _warn_dropped_sampling(route: ClaudeRouteKind, model_id: str, settings: ClaudeSettings) -> None:
     """Warn once per model whose config sets sampling controls that API version 2026-10-21 makes MindRoom drop."""
-    request_params = settings.request_params or {}
-    authored = {name: getattr(settings, name) for name in _SAMPLING_CONTROL_NAMES} | {
-        name: value
-        for source in (request_params, request_params.get("extra_body") or {})
-        for name, value in source.items()
-        if name in _SAMPLING_CONTROL_NAMES
-    }
-    names = sorted(name for name, value in authored.items() if value is not None)
+    authored = {"temperature": settings.temperature, "top_p": settings.top_p, "top_k": settings.top_k}
+    names = sorted(name for name, value in authored.items() if settings.effective_body_field(name, value) is not None)
     if names and (route, model_id) not in _SAMPLING_WARNED:
         _SAMPLING_WARNED.add((route, model_id))
         logger.warning("claude_sampling_controls_dropped", model=model_id, route=route, names=names)

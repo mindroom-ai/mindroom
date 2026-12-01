@@ -58,6 +58,7 @@ from mindroom.tool_system.runtime_context import current_plugins
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_model import TurnModel
 from tests.conftest import bind_runtime_paths
+from tests.fakes.request_sizing import PlainRequestSizing
 from tests.identity_helpers import persist_entity_accounts
 from tests.providers.bare_adapter import drain
 
@@ -74,7 +75,7 @@ _REMOTE_HS = "https://matrix.example.com"
 
 
 @dataclass
-class _Scripted:
+class _Scripted(PlainRequestSizing):
     identity: ModelIdentity
     outcomes: list[list[StreamEvent | BaseException]]
     requests: list[ModelRequest] = field(default_factory=list)
@@ -83,12 +84,9 @@ class _Scripted:
     token_counter: Any = None
     model_params: dict[str, Any] = field(default_factory=dict)
 
-    def request_tokens(self, _request: ModelRequest, *, start: int = 0) -> int:
-        del start
+    def request_tokens(self, request: ModelRequest, *, start: int = 0) -> int:
+        del request, start
         return 10
-
-    def context_key(self, _request: ModelRequest) -> str:
-        return self.identity.id
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         self.requests.append(request)

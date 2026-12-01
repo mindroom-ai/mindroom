@@ -305,6 +305,24 @@ async def test_a_request_that_caches_no_prompt_is_sent_as_built_and_leaves_the_h
 
 
 @pytest.mark.asyncio
+async def test_an_unknown_context_neither_uses_nor_updates_the_hold(
+    conversation: _Conversation,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the wire context cannot be fingerprinted, don't reuse a held prompt or record a request identity."""
+    second, _sent = await conversation.told()
+    before = conversation.path.read_bytes()
+    monkeypatch.setattr(conversation.model, "context_key", lambda _request: None)
+
+    third = [*_system(_C), *second[2:], _answer(), _user("three")]
+    assert await conversation.send(third) == third
+    assert conversation.path.read_bytes() == before
+    assert conversation.answer().meta.request_identity is None
+    prefixes = request_prefixes(_held(conversation.model), conversation.request(third))
+    assert prefixes == [None] * (len(third) + 1)
+
+
+@pytest.mark.asyncio
 async def test_a_change_that_cannot_follow_a_user_message_restarts_the_hold(conversation: _Conversation) -> None:
     """An update stands only after a user message at the request's end."""
     first = [*_system(_A), _user("one")]

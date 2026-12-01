@@ -322,6 +322,8 @@ def warm_idle(
     (run,) = session.runs
     run.model, run.model_provider = model.identity.id, model.identity.provider
     prompt, reply = run.messages
+    # The seed was answered by the scripted route; restamp it as an answer from the native route.
+    reply.meta = replace(reply.meta, request_identity=None, cache_routing=None)
     reply.provider_data = {"claude_blocks": [{"type": "text", "text": reply.content}]}
     record_native_checkpoint(reply, [], native)
     messages = (summary_message, prompt) if summary_message is not None else (prompt,)

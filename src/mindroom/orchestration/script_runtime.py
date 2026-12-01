@@ -19,9 +19,9 @@ from mindroom.approval.tool_approval import (
     human_gate,
     resolve_tool_approval_approver,
 )
-from mindroom.authorization import is_sender_allowed_for_agent_reply_in_room
+from mindroom.authorization import accessed_entities, is_sender_allowed_for_agent_reply_in_room
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.delegation.lifecycle import accessed_entities, bot_in_room
+from mindroom.delegation.lifecycle import bot_in_room
 from mindroom.logging_config import get_logger
 from mindroom.message_target import MessageTarget
 from mindroom.origins import configured_public_url

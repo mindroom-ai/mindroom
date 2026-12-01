@@ -6,10 +6,21 @@ keys, and a retired key with what to do instead (``config/legacy_fields.py``).
 
 from __future__ import annotations
 
+import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from mindroom.providers.extra_kwargs import SECRET
+from mindroom.providers.wire_options import (
+    merge_headers,
+    non_secret_routing_headers,
+    non_secret_routing_query,
+    parse_custom_headers_env,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Collection, Sequence
 
 __all__ = [
     "CEREBRAS_FIELDS",
@@ -36,13 +47,118 @@ _CLIENT_FIELDS = frozenset(
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class ChatSettings:
+class _WireSettings:
+    """Authored options shared by both OpenAI SDK request shapes."""
+
+    extra_body: dict[str, Any] | None = None
+    prompt_cache_options: dict[str, Any] | None = None
+    prompt_cache_retention: str | None = None
+    extra_headers: dict[str, Any] | None = field(default=None, metadata=SECRET)
+    default_headers: dict[str, Any] | None = field(default=None, metadata=SECRET)
+    organization: str | None = None
+    request_params: dict[str, Any] | None = None
+    client_params: dict[str, Any] | None = field(default=None, metadata=SECRET)
+    extra_query: dict[str, Any] | None = field(default=None, metadata=SECRET)
+    default_query: dict[str, Any] | None = field(default=None, metadata=SECRET)
+    metadata: dict[str, Any] | None = None
+    temperature: float | None = None
+    top_p: float | None = None
+    user: str | None = None
+    service_tier: str | None = None
+
+    def _shared_request_fields(self) -> dict[str, Any]:
+        return {
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "user": self.user,
+            "metadata": self.metadata,
+            "service_tier": self.service_tier,
+            "extra_headers": self.extra_headers,
+            "extra_query": self.extra_query,
+            "extra_body": self.extra_body,
+            "prompt_cache_retention": self.prompt_cache_retention,
+            "prompt_cache_options": self.prompt_cache_options,
+        }
+
+    def effective_extra_body(self) -> Mapping[str, Any]:
+        """Return the one extra body the SDK merges, even if the raw option clears the configured one."""
+        body = (self.request_params or {}).get("extra_body", self.extra_body)
+        return body if isinstance(body, Mapping) else {}
+
+    def effective_body_field(self, name: str, authored: Any = None) -> Any:  # noqa: ANN401 - raw request body values
+        """Return a body field after raw request parameters and the SDK's extra body override it."""
+        return self.effective_extra_body().get(name, (self.request_params or {}).get(name, authored))
+
+    def effective_prompt_cache_options(self) -> Mapping[str, Any] | None:
+        """Resolve SDK cache defaults without counting diagnostic comparisons as routing."""
+        raw = self.effective_body_field("prompt_cache_options", self.prompt_cache_options)
+        if isinstance(raw, Mapping):
+            options = {key: value for key, value in raw.items() if key != "comparison_response_id"}
+            options["mode"] = options.get("mode") or "implicit"
+            return options if options["mode"] == "explicit" else options | {"ttl": options.get("ttl") or "30m"}
+        return None
+
+    def has_body_overrides(self, names: Collection[str]) -> bool:
+        """Return whether any of these body fields is overridden, including a null override."""
+        body, params = self.effective_extra_body(), self.request_params or {}
+        return any(name in body or name in params for name in names)
+
+    def routing_headers(
+        self,
+        *,
+        defaults: Mapping[str, Any] | None = None,
+        session: Mapping[str, str] | None = None,
+    ) -> dict[str, str]:
+        """Return routing headers before callback overlays, using the SDK client's defaults if already built."""
+        if defaults is None:
+            options = self.client_params or {}
+            org, project = options.get("organization", self.organization), options.get("project")
+            use_env = options.get("provider") is None
+            defaults = merge_headers(
+                {
+                    "OpenAI-Organization": os.getenv("OPENAI_ORG_ID") if use_env and org is None else org,
+                    "OpenAI-Project": os.getenv("OPENAI_PROJECT_ID") if use_env and project is None else project,
+                },
+                parse_custom_headers_env("OPENAI_CUSTOM_HEADERS") if use_env else None,
+                options.get("default_headers", self.default_headers),
+            )
+        extra = (self.request_params or {}).get("extra_headers", self.extra_headers)
+        return non_secret_routing_headers(merge_headers(defaults, session, extra))
+
+    def routing_parts(
+        self,
+        model_id: str,
+        headers: Mapping[str, str],
+        *,
+        cache_key: str | None,
+        models: Sequence[str] | None = None,
+    ) -> tuple[object, ...]:
+        """Return the cache partition's common wire facts for Chat and Responses."""
+        field = self.effective_body_field
+        default_query = (self.client_params or {}).get("default_query", self.default_query)
+        extra_query = (self.request_params or {}).get("extra_query", self.extra_query)
+        effective_cache_key = field("prompt_cache_key", cache_key or None)
+        return (
+            field("model", model_id),
+            headers,
+            non_secret_routing_query(default_query, extra_query),
+            (effective_cache_key, None if effective_cache_key else field("user", self.user)),
+            field("prompt_cache_retention", self.prompt_cache_retention),
+            self.effective_prompt_cache_options(),
+            field("provider"),
+            models or field("models"),
+            field("route"),
+            field("preset"),
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ChatSettings(_WireSettings):
     """Settings for every Chat Completions route; each route accepts its own subset of these keys."""
 
     store: bool | None = None
     reasoning_effort: str | None = None
     verbosity: str | None = None
-    metadata: dict[str, Any] | None = None
     frequency_penalty: float | None = None
     logit_bias: Any = None
     logprobs: bool | None = None
@@ -52,23 +168,11 @@ class ChatSettings:
     presence_penalty: float | None = None
     seed: int | None = None
     stop: str | list[str] | None = None
-    temperature: float | None = None
-    user: str | None = None
-    top_p: float | None = None
-    service_tier: str | None = None
     strict_output: bool = True
-    extra_headers: dict[str, Any] | None = field(default=None, metadata=SECRET)
-    extra_query: dict[str, Any] | None = field(default=None, metadata=SECRET)
-    extra_body: dict[str, Any] | None = None
-    request_params: dict[str, Any] | None = None
     # Client parameters.
     api_key: str | None = field(default=None, metadata=SECRET)
-    organization: str | None = None
     base_url: str | None = None
     timeout: float | None = None
-    default_headers: dict[str, str] | None = field(default=None, metadata=SECRET)
-    default_query: dict[str, Any] | None = field(default=None, metadata=SECRET)
-    client_params: dict[str, Any] | None = field(default=None, metadata=SECRET)
     # Cerebras.
     top_k: int | None = None
     repetition_penalty: float | None = None
@@ -83,7 +187,6 @@ class ChatSettings:
     models: list[str] | None = None
     cache_system_prompt: bool = True
     extended_cache_time: bool = True
-    prompt_cache_retention: str | None = None
     # DeepSeek thinking mode.
     use_thinking: bool = True
     # Kimi Code login.
@@ -96,6 +199,7 @@ class ChatSettings:
         Each route accepts only the settings its API takes, so the others stay unset.
         """
         return {
+            **self._shared_request_fields(),
             "store": self.store,
             "reasoning_effort": self.reasoning_effort,
             "verbosity": self.verbosity,
@@ -108,55 +212,32 @@ class ChatSettings:
             "presence_penalty": self.presence_penalty,
             "seed": self.seed,
             "stop": self.stop,
-            "temperature": self.temperature,
-            "user": self.user,
-            "top_p": self.top_p,
-            "extra_headers": self.extra_headers,
-            "extra_query": self.extra_query,
-            "extra_body": self.extra_body,
-            "metadata": self.metadata,
-            "service_tier": self.service_tier,
             "repetition_penalty": self.repetition_penalty,
             "top_k": self.top_k,
-            "prompt_cache_retention": self.prompt_cache_retention,
         }
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class ResponsesSettings:
+class ResponsesSettings(_WireSettings):
     """Settings for the Responses routes; Codex adds its CLI login and session keys."""
 
     include: list[str] | None = None
     max_output_tokens: int | None = None
     max_tool_calls: int | None = None
-    metadata: dict[str, Any] | None = None
     parallel_tool_calls: bool | None = None
     reasoning: dict[str, Any] | None = None
     verbosity: str | None = None
     reasoning_effort: str | None = None
     reasoning_summary: str | None = None
     store: bool | None = None
-    temperature: float | None = None
-    top_p: float | None = None
     truncation: str | None = None
-    user: str | None = None
-    service_tier: str | None = None
     strict_output: bool = True
-    extra_headers: dict[str, Any] | None = field(default=None, metadata=SECRET)
-    extra_query: dict[str, Any] | None = field(default=None, metadata=SECRET)
-    extra_body: dict[str, Any] | None = None
-    request_params: dict[str, Any] | None = None
     # Mark the stable system message, the first, with an explicit prompt-cache breakpoint where the route takes one.
     cache_system_prompt: bool = True
-    prompt_cache_retention: str | None = None
     # Client parameters.
     api_key: str | None = field(default=None, metadata=SECRET)
-    organization: str | None = None
     base_url: str | None = None
     timeout: float | None = None
-    default_headers: dict[str, str] | None = field(default=None, metadata=SECRET)
-    default_query: dict[str, Any] | None = field(default=None, metadata=SECRET)
-    client_params: dict[str, Any] | None = field(default=None, metadata=SECRET)
     # Codex CLI login.
     codex_home: str | None = None
     prompt_cache_key: str | None = None
@@ -169,20 +250,12 @@ class ResponsesSettings:
         ``store``, ``reasoning``, and the text settings are combined into the request by the wire itself.
         """
         return {
+            **self._shared_request_fields(),
             "include": self.include,
             "max_output_tokens": self.max_output_tokens,
-            "prompt_cache_retention": self.prompt_cache_retention,
             "max_tool_calls": self.max_tool_calls,
-            "metadata": self.metadata,
             "parallel_tool_calls": self.parallel_tool_calls,
-            "temperature": self.temperature,
-            "top_p": self.top_p,
             "truncation": self.truncation,
-            "user": self.user,
-            "service_tier": self.service_tier,
-            "extra_headers": self.extra_headers,
-            "extra_query": self.extra_query,
-            "extra_body": self.extra_body,
         }
 
 
@@ -194,6 +267,7 @@ CHAT_FIELDS = _CLIENT_FIELDS | {
     "cache_system_prompt",
 } - {
     "prompt_cache_retention",
+    "prompt_cache_options",
     "repetition_penalty",
     "top_k",
 }

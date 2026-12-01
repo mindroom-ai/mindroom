@@ -9,7 +9,12 @@ from threading import Lock
 from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
-from mindroom.agent_cli.client import AgentCliClient, AgentCliRefusedError, AgentCliUnavailableError
+from mindroom.agent_cli.client import (
+    MAX_LONG_POLL_SECONDS,
+    AgentCliClient,
+    AgentCliRefusedError,
+    AgentCliUnavailableError,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -103,6 +108,7 @@ class CliBackend:
                     "function": function,
                     "arguments": arguments,
                     "raw_result": True,
+                    "wait": MAX_LONG_POLL_SECONDS,
                 },
             )
         except (ValueError, AgentCliRefusedError) as exc:
@@ -115,7 +121,7 @@ class CliBackend:
         status = "indeterminate"
         try:
             while (seen := str(receipt.get("status"))) not in _OUTCOMES:
-                receipt = self.client.receipt(call_id, wait=25)
+                receipt = self.client.receipt(call_id, wait=MAX_LONG_POLL_SECONDS)
             status = seen
             recorder.finish(call_id, status)
             if status == "completed":

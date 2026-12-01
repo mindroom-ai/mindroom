@@ -30,6 +30,7 @@ from mindroom.llm.provider import (
     UsageReported,
     hosted_tool_started,
 )
+from mindroom.llm.request_identity import is_v2_stamp
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.native_compaction import native_checkpoint_state, native_replay
 from mindroom.providers.errors import classify_provider_error
@@ -47,6 +48,7 @@ from mindroom.providers.openai.settings import CODEX_REJECTED_FIELDS
 from mindroom.providers.openai.tool_ids import reformat_tool_call_ids
 from mindroom.providers.openai.tool_search import request_params_with_deferred_tool_search
 from mindroom.providers.tool_policy import disable_tool_selection
+from mindroom.providers.wire_options import merge_headers
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -162,7 +164,7 @@ def conversation_digest(messages: Sequence[Message]) -> str:
     return digest.hexdigest()
 
 
-def _continuable(message: Message, before: Sequence[Message]) -> bool:
+def _continuable(message: Message, before: Sequence[Message], cache_route_key: str | None) -> bool:
     """Return whether a request can continue the response ``message`` recorded, after the messages ``before``.
 
     The provider keeps a stored response's context, the conversation its request sent or continued, and a continuing
@@ -187,6 +189,9 @@ def _continuable(message: Message, before: Sequence[Message]) -> bool:
     # Coverage: tests/providers/test_openai_family_requests.py::test_a_reply_stored_without_a_conversation_digest_replays_once
     if message.meta.fallback_model is not None:
         return False
+    stamped_route = message.meta.cache_routing
+    if cache_route_key is not None and is_v2_stamp(stamped_route) and stamped_route != cache_route_key:
+        return False
     return (message.provider_data or {}).get(_CONVERSATION_DIGEST_KEY) == conversation_digest(before)
 
 
@@ -198,12 +203,14 @@ def responses_replay(
     native_compaction: NativeCompactionReplay | None,
     reset_scope: str | None = None,
     strip_encrypted: bool = False,
+    cache_route_key: str | None = None,
 ) -> ResponsesReplay:
     """Decide whether a request with storage setting ``store`` continues the latest stored response in ``messages``.
 
     Portable replay, an unstored request, a history without a stored response, and one whose latest response was not
-    stored or holds another conversation send the history explicitly. The history is ``native_replay``'s projection,
-    which a reset on ``reset_scope`` or a request that sends no encrypted state (``strip_encrypted``) starts over.
+    stored or holds another conversation send the history explicitly. A known mismatch with the stored cache route
+    also rules out chaining. The history is ``native_replay``'s projection, which a reset on ``reset_scope`` or a
+    request that sends no encrypted state (``strip_encrypted``) starts over.
     """
     route = native_compaction.route if native_compaction is not None else None
     projected = native_replay(messages, route, reset_scope=reset_scope, stripped=strip_encrypted)
@@ -214,7 +221,7 @@ def responses_replay(
         and latest[0] >= encrypted_from
         and not portable_replay
         and store is not False
-        and _continuable(latest[1], history[: latest[0]])
+        and _continuable(latest[1], history[: latest[0]], cache_route_key)
     )
     chained = latest if continues else None
     return ResponsesReplay(
@@ -226,7 +233,12 @@ def responses_replay(
     )
 
 
-def request_replay(wire: ResponsesWire, request: ModelRequest) -> ResponsesReplay:
+def request_replay(
+    wire: ResponsesWire,
+    request: ModelRequest,
+    *,
+    cache_route_key: str | None = None,
+) -> ResponsesReplay:
     """Return how ``request`` continues its history on ``wire`` (``responses_replay``)."""
     return responses_replay(
         request.messages,
@@ -235,6 +247,7 @@ def request_replay(wire: ResponsesWire, request: ModelRequest) -> ResponsesRepla
         native_compaction=request.native_compaction,
         reset_scope=wire.reset_scope,
         strip_encrypted=request.strip_encrypted_replay,
+        cache_route_key=cache_route_key,
     )
 
 
@@ -394,7 +407,7 @@ def _codex_params(params: dict[str, Any], settings: ResponsesSettings, wire: Res
     if settings.prompt_cache_key:
         params.setdefault("prompt_cache_key", settings.prompt_cache_key)
     if settings.session_id:
-        params["extra_headers"] = {**codex_session_headers(settings.session_id), **(params.get("extra_headers") or {})}
+        params["extra_headers"] = merge_headers(codex_session_headers(settings.session_id), params.get("extra_headers"))
     if (settings.prompt_cache_key or settings.session_id) and (
         client_metadata := codex_installation_metadata(codex_home=settings.codex_home)
     ):
@@ -449,7 +462,7 @@ def _add_replay_policy(params: dict[str, Any], request: ModelRequest) -> None:
     if request.portable_replay:
         # An authored ``previous_response_id`` would chain a request that replays its history explicitly.
         params.pop("previous_response_id", None)
-        if isinstance(extra_body := params.get("extra_body"), dict):
+        if isinstance(extra_body := params.get("extra_body"), Mapping):
             params["extra_body"] = {key: value for key, value in extra_body.items() if key != "previous_response_id"}
         _with_encrypted_reasoning(params)
     if request.native_compaction is not None:
@@ -465,13 +478,14 @@ def responses_request_kwargs(
     settings: ResponsesSettings,
     wire: ResponsesWire,
     provider: str,
+    replay: ResponsesReplay | None = None,
 ) -> dict[str, Any]:
     """Return the ``responses.create`` keyword arguments for one streamed request.
 
     Fields the SDK names are its keywords and the rest travel in ``extra_body`` (``sdk_call_kwargs``).
     """
     store = request_store(wire, request)
-    replay = request_replay(wire, request)
+    replay = replay or request_replay(wire, request)
     params = _base_params(settings, request)
     if tools := _tool_dicts(request.tools):
         params["tools"] = tools

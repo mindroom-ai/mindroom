@@ -13,14 +13,17 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 import httpx2
 
 from mindroom.llm.errors import WarmCacheUnavailableError
-from mindroom.llm.messages import system_texts
+from mindroom.llm.messages import MessageMeta, system_texts
 from mindroom.llm.provider import ToolCallReady
-from mindroom.llm.request_context import with_request_headers
+from mindroom.llm.request_context import apply_request_headers
+from mindroom.llm.request_identity import v2_digest, wire_context_key
 from mindroom.logging_config import get_logger
-from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, finished_turn
+from mindroom.model_defaults import AZURE_OPENAI_API_VERSION_DEFAULT
+from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, cache_route_stamp, finished_turn
 from mindroom.providers.extra_kwargs import sdk_request_body, settings_params
 from mindroom.providers.openai.adapter_common import (
     SDKClients,
+    dynamic_routing_headers,
     request_settings,
     uses_openai_local_tokenizer,
     with_large_fields_untyped,
@@ -42,19 +45,44 @@ from mindroom.providers.openai.openrouter_cache import (
     takes_automatic_markers,
 )
 from mindroom.token_counting.families import counter_for_model
-from mindroom.token_counting.requests import route_context_key, route_request_tokens
+from mindroom.token_counting.requests import RequestParts, route_request_tokens
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Mapping
 
     from mindroom.llm.provider import Capabilities, ModelIdentity, ModelRequest, StopReason, StreamEvent, TokenCounter
     from mindroom.providers.openai.chat_wire import ChatTurnParts
     from mindroom.providers.openai.settings import ChatSettings
-    from mindroom.token_counting.requests import RequestParts
 
 __all__ = ["ChatAdapter"]
 
 logger = get_logger(__name__)
+
+# These fields carry the history itself, control decoding, or attribute a request; none identify its fixed prefix.
+_NON_CONTEXT_FIELDS = frozenset(
+    {
+        "messages",
+        "stream",
+        "prompt_cache_options",  # The cache route already identifies these, excluding diagnostic comparisons.
+        "stream_options",
+        "max_tokens",
+        "max_completion_tokens",
+        "temperature",
+        "top_p",
+        "top_k",
+        "frequency_penalty",
+        "presence_penalty",
+        "repetition_penalty",
+        "seed",
+        "stop",
+        "logit_bias",
+        "logprobs",
+        "top_logprobs",
+        "n",
+        "user",
+        "metadata",
+    },
+)
 
 
 @dataclass
@@ -118,20 +146,76 @@ class ChatAdapter:
 
     def request_tokens(self, request: ModelRequest, *, start: int = 0) -> int:
         """Estimate what ``request`` gives the model, from the body ``stream`` sends for it."""
+        if self.settings.has_body_overrides(("messages",)):
+            # Raw messages replace the typed history and have no matching media or reported reasoning usage.
+            body = sdk_request_body(self._request_kwargs(replace(request, messages=())), SDK_OPTION_KEYS)
+            parts = RequestParts(self.token_counter)
+            parts.value(body.get("messages"))
+            if not start:
+                parts.value(body.get("tools"))
+            return parts.counted()
         return route_request_tokens(self.token_counter, request, start, self._parts)
 
-    def context_key(self, request: ModelRequest) -> str:
+    @property
+    def cache_route_key(self) -> str:
+        """Fingerprint the configured Chat route and its effective cache partition."""
+        return self._cache_route_key()
+
+    def _cache_route_key(self, injected: Mapping[str, str] | None = None) -> str:
+        settings = self.settings
+        client = settings.client_params or {}
+        azure_routing = (
+            (
+                client.get("azure_deployment", settings.azure_deployment),
+                client.get("api_version", settings.api_version or AZURE_OPENAI_API_VERSION_DEFAULT),
+            )
+            if self.wire.route == "azure"
+            else None
+        )
+        openrouter = self.wire.route == "openrouter"
+        cache_key = settings.prompt_cache_key if self.wire.route == "kimi" else None
+        return v2_digest(
+            (
+                self.identity.id,
+                self.identity.provider,
+                self.identity.endpoint,
+                self.wire.route,
+                self.wire.system_role,
+                azure_routing,
+                *settings.routing_parts(
+                    self.identity.id,
+                    {**settings.routing_headers(), **(injected or {})},
+                    cache_key=cache_key,
+                    # OpenRouter puts a configured nonempty model list over even an authored extra body.
+                    models=settings.models if openrouter else None,
+                ),
+                (settings.cache_system_prompt, settings.extended_cache_time) if openrouter else None,
+            ),
+        )
+
+    def context_key(self, request: ModelRequest) -> str | None:
         """Identify the tool definitions and settings the body ``stream`` sends for ``request``."""
-        return route_context_key(self.identity, self.token_counter, request, self._parts)
+        if self.settings.has_body_overrides(("messages",)):
+            return None
+        body = sdk_request_body(self._request_kwargs(replace(request, messages=())), SDK_OPTION_KEYS)
+        # Wrapping changes the tokens Gemini sees compared with unwrapped requests.
+        wrapping = (
+            ("openrouter_gemini_tool_results",)
+            if wraps_openrouter_gemini_tool_results(self.wire, body, self.identity.id)
+            else ()
+        )
+        return wire_context_key(
+            cache_route_key=self.cache_route_key,
+            body={key: value for key, value in body.items() if key not in _NON_CONTEXT_FIELDS},
+            request=request,
+            flags=(*wrapping, self._cache_control(request)),
+        )
 
     def _parts(self, request: ModelRequest, start: int, parts: RequestParts) -> None:
         # Each message renders alone, so the answer at ``start`` and what follows it render without the messages before
         # them and count only themselves: the tools, authored ones included, went with the request before them too.
         rendered = replace(request, messages=request.messages[start:]) if start else request
         body = sdk_request_body(self._request_kwargs(rendered), SDK_OPTION_KEYS)
-        if not start and wraps_openrouter_gemini_tool_results(self.wire, body, self.identity.id):
-            # Wrapping tool results changes the tokens Gemini sees vs pre-upgrade unwrapped requests.
-            parts.flag("openrouter_gemini_tool_results")
         chat_body_parts(body, rendered.messages, parts, static=not start)
 
     def takes_system_update(self, request: ModelRequest) -> bool:
@@ -184,7 +268,19 @@ class ChatAdapter:
         """Send one Chat Completions request and yield its deltas, usage, and finished turn."""
         timer = TurnTimer()
         # Reading and encoding attachments can be slow, so the body is built off the event loop.
-        kwargs = with_request_headers(await asyncio.to_thread(self._request_kwargs, request, for_dispatch=True))
+        kwargs, injected = apply_request_headers(
+            await asyncio.to_thread(self._request_kwargs, request, for_dispatch=True),
+        )
+        dynamic = dynamic_routing_headers(kwargs, injected, tracked=self.settings.routing_headers()) if injected else {}
+        cache_routing = (
+            cache_route_stamp(
+                self.cache_route_key,
+                self._cache_route_key(dynamic),
+                warm_only=request.overrides.warm_cache_only,
+            )
+            if dynamic
+            else None
+        )
         try:
             client = await self.clients.client()
             await request.on_send(sdk_request_body(kwargs, SDK_OPTION_KEYS))
@@ -233,6 +329,7 @@ class ChatAdapter:
             reasoning=parts.reasoning,
             tool_calls=parts.tool_calls,
             provider_data=parts.provider_data,
+            meta=MessageMeta(cache_routing=cache_routing),
             usage=parts.usage,
             stop_reason=stop_reason,
             raw_stop_reason=(

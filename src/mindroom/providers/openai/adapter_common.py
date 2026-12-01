@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
+from mindroom.providers.wire_options import merge_headers, non_secret_routing_headers
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping
@@ -16,7 +17,26 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import Capabilities, RequestOverrides
     from mindroom.providers.openai.settings import ChatSettings, ResponsesSettings
 
-__all__ = ["SDKClients", "request_settings", "uses_openai_local_tokenizer", "with_large_fields_untyped"]
+__all__ = [
+    "SDKClients",
+    "dynamic_routing_headers",
+    "request_settings",
+    "uses_openai_local_tokenizer",
+    "with_large_fields_untyped",
+]
+
+
+def dynamic_routing_headers(
+    kwargs: dict[str, Any],
+    injected: Mapping[str, str],
+    *,
+    tracked: Collection[str],
+) -> dict[str, str]:
+    """Return the injected routing headers and overlay them case-insensitively on the request."""
+    dynamic = non_secret_routing_headers(injected, dynamic=True, tracked=tracked)
+    if dynamic:
+        kwargs["extra_headers"] = merge_headers(kwargs["extra_headers"], dynamic)
+    return dynamic
 
 
 def with_large_fields_untyped(kwargs: Mapping[str, Any], large: Collection[str]) -> dict[str, Any]:

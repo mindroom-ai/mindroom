@@ -8,9 +8,10 @@ a system message after the newest user message, which every later request sends 
 a line deleted from the prompt, such as a forgotten memory, stays quoted in the update until the hold starts over.
 
 One rule decides it, here and nowhere else: a request is sent the held prompt and its updates only if the file was
-written for the same model and tools, was used within the cache lifetime, holds as many system messages as the
-request, and every anchor it stores (the digest of the first message, and of the messages before each update)
-matches the request's messages. Any other request is sent exactly as it was built, and the hold starts over from it.
+written for the same cache route, tools, and settings, was used within the cache lifetime, holds as many system
+messages as the request, and every anchor it stores (the digest of the first message, and of the messages before
+each update) matches the request's messages. Any other request is sent exactly as it was built, and the hold starts
+over from it if it can be fingerprinted.
 So a request whose conversation a compaction or a history limit rewrote sends its own prompt, and one that replays
 the same messages, such as a retry or a resumed run, sends the same held prompt and updates.
 
@@ -35,16 +36,16 @@ import os
 import re
 import time
 from contextlib import suppress
-from dataclasses import asdict, replace
+from dataclasses import replace
 from difflib import SequenceMatcher
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.file_locks import advisory_file_lock
-from mindroom.llm.messages import Message, MessageMeta, stable_serialize
+from mindroom.llm.messages import Message, MessageMeta
 from mindroom.llm.prompt_cache import FIXED_24H_PROMPT_CACHE, assess_idle_prompt_cache
 from mindroom.llm.provider import TurnCompleted
-from mindroom.llm.request_identity import cache_routing_digest, message_digest, request_prefixes
+from mindroom.llm.request_identity import message_digest, request_prefixes
 from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvider
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.yaml_io import write_text_atomic
@@ -169,8 +170,10 @@ def _read(inner: ModelProvider, request: ModelRequest, path: Path, now: float) -
     return None
 
 
-def _continued(state: _State, route: object, system: Sequence[Message], rest: Sequence[Message]) -> _Plan | None:
+def _continued(state: _State, route: str, system: Sequence[Message], rest: Sequence[Message]) -> _Plan | None:
     """Return the plan of a request that continues the hold ``state``, or None when the hold must start over."""
+    if state["route"] != route:
+        return None
     held, updates, current = state["system"], state["updates"], state["current"]
     fresh = [message.content for message in system]
     # A hold main wrote kept only the first text it was last told, and held the others as they were.
@@ -178,8 +181,7 @@ def _continued(state: _State, route: object, system: Sequence[Message], rest: Se
     lengths = [length for length, _, _ in updates]
     first, *anchors = _anchors(rest, [1, *lengths])
     if (
-        state["route"] != route
-        or len(held) != len(system)
+        len(held) != len(system)
         # A route leaves an empty text out, where an update could not say its lines go.
         or any(bool(text) != bool(now) for text, now in zip(held, fresh, strict=True))
         or first is None
@@ -238,21 +240,15 @@ def _holds(inner: ModelProvider, request: ModelRequest) -> bool:
 def _plan(inner: ModelProvider, request: ModelRequest, state: _State | None) -> _Plan | None:
     """Return the plan of a ``request`` that ``_holds``, for a conversation whose file holds ``state``.
 
-    None sends it as it was built: a read-only request that does not continue the hold.
+    None sends it as it was built: an unknown wire context or a read-only request that does not continue the hold.
     """
+    # A participation decision turns off tool choice but shares the reply's held prompt.
+    route = inner.context_key(replace(request, messages=(), tool_choice=None))
+    if route is None:
+        return None
     messages = request.messages
     system, rest = _split(messages)
     texts = [message.content for message in system]
-    # What the wire sends of the tools: a deferred one is left out, or loaded by a search.
-    tools = [*map(asdict, request.tools), sorted(request.deferred_tools.names), request.deferred_tools.portable]
-    identity = inner.identity
-    route = [
-        identity.id,
-        identity.provider,
-        identity.endpoint,
-        cache_routing_digest(inner.model_params),
-        hashlib.sha256(stable_serialize(tools).encode()).hexdigest(),
-    ]
     if state is not None:
         with suppress(KeyError, TypeError, ValueError, IndexError):
             continued = _continued(state, route, system, rest)

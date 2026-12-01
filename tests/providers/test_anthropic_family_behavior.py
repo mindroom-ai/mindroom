@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import anthropic
 import boto3.session
@@ -26,6 +27,8 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import resolve_runtime_paths
 from mindroom.error_handling import describe_reply_error
+from mindroom.history.request_size import RequestSizer
+from mindroom.history.summary_fork import SummaryFork, prepare_fork_request
 from mindroom.llm.errors import (
     MISSING_API_KEY,
     AuthenticationFailed,
@@ -38,6 +41,7 @@ from mindroom.llm.errors import (
 )
 from mindroom.llm.media import Audio, File, Image
 from mindroom.llm.messages import PRUNED_MEDIA_FOLLOW_UP_TEXT, Message, MessageMeta, ModelProvenance
+from mindroom.llm.prompt_cache import PromptCacheStatus, assess_request_prompt_cache
 from mindroom.llm.provider import (
     ModelRequest,
     ProviderCallSink,
@@ -51,6 +55,8 @@ from mindroom.llm.provider import (
     UsageReported,
     complete,
 )
+from mindroom.llm.request_context import bind_request_headers
+from mindroom.llm.request_identity import is_v2_stamp, request_prefixes
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.loop_hooks import _prune_in_turn_tool_images_hook
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, native_compaction_route
@@ -67,6 +73,7 @@ from mindroom.providers.pipeline import fallback as fallback_stage
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
+from mindroom.token_counting.counts import count
 from mindroom.tool_system.tool_function import ToolValue
 from tests.agent_loop.helpers import run_loop, spec, toolkit
 from tests.providers.anthropic_family_support import (
@@ -128,6 +135,29 @@ def test_unknown_extra_kwargs_are_rejected_with_the_accepted_keys() -> None:
     assert settings.max_tokens == 8192
     assert settings.timeout is None
     assert parse_claude_settings("anthropic", "claude-sonnet-5-5", {"timeout": 120.0}).timeout == 120.0
+
+
+def test_cache_control_is_read_from_the_effective_top_level_body() -> None:
+    """Raw cache control can be replaced or cleared by ``extra_body``."""
+    short = {"type": "ephemeral"}
+    long = {**short, "ttl": "1h"}
+    settings = parse_claude_settings("anthropic", "claude-sonnet-5-5", {"request_params": {"cache_control": long}})
+    assert settings.effective_cache_control() == long
+    for value in (short, None):
+        params = {"cache_control": long, "extra_body": {"cache_control": value}}
+        assert replace(settings, request_params=params).effective_cache_control() == value
+
+
+def test_empty_default_headers_replace_client_params_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An explicit empty header map also suppresses betas from the client defaults."""
+    monkeypatch.delenv("ANTHROPIC_CUSTOM_HEADERS", raising=False)
+    settings = parse_claude_settings(
+        "anthropic",
+        "claude-sonnet-5-5",
+        {"default_headers": {}, "client_params": {"default_headers": {"Anthropic-Beta": "mcp-client-2025-04-04"}}},
+    )
+    assert settings.authored_default_headers("anthropic") == {}
+    assert settings.authored_beta_options(settings.authored_default_headers("anthropic")) == ({}, [])
 
 
 @pytest.mark.parametrize(
@@ -651,17 +681,26 @@ async def test_only_an_older_claude_on_bedrock_keeps_the_old_api_version_and_sam
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", sorted(ROUTE_CONFIGS))
 async def test_env_custom_headers_reach_only_the_direct_api(tmp_path: Path, route: str) -> None:
-    """``ANTHROPIC_CUSTOM_HEADERS`` stays off Vertex and Bedrock requests, where a header the model configures goes."""
+    """Only the direct API sends and fingerprints environment headers and their beta flags."""
     wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
     provider = route_provider(route, tmp_path, wire, extra_kwargs={"default_headers": {"X-Shared": "configured"}})
+    direct = route == "anthropic"
+    beta = "files-api-2025-04-14"
     with isolated_provider_environment(), pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "X-Env-Marker: from-env\nX-Shared: from-env")
+        baseline = provider.cache_route_key
+        headers = "X-Env-Marker: from-env\nx-shared: from-env"
+        monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", headers)
+        with_marker = provider.cache_route_key
+        assert (with_marker != baseline) is direct
+        monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", f"{headers}\nAnthropic-Beta: {beta}")
+        assert (provider.cache_route_key != with_marker) is direct
         assert [event async for event in provider.stream(ModelRequest(messages=_user()))]
-    headers = wire.requests[0].headers
-    assert (headers.get("x-env-marker"), headers["x-shared"]) == (
-        "from-env" if route == "anthropic" else None,
-        "configured",
-    )
+    sent = wire.requests[0].headers
+    assert sent.get("x-env-marker") == ("from-env" if direct else None)
+    assert sent.get_list("x-shared") == ["configured"]
+    assert (beta in sent.get("anthropic-beta", "").split(",")) is direct
+    if direct:
+        assert sent.get_list("anthropic-beta") == [f"{beta},{_THINKING_BINDING_BETA}"]
 
 
 @pytest.mark.asyncio
@@ -1028,6 +1067,325 @@ async def test_a_beta_authored_in_a_header_map_joins_the_request_s_betas_in_one_
         ",".join(["mcp-b", "mcp-a", *added]),
     ]
     assert headers["x-trace"] == "1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("required", "injected"),
+    [
+        (False, " mcp-client-2025-04-04, files-api-2025-04-14, mcp-client-2025-04-04 "),
+        (True, f"mcp-client-2025-04-04, {_THINKING_BINDING_BETA}, files-api-2025-04-14"),
+        (True, ""),
+    ],
+    ids=["enables-beta-method", "extends-required-betas", "empty-header"],
+)
+async def test_injected_beta_headers_extend_the_requests_betas(
+    tmp_path: Path,
+    *,
+    required: bool,
+    injected: str,
+) -> None:
+    """Bound betas select the beta method and never replace the betas the request already needs."""
+    wire = Wire(sse_reply([{"type": "text", "text": '{"city": "Paris"}'}]))
+    fallbacks = [{"model": "claude-opus-5-5"}]
+    # The stable SDK method does not take ``fallbacks``.
+    extra_kwargs = {"request_params": {"fallbacks": fallbacks, "extra_headers": {"x-trace": "authored"}}}
+    if required:
+        extra_kwargs["context_management"] = {"edits": [{"type": "compact_20260112"}]}
+    provider = route_provider(
+        "anthropic",
+        tmp_path,
+        wire,
+        id="claude-sonnet-5-5" if required else "claude-sonnet-4-6",
+        extra_kwargs=extra_kwargs,
+    )
+    with bind_request_headers(lambda: {"Anthropic-Beta": injected, "x-trace": "injected"}):
+        await claude_turn(provider, ModelRequest(messages=_user(), output_schema=_Answer if required else None))
+    betas = ["structured-outputs-2025-11-13", "compact-2026-01-12", _THINKING_BINDING_BETA] if required else []
+    if injected:
+        betas.extend(["mcp-client-2025-04-04", "files-api-2025-04-14"])
+    headers = wire.requests[0].headers
+    assert [value for name, value in headers.multi_items() if name == "anthropic-beta"] == [",".join(betas)]
+    assert headers["x-trace"] == "injected"
+    assert wire.body()["fallbacks"] == fallbacks
+
+
+@pytest.mark.asyncio
+async def test_bound_beta_replaces_authored_headers_but_preserves_configured_and_required_betas(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replace the winning header layer without dropping the beta a binding needs."""
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "Anthropic-Beta: from-env")
+    wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
+    provider = route_provider(
+        "anthropic",
+        tmp_path,
+        wire,
+        extra_kwargs={"betas": ["configured"], "request_params": {"extra_headers": {"anthropic-beta": "from-request"}}},
+    )
+    headers = {"Anthropic-Beta": "shadowed", "ANTHROPIC-BETA": " callback , , callback "}
+    with bind_request_headers(lambda: headers):
+        result = await claude_turn(provider, ModelRequest(messages=_user()))
+    assert wire.requests[0].headers.get_list("anthropic-beta") == [f"configured,{_THINKING_BINDING_BETA},callback"]
+    settings = replace(
+        provider.settings,
+        default_headers={"anthropic-beta": ""},
+        request_params=None,
+        betas=("configured", "callback"),
+    )
+    assert result.message.meta.cache_routing == replace(provider, settings=settings).cache_route_key
+    assert result.message.meta.cache_routing != provider.cache_route_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", ["system", "version", "query"])
+async def test_claude_cache_keys_follow_effective_body_and_routing(tmp_path: Path, changed: str) -> None:
+    """Raw body overrides change the context, and effective header/query overrides change the cache route too."""
+    wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
+    request = ModelRequest(messages=_user())
+    defaults = {
+        "default_headers": {"anthropic-version": "2026-10-21"},
+        "client_params": {"default_query": {"route": "a"}},
+    }
+    system = [{"type": "text", "text": "Raw instructions."}]
+    overrides = {
+        "system": {"extra_body": {"system": system}},
+        "version": {"extra_headers": {"Anthropic-Version": "2023-06-01"}},
+        "query": {"extra_query": {"route": "b"}},
+    }
+    base = route_provider("anthropic", tmp_path, wire, extra_kwargs=defaults)
+    alternate = route_provider(
+        "anthropic",
+        tmp_path,
+        wire,
+        extra_kwargs={**defaults, "request_params": overrides[changed]},
+    )
+    for model in (base, alternate):
+        await claude_turn(model, request)
+        assert is_v2_stamp(model.cache_route_key)
+        assert is_v2_stamp(model.context_key(request))
+    if changed == "system":
+        assert wire.body(0)["system"] != wire.body(1)["system"] == system
+    elif changed == "version":
+        assert [sent.headers["anthropic-version"] for sent in wire.requests] == ["2026-10-21", "2023-06-01"]
+    else:
+        assert [sent.url.params["route"] for sent in wire.requests] == ["a", "b"]
+    assert (base.cache_route_key != alternate.cache_route_key) is (changed != "system")
+    assert base.context_key(request) != alternate.context_key(request)
+
+
+@pytest.mark.asyncio
+async def test_claude_cache_keys_ignore_decoding_trace_and_credentials(tmp_path: Path) -> None:
+    """Reply limits, metadata, and transport credentials do not invalidate a cache prefix."""
+    wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
+    request = ModelRequest(messages=_user())
+    sent_keys = []
+    for index in (10, 20):
+        provider = route_provider(
+            "anthropic",
+            tmp_path,
+            wire,
+            api_key=f"dummy-key-{index}",
+            extra_kwargs={
+                "max_tokens": index,
+                "stop_sequences": [f"stop-{index}"],
+                "default_headers": {"traceparent": f"trace-{index}"},
+                "request_params": {
+                    "extra_query": {"access_token": f"dummy-query-{index}"},
+                    "extra_body": {"metadata": {"user_id": f"user-{index}"}},
+                },
+            },
+        )
+        await claude_turn(provider, request)
+        sent = wire.requests[-1]
+        assert sent.headers["traceparent"] == f"trace-{index}"
+        assert sent.headers["x-api-key"] == f"dummy-key-{index}"
+        assert sent.url.params["access_token"] == f"dummy-query-{index}"
+        assert wire.body()["max_tokens"] == index
+        assert wire.body()["stop_sequences"] == [f"stop-{index}"]
+        assert wire.body()["metadata"] == {"user_id": f"user-{index}"}
+        assert "dummy-" not in repr(provider.model_params)
+        sent_keys.append((provider.cache_route_key, provider.context_key(request)))
+    assert sent_keys[0] == sent_keys[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True], ids=["request-params", "extra-body"])
+async def test_claude_raw_messages_disable_context_and_prefix_keys(tmp_path: Path, *, nested: bool) -> None:
+    """A request cannot prove which conversation it answered when its wire body replaces that conversation."""
+    wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
+    raw_text = "Raw input."
+    raw = {"messages": [{"role": "user", "content": raw_text}]}
+    provider = route_provider(
+        "anthropic",
+        tmp_path,
+        wire,
+        extra_kwargs={"request_params": {"extra_body": raw} if nested else raw},
+    )
+    system, user = _user()
+    attachment = File(content="An attachment from the replaced history.", mime_type="text/plain")
+    request = ModelRequest(messages=(system, replace(user, files=[attachment])))
+    await claude_turn(provider, request)
+    assert wire.body()["messages"] == raw["messages"]
+    assert provider.request_tokens(request) == count(provider.token_counter, f"{system.content}{raw_text}")
+    assert provider.context_key(request) is None
+    assert request_prefixes(provider, request) == [None] * (len(request.messages) + 1)
+
+
+@pytest.mark.asyncio
+async def test_injected_claude_betas_stamp_routing_and_reject_warm_only_dispatch(tmp_path: Path) -> None:
+    """Runtime beta changes are stamped, and warm-only attempts reject them before the send hook or HTTP."""
+    wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
+    provider = route_provider("anthropic", tmp_path, wire)
+    request = ModelRequest(messages=_user())
+    beta = "files-api-2025-04-14"
+    headers = Mock(return_value={"Anthropic-Beta": f"{beta}, {_THINKING_BINDING_BETA}", "x-run": "first"})
+    static_context = provider.context_key(request)
+    with bind_request_headers(headers):
+        assert provider.context_key(request) == static_context
+        completed = await claude_turn(provider, request)
+    headers.assert_called_once_with()
+    assert wire.requests[-1].headers["anthropic-beta"].split(",") == [_THINKING_BINDING_BETA, beta]
+    assert wire.requests[-1].headers["x-run"] == "first"
+    authored = replace(provider, settings=replace(provider.settings, betas=(beta,)))
+    assert completed.message.meta.cache_routing == authored.cache_route_key != provider.cache_route_key
+
+    on_send = AsyncMock()
+    warm_only = replace(request, overrides=RequestOverrides(warm_cache_only=True), on_send=on_send)
+    headers.reset_mock()
+    with bind_request_headers(headers), pytest.raises(WarmCacheUnavailableError, match="routing_key_mismatch"):
+        await claude_turn(provider, warm_only)
+    headers.assert_called_once_with()
+    on_send.assert_not_awaited()
+    assert len(wire.requests) == 1
+
+    with bind_request_headers(lambda: {"Anthropic-Beta": _THINKING_BINDING_BETA, "x-run": "second"}):
+        unchanged = await claude_turn(provider, warm_only)
+    assert wire.requests[-1].headers["x-run"] == "second"
+    assert unchanged.message.meta.cache_routing is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["anthropic", "bedrock_claude"])
+@pytest.mark.parametrize("name", ["x-tenant-id", "x-portkey-config", "anthropic-workspace-id"])
+async def test_claude_dispatch_tracks_routing_headers_and_implicit_version(
+    tmp_path: Path,
+    route: str,
+    name: str,
+) -> None:
+    """Configured tenants and known callback-only selectors partition the cache, but traces do not."""
+    wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
+    provider = route_provider(route, tmp_path, wire, extra_kwargs={"default_headers": {"X-Tenant-ID": "A"}})
+    warm = ModelRequest(messages=_user(), overrides=RequestOverrides(warm_cache_only=True))
+    await claude_turn(provider, warm)
+    version = wire.requests[0].headers["anthropic-version"]
+    with bind_request_headers(lambda: {"Anthropic-Version": version, "x-trace": "trace-1"}):
+        unchanged = await claude_turn(provider, warm)
+    assert unchanged.message.meta.cache_routing is None
+    assert wire.requests[-1].headers["x-trace"] == "trace-1"
+
+    with bind_request_headers(lambda: {name: "backend-a"}):
+        with pytest.raises(WarmCacheUnavailableError, match="routing_key_mismatch"):
+            await claude_turn(provider, warm)
+        assert len(wire.requests) == 2
+        changed = await claude_turn(provider, replace(warm, overrides=RequestOverrides()))
+    assert wire.requests[-1].headers.get_list(name) == ["backend-a"]
+    assert is_v2_stamp(changed.message.meta.cache_routing)
+    assert changed.message.meta.cache_routing != provider.cache_route_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workspace_id", ["ws-B", ""], ids=["other", "empty"])
+async def test_claude_workspace_id_overrides_client_headers_for_cache_routing(
+    tmp_path: Path,
+    workspace_id: str,
+) -> None:
+    """A bound workspace replaces the typed header, not the already shadowed environment default."""
+    with isolated_provider_environment(), pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "Anthropic-Workspace-Id: ws-A")
+        wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
+        provider = route_provider(
+            "anthropic",
+            tmp_path,
+            wire,
+            extra_kwargs={
+                "request_params": {"workspace_id": workspace_id, "extra_body": {"workspace_id": "body-only"}},
+            },
+        )
+        request = ModelRequest(messages=_user())
+        await complete(provider, request)
+        assert wire.requests[-1].headers.get_list("anthropic-workspace-id") == [workspace_id]
+        assert wire.body()["workspace_id"] == "body-only"
+
+        with bind_request_headers(lambda: {"anthropic-workspace-id": "ws-A"}):
+            warm = replace(request, overrides=RequestOverrides(warm_cache_only=True))
+            with pytest.raises(WarmCacheUnavailableError, match="routing_key_mismatch"):
+                await complete(provider, warm)
+            assert len(wire.requests) == 1
+            changed = await complete(provider, request)
+        assert wire.requests[-1].headers.get_list("anthropic-workspace-id") == ["ws-A"]
+        base = route_provider("anthropic", tmp_path, wire)
+        assert changed.message.meta.cache_routing == base.cache_route_key != provider.cache_route_key
+
+
+@pytest.mark.asyncio
+async def test_claude_sdk_workspace_preserves_warm_cache(tmp_path: Path) -> None:
+    """OAuth turns prove warmth for their configured workspace, but not for another workspace."""
+    credentials = tmp_path / "credentials.json"
+    credentials.write_text('{"access_token": "test-oauth-token"}', encoding="utf-8")
+    credentials.chmod(0o600)
+    wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
+
+    def provider_for_workspace(workspace_id: str) -> claude_messages.ClaudeProvider:
+        return route_provider(
+            "anthropic",
+            tmp_path,
+            wire,
+            api_key=None,
+            extra_kwargs={
+                "client_params": {
+                    "config": {
+                        "workspace_id": workspace_id,
+                        "authentication": {"type": "user_oauth", "credentials_path": str(credentials)},
+                    },
+                },
+            },
+        )
+
+    with isolated_provider_environment():
+        first, changed = provider_for_workspace("ws-A"), provider_for_workspace("ws-B")
+        history = _user()
+        initial = ModelRequest(messages=tuple(history))
+        await run_loop(spec(first), history)
+        frame = replace(initial, messages=tuple(history))
+        now = time.time()
+        assert assess_request_prompt_cache(first, frame, now=now).status is PromptCacheStatus.WARM
+        assert history[-1].meta.request_identity == request_prefixes(first, initial)[-1]
+
+        fork = SummaryFork(RequestSizer(first, "anthropic"), frame, 100_000, 4_096, False)
+        prepare_warm = partial(
+            prepare_fork_request,
+            summary_prompt="Summarize.",
+            summary_model_identity=first.identity,
+            fork_only=True,
+            clock=lambda: now,
+        )
+        warm, reason = prepare_warm(fork)
+        assert reason is None
+        assert warm is not None
+        assert warm.overrides.warm_cache_only
+        next_history = list(warm.messages)
+        await run_loop(spec(first), next_history, request_template=warm)
+        assert next_history[-1].meta.request_identity == request_prefixes(first, warm)[-1]
+        replay = replace(initial, messages=tuple(next_history))
+        assert assess_request_prompt_cache(first, replay, now=time.time()).status is PromptCacheStatus.WARM
+
+        assert first.cache_route_key != changed.cache_route_key
+        cold = assess_request_prompt_cache(changed, frame, now=now)
+        assert (cold.status, cold.reason) == (PromptCacheStatus.COLD, "routing_mismatch")
+        assert prepare_warm(replace(fork, sizer=RequestSizer(changed, "anthropic"))) == (None, "routing_key_mismatch")
+    assert [sent.headers.get_list("anthropic-workspace-id") for sent in wire.requests] == [["ws-A"]] * 2
 
 
 @pytest.mark.asyncio
@@ -1542,6 +1900,38 @@ async def test_claude_native_tools_cannot_execute_during_decision(tmp_path: Path
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True], ids=["request-params", "extra-body"])
+async def test_claude_mcp_url_path_reaches_the_wire_but_not_diagnostics(tmp_path: Path, nested: bool) -> None:
+    """Keep a hosted MCP capability URL on the wire, but only its origin in diagnostics."""
+    safe = {"type": "url", "url": "https://mcp.example.invalid", "name": "srv"}
+    server = {**safe, "url": f"{safe['url']}/mcp/secret-cap-token"}
+    params = {"mcp_servers": [server]}
+    wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
+    adapter = route_provider(
+        "anthropic",
+        tmp_path,
+        wire,
+        extra_kwargs={
+            "betas": ["mcp-client-2025-04-04"],
+            "request_params": {"extra_body": params} if nested else params,
+        },
+    )
+    log_dir = tmp_path / "requests"
+    with isolated_provider_environment():
+        await complete(pipeline_provider(adapter, log_dir=log_dir), ModelRequest(messages=_user()))
+
+    assert wire.body()["mcp_servers"] == [server]
+    safe_params = {"mcp_servers": [safe]}
+    assert adapter.model_params["request_params"] == ({"extra_body": safe_params} if nested else safe_params)
+    (log_file,) = log_dir.glob("*.jsonl")
+    logged = log_file.read_text(encoding="utf-8")
+    assert "secret-cap-token" not in logged
+    record = json.loads(logged.splitlines()[0])
+    assert record["body"]["mcp_servers"] == [safe]
+    assert record["model_params"] == adapter.model_params
+
+
+@pytest.mark.asyncio
 async def test_native_compaction_sends_the_edit_and_replays_the_recorded_checkpoint(tmp_path: Path) -> None:
     """The request asks Claude to compact; the checkpoint it returns replaces the earlier prefix next time."""
     checkpoint = {"type": "compaction", "content": "Summary so far.", "encrypted_content": "opaque"}
@@ -1931,6 +2321,31 @@ async def test_openrouter_model_fallbacks_are_sent_without_managed_compaction(
     body = wire.body()
     assert routing.items() <= body.items()
     assert "context_management" not in body
+    unpinned = replace(provider, settings=replace(provider.settings, request_params=None))
+    assert provider.cache_route_key != unpinned.cache_route_key
+
+
+@pytest.mark.asyncio
+async def test_openrouter_messages_cache_route_changes_with_provider_pin(tmp_path: Path) -> None:
+    """A different upstream pin changes the route even when the endpoint and model stay the same."""
+    wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
+    request = ModelRequest(messages=_user())
+    keys = []
+    for upstream in ("anthropic", "amazon-bedrock"):
+        pin = {"only": [upstream]}
+        provider = route_provider(
+            "anthropic",
+            tmp_path,
+            wire,
+            extra_kwargs={
+                "base_url": "https://openrouter.ai/api",
+                "request_params": {"extra_body": {"provider": pin}},
+            },
+        )
+        await claude_turn(provider, request)
+        assert wire.body()["provider"] == pin
+        keys.append(provider.cache_route_key)
+    assert keys[0] != keys[1]
 
 
 @pytest.mark.asyncio
@@ -2226,6 +2641,10 @@ async def test_the_direct_endpoint_is_client_params_then_base_url_then_anthropic
         "https://openrouter.ai/api",
         *["https://env-gateway.example"] * len(unset),
     ]
+    keys = [provider.cache_route_key for provider in providers]
+    assert len(set(keys)) == 4
+    assert keys[1] == keys[3]  # The same client_params endpoint shadows the top-level setting.
+    assert keys[5:] == [keys[0]] * len(unset)
     assert providers[1].settings.client_params == params["client_params"]
     # MindRoom allows its own compaction trigger on OpenRouter's Messages root, not arbitrary gateways.
     assert providers[2].capabilities.native_compaction is False
@@ -2397,6 +2816,16 @@ async def test_client_params_override_route_settings_but_not_headers_or_the_http
     )
     await claude_turn(bedrock, ModelRequest(messages=_user()))
     assert wire.requests[-1].url.host == "bedrock-mantle.eu-central-1.api.aws"
+    gateway = route_provider(
+        "bedrock_claude",
+        tmp_path,
+        wire,
+        extra_kwargs={"client_params": {"aws_region": "eu-central-1", "base_url": "https://bedrock-gateway.example"}},
+    )
+    await claude_turn(gateway, ModelRequest(messages=_user()))
+    assert wire.requests[-1].url.host == "bedrock-gateway.example"
+    assert gateway.identity == bedrock.identity
+    assert gateway.cache_route_key != bedrock.cache_route_key
 
 
 @pytest.mark.asyncio
