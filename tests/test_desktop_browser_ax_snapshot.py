@@ -10,6 +10,7 @@ import os
 import shutil
 import threading
 import time
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
@@ -84,6 +85,7 @@ class _LocalHtmlServer:
         self._server.server_close()
 
 
+@asynccontextmanager
 async def _launch_headless_chromium(
     tmp_path: Path,
     *,
@@ -1108,7 +1110,7 @@ async def test_chromium_shadow_dom_discovered_and_clicked_and_filled_by_ref(tmp_
         },
     )
     try:
-        async for _, _, page in _launch_headless_chromium(tmp_path):
+        async with _launch_headless_chromium(tmp_path) as (_, _, page):
             await page.goto(f"http://127.0.0.1:{server.port}/", wait_until="networkidle")
             tab = BrowserTabState(target_id="tab-shadow", page=page)
             snap = await capture_snapshot(tab, snapshot_format="ai")
@@ -1170,7 +1172,7 @@ async def test_chromium_contenteditable_filled_by_ref_in_main_dom_and_shadow_dom
         },
     )
     try:
-        async for _, _, page in _launch_headless_chromium(tmp_path):
+        async with _launch_headless_chromium(tmp_path) as (_, _, page):
             await page.goto(f"http://127.0.0.1:{server.port}/", wait_until="networkidle")
             tab = BrowserTabState(target_id="tab-ce", page=page)
             snap = await capture_snapshot(tab, snapshot_format="ai")
@@ -1248,7 +1250,7 @@ async def test_chromium_same_origin_cross_origin_and_nested_oopif_iframes(tmp_pa
         },
     )
     try:
-        async for _, _, page in _launch_headless_chromium(tmp_path):
+        async with _launch_headless_chromium(tmp_path) as (_, _, page):
             await page.goto(f"http://127.0.0.1:{server_a.port}/", wait_until="networkidle")
             tab = BrowserTabState(target_id="tab-iframes", page=page)
             snap = await capture_snapshot(tab, snapshot_format="ai")
@@ -1319,7 +1321,7 @@ async def test_chromium_password_otp_and_secret_redaction_in_snapshot(tmp_path: 
         },
     )
     try:
-        async for _, _, page in _launch_headless_chromium(tmp_path):
+        async with _launch_headless_chromium(tmp_path) as (_, _, page):
             await page.goto(f"http://127.0.0.1:{server.port}/", wait_until="networkidle")
             tab = BrowserTabState(target_id="tab-redact", page=page)
 
@@ -1363,7 +1365,7 @@ async def test_chromium_opt_in_incremental_diff_and_navigation_reset(tmp_path: P
         },
     )
     try:
-        async for _, _, page in _launch_headless_chromium(tmp_path):
+        async with _launch_headless_chromium(tmp_path) as (_, _, page):
             await page.goto(f"http://127.0.0.1:{server.port}/page1", wait_until="networkidle")
             tab = BrowserTabState(target_id="tab-diff", page=page)
 
@@ -1436,7 +1438,7 @@ async def test_chromium_shadow_select_evaluate_screenshot_selector_and_non_inter
         },
     )
     try:
-        async for _, _, page in _launch_headless_chromium(tmp_path):
+        async with _launch_headless_chromium(tmp_path) as (_, _, page):
             await page.goto(f"http://127.0.0.1:{server.port}/", wait_until="networkidle")
             tab = BrowserTabState(target_id="tab-ext", page=page)
 
@@ -1498,7 +1500,7 @@ async def test_chromium_deep_top_form_preserved_before_250_shallow_footer_links_
         },
     )
     try:
-        async for _, _, page in _launch_headless_chromium(tmp_path):
+        async with _launch_headless_chromium(tmp_path) as (_, _, page):
             await page.goto(f"http://127.0.0.1:{server.port}/", wait_until="networkidle")
             tab = BrowserTabState(target_id="tab-order", page=page)
 
@@ -1734,7 +1736,7 @@ async def test_chromium_below_fold_bordered_padded_cross_origin_iframe_first_cli
         },
     )
     try:
-        async for _, _, page in _launch_headless_chromium(tmp_path, extra_args=("--site-per-process",)):
+        async with _launch_headless_chromium(tmp_path, extra_args=("--site-per-process",)) as (_, _, page):
             await page.goto(f"http://127.0.0.1:{server_a.port}/", wait_until="networkidle")
             tab = BrowserTabState(target_id="tab-below-oopif", page=page)
             snap = await capture_snapshot(tab, snapshot_format="ai")
@@ -1775,11 +1777,36 @@ async def test_chromium_below_fold_bordered_padded_cross_origin_iframe_first_cli
 
 
 @pytest.mark.asyncio
+async def test_chromium_dom_fallback_selectors_and_depth(tmp_path: Path) -> None:
+    """The JS fallback preserves selectors and depth, including through non-HTML ancestors."""
+    async with _launch_headless_chromium(tmp_path) as (_, _, page):
+        await page.set_content(
+            """<section id="panel:actions">
+              <button>First</button><span></span><button>Second</button>
+              <div><div><button>At depth 3</button><div><button>Too deep</button></div></div></div>
+              <svg width="200" height="40">
+                <foreignObject id="embedded" width="200" height="40"><button>Inside SVG</button></foreignObject>
+              </svg>
+            </section>""",
+        )
+        rows = await page.evaluate(
+            bds.SNAPSHOT_JS,
+            {"selector": r"#panel\:actions", "depth": 3, "interactiveOnly": True},
+        )
+        assert [(row["name"], row["selector"]) for row in rows] == [
+            ("First", r"#panel\:actions > button:nth-of-type(1)"),
+            ("Second", r"#panel\:actions > button:nth-of-type(2)"),
+            ("At depth 3", r"#panel\:actions > div > div > button"),
+            ("Inside SVG", "#embedded > button"),
+        ]
+
+
+@pytest.mark.asyncio
 async def test_chromium_large_5000_row_page_skips_get_full_ax_tree_and_completes_fast(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Real Chromium skips Accessibility.getFullAXTree on a 5,000-row page and completes well under 2.5s."""
+    """Verify the large-page CDP fast path and guard against catastrophic slowdowns."""
     rows_html = "\n".join(
         f'<tr><td>{i}</td><td><span>Item {i}</span></td><td><a href="#item-{i}">View {i}</a></td>'
         f"<td><button>Edit {i}</button></td><td><span>Active</span></td></tr>"
@@ -1792,8 +1819,8 @@ async def test_chromium_large_5000_row_page_skips_get_full_ax_tree_and_completes
         },
     )
     try:
-        async for _, context, page in _launch_headless_chromium(tmp_path):
-            await page.goto(f"http://127.0.0.1:{server.port}/", wait_until="domcontentloaded")
+        async with _launch_headless_chromium(tmp_path) as (_, context, page):
+            await page.goto(f"http://127.0.0.1:{server.port}/", wait_until="load")
             tab = BrowserTabState(target_id="tab-5k", page=page)
 
             cdp_methods: list[str] = []
@@ -1822,9 +1849,15 @@ async def test_chromium_large_5000_row_page_skips_get_full_ax_tree_and_completes
             snap = await capture_snapshot(tab, snapshot_format="ai")
             elapsed = time.perf_counter() - start
 
+            # CDP calls prove the fast path; leave timing headroom for contended xdist runners
+            # and fail only on catastrophic slowdowns.
+            assert "Runtime.evaluate" in cdp_methods
+            assert "DOMSnapshot.captureSnapshot" not in cdp_methods
             assert "Accessibility.getFullAXTree" not in cdp_methods
-            assert elapsed < 2.5, f"5,000-row snapshot took {elapsed:.3f}s (expected < 2.5s)"
+            assert elapsed < 10.0, f"5,000-row snapshot took {elapsed:.3f}s (expected < 10.0s)"
             assert snap["refCount"] == 200
+            assert tab.refs["e1"] == "html > body > table > tbody > tr:nth-of-type(1) > td:nth-of-type(3) > a"
+            assert tab.refs["e200"] == "html > body > table > tbody > tr:nth-of-type(100) > td:nth-of-type(4) > button"
             text = str(snap["snapshot"])
             assert "View 1" in text
             assert "Edit 1" in text

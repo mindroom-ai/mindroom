@@ -3777,6 +3777,7 @@ depends_on = [
     "mindroom.tool_system.output_files",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.worker_routing",
+    "mindroom.workflow_runs.graph",
     "mindroom.workflow_runs.limits",
     "mindroom.workflow_runs.models",
     "mindroom.workflow_runs.replay",
@@ -3803,8 +3804,10 @@ expose = [
     "node_waits",
     "schema_failure",
     "settle_agent",
+    "unreadable_turn_usage",
     "wait_for_agent",
     "works",
+    "write_turn_usage",
 ]
 
 [[modules]]
@@ -4745,6 +4748,7 @@ depends_on = [
     "mindroom.native_compaction",
     "mindroom.providers.identity",
     "mindroom.providers.prompt_cache_policy",
+    "mindroom.session_storage.lanes",
 ]
 visibility = ["mindroom.orchestration.idle_compaction_runtime"]
 
@@ -5659,7 +5663,6 @@ depends_on = [
     "mindroom.contacts.turns",
     "mindroom.conversation_state_writer",
     "mindroom.delegation.background",
-    "mindroom.delegation.cost",
     "mindroom.delivery_gateway",
     "mindroom.entity_resolution",
     "mindroom.event_journal",
@@ -12452,7 +12455,7 @@ depends_on = ["mindroom.redaction", "mindroom.tool_system.worker_routing"]
 
 [[modules]]
 path = "mindroom.delegation.storage"
-depends_on = ["mindroom.config.agent"]
+depends_on = ["mindroom.config.agent", "mindroom.history.session_context", "mindroom.history.types"]
 visibility = [
     "mindroom.custom_tools.delegate",
     "mindroom.delegation.execution",
@@ -12523,6 +12526,7 @@ visibility = [
     "mindroom.history.manual",
     "mindroom.teams",
     "mindroom.delegation.recovery",
+    "mindroom.delegation.storage",
     "mindroom.response_turn",
     "mindroom.turn_store",
 ]
@@ -12894,6 +12898,7 @@ depends_on = ["mindroom.constants"]
 [[modules]]
 path = "mindroom.delegation.lifecycle"
 depends_on = [
+    "mindroom.run_telemetry",
     "mindroom.delegation.steering",
     "mindroom.delegation.parent_updates",
     "mindroom.agent_cli.session",
@@ -13680,6 +13685,7 @@ expose = ["ReplicateTools"]
 [[modules]]
 path = "mindroom.delegation.background"
 depends_on = [
+    "mindroom.constants",
     "mindroom.delegation.cost",
     "mindroom.delegation.sessions",
     "mindroom.delegation.state",
@@ -13827,6 +13833,7 @@ visibility = [
 [[modules]]
 path = "mindroom.delegation.continuation"
 depends_on = [
+    "mindroom.constants",
     "mindroom.delegation.parent_updates",
     "mindroom.ai",
     "mindroom.ai_run_metadata",
@@ -14588,6 +14595,7 @@ depends_on = ["mindroom.providers.registry", "mindroom.json_utils", "mindroom.ju
 [[modules]]
 path = "mindroom.judgment.evaluator"
 depends_on = [
+    "mindroom.budgets.pricing",
     "mindroom.config.judgment",
     "mindroom.credentials.environment",
     "mindroom.credentials.sync",

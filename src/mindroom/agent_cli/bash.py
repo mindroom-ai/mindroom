@@ -22,9 +22,9 @@ __all__ = ["minimal_bash_toolkit"]
 def _bash_description(*, sandboxed: bool = False) -> str:
     cli_clause = "" if sandboxed else " No new `mindroom-agent` CLI calls after handoff."
     return (
-        "Run Bash and return its output. Waits up to 120s; if still running with `timeout` omitted or >120s, "
-        "backgrounds with a PID, live log path, and wait/stop commands. The command stops at `timeout` (if set) "
-        f"or turn end.{cli_clause} Omit `timeout` (null) unless the command may hang; setting it hard-kills the "
+        "Run Bash and return its output. Waits up to 120s; if still running with `kill_after` omitted or >120s, "
+        "backgrounds with a PID, live log path, and wait/stop commands. The command stops at `kill_after` (if set) "
+        f"or turn end.{cli_clause} Omit `kill_after` (null) unless the command may hang; setting it hard-kills the "
         "command. For work that must outlive the turn, use "
         "`nohup cmd > out.log 2>&1 &`. Wait inside one command, not via repeated `sleep` calls."
     )
@@ -44,7 +44,7 @@ def minimal_bash_toolkit(
 
     async def bash(
         command: str,
-        timeout: int | None = None,  # noqa: ASYNC109
+        kill_after: int | None = None,
         tail: int | None = None,
         workdir: str | None = None,
     ) -> str | ToolValue:
@@ -52,7 +52,7 @@ def minimal_bash_toolkit(
 
         Args:
             command: The Bash command to run.
-            timeout: Hard-kill the command and its process group after this many seconds.
+            kill_after: Hard-kill the command and its process group after this many seconds.
             tail: Omit (null) to let large output auto-spill to writable storage with a preview.
                 Set only for the last N lines of each stream.
             workdir: Existing directory for this call (absolute or relative to the default command directory).
@@ -64,8 +64,8 @@ def minimal_bash_toolkit(
         arguments: dict[str, object] = {"args": command}
         if tail is not None:
             arguments["tail"] = tail
-        if timeout is not None:
-            arguments["timeout"] = timeout
+        if kill_after is not None:
+            arguments["kill_after"] = kill_after
         if workdir is not None:
             arguments["workdir"] = workdir
         call = current_tool_call()

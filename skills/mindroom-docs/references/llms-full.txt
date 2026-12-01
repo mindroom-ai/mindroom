@@ -4038,7 +4038,7 @@ By default (`idle_seconds: null`), MindRoom schedules idle compaction just befor
 If the conversation stays quiet, that is about 3 minutes 24 seconds for a standard Anthropic cache or 50 minutes for an extended cache.
 Routes with elastic or implicit cache lifetimes, such as Gemini or default OpenAI, are skipped unless you set `idle_seconds` explicitly.
 Idle compaction skips cold or uncached conversations, resolved threads, and scopes with authored replay limits. It has no cold-summary fallback.
-Idle compaction sends no Matrix notice. It appears in logs, the usage ledger, and `compaction:before` and `compaction:after` hooks with `kind="idle"`.
+Idle compaction sends no standalone Matrix notice; its summary entry appears in the next visible reply's compaction seam. It also appears in logs, the usage ledger, and `compaction:before` and `compaction:after` hooks with `kind="idle"`.
 
 Set `defaults.compaction.idle.enabled: false` or `defaults.compaction.idle: null` to turn it off without changing foreground compaction.
 An agent or team can override `compaction.idle` with `enabled`, `idle_seconds`, `threshold_tokens`, or `threshold_percent`, or set it to `null` to opt out.
@@ -10256,7 +10256,7 @@ for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
 exit "$failed"
 ```
 
-Run such a script as a [background job](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) or with a `timeout` that covers it, because a script stopped at its time limit no longer collects its workers' results.
+Run such a script as a [background job](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) or with a `kill_after` that covers it, because a script stopped at its time limit no longer collects its workers' results.
 
 ## Approvals, shells, and limits
 
@@ -10264,12 +10264,12 @@ CLI calls follow the agent's existing approval rules and interactive questions, 
 Each Bash command starts a fresh shell: workspace files persist, but shell variables and directory changes do not carry over.
 Use `bash(command=..., workdir=...)` to change directories for one call; relative paths start at the default command directory, as with [`run_shell_command`](https://docs.mindroom.chat/tools/execution-and-coding/#shell).
 Omit `tail` to let large output spill to a file when storage is writable.
-Omit `timeout` unless the command may hang: it stops the command, not just the wait.
-A minimal-mode Bash command still running after 120 seconds moves to the background with a live `.mindroom/shell/` log and stops when `timeout` expires or when the turn ends.
+Omit `kill_after` unless the command may hang: it stops the command, not just the wait.
+A minimal-mode Bash command still running after 120 seconds moves to the background with a live `.mindroom/shell/` log and stops when `kill_after` expires or when the turn ends.
 To keep work running past the end of the turn, start it detached (`nohup cmd > out.log 2>&1 &`) and read its log in later commands.
 Shell commands can run in parallel, and each keeps its own calls and media.
 A command can submit new `mindroom-agent` calls only while its Bash call is running or its earlier calls are finishing; when a Bash command moves to the background, any already-admitted `mindroom-agent` calls still settle before the Bash call returns, and no new CLI calls are admitted after handoff (later submissions are rejected rather than queued).
-A command's `timeout` stops the command, not the calls it started: its Bash call returns once they finish, including a call that waits for an approval.
+A command's `kill_after` stops the command, not the calls it started: its Bash call returns once they finish, including a call that waits for an approval.
 `calls wait` on earlier receipts works until the response and its background jobs end.
 
 In standard mode, `max_tool_calls_per_turn` counts CLI tool calls separately from direct tool calls.
@@ -11885,11 +11885,11 @@ A saved folder that no longer exists makes startup fail with `Cannot open local 
 
 Enable shell requests locally with **Allow shell command requests** in the macOS app's **Access** step or with `mindroom desktop access --shell`.
 
-The `desktop` toolkit exposes `run_desktop_shell(args, tail=100, timeout=None, cwd=None)` alongside `desktop_read(...)` and `desktop_control(...)`:
+The `desktop` toolkit exposes `run_desktop_shell(args, tail=100, kill_after=None, cwd=None)` alongside `desktop_read(...)` and `desktop_control(...)`:
 
 - `args` takes a shell command string or an argv list of strings (converted with POSIX shell quoting), up to 8,192 characters, and runs via `/bin/sh -c` in optional absolute `cwd` (defaulting to the local home directory).
 - `tail` returns the last `tail` lines of stdout then stderr (all stderr on non-zero exit), matching `run_shell_command`.
-- `timeout` stops the remote command after N seconds and returns output so far; omit it unless the command may hang or an unmanaged call needs more than its default 120 seconds.
+- `kill_after` stops the remote command after N seconds and returns output so far; omit it unless the command may hang or an unmanaged call needs more than its default 120 seconds.
 - When `background_after` is offered, the call waits up to that many seconds (120 by default), then continues as a managed job with live progress and cancellation via `job(action="cancel")`.
 - `mindroom_output_path` saves the full command output into a workspace file on completion (stopped or truncated commands save no file).
 
@@ -12170,23 +12170,23 @@ Shell buffers at most 256 KiB per stream for inline output.
 Stdout and stderr share the saved-output byte limit, and the receipt reports if only the first part was saved.
 When `tail` or the cap leaves lines out of a successful result, it starts with a notice for each stream that lost lines, such as `[Showing the last 100 of 230 lines. Pass a larger tail, or narrow the command.]` or `[Showing the last 100 of 230 stderr lines. ...]`.
 Blank lines count as lines in a notice and in the tail; output shown whole loses only its trailing newlines, and stderr of only blank lines still gets its `Stderr:` heading.
-A result that leads with a status line keeps it first and puts the notice at the start of the stream it describes: `Exit code <code>` on a failure, `Stopped after <timeout>s.` at the timeout, and `Status: FINISHED` or `Status: RUNNING` when a background command is checked.
+A result that leads with a status line keeps it first and puts the notice at the start of the stream it describes: `Exit code <code>` on a failure, `Stopped after <N>s.` at the timeout, and `Status: FINISHED` or `Status: RUNNING` when a background command is checked.
 By default, the command starts in the agent's workspace or its configured workdir.
 Pass `workdir` to start a single call in a different existing directory: relative paths start from the default directory, absolute paths may be outside the workspace, and `~` or `~/...` uses the command's `HOME`.
-With `mindroom_output_path`, the complete output is saved to that file instead, and the receipt includes `exit_code` whenever the command exits non-zero or is killed, such as by the OOM killer, even when no file is saved; a command stopped at its `timeout` reports the stop instead.
+With `mindroom_output_path`, the complete output is saved to that file instead, and the receipt includes `exit_code` whenever the command exits non-zero or is killed, such as by the OOM killer, even when no file is saved; a command stopped at its `kill_after` limit reports the stop instead.
 A successful command saves its stdout alone, and when it also printed to stderr, the receipt gives its size as `stderr_bytes`; add `2>&1` to the command to save that text too.
 
-`timeout` stops the command and its process group after N seconds and returns output so far after `Stopped after <timeout>s.`.
-For managed jobs or for turn-scoped calls outside the [local sandbox](#workers-vs-local-os-sandbox), omit `timeout` unless the command may hang.
-A [managed job](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) that is still running when `background_after` elapses (120 seconds by default) returns a job handle and continues until completion, `timeout`, or cancellation.
-Outside a managed job or local sandbox, a turn-scoped shell call still running at 120 seconds moves to the background if `timeout` is omitted or above 120 seconds.
-The handoff returns the PID and a path to the bounded live log of both streams, normally under `.mindroom/shell/`; the command stops when `timeout` expires or the turn ends.
+`kill_after` stops the command and its process group after N seconds and returns output so far after `Stopped after <N>s.`.
+For managed jobs or for turn-scoped calls outside the [local sandbox](#workers-vs-local-os-sandbox), omit `kill_after` unless the command may hang.
+A [managed job](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) that is still running when `background_after` elapses (120 seconds by default) returns a job handle and continues until completion, `kill_after`, or cancellation.
+Outside a managed job or local sandbox, a turn-scoped shell call still running at 120 seconds moves to the background if `kill_after` is omitted or above 120 seconds.
+The handoff returns the PID and a path to the bounded live log of both streams, normally under `.mindroom/shell/`; the command stops when `kill_after` expires or the turn ends.
 The returned `Wait:` command waits up to 110 seconds for the background process, then prints the last 200 lines of its log, even from a different `workdir`.
-With neither a turn scope nor an enclosing managed job, there is no handoff and omitting `timeout` stops the command at 120 seconds; set `timeout` above 120 seconds for longer commands.
-A managed top-level job still saves `mindroom_output_path` when it completes; a command stopped at its timeout or backgrounded in the current turn does not save an explicit redirect.
+With neither a turn scope nor an enclosing managed job, there is no handoff and omitting `kill_after` stops the command at 120 seconds; set `kill_after` above 120 seconds for longer commands.
+A managed top-level job still saves `mindroom_output_path` when it completes; a command stopped at its `kill_after` limit or backgrounded in the current turn does not save an explicit redirect.
 An inline timeout can still auto-save large output captured before the stop.
 While a job's command runs, `job(action="list")` shows the last lines of its output, and cancelling the job stops the command.
-A command that exits non-zero or stops at its timeout returns an error result, so its job ends `failed`; its summary in `job(action="list")`, the first 500 characters of that result, includes the `Exit code <code>` or `Stopped after <timeout>s.` line (or an output-file receipt), and `job(action="wait")` / `job(action="collect")` still deliver that full output.
+A command that exits non-zero or stops at its `kill_after` limit returns an error result, so its job ends `failed`; its summary in `job(action="list")`, the first 500 characters of that result, includes the `Exit code <code>` or `Stopped after <N>s.` line (or an output-file receipt), and `job(action="wait")` / `job(action="collect")` still deliver that full output.
 A process started with `nohup cmd > out.log 2>&1 &` keeps running after its command ends on its own, but not after a stop; without `MINDROOM_SHELL_SYSTEMD_SLICE`, only a process started in its own session, such as with `setsid`, survives a stop (with `MINDROOM_SHELL_SYSTEMD_SLICE`, stopping kills the command's entire systemd scope, including `setsid` children).
 For how stopping a response and worker restarts affect running commands, see [Stopping and background commands](https://docs.mindroom.chat/deployment/sandbox-proxy/#stopping-and-background-commands).
 
@@ -12216,7 +12216,7 @@ On Linux, `full` shares the host network namespace.
 On macOS there is no kernel PID namespace, so detached children can outlive the command but remain inside Seatbelt.
 On macOS, write scratch files under the private `$TMPDIR`; literal `/tmp` is not remapped.
 Local sandboxed commands stay in the foreground of their tool call and should not be detached.
-Without a managed job, or inside a delegated subagent, they stop at `timeout` or after 120 seconds if it is omitted, so set `timeout` above 120 seconds when a command needs longer.
+Without a managed job, or inside a delegated subagent, they stop at `kill_after` or after 120 seconds if it is omitted, so set `kill_after` above 120 seconds when a command needs longer.
 A Git worktree whose `.git` file points outside the sandbox's readable paths cannot use that external gitdir.
 Host files in read-only system paths such as `/etc` may still be readable if they are outside MindRoom's config and storage and are not referenced by its file-backed credential settings.
 If a sandbox root is refused because it contains a configured credential file, move the credential outside the workspace, thread workdir, and shared directories.
@@ -17408,7 +17408,7 @@ The generic runtime adds no `background_after`, creates no job, and does not rel
 A tool's own argument named `background_after` remains its native argument.
 Adding `delegate` excludes both fresh subagent calls and follow-up turns, while existing jobs and their child approvals retain their accepted execution owner.
 
-A shell command that runs as a top-level job has no time limit unless the call sets `timeout`: `background_after` decides how long the reply waits, 120 seconds when the call leaves it unset, the command appears in the jobs bar and `!jobs`, and cancelling its job stops the command as its `timeout` would.
+A shell command that runs as a top-level job has no time limit unless the call sets `kill_after`: `background_after` decides how long the reply waits, 120 seconds when the call leaves it unset, the command appears in the jobs bar and `!jobs`, and cancelling its job stops the command as its `kill_after` would.
 For shell calls in subagent or minimal-mode replies, with `shell` excluded, or with jobs off, see [turn-scoped shell commands](https://docs.mindroom.chat/tools/execution-and-coding/#shell).
 A command that never exits, such as a server, keeps its job running until it is cancelled; start it detached (`nohup cmd > server.log 2>&1 &`) to keep it running after its call.
 Tools that run long in a [worker](https://docs.mindroom.chat/deployment/sandbox-proxy/) are not limited by the worker's request timeouts while they run as a job, except browser calls: a `browser` call stops after its own 120-second limit, and a `browser_mcp` call after the worker's request timeouts, 120 seconds by default.
@@ -22661,6 +22661,9 @@ Custom events default to 1000 ms.
 - **Terminal run telemetry**: `turn:ended`, `message:after_response`, and `message:cancelled` expose `ctx.run`, a frozen `RunTelemetry` when run facts are available. Nonterminal turn hooks leave it `None`.
   `fallback_from` is the model whose provider chain failed over; `budget_fallback_from` is the model requested before budget substitution. Unknown costs are `None`, not zero.
   `run.provider_calls` lists dispatched provider attempts, including retries, failures, and interruptions. Each `ProviderCall` has an ID, a provider, timing, and that attempt's own reported `TokenCounts` when available.
+  With Plugin API `1.46`, an attempt's `cost_usd` is its priced spend when known, and its `cost_unknown` marks incomplete spend, including when work was observed but no usage was reported.
+  Its `node_name` identifies the workflow agent node, using the node key when unnamed and leaving ordinary delegated child attempts unlabeled.
+  `run.cost_unknown` marks incomplete spend, including when the known costs are only a lower bound.
   These observations do not change the Matrix run metadata format or the existing logical usage counters.
 - **`judgment:completed`**: `ctx.summary` describes one [judgment evaluation](https://docs.mindroom.chat/configuration/judgments/), including the static question ID, typed decision or failure, latency, and provider attempts. It never includes the prompt, rubric, candidate passages, document or trigger IDs, or raw exceptions.
   `agents` and `rooms` match the evaluation scope when known. Subscribers do not delay the evaluation, and observations may be dropped when the background queue is full.
@@ -22673,6 +22676,7 @@ Custom events default to 1000 ms.
   Omit `model_name` to let normal planning run; `.accepted` means the request was scheduled, and `.status` explains a refusal.
   Reruns do not edit the original reply, and another reaction to the new reply cannot rerun it again.
 - Plugins using `turn:resolve_plan`, `ReactionReceivedContext.agent_name` or `target_entity_name`, `request_rerun()`, or `TurnLifecycleContext.routing_metadata` declare `"mindroom_plugin_api": "1.44"` in their manifest.
+- Plugins using `ProviderCall.cost_usd`, `ProviderCall.cost_unknown`, `ProviderCall.node_name`, or `RunTelemetry.cost_unknown` need at least `"mindroom_plugin_api": "1.46"`.
 - Plugins using the other observability fields above or `judgment:completed` need at least `"mindroom_plugin_api": "1.43"`.
 - **`agent:started` with `required=True`**: use a short, separate required hook for initialization the bot must not run without, and keep optional work such as backfill or welcome messages in ordinary hooks.
   A failure or timeout stops the remaining startup hooks and fails that bot's startup like any other startup error.
@@ -25854,7 +25858,7 @@ Do not put upstream API tokens in `extra_env_passthrough` or `.mindroom/worker-e
 Stopping a response also stops its in-flight worker calls, such as `run_shell_command`.
 With [background jobs](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) enabled, a call that continues as a job stops when its job is cancelled instead.
 Tools that run inside the runner process itself, such as `file` under the runner's `inprocess` execution mode, and persistent browser actions finish before the stop takes effect.
-By default a shell call waits at most 120 seconds in the foreground: calls with `timeout` <= 120 stop inline; a top-level background job runs on until completion, its `timeout`, or job cancellation; and any other turn-scoped call (including subagents and minimal-mode turns) moves to the background on the worker with a live `.mindroom/shell/` log and stops automatically when `timeout` expires or when the turn ends.
+By default a shell call waits at most 120 seconds in the foreground: calls with `kill_after` <= 120 stop inline; a top-level background job runs on until completion, its `kill_after`, or job cancellation; and any other turn-scoped call (including subagents and minimal-mode turns) moves to the background on the worker with a live `.mindroom/shell/` log and stops automatically when `kill_after` expires or when the turn ends.
 A runner or worker restart stops running commands; see the [shell tool](https://docs.mindroom.chat/tools/execution-and-coding/#shell).
 
 ## Browsers in workers
@@ -25904,7 +25908,7 @@ Unsupported resources or oversized results produce a tool error.
 | `MINDROOM_SANDBOX_PROXY_TOOLS` | Comma-separated tools to route when no `worker_tools` list is set | `*` for `all` or an unset mode with a proxy URL, otherwise empty |
 | `MINDROOM_UNSAFE_ALLOW_LOCAL_EXECUTION_TOOLS` | Let worker-default tools run locally when `static_runner` routing is requested without a proxy URL | `false` |
 | `MINDROOM_STATIC_RUNNER_AGENT_STORAGE` | `true` when the `static_runner` mounts the agents' storage; see [Filesystem isolation and agent data](#filesystem-isolation-and-agent-data) | `false` |
-| `MINDROOM_SANDBOX_PROXY_TIMEOUT_SECONDS` | Time limit for a proxy call that is not an unscoped background job, and for every `browser_mcp` call; an auto-backgrounding `run_shell_command` call waits at most 150 seconds (`min(timeout, 120) + 30`), an unscoped `run_shell_command` call waits at least its `timeout` plus 30 seconds, a `browser` call at least 150 seconds, and a `trafilatura` `trafilatura_crawl_website` or `trafilatura_extract(action="batch")` call at least 210 seconds | `120` |
+| `MINDROOM_SANDBOX_PROXY_TIMEOUT_SECONDS` | Time limit for a proxy call that is not an unscoped background job, and for every `browser_mcp` call; an auto-backgrounding `run_shell_command` call waits at most 150 seconds (`min(kill_after, 120) + 30`), an unscoped `run_shell_command` call waits at least its `kill_after` plus 30 seconds, a `browser` call at least 150 seconds, and a `trafilatura` `trafilatura_crawl_website` or `trafilatura_extract(action="batch")` call at least 210 seconds | `120` |
 | `MINDROOM_ATTACHMENT_INLINE_SAVE_MAX_BYTES` | Largest attachment saved into a worker workspace with `attachment(action="get", ..., mindroom_output_path=...)`, and largest Atlassian `confluence_read(action="download_attachment")` download; values above the 64 MiB attachment limit have no effect | `67108864` (64 MiB) |
 | `MINDROOM_SANDBOX_CREDENTIAL_LEASE_TTL_SECONDS` | Credential lease lifetime | `60` |
 | `MINDROOM_SANDBOX_CREDENTIAL_POLICY_JSON` | JSON mapping tool selectors to credential services | `{}` |
@@ -25942,7 +25946,7 @@ To deploy that backend without Helm, see [Worker settings](https://docs.mindroom
 | `MINDROOM_SANDBOX_RUNNER_MODE` | Set to `true` to run as a sandbox runner | `false` |
 | `MINDROOM_SANDBOX_PROXY_TOKEN` | Runner bearer token; dedicated workers receive their derived token automatically | _(required)_ |
 | `MINDROOM_SANDBOX_RUNNER_EXECUTION_MODE` | `inprocess`, `subprocess` (a fresh process per call), or `forkserver` (a fresh forked process per call from a warm template) | `inprocess`; dedicated workers use `forkserver` |
-| `MINDROOM_SANDBOX_RUNNER_SUBPROCESS_TIMEOUT_SECONDS` | Per-call timeout for `subprocess` and `forkserver` execution, except for an unscoped background job's call, which has none; a scoped auto-backgrounding `run_shell_command` call gets at least `min(timeout, 120) + 30` seconds (bounded even inside a subagent job), an unscoped `run_shell_command` call gets at least its `timeout` plus 30 seconds, a `trafilatura` `trafilatura_crawl_website` or `trafilatura_extract(action="batch")` call at least 210 seconds, and, job or not, a `browser` call in a dedicated worker that keeps a [browser session](#browsers-in-workers) or runs Worker Computer at least 150 seconds; it also limits every `browser_mcp` call in a dedicated worker, job or not | `120` |
+| `MINDROOM_SANDBOX_RUNNER_SUBPROCESS_TIMEOUT_SECONDS` | Per-call timeout for `subprocess` and `forkserver` execution, except for an unscoped background job's call, which has none; a scoped auto-backgrounding `run_shell_command` call gets at least `min(kill_after, 120) + 30` seconds (bounded even inside a subagent job), an unscoped `run_shell_command` call gets at least its `kill_after` plus 30 seconds, a `trafilatura` `trafilatura_crawl_website` or `trafilatura_extract(action="batch")` call at least 210 seconds, and, job or not, a `browser` call in a dedicated worker that keeps a [browser session](#browsers-in-workers) or runs Worker Computer at least 150 seconds; it also limits every `browser_mcp` call in a dedicated worker, job or not | `120` |
 | `MINDROOM_STORAGE_PATH` | Writable directory for the tool registry and worker-local caches, such as `/app/workspace/.mindroom`; startup fails if it is not writable | `mindroom_data` next to the config |
 | `MINDROOM_CONFIG_PATH` | Config used for requests that carry no [live config snapshot](#live-config-snapshots) | _(optional)_ |
 

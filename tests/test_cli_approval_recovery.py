@@ -1109,7 +1109,7 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     shell_tokens = []
     reloaded: list[Config] = []
 
-    async def run_shell_command(args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ARG001, ASYNC109
+    async def run_shell_command(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
         assert args in {"exact approved shell", "later model shell"}
         effects.append(args)
         token = current_agent_cli_shell_env().token
@@ -1533,7 +1533,7 @@ async def test_an_approved_call_of_an_implied_toolkit_runs_after_its_bash_stoppe
     persist_entity_accounts(runtime.config, runtime.runtime_paths)
     identity = runtime.execution_identity
 
-    async def run_shell_command(args: str, timeout: int = 120, tail: int = 100) -> str:  # noqa: ARG001, ASYNC109
+    async def run_shell_command(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
         owner = shell_cli_owner(registry)
         queued = await owner.operation(
             window=cli_window(),

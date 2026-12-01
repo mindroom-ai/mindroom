@@ -19,8 +19,8 @@ from mindroom.approval.resume import ResumeDecisions, ResumeRunner, approval_dec
 from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.approval.tool_owners import required_approval_tool_names, validate_approval_tool_owners
 from mindroom.delegation.audit import record_undelivered_child_steering
-from mindroom.delegation.background import child_snapshot, delegation_job, delegation_outcome
-from mindroom.delegation.cost import receive_subagent_cost, stored_receipts, subagent_cost_metadata
+from mindroom.delegation.background import DELEGATION_VETOED_KEY, child_snapshot, delegation_job, delegation_outcome
+from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, subagent_cost_metadata
 from mindroom.delegation.hooks import after_delegation, before_delegation
 from mindroom.delegation.job_approvals import request_child_approvals
 from mindroom.delegation.lifecycle import (
@@ -271,21 +271,21 @@ async def _run_child(
     approval_calls: Sequence[ApprovalCall] | None,
     fresh: bool,
     prompt: str | None = None,
-    receipts: Mapping[str, float] | None = None,
+    carried_cost: SubagentCost | None = None,
     steering: SteeringChannel | None = None,
 ) -> _ChildOutcome:
     """Run the reserved child in its execution scope; the caller holds its liveness through settlement.
 
     ``approval_calls`` are the decided calls a paused child resumes with, or None when no approval answers it; they
     name the child's calls by its own ids, as ``child_call_id`` gives them, and so does a bound approval receipt within
-    the scope. ``prompt`` is what a fresh child's first response is sent in place of its task, and ``receipts`` what
+    the scope. ``prompt`` is what a fresh child's first response is sent in place of its task, and ``carried_cost`` what
     its turn starts from having received.
     """
     async with child_run_context(
         child,
         config=config,
         runtime_paths=runtime_paths,
-        receipts=receipts,
+        carried_cost=carried_cost,
         resume=not fresh,
         steering=steering,
     ) as observation:
@@ -363,7 +363,7 @@ async def _execute_child(
         msg = "Delegated run was interrupted before retaining an outcome"
         raise RuntimeError(msg)
     # The attempt goes on collecting from what the turn's earlier attempts, before its pauses, received.
-    observation.subagent_cost.add(stored_receipts(persisted.metadata))
+    observation.subagent_cost.add_stored(persisted.metadata)
     if persisted.status != RunStatus.paused or approval_calls is None:
         # A retained pause must never acquire ownership from a later reconstruction.
         return _ChildOutcome(persisted, {})
@@ -725,7 +725,7 @@ async def _run_job_child(  # noqa: C901
     runtime: ToolJobRuntime,
     prompt: str | None,
     paused: _ChildOutcome | None = None,
-    receipts: Mapping[str, float] | None = None,
+    carried_cost: SubagentCost | None = None,
 ) -> tuple[DelegationTerminalStatus, str]:
     """Start, run, and settle a child inside its job, which asks for its approvals; return its status and text.
 
@@ -803,7 +803,7 @@ async def _run_job_child(  # noqa: C901
                 approval_calls=None,
                 fresh=True,
                 prompt=prompt,
-                receipts=receipts,
+                carried_cost=carried_cost,
                 steering=steering,
             )
             while outcome.response.status == RunStatus.paused:
@@ -873,14 +873,14 @@ def delegation_call_job(
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     prompt: str | None = None,
     paused: tuple[RunRecord, Sequence[Sequence[str]]] | None = None,
-    receipts: Mapping[str, float] | None = None,
+    carried_cost: SubagentCost | None = None,
 ) -> JobSpec | str:
     """Return the job a prepared subagent call runs as, known as its child, or why the call cannot run.
 
     The job runs the child with the call's plugin hooks around it. The child's status decides the job's: the output
     policy shapes only the text, so a saved or redirected failure still fails the job and the call. ``prompt`` is
     what the child's first response is sent in place of its task, which stays its label; no other child receives it,
-    nor ``receipts``, what its turn starts from having received (``child_run_context``). ``paused`` is the paused run
+    nor ``carried_cost``, what its turn starts from having received (``child_run_context``). ``paused`` is the paused run
     of ``child``'s turn and the owners its job saved (`APPROVAL_TOOLKITS_KEY`): the job then resumes that turn
     instead of starting one.
     """
@@ -911,6 +911,8 @@ def delegation_call_job(
             runtime_paths=runtime_paths,
         )
         if hook_state.blocked_result is not None:
+            # A fresh turn ran nothing; a vetoed resume still owns its paused run's spend.
+            job.adapter[DELEGATION_VETOED_KEY] = resumed is None
             await after_delegation(hook_state, config=config, runtime_paths=runtime_paths, result=None)
             return delegation_outcome("failed", hook_state.blocked_result)
         try:
@@ -926,7 +928,7 @@ def delegation_call_job(
                 runtime=runtime,
                 prompt=prompt,
                 paused=resumed,
-                receipts=receipts,
+                carried_cost=carried_cost,
             )
         except BaseException as error:
             await after_delegation(
@@ -1298,7 +1300,7 @@ async def advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         # Completed and failed children both close the parent call and its after hook.
         receipt = await finish_child_turn(child, config=config, runtime_paths=runtime_paths)
     # The turn the parent call's answer reaches receives what the child cost.
-    receive_subagent_cost(child.delegation_id, child.cost_usd)
+    receive_subagent_cost(child.delegation_id, child.cost_usd, unknown=child.cost_unknown)
     result = resolve_result(
         _finalize_delegation_output(parent_channel_result(channel, _child_result_text(child, receipt)), output_request),
         failed=child.status != "completed",

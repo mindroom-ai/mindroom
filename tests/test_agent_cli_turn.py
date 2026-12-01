@@ -363,7 +363,7 @@ async def test_a_cli_call_approved_after_its_commands_timeout_still_runs(tmp_pat
     effects: list[str] = []
     call_ids: list[str] = []
 
-    async def run_shell_command(args: str, timeout: float | None = None) -> str:  # noqa: ASYNC109
+    async def run_shell_command(args: str, kill_after: float | None = None) -> str:
         receipt = await _start_call(owner, "actions", "action", value="sent")
         call_ids.append(str(receipt["call_id"]))
         # The CLI client reports the call as waiting and exits, well before the command's timeout.
@@ -401,7 +401,7 @@ async def test_a_cli_call_approved_after_its_commands_timeout_still_runs(tmp_pat
         async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
             result = await owner.execute_bash(
                 ToolKey("shell", "run_shell_command"),
-                {"args": "work", "timeout": 0.2},
+                {"args": "work", "kill_after": 0.2},
                 "outer",
             )
     assert result.content == "waiting"
@@ -415,7 +415,7 @@ async def test_a_cli_approval_pause_records_its_run_and_that_run_s_model(tmp_pat
     """The approval a CLI call waits on names its run and that run's model, which the approved call's recovery resumes."""
     pauses: list[tuple[str | None, str | None, str | None]] = []
 
-    async def run_shell_command(args: str, timeout: float | None = None) -> str:  # noqa: ASYNC109
+    async def run_shell_command(args: str, kill_after: float | None = None) -> str:
         await _start_call(owner, "actions", "action", value="sent")
         return "waiting"
 
@@ -2207,11 +2207,11 @@ async def test_minimal_bash_propagates_shell_outcome_and_breaker_flags(tmp_path:
                 ("fail", {"args": "echo bad >&2; exit 4"}, (True, False), "Exit code 4\nStderr:\nbad"),
                 (
                     "to",
-                    {"args": "echo slow; sleep 30", "timeout": 1},
+                    {"args": "echo slow; sleep 30", "kill_after": 1},
                     (True, False),
                     "Stopped after 1s.\nOutput:\nslow",
                 ),
-                ("bad-to", {"args": "echo hi", "timeout": 0}, (True, True), "Error: timeout"),
+                ("bad-to", {"args": "echo hi", "kill_after": 0}, (True, True), "Error: kill_after"),
                 ("ok", {"args": "echo hi; echo note >&2"}, (False, True), "hi\nStderr:\nnote"),
             ):
                 await capture_bash_batch(owner, (cid, {"command": str(args["args"])}))

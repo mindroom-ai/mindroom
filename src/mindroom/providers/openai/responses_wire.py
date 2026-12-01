@@ -24,6 +24,7 @@ from mindroom.llm.messages import EMPTY_META, MessageMeta, media_items, tool_res
 from mindroom.llm.provider import (
     ReasoningDelta,
     StopReason,
+    StreamProgress,
     TextDelta,
     ToolCallReady,
     UsageReported,
@@ -606,10 +607,13 @@ class ResponsesStream:
             events.append(ReasoningDelta(text, started_at=self._reasoning_started_at))
         elif event.type == "response.output_item.added" and current.item.type == "function_call":
             self._tool_use = _function_call(current.item)
-        elif event.type == "response.function_call_arguments.delta" and self._tool_use:
+            events.append(StreamProgress(produced_work=True))
+        elif event.type == "response.function_call_arguments.delta" and self._tool_use and current.delta:
             self._tool_use["function"]["arguments"] += current.delta
+            events.append(StreamProgress(produced_work=True))
         elif event.type == "response.output_item.done":
-            events.extend(self._ready_call())
+            ready = self._ready_call()
+            events.extend(ready or ([StreamProgress(produced_work=True)] if current.item.type == "reasoning" else []))
             self._items[current.output_index] = current.item.model_dump(mode="json", exclude_none=True)
         elif event.type in _ENDED_EVENT_TYPES:
             # A call the response ended in the middle of is kept, as the ended response lists it too.

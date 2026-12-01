@@ -19,6 +19,7 @@ from mindroom.llm.errors import (
     ContextWindowExceeded,
     InvalidRequest,
     ProviderError,
+    ProviderUnavailable,
     RateLimited,
     fails_over,
 )
@@ -102,6 +103,17 @@ async def test_runtime_policy_code_is_not_masked_by_upstream_code() -> None:
 
     assert raised.value.code == SAFEGUARD_REFUSAL
     assert fails_over(raised.value) is False
+
+
+@pytest.mark.asyncio
+async def test_sanitized_stream_error_remains_an_explicit_rejection() -> None:
+    event = _event("session.error", errorType="runtime", providerErrorCode="server_error", message="private diagnostic")
+    with pytest.raises(ProviderUnavailable, match="could not complete the request") as raised:
+        await _handoff(event)
+
+    assert raised.value.explicit_rejection
+    assert raised.value.provider_code is None
+    assert "private diagnostic" not in str(raised.value)
 
 
 @pytest.mark.asyncio

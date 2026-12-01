@@ -27,8 +27,9 @@ from openai.types.responses import ResponseOutputItemAddedEvent, ResponseReasoni
 from pydantic import BaseModel
 from structlog.testing import capture_logs
 
+from mindroom.budgets.pricing import model_prices, price_provider_calls, price_run_usage
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig
+from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.error_handling import describe_reply_error
@@ -51,6 +52,7 @@ from mindroom.llm.provider import (
     DeferredTools,
     ModelRequest,
     NativeCompactionReplay,
+    ProviderCallSink,
     ReasoningDelta,
     RequestOverrides,
     TextDelta,
@@ -92,6 +94,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.llm.provider import ModelProvider
+    from mindroom.llm.usage import ProviderCall
 
 _USAGE = {"prompt_tokens": 42, "completion_tokens": 12, "total_tokens": 54}
 _RESPONSE_USAGE = {"input_tokens": 42, "output_tokens": 12, "total_tokens": 54}
@@ -507,10 +510,48 @@ async def test_openrouter_generic_error_finish_reason_retries_uncommitted_and_fa
     committed_dir = tmp_path / "committed"
     committed_dir.mkdir()
     committed = _Built(committed_dir, model_cfg, committed_error)
+    attempts: list[ProviderCall] = []
+    request = ModelRequest(messages=[_user()], provider_call_sink=ProviderCallSink(record=attempts.append))
     with pytest.raises(ProviderUnavailable) as raised:
-        await _turn(committed, ModelRequest(messages=[_user()]))
+        await _turn(committed, request)
     assert raised.value.provider_code == "error"
     assert len(committed.requests) == 1
+    [call] = attempts
+    assert call.outcome == "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "delta",
+    [
+        {"content": "<thi"},
+        {
+            "tool_calls": [
+                {"index": 0, "id": "c1", "type": "function", "function": {"name": "search", "arguments": "{"}},
+            ],
+        },
+    ],
+    ids=["buffered-thinking", "buffered-tool-arguments"],
+)
+async def test_chat_failure_after_buffered_output_stays_retryable_and_unmetered(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    delta: dict[str, Any],
+) -> None:
+    """Unmetered model work is not the commitment that blocks retries."""
+    monkeypatch.setattr(retry_stage, "_retry_delay_seconds", lambda _attempt: 0.0)
+    model = {"provider": "openrouter", "id": "google/gemini-4-neon", "api_key": "k"}
+    reply = _streamed_chat(_chunk(delta), _chunk({}, finish_reason="error"), _DONE)
+    built = _Built(tmp_path, model, reply)
+    attempts: list[ProviderCall] = []
+    request = ModelRequest(messages=[_user()], provider_call_sink=ProviderCallSink(record=attempts.append))
+    with pytest.raises(ProviderUnavailable):
+        await _turn(built, request)
+
+    assert len(built.requests) == len(attempts) == 5
+    assert {(call.outcome, call.tokens, call.time_to_first_token_ms, call.cost_unknown) for call in attempts} == {
+        ("failed", None, None, True),
+    }
 
 
 @pytest.mark.asyncio
@@ -1926,23 +1967,41 @@ async def test_responses_error_event_is_classified_by_its_code(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
-async def test_failed_response_reports_its_usage_before_raising(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("code", "error_type"),
+    [("context_length_exceeded", ContextWindowExceeded), ("server_error", ProviderUnavailable)],
+)
+async def test_failed_response_reports_its_usage_before_raising(
+    tmp_path: Path,
+    code: str,
+    error_type: type[ProviderError],
+) -> None:
     failed = {
         "type": "response.failed",
         "sequence_number": 2,
-        "response": _response("failed", error={"code": "context_length_exceeded", "message": "too long"}),
+        "response": _response("failed", error={"code": code, "message": "Rejected"}),
     }
     built = _Built(tmp_path, _OPENAI_RESPONSES, _responses_reply(_text_events("")[0], failed))
     events: list[Any] = []
+    attempts: list[ProviderCall] = []
+    request = ModelRequest(
+        messages=[_user()],
+        provider_call_sink=ProviderCallSink(record=attempts.append),
+        overrides=RequestOverrides(transient_retries="caller"),
+    )
 
     async def drain() -> None:
-        async for event in built.adapter.stream(ModelRequest(messages=[_user()])):
+        async for event in built.provider.stream(request):
             events.append(event)  # noqa: PERF401 - the events before the raise are the subject
 
-    with pytest.raises(ContextWindowExceeded):
+    with pytest.raises(error_type):
         await drain()
 
     assert [event.usage.tokens.input_tokens for event in events if isinstance(event, UsageReported)] == [42]
+    model = ModelConfig(**_OPENAI_RESPONSES, pricing=ModelPricing(input=1, output=1))
+    priced, unknown = price_provider_calls(attempts, model_prices(Config(models={"default": model})))
+    [call] = priced
+    assert (call.outcome, call.cost_usd, unknown) == ("failed", 0.000054, False)
 
 
 _REASONING_ITEM = {"id": "rs_1", "type": "reasoning", "summary": [{"type": "summary_text", "text": "Rain is likely."}]}
@@ -1994,9 +2053,9 @@ def _argument_delta(delta: str) -> dict[str, Any]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("events", "drop_connection", "requests"),
+    ("events", "drop_connection", "requests", "unmetered_work"),
     [
-        ([_text_events("")[0], _SERVER_ERROR], False, 5),
+        ([_text_events("")[0], _SERVER_ERROR], False, 5, False),
         (
             [
                 _text_events("")[0],
@@ -2006,8 +2065,15 @@ def _argument_delta(delta: str) -> dict[str, Any]:
             ],
             False,
             1,
+            True,
         ),
-        ([_text_events("")[0], _item_event("added", _FUNCTION_CALL), _argument_delta('{"city"')], True, 5),
+        ([_text_events("")[0], _item_event("added", _FUNCTION_CALL), _argument_delta('{"city"')], True, 5, True),
+        (
+            [_text_events("")[0], _item_event("added", _FUNCTION_CALL), _argument_delta('{"city"'), _SERVER_ERROR],
+            False,
+            5,
+            True,
+        ),
         (
             [
                 _text_events("")[0],
@@ -2017,12 +2083,14 @@ def _argument_delta(delta: str) -> dict[str, Any]:
             ],
             False,
             5,
+            True,
         ),
     ],
     ids=[
         "before-output",
         "hosted-tool-then-error-event",
         "function-call-then-dropped-connection",
+        "function-call-arguments-then-error-event",
         "finished-reasoning-then-error-event",
     ],
 )
@@ -2032,6 +2100,7 @@ async def test_responses_failure_is_final_once_a_hosted_tool_started(
     events: list[dict[str, Any]],
     drop_connection: bool,
     requests: int,
+    unmetered_work: bool,
 ) -> None:
     """A retry after a hosted tool started could run the tool again, so the failure stands.
 
@@ -2040,11 +2109,28 @@ async def test_responses_failure_is_final_once_a_hosted_tool_started(
     monkeypatch.setattr(retry_stage, "_retry_delay_seconds", lambda _attempt: 0.0)
     reply = {**_responses_reply(*events), "drop_connection": drop_connection}
     built = _Built(tmp_path, _OPENAI_RESPONSES, reply)
+    attempts: list[ProviderCall] = []
+    request = ModelRequest(messages=[_user()], provider_call_sink=ProviderCallSink(record=attempts.append))
 
     with pytest.raises(ProviderUnavailable):
-        await _turn(built, ModelRequest(messages=[_user()]))
+        await _turn(built, request)
 
-    assert len(built.requests) == requests
+    assert len(built.requests) == len(attempts) == requests
+    outcome = "interrupted" if drop_connection else "failed"
+    assert {(call.outcome, call.tokens, call.time_to_first_token_ms, call.cost_unknown) for call in attempts} == {
+        (outcome, None, None, unmetered_work),
+    }
+    model = ModelConfig(**_OPENAI_RESPONSES, pricing=ModelPricing(input=1, output=2))
+    cost, unknown, priced = price_run_usage(
+        None,
+        attempts,
+        model_provider=built.provider.identity.provider,
+        model_id=model.id,
+        prices=model_prices(Config(models={"default": model})),
+    )
+    assert unknown is unmetered_work
+    assert cost == (None if unknown else 0.0)
+    assert all(call.cost_unknown is unknown for call in priced)
 
 
 _IDLE_LIMIT_SECONDS = 0.5
@@ -3714,7 +3800,7 @@ async def test_responses_wire_sets_strict_false_only_when_unset_strict_has_optio
 
     (bash_fn,) = minimal_bash_toolkit().functions
     assert bash_fn.strict is None
-    assert bash_fn.parameters["properties"]["timeout"]["type"] == "integer"
+    assert bash_fn.parameters["properties"]["kill_after"]["type"] == "integer"
 
     tools = [
         bash_fn.definition(),

@@ -30,8 +30,10 @@ from mindroom.constants import (
 from mindroom.history import session_runs
 from mindroom.history.storage import (
     append_compaction_chunk,
+    latest_summary_row_id,
     new_scope_session,
     read_chunk_basis,
+    set_pending_idle_compaction,
     with_force_compaction,
 )
 from mindroom.history.summarizer import Summarizer, SummaryModel
@@ -43,6 +45,7 @@ from mindroom.history.types import (
     CompactionOutcome,
     HistoryPolicy,
     HistoryScope,
+    PendingIdleCompaction,
     ResolvedHistorySettings,
     owner_scope,
 )
@@ -93,7 +96,7 @@ from tests.fakes.summary_model import summary_model
 from tests.fakes.token_counter import fake_token_counter, quarter_tokens
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
     import pytest
 
@@ -249,6 +252,9 @@ class RecordingCompactionLifecycle:
 
     events: list[object] = field(default_factory=list)
     start_event_id: str | None = "$compaction"
+
+    def record_idle(self, pending: PendingIdleCompaction, on_delivered: Callable[[], Awaitable[None]]) -> bool:  # noqa: ARG002
+        return False
 
     async def start(self, event: CompactionLifecycleStart) -> str | None:
         self.events.append(event)
@@ -615,6 +621,16 @@ def seed_summary(storage: ConversationStore, session: ConversationSession, scope
         summary=summary,
         session=session,
     )
+
+
+def seed_pending_idle_compaction(storage: ConversationStore, session: ConversationSession) -> PendingIdleCompaction:
+    """Seed a completed idle compaction on a session's current summary row."""
+    seed_summary(storage, session, owner_scope(session), "Earlier work summarized")
+    row_id = latest_summary_row_id(storage, session)
+    assert row_id is not None
+    pending = PendingIdleCompaction("idle-entry", 123, 45, "default", 1800, 80, 2, 2, summary_row_id=row_id)
+    set_pending_idle_compaction(storage, session=session, pending=pending)
+    return pending
 
 
 def store_fold(
