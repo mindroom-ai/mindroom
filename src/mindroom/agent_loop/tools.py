@@ -195,10 +195,11 @@ def count_tool_failures(
             tool.last_error = None if error is None else redact_sensitive_text(error, max_length=_MAX_QUOTED_ERROR)
 
 
-def count_tool_refusals(failing_tools: dict[str, FailingTool], batch: ToolBatch) -> None:
-    """Count a refusal for each tool ``batch`` refused for failing; several of one tool in a batch count once."""
-    for name in batch.refused_for_failures:
-        failing_tools[name].refusals += 1
+def count_tool_refusals(failing_tools: dict[str, FailingTool], names: Iterable[str]) -> None:
+    """Count each distinct breaker refusal unless a success in this batch cleared the streak."""
+    for name in set(names):
+        if (tool := failing_tools.get(name)) is not None:
+            tool.refusals += 1
 
 
 def ignored_refusal(failing_tools: Mapping[str, FailingTool]) -> str | None:

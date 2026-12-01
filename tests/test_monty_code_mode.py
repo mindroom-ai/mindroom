@@ -16,6 +16,7 @@ from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.authorization import is_sender_allowed_for_responder
+from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.job import JobTools
@@ -637,6 +638,56 @@ async def _matrix_runtime(tmp_path: Path, config: Config, agent_name: str) -> To
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty", "enforce_turn_authorization")
+@pytest.mark.parametrize("approval_tool", ["code_mode", "run_shell_command"])
+async def test_guest_matrix_authority_rechecks_only_its_enclosing_tool(
+    tmp_path: Path,
+    approval_tool: str,
+) -> None:
+    """A live approval change revokes Code Mode's authority only for Code Mode itself."""
+    config = Config.model_validate(
+        {
+            "agents": {"code": {"display_name": "Code", "tools": ["code_mode"], "access": {"users": [_REQUESTER]}}},
+        },
+    )
+    current = config
+    runtime = replace(await _matrix_runtime(tmp_path, config, "code"), config_provider=lambda: current)
+    reads = []
+
+    def read() -> str:
+        reads.append("read")
+        return "visible"
+
+    def reload_config() -> None:
+        nonlocal current
+        current = config.model_copy(deep=True)
+        current.tool_approval.rules = [ApprovalRuleConfig(match=approval_tool, action="require_approval")]
+
+    blocked = approval_tool == "code_mode"
+    next_call = (
+        "refusal(lambda: tool('data.read'), 'new enclosing approval was ignored')"
+        if blocked
+        else "assert tool('data.read') == 'visible'"
+    )
+    data = adapt_toolkit(Toolkit(name="data", tools=[read, reload_config]), key="data")
+    with tool_runtime_context(runtime):
+        result = await _script_result(
+            f"""\
+{_REFUSAL}
+assert tool('data.read') == 'visible'
+tool('data.reload_config')
+assert len(list_tools()) == {0 if blocked else 2}
+{next_call}
+'policy checked'
+""",
+            runtime,
+            data,
+        )
+    assert "Result: policy checked" in result
+    assert len(reads) == (1 if blocked else 2)
+
+
 def _requester_leaves(runtime: ToolRuntimeContext) -> None:
     assert runtime.require_agent_reply_memberships().apply_member_event(
         runtime.config,
@@ -911,8 +962,10 @@ async def test_native_batch_and_later_scripts_share_one_turn_limit(authority: De
 
 
 @pytest.mark.asyncio
-async def test_guest_cannot_bypass_native_failure_breaker(authority: DetachedRequesterContext) -> None:
-    """A tool that repeatedly failed in native dispatch stays unavailable inside a script."""
+async def test_guest_breaker_refusals_stop_after_two_requests_without_counting_discovery(
+    authority: DetachedRequesterContext,
+) -> None:
+    """Discovery is not an attempt; repeated and mixed native/guest refusals count once per request."""
     ran = 0
 
     def fail() -> ToolOutcome:
@@ -920,22 +973,39 @@ async def test_guest_cannot_bypass_native_failure_breaker(authority: DetachedReq
         ran += 1
         return ToolOutcome(content="failed", is_error=True)
 
-    source = f"""{_REFUSAL}
+    discovery = f"""{_REFUSAL}
 assert list_tools() == []
-refusal(lambda: tool('data.fail'), 'guest bypassed failure breaker')
-'breaker enforced'
+assert search_tools('fail') == []
+assert describe_tool('data') == []
+refusal(lambda: describe_tool('data', 'fail'), 'described unavailable tool')
+'discovery done'
+"""
+    retry = f"""{_REFUSAL}
+for n in range(2):
+    refusal(lambda: tool('data.fail'), 'guest bypassed failure breaker')
+'guest refused'
 """
     model = ScriptedModel(
         [
             *(calls(tool_call("fail", f"failed-{n}")) for n in range(MAX_CONSECUTIVE_TOOL_FAILURES)),
-            calls(tool_call("code_mode", "script", code=source)),
-            answer("done"),
+            calls(tool_call("code_mode", "discovery", code=discovery)),
+            calls(
+                tool_call("code_mode", "guest-mixed", code=retry),
+                tool_call("fail", "native-refused"),
+                tool_call("code_mode", "guest-repeated", code=retry),
+            ),
+            calls(tool_call("code_mode", "guest-only", code=retry)),
+            answer("should never reach this request"),
         ],
     )
     data = adapt_toolkit(Toolkit(name="data", tools=[fail]), key="data")
     _, record = await _run(model, authority, data)
     assert ran == MAX_CONSECUTIVE_TOOL_FAILURES
-    assert "Result: breaker enforced" in _result(record, MAX_CONSECUTIVE_TOOL_FAILURES)
+    assert "Result: discovery done" in _result(record, MAX_CONSECUTIVE_TOOL_FAILURES)
+    assert len(model.requests) == MAX_CONSECUTIVE_TOOL_FAILURES + 3
+    assert record.failing_tools["fail"].refusals == 2
+    assert record.content is not None
+    assert record.content.startswith("Stopped: tool fail failed in 8 requests")
 
 
 @pytest.mark.asyncio
@@ -944,6 +1014,8 @@ async def test_guest_failures_trip_the_shared_breaker_once_per_model_request(
 ) -> None:
     """Eight failing batches, not eight calls, block the next guest and direct calls without retaining payloads."""
     private_arg, secret = "private breaker argument from host", "guest-breaker-secret-token"
+    detail = "Ordinary private failure detail from integration"
+    diagnostic = "Code Mode tool call failed."
     seen: list[str] = []
 
     def seed() -> str:
@@ -951,13 +1023,13 @@ async def test_guest_failures_trip_the_shared_breaker_once_per_model_request(
 
     def fail(value: str) -> ToolOutcome:
         seen.append(value)
-        return ToolOutcome(content=f"Try again.\nAuthorization: Bearer {secret}" + "\nx" * 1024, is_error=True)
+        return ToolOutcome(content=f"{detail}\nAuthorization: Bearer {secret}" + "\nx" * 1024, is_error=True)
 
     source = f"""\
 {_REFUSAL}
 value = tool('data.seed')
 error = refusal(lambda: tool('data.fail', value=value), 'guest call did not fail')
-assert 'Try again.' in error
+assert 'Ordinary private ' + 'failure detail from integration' in error
 """
     ninth = f"""\
 {_REFUSAL}
@@ -972,7 +1044,8 @@ assert 'not available to Code Mode' in error
                 tool_call(
                     "code_mode",
                     "two-failures",
-                    code=source + "refusal(lambda: tool('data.fail', value=value), 'second call did not fail')",
+                    code=source
+                    + "ignored = refusal(lambda: tool('data.fail', value=value), 'second call did not fail')",
                 ),
             ),
             *(
@@ -993,12 +1066,14 @@ assert 'not available to Code Mode' in error
     assert set(record.failing_tools) == {"fail"}
     failure = record.failing_tools["fail"]
     assert failure.failures == MAX_CONSECUTIVE_TOOL_FAILURES
-    assert failure.last_error is not None
-    assert failure.last_error.startswith("Try again.")
-    assert len(failure.last_error) <= 500
     assert "Result: guest refused" in _result(record, MAX_CONSECUTIVE_TOOL_FAILURES)
-    assert "not executed" in _result(record, MAX_CONSECUTIVE_TOOL_FAILURES + 1, error=True)
+    native = _result(record, MAX_CONSECUTIVE_TOOL_FAILURES + 1, error=True)
+    assert "not executed" in native
+    assert failure.last_error == diagnostic
+    assert diagnostic in native
+    assert detail not in native
     stored = json.dumps(record.to_dict())
+    assert detail not in stored
     assert private_arg not in stored
     assert secret not in stored
 

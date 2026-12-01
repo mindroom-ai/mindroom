@@ -33,7 +33,7 @@ from mindroom.tool_system.agent_tool_calls import (
     execute_agent_tool_call,
 )
 from mindroom.tool_system.authoring import Toolkit, tool
-from mindroom.tool_system.call_record import recording_tool_call_summaries
+from mindroom.tool_system.call_record import recording_tool_call_summaries, tool_call_summary
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.invocation import client_tool_result
 from mindroom.tool_system.progress import structured_tool_result, tool_progress_reporter
@@ -189,15 +189,19 @@ class _ScriptCalls:
         self.calls.extend([("unresolved", "not started")] * count)
         return first
 
-    async def _authorize(self, binding: PreparedAgentToolBinding) -> None:
-        failing = self.scope.record.failing_tools.get(binding.function.name)
+    async def _authorize(self, binding: PreparedAgentToolBinding, *, invoking: bool = False) -> None:
+        name = binding.function.name
+        failing = self.scope.record.failing_tools.get(name)
         if failing is not None and failing.failures >= MAX_CONSECUTIVE_TOOL_FAILURES:
+            if invoking:
+                self.scope.failure_refusals.add(name)
             msg = "This tool has stopped running after repeated failures in this turn."
             raise PermissionError(msg)
         try:
             await authorize_prepared_tool_call(
                 binding,
                 expected_worker_target=self.target,
+                enclosing_tool="code_mode",
                 # A rehydrated child can have no parent turn ID on its Matrix context.
                 allow_team_member=running_child_id() is None,
             )
@@ -222,7 +226,12 @@ class _ScriptCalls:
             name = f"{key.toolkit}.{key.function}"
             self.calls[index] = name, "failed"
 
-            events = execute_agent_tool_call(binding, uuid4().hex, kwargs, authorize=lambda: self._authorize(binding))
+            events = execute_agent_tool_call(
+                binding,
+                uuid4().hex,
+                kwargs,
+                authorize=lambda: self._authorize(binding, invoking=True),
+            )
             failure = f"Tool {name} failed or rejected its arguments; check the tool's schema and availability."
             try:
                 with (
@@ -251,7 +260,11 @@ class _ScriptCalls:
                                         tool_name=binding.function.name,
                                         is_error=not succeeded,
                                         counts_as_tool_failure=event.counts_as_tool_failure,
-                                        result=failure if not succeeded and event.counts_as_tool_failure else None,
+                                        result=(
+                                            tool_call_summary(failed=True)
+                                            if not succeeded and event.counts_as_tool_failure
+                                            else None
+                                        ),
                                     ),
                                 )
                                 if succeeded:
