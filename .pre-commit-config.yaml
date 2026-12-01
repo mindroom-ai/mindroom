@@ -78,7 +78,7 @@ repos:
 
       - id: tach-check
         name: Enforce full Tach boundaries and acyclicity
-        entry: bash -c 'env -u VIRTUAL_ENV uv run tach check'
+        entry: bash -c 'env -u VIRTUAL_ENV uv run tach check --dependencies --interfaces --exact'
         language: system
         pass_filenames: false
 
