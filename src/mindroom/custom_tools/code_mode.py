@@ -67,7 +67,9 @@ _BLOCKED_FUNCTIONS = {
     ("daytona", "daytona_run"),
     ("desktop", "run_desktop_shell"),
     ("e2b", "e2b_run"),
+    ("egress_credentials", "request_secret"),
     ("scheduler", "run_scheduled_call"),
+    ("temporary_secrets", "request_temporary_secret"),
 }
 _REJECTED_ARGUMENTS = {"background_after", OUTPUT_PATH_ARGUMENT}
 

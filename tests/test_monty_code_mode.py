@@ -473,6 +473,32 @@ assert [entry['toolkit'] for entry in list_tools()] == ['data', 'data']
 
 
 @pytest.mark.asyncio
+async def test_secret_requests_are_excluded_from_the_guest_catalog(authority: DetachedRequesterContext) -> None:
+    """A guest timeout must not cancel a job's human wait."""
+    secret_tools = []
+    for toolkit_name, request_name in (
+        ("egress_credentials", "request_secret"),
+        ("temporary_secrets", "request_temporary_secret"),
+    ):
+        registered = get_tool_by_name(
+            toolkit_name,
+            authority.runtime_paths,
+            tools=builtin_tool_registry(),
+            runtime_config=authority.config,
+            worker_target=None,
+        )
+        adapted = adapt_toolkit(registered, key=toolkit_name)
+        assert request_name in {function.name for function in adapted.functions}
+        secret_tools.append(adapted)
+    result = await _script_result(
+        "assert [entry['function'] for entry in list_tools()] == ['list_egress_credentials']\n'listing only'",
+        authority,
+        *secret_tools,
+    )
+    assert "Result: listing only" in result
+
+
+@pytest.mark.asyncio
 async def test_guest_schemas_omit_reserved_arguments_without_changing_native_schema(
     authority: DetachedRequesterContext,
 ) -> None:
