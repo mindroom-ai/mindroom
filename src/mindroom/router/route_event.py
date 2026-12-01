@@ -62,8 +62,7 @@ class ParsedRoute:
     event_ids: list[str]
     entities: list[str]
     thread_id: str | None
-    team_owner: str | None
-    has_media: bool | None
+    source_marks: dict[str, Any]
     body: str
     content: Mapping[str, Any]
 
@@ -134,12 +133,16 @@ def parse_route_payload(content: object) -> ParsedRoute:
         msg = "Route voice transcripts must map event IDs to strings"
         raise TypeError(msg)
     body, has_media = content.get("body"), route.get("has_media")
+    source_marks: dict[str, Any] = {ROUTE_EVENT_TYPE: event_ids}
+    if isinstance(has_media, bool):
+        source_marks[ROUTE_HAS_MEDIA_KEY] = has_media
+    if is_team:
+        source_marks[ROUTE_TEAM_OWNER_KEY] = entity
     return ParsedRoute(
         event_ids=event_ids,
         entities=entities,
         thread_id=thread_id,
-        team_owner=entity if is_team else None,
-        has_media=has_media if isinstance(has_media, bool) else None,
+        source_marks=source_marks,
         body=body if isinstance(body, str) else "",
         content=content,
     )

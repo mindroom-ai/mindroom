@@ -59,8 +59,11 @@ def test_route_wire_round_trip_matches_the_existing_json() -> None:
         ["$voice", "$text"],
         [_ENTITY, _OTHER],
         "$root",
-        _ENTITY,
-        False,
+        {
+            constants.ROUTE_EVENT_TYPE: ["$voice", "$text"],
+            constants.ROUTE_HAS_MEDIA_KEY: False,
+            constants.ROUTE_TEAM_OWNER_KEY: _ENTITY,
+        },
         "Réponds à ceci",
         decoded,
     )
@@ -198,6 +201,8 @@ async def test_steward_writer_context_survives_journal_normalization(  # noqa: P
     if case == "team":
         assert set(normalized["m.mentions"]["user_ids"]) == {healthy.matrix_id.full_id, peer.matrix_id.full_id}
         assert message.source[constants.ROUTE_TEAM_OWNER_KEY] == wire[constants.ROUTE_EVENT_TYPE]["entity"]
+    else:
+        assert constants.ROUTE_TEAM_OWNER_KEY not in message.source
     assert {key: normalized[key] for key in wire if key not in {"body", constants.ROUTE_EVENT_TYPE}} == {
         key: value for key, value in wire.items() if key not in {"body", constants.ROUTE_EVENT_TYPE}
     }
