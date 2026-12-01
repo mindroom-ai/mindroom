@@ -73,7 +73,7 @@ def format_sandbox_output(
     result = (
         bounded_sandbox_text((value,), available)
         if type(value) is str
-        else bounded_sandbox_text(sandbox_repr_parts(value), min(available, _MAX_REPR_BYTES))
+        else bounded_sandbox_text(_sandbox_repr_parts(value), min(available, _MAX_REPR_BYTES))
     )
     if not has_stdout:
         return separator + result
@@ -141,11 +141,11 @@ def _leaf_repr_parts(value: object, depth: int) -> Iterator[str]:
             yield ", "
         yield name
         yield "="
-        yield from sandbox_repr_parts(item, depth + 1)
+        yield from _sandbox_repr_parts(item, depth + 1)
     yield ")"
 
 
-def sandbox_repr_parts(value: object, depth: int = 0) -> Iterator[str]:
+def _sandbox_repr_parts(value: object, depth: int = 0) -> Iterator[str]:
     """Yield the safe display representation of a Monty guest value in bounded pieces."""
     # Do not invoke repr on containers or Monty proxies. A byte budget bounds traversal of wide containers
     # and repeated references; the depth limit handles cycles.
@@ -156,9 +156,9 @@ def sandbox_repr_parts(value: object, depth: int = 0) -> Iterator[str]:
         for index, (key, item) in enumerate(value.items()):
             if index:
                 yield ", "
-            yield from sandbox_repr_parts(key, depth + 1)
+            yield from _sandbox_repr_parts(key, depth + 1)
             yield ": "
-            yield from sandbox_repr_parts(item, depth + 1)
+            yield from _sandbox_repr_parts(item, depth + 1)
         yield "}"
     elif type(value) is list or type(value) is tuple or type(value) is set or type(value) is frozenset:
         if not value and (type(value) is set or type(value) is frozenset):
@@ -169,7 +169,7 @@ def sandbox_repr_parts(value: object, depth: int = 0) -> Iterator[str]:
         for index, item in enumerate(value):
             if index:
                 yield ", "
-            yield from sandbox_repr_parts(item, depth + 1)
+            yield from _sandbox_repr_parts(item, depth + 1)
         if type(value) is tuple and len(value) == 1:
             yield ","
         yield closing
