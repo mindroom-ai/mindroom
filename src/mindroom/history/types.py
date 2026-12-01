@@ -440,7 +440,7 @@ class CompactionLifecycle(Protocol):
     """Report compaction as a notice or on the reply."""
 
     def record_idle(self, pending: PendingIdleCompaction, on_delivered: Callable[[], Awaitable[None]]) -> bool:
-        """Record onto the reply if possible and invoke ``on_delivered`` once Matrix accepts it."""
+        """Record onto the reply and invoke ``on_delivered`` when Matrix or the outbox accepts its write."""
 
     async def start(self, event: CompactionLifecycleStart) -> str | None:
         """Report a compaction's start and return a handle its later events carry back, or ``None`` to get none."""

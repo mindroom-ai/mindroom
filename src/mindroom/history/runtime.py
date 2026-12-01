@@ -657,11 +657,11 @@ def _manual_summary_cap(runs: Sequence[AnyRunRecord], limit: int, identity: Mode
 
 def summary_cap_for_runs(runs: Sequence[AnyRunRecord], limit: int, identity: ModelIdentity) -> int:
     """Bound a stored summary to half the usable window and the budget left by the last static prompt."""
-    return min(limit // 2, max(0, limit - _extract_last_static_tokens(runs, identity)))
+    return min(limit // 2, history_budget_for_runs(runs, limit, identity))
 
 
-def _extract_last_static_tokens(runs: Sequence[AnyRunRecord], identity: ModelIdentity) -> int:
-    """Return the most recent same-model estimate for request tokens outside persisted history."""
+def history_budget_for_runs(runs: Sequence[AnyRunRecord], limit: int, identity: ModelIdentity) -> int:
+    """Return the replay limit less the last known static prompt size for this model."""
     for run in reversed(runs):
         if (run.model, run.model_provider) != (identity.id, identity.provider):
             continue
@@ -670,8 +670,8 @@ def _extract_last_static_tokens(runs: Sequence[AnyRunRecord], identity: ModelIde
                 "prepared_context": {"tokens": int(total)},
                 "compaction": {"replay_plan": {"estimated_tokens": int(history)}},
             } if type(total) is int and type(history) is int and 0 <= history <= total:
-                return total - history
-    return 0
+                return max(0, limit - (total - history))
+    return max(0, limit)
 
 
 type _Progress = Callable[[CompactionLifecycleProgress], Awaitable[None]]
@@ -748,7 +748,7 @@ async def run_scope_compaction_with_lifecycle(
         return outcome
 
     try:
-        outcome = await compact(_progress if lifecycle is not None else None, _complete)
+        outcome = await compact(_progress if notices is not None else None, _complete)
     except asyncio.CancelledError as error:
         # A cancel cuts the compaction short; it did not fail. An automatic one rides on its reply, whose ending
         # already tells it was cut short, so its entry stays running. A manual notice has no other ending.

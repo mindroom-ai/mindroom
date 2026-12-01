@@ -27,7 +27,7 @@ from mindroom.config.models import (
     IdleCompactionOverrideConfig,
     ModelConfig,
 )
-from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY
+from mindroom.constants import AI_RUN_METADATA_KEY, MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.event_journal import EventClass, EventKind, InboundEvent
 from mindroom.history.idle_compaction import idle_compaction_window, resolve_idle_prompt_cache_policy
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
@@ -478,6 +478,16 @@ async def test_idle_completion_logs_usage_and_attempt_attribution(idle_compactio
     """The model call inherits the idle attempt's context; the commit log reports the actual summary usage."""
     case = idle_compaction_env
     store = case.seed()
+    assert store.patch_run_metadata(
+        _SESSION,
+        "warm",
+        {
+            AI_RUN_METADATA_KEY: {
+                "prepared_context": {"tokens": 2_900},
+                "compaction": {"replay_plan": {"mode": "configured", "estimated_tokens": 2_500}},
+            },
+        },
+    )
     case.note()
     case.now += 204
 
@@ -520,6 +530,7 @@ async def test_idle_completion_logs_usage_and_attempt_attribution(idle_compactio
     assert pending.started_at == (_T0 + 204) * 1000
     assert pending.duration_ms == event["duration_ms"]
     assert pending.summary_row_id == latest_summary_row_id(store, session)
+    assert pending.history_budget_tokens == 12_000 - 500 - (2_900 - 2_500)
 
 
 @pytest.mark.asyncio
@@ -527,13 +538,14 @@ async def test_idle_compaction_marker_survives_stopping_during_after_hook(idle_c
     """Stopping the worker after the summary commits must not lose its reply entry."""
     case = idle_compaction_env
     store = case.seed()
-    entered, release = asyncio.Event(), asyncio.Event()
+    entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     @hook(EVENT_COMPACTION_AFTER)
     async def after(ctx: CompactionHookContext) -> None:
         assert ctx.kind == "idle"
         entered.set()
         await release.wait()
+        finished.set()
 
     case.bot.hooks = HookBindings(registry=HookRegistry.from_plugins([_plugin("idle-after", [after])]))
     case.note()
@@ -552,6 +564,7 @@ async def test_idle_compaction_marker_survives_stopping_during_after_hook(idle_c
         await case.service.stop()
 
     session = _stored(store)
+    assert finished.is_set()
     assert session.summary is not None
     pending = read_scope_state(session).pending_idle_compaction
     assert pending is not None

@@ -386,7 +386,7 @@ async def compact_scope_history(  # noqa: C901
         await run_session_storage_operation(lambda: storage, lambda opened: opened.reload_log(session))
         raise
     if kind == "idle" and outcome is not None:
-        await emit_after(outcome)
+        await run_coroutine_until_complete(emit_after(outcome))
     return outcome
 
 

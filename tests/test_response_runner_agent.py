@@ -57,6 +57,7 @@ from mindroom.final_delivery import (
     Failed,
     FailureCause,
     FinalDeliveryOutcome,
+    Owed,
     StreamTransportOutcome,
     Suppressed,
     Suppression,
@@ -85,7 +86,12 @@ from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.knowledge.utils import _KnowledgeResolution
 from mindroom.llm.events import ReportedCall, ToolCompleted, ToolStarted
 from mindroom.llm.runs import RunRequirement, ToolExecution
-from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.client_delivery import (
+    DeliveredMatrixEvent,
+    MatrixDeliveryFailure,
+    MatrixDeliveryFailureKind,
+    send_message_outcome,
+)
 from mindroom.matrix.conversation_reads import DeliveredResponse
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
 from mindroom.message_target import MessageTarget
@@ -166,6 +172,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.users import AgentMatrixUser
     from mindroom.post_response_effects import ResponseOutcome
     from mindroom.response_turn import ResponseTurnContext
+    from mindroom.session_storage.store import ConversationStore
     from mindroom.workers.models import ProgressSink
 
 
@@ -186,6 +193,18 @@ async def _respond(bot: AgentBot, request: ResponseRequest, *, streaming: bool =
         await runner.generate_response(request)
     [delivery] = ended
     return delivery
+
+
+def _seed_pending_idle(bot: AgentBot, session_id: str) -> tuple[ConversationStore, PendingIdleCompaction]:
+    scope = HistoryScope("agent", bot.agent_name)
+    storage = bot._conversation_state_writer.create_storage(None, scope=scope)
+    session = ConversationSession(session_id=session_id, kind="agent", owner_id=bot.agent_name)
+    seed_summary(storage, session, scope, "Earlier work summarized")
+    row_id = latest_summary_row_id(storage, session)
+    assert row_id is not None
+    pending = PendingIdleCompaction("idle-entry", 123, 45, "default", 1800, 80, 2, 2, summary_row_id=row_id)
+    set_pending_idle_compaction(storage, session=session, pending=pending)
+    return storage, pending
 
 
 def _consuming_send(
@@ -782,9 +801,13 @@ class TestAgentBot(AgentBotTestBase):
                 ),
             )
 
-        assert mock_ai.await_args.args[0].allow_no_report_response is allows_no_report_response
+        ctx = mock_ai.await_args.args[0]
+        assert ctx.allow_no_report_response is allows_no_report_response
         assert typing_events == ([] if allows_no_report_response else ["started"])
-        assert (mock_ai.await_args.args[0].compaction_lifecycle is None) is allows_no_report_response
+        foreground_entry = await ctx.compaction_lifecycle.start(
+            CompactionLifecycleStart("auto", ctx.session_id, "agent:calculator", "default", 30_000, 24_000, 20),
+        )
+        assert (foreground_entry is None) is allows_no_report_response
 
     @pytest.mark.asyncio
     async def test_agent_reply_includes_matrix_metadata_when_openclaw_compat_enabled(
@@ -2391,7 +2414,6 @@ class TestAgentBot(AgentBotTestBase):
         assert reply is not None
         assert reply.terminal
         assert mock_ai_response.await_args.args[0].allow_no_report_response is True
-        assert mock_ai_response.await_args.args[0].compaction_lifecycle is None
         assert typing_events == []
         assert send_text.await_count == int(expected_event_id is not None)
         if expected_event_id is not None:
@@ -3021,15 +3043,15 @@ class TestAgentBot(AgentBotTestBase):
         assert "thread_summary_!test:localhost_$root_event" in scheduled_names
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("streamed", [False, True], ids=["collected", "streamed"])
+    @pytest.mark.parametrize("delivery", ["collected", "streamed", "recovered"])
     async def test_pending_idle_compaction_waits_for_matrix_delivery(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
-        streamed: bool,
+        delivery: str,
     ) -> None:
-        """A hook-suppressed answer doesn't consume the entry; a Matrix write carrying it does."""
+        """A suppressed answer leaves the entry for a reply that Matrix or the durable outbox accepts."""
 
         @hook(EVENT_MESSAGE_BEFORE_RESPONSE)
         async def suppress_hidden(ctx: BeforeResponseContext) -> None:
@@ -3048,15 +3070,8 @@ class TestAgentBot(AgentBotTestBase):
         model = ScriptedModel([answer("Hidden answer"), answer("Visible answer"), answer("Later answer")])
         install_model_providers(monkeypatch, {"default": model})
 
-        scope = HistoryScope("agent", bot.agent_name)
-        storage = bot._conversation_state_writer.create_storage(None, scope=scope)
         session_id = MessageTarget.resolve("!test:localhost", "$thread", "$hidden").session_id
-        session = ConversationSession(session_id=session_id, kind="agent", owner_id=bot.agent_name)
-        seed_summary(storage, session, scope, "Earlier work summarized")
-        row_id = latest_summary_row_id(storage, session)
-        assert row_id is not None
-        pending = PendingIdleCompaction("idle-entry", 123, 45, "default", 1800, 80, 2, 2, summary_row_id=row_id)
-        set_pending_idle_compaction(storage, session=session, pending=pending)
+        storage, pending = _seed_pending_idle(bot, session_id)
 
         async def reply(source: str, *, streaming: bool = False) -> FinalDeliveryOutcome:
             envelope = request_envelope(reply_to_event_id=source, thread_id="$thread", agent_name=bot.agent_name)
@@ -3066,7 +3081,21 @@ class TestAgentBot(AgentBotTestBase):
         assert (await reply("$hidden")).ending == Suppressed(Suppression.HOOK)
         assert read_scope_state(storage.load_session(session_id)).pending_idle_compaction == pending
         bot.client.room_send.reset_mock()
-        assert (await reply("$visible", streaming=streamed)).ending == Completed()
+        if delivery == "recovered":
+
+            async def defer(client: nio.AsyncClient, room_id: str, content: dict[str, Any], **kwargs: object) -> object:
+                if COMPACTIONS_CONTENT_KEY in content:
+                    return MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, "homeserver hiccup")
+                return await send_message_outcome(client, room_id, content, **kwargs)
+
+            with patch("mindroom.delivery_gateway.send_message_outcome", new=defer):
+                assert (await reply("$visible")).ending == Owed()
+            assert read_scope_state(storage.load_session(session_id)).pending_idle_compaction is None
+            recovered = await bot._delivery_gateway.recover_deliveries()
+            assert recovered.complete
+            assert recovered.recovered == 1
+        else:
+            assert (await reply("$visible", streaming=delivery == "streamed")).ending == Completed()
         assert any(
             entry["id"] == pending.id
             for send in bot.client.room_send.await_args_list
@@ -3973,6 +4002,37 @@ class TestAdaptiveResponse(AgentBotTestBase):
         assert len(model.requests) == expected_model_requests
         assert len(typesafe_calls) == (1 if backend == "typesafe" else 0)
         assert len(judge.requests) == (1 if backend == "llm" else 0)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["respond", "stay_silent"])
+    async def test_idle_compaction_waits_for_visible_participation(
+        self,
+        mock_agent_user: AgentMatrixUser,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        action: str,
+    ) -> None:
+        """Participation can carry the idle entry without a declined turn consuming it."""
+        bot = self._participation_bot(mock_agent_user, tmp_path)
+        request = self._participation_request(bot, reaction=None, backend="model")
+        session_id = request.response_envelope.target.session_id
+        storage, pending = _seed_pending_idle(bot, session_id)
+        turns = [answer(json.dumps({"action": action, "reason": "Conversation context."}))]
+        if action == "respond":
+            turns.append(answer("Useful answer"))
+        install_model_providers(monkeypatch, {"default": ScriptedModel(turns)})
+
+        await _respond(bot, request)
+
+        entries = [
+            entry["id"]
+            for send in bot.client.room_send.await_args_list
+            for entry in send.kwargs["content"].get(COMPACTIONS_CONTENT_KEY, ())
+        ]
+        assert entries == ([pending.id] if action == "respond" else [])
+        assert read_scope_state(storage.load_session(session_id)).pending_idle_compaction == (
+            None if action == "respond" else pending
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("action", ["respond", "stay_silent"])

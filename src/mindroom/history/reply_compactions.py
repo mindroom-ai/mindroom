@@ -96,7 +96,7 @@ class ReplyCompactions:
         return True
 
     async def mark_delivered(self, entries: object) -> None:
-        """Acknowledge only entries present in this successful write's payload."""
+        """Acknowledge entries in the payload accepted by Matrix or owed by the durable outbox."""
         if not self._on_idle_delivered or not isinstance(entries, list):
             return
         for entry in entries:
@@ -156,10 +156,10 @@ class ReplyCompactions:
 class ReplyCompactionLifecycle:
     """Compaction lifecycle that records automatic compactions on the reply and sends manual ones as notices.
 
-    Every lifecycle event carries its compaction's mode, which picks the sink.
+    Without a notice sink, only completed idle compactions are recorded on the reply.
     """
 
-    def __init__(self, recorder: ReplyCompactions, notice: CompactionLifecycle) -> None:
+    def __init__(self, recorder: ReplyCompactions, notice: CompactionLifecycle | None) -> None:
         self._recorder = recorder
         self._notice = notice
 
@@ -169,13 +169,15 @@ class ReplyCompactionLifecycle:
 
     async def start(self, event: CompactionLifecycleStart) -> str | None:
         """Send a manual compaction's notice, or record an automatic one on the reply."""
+        if self._notice is None:
+            return None
         if event.mode == "manual":
             return await self._notice.start(event)
         return self._recorder.start(event)
 
     async def progress(self, event: CompactionLifecycleProgress) -> None:
         """Report persisted compaction progress to whichever sink the compaction started in."""
-        if event.notice_event_id is None:
+        if self._notice is None or event.notice_event_id is None:
             return
         if event.mode == "manual":
             await self._notice.progress(event)
@@ -193,7 +195,7 @@ class ReplyCompactionLifecycle:
     async def complete_success(self, outcome: CompactionOutcome) -> None:
         """Report a successful compaction to whichever sink it started in."""
         entry_id = outcome.lifecycle_notice_event_id
-        if entry_id is None:
+        if self._notice is None or entry_id is None:
             return
         if outcome.mode == "manual":
             await self._notice.complete_success(outcome)
@@ -210,7 +212,7 @@ class ReplyCompactionLifecycle:
 
     async def complete_failure(self, event: CompactionLifecycleFailure) -> None:
         """Report a failed compaction to whichever sink it started in."""
-        if event.notice_event_id is None:
+        if self._notice is None or event.notice_event_id is None:
             return
         if event.mode == "manual":
             await self._notice.complete_failure(event)
