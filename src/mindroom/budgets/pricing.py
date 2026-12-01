@@ -140,10 +140,10 @@ def run_cost_usd(
     Per-model details price every model the run used, such as team members on other models,
     as budgets do; without them the run's usage counters are priced at the run's own model.
     """
-    return run_cost_summary(metrics, model_provider=model_provider, model_id=model_id, prices=prices)[0]
+    return _run_cost_summary(metrics, model_provider=model_provider, model_id=model_id, prices=prices)[0]
 
 
-def run_cost_summary(
+def _run_cost_summary(
     metrics: RunMetrics | None,
     *,
     model_provider: str | None,
@@ -190,7 +190,7 @@ def price_run_usage(
     zero_when_known_empty: bool = True,
 ) -> tuple[float | None, bool, tuple[ProviderCall, ...]]:
     """Price a run's own usage and attempts without adding the same spend twice."""
-    cost, unknown = run_cost_summary(metrics, model_provider=model_provider, model_id=model_id, prices=prices)
+    cost, unknown = _run_cost_summary(metrics, model_provider=model_provider, model_id=model_id, prices=prices)
     priced, calls_unknown = price_provider_calls({call.provider_attempt_id: call for call in calls}.values(), prices)
     unknown |= calls_unknown
     # A request can have a priced provisional report that never made it into the run metrics.

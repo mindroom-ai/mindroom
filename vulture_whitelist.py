@@ -472,7 +472,6 @@ _.create_module  # importlib loader method the import system calls (src/mindroom
 _.parent_subagent_id  # Public HeadlessRun field that request_headers callers read (src/mindroom/headless.py)
 _.workflow_node_label  # Public HeadlessRun lineage field (src/mindroom/headless.py)
 _.workflow_node_name  # Public HeadlessRun lineage field (src/mindroom/headless.py)
-_.cost_unknown  # Public HeadlessWorkflowUsage field populated from the ledger (src/mindroom/_headless_workflow.py)
 _._validate_levels  # Pydantic model validator (src/mindroom/config/models.py)
 _._reject_bare_yaml_off  # Pydantic field validator (src/mindroom/config/models.py)
 _.reasoning_levels  # ModelCatalogEntry key the model picker reads (src/mindroom/model_catalog.py)
