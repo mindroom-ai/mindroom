@@ -527,6 +527,9 @@ Matrix sync callback
 | `credentials/policy.py` | Each credential service's placement per worker scope, and whether workers may receive it by grant or lease |
 | `credentials/environment.py` | Credentials the environment declares (provider keys, bootstrap values, seeds), read by the primary under its saved ones |
 | `matrix/` | Matrix protocol integration (client, users, rooms, presence, provisioning, message formatting) |
+| `matrix/room_history_reads.py` | Bounded Matrix history scans for delivery recovery; re-exports the room thread readers |
+| `matrix/room_thread_pages.py` | Wire-preserving Matrix page reads and classification of reply-less roots |
+| `matrix/room_thread_reads.py` | Bounded thread-root enumeration, merged pagination, and recent replies |
 | `matrix/room_thread_mode.py` | The effective room thread-mode state a room's steward publishes for client view selection |
 | `matrix/room_accounts.py` | The room state a room's steward publishes listing the joined MindRoom accounts, so clients recognize agents by any user name |
 | `matrix/state.py` | `matrix_state.yaml` accounts, rooms, space, and server emoji room, changed only through `update_matrix_state` |

@@ -75,15 +75,14 @@ def _card_content(run: WorkflowRun, meta: dict[str, Any], phases: list[str]) -> 
     error = None
     if run.state in TERMINAL_RUN_STATES and run.state is not WorkflowRunState.COMPLETED and run.error:
         error = redact_sensitive_text(run.error.strip().rpartition("\n")[2], max_length=_ERROR_CHARS)
+    fields = ("agent", "title", "status", "counts", "usage", "attempt", "started_at", "ended_at", "large")
     return {
         "run": run.run_id,
         "job_id": run.job_id,
         "requester": run.owner_user_id,
-        **{name: meta[name] for name in ("title", "status", "counts", "usage")},
         "phases": phases,
-        **{name: meta[name] for name in ("attempt", "started_at", "ended_at")},
+        **{key: meta[key] for key in fields},
         "error": error,
-        "large": meta["large"],
     }
 
 

@@ -487,7 +487,21 @@ async def test_node_kind_this_release_cannot_run_is_refused_by_name(stack: Workf
 
 
 @pytest.mark.asyncio
-async def test_settle_from_handle_copies_a_completed_receipt(stack: WorkflowStack) -> None:
+@pytest.mark.parametrize(
+    ("sandbox", "wait", "links"),
+    [
+        (True, 1250, {"sandbox": "true", "worker_wait_ms": "1250"}),
+        ("true", True, {}),
+        (False, 1250.0, {}),
+        (False, 999, {}),
+    ],
+)
+async def test_settle_from_handle_copies_a_completed_receipt(
+    stack: WorkflowStack,
+    sandbox: object,
+    wait: object,
+    links: dict[str, str],
+) -> None:
     """The work finished and only the node was not updated: its result is copied, never produced again."""
     node = _dispatched_node(stack)
     _claim(stack)
@@ -496,9 +510,13 @@ async def test_settle_from_handle_copies_a_completed_receipt(stack: WorkflowStac
         call_id=_CALL,
         state=ScriptCallState.COMPLETED,
         result="appended",
+        metadata={"sandbox": sandbox, "worker_wait_ms": wait},
     )
 
     assert _settled(stack, node) == (WorkflowNodeState.COMPLETED, "appended", None)
+    saved = stack.store.get_node(stack.run_id, node.key)
+    assert saved is not None
+    assert (saved.links, saved.digest) == (links, node.digest)
     assert stack.counting_tool.calls == 0
 
 

@@ -166,10 +166,11 @@ def _store_with_node(
     open_store: OpenStore,
     tmp_path: Path,
     generation: int = 1,
+    **changes: object,
 ) -> tuple[WorkflowRunStore, WorkflowNode]:
     store = open_store(tmp_path / "w.sqlite3")
     store.reserve_run(_run())
-    return store, store.put_node(_node(generation=generation, state=WorkflowNodeState.RUNNING), 0)
+    return store, store.put_node(_node(generation=generation, state=WorkflowNodeState.RUNNING, **changes), 0)
 
 
 def _saved(store: WorkflowRunStore, key: str = "@0", run_id: str = _RUN_A) -> WorkflowNode:
@@ -481,25 +482,54 @@ def test_list_runs_filters_by_owner_place_and_state(open_store: OpenStore, tmp_p
 
 def test_settle_refuses_an_old_generation(open_store: OpenStore, tmp_path: Path) -> None:
     """A late result of a replaced generation changes nothing."""
-    store, node = _store_with_node(open_store, tmp_path, generation=2)
-    assert not store.settle_node(node.run_id, node.key, 1, 0, state=WorkflowNodeState.COMPLETED, result="late")
+    store, node = _store_with_node(open_store, tmp_path, generation=2, links={"job_id": "new-job"})
+    assert not store.settle_node(
+        node.run_id,
+        node.key,
+        1,
+        0,
+        state=WorkflowNodeState.COMPLETED,
+        result="late",
+        links={"job_id": "old-job"},
+    )
     assert _saved(store).state is WorkflowNodeState.RUNNING
     assert _saved(store) == node
 
 
 def test_settle_records_the_end_of_the_current_generation(open_store: OpenStore, tmp_path: Path) -> None:
     """The current generation's result or error is stored with its end time."""
-    store, node = _store_with_node(open_store, tmp_path)
-    assert store.settle_node(node.run_id, node.key, 1, 0, state=WorkflowNodeState.COMPLETED, result={"lines": 1})
+    store, node = _store_with_node(open_store, tmp_path, links={"job_id": "job-1", "worker_wait_ms": "0"})
+    assert store.settle_node(
+        node.run_id,
+        node.key,
+        1,
+        0,
+        state=WorkflowNodeState.COMPLETED,
+        result={"lines": 1},
+        links={"worker_wait_ms": "1500", "sandbox": "true"},
+    )
     settled = _saved(store)
+    assert settled.links == {"job_id": "job-1", "worker_wait_ms": "1500", "sandbox": "true"}
     assert (settled.state, settled.result, settled.error) == (WorkflowNodeState.COMPLETED, {"lines": 1}, None)
     assert settled.ended_at is not None
-    assert replace(settled, state=node.state, result=None, ended_at=None) == node
+    assert replace(settled, state=node.state, result=None, ended_at=None, links=node.links) == node
 
-    failed = store.put_node(_node(key="@1", state=WorkflowNodeState.WAITING, waiting_on="user"), 0)
+    failed = store.put_node(
+        _node(key="@1", state=WorkflowNodeState.WAITING, waiting_on="user", links={"event_id": "$question"}),
+        0,
+    )
     error = {"kind": "indeterminate", "message": "placeholder"}
-    assert store.settle_node(failed.run_id, failed.key, 1, 0, state=WorkflowNodeState.INDETERMINATE, error=error)
+    assert store.settle_node(
+        failed.run_id,
+        failed.key,
+        1,
+        0,
+        state=WorkflowNodeState.INDETERMINATE,
+        error=error,
+        links={},
+    )
     assert (_saved(store, "@1").error, _saved(store, "@1").waiting_on) == (error, None)
+    assert _saved(store, "@1").links == failed.links
     assert not store.settle_node(node.run_id, "@9", 1, 0, state=WorkflowNodeState.COMPLETED)
 
 
@@ -1068,19 +1098,45 @@ def test_nodes_for_a_view_come_without_their_requests_and_results(open_store: Op
     store = open_store(tmp_path / "w.sqlite3")
     store.reserve_run(_run())
     store.put_node(_node("@0", kind="group", request={"op": "foreach"}, members=("/0:a",), label="foreach"), 0)
-    call = _node("/0:a@0", request={"prompt": "p" * 10_000}, result="r" * 10_000, links={"job_id": "job"})
+    call = _node(
+        "/0:a@0",
+        request={"prompt": "p" * 10_000},
+        result="r" * 10_000,
+        links={"job_id": "job"},
+        members=("private",),
+    )
     store.put_node(replace(call, state=WorkflowNodeState.FAILED, error={"kind": "failed", "message": "boom"}), 0)
 
     group, light = store.nodes(_RUN_A, light=True)
 
-    assert (group.request, group.members, group.label) == ({"op": "foreach"}, None, "foreach")
-    assert (light.request, light.result) == ({"op": None}, None)
+    assert (group.request, group.members, group.label) == ({"op": "foreach"}, ("/0:a",), "foreach")
+    assert (light.request, light.result, light.members) == ({"op": None}, None, None)
     assert (light.state, light.error, light.links) == (
         call.state.FAILED,
         {"kind": "failed", "message": "boom"},
         call.links,
     )
     assert store.nodes(_RUN_A)[1].request == call.request
+
+
+def test_light_group_members_are_bounded_by_bytes(open_store: OpenStore, tmp_path: Path) -> None:
+    """Preserve a group at the exact byte limit but not above it, even when the text length is smaller."""
+    store = open_store(tmp_path / "w.sqlite3")
+    store.reserve_run(_run())
+    for i in range(2):
+        store.put_node(_node(f"@{i}", kind="group", request={"op": "foreach"}), 0)
+    # Insert literal UTF-8 to distinguish octet length from character count (the writer normally escapes it).
+    member = "界" * ((524288 - 5) // 3)  # JSON quotes/brackets and an optional ASCII byte to land on the limit.
+    payload = json.dumps([member + "x"], ensure_ascii=False, separators=(",", ":"))
+    assert len(payload.encode()) == 524288
+    with store.write_transaction(_RUN_A) as connection:
+        connection.execute("UPDATE workflow_nodes SET members_json = ? WHERE key = '@0'", (payload,))
+        connection.execute("UPDATE workflow_nodes SET members_json = ? WHERE key = '@1'", (payload + " ",))
+
+    at_limit, oversized = store.nodes(_RUN_A, light=True)
+    assert at_limit.members is not None
+    assert at_limit.members[0] == member + "x"
+    assert oversized.members is None
 
 
 def test_every_write_of_a_run_tells_who_listens_which_run_changed(open_store: OpenStore, tmp_path: Path) -> None:

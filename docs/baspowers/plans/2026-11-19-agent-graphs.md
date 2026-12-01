@@ -282,7 +282,7 @@ def test_shell_reads_the_exit_status_from_the_receipt_and_sends_the_command_unch
     gateway.respond = lambda request: completed({"output": "2 failed\n", "exit_code": 1})
     result = sdk.shell("pytest -x  # a trailing comment")
     assert (result.ok, result.exit_code, result.output) == (False, 1, "2 failed\n")
-    assert gateway.nodes[0]["args"]["arguments"] == {"args": "pytest -x  # a trailing comment", "timeout": 3600, "tail": 2000}
+    assert gateway.nodes[0]["args"]["arguments"] == {"args": "pytest -x  # a trailing comment", "kill_after": 3600, "tail": 2000}
 
 def test_failed_tool_raises_tool_error_with_kind(gateway, sdk, in_main): ...   # kind "indeterminate"
 
