@@ -29,8 +29,8 @@ __all__ = [
     "gemini_uses_vertexai",
     "missing_model_api_key_provider",
     "model_api_key",
-    "model_has_auth_header_override",
     "model_uses_own_credential",
+    "model_uses_shared_provider_key",
     "model_with_dashboard_key",
     "own_api_key",
     "resolve_api_key_reference",
@@ -169,10 +169,13 @@ def anthropic_auth_header_overrides_key(runtime_paths: RuntimePaths) -> bool:
     return any(line.split(":", 1)[0].strip().casefold() == "x-api-key" for line in headers.splitlines() if ":" in line)
 
 
-def model_has_auth_header_override(model: ModelConfig) -> bool:
+def _model_has_auth_header_override(model: ModelConfig) -> bool:
     """Return whether configured headers can replace the model's provider key."""
     settings = model.extra_kwargs or {}
-    client = settings.get("client_params") or {}
+    raw_client = settings.get("client_params")
+    if raw_client is not None and not isinstance(raw_client, Mapping):
+        return True
+    client = raw_client if raw_client is not None else {}
     request = settings.get("request_params") or {}
     layers = (
         settings.get("default_headers"),
@@ -193,10 +196,10 @@ def model_has_auth_header_override(model: ModelConfig) -> bool:
 def model_uses_own_credential(model_name: str, model_config: ModelConfig, runtime_paths: RuntimePaths) -> bool:
     """Return whether a model authenticates without the provider's shared key.
 
-    Its own credential is a key in config (``own_api_key``), an auth header override, a provider's alternative credential
-    such as Anthropic's ``auth_token``, or the key saved for the model in the dashboard
-    (``model:<name>``). Reading the dashboard key raises ``OSError`` or ``ValueError`` when the
-    credential store cannot be opened.
+    This includes a key in config (``own_api_key``), a provider's alternative credential such as Anthropic's
+    ``auth_token``, the process-level ``ANTHROPIC_CUSTOM_HEADERS`` key override, or a dashboard key for the model
+    (``model:<name>``). Reading the dashboard key raises ``OSError`` or ``ValueError`` if the store cannot be opened.
+    For probe binding, ``model_uses_shared_provider_key`` also excludes per-model auth header overrides.
     """
     if provider_route(model_config.provider) == "anthropic" and anthropic_auth_header_overrides_key(runtime_paths):
         return True
@@ -204,6 +207,14 @@ def model_uses_own_credential(model_name: str, model_config: ModelConfig, runtim
         own_api_key(model_config)
         or uses_alternative_auth(model_config, runtime_paths)
         or dashboard_api_key(model_name, runtime_paths),
+    )
+
+
+def model_uses_shared_provider_key(model_name: str, model_config: ModelConfig, runtime_paths: RuntimePaths) -> bool:
+    """Return whether the model reads the shared provider key without overriding it."""
+    return not (
+        _model_has_auth_header_override(model_config)
+        or model_uses_own_credential(model_name, model_config, runtime_paths)
     )
 
 

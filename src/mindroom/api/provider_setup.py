@@ -16,12 +16,7 @@ from mindroom.ai_policy import is_model_allowed
 from mindroom.api import config_lifecycle
 from mindroom.api.credentials import save_dashboard_api_key
 from mindroom.logging_config import get_logger
-from mindroom.model_defaults import ANTHROPIC_BASE_URL_DEFAULT, OPENAI_BASE_URL_DEFAULT, OPENROUTER_BASE_URL_DEFAULT
-from mindroom.providers.credentials import (
-    missing_model_api_key_provider,
-    model_has_auth_header_override,
-    model_uses_own_credential,
-)
+from mindroom.providers.credentials import missing_model_api_key_provider, model_uses_shared_provider_key
 from mindroom.providers.key_checks import PROVIDER_KEY_CHECKS, model_uses_probe_endpoint
 from mindroom.providers.names import provider_route
 
@@ -37,13 +32,6 @@ router = APIRouter(prefix="/api/provider-setup", tags=["provider-setup"])
 _ConnectableProvider = Literal["openrouter", "anthropic", "openai"]
 
 _LABELS: dict[_ConnectableProvider, str] = {"openrouter": "OpenRouter", "anthropic": "Anthropic", "openai": "OpenAI"}
-_ENDPOINT_VARIABLES = {"anthropic": "ANTHROPIC_BASE_URL", "openai": "OPENAI_BASE_URL"}
-_DEFAULT_ENDPOINTS = {
-    "anthropic": ANTHROPIC_BASE_URL_DEFAULT,
-    "openai": OPENAI_BASE_URL_DEFAULT,
-    "openrouter": OPENROUTER_BASE_URL_DEFAULT,
-}
-
 _KEY_CHECK_TIMEOUT_SECONDS = 10.0
 
 
@@ -98,22 +86,15 @@ def _missing_provider_keys(config: Config, runtime_paths: RuntimePaths) -> list[
 def _can_verify_provider_key(config: Config, runtime_paths: RuntimePaths, provider: _ConnectableProvider) -> bool:
     if config.ai_policy is None:
         return True
-    variable = _ENDPOINT_VARIABLES.get(provider)
-    runtime_endpoint = runtime_paths.first_env_value((variable,)) if variable else None
     try:
         return any(
             provider_route(model.provider) == provider
-            and model_uses_probe_endpoint(
-                model,
-                _DEFAULT_ENDPOINTS[provider],
-                runtime_base_url=runtime_endpoint[0] if runtime_endpoint else None,
-            )
+            and model_uses_probe_endpoint(model, runtime_paths=runtime_paths)
             and (
                 is_model_allowed(config.ai_policy, config.models, name, purpose="chat")
                 or is_model_allowed(config.ai_policy, config.models, name, purpose="routing")
             )
-            and not model_has_auth_header_override(model)
-            and not model_uses_own_credential(name, model, runtime_paths)
+            and model_uses_shared_provider_key(name, model, runtime_paths)
             for name, model in config.models.items()
         )
     except (OSError, ValueError):

@@ -42,7 +42,6 @@ from mindroom.matrix.provisioning_env import (
     provisioning_url_from_env,
     registration_token_from_env,
 )
-from mindroom.model_defaults import ANTHROPIC_BASE_URL_DEFAULT
 from mindroom.providers.credentials import (
     anthropic_auth_header_overrides_key,
     model_uses_own_credential,
@@ -737,17 +736,18 @@ def _check_shared_key(
     variables = _endpoint_variables(env_key, runtime_paths)
     if provider == "anthropic" and anthropic_auth_header_overrides_key(runtime_paths):
         variables.append("ANTHROPIC_CUSTOM_HEADERS")
+    consumers = _models_reading_shared_key(models, runtime_paths, policy_enabled=policy_enabled)
     consumer_settings = [
         _endpoint_settings({"host": model.host, "extra_kwargs": model.extra_kwargs}, f"models.{name}")
-        for name, model in _models_reading_shared_key(models, runtime_paths, policy_enabled=policy_enabled).items()
-        if not (
-            require_binding
-            and provider == "anthropic"
-            and not model_uses_probe_endpoint(model, ANTHROPIC_BASE_URL_DEFAULT)
-        )
+        for name, model in consumers.items()
     ]
-    # A missing consumer (empty list) is not evidence of a default endpoint.
-    if require_binding and (variables or all(consumer_settings)):
+    if require_binding and (
+        variables
+        or not any(
+            not reasons and model_uses_probe_endpoint(model, runtime_paths=runtime_paths)
+            for model, reasons in zip(consumers.values(), consumer_settings, strict=True)
+        )
+    ):
         return _skip_unbound_shared_key(provider)
     if _report_key_not_checked(provider, provider, key_name, variables):
         return 0, 0, 1

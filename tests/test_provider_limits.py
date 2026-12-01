@@ -40,6 +40,7 @@ from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.usage import limit_store, provider_limits, provider_probes
 from mindroom.usage.limit_store import PassiveWindow, build_window, normalize_codex_scope_key
+from mindroom.usage.provider_accounts import discover_accounts
 from mindroom.usage.provider_limits import (
     AgentUsage7d,
     DailyAccountUsage,
@@ -599,6 +600,19 @@ async def test_openrouter_limits_only_probe_the_default_authority(
     )
 
     assert requests == ([provider_probes.OPENROUTER_KEY_URL] if should_probe else [])
+
+
+@pytest.mark.parametrize("client_params", [{"profile": "company"}, {"base_url": None}])
+def test_anthropic_client_params_can_disqualify_an_openrouter_probe(
+    tmp_path: Path,
+    client_params: dict[str, object],
+) -> None:
+    """An opaque profile or explicit null base URL cannot bind a token to the top-level OpenRouter URL."""
+    settings = {"base_url": "https://openrouter.ai/api", "auth_token": "test-token", "client_params": client_params}
+    # YAML validation normalizes null URLs; a runtime overlay can still supply an explicit SDK override.
+    model = ModelConfig(provider="anthropic", id="test").model_copy(update={"extra_kwargs": settings})
+    [account] = discover_accounts(Config(models={"default": model}), test_runtime_paths(tmp_path))
+    assert (account.provider, account.probe_kind, account.target) == ("anthropic", "payg", None)
 
 
 @pytest.mark.asyncio

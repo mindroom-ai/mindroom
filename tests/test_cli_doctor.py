@@ -38,6 +38,7 @@ from mindroom.credentials.sync import get_api_key_for_provider, get_embedder_api
 from mindroom.llm.errors import ProviderError, ProviderUnavailable
 from mindroom.providers import credentials as provider_credentials
 from mindroom.providers.anthropic import messages as claude_messages
+from mindroom.providers.key_checks import PROVIDER_KEY_CHECKS, model_uses_probe_endpoint
 from tests.providers.anthropic_family_support import ROUTE_CONFIGS, provider_for
 from tests.providers.golden_support import Wire
 
@@ -1084,27 +1085,55 @@ def test_doctor_skips_an_endpoint_model_when_the_credential_store_is_unreadable(
     assert sent == []
 
 
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+@pytest.mark.parametrize("policy_enabled", [False, True])
 def test_doctor_checks_a_shared_key_at_the_provider_s_own_api_beside_a_custom_endpoint(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    provider: str,
+    policy_enabled: bool,
 ) -> None:
     """A model on the provider's own API still gets the shared key checked there; the gateway model is not checked."""
-    runtime_paths = _runtime_with_env(tmp_path, {"OPENAI_API_KEY": "shared"})
+    env_key = f"{provider.upper()}_API_KEY"
+    runtime_paths = _runtime_with_env(tmp_path, {env_key: "shared"})
     sent = _record_key_checks(monkeypatch)
     gateway = {"client_params": {"base_url": _GATEWAY}}
     config = Config(
+        ai_policy=AIPolicyConfig(default=["trusted"]) if policy_enabled else None,
         models={
-            "hosted": ModelConfig(provider="openai", id="gpt-6-astra"),
-            "gateway": ModelConfig(provider="openai", id="m", extra_kwargs=gateway),
+            "hosted": ModelConfig(provider=provider, id="hosted", tags=["trusted"]),
+            "gateway": ModelConfig(provider=provider, id="m", tags=["trusted"], extra_kwargs=gateway),
         },
         router=RouterConfig(model="hosted"),
     )
 
     assert _check_providers(config, runtime_paths) == (1, 0, 1)
-    assert sent == [("https://api.openai.com/v1/models", {"Authorization": "Bearer shared"})]
+    assert sent == [PROVIDER_KEY_CHECKS[provider].request("shared")]
     output = " ".join(capsys.readouterr().out.split())
-    assert "OPENAI_API_KEY not checked: models.gateway.extra_kwargs.client_params.base_url may send" in output
+    assert f"{env_key} not checked: models.gateway.extra_kwargs.client_params.base_url may send" in output
+
+
+@pytest.mark.parametrize(
+    ("http_options", "runtime_url", "matches"),
+    [
+        (None, None, True),
+        (None, _GATEWAY, False),
+        ({"baseUrl": _GATEWAY}, None, False),
+        ({"base_url": "https://generativelanguage.googleapis.com/"}, _GATEWAY, True),
+        ([], None, False),
+    ],
+)
+def test_google_probe_endpoint_reads_sdk_options_and_runtime_url(
+    tmp_path: Path,
+    http_options: object,
+    runtime_url: str | None,
+    matches: bool,
+) -> None:
+    """Gemini's authored http_options come first, and unreadable options cannot bind a probe."""
+    paths = _runtime_with_env(tmp_path, {}, {"GOOGLE_GEMINI_BASE_URL": runtime_url} if runtime_url else {})
+    model = ModelConfig(provider="google", id="test", extra_kwargs={"client_params": {"http_options": http_options}})
+    assert model_uses_probe_endpoint(model, runtime_paths=paths) is matches
 
 
 def test_doctor_warns_once_per_model_when_no_model_reading_the_shared_key_is_checked(
