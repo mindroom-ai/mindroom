@@ -1115,28 +1115,6 @@ def test_doctor_checks_a_shared_key_at_the_provider_s_own_api_beside_a_custom_en
     assert f"{env_key} not checked: models.gateway.extra_kwargs.client_params.base_url may send" in output
 
 
-@pytest.mark.parametrize(
-    ("http_options", "runtime_url", "matches"),
-    [
-        (None, None, True),
-        (None, _GATEWAY, False),
-        ({"baseUrl": _GATEWAY}, None, False),
-        ({"base_url": "https://generativelanguage.googleapis.com/"}, _GATEWAY, True),
-        ([], None, False),
-    ],
-)
-def test_google_probe_endpoint_reads_sdk_options_and_runtime_url(
-    tmp_path: Path,
-    http_options: object,
-    runtime_url: str | None,
-    matches: bool,
-) -> None:
-    """Gemini's authored http_options come first, and unreadable options cannot bind a probe."""
-    paths = _runtime_with_env(tmp_path, {}, {"GOOGLE_GEMINI_BASE_URL": runtime_url} if runtime_url else {})
-    model = ModelConfig(provider="google", id="test", extra_kwargs={"client_params": {"http_options": http_options}})
-    assert model_uses_probe_endpoint(model, runtime_paths=paths) is matches
-
-
 def test_probe_endpoint_variables_match_provider_builders() -> None:
     """The probe's runtime endpoint inputs track the builders that use those variables."""
     assert _RUNTIME_ENDPOINT_VARIABLES == ENDPOINT_VARIABLES | {
@@ -1145,44 +1123,40 @@ def test_probe_endpoint_variables_match_provider_builders() -> None:
     }
 
 
+_GEMINI_BASE = "https://generativelanguage.googleapis.com"
+_GEMINI_GATEWAY_REQUEST = {"generation_config": {"httpOptions": {"baseUrl": _GATEWAY}}}
+_GEMINI_DEFAULT_REQUEST = {"generation_config": {"http_options": {"base_url": _GEMINI_BASE}}}
+
+
 @pytest.mark.parametrize(
-    ("settings", "matches"),
+    ("settings", "runtime_url", "matches"),
     [
-        ({"generation_config": {"httpOptions": {"baseUrl": _GATEWAY}}}, False),
-        (
-            {
-                "generation_config": {"httpOptions": {"baseUrl": _GATEWAY}},
-                "generative_model_kwargs": {"http_options": {}},
-            },
-            True,
-        ),
-        (
-            {
-                "generation_config": {"httpOptions": {"baseUrl": _GATEWAY}},
-                "generative_model_kwargs": {"http_options": None},
-            },
-            True,
-        ),
-        (
-            {
-                "generation_config": {"http_options": {"base_url": "https://generativelanguage.googleapis.com"}},
-                "client_params": {"http_options": {"base_url": _GATEWAY}},
-            },
-            False,
-        ),
-        ({"generation_config": []}, False),
-        ({"generative_model_kwargs": "invalid"}, False),
-        ({"generation_config": {"httpOptions": []}}, False),
-        ({"generative_model_kwargs": {"http_options": "invalid"}}, False),
+        ({"client_params": {"http_options": None}}, None, True),
+        ({"client_params": {"http_options": None}}, _GATEWAY, False),
+        ({"client_params": {"http_options": {"baseUrl": _GATEWAY}}}, None, False),
+        ({"client_params": {"http_options": {"base_url": f"{_GEMINI_BASE}/"}}}, _GATEWAY, True),
+        ({"client_params": {"http_options": []}}, None, False),
+        (_GEMINI_GATEWAY_REQUEST, None, False),
+        (_GEMINI_GATEWAY_REQUEST | {"generative_model_kwargs": {"http_options": {}}}, None, True),
+        (_GEMINI_GATEWAY_REQUEST | {"generative_model_kwargs": {"http_options": None}}, None, True),
+        (_GEMINI_DEFAULT_REQUEST | {"client_params": {"http_options": {"base_url": _GATEWAY}}}, None, False),
+        (_GEMINI_DEFAULT_REQUEST, _GATEWAY, False),
+        ({"generation_config": []}, None, False),
+        ({"generative_model_kwargs": "invalid"}, None, False),
+        ({"generation_config": {"httpOptions": []}}, None, False),
+        ({"generative_model_kwargs": {"http_options": "invalid"}}, None, False),
     ],
 )
 def test_google_probe_checks_request_endpoint_and_fails_closed_on_opaque_options(
+    tmp_path: Path,
     settings: dict[str, object],
+    runtime_url: str | None,
     matches: bool,
 ) -> None:
     """Any used URL must match the probe, and opaque settings cannot establish a binding."""
     model = ModelConfig(provider="google", id="test", extra_kwargs=settings)
-    assert model_uses_probe_endpoint(model) is matches
+    paths = _runtime_with_env(tmp_path, {}, {"GOOGLE_GEMINI_BASE_URL": runtime_url} if runtime_url else {})
+    assert model_uses_probe_endpoint(model, runtime_paths=paths) is matches
 
 
 @pytest.mark.parametrize("policy_enabled", [False, True])
@@ -1209,25 +1183,34 @@ def test_doctor_skips_openai_key_with_process_authorization_override(
     assert ("no permitted destination" if policy_enabled else "OPENAI_CUSTOM_HEADERS") in output
 
 
-@pytest.mark.parametrize(("provider", "probe"), [("groq", True), ("openai", False)])
+@pytest.mark.parametrize(
+    ("provider", "api_key", "probe", "diagnostic"),
+    [
+        ("groq", "shared", True, "GROQ_API_KEY valid"),
+        ("openai", "shared", False, "OPENAI_CUSTOM_HEADERS"),
+        ("openai", None, False, "OPENAI_API_KEY not set"),
+    ],
+)
 def test_doctor_respects_which_mem0_clients_read_openai_custom_headers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     provider: str,
+    api_key: str | None,
     probe: bool,
+    diagnostic: str,
 ) -> None:
     """Mem0's native Groq client does not read OpenAI's process-level authorization override."""
     paths = _runtime_with_env(
         tmp_path,
-        {f"{provider.upper()}_API_KEY": "shared"},
+        {f"{provider.upper()}_API_KEY": api_key} if api_key else {},
         {"OPENAI_CUSTOM_HEADERS": "Authorization: Bearer gw"},
     )
     sent = _record_key_checks(monkeypatch)
     config = Config(memory={"backend": "mem0", "llm": {"provider": provider, "config": {"model": "test"}}})
     assert _check_memory_llm(config, paths) == (int(probe), 0, int(not probe))
     assert sent == ([PROVIDER_KEY_CHECKS[provider].request("shared")] if probe else [])
-    assert ("OPENAI_CUSTOM_HEADERS" in capsys.readouterr().out) is not probe
+    assert diagnostic in " ".join(capsys.readouterr().out.split())
 
 
 def test_doctor_warns_once_per_model_when_no_model_reading_the_shared_key_is_checked(

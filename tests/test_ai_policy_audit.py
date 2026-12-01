@@ -38,7 +38,7 @@ from mindroom.origins import normalized_origin
 from mindroom.providers import registry
 from mindroom.providers.anthropic.messages import build_provider as build_claude
 from mindroom.providers.gemini.adapter import build_provider as build_gemini
-from mindroom.providers.openai import build as openai_build
+from mindroom.providers.openai.build import build_provider as build_openai
 from mindroom.reactive_triggers.models import (
     ReactiveTriggerRecord,
     RoomMessageSourceSpec,
@@ -63,6 +63,7 @@ from mindroom.turn_model import (
 from mindroom.voice.handler import require_voice_message_stt_allowed, resolve_stt_connection
 from tests.conftest import test_runtime_paths
 from tests.fakes.knowledge import published_index_lookup
+from tests.providers.openai_family_support import provider_runtime
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -1315,16 +1316,14 @@ def test_parity_builtin_ai_service_tools(gemini_allowed: bool) -> None:
 @pytest.mark.parametrize(
     ("provider", "settings", "audited"),
     [
-        (
-            "openai",
-            {"base_url": "https://outer.example", "client_params": {"base_url": "https://client.example/v1"}},
-            "https://client.example",
-        ),
-        (
-            "anthropic",
-            {"base_url": "https://outer.example", "client_params": {"base_url": "https://client.example/v1"}},
-            "https://client.example",
-        ),
+        *[
+            (
+                provider,
+                {"base_url": "https://outer.example", "client_params": {"base_url": "https://client.example/v1"}},
+                "https://client.example",
+            )
+            for provider in ("openai", "anthropic")
+        ],
         ("anthropic", {"base_url": "https://outer.example", "client_params": {"base_url": None}}, "<provider default>"),
         (
             "google",
@@ -1366,52 +1365,58 @@ def test_audit_model_host_matches_builder(
             gemini.resolved_generation_config()["http_options"].get("base_url") or gemini.effective_client_base_url
         )
     else:
-        runtime = openai_build.ProviderRuntime(
-            runtime_paths=paths,
-            execution_identity=None,
-            codex_default_instructions="",
-        )
-        endpoint = openai_build.build_provider(model, runtime).identity.endpoint
+        endpoint = build_openai(model, provider_runtime(paths)).identity.endpoint
     host = _primary_by_site(audit_ai_policy(config))["agents.mind"]["host"]
     assert host == audited
     assert normalized_origin(endpoint) == ("https://api.anthropic.com" if host == "<provider default>" else host)
 
 
+_GENERATION_URL = "https://gen-user:gen-secret@generation.example/gen-path?gen-query#gen-fragment"
+_FILES_URL = "https://files-user:files-secret@files.example/files-path?files-query#files-fragment"
+
+
 @pytest.mark.parametrize(
-    ("request_host", "client_host", "files_destination"),
+    ("request_url", "client_url", "vertex", "notice"),
     [
-        ("generation.example", None, "<provider default>"),
-        ("generation.example", "files.example", "https://files.example"),
-        ("generation.example", "generation.example", None),
-        (None, "files.example", None),
+        (_GENERATION_URL, None, {}, "when using the Gemini Developer API, file uploads use <provider default>."),
+        (
+            _GENERATION_URL,
+            _FILES_URL,
+            {"vertexai": False},
+            "Gemini Developer API file uploads use https://files.example.",
+        ),
+        (_GENERATION_URL, "https://generation.example", {}, None),
+        (None, _FILES_URL, {}, None),
+        ("https://example.org", "https://example.org:443", {"vertexai": False}, None),
+        (_GENERATION_URL, _FILES_URL, {"vertexai": True}, None),
+        (_GENERATION_URL, _FILES_URL, {"vertexai": False, "client_params": {"vertexai": True}}, None),
+        (_GENERATION_URL, _FILES_URL, {"client_params": {"enterprise": True, "vertexai": False}}, None),
     ],
 )
 def test_audit_warns_about_gemini_files_on_a_different_host(
-    request_host: str | None,
-    client_host: str | None,
-    files_destination: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    request_url: str | None,
+    client_url: str | None,
+    vertex: dict[str, Any],
+    notice: str | None,
 ) -> None:
-    """Report split egress, stripping credentials, paths, queries, and fragments from both endpoints."""
-    opts = {}
-    if request_host:
-        request_url = f"https://gen-user:gen-secret@{request_host}/gen-path?gen-query#gen-fragment"
+    """Report split Developer API egress using only authored mode and sanitized hosts."""
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")  # Offline audit must not resolve an unset mode from env.
+    opts = dict(vertex)
+    if request_url:
         opts["generation_config"] = {"httpOptions": {"baseUrl": request_url}}
-    if client_host:
-        client_url = f"https://files-user:files-secret@{client_host}/files-path?files-query#files-fragment"
-        opts["client_params"] = {"http_options": {"base_url": client_url}}
+    if client_url:
+        opts["client_params"] = vertex.get("client_params", {}) | {"http_options": {"base_url": client_url}}
     model = ModelConfig(provider="gemini", id="test", extra_kwargs=opts)
     config = Config(models={"default": model}, agents={"mind": AgentConfig(display_name="Mind")}, memory="none")
     report = audit_ai_policy(config)
-    findings = [
-        message for level, message in report["findings"] if level == "warning" and "Gemini file uploads" in message
-    ]
-    if files_destination is None:
+    findings = [message for level, message in report["findings"] if level == "warning" and "file uploads" in message]
+    if notice is None:
         assert not findings
     else:
         assert (
-            "agents.mind: models.default sends generation requests to https://generation.example; "
-            f"Gemini file uploads use {files_destination}."
-        ) in findings
+            f"agents.mind: models.default sends generation requests to https://generation.example; {notice}" in findings
+        )
     output = json.dumps(report)
     assert not any(
         f"{prefix}-{part}" in output

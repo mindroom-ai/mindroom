@@ -28,7 +28,8 @@ if TYPE_CHECKING:
 __all__ = [
     "PROVIDER_KEY_CHECKS",
     "ProviderKeyCheck",
-    "authored_gemini_client_endpoint",
+    "authored_gemini_upload_endpoint",
+    "authored_gemini_vertexai",
     "authored_model_endpoint",
     "model_uses_probe_endpoint",
     "model_uses_probe_origin",
@@ -55,14 +56,10 @@ class ProviderKeyCheck:
     header_prefix: str = ""
     extra_headers: tuple[tuple[str, str], ...] = ()
 
-    @property
-    def url(self) -> str:
-        """Return the full URL of the probe."""
-        return f"{self.base_url}{self.path}"
-
     def request(self, api_key: str) -> tuple[str, dict[str, str]]:
         """Return the URL and headers that send ``api_key`` to the check's URL."""
-        return self.url, {self.header_name: f"{self.header_prefix}{api_key}", **dict(self.extra_headers)}
+        headers = {self.header_name: f"{self.header_prefix}{api_key}", **dict(self.extra_headers)}
+        return f"{self.base_url}{self.path}", headers
 
 
 def _bearer(base_url: str, path: str) -> ProviderKeyCheck:
@@ -99,23 +96,37 @@ def _http_base_url(options: object) -> object:
     return None
 
 
-def _gemini_request_options(settings: Mapping[str, object]) -> object:
+def _gemini_client_url(client: object) -> object:
+    return _http_base_url(client.get("http_options")) if isinstance(client, Mapping) else None
+
+
+def _gemini_request_url(settings: Mapping[str, object]) -> object:
     # The first HTTP options object replaces the lower-precedence one, even when empty or null.
     for name in _GEMINI_REQUEST_LAYERS:
         if isinstance(layer := settings.get(name), Mapping) and ("http_options" in layer or "httpOptions" in layer):
-            return layer.get("http_options", layer.get("httpOptions"))
+            return _http_base_url(layer.get("http_options", layer.get("httpOptions")))
     return None
 
 
-def authored_gemini_client_endpoint(model: ModelConfig) -> tuple[bool, object]:
-    """If Gemini generation uses a different URL, return the client URL for file uploads (None for default)."""
-    if provider_route(model.provider) != "google":
-        return False, None
+def authored_gemini_vertexai(model_config: ModelConfig) -> bool | None:
+    """Resolve authored Gemini auth mode in SDK precedence order; unset leaves the environment in charge."""
+    settings = model_config.extra_kwargs or {}
+    raw_client = settings.get("client_params")
+    client = raw_client if isinstance(raw_client, Mapping) else {}
+    flags = (client.get("enterprise"), client.get("vertexai"), settings.get("vertexai"))
+    return next((bool(flag) for flag in flags if flag is not None), None)
+
+
+def authored_gemini_upload_endpoint(model: ModelConfig) -> tuple[bool | None, object] | None:
+    """Return (authored Vertex mode, client URL) for a separate Gemini Developer API upload destination."""
+    if provider_route(model.provider) != "google" or (vertex := authored_gemini_vertexai(model)) is True:
+        return None
     settings = model.extra_kwargs or {}
-    request = _http_base_url(_gemini_request_options(settings))
-    client = settings.get("client_params")
-    url = _http_base_url(client.get("http_options")) if isinstance(client, Mapping) else None
-    return (True, url) if request is not None and request != url else (False, None)
+    request, client = _gemini_request_url(settings), _gemini_client_url(settings.get("client_params"))
+    origin = _normalized_probe_origin(request)
+    if request is None or request == client or (origin is not None and origin == _normalized_probe_origin(client)):
+        return None
+    return vertex, client
 
 
 def authored_model_endpoint(model: ModelConfig) -> object:
@@ -125,29 +136,29 @@ def authored_model_endpoint(model: ModelConfig) -> object:
     client = raw_client if isinstance(raw_client, Mapping) else {}
     route = provider_route(model.provider)
     if route == "google":
-        url = _http_base_url(_gemini_request_options(settings))
-        return url if url is not None else _http_base_url(client.get("http_options"))
+        return url if (url := _gemini_request_url(settings)) is not None else _gemini_client_url(client)
     if route == "ollama":
         return client.get("host") or model.host
     if route in {"claude_code", "github_copilot", "synthetic"}:
         return None
     if route == "anthropic":
         # The Anthropic SDK receives even a null or empty client base_url instead of the top-level value.
-        return client["base_url"] if "base_url" in client else settings.get("base_url")
-    if route == "azure":
-        endpoint = client.get("azure_endpoint") or settings.get("azure_endpoint")
-        return endpoint or client.get("base_url") or settings.get("base_url")
+        return client.get("base_url", settings.get("base_url"))
+    if route == "azure" and (endpoint := client.get("azure_endpoint") or settings.get("azure_endpoint")):
+        return endpoint
     return client.get("base_url") or settings.get("base_url")
 
 
+def _runtime_endpoint(route: str, paths: RuntimePaths | None) -> str | None:
+    var = _RUNTIME_ENDPOINT_VARIABLES.get(route)
+    value = paths.first_env_value((var,)) if paths is not None and var else None
+    return value[0] if value else None
+
+
 def _effective_model_endpoint(model: ModelConfig, runtime_paths: RuntimePaths | None, default: str | None) -> object:
-    """Resolve the authored endpoint, then its runtime variable, then the probe default."""
     if (authored := authored_model_endpoint(model)) is not None:
         return authored
-    var = _RUNTIME_ENDPOINT_VARIABLES.get(provider_route(model.provider))
-    if runtime_paths is not None and var and (env_val := runtime_paths.first_env_value((var,))):
-        return env_val[0]
-    return default
+    return _runtime_endpoint(provider_route(model.provider), runtime_paths) or default
 
 
 def _probe_client_params(model: ModelConfig) -> Mapping[str, object] | None:
@@ -197,12 +208,14 @@ def model_uses_probe_endpoint(
         default_base_url = probe.base_url
     if (expected := _normalized_probe_endpoint(default_base_url)) is None:
         return False
-    client_url = _http_base_url(client.get("http_options")) if route == "google" else None
+    client_url = _gemini_client_url(client) if route == "google" else default_base_url
+    if route == "google" and client_url is None:
+        client_url = _runtime_endpoint(route, runtime_paths) or default_base_url
     return all(
         _normalized_probe_endpoint(url) == expected
         for url in (
             _effective_model_endpoint(model, runtime_paths, default_base_url),
-            client_url if client_url is not None else default_base_url,
+            client_url,
             model.host or default_base_url,
             (model.extra_kwargs or {}).get("host") or default_base_url,
             client.get("host") or default_base_url,
@@ -219,8 +232,8 @@ def model_uses_probe_origin(
     """Match a probe's origin even when a compatible model uses a different base path."""
     if (target := PROVIDER_KEY_CHECKS.get(target_route)) is None or _probe_client_params(model) is None:
         return False
-    source = PROVIDER_KEY_CHECKS.get(provider_route(model.provider))
-    endpoint = _effective_model_endpoint(model, runtime_paths, source.base_url if source else None)
+    default = target.base_url if provider_route(model.provider) == target_route else None
+    endpoint = _effective_model_endpoint(model, runtime_paths, default)
     target_origin = _normalized_probe_origin(target.base_url)
     return target_origin is not None and _normalized_probe_origin(endpoint) == target_origin
 

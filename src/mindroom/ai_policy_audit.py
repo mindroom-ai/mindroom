@@ -16,7 +16,7 @@ from mindroom.config.models import fallback_references
 from mindroom.config.resolution import memory_backend, memory_search, team_memory_backend
 from mindroom.embeddings.embedder_health import semantic_embedder_configured
 from mindroom.matrix_identifiers import authored_rooms_match
-from mindroom.providers.key_checks import authored_gemini_client_endpoint, authored_model_endpoint
+from mindroom.providers.key_checks import authored_gemini_upload_endpoint, authored_model_endpoint
 from mindroom.reactive_triggers.store import active_triage_judgments
 from mindroom.tool_system.declarations import SetupType, ToolCategory, ToolFileAccess, is_ai_service_tool
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from mindroom.config.ai_policy import AIPurpose
     from mindroom.config.judgment import JudgmentConfig
     from mindroom.config.main import Config
-    from mindroom.config.models import CompactionConfig, ModelConfig
+    from mindroom.config.models import CompactionConfig
     from mindroom.config.participation import ParticipationConfig
     from mindroom.config.voice import SpeechServiceConfig
     from mindroom.tool_system.declarations import ToolMetadata
@@ -71,19 +71,6 @@ def _host(value: object) -> str:
     return f"{endpoint.scheme}://{authority}" + (f":{port}" if port is not None else "")
 
 
-def _gemini_endpoint_warnings(
-    model: ModelConfig,
-    site: str,
-    destination: str,
-    generation_host: str,
-) -> Iterator[_Warning]:
-    has_split, client_url = authored_gemini_client_endpoint(model)
-    if has_split and (client_host := _host(client_url)) != generation_host:
-        yield _Warning(
-            f"{site}: {destination} sends generation requests to {generation_host}; Gemini file uploads use {client_host}.",
-        )
-
-
 def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any] | _Warning]:
     target = use.target
     if target is None or (isinstance(target, str) and target not in config.models):
@@ -103,7 +90,9 @@ def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any] | _Warning]:
             model = config.models[ref]
             dest, provider, tags = f"models.{ref}", model.provider, model.tags
             host = _host(authored_model_endpoint(model))
-            yield from _gemini_endpoint_warnings(model, site, dest, host)
+            if (upload := authored_gemini_upload_endpoint(model)) is not None and (client := _host(upload[1])) != host:
+                mode = "Gemini Developer API" if upload[0] is False else "when using the Gemini Developer API,"
+                yield _Warning(f"{site}: {dest} sends generation requests to {host}; {mode} file uploads use {client}.")
         else:
             dest, provider, tags, endpoint = ref
             host = _host(endpoint)
@@ -112,11 +101,9 @@ def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any] | _Warning]:
             verdict = "UNREACHED"
         elif error is None:
             verdict = "ALLOW"
-        elif i:
-            verdict = "EXCLUDED"
         else:
-            verdict = "EXCLUDED" if use.fallback_of else "BLOCK"
-            primary_blocked = True
+            verdict = "EXCLUDED" if i or use.fallback_of else "BLOCK"
+            primary_blocked = not i
         yield {
             "site": site,
             "purpose": use.purpose,

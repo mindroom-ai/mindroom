@@ -18,7 +18,7 @@ from mindroom.api.credentials import save_dashboard_api_key
 from mindroom.logging_config import get_logger
 from mindroom.providers.credentials import missing_model_api_key_provider, model_uses_shared_provider_key
 from mindroom.providers.key_checks import PROVIDER_KEY_CHECKS, model_uses_probe_endpoint
-from mindroom.providers.names import provider_route
+from mindroom.providers.names import ROUTE_PROVIDERS, provider_route
 
 if TYPE_CHECKING:
     from mindroom.config.ai_policy import AIPurpose
@@ -31,7 +31,6 @@ router = APIRouter(prefix="/api/provider-setup", tags=["provider-setup"])
 
 _ConnectableProvider = Literal["openrouter", "anthropic", "openai"]
 
-_LABELS: dict[_ConnectableProvider, str] = {"openrouter": "OpenRouter", "anthropic": "Anthropic", "openai": "OpenAI"}
 _KEY_CHECK_TIMEOUT_SECONDS = 10.0
 
 
@@ -103,7 +102,7 @@ def _can_verify_provider_key(config: Config, runtime_paths: RuntimePaths, provid
 
 async def _verify_provider_key(provider: _ConnectableProvider, api_key: str) -> None:
     """Raise an HTTP error unless the provider accepts the key. Never logs or echoes the key."""
-    label = _LABELS[provider]
+    label = ROUTE_PROVIDERS[provider]
     url, headers = PROVIDER_KEY_CHECKS[provider].request(api_key)
     try:
         async with httpx.AsyncClient(timeout=_KEY_CHECK_TIMEOUT_SECONDS) as client:

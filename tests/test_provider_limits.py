@@ -88,6 +88,18 @@ def _mock_httpx(monkeypatch: pytest.MonkeyPatch, handler: Any) -> None:  # noqa:
     monkeypatch.setattr(provider_probes.httpx, "AsyncClient", _patched)
 
 
+def _record_openrouter_requests(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:
+    sent: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json={"data": {"limit": None}})
+
+    _mock_httpx(monkeypatch, handle)
+    monkeypatch.setattr(provider_limits, "collect_admin_daily_usage_with_entities", lambda **_kw: _empty_daily_usage())
+    return sent
+
+
 def _make_fake_claude_cli(tmp_path: Path, body: str) -> Path:
     script = tmp_path / "fake-claude"
     script.write_text(f"#!{sys.executable}\n{body}\n", encoding="utf-8")
@@ -586,14 +598,7 @@ async def test_openrouter_limits_only_probe_the_default_authority(
     should_probe: bool,
 ) -> None:
     """A key configured for a different authority is never sent to OpenRouter's default key endpoint."""
-    requests: list[str] = []
-
-    def handle(request: httpx.Request) -> httpx.Response:
-        requests.append(str(request.url))
-        return httpx.Response(200, json={"data": {"limit": None}})
-
-    _mock_httpx(monkeypatch, handle)
-    monkeypatch.setattr(provider_limits, "collect_admin_daily_usage_with_entities", lambda **_kw: _empty_daily_usage())
+    requests = _record_openrouter_requests(monkeypatch)
     model = ModelConfig(provider="openrouter", id="test-model", api_key="test-key", extra_kwargs={"base_url": base_url})
     await get_provider_usage_snapshot(
         config=Config(models={"default": model}),
@@ -601,7 +606,7 @@ async def test_openrouter_limits_only_probe_the_default_authority(
         now=FIXED_NOW,
     )
 
-    assert requests == ([provider_probes.OPENROUTER_KEY_URL] if should_probe else [])
+    assert [str(request.url) for request in requests] == ([provider_probes.OPENROUTER_KEY_URL] if should_probe else [])
 
 
 @pytest.mark.parametrize(
@@ -619,6 +624,7 @@ async def test_openrouter_limits_only_probe_the_default_authority(
         ),
         ("Authorization: ${UNREADABLE}", {}, None),
         ("${UNREADABLE}", {}, None),
+        ("Authorization: Bearer one\nAuthorization: Bearer two", {}, None),
     ],
 )
 @pytest.mark.asyncio
@@ -630,15 +636,7 @@ async def test_openai_on_openrouter_probes_with_effective_header_auth(
     expected: str | None,
 ) -> None:
     """Use the key the model actually sends; unreadable headers must never fall through to the shared key."""
-    sent: list[str] = []
-
-    def handle(request: httpx.Request) -> httpx.Response:
-        assert str(request.url) == provider_probes.OPENROUTER_KEY_URL
-        sent.append(request.headers["Authorization"])
-        return httpx.Response(200, json={"data": {"limit": None}})
-
-    _mock_httpx(monkeypatch, handle)
-    monkeypatch.setattr(provider_limits, "collect_admin_daily_usage_with_entities", lambda **_kw: _empty_daily_usage())
+    sent = _record_openrouter_requests(monkeypatch)
     paths = resolve_primary_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path / "storage",
@@ -650,7 +648,29 @@ async def test_openai_on_openrouter_probes_with_effective_header_auth(
         extra_kwargs={"base_url": "https://openrouter.ai/api/v1", **authored},
     )
     await get_provider_usage_snapshot(config=Config(models={"default": model}), runtime_paths=paths, now=FIXED_NOW)
-    assert sent == ([expected] if expected else [])
+    assert [(str(request.url), request.headers["Authorization"]) for request in sent] == (
+        [(provider_probes.OPENROUTER_KEY_URL, expected)] if expected else []
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["openrouter", "openai"])
+async def test_openrouter_never_probes_header_auth_without_a_model_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    """The SDK cannot send an ambient bearer token on either route without a model or shared key."""
+    sent = _record_openrouter_requests(monkeypatch)
+    paths = resolve_primary_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "storage",
+        process_env={"OPENAI_CUSTOM_HEADERS": "Authorization: Bearer gw-secret"},
+    )
+    extra = {"base_url": "https://openrouter.ai/api/v1"} if provider == "openai" else None
+    model = ModelConfig(provider=provider, id="test", extra_kwargs=extra)
+    await get_provider_usage_snapshot(config=Config(models={"default": model}), runtime_paths=paths, now=FIXED_NOW)
+    assert not sent
 
 
 def test_openai_on_openrouter_does_not_probe_auxiliary_x_api_key(tmp_path: Path) -> None:

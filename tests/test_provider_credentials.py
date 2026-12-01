@@ -61,34 +61,31 @@ def test_missing_model_api_key_provider_honors_model_credentials(tmp_path: Path)
     assert [name for name in config.models if missing_model_api_key_provider(config, runtime_paths, name)] == [
         "unkeyed",
     ]
+    assert not model_uses_shared_provider_key("dashboard", config.models["dashboard"], runtime_paths)
 
 
 @pytest.mark.parametrize(
-    ("provider", "settings", "dashboard", "shared"),
+    ("provider", "settings", "shared"),
     [
-        ("openai", {}, False, True),
-        ("openai", {"api_key": "own"}, False, False),
-        ("openai", {}, True, False),
-        ("anthropic", {"auth_token": "alt"}, False, False),
-        ("openai", {"default_headers": {"AUTHORIZATION": "Bearer own"}}, False, False),
-        ("openai", {"request_params": {"extra_headers": {"X-Api-Key": "own"}}}, False, False),
-        ("anthropic", {"client_params": {"default_headers": {"Authorization": "Bearer alongside"}}}, False, True),
-        ("anthropic", {"extra_headers": {"X-Api-Key": "own"}}, False, False),
-        ("openai", {"client_params": []}, False, False),
-        ("openai", {"client_params": "unreadable"}, False, False),
+        ("openai", {}, True),
+        ("openai", {"api_key": "own"}, False),
+        ("anthropic", {"auth_token": "alt"}, False),
+        ("openai", {"default_headers": {"AUTHORIZATION": "Bearer own"}}, False),
+        ("openai", {"request_params": {"extra_headers": {"X-Api-Key": "own"}}}, False),
+        ("anthropic", {"client_params": {"default_headers": {"Authorization": "Bearer alongside"}}}, True),
+        ("anthropic", {"extra_headers": {"X-Api-Key": "own"}}, False),
+        ("openai", {"client_params": []}, False),
+        ("openai", {"client_params": "unreadable"}, False),
     ],
 )
 def test_model_uses_shared_provider_key(
     tmp_path: Path,
     provider: str,
     settings: dict[str, object],
-    dashboard: bool,
     shared: bool,
 ) -> None:
     """Only consumers that actually use the provider key can bind a shared-key probe."""
     paths = test_runtime_paths(tmp_path)
-    if dashboard:
-        get_runtime_shared_credentials_manager(paths).save_credentials("model:default", {"api_key": "saved"})
     # Bypass authoring validation to exercise the guard on an already-constructed model like a runtime overlay.
     model = ModelConfig(provider=provider, id="test").model_copy(update={"extra_kwargs": settings})
     assert model_uses_shared_provider_key("default", model, paths) is shared

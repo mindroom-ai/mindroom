@@ -15,6 +15,7 @@ from mindroom.constants import PROVIDER_ENV_KEYS
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.credentials.sync import get_api_key_for_provider
+from mindroom.providers.key_checks import authored_gemini_vertexai
 from mindroom.providers.names import provider_route
 
 if TYPE_CHECKING:
@@ -33,6 +34,7 @@ __all__ = [
     "model_uses_shared_provider_key",
     "model_with_dashboard_key",
     "own_api_key",
+    "process_env_custom_headers",
     "resolve_api_key_reference",
     "unset_api_key_variable",
     "uses_alternative_auth",
@@ -129,18 +131,9 @@ def resolve_api_key_reference(model_config: ModelConfig, runtime_paths: RuntimeP
 
 
 def gemini_uses_vertexai(model_config: ModelConfig, runtime_paths: RuntimePaths) -> bool:
-    """Return whether a Gemini model runs on Vertex AI.
-
-    The first of these the model sets, to true or false, decides: ``client_params.enterprise``, then
-    ``client_params.vertexai``, as google-genai ranks them, since ``client_params`` wins over every client option, then
-    ``extra_kwargs.vertexai``. Only a model that sets none of them follows ``GOOGLE_GENAI_USE_VERTEXAI``.
-    """
-    extra_kwargs = model_config.extra_kwargs or {}
-    client_params = extra_kwargs.get("client_params") or {}
-    for flag in (client_params.get("enterprise"), client_params.get("vertexai"), extra_kwargs.get("vertexai")):
-        if flag is not None:
-            return bool(flag)
-    return runtime_paths.env_flag("GOOGLE_GENAI_USE_VERTEXAI")
+    """Return whether authored settings or the runtime env select Vertex AI for Gemini."""
+    authored = authored_gemini_vertexai(model_config)
+    return authored if authored is not None else runtime_paths.env_flag("GOOGLE_GENAI_USE_VERTEXAI")
 
 
 def uses_alternative_auth(model_config: ModelConfig, runtime_paths: RuntimePaths) -> bool:
@@ -167,20 +160,35 @@ def model_api_key(model_config: ModelConfig, runtime_paths: RuntimePaths) -> str
     return get_api_key_for_provider(model_config.provider, runtime_paths=runtime_paths)
 
 
-def env_auth_header_override(route: str, runtime_paths: RuntimePaths, client_params: object = None) -> str | None:
-    """Name the process variable that replaces the key on the wire, if any."""
+def process_env_custom_headers(
+    route: str,
+    runtime_paths: RuntimePaths,
+    client_params: object = None,
+) -> tuple[str | None, list[tuple[str, str]] | None]:
+    """Read the SDK's process-only header variable, preserving duplicates; a placeholder is unreadable."""
     explicit_provider = isinstance(client_params, Mapping) and client_params.get("provider") is not None
     if route == "anthropic":
-        variable, names = "ANTHROPIC_CUSTOM_HEADERS", {"x-api-key"}
+        variable = "ANTHROPIC_CUSTOM_HEADERS"
     elif route in _OPENAI_SDK_ROUTES and not explicit_provider:
-        variable, names = "OPENAI_CUSTOM_HEADERS", {"authorization"}
+        variable = "OPENAI_CUSTOM_HEADERS"
     else:
-        return None
-    for line in runtime_paths.process_env.get(variable, "").split("\n"):
-        name, colon, _ = line.partition(":")
-        if colon and name.strip().casefold() in names:
-            return variable
-    return None
+        return None, []
+    raw = runtime_paths.process_env.get(variable, "")
+    if ENV_PLACEHOLDER_PATTERN.fullmatch(raw.strip()):
+        return variable, None
+    headers = []
+    for line in raw.split("\n"):
+        name, colon, value = line.partition(":")
+        if colon and (name := name.strip()):
+            headers.append((name, value.strip()))
+    return variable, headers
+
+
+def env_auth_header_override(route: str, runtime_paths: RuntimePaths, client_params: object = None) -> str | None:
+    """Name the process variable that replaces the key on the wire, if any."""
+    variable, headers = process_env_custom_headers(route, runtime_paths, client_params)
+    auth = "x-api-key" if route == "anthropic" else "authorization"
+    return variable if any(name.casefold() == auth for name, _ in headers or ()) else None
 
 
 def _model_has_auth_header_override(model: ModelConfig) -> bool:

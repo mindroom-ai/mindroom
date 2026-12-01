@@ -1477,6 +1477,7 @@ depends_on = [
     "mindroom.credentials.environment",
     "mindroom.credentials.manager",
     "mindroom.credentials.sync",
+    "mindroom.providers.key_checks",
     "mindroom.providers.names",
 ]
 visibility = [
@@ -1527,7 +1528,7 @@ depends_on = ["mindroom.llm", "mindroom.providers.names", "mindroom.model_defaul
 [[modules]]
 path = "mindroom.providers.key_checks"
 depends_on = ["mindroom.model_defaults", "mindroom.origins", "mindroom.providers.names"]
-visibility = ["mindroom.ai_policy_audit", "mindroom.api.provider_setup", "mindroom.cli.doctor", "mindroom.cli.setup_detection", "mindroom.usage.provider_accounts", "mindroom.usage.provider_limits"]
+visibility = ["mindroom.ai_policy_audit", "mindroom.api.provider_setup", "mindroom.cli.doctor", "mindroom.cli.setup_detection", "mindroom.providers.credentials", "mindroom.usage.provider_accounts", "mindroom.usage.provider_limits"]
 
 [[modules]]
 path = "mindroom.metadata_merge"
@@ -10712,6 +10713,7 @@ expose = [
     "model_uses_shared_provider_key",
     "model_with_dashboard_key",
     "own_api_key",
+    "process_env_custom_headers",
     "resolve_api_key_reference",
     "unset_api_key_variable",
     "uses_alternative_auth",
