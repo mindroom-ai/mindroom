@@ -159,7 +159,7 @@ With `mindroom_output_path`, the complete output is saved to that file instead, 
 A successful command saves its stdout alone, and when it also printed to stderr, the receipt gives its size as `stderr_bytes`; add `2>&1` to the command to save that text too.
 
 `timeout` stops the command and its process group after N seconds and returns output so far after `Stopped after <timeout>s.`.
-For managed jobs or for turn-scoped calls outside the [local sandbox](#workers-vs-local-os-sandbox), omit `timeout` for builds, tests, and remote commands unless they may hang.
+For managed jobs or for turn-scoped calls outside the [local sandbox](#workers-vs-local-os-sandbox), omit `timeout` unless the command may hang.
 A [managed job](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) that is still running when `background_after` elapses (120 seconds by default) returns a job handle and continues until completion, `timeout`, or cancellation.
 Outside a managed job or local sandbox, a turn-scoped shell call still running at 120 seconds moves to the background if `timeout` is omitted or above 120 seconds.
 The handoff returns the PID and a path to the bounded live log of both streams, normally under `.mindroom/shell/`; the command stops when `timeout` expires or the turn ends.
@@ -198,7 +198,7 @@ On Linux, `full` shares the host network namespace.
 On macOS there is no kernel PID namespace, so detached children can outlive the command but remain inside Seatbelt.
 On macOS, write scratch files under the private `$TMPDIR`; literal `/tmp` is not remapped.
 Local sandboxed commands stay in the foreground of their tool call and should not be detached.
-Without a managed job, they stop at `timeout` or after 120 seconds if it is omitted, so set `timeout` above 120 seconds when a build, test, or remote command needs longer.
+Without a managed job, or inside a delegated subagent, they stop at `timeout` or after 120 seconds if it is omitted, so set `timeout` above 120 seconds when a command needs longer.
 A Git worktree whose `.git` file points outside the sandbox's readable paths cannot use that external gitdir.
 Host files in read-only system paths such as `/etc` may still be readable if they are outside MindRoom's config and storage and are not referenced by its file-backed credential settings.
 If a sandbox root is refused because it contains a configured credential file, move the credential outside the workspace, thread workdir, and shared directories.

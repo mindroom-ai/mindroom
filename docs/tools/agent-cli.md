@@ -208,7 +208,7 @@ CLI calls follow the agent's existing approval rules and interactive questions, 
 Each Bash command starts a fresh shell: workspace files persist, but shell variables and directory changes do not carry over.
 Use `bash(command=..., workdir=...)` to change directories for one call; relative paths start at the default command directory, as with [`run_shell_command`](execution-and-coding.md#shell).
 Omit `tail` to let large output spill to a file when storage is writable.
-Omit `timeout` for builds, tests, or remote commands unless they may hang: it stops the command, not just the wait.
+Omit `timeout` unless the command may hang: it stops the command, not just the wait.
 A minimal-mode Bash command still running after 120 seconds moves to the background with a live `.mindroom/shell/` log and stops when `timeout` expires or when the turn ends.
 To keep work running past the end of the turn, start it detached (`nohup cmd > out.log 2>&1 &`) and read its log in later commands.
 Shell commands can run in parallel, and each keeps its own calls and media.

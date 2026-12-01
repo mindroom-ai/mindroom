@@ -24,8 +24,8 @@ def _bash_description(*, sandboxed: bool = False) -> str:
     return (
         "Run Bash and return its output. Waits up to 120s; if still running with `timeout` omitted or >120s, "
         "backgrounds with a PID, live log path, and wait/stop commands. The command stops at `timeout` (if set) "
-        f"or turn end.{cli_clause} Omit `timeout` (null) for builds, tests, or remote commands; only set "
-        "`timeout` to hard-kill a command that may hang. For work that must outlive the turn, use "
+        f"or turn end.{cli_clause} Omit `timeout` (null) unless the command may hang; setting it hard-kills the "
+        "command. For work that must outlive the turn, use "
         "`nohup cmd > out.log 2>&1 &`. Wait inside one command, not via repeated `sleep` calls."
     )
 

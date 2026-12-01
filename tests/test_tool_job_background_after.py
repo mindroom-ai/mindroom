@@ -152,7 +152,7 @@ async def test_shell_description_matches_its_projected_wait_schema(
             with tool_runtime_context(context):
                 [definition] = offered_definitions(job_actor(shell, depth=depth), (shell.function.definition(),))
         description = definition.description or ""
-        guidance = "Omit `timeout` (null) for builds, tests, or remote commands"
+        guidance = "Omit `timeout` (null) unless the command may hang; setting it hard-kills the command."
         assert (guidance in description) == (depth == 0 or local_sandbox == "off")
         assert ("mindroom_output_path" in description) == (local_sandbox == "off")
         if depth == 0:
@@ -161,13 +161,16 @@ async def test_shell_description_matches_its_projected_wait_schema(
             assert not any(text in description for text in ("PID", "wait/stop", "turn ends", "nohup"))
         else:
             assert "background_after" not in definition.parameters["properties"]
-            assert not any(text in description for text in ("background_after", "job_id", "managed job"))
+            assert not any(text in description for text in ("background_after", "job_id", "job handle"))
             if local_sandbox == "off":
+                foreground_note = "Outside a managed shell job, turn-scoped calls wait up to 120s in the foreground."
+                assert foreground_note in description
                 assert "PID/log/wait/stop" in description
                 assert "turn ends" in description
             else:
-                assert "otherwise at 120s" in description
-                assert "Set `timeout` above 120s for builds, tests, or remote commands" in description
+                stop_note = "Outside a managed shell job, the command stops at `timeout` if set, otherwise at 120s."
+                assert stop_note in description
+                assert "Set `timeout` above 120s for commands that need longer in that case." in description
                 assert "don't detach" in description
                 assert "PID" not in description
     finally:
