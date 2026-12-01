@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import AsyncIterator  # noqa: TC003 - Validation resolves the tool's return annotation.
 from dataclasses import replace
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Annotated, Any, Optional
 
 import pytest
+from pydantic import AliasChoices, ConfigDict, Field, validate_call
 
+from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.custom_tools.matrix_room import MatrixRoomTools
 from mindroom.llm.provider import ToolSpec
-from mindroom.tool_system.authoring import passthrough_tool
+from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool
+from mindroom.tool_system.invocation import DETACHED_SESSION_ID, ToolCallContext, run_tool_call
+from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.tool_access import (
     InvalidToolArgumentsError,
@@ -17,8 +23,11 @@ from mindroom.tool_system.tool_access import (
     tool_definition,
     validate_tool_arguments,
 )
-from mindroom.tool_system.toolkits import adapt_callable, toolkit_function
+from mindroom.tool_system.toolkits import adapt_callable, configure_toolkit_functions, toolkit_function
 from mindroom.tools.website import website_tools
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_adapted_schema_is_a_copy_that_leaves_the_function_unchanged() -> None:
@@ -289,6 +298,82 @@ def test_validate_tool_arguments_suggests_keyword_for_an_open_builtin_schema() -
     assert str(exc.value) == 'Invalid tool arguments: Unexpected property "limt" at $; did you mean "limit"?'
     assert "additionalProperties" not in function.definition().parameters
     validate_tool_arguments(function, {"action": "agents", "limit": 5})
+
+
+def test_validate_tool_arguments_allows_hidden_calculator_output_path(tmp_path: Path) -> None:
+    """The gateway admits the real wrapper's hidden keyword, but hints only at offered calculator inputs."""
+    calculator = configure_toolkit_functions(CalculatorTools(), output_files=ToolOutputFilePolicy(tmp_path))
+    function = toolkit_function(calculator, "calculate")
+    assert function is not None
+    assert "mindroom_output_path" not in function.parameters["properties"]
+    arguments = {"action": "add", "a": 1, "b": 2}
+    redirect = {"mindroom_output_path": "sum.json"}
+
+    validate_tool_arguments(function, {**arguments, **redirect})
+    receipt = function.entrypoint(**arguments, **redirect)
+    assert receipt["mindroom_tool_output"]["status"] == "saved_to_file"
+    assert json.loads((tmp_path / "sum.json").read_text())["result"] == 3
+
+    with pytest.raises(InvalidToolArgumentsError) as exc:
+        validate_tool_arguments(function, {"acton": "add", "a": 1, "b": 2, **redirect})
+    assert str(exc.value) == 'Invalid tool arguments: Unexpected property "acton" at $; did you mean "action"?'
+
+    for valid_redirect in ({}, redirect):
+        with pytest.raises(InvalidToolArgumentsError) as exc:
+            validate_tool_arguments(function, {**arguments, **valid_redirect, "mindroom_output_pat": "unused"})
+        assert str(exc.value) == 'Invalid tool arguments: Unexpected property "mindroom_output_pat" at $'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("name", "expected"), [("choose", "room!"), ("validate_alias", "room"), ("alias", "room")])
+async def test_validate_tool_arguments_accepts_pydantic_validation_aliases(name: str, expected: str) -> None:
+    """Gateway admission preserves hidden Pydantic aliases, including on streaming @tool methods."""
+    alias_field = Field(alias="q")
+
+    class SearchTools(Toolkit):
+        @tool
+        async def choose(
+            self,
+            query: Annotated[str, Field(validation_alias=AliasChoices("query", "q"))] = "",
+        ) -> AsyncIterator[str]:
+            yield query
+            yield "!"
+
+        @tool
+        async def validate_alias(self, query: Annotated[str, Field(validation_alias="q")] = "") -> str:
+            return query
+
+        @tool
+        def alias(self, query: str = alias_field) -> str:
+            return query
+
+    function = toolkit_function(SearchTools(), name)
+    assert function is not None
+    assert set(function.parameters["properties"]) == {"query"}
+    arguments = {"q": "room"}
+    validate_tool_arguments(function, arguments)
+    context = ToolCallContext(run_id="gateway", session_id=DETACHED_SESSION_ID, user_id=None)
+    result = await run_tool_call(function, arguments, context, middleware=())
+    assert result.succeeded
+    assert result.value == expected
+
+    with pytest.raises(InvalidToolArgumentsError) as exc:
+        validate_tool_arguments(function, {**arguments, "quey": "typo"})
+    assert str(exc.value) == 'Invalid tool arguments: Unexpected property "quey" at $; did you mean "query"?'
+
+
+def test_validate_tool_arguments_leaves_opaque_pydantic_rules_to_runtime() -> None:
+    """An external validate_call can supply aliases and extra-key rules the gateway cannot inspect."""
+
+    @passthrough_tool(parameters={"type": "object", "properties": {"query": {"type": "string"}}})
+    @validate_call(config=ConfigDict(alias_generator=str.upper, extra="allow"))
+    def lookup(query: str = "") -> str:
+        return query
+
+    function = adapt_callable(lookup)
+    arguments = {"QUERY": "room"}
+    validate_tool_arguments(function, arguments)
+    assert function.entrypoint(**arguments) == "room"
 
 
 def test_validate_tool_arguments_allows_kwargs_and_named_compat_parameters() -> None:

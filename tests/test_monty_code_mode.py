@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated
 from unittest.mock import AsyncMock
 
 import nio
 import pytest
+from pydantic import AliasChoices, Field
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS, LoopHooks
 from mindroom.agent_loop.run import run_agent
@@ -514,6 +515,13 @@ async def test_guest_schemas_omit_reserved_arguments_without_changing_native_sch
     }
     parameters = {**total.parameters, "properties": properties, "required": ["scores", "mindroom_output_path"]}
     data = replace(data, functions=(replace(total, parameters=parameters),))
+    calculator = get_tool_by_name(
+        "calculator",
+        authority.runtime_paths,
+        tools=builtin_tool_registry(),
+        runtime_config=authority.config,
+        worker_target=None,
+    )
     result = await _script_result(
         f"""{_REFUSAL}
 schema = describe_tool('data', 'total')['parameters']
@@ -523,6 +531,11 @@ assert schema['required'] == ['scores']
 assert 'save their result to a file' in refusal(
     lambda: tool('data.total', scores=[1], mindroom_output_path='unused'), 'output path accepted',
 )
+assert 'save their result to a file' in refusal(
+    lambda: tool('calculator.calculate', action='add', a=1, b=2, mindroom_output_path='sum.json'),
+    'hidden calculator output path accepted',
+)
+assert '"result": 3' in tool('calculator.calculate', action='add', a=1, b=2)
 assert 'run in the background' in refusal(
     lambda: tool('data.total', scores=[1], background_after=0), 'backgrounding accepted',
 )
@@ -530,6 +543,7 @@ assert 'run in the background' in refusal(
 """,
         authority,
         data,
+        adapt_toolkit(calculator, key="calculator"),
     )
     assert "Result: projected" in result
     assert "mindroom_output_path" in parameters["properties"]
@@ -601,23 +615,28 @@ print(refusal(lambda: tool('data.fail'), 'invalid arguments did not raise'))
 
 @pytest.mark.asyncio
 async def test_guest_keyword_typo_suggests_a_fix_before_dispatch(authority: DetachedRequesterContext) -> None:
-    """A plugin's derived schema gives the guest a hint, and a corrected call returns parseable JSON."""
+    """A plugin's derived schema gives the guest a hint without blocking its runtime aliases."""
 
     class EntriesTools(Toolkit):
         @tool
-        def list_entries(self, room_id: str = "") -> str:
-            return json.dumps({"room_id": room_id})
+        def list_entries(self, query: Annotated[str, Field(validation_alias=AliasChoices("query", "q"))] = "") -> str:
+            return json.dumps({"query": query})
+
+        @tool
+        def lookup(self, query: Annotated[str, Field(alias="q")] = "") -> str:
+            return query
 
     result = await _script_result(
         f"""{_REFUSAL}
 import json
-print(refusal(lambda: tool('entries.list_entries', roomd='room'), 'typo accepted'))
-json.loads(tool('entries.list_entries', room_id='room'))['room_id']
+print(refusal(lambda: tool('entries.list_entries', q='room', quey='typo'), 'typo accepted'))
+assert tool('entries.lookup', q='room') == 'room'
+json.loads(tool('entries.list_entries', q='room'))['query']
 """,
         authority,
         adapt_toolkit(EntriesTools(), key="entries"),
     )
-    assert 'Invalid tool arguments: Unexpected property "roomd" at $; did you mean "room_id"?' in result
+    assert 'Invalid tool arguments: Unexpected property "quey" at $; did you mean "query"?' in result
     assert "Result: room" in result
 
 

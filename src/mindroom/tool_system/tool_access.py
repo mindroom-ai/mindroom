@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import json
 import math
 import re
@@ -15,6 +14,8 @@ from typing import TYPE_CHECKING, Any
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
 from referencing import Registry
+
+from mindroom.tool_system.tool_schema import entrypoint_keywords
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Sequence
@@ -163,8 +164,12 @@ _EXPLICIT_PROPERTY_RULES = {
 }
 
 
-def _close_implicit_tool_schema(function: ToolFunction, schema: dict[str, Any], arguments: dict[str, object]) -> None:
-    """Close the validation copy when Python, not the schema author, decides which extra keys are accepted."""
+def _validate_implicit_tool_keywords(
+    function: ToolFunction,
+    schema: Mapping[str, Any],
+    arguments: dict[str, object],
+) -> None:
+    """Check extra keys when the entrypoint, not the schema author, decides which are accepted."""
     properties = schema.get("properties")
     if (
         not isinstance(properties, Mapping)
@@ -172,21 +177,11 @@ def _close_implicit_tool_schema(function: ToolFunction, schema: dict[str, Any], 
         or not (unlisted := arguments.keys() - properties.keys())
     ):
         return
-    try:
-        parameters = inspect.signature(function.entrypoint).parameters
-    except (TypeError, ValueError):
-        return
-    if any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()):
-        return
-    # Some tools intentionally omit supported legacy parameters from the offered schema.
-    hidden = {
-        name: {}
-        for name in unlisted
-        if (parameter := parameters.get(name)) is not None
-        and parameter.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-    }
-    schema["properties"] = {**properties, **hidden}
-    schema["additionalProperties"] = False
+    keywords = entrypoint_keywords(function.entrypoint)
+    if keywords is not None and (rejected := unlisted - keywords):
+        # Hidden runtime keywords are accepted, but must never become suggestion candidates.
+        unexpected = {name: value for name, value in arguments.items() if name in rejected}
+        raise InvalidToolArgumentsError(_unexpected_property_detail(schema, unexpected, "$"))
 
 
 def validate_tool_arguments(
@@ -209,7 +204,7 @@ def validate_tool_arguments(
         nullable = (*schema.nullable_optional_parameters, *nullable_optional_parameters)
     validation_schema = _with_nullable_optional_properties(raw_schema, arguments, nullable)
     if not isinstance(schema, Mapping):
-        _close_implicit_tool_schema(schema, validation_schema, arguments)
+        _validate_implicit_tool_keywords(schema, validation_schema, arguments)
     try:
         Draft202012Validator(validation_schema, registry=Registry()).validate(arguments)
     except ValidationError as exc:

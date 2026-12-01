@@ -8781,7 +8781,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.tool_system.tool_access"
-depends_on = []
+depends_on = ["mindroom.tool_system.tool_schema"]
 
 [[interfaces]]
 from = ["mindroom.tool_system.tool_access"]
