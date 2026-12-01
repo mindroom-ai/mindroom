@@ -391,8 +391,10 @@ async def upload_media_bytes(
                 raise
             error_type = type(error).__name__
         else:
+            if not durable:
+                return result
             response = result[0]
-            if not durable or not is_retryable_upload_error(response):
+            if not is_retryable_upload_error(response):
                 return result
             error_type = response.status_code or f"HTTP {upload_http_status(response)}"
         logger.warning("matrix_upload_waiting_for_homeserver", room_id=room_id, error_type=error_type)
