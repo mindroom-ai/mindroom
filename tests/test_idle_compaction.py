@@ -13,6 +13,8 @@ from unittest.mock import AsyncMock, Mock
 import nio
 import pytest
 from pydantic import ValidationError
+from structlog.contextvars import get_contextvars, merge_contextvars
+from structlog.testing import capture_logs
 
 from mindroom.bot import AgentBot
 from mindroom.coalescing.gate import CoalescingGate
@@ -33,8 +35,9 @@ from mindroom.history.summary_fork import clear_fork_frames, remember_fork_frame
 from mindroom.history.types import HistoryScope
 from mindroom.llm.errors import QUOTA_EXHAUSTED, AuthenticationFailed, ProviderError
 from mindroom.llm.messages import Message
-from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE
+from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE, FIXED_5M_PROMPT_CACHE
 from mindroom.llm.provider import Capabilities, ModelRequest
+from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration import idle_compaction_runtime
@@ -46,6 +49,7 @@ from mindroom.response_lifecycle import ResponseLifecycleCoordinator
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.types import ConversationSession
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, THREAD_TAGS_EVENT_TYPE
+from mindroom.tool_system.runtime_context import require_tool_runtime_context
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     bind_runtime_paths,
@@ -177,11 +181,19 @@ class _Environment:
             if candidate.wake_at <= self.now:
                 await self.service._process_candidate(key, candidate)
 
-    def seed(self, *, frame: bool = True, wrong_frame: bool = False, text: str = _LARGE) -> ConversationStore:
+    def seed(
+        self,
+        *,
+        frame: bool = True,
+        wrong_frame: bool = False,
+        text: str = _LARGE,
+        report_usage: bool = True,
+    ) -> ConversationStore:
         run = _run("warm", text, at=_T0)
         run.model, run.model_provider = self.model.identity.id, self.model.identity.provider
         reply = run.messages[-1]
-        reply.metrics = usage(input_tokens=2500 if text == _LARGE else 20, output_tokens=10)
+        if report_usage:
+            reply.metrics = usage(input_tokens=2500 if text == _LARGE else 20, output_tokens=10)
         request = ModelRequest(messages=tuple(run.messages[:1]))
         stamp_request_identity(reply, self.model, request)
         scope = HistoryScope("agent", "agent")
@@ -211,7 +223,12 @@ def _config(**idle: object) -> Config:
             "compaction": {"model": "summary", "reserve_tokens": 500, "idle": {"threshold_tokens": 2000, **idle}},
         },
         models={
-            "default": ModelConfig(provider="openai", id="scripted-model", context_window=12_000),
+            "default": ModelConfig(
+                provider="anthropic",
+                id="scripted-model",
+                context_window=12_000,
+                extra_kwargs={"extended_cache_time": False},
+            ),
             "summary": ModelConfig(provider="synthetic", id="summary-model", context_window=32_000),
         },
     )
@@ -230,7 +247,7 @@ def idle_compaction_env(
     model = ScriptedModel(
         [summary_steps("Short summary of the fictional project.")],
         identity=model_identity(config.models["default"]),
-        capabilities=Capabilities(prompt_cache=ELASTIC_PROMPT_CACHE),
+        capabilities=Capabilities(prompt_cache=FIXED_5M_PROMPT_CACHE),
     )
     xml = summary_model(default="Idle must never use the XML model.")
     install_model_providers(monkeypatch, {"default": model, "summary": xml})
@@ -353,15 +370,16 @@ def test_reenabled_compaction_inherits_idle_unless_explicitly_disabled(
     ("provider", "extra", "ttl", "offset"),
     [
         ("anthropic", {"extended_cache_time": False}, 240, 204),
-        ("openai", {}, 240, 204),
         ("anthropic", {"extended_cache_time": True}, 3300, 3000),
+        ("codex", {"prompt_cache_retention": "24h"}, 86_100, 85_800),
+        ("ollama", {}, 240, 204),
     ],
 )
 def test_default_window_tracks_warm_not_cold_ttl(
     provider: str,
     extra: dict[str, object],
-    ttl: int,
-    offset: int,
+    ttl: float,
+    offset: float,
 ) -> None:
     """Catch the economics regression: fire before the conservative warm cutoff, not at the cold TTL."""
     config = _config()
@@ -376,12 +394,31 @@ def test_default_window_tracks_warm_not_cold_ttl(
     assert idle_compaction_window(_T0, [run], policy=policy, idle_seconds_override=None, now=_T0 + ttl) is None
 
 
+@pytest.mark.parametrize(
+    "model",
+    [
+        ModelConfig(provider="openai", id="test-model"),
+        ModelConfig(provider="openrouter", id="google/gemini-4-neon"),
+        ModelConfig(provider="google", id="gemini-4-neon"),
+        ModelConfig(provider="ollama", id="test-model", extra_kwargs={"keep_alive": -1}),
+    ],
+)
+def test_elastic_cache_has_a_window_only_with_an_idle_override(model: ModelConfig) -> None:
+    """An explicit opt-in still has to leave room for an attempt while warm."""
+    policy = resolve_idle_prompt_cache_policy(Config(models={"default": model}), "default")
+    run = _run("fresh", at=_T0)
+    window = partial(idle_compaction_window, _T0, [run], policy=policy, now=_T0)
+    assert window(idle_seconds_override=None) is None
+    assert window(idle_seconds_override=60) == (_T0 + 60, _T0 + 240)
+    assert window(idle_seconds_override=225) is None
+
+
 def test_quiet_time_uses_turn_end_and_storage_touch_without_moving_cache_expiry() -> None:
     """Long thinking and trailing writes only delay firing; neither can extend warmth."""
     run = _run("long", at=_T0 + 190)
     reply = run.messages[-1]
     reply.metrics.duration = 190
-    window = partial(idle_compaction_window, visible_runs=[run], policy=ELASTIC_PROMPT_CACHE, now=_T0 + 190)
+    window = partial(idle_compaction_window, visible_runs=[run], policy=FIXED_5M_PROMPT_CACHE, now=_T0 + 190)
     assert window(_T0 + 191, idle_seconds_override=None) == (_T0 + 221, _T0 + 240)
     assert window(_T0 + 200, idle_seconds_override=None) is None
     reply.metrics.duration = 250
@@ -431,9 +468,62 @@ async def test_turn_coalesces_and_worker_sleeps_to_the_warm_deadline(idle_compac
 
 
 @pytest.mark.asyncio
+async def test_idle_completion_logs_usage_and_attempt_attribution(idle_compaction_env: _Environment) -> None:
+    """The model call inherits the idle attempt's context; the commit log reports the actual summary usage."""
+    case = idle_compaction_env
+    store = case.seed()
+    case.note()
+    case.now += 204
+
+    scope_fields = {
+        "agent_id": "agent",
+        "session_id": _SESSION,
+        "room_id": _ROOM,
+        "thread_id": _THREAD,
+        "requester_id": _REQUESTER,
+    }
+    correlation_id: str | None = None
+
+    async def check_attribution() -> None:
+        nonlocal correlation_id
+        correlation_id = require_tool_runtime_context().turn_id
+        assert correlation_id is not None
+        assert correlation_id.startswith("idle-compact:")
+        expected = {**scope_fields, "correlation_id": correlation_id, "kind": "idle_compaction"}
+        assert current_llm_request_log_context() == expected
+        assert expected.items() <= get_contextvars().items()
+        case.now += 5  # Report the cache age at the start, not after model latency.
+
+    reply = summary_turn("Short summary", usage=usage(input_tokens=2500, output_tokens=15, cache_read_tokens=2400))
+    case.model.turns[:] = [[Await(check_attribution), *summary_steps(reply)]]
+    with capture_logs(processors=[merge_contextvars]) as logs:
+        await case.due()
+    (event,) = [log for log in logs if log["event"] == "Idle compaction completed"]
+    assert (event["log_level"], event["kind"]) == ("info", "idle")
+    assert scope_fields.items() <= event.items()
+    assert event["correlation_id"] == correlation_id
+    assert event["before_tokens"] > event["after_tokens"] > 0
+    assert (event["input_tokens"], event["cache_read_tokens"]) == (2500, 2400)
+    assert (event["idle_elapsed_s"], event["cache_age_s"]) == (204.0, 204.0)
+    assert isinstance(event["duration_ms"], int)
+    assert event["duration_ms"] >= 0
+    assert _stored(store).summary is not None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "reason",
-    ["no-frame", "no-policy", "expired", "wrong-prefix", "small", "opt-out", "override-too-late"],
+    [
+        "no-frame",
+        "no-policy",
+        "expired",
+        "wrong-prefix",
+        "small",
+        "small-wrong-prefix",
+        "expires-at-dispatch",
+        "opt-out",
+        "override-too-late",
+    ],
 )
 async def test_ineligible_snapshot_never_sends(
     idle_compaction_env: _Environment,
@@ -444,11 +534,12 @@ async def test_ineligible_snapshot_never_sends(
     case = idle_compaction_env
     store = case.seed(
         frame=reason != "no-frame",
-        wrong_frame=reason == "wrong-prefix",
-        text="Small" if reason == "small" else _LARGE,
+        wrong_frame=reason.endswith("wrong-prefix"),
+        text="Small" if reason.startswith("small") else _LARGE,
+        report_usage=reason != "small-wrong-prefix",
     )
     if reason == "no-policy":
-        case.config.models["default"].provider = "synthetic"
+        case.config.models["default"] = ModelConfig(provider="synthetic", id="scripted-model", context_window=12_000)
     cfg = case.config.defaults.compaction
     assert cfg is not None
     assert cfg.idle is not None
@@ -459,9 +550,29 @@ async def test_ineligible_snapshot_never_sends(
     case.note()
     if reason == "opt-out":
         cfg.idle.enabled = False
+    if reason == "expires-at-dispatch":
+        read_tag = case.bot.client.room_get_state_event
+
+        async def expire(*_args: str) -> nio.RoomGetStateEventError:
+            case.now = _T0 + 240
+            return read_tag.return_value
+
+        read_tag.side_effect = expire
     case.now += 240 if reason == "expired" else 225
-    await case.due()
-    if reason in {"no-frame", "opt-out"}:
+    with capture_logs() as logs:
+        await case.due()
+    skipped = [log for log in logs if log["event"] == "Idle compaction skipped"]
+    if reason in {"wrong-prefix", "expires-at-dispatch"}:
+        (event,) = skipped
+        assert (event["log_level"], event["kind"]) == ("info", "idle")
+        assert event["reason"] == ("cache_not_warm" if reason == "wrong-prefix" else "cache_cold")
+        if reason == "wrong-prefix":
+            assert event["request_tokens"] >= event["threshold_tokens"]
+            assert event["cache_reason"] == "prefix_mismatch"
+            assert (event["idle_elapsed_s"], event["cache_age_s"]) == (225.0, 225.0)
+    else:
+        assert not skipped
+    if reason in {"no-frame", "no-policy", "opt-out"}:
         load.assert_not_called()
     assert not case.model.requests
     assert not case.xml.requests
@@ -540,7 +651,11 @@ async def test_fork_failure_never_tries_a_cold_model(
         case.model.turns[:] = [summary_steps(answer)]
     case.note()
     case.now += 204
-    await case.due()
+    with capture_logs() as logs:
+        await case.due()
+    if failure in {"oversized", "output-limit"}:
+        (event,) = [log for log in logs if log["event"] == "Idle compaction skipped"]
+        assert (event["log_level"], event["kind"], event["reason"]) == ("warning", "idle", "summary_budget_exceeded")
     assert len(case.model.requests) == 1
     assert not fallback.requests
     assert not case.xml.requests
@@ -576,14 +691,15 @@ async def test_inflight_summary_cannot_overwrite_active_or_changed_history(
     case.model.turns[:] = [[Await(change), *summary_steps("Should never commit")]]
     case.note()
     case.now += 204
-    async with asyncio.timeout(5):
-        async with asyncio.TaskGroup() as group:
+    with capture_logs() as logs:
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
             group.create_task(case.due())
             if race == "activity":
                 await entered.wait()
                 conversation = case.bot.lifecycle._conversation_for(_TARGET)
                 assert not conversation.lock.locked()
                 conversation.begin_response_turn()
+    assert not any(log["event"] == "Idle compaction completed" for log in logs)
     assert len(case.model.requests) == 1
     assert not case.xml.requests
     assert not case.service._pending
@@ -591,23 +707,41 @@ async def test_inflight_summary_cannot_overwrite_active_or_changed_history(
 
 
 @pytest.mark.asyncio
-async def test_explicit_idle_seconds_fires_before_default_deadline(idle_compaction_env: _Environment) -> None:
-    """A quiet-time override admits a fork without waiting for the near-expiry deadline."""
+@pytest.mark.parametrize("idle_seconds", [None, 60])
+async def test_elastic_route_requires_explicit_idle_seconds(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+    idle_seconds: int | None,
+) -> None:
+    """An elastic route skips session I/O by default and compacts at the explicit deadline when opted in."""
     case = idle_compaction_env
+    model_config = ModelConfig(provider="openai", id="scripted-model", context_window=12_000)
+    case.config.models["default"] = model_config
+    case.model.identity = model_identity(model_config)
+    case.model.capabilities = Capabilities(prompt_cache=ELASTIC_PROMPT_CACHE)
     store = case.seed()
     settings = case.config.defaults.compaction
     assert settings is not None
     assert settings.idle is not None
-    settings.idle.idle_seconds = 120
+    settings.idle.idle_seconds = idle_seconds
+    load = Mock(wraps=idle_compaction_runtime.load_scope_session)
+    monkeypatch.setattr(idle_compaction_runtime, "load_scope_session", load)
     case.note()
-    case.now += 119
-    await case.due()
-    assert not case.model.requests
+    if idle_seconds is not None:
+        case.now += idle_seconds - 1
+        await case.due()
+        assert not case.model.requests
     case.now += 1
-    await case.due()
-    assert len(case.model.requests) == 1
+    with capture_logs() as logs:
+        await case.due()
+    if idle_seconds is None:
+        load.assert_not_called()
+    opted_in = idle_seconds is not None
+    assert len(case.model.requests) == int(opted_in)
+    assert any(log["event"] == "Idle compaction completed" for log in logs) is opted_in
     assert not case.xml.requests
-    assert _stored(store).summary is not None
+    assert (_stored(store).summary is not None) is opted_in
+    assert not case.service._pending
 
 
 @pytest.mark.asyncio

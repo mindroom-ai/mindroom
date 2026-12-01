@@ -14,6 +14,7 @@ from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.llm.tool_search import arguments_object
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool
+from mindroom.tool_system.dynamic_toolkits import search_definitions
 from mindroom.tool_system.invocation import current_tool_call
 from mindroom.tool_system.tool_access import tool_definition
 
@@ -382,7 +383,7 @@ def _domain_instructions(matched: Iterable[DeferredToolkit]) -> dict[str, str]:
 
 
 def _function_definitions(deferred: DeferredToolkit) -> list[dict[str, Any]]:
-    return [tool_definition(function.definition()) for function in deferred.functions]
+    return [tool_definition(definition) for definition in search_definitions(deferred)]
 
 
 def _index_functions(deferred_toolkits: Sequence[DeferredToolkit]) -> list[_IndexedFunction]:

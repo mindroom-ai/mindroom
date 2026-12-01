@@ -6,8 +6,9 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 import pytest
+from pydantic import ValidationError
 
-from mindroom.config.main import Config
+from mindroom.config.main import Config, dashboard_config_schema
 from mindroom.config.models import DebugConfig
 from mindroom.constants import MATRIX_SOURCE_EVENT_IDS_METADATA_KEY, MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY
 from mindroom.llm.request_context import RequestAttribution, current_llm_request_log_context, json_safe
@@ -19,14 +20,43 @@ def test_debug_config_parses() -> None:
     config = Config.model_validate(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
-            "debug": {"log_llm_requests": True, "llm_request_log_dir": "custom-logs"},
+            "debug": {
+                "log_llm_requests": True,
+                "llm_request_log_dir": "custom-logs",
+                "llm_request_log_retention_days": 30,
+            },
         },
     )
-    assert config.debug == DebugConfig(log_llm_requests=True, llm_request_log_dir="custom-logs")
+    same_settings = DebugConfig(
+        log_llm_requests=True,
+        llm_request_log_dir="custom-logs",
+        llm_request_log_retention_days=30,
+    )
+    assert config.debug == same_settings
+    assert DebugConfig().llm_request_log_retention_days == 14
+    assert DebugConfig(llm_request_log_retention_days=0).llm_request_log_retention_days == 0
     assert (
         Config.model_validate({"models": {"default": {"provider": "openai", "id": "test-model"}}}).debug
         == DebugConfig()
     )
+
+
+def test_debug_policy_generation_is_internal_to_the_snapshot() -> None:
+    """Log ordering is assigned eagerly and copied without changing config identity or dashboard fields."""
+    older, newer = DebugConfig(), DebugConfig()
+    assert older == newer
+    assert newer.llm_request_log_policy_generation > older.llm_request_log_policy_generation
+    assert older.model_copy().llm_request_log_policy_generation == older.llm_request_log_policy_generation
+    key = "llm_request_log_policy_generation"
+    assert key not in older.model_dump()
+    assert key not in dashboard_config_schema()["$defs"]["DebugConfig"]["properties"]
+
+
+@pytest.mark.parametrize("value", [-1, True, False, "7", 7.0])
+def test_debug_config_rejects_invalid_retention_days(value: object) -> None:
+    """Retention accepts only nonnegative integers, not booleans, strings, or floats."""
+    with pytest.raises(ValidationError, match="llm_request_log_retention_days"):
+        DebugConfig.model_validate({"llm_request_log_retention_days": value})
 
 
 def test_json_safe_gives_every_value_a_json_view() -> None:

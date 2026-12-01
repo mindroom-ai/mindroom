@@ -26,7 +26,11 @@ def _provider_call(call_id: str | None) -> ToolCallContext:
     ("kwargs", "name", "arguments"),
     [
         ({"command": "echo hi"}, "run_shell_command", {"args": "echo hi"}),
-        ({"command": "echo hi", "timeout": 5}, "run_shell_command", {"args": "echo hi", "timeout": 5}),
+        (
+            {"command": "echo hi", "timeout": 5, "workdir": "src/project"},
+            "run_shell_command",
+            {"args": "echo hi", "timeout": 5, "workdir": "src/project"},
+        ),
         ({"command": "echo hi", "tail": 0}, "run_shell_command", {"args": "echo hi", "tail": 0}),
     ],
 )
@@ -38,8 +42,13 @@ async def test_facade_passes_effective_canonical_binding(
 ) -> None:
     """Renaming presentation must not replace approval/hook names or arguments."""
 
-    async def run_shell_command(args: str, timeout: int | None = None, tail: int = 100) -> str:  # noqa: ASYNC109
-        del timeout, tail
+    async def run_shell_command(
+        args: str,
+        timeout: int | None = None,  # noqa: ASYNC109
+        tail: int = 100,
+        workdir: str | None = None,
+    ) -> str:
+        del timeout, tail, workdir
         return args
 
     catalog = await _catalog(tmp_path, [_toolkit("shell", run_shell_command)])
@@ -107,7 +116,7 @@ async def test_bash_reads_its_exact_provider_call_without_exposing_it_in_the_sch
         return "executed"
 
     [bash] = minimal_bash_toolkit(execute=execute).functions
-    assert set(bash.parameters["properties"]) == {"command", "timeout", "tail"}
+    assert set(bash.parameters["properties"]) == {"command", "timeout", "tail", "workdir"}
     outcome = await execute_tool_call(bash, {"command": "echo hi"}, _provider_call("actual-provider-id"), middleware=())
     assert outcome.content == "executed"
     assert calls[0][2] == "actual-provider-id"

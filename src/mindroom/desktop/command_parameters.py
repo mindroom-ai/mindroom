@@ -85,3 +85,14 @@ def optional_str_parameter(parameters: dict[str, object], key: str, *, default: 
     if key not in parameters:
         return default
     return required_str_parameter(parameters, key)
+
+
+def optional_str_list_parameter(parameters: dict[str, object], key: str) -> list[str] | None:
+    """Return a list of strings for ``key``, or ``None`` when ``key`` is absent."""
+    if key not in parameters:
+        return None
+    value = parameters[key]
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        msg = f"Desktop parameter {key} must be a list of strings."
+        raise DesktopProtocolError(msg)
+    return list(value)

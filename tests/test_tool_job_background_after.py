@@ -32,7 +32,9 @@ from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_scope
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.construction import ToolConstruction
+from mindroom.tool_system.dynamic_toolkits import DeferredToolkit, ToolDeferral
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.tool_access import tool_definition
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tools.shell import shell_tools
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
@@ -50,6 +52,7 @@ from tests.tool_job_helpers import (
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.shell.local_sandbox import LocalSandboxMode
     from mindroom.tool_jobs.execution_authority import JobTool
     from mindroom.tool_system.invocation import ToolCall, ToolNext
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -123,6 +126,82 @@ async def test_shared_schema_adds_optional_wait_without_changing_application_sch
         control_schema = offered["job"].parameters
         assert control_schema == controls["job"].function.parameters
         assert "background_after" not in control_schema["properties"]
+        assert "omit `wait_timeout` (null)" in control_schema["properties"]["wait_timeout"]["description"]
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("depth", [0, 1], ids=["top-level", "subagent"])
+@pytest.mark.parametrize("local_sandbox", ["off", "read_only"])
+async def test_shell_description_matches_its_projected_wait_schema(
+    tmp_path: Path,
+    depth: int,
+    local_sandbox: LocalSandboxMode,
+) -> None:
+    """The request describes only the shell lifecycle it gets, even with named workers or a local sandbox."""
+    context, runtime = await _managed_context(tmp_path)
+    toolkit = shell_tools()(
+        runtime_paths=context.runtime_paths,
+        local_sandbox=local_sandbox,
+        named_workers=local_sandbox == "off",
+    )
+    shell = toolkit_job_tools(toolkit, authored_name="shell")["run_shell_command"]
+    try:
+        async with execution_resources():
+            with tool_runtime_context(context):
+                [definition] = offered_definitions(job_actor(shell, depth=depth), (shell.function.definition(),))
+        description = definition.description or ""
+        guidance = "Omit `timeout` (null) unless the command may hang; setting it hard-kills the command."
+        assert (guidance in description) == (depth == 0 or local_sandbox == "off")
+        assert ("mindroom_output_path" in description) == (local_sandbox == "off")
+        if depth == 0:
+            assert definition.parameters["properties"]["background_after"] == background_after_schema(120.0)
+            assert "`job_id`" in description
+            assert not any(text in description for text in ("PID", "wait/stop", "turn ends", "nohup"))
+        else:
+            assert "background_after" not in definition.parameters["properties"]
+            assert not any(text in description for text in ("background_after", "job_id", "job handle"))
+            if local_sandbox == "off":
+                foreground_note = "Outside a managed shell job, turn-scoped calls wait up to 120s in the foreground."
+                assert foreground_note in description
+                assert "PID/log/wait/stop" in description
+                assert "turn ends" in description
+            else:
+                stop_note = "Outside a managed shell job, the command stops at `timeout` if set, otherwise at 120s."
+                assert stop_note in description
+                assert "Set `timeout` above 120s for commands that need longer in that case." in description
+                assert "don't detach" in description
+                assert "PID" not in description
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("depth", "inline_only"), [(0, False), (1, False), (0, True)])
+async def test_portable_search_projects_the_deferred_shell_for_its_caller(
+    tmp_path: Path,
+    depth: int,
+    inline_only: bool,
+) -> None:
+    """A search running as a job still describes what its caller can do, not what the job can do."""
+    context, runtime = await _managed_context(tmp_path)
+    toolkit = shell_tools()(runtime_paths=context.runtime_paths)
+    shell = toolkit_job_tools(toolkit, authored_name="shell")["run_shell_command"]
+    deferred = DeferredToolkit(ToolDeferral("shell", "Command execution", None), (shell.function,))
+    search = DynamicToolsToolkit(deferred_toolkits=lambda: (deferred,))
+    actor = replace(
+        job_actor(shell, *toolkit_job_tools(search, authored_name="dynamic_tools").values(), depth=depth),
+        inline_only=inline_only,
+    )
+    try:
+        async with execution_resources():
+            with tool_runtime_context(context):
+                [offered] = offered_definitions(actor, (shell.function.definition(),))
+                result = await call_job_tool(actor, "tool_search", {"query": "run_shell_command"})
+        [match] = json.loads(result.content)["matches"]
+        assert match == {**tool_definition(offered), "toolkit": "shell"}
+        assert ("background_after" in match["parameters"]["properties"]) == (depth == 0 and not inline_only)
     finally:
         await runtime.shutdown()
 

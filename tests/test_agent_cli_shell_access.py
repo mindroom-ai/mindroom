@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shlex
 import shutil
 import socket
 import stat
@@ -23,6 +24,7 @@ from mindroom.agent_cli.shell_access import agent_cli_shell_env, minimal_shell_p
 from mindroom.agent_cli.shell_contract import bound_agent_cli_shell_env
 from mindroom.api.agent_cli import bind_agent_cli_registry, router
 from mindroom.config.agent import AgentConfig
+from mindroom.config.models import ToolConfigEntry
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.runtime_state import clear_api_server_address, set_api_server_address
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -85,8 +87,11 @@ async def test_local_minimal_bash_runs_the_real_cli_against_the_running_api(
     runtime.config.agents["helper"] = AgentConfig(
         display_name="Helper",
         tools=[
-            {"shell": {"extra_env_passthrough": ["PASSTHROUGH_PROBE"], "shell_path_prepend": str(stale_bin)}},
-            "calculator",
+            ToolConfigEntry(
+                name="shell",
+                overrides={"extra_env_passthrough": ["PASSTHROUGH_PROBE"], "shell_path_prepend": str(stale_bin)},
+            ),
+            ToolConfigEntry(name="calculator"),
         ],
         memory_backend="file",
     )
@@ -128,13 +133,58 @@ async def test_local_minimal_bash_runs_the_real_cli_against_the_running_api(
     assert '"toolkit":"calculator"' in output.replace(" ", ""), output
     # The agent's own shell settings still apply, like in its ordinary local shell.
     assert "pass=visible" in output, output
-    # Only `mindroom-agent` is added, from a private directory, not MindRoom's whole environment.
+    # Only the private launchers are added, not MindRoom's whole environment.
     bin_dir = Path(output.split("path=", 1)[1].splitlines()[0].split(os.pathsep)[0])
-    assert [path.name for path in bin_dir.iterdir()] == ["mindroom-agent"]
+    assert {path.name for path in bin_dir.iterdir()} == {"mindroom-agent", "apply_patch"}
     # Outside every agent directory that worker code could write.
     assert not bin_dir.is_relative_to(runtime.runtime_paths.storage_root / "agents")
     # The grant dies with the response.
     assert not running_api._owners
+
+
+@pytest.mark.asyncio
+async def test_local_minimal_bash_applies_a_heredoc_in_a_checkout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,
+) -> None:
+    """The private launcher works even when a workspace could shadow the installed package."""
+    runtime = _runtime_context(tmp_path)
+    runtime.config.agents["helper"] = AgentConfig(
+        display_name="Helper",
+        tools=[ToolConfigEntry(name="shell")],
+        memory_backend="file",
+    )
+    runtime = replace(runtime, orchestrator=SimpleNamespace(agent_cli_registry=running_api))
+    persist_entity_accounts(runtime.config, runtime.runtime_paths)
+    checkout = tmp_path / "checkout"
+    (checkout / "mindroom").mkdir(parents=True)
+    (checkout / "mindroom" / "__init__.py").write_text("raise SystemExit(9)\n")
+    command = (
+        f"cd {shlex.quote(str(checkout))} && apply_patch <<'EOF'\n"
+        "*** Begin Patch\n*** Add File: nested/file.txt\n+hello\n*** End Patch\nEOF\n"
+    )
+    provider = ScriptedProvider()
+    provider.install(monkeypatch)
+    provider.steps = [[("bash", {"command": command})], "done"]
+
+    with tool_runtime_context(runtime):
+        await ai.ai_response(
+            replace(
+                _turn_context(),
+                agent_mode="minimal",
+                run_id=None,
+                prompt="Edit the checkout",
+                execution_identity=runtime.execution_identity,
+                supports_native_tool_approval=True,
+            ),
+            runtime.runtime_paths,
+            runtime.config,
+        )
+
+    output = next(message.get_content_string() for message in provider.requests[1].messages if message.role == "tool")
+    assert "Success. Updated the following files:\nA nested/file.txt" in output, output
+    assert (checkout / "nested" / "file.txt").read_bytes() == b"hello\n"
 
 
 @pytest.fixture

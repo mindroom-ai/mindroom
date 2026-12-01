@@ -1727,6 +1727,13 @@
           "default": null,
           "description": "Directory for LLM request logs; defaults to mindroom_data/logs/llm_requests",
           "title": "Llm Request Log Dir"
+        },
+        "llm_request_log_retention_days": {
+          "default": 14,
+          "description": "Days of closed daily LLM request logs to keep; past days are zstd-compressed (.jsonl.zst) and files older than this many days are deleted (0 keeps compressed closed days indefinitely)",
+          "minimum": 0,
+          "title": "Llm Request Log Retention Days",
+          "type": "integer"
         }
       },
       "title": "DebugConfig",
@@ -3065,7 +3072,7 @@
             }
           ],
           "default": null,
-          "description": "Quiet time in seconds; null schedules just before the warm cache expires",
+          "description": "Quiet time in seconds; null schedules before expiry only on routes with a fixed prompt-cache TTL",
           "title": "Idle Seconds"
         },
         "threshold_tokens": {
@@ -3129,7 +3136,7 @@
             }
           ],
           "default": null,
-          "description": "Quiet time in seconds before warm-only idle compaction",
+          "description": "Quiet time override in seconds; explicit null schedules before expiry only on routes with a fixed prompt-cache TTL",
           "title": "Idle Seconds"
         },
         "threshold_tokens": {
@@ -7040,7 +7047,8 @@
       "$ref": "#/$defs/DebugConfig",
       "default": {
         "log_llm_requests": false,
-        "llm_request_log_dir": null
+        "llm_request_log_dir": null,
+        "llm_request_log_retention_days": 14
       },
       "description": "Debug and diagnostic settings"
     },
