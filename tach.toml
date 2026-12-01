@@ -359,6 +359,11 @@ expose = [
 ]
 
 [[modules]]
+path = "mindroom.agent_cli.apply_patch"
+depends_on = ["mindroom.atomic_file"]
+visibility = []
+
+[[modules]]
 path = "mindroom.agent_cli.main"
 depends_on = [
     "mindroom.agent_cli.ptc_runner",
