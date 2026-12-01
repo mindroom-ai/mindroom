@@ -393,6 +393,7 @@ async def _grant_room_memberships(
     tmp_path: Path,
     *,
     unqueryable_room: bool = False,
+    memberships: AgentReplyMembershipIndex | None = None,
 ) -> AgentReplyMembershipIndex:
     """Authorize the helper's callers through Alice's membership in a separate grant room.
 
@@ -412,7 +413,7 @@ async def _grant_room_memberships(
         members=[nio.RoomMember("@alice:example.org", None, None)],
         room_id=GRANT_ROOM_ID,
     )
-    memberships = AgentReplyMembershipIndex()
+    memberships = memberships or AgentReplyMembershipIndex()
     await refresh_memberships(memberships, config, runtime_paths, client)
     return memberships
 
@@ -4086,6 +4087,14 @@ async def test_call_transcript_memory_is_charged_to_the_callers_call(
     await manager.shutdown()
 
 
+def _install_call_bot(runtime: _MultiAgentOrchestrator) -> AgentBot:
+    """Register the call agent with its real bot and no running sync loop."""
+    user = AgentMatrixUser(agent_name="helper", display_name="Helper", user_id=BOT_USER, password=TEST_PASSWORD)
+    bot = AgentBot(user, rooms=[ROOM_ID], orchestrator=runtime)
+    runtime.fleet.add(bot.agent_name, bot)
+    return bot
+
+
 def _incoming_mem0_call_config(config: Config, reload: str) -> Config | None:
     if reload == "none":
         return None
@@ -4108,6 +4117,66 @@ def _incoming_mem0_call_config(config: Config, reload: str) -> Config | None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reload", ["deny-speech", "disable-calls", "unassign-agent"])
+async def test_bot_reconciles_call_manager_before_registering_callbacks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reload: str,
+) -> None:
+    """A manager built before a reload is exposed only if still configured, and only with live speech policy."""
+    config = _config()
+    incoming = config.model_copy(deep=True)
+    if reload == "deny-speech":
+        incoming.ai_policy = AIPolicyConfig(default="any", purposes={"speech": []})
+    elif reload == "disable-calls":
+        incoming.calls.enabled = False
+    else:
+        incoming.calls.agents.clear()
+    runtime = _MultiAgentOrchestrator(test_runtime_paths(tmp_path), config=config)
+    bot = _install_call_bot(runtime)
+    client = _client()
+    manager = _manager(client, FakeBridge(), tmp_path, config=config)
+    assert manager.voice_backend_available
+    building = asyncio.Event()
+    reloaded = asyncio.Event()
+
+    async def build_while_reloading(**kwargs: object) -> CallManager:
+        assert kwargs["config"] is config
+        building.set()
+        await reloaded.wait()
+        return manager
+
+    update_config = manager.update_config
+
+    def reconcile_before_install(config: Config) -> None:
+        assert bot.call_manager is None
+        assert config is incoming
+        update_config(config)
+
+    monkeypatch.setattr("mindroom.bot.maybe_build_call_manager", build_while_reloading)
+    monkeypatch.setattr(manager, "update_config", reconcile_before_install)
+    with patch.object(manager, "shutdown", wraps=manager.shutdown) as shutdown:
+        registration = asyncio.create_task(bot._register_call_manager_callbacks(client))
+        try:
+            await asyncio.wait_for(building.wait(), timeout=5)
+            runtime._publish_config(ConfigUpdatePlan(new_config=incoming), staged=None)
+        finally:
+            reloaded.set()
+            await registration
+
+    if reload == "deny-speech":
+        shutdown.assert_not_awaited()
+        assert bot.call_manager is manager
+        assert not manager.voice_backend_available
+        client.add_to_device_callback.assert_called_once()
+        await manager.shutdown()
+    else:
+        shutdown.assert_awaited_once_with()
+        assert bot.call_manager is None
+        client.add_to_device_callback.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
 @pytest.mark.parametrize("reload", ["none", "deny-all", "replace-embedder", "replace-llm", "unchanged-trust"])
 async def test_mem0_call_ended_by_shutdown_flushes_transcript_and_honors_policy(
@@ -4126,39 +4195,25 @@ async def test_mem0_call_ended_by_shutdown_flushes_transcript_and_honors_policy(
     client.room_get_state.return_value = _state_response(_remote_member_event(), _agent_call_state_event())
     bridge = FakeBridge()
     runtime = _MultiAgentOrchestrator(test_runtime_paths(tmp_path), config=config)
-    memberships = await _grant_room_memberships(config, client, tmp_path) if reload != "none" else None
+    if reload != "none":
+        await _grant_room_memberships(config, client, tmp_path, memberships=runtime.agent_reply_memberships)
     incoming = _incoming_mem0_call_config(config, reload)
-    gate = runtime.response_admission_gate
-    manager = _manager(
-        client,
-        bridge,
-        tmp_path,
-        config=config,
-        tool_support=_origin_tool_support(),
-        agent_reply_memberships=memberships,
-        response_admission_gate=gate,
-        policy_config_provider=lambda: effective_policy_config(runtime, runtime.config),
-    )
+    bot = _install_call_bot(runtime)
+    bot.client = client
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager._default_bridge_factory", lambda *_: bridge)
+    await bot._register_call_manager_callbacks(client)
+    manager = bot.call_manager
+    assert manager is not None
     await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
     transcript = _record_two_minute_exchange(bridge)
 
     if incoming is None:
         await manager.shutdown()
     else:
-        agent_user = AgentMatrixUser(
-            agent_name="helper",
-            display_name="Helper",
-            user_id=BOT_USER,
-            password=TEST_PASSWORD,
-        )
-        bot = AgentBot(agent_user, rooms=[ROOM_ID], orchestrator=runtime)
-        bot._call_manager = manager
-        runtime.fleet.add(bot.agent_name, bot)
 
         async def quiesce_and_revoke_grant() -> None:
             await AgentBot.quiesce_matrix_ingestion(bot)
-            assert memberships is not None
-            _leave_grant_room(memberships, config)
+            _leave_grant_room(runtime.agent_reply_memberships, config)
             await bot.revoke_reply_authorized_calls()
             assert bridge.closed  # Teardown happened before AgentBot.stop().
 
@@ -4167,11 +4222,11 @@ async def test_mem0_call_ended_by_shutdown_flushes_transcript_and_honors_policy(
         monkeypatch.setattr(runtime.fleet, "create", AsyncMock())
         monkeypatch.setattr(runtime, "_sync_runtime_support_services", AsyncMock())
         plan = ConfigUpdatePlan(new_config=incoming, restart=frozenset({bot.agent_name}))
-        assert gate.close_if_idle()
+        assert runtime.response_admission_gate.close_if_idle()
         try:
             await runtime._apply_config_update_plan(config, plan)
         finally:
-            gate.reopen()
+            runtime.response_admission_gate.reopen()
     await _drain_background_tasks(manager)
 
     assert bridge.closed is True
@@ -4186,7 +4241,7 @@ async def test_mem0_call_ended_by_shutdown_flushes_transcript_and_honors_policy(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["remove", "stop"])
-async def test_failed_reload_restores_the_surviving_call_managers_mem0_setting(
+async def test_failed_reload_clears_incoming_policy_for_surviving_call_manager(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     phase: str,
@@ -4195,8 +4250,7 @@ async def test_failed_reload_restores_the_surviving_call_managers_mem0_setting(
     config = _config()
     config.agents["helper"].memory_backend = "mem0"
     runtime = _MultiAgentOrchestrator(test_runtime_paths(tmp_path), config=config)
-    user = AgentMatrixUser(agent_name="helper", display_name="Helper", user_id=BOT_USER, password=TEST_PASSWORD)
-    bot = AgentBot(user, rooms=[ROOM_ID], orchestrator=runtime)
+    bot = _install_call_bot(runtime)
     client = _client()
     client.room_get_state.return_value = _state_response(_remote_member_event())
     bridge = FakeBridge()
@@ -4208,7 +4262,6 @@ async def test_failed_reload_restores_the_surviving_call_managers_mem0_setting(
         policy_config_provider=lambda: effective_policy_config(runtime, runtime.config),
     )
     bot._call_manager = manager
-    runtime.fleet.add(bot.agent_name, bot)
     await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
     _record_two_minute_exchange(bridge)
     add_memory = AsyncMock()

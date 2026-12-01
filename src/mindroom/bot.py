@@ -1756,9 +1756,10 @@ class AgentBot:
 
     async def _register_call_manager_callbacks(self, client: nio.AsyncClient) -> None:
         """Build the optional call manager and wire its Matrix callbacks."""
-        self._call_manager = await maybe_build_call_manager(
+        initial_config = self.config
+        call_manager = await maybe_build_call_manager(
             agent_name=self.agent_name,
-            config=self.config,
+            config=initial_config,
             client=client,
             runtime_paths=self.runtime_paths,
             ssl_verify=constants.runtime_matrix_ssl_verify(self.runtime_paths),
@@ -1770,10 +1771,17 @@ class AgentBot:
             policy_config_provider=lambda: effective_policy_config(self.orchestrator, self.config),
         )
 
-        call_manager = self._call_manager
         if call_manager is None:
             return
 
+        # Installing the call extra may have yielded while a new config was published.
+        config = self.config
+        if config is not initial_config:
+            if not config.calls.enabled or self.agent_name not in config.calls.agents:
+                await call_manager.shutdown()
+                return
+            call_manager.update_config(config)
+        self._call_manager = call_manager
         client.add_to_device_callback(
             _create_best_effort_task_wrapper(
                 call_manager.on_to_device_event,

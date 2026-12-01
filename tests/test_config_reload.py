@@ -85,7 +85,7 @@ from tests.test_personal_agents_config import _entry as personal_agent_entry
 from tests.test_plugins import _write_import_task_plugin
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Awaitable, Callable, Iterable
     from collections.abc import Set as AbstractSet
 
     from mindroom.constants import RuntimePaths
@@ -3384,6 +3384,54 @@ async def test_replacing_an_agent_unreadies_only_rooms_it_observes() -> None:
     assert set(orchestrator.agent_bots) == {ROUTER_AGENT_NAME, "other"}
     bots[ROUTER_AGENT_NAME].stop.assert_not_awaited()
     fence_every_room.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_startup_embedder_health_uses_policy_reloaded_during_first_sync(tmp_path: Path) -> None:
+    """Startup schedules its health probe with the config a reload published while it waited for Matrix."""
+    config = _runtime_bound_config(Config(server_emoji={"enabled": True}), tmp_path)
+    incoming = config.model_copy(update={"ai_policy": AIPolicyConfig(default="any", purposes={"embedding": []})})
+    runtime = _MultiAgentOrchestrator(runtime_paths_for(config), config=config)
+    install_bots(runtime, {"general": AsyncMock(spec=AgentBot, agent_name="general", running=False)})
+
+    async def publish_config(_previous: Config, plan: ConfigUpdatePlan) -> bool:
+        runtime._publish_config(plan, staged=None)
+        return False
+
+    async def reload_during_sync(*_args: object, **_kwargs: object) -> bool:
+        assert await runtime.config_reload._update_config() is False
+        assert runtime.config is incoming
+        return True
+
+    async def stop_after_probe(*_args: object, **_kwargs: object) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        assert task.get_name() == "embedder_startup_health_check"
+        assert runtime._runtime_shutdown_event is not None
+        runtime._runtime_shutdown_event.set()
+
+    probe = AsyncMock(side_effect=stop_after_probe)
+
+    def check_health(cfg: Config, runtime_paths: RuntimePaths, *, reason: str) -> Awaitable[None]:
+        assert runtime.config_reload._response_admission_apply_lock.locked()
+        return probe(cfg, runtime_paths, reason=reason)
+
+    with (
+        patch("mindroom.orchestrator.wait_for_matrix_homeserver", new=AsyncMock()),
+        patch.object(runtime, "_end_unconfigured_entity_replies", new=AsyncMock()),
+        patch.object(runtime, "_start_runtime_support", new=AsyncMock()),
+        patch.object(runtime.fleet, "start_sync"),
+        patch.object(runtime._startup_maintenance, "start"),
+        patch.object(runtime.config_reload, "load_config", return_value=published_config_load(incoming)),
+        patch.object(runtime.config_reload, "apply_update_plan", new=publish_config),
+        patch.object(runtime, "_wait_for_first_syncs", side_effect=reload_during_sync) as wait_for_sync,
+        patch("mindroom.orchestrator.check_embedder_health", new=check_health),
+    ):
+        await asyncio.wait_for(runtime._start_runtime(), timeout=5)
+
+    wait_for_sync.assert_awaited_once()
+    probe.assert_awaited_once_with(incoming, runtime.runtime_paths, reason="startup")
+    assert probe.await_args.args[0] is incoming
 
 
 @pytest.mark.asyncio

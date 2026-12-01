@@ -352,6 +352,51 @@ async def test_finalize_checks_mem0_policy_after_reading_the_transcript(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("during_reload", [False, True], ids=["hang-up", "reload-teardown"])
+async def test_finalize_reports_mem0_policy_denials_without_extracting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    during_reload: bool,
+) -> None:
+    """Normal and reload hang-ups flush locally and report the refused destination once per policy."""
+    config = _config()
+    if during_reload:
+        # Only the replacement embedder has live trust; it cannot authorize the call's retained host.
+        config.memory.embedder.tags = ["trusted"]
+        incoming = config.model_copy(deep=True)
+        incoming.memory.embedder.config.host = "https://new-embedder.example.test"
+        incoming.ai_policy = AIPolicyConfig(default="any", purposes={"embedding": ["trusted"]})
+
+        def incoming_policy() -> Config:
+            return incoming
+
+        policy_config_provider = incoming_policy
+        expected_denial = ("memory.embedder", "embedding")
+    else:
+        config.ai_policy = AIPolicyConfig(default="any", purposes={"memory": []})
+        policy_config_provider = None
+        expected_denial = ("memory.llm", "memory")
+
+    add_memory = AsyncMock()
+    monkeypatch.setattr(transcript_module, "add_agent_memory", add_memory)
+    with capture_logs() as logs:
+        for _ in range(2):
+            transcript = _transcript(tmp_path, config)
+            transcript.record("user", "Ping", time.time())
+            await transcript.finalize(
+                config=config,
+                runtime_paths=test_runtime_paths(tmp_path),
+                policy_config_provider=policy_config_provider,
+            )
+            assert transcript.path.read_text(encoding="utf-8").endswith("**user**: Ping\n")
+
+    add_memory.assert_not_awaited()
+    assert [(log["destination"], log["purpose"]) for log in logs if log["event"] == "ai_policy_blocked"] == [
+        expected_denial,
+    ]
+
+
+@pytest.mark.asyncio
 async def test_file_memory_stores_workspace_relative_reference(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

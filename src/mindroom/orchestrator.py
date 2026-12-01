@@ -1263,15 +1263,15 @@ class _MultiAgentOrchestrator:
                 ):
                     return
 
-            create_background_task(
-                check_embedder_health(config, self.runtime_paths, reason="startup"),
-                name="embedder_startup_health_check",
-            )
             # The wait above holds no apply lock; a replacement that began during it finishes before this, and
             # none begins until startup acknowledged, reopened admission and captured the service's ready hooks.
             async with apply_lock:
                 if runtime_shutdown_event.is_set():
                     return
+                create_background_task(
+                    check_embedder_health(self.config, self.runtime_paths, reason="startup"),
+                    name="embedder_startup_health_check",
+                )
                 self.config_reload.startup_published(config)
                 if not self._stopping:
                     bind_tool_approval_decisions(self)

@@ -366,7 +366,8 @@ async def create_memory_instance(
                 from mem0.llms.configs import LlmConfig  # noqa: PLC0415
                 from mem0.utils.factory import LlmFactory  # noqa: PLC0415
 
-                # Mem0 constructs an LLM even for reads. Register an inert slot and bypass the built-in provider-name validator.
+                # Mem0 constructs an LLM even for reads.
+                # Register an inert slot and bypass the built-in provider-name validator.
                 provider = "mindroom-no-llm"
                 LlmFactory.provider_to_class.setdefault(provider, (f"{__name__}._Mem0NoLLM", BaseLlmConfig))
                 config_dict["llm"] = LlmConfig.model_construct(provider=provider)

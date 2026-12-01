@@ -12,12 +12,19 @@ import math
 import os
 import re
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from mindroom.ai_policy import is_mem0_extraction_allowed
+from mindroom.ai_policy import (
+    AIPolicyError,
+    is_mem0_extraction_allowed,
+    require_embedder_allowed,
+    require_mem0_llm_allowed,
+    retained_destination,
+)
 from mindroom.config.resolution import memory_backend as agent_memory_backend
 from mindroom.logging_config import get_logger
 from mindroom.matrix_rtc.spoken_turns import spoken_continuation
@@ -37,6 +44,22 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 _TRANSCRIPT_DIRNAME = "calls"
+
+
+def _report_mem0_extraction_denial(config: Config, effective_config: Config) -> None:
+    """Report the first refused destination as Mem0 would, using live trust for the call's pinned endpoints."""
+    if effective_config is not config:
+        llm = config.memory.llm
+        memory = config.memory.model_copy(
+            update={
+                "embedder": retained_destination(config.memory.embedder, effective_config.memory.embedder),
+                "llm": retained_destination(llm, effective_config.memory.llm) if llm is not None else None,
+            },
+        )
+        effective_config = effective_config.model_copy(update={"memory": memory})
+    with suppress(AIPolicyError):
+        require_embedder_allowed(effective_config)
+        require_mem0_llm_allowed(effective_config)
 
 
 def _new_call_transcript_path(base: Path, *, room_id: str, started_at: datetime) -> Path:
@@ -292,6 +315,7 @@ class CallTranscript:
                 memory_content = f"{summary}\n\n{redact_memory_text(transcript.decode('utf-8', errors='replace'))}"
                 effective_config = policy_config_provider() if policy_config_provider is not None else config
                 if not is_mem0_extraction_allowed(config, effective_config):
+                    _report_mem0_extraction_denial(config, effective_config)
                     return
             await add_agent_memory(
                 memory_content,
