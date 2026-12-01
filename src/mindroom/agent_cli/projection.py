@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from mindroom.agent_cli.json_io import canonical_json
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.llm.media import File
@@ -100,6 +101,25 @@ def _bound_saved_preview(result: object) -> object:
         if not preview:
             break
     return result
+
+
+def project_tool_search(items: list[dict[str, object]]) -> dict[str, object] | None:
+    """Keep the largest ranked prefix that fits the wire budget, or None if no item can fit."""
+    size = len(canonical_json({"items": []}))
+    truncation_bytes = len(canonical_json({"items": [], "truncated": True})) - size
+    fitting = 0
+    for index, item in enumerate(items):
+        try:
+            size += len(canonical_json(item).encode()) + bool(index)  # Comma between items.
+        except ValueError:
+            break  # This item alone exceeds a whole wire envelope.
+        if size > _INLINE_BUDGET:
+            break
+        if size + truncation_bytes <= _INLINE_BUDGET:
+            fitting = index + 1
+    else:
+        return {"items": items}
+    return {"items": items[:fitting], "truncated": True} if fitting else None
 
 
 def register_cli_media(

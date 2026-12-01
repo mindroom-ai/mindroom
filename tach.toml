@@ -321,6 +321,7 @@ depends_on = ["mindroom.json_utils"]
 visibility = [
     "mindroom.agent_cli.client",
     "mindroom.agent_cli.main",
+    "mindroom.agent_cli.projection",
     "mindroom.agent_cli.protocol",
     "mindroom.agent_cli.turn",
     "mindroom.api.agent_cli",
@@ -330,6 +331,7 @@ visibility = [
 from = ["mindroom.agent_cli.json_io"]
 expose = [
     "MAX_ENVELOPE_BYTES",
+    "MAX_LONG_POLL_SECONDS",
     "MAX_RAW_RESULT_BYTES",
     "canonical_json",
     "read_json",
@@ -377,6 +379,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.agent_cli.projection"
 depends_on = [
+    "mindroom.agent_cli.json_io",
     "mindroom.agent_cli.shell_contract",
     "mindroom.tool_system.output_files",
     "mindroom.tool_system.tool_function",
@@ -392,6 +395,7 @@ visibility = [
 from = ["mindroom.agent_cli.projection"]
 expose = [
     "project_cli_result",
+    "project_tool_search",
     "register_cli_media",
     "schema_context_document",
 ]
@@ -912,6 +916,7 @@ depends_on = [
     "mindroom.run_storage",
     "mindroom.tool_jobs.notices",
     "mindroom.tool_jobs.settings",
+    "mindroom.tool_system.agent_tool_calls",
     "mindroom.tool_system.context_bound_streams",
     "mindroom.tool_system.events",
     "mindroom.tool_system.runtime_context",
@@ -14079,6 +14084,7 @@ expose = [
     "execute_agent_tool_call",
     "execute_agent_shell_call",
     "cli_dispatch_active",
+    "cli_dispatch_scope",
     "structured_result_preview",
 ]
 

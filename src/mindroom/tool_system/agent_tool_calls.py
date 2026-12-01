@@ -65,9 +65,9 @@ def cli_dispatch_active() -> bool:
 
 
 @contextmanager
-def cli_dispatch_scope() -> Iterator[None]:
-    """Mark this context as executing a CLI-dispatched tool call, which ``cli_dispatch_active`` reports."""
-    token = _INNER.set(True)
+def cli_dispatch_scope(*, active: bool = True) -> Iterator[None]:
+    """Mark a CLI-dispatched tool call, or mask the marker when starting a separate response."""
+    token = _INNER.set(active)
     try:
         yield
     finally:
