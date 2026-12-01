@@ -550,7 +550,8 @@ class ConfigReloadLifecycle:
         try:
             updated = await self._update_config()
         except Exception:
-            self.status = ConfigReloadStatus(status="failed", fingerprint=self.status.fingerprint)
+            if self.status.status != "failed":
+                self.status = ConfigReloadStatus(status="failed", fingerprint=self.status.fingerprint)
             logger.exception("Configuration update failed; will retry if a new change is queued")
             return
         if updated is None:

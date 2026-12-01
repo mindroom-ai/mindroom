@@ -8427,9 +8427,9 @@ depends_on = [
     "mindroom.config.runtime",
     "mindroom.config.schema_hints",
     "mindroom.event_journal.opening",
+    "mindroom.tool_jobs.settings",
     "mindroom.logging_config",
     "mindroom.redaction",
-    "mindroom.startup_pinned_settings",
     "mindroom.yaml_io",
 ]
 
@@ -15282,6 +15282,7 @@ visibility = [
     "mindroom.agents",
     "mindroom.ai",
     "mindroom.approval.execution",
+    "mindroom.commands.config_commands",
     "mindroom.delegation.execution",
     "mindroom.startup_pinned_settings",
     "mindroom.teams",
@@ -19238,11 +19239,7 @@ depends_on = ["mindroom.logging_config", "mindroom.orchestration.runtime"]
 [[modules]]
 path = "mindroom.startup_pinned_settings"
 depends_on = ["mindroom.event_journal.opening", "mindroom.tool_jobs.settings"]
-visibility = [
-    "mindroom.api.config_lifecycle",
-    "mindroom.commands.config_commands",
-    "mindroom.orchestration.config_lifecycle",
-]
+visibility = ["mindroom.api.config_lifecycle", "mindroom.orchestration.config_lifecycle"]
 
 [[modules]]
 path = "mindroom.steward_duties"

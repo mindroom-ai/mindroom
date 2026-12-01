@@ -28,7 +28,6 @@ includes.
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
 from typing import Any, Never, cast
@@ -42,11 +41,15 @@ _YAML_SUFFIXES = (".yaml", ".yml")
 
 
 class ConfigIncludeError(yaml.YAMLError):
-    """User-facing error for an invalid config YAML root or ``!include`` tag."""
+    """User-facing error raised when resolving config ``!include`` tags fails."""
 
 
 class ConfigRootTypeError(ConfigIncludeError):
     """User-facing error when the top-level config YAML document is not a mapping."""
+
+    def __init__(self, message: str, *, tree_fingerprint: str) -> None:
+        super().__init__(message)
+        self.tree_fingerprint = tree_fingerprint
 
 
 class _IncludeLoader(SafeLoader):  # ty: ignore[unsupported-base] - both safe loader variants have the same interface
@@ -400,60 +403,32 @@ _IncludeLoader.add_constructor("!include_dir_merge_list", _construct_include_dir
 _IncludeLoader.add_constructor("!include_dir_merge_named", _construct_include_dir_merge_named)
 
 
-@dataclass(frozen=True)
-class _PartialSourceEvidence:
-    """The source facts observed before a failed load."""
-
-    files: frozenset[Path]
-    uses_includes: bool | None
-    source_fingerprint: str | None = None
-
-
-def _partial_source_evidence(exc: BaseException) -> _PartialSourceEvidence | None:
-    """Read the loader's optional metadata from an exception of any type."""
-    evidence = getattr(exc, "_config_partial_source_evidence", None)
-    return evidence if isinstance(evidence, _PartialSourceEvidence) else None
-
-
 def attach_partial_source_files(
     exc: BaseException,
     files: frozenset[Path],
     *,
     uses_includes: bool | None = None,
-    source_fingerprint: str | None = None,
 ) -> None:
     """Record on ``exc`` the config files a failed load had read before raising.
 
     Reload watchers use this set to keep covering include files that a broken
     edit referenced, so fixing them still triggers a retry reload.
-    The fingerprint, when known, identifies the complete source tree for publication.
     """
-    previous = _partial_source_evidence(exc)
-    if previous is not None:
-        if uses_includes is None:
-            uses_includes = previous.uses_includes
-        if source_fingerprint is None:
-            source_fingerprint = previous.source_fingerprint
-    evidence = _PartialSourceEvidence(files, uses_includes, source_fingerprint)
-    exc._config_partial_source_evidence = evidence  # ty: ignore[missing-attribute]
+    exc.partial_source_files = files  # ty: ignore[missing-attribute]
+    if uses_includes is not None:
+        exc.config_uses_includes = uses_includes  # ty: ignore[missing-attribute]
 
 
 def partial_source_files(exc: BaseException) -> frozenset[Path] | None:
     """Return the config files a failed load read before raising ``exc``, if recorded."""
-    evidence = _partial_source_evidence(exc)
-    return evidence.files if evidence is not None else None
+    files = getattr(exc, "partial_source_files", None)
+    return files if isinstance(files, frozenset) else None
 
 
 def partial_source_uses_includes(exc: BaseException) -> bool | None:
     """Return include usage observed before a failed parse, if recorded."""
-    evidence = _partial_source_evidence(exc)
-    return evidence.uses_includes if evidence is not None else None
-
-
-def partial_source_fingerprint(exc: BaseException) -> str | None:
-    """Return the complete tree's publication fingerprint, if known despite the failure."""
-    evidence = _partial_source_evidence(exc)
-    return evidence.source_fingerprint if evidence is not None else None
+    uses_includes = getattr(exc, "config_uses_includes", None)
+    return uses_includes if isinstance(uses_includes, bool) else None
 
 
 def load_yaml_config_source_with_digests(
@@ -488,13 +463,8 @@ def load_yaml_config_source_with_digests(
         data = {}
     if not isinstance(data, dict):
         msg = f"Configuration root in '{top.name}' must be a YAML mapping, got {type(data).__name__}"
-        exc = ConfigRootTypeError(msg)
-        attach_partial_source_files(
-            exc,
-            frozenset(files_read),
-            uses_includes=uses_includes,
-            source_fingerprint=source_files_fingerprint(top, files_read),
-        )
+        exc = ConfigRootTypeError(msg, tree_fingerprint=source_files_fingerprint(top, files_read))
+        attach_partial_source_files(exc, frozenset(files_read), uses_includes=uses_includes)
         raise exc
     return data, files_read, uses_includes
 

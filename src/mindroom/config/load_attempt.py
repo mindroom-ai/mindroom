@@ -13,9 +13,9 @@ from mindroom.config.main import (
 )
 from mindroom.config.runtime import validate_loaded_config_source
 from mindroom.config.yaml_includes import (
+    ConfigRootTypeError,
     load_yaml_config_source_with_digests,
     partial_source_files,
-    partial_source_fingerprint,
     partial_source_uses_includes,
     source_files_fingerprint,
 )
@@ -121,8 +121,8 @@ def load_config_attempt(runtime_paths: RuntimePaths) -> ConfigLoad:
             source_files = partial_source_files(exc)
         if uses_includes is None:
             uses_includes = partial_source_uses_includes(exc)
-        if parsed_fingerprint is None and (complete_fp := partial_source_fingerprint(exc)) is not None:
-            source_fingerprint = complete_fp
+        if isinstance(exc, ConfigRootTypeError):
+            source_fingerprint = exc.tree_fingerprint
         error = exc
         failure_receipt_fingerprint = parsed_fingerprint
     except Exception as exc:

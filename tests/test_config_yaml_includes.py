@@ -23,11 +23,11 @@ from mindroom.config.main import iter_config_validation_messages
 from mindroom.config.runtime import load_config, load_config_or_user_error
 from mindroom.config.yaml_includes import (
     ConfigIncludeError,
+    ConfigRootTypeError,
     attach_partial_source_files,
     load_yaml_config_source,
     load_yaml_config_source_with_digests,
     partial_source_files,
-    partial_source_fingerprint,
     partial_source_uses_includes,
 )
 from mindroom.constants import resolve_runtime_paths
@@ -580,13 +580,13 @@ class TestPartialSourceFiles:
 
         with pytest.raises(ConfigIncludeError, match=diagnostic) as exc_info:
             load_yaml_config_source_with_digests(path)
-        assert partial_source_files(exc_info.value) == files
-        assert partial_source_uses_includes(exc_info.value) is uses_includes
-        fingerprint = partial_source_fingerprint(exc_info.value)
-        assert fingerprint is not None
-        attach_partial_source_files(exc_info.value, frozenset(files))
-        assert partial_source_uses_includes(exc_info.value) is uses_includes
-        assert partial_source_fingerprint(exc_info.value) == fingerprint
+        exc = exc_info.value
+        assert isinstance(exc, ConfigRootTypeError)
+        assert exc.tree_fingerprint
+        assert partial_source_files(exc) == files
+        assert partial_source_uses_includes(exc) is uses_includes
+        attach_partial_source_files(exc, frozenset(files))
+        assert partial_source_uses_includes(exc) is uses_includes
 
         config, error = load_config_or_user_error(runtime_paths)
         assert config is None
@@ -597,7 +597,7 @@ class TestPartialSourceFiles:
         assert isinstance(attempt.error, ConfigIncludeError)
         assert attempt.source_files == files
         assert attempt.uses_includes is uses_includes
-        assert attempt.source_fingerprint == fingerprint
+        assert attempt.source_fingerprint == exc.tree_fingerprint
         assert attempt.failure_receipt_fingerprint is None
 
     def test_parse_time_failure_carries_files_read_so_far(self, tmp_path: Path) -> None:
@@ -613,7 +613,7 @@ class TestPartialSourceFiles:
             {config_path.resolve(), good.resolve(), bad.resolve()},
         )
         assert partial_source_uses_includes(exc_info.value) is True
-        assert partial_source_fingerprint(exc_info.value) is None
+        assert not isinstance(exc_info.value, ConfigRootTypeError)
 
     def test_validation_time_failure_carries_the_full_file_set(self, tmp_path: Path) -> None:
         """A parsed-but-invalid config exposes the complete source set on the exception."""
