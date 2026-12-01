@@ -301,6 +301,12 @@ class _Conversation:
             if (message := self._pending_messages.get(event_id)) is not None and message.mode is MidTurnMode.STEER
         }
 
+    def _is_requester_steer_event(self, event_id: str) -> bool:
+        if event_id not in self.active_requester_event_ids:
+            return False
+        message = self._pending_messages.get(event_id)
+        return message is not None and message.mode is MidTurnMode.STEER
+
     def has_interrupting_messages(self) -> bool:
         return any(message.mode is not MidTurnMode.QUEUE for message in self._pending_messages.values())
 
@@ -495,7 +501,7 @@ class QueuedHumanNoticeReservation:
         if not self._active:
             return self._stopped_reply or self._explicit_steer
         event_id = self._source_event_id
-        return event_id in self._state.stopped_reply_event_ids or event_id in self._state.requester_steer_event_ids
+        return event_id in self._state.stopped_reply_event_ids or self._state._is_requester_steer_event(event_id)
 
     def update(self, response_envelope: MessageEnvelope, *, mentions_nobody: bool) -> None:
         """Show the running response's judge an edit of this waiting message; a released one stays released.
@@ -519,7 +525,7 @@ class QueuedHumanNoticeReservation:
         # A follow-up a requester split held back releases its notice before it dispatches, and still answers.
         event_id = self._source_event_id
         self._stopped_reply = event_id in self._state.stopped_reply_event_ids
-        self._explicit_steer = event_id in self._state.requester_steer_event_ids
+        self._explicit_steer = self._state._is_requester_steer_event(event_id)
         self.admitted_for_active_requester = event_id in self._state.active_requester_event_ids
         self._state.consume_waiting_human_message(event_id)
         self._active = False

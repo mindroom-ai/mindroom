@@ -136,13 +136,13 @@ class QueuedMessage:
         """Return visible Matrix IDs for the indicator, omitting hidden routes and synthetic reruns."""
         return self.routed_event_ids or ((self.event_id,) if self.event_id.startswith("$") else ())
 
-    def between_people(self, active_requester_id: str | None) -> bool:
+    def _between_people(self, active_requester_id: str | None) -> bool:
         """Return whether someone other than the active requester wrote this message, mentioning nobody."""
         return active_requester_id is not None and self.mentions_nobody and self.requester_id != active_requester_id
 
     def is_ambient_for(self, active_requester_id: str | None) -> bool:
         """Explicit Queue is not an ambient remark, even when unmentioned."""
-        return self.mode is not MidTurnMode.QUEUE and self.between_people(active_requester_id)
+        return self.mode is not MidTurnMode.QUEUE and self._between_people(active_requester_id)
 
 
 @dataclass
@@ -213,7 +213,7 @@ class MidTurnGate:
             if not current():
                 return MidTurnOutcome.PAUSE
             # Whether the agent answers another person's remark is decided after the reply, not promised here.
-            if not message.between_people(self.requester_id):
+            if not message._between_people(self.requester_id):
                 await self.acknowledge_queued(message)
         return MidTurnOutcome.WAIT if current() else MidTurnOutcome.PAUSE
 
@@ -243,7 +243,7 @@ class MidTurnGate:
                         raise asyncio.CancelledError
             if reason is not None:
                 # Unjudged, the reply wraps up, unless only other people's messages to nobody in particular wait.
-                if judge and all(message.between_people(self.requester_id) for message in pending):
+                if judge and all(message._between_people(self.requester_id) for message in pending):
                     outcome = MidTurnOutcome.WAIT
                 logger.info(
                     "Mid-turn judgment skipped",
