@@ -7,7 +7,7 @@ import hmac
 import re
 import secrets
 import time
-from urllib.parse import quote, unquote
+from urllib.parse import parse_qsl, quote, unquote
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
@@ -63,6 +63,14 @@ async def _published_report_response(
     *,
     redirect_static_site_to_slash: bool = False,
 ) -> Response:
+    # `request.url` is rebuilt from the decoded path, so a `#` or `?` in a file name would swallow its query.
+    query_string = request.scope["query_string"].decode("latin-1")
+    if _has_credential_query(query_string):
+        raise HTTPException(
+            status_code=400,
+            detail="Credential query parameters are not allowed in published report URLs.",
+            headers=_NO_STORE_HEADERS,
+        )
     if not published_reports_require_sign_in(api_runtime_paths(request)):
         return _public_report_asset_response(
             request,
@@ -81,8 +89,6 @@ async def _published_report_response(
         return response
     # A stale view link is replaced, keeping the asset it led to.
     asset = rest if view_link is not None else asset_path
-    # `request.url` is rebuilt from the decoded path, so a `#` or `?` in a file name would swallow its query.
-    query_string = request.scope["query_string"].decode("latin-1")
     query = f"?{query_string}" if query_string else ""
     try:
         await require_connections_user(request)
@@ -97,6 +103,14 @@ async def _published_report_response(
         f"/reports/public/{quote(slug, safe='')}/{_view_link(slug)}/{quote(asset or '')}{query}",
         status_code=303,
         headers=_NO_STORE_HEADERS,
+    )
+
+
+def _has_credential_query(query: str) -> bool:
+    """Detect credential parameter names after form decoding, with ASCII case-insensitive matching."""
+    return any(
+        name.isascii() and name.lower() in {"logintoken", "access_token"}
+        for name, _value in parse_qsl(query, keep_blank_values=True)
     )
 
 
@@ -184,11 +198,11 @@ def sign_in_landing(request: Request) -> RedirectResponse:
 
 
 def _way_back(cookie: str) -> str:
-    """Return the report page a return cookie names, or the portal unless it names a slug and a path inside it."""
+    """Return a safe report URL from the return cookie, or fall back to the portal."""
     way_back, separator, query = unquote(cookie).partition("?")
     slug, slash, quoted_asset = way_back.partition("/")
     asset = unquote(quoted_asset)
-    if not PUBLIC_REPORT_SLUG_RE.fullmatch(slug) or _leaves_report(asset):
+    if not PUBLIC_REPORT_SLUG_RE.fullmatch(slug) or _leaves_report(asset) or _has_credential_query(query):
         return "/connections/"
     return f"/reports/public/{slug}{slash}{quote(asset)}{separator}{query}"
 

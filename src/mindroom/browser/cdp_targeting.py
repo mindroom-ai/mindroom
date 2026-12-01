@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 if TYPE_CHECKING:
     import weakref
@@ -37,6 +37,9 @@ _SYNC_PAINT_FRAME_JS = """() => new Promise(resolve => {
 })"""
 
 _FILL_ELEMENT_JS = """function(val) {
+  if (!this.isConnected) {
+    throw new Error('Element is not attached to the DOM');
+  }
   if (typeof this.focus === 'function') this.focus();
   if (this.isContentEditable) {
     this.textContent = val;
@@ -55,6 +58,9 @@ _FILL_ELEMENT_JS = """function(val) {
 }"""
 
 _SELECT_OPTIONS_JS = """function(values) {
+  if (!this.isConnected) {
+    throw new Error('Element is not attached to the DOM');
+  }
   if (!(this instanceof HTMLSelectElement)) {
     throw new TypeError('Target element is not a <select> element');
   }
@@ -324,7 +330,11 @@ async def _cdp_click(
             cx, cy, _, _, _, _ = await _scroll_and_box(page, cdp, target.backend_dom_node_id, oopif_frame)
         except Exception:
             obj_id = await _resolve_object_id(cdp, target.backend_dom_node_id)
-            await _call_cdp_function(cdp, obj_id, "function() { this.click(); }")
+            await _call_cdp_function(
+                cdp,
+                obj_id,
+                "function() { if (!this.isConnected) throw new Error('Element is not attached to the DOM'); this.click(); }",
+            )
             return
     held: list[str] = []
     try:
@@ -368,7 +378,11 @@ async def _cdp_type(page: Page, target: ResolvedRef, text: str, *, slowly: bool,
                 await _cdp_send(cdp, "DOM.focus", {"backendNodeId": target.backend_dom_node_id})
             except Exception:
                 obj_id = await _resolve_object_id(cdp, target.backend_dom_node_id)
-                await _call_cdp_function(cdp, obj_id, "function() { this.focus(); }")
+                await _call_cdp_function(
+                    cdp,
+                    obj_id,
+                    "function() { if (!this.isConnected) throw new Error('Element is not attached to the DOM'); this.focus(); }",
+                )
         await page.keyboard.type(text, delay=75)
     else:
         await _cdp_fill(page, target, text)
@@ -457,20 +471,23 @@ async def dispatch_click(page: Page, target: ResolvedRef, request: Mapping[str, 
     if request.get("doubleClick") is True:
         click_kwargs["click_count"] = 2
     raw_button = request.get("button")
-    button = raw_button.strip() if isinstance(raw_button, str) and raw_button.strip() else None
-    if button is not None:
+    button: Literal["left", "middle", "right"] | None = None
+    if raw_button is not None:
+        if not isinstance(raw_button, str) or raw_button.strip() not in {"left", "middle", "right"}:
+            msg = f"Unsupported click button {raw_button!r}; supported: left, middle, right"
+            raise ValueError(msg)
+        button = cast("Literal['left', 'middle', 'right']", raw_button.strip())
         click_kwargs["button"] = button
     raw_modifiers = request.get("modifiers")
     modifiers = [str(m) for m in raw_modifiers] if isinstance(raw_modifiers, list) else []
     if isinstance(raw_modifiers, list):
         click_kwargs["modifiers"] = modifiers
     if target.needs_cdp_targeting:
-        cdp_btn: Literal["left", "middle", "right"] = button if button in {"left", "middle", "right"} else "left"
         await _cdp_click(
             page,
             target,
             click_count=int(click_kwargs.get("click_count", 1)),
-            button=cdp_btn,
+            button=button or "left",
             modifiers=modifiers,
         )
         return
