@@ -10,13 +10,14 @@ The module keeps its import surface lean so plugin code importing ``mindroom.plu
 from __future__ import annotations
 
 import inspect
+from collections.abc import Callable, Sequence  # noqa: TC003 - Toolkit.__init__ is introspected at runtime.
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, overload
 
 from mindroom.tool_system.context_scope import CurrentCall, current_call
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Mapping
 
     from mindroom.tool_system.construction import ToolConstruction
     from mindroom.tool_system.tool_function import ToolFunction

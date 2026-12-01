@@ -491,7 +491,9 @@ def verify_tool_configfields(  # noqa: C901, PLR0912, PLR0915
     )
     agno_params = {}
 
-    for name, param in init_signature.parameters.items():
+    # The base Toolkit constructor takes framework options, not authored settings for a registered tool.
+    constructor_parameters = () if tool_class.__init__ is Toolkit.__init__ else init_signature.parameters.items()
+    for name, param in constructor_parameters:
         if name == "self":
             continue
         # Skip **kwargs as it's for forward compatibility
