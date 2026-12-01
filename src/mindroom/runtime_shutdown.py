@@ -4,17 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import time
-from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator
+    from collections.abc import Awaitable, Callable
 
     from mindroom.cancellation import TaskCancelSource
-    from mindroom.config.main import Config
 
 __all__ = [
     "CONFIG_RELOAD_SHUTDOWN",
@@ -31,9 +29,7 @@ __all__ = [
     "ShutdownBudget",
     "StopReason",
     "close_at_process_shutdown",
-    "effective_policy_config",
     "gather_shutdown_phase",
-    "incoming_reload_config",
     "restart_reason_category_for",
     "run_process_shutdown_closers",
 ]
@@ -44,27 +40,6 @@ StopReason = Literal["restart", "entity_removed", "shutdown"]
 
 SYNC_SHUTDOWN_PREPARATION_TIMEOUT_SECONDS = 5.0
 RESPONSE_FINALIZATION_TIMEOUT_SECONDS = 15.0
-
-_INCOMING_RELOAD_CONFIGS: dict[int, Config] = {}
-
-
-@contextmanager
-def incoming_reload_config(owner: object, config: Config) -> Iterator[None]:
-    """Expose ``config`` as ``owner``'s incoming policy during reload teardown before publication.
-
-    Reloads are serialized per runtime under ``config_update_lock``, so this scope never nests for one owner.
-    """
-    key = id(owner)
-    _INCOMING_RELOAD_CONFIGS[key] = config
-    try:
-        yield
-    finally:
-        _INCOMING_RELOAD_CONFIGS.pop(key, None)
-
-
-def effective_policy_config(owner: object, fallback: Config) -> Config:
-    """Return ``owner``'s incoming reload config while teardown runs, otherwise ``fallback``."""
-    return _INCOMING_RELOAD_CONFIGS.get(id(owner), fallback)
 
 
 async def gather_shutdown_phase(

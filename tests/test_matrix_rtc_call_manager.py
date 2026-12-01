@@ -117,7 +117,6 @@ from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.registry import build_model_provider
 from mindroom.response_admission import ResponseAdmissionGate, admitted_response_decision
-from mindroom.runtime_shutdown import effective_policy_config, incoming_reload_config
 from mindroom.token_counting.counts import count
 from mindroom.token_counting.families import openai_model_counter
 from mindroom.tool_system.plugins import PluginGeneration, dispose_plugins
@@ -4251,7 +4250,7 @@ async def test_failed_reload_clears_incoming_policy_for_surviving_call_manager(
         bridge,
         tmp_path,
         config=config,
-        policy_config_provider=lambda: effective_policy_config(runtime, runtime.config),
+        policy_config_provider=lambda: runtime.effective_policy_config(runtime.config),
     )
     bot._call_manager = manager
     await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
@@ -4274,7 +4273,7 @@ async def test_failed_reload_clears_incoming_policy_for_surviving_call_manager(
     reload_task = asyncio.create_task(runtime._apply_config_update_plan(config, plan))
     try:
         await asyncio.wait_for(phase_started.wait(), timeout=1)
-        assert effective_policy_config(runtime, runtime.config) is incoming
+        assert runtime.effective_policy_config(runtime.config) is incoming
     finally:
         reload_task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -4282,7 +4281,7 @@ async def test_failed_reload_clears_incoming_policy_for_surviving_call_manager(
 
     dispose.assert_called_once_with(staged)
     assert runtime.config is config
-    assert effective_policy_config(runtime, config) is config
+    assert runtime.effective_policy_config(config) is config
     assert runtime.fleet.bots[bot.agent_name] is bot
     assert bot.call_manager is manager
     assert not bridge.closed
@@ -4299,11 +4298,11 @@ def test_incoming_reload_config_is_runtime_local(tmp_path: Path) -> None:
     second = _MultiAgentOrchestrator(test_runtime_paths(tmp_path / "second"), config=_config())
     incoming = first.config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
 
-    with incoming_reload_config(first, incoming):
-        assert effective_policy_config(first, first.config) is incoming
-        assert effective_policy_config(second, second.config) is second.config
+    with first._use_incoming_reload_config(incoming):
+        assert first.effective_policy_config(first.config) is incoming
+        assert second.effective_policy_config(second.config) is second.config
 
-    assert effective_policy_config(first, first.config) is first.config
+    assert first.effective_policy_config(first.config) is first.config
 
 
 @pytest.mark.asyncio
@@ -4365,7 +4364,7 @@ async def test_shutdown_keeps_the_real_file_memory_reference(
         bridge,
         tmp_path,
         config=config,
-        policy_config_provider=lambda: effective_policy_config(runtime, runtime.config),
+        policy_config_provider=lambda: runtime.effective_policy_config(runtime.config),
     )
     await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
     transcript = _record_two_minute_exchange(bridge)
@@ -4379,7 +4378,7 @@ async def test_shutdown_keeps_the_real_file_memory_reference(
     try:
         with (
             capture_logs() as logs,
-            incoming_reload_config(runtime, incoming) if incoming is not None else nullcontext(),
+            runtime._use_incoming_reload_config(incoming) if incoming is not None else nullcontext(),
         ):
             await manager.shutdown()
             await asyncio.gather(*scheduler._tasks.values(), return_exceptions=True)

@@ -56,6 +56,8 @@ class OrchestratorRuntime(SupportsRunningState, Protocol):
     @property
     def config(self) -> Config: ...  # noqa: D102
 
+    def effective_policy_config(self, fallback: Config) -> Config: ...  # noqa: D102
+
     @property
     def runtime_paths(self) -> RuntimePaths: ...  # noqa: D102
 

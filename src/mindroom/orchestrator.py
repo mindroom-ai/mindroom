@@ -6,7 +6,7 @@ import asyncio
 import signal
 import time
 from collections.abc import Awaitable, Callable
-from contextlib import AbstractAsyncContextManager, ExitStack, suppress
+from contextlib import AbstractAsyncContextManager, ExitStack, contextmanager, suppress
 from contextvars import Context
 from dataclasses import dataclass, field
 from functools import partial
@@ -84,9 +84,7 @@ from mindroom.response_admission import ResponseAdmissionGate
 from mindroom.runtime_shutdown import (
     CONFIG_RELOAD_SHUTDOWN,
     ORDERLY_SHUTDOWN,
-    effective_policy_config,
     gather_shutdown_phase,
-    incoming_reload_config,
     run_process_shutdown_closers,
 )
 from mindroom.runtime_state import (
@@ -167,7 +165,7 @@ from .thread_export.workspace_sync import WorkspaceThreadExportDeps, WorkspaceTh
 
 if TYPE_CHECKING:
     import socket
-    from collections.abc import Awaitable, Callable, Iterable, Mapping
+    from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
     from pathlib import Path
     from types import FrameType
 
@@ -318,6 +316,7 @@ class _MultiAgentOrchestrator:
     _tool_job_runtime: ToolJobRuntimeCoordinator = field(init=False, repr=False)
     _thread_export_runner: WorkspaceThreadExportRunner = field(init=False, repr=False)
     config_reload: ConfigReloadLifecycle = field(init=False)
+    _incoming_reload_config: Config | None = field(default=None, init=False, repr=False)
     _mcp_manager: MCPServerManager | None = field(default=None, init=False)
     _config_update_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     turn_recovery: TurnJournalRecovery = field(init=False, repr=False)
@@ -1037,10 +1036,24 @@ class _MultiAgentOrchestrator:
             finally:
                 await self._script_runtime.finish_reload()
 
+    @contextmanager
+    def _use_incoming_reload_config(self, config: Config) -> Iterator[None]:
+        """Expose incoming policy during reload teardown before publication."""
+        # The config update lock serializes reloads, so this scope never nests.
+        self._incoming_reload_config = config
+        try:
+            yield
+        finally:
+            self._incoming_reload_config = None
+
+    def effective_policy_config(self, fallback: Config) -> Config:
+        """Return the incoming config during reload teardown, otherwise the caller's config."""
+        return self._incoming_reload_config if self._incoming_reload_config is not None else fallback
+
     def _knowledge_refresh_config(self) -> Config:
         """Keep the published refresh config, or veto refreshes during teardown when AI policy or embedder changes."""
         published = self.config
-        incoming = effective_policy_config(self, published)
+        incoming = self.effective_policy_config(published)
         if incoming is published or (incoming.ai_policy is None and published.ai_policy is None):
             return published
         if incoming.ai_policy == published.ai_policy and incoming.memory.embedder == published.memory.embedder:
@@ -1484,7 +1497,7 @@ class _MultiAgentOrchestrator:
             async with self._paused_startup_maintenance() as will_replay_startup_maintenance:
                 staged = self._stage_plugins(plan)
                 try:
-                    with incoming_reload_config(self, plan.new_config):
+                    with self._use_incoming_reload_config(plan.new_config):
                         # Remove first, while these bots can still edit approval cards and before the owner can kick them.
                         unsettled_removals = await self.fleet.remove(plan.remove)
                         await self.fleet.stop(plan.restart | plan.stop, intent=CONFIG_RELOAD_SHUTDOWN)

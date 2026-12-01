@@ -63,7 +63,6 @@ from mindroom.runtime_shutdown import (
     ResponseShutdownTimeoutError,
     RuntimeShutdownIntent,
     ShutdownBudget,
-    effective_policy_config,
     restart_reason_category_for,
 )
 from mindroom.timestamp_formatting import format_timestamp_ms
@@ -1768,7 +1767,7 @@ class AgentBot:
             agent_reply_memberships=self._runtime_view.agent_reply_memberships,
             response_admission_gate=self._runtime_view.response_admission_gate,
             admission_fence=self._runtime_view.admission_fence,
-            policy_config_provider=lambda: effective_policy_config(self.orchestrator, self.config),
+            policy_config_provider=lambda: self.orchestrator.effective_policy_config(self.config),
         )
 
         if call_manager is None:

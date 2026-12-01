@@ -56,13 +56,7 @@ from mindroom.personal_agents import _append_personal_agent_roster_entry
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_sources import Owned, ResponseSources, SourceFate
-from mindroom.runtime_shutdown import (
-    CONFIG_RELOAD_SHUTDOWN,
-    ENTITY_REMOVED_SHUTDOWN,
-    SYNC_RESTART_SHUTDOWN,
-    effective_policy_config,
-    incoming_reload_config,
-)
+from mindroom.runtime_shutdown import CONFIG_RELOAD_SHUTDOWN, ENTITY_REMOVED_SHUTDOWN, SYNC_RESTART_SHUTDOWN
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.tool_system.plugins import PluginGeneration, PluginReloadResult, config_plugins
 from tests.bot_helpers import make_test_agent_bot
@@ -3452,7 +3446,7 @@ async def test_reload_passes_incoming_mem0_denial_to_replaced_and_removed_bots(b
 
     def assert_incoming_policy(runtime: _MultiAgentOrchestrator) -> None:
         assert runtime.config is old
-        effective = effective_policy_config(runtime, runtime.config)
+        effective = runtime.effective_policy_config(runtime.config)
         assert effective is new
         assert not is_mem0_extraction_allowed(old, effective)
 
@@ -3466,8 +3460,8 @@ async def test_reload_passes_incoming_mem0_denial_to_replaced_and_removed_bots(b
     bots["other"].stop.assert_awaited_once_with(shutdown_intent=ENTITY_REMOVED_SHUTDOWN)
     bots["general"].stop.assert_awaited_once_with(shutdown_intent=CONFIG_RELOAD_SHUTDOWN)
     assert runtime.config is new
-    assert effective_policy_config(runtime, runtime.config) is runtime.config
-    assert effective_policy_config(runtime, old) is old  # The override did not leak past publication.
+    assert runtime.effective_policy_config(runtime.config) is runtime.config
+    assert runtime.effective_policy_config(old) is old  # The override did not leak past publication.
 
 
 @pytest.mark.asyncio
@@ -3492,7 +3486,7 @@ async def test_knowledge_reindex_waits_for_publication_before_using_looser_polic
 
     try:
         with (
-            incoming_reload_config(runtime, incoming),
+            runtime._use_incoming_reload_config(incoming),
             pytest.raises(AIPolicyError, match="AI destinations or policy changed; retry after reload"),
         ):
             await scheduler.refresh_now("docs", config=incoming, runtime_paths=paths, force_reindex=True)
