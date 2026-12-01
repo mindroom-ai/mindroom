@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from typing import TYPE_CHECKING
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -33,6 +33,8 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+
+_UNAVAILABLE = "Subagent ID is not available in this conversation."
 
 
 @pytest.mark.asyncio
@@ -221,6 +223,7 @@ async def _save_handle(
     subagent_id: str,
     *,
     depth: int = 1,
+    workflow_run_id: str | None = None,
 ) -> None:
     child = replace(
         _self_child(config, owner),
@@ -228,6 +231,7 @@ async def _save_handle(
         subagent_id=subagent_id,
         session_id=f"delegate:leader:leader:{subagent_id}",
         depth=depth,
+        workflow_run_id=workflow_run_id,
         status="completed",
         result="Done",
     )
@@ -245,6 +249,7 @@ async def test_subagent_prefix_resolves_only_unique_owned_handle(tmp_path: Path)
     await _save_handle(paths, config, owner, own_first)
     await _save_handle(paths, config, replace(owner, requester_id="@other:example.org"), foreign_id)
     await _save_handle(paths, config, replace(owner, room_id="!other:example.org"), f"{prefix}{'7' * 24}")
+    await _save_handle(paths, config, replace(owner, session_id="other"), f"{prefix}{'6' * 24}")
     await _save_handle(paths, config, owner, deeper_id, depth=2)
 
     assert await resolve_subagent_id(prefix, owner=owner, runtime_paths=paths, depth=0) == own_first
@@ -255,9 +260,11 @@ async def test_subagent_prefix_resolves_only_unique_owned_handle(tmp_path: Path)
             runtime_paths=paths,
             depth=0,
         )
-    for invalid in (prefix[:7], prefix.upper(), "../c6256cac", "c6256ca*", "zzzzzzzz"):
-        with pytest.raises(SubagentSessionError, match="not available"):
+    for invalid in (prefix[:7], prefix.upper(), "../c6256cac", prefix + "*", prefix + "a" * 29, "abcdef012"):
+        with pytest.raises(SubagentSessionError) as exc_info:
             await resolve_subagent_id(invalid, owner=owner, runtime_paths=paths, depth=0)
+        assert str(exc_info.value) == _UNAVAILABLE
+        assert (exc_info.value.unavailable, exc_info.value.hint) == (True, False)
 
     await _save_handle(paths, config, owner, own_second)
     with pytest.raises(SubagentSessionError) as exc_info:
@@ -265,6 +272,52 @@ async def test_subagent_prefix_resolves_only_unique_owned_handle(tmp_path: Path)
     msg = str(exc_info.value)
     assert f'Subagent ID prefix "{prefix}" matches several subagents in this conversation:' in msg
     assert {own_first in msg, own_second in msg, foreign_id not in msg, deeper_id not in msg} == {True}
+
+    with pytest.raises(SubagentSessionError) as exc_info:
+        await resolve_subagent_id(prefix + "0", owner=owner, runtime_paths=paths, depth=0)
+    assert str(exc_info.value) == f'{_UNAVAILABLE} Subagents matching prefix "{prefix}": {own_first}, {own_second}.'
+    assert (exc_info.value.unavailable, exc_info.value.hint) == (True, True)
+
+
+@pytest.mark.asyncio
+async def test_mangled_subagent_ids_suggest_the_owned_handle(tmp_path: Path) -> None:
+    """Typos never resolve automatically, even with a single owned candidate."""
+    paths, owner = _runtime_paths(tmp_path), _identity()
+    config = Config(agents={"leader": AgentConfig(display_name="Leader")})
+    owned, spliced = "fcbb936a12a84a00bdec53ffc1a742a8", "fcbb936a12a847108eebc37c53924264"
+    await _save_handle(paths, config, owner, owned)
+    options = {"owner": owner, "runtime_paths": paths, "depth": 0}
+    assert await resolve_subagent_id(spliced, **options) == spliced
+    with pytest.raises(SubagentSessionError) as exc_info:
+        await load_subagent(spliced, config=config, **options)
+    assert str(exc_info.value) == f'{_UNAVAILABLE} Did you mean "{owned}"?'
+    assert (exc_info.value.unavailable, exc_info.value.hint) == (True, True)
+    for typo in (owned[:-2] + "0", owned + "0", str(UUID(owned))):
+        with pytest.raises(SubagentSessionError) as exc_info:
+            await resolve_subagent_id(typo, **options)
+        assert str(exc_info.value) == f'{_UNAVAILABLE} Did you mean "{owned}"?'
+        assert (exc_info.value.unavailable, exc_info.value.hint) == (True, True)
+
+
+@pytest.mark.asyncio
+async def test_subagent_prefix_and_hints_can_exclude_workflow_handles(tmp_path: Path) -> None:
+    """Only the regular child is discoverable, but explicitly naming the workflow child gives no hint."""
+    paths, owner = _runtime_paths(tmp_path), _identity()
+    config = Config(agents={"leader": AgentConfig(display_name="Leader")})
+    prefix = "deadbeef"
+    owned, workflow = (prefix + digit * 24 for digit in ("1", "2"))
+    await _save_handle(paths, config, owner, owned)
+    await _save_handle(paths, config, owner, workflow, workflow_run_id="wf")
+    options = {"owner": owner, "runtime_paths": paths, "depth": 0, "exclude_workflow": True}
+    assert await resolve_subagent_id(prefix, **options) == owned
+    with pytest.raises(SubagentSessionError) as exc_info:
+        await resolve_subagent_id(workflow[:9], **options)
+    assert str(exc_info.value) == f'{_UNAVAILABLE} Did you mean "{owned}"?'
+    assert (exc_info.value.unavailable, exc_info.value.hint) == (True, True)
+    with pytest.raises(SubagentSessionError) as exc_info:
+        await load_subagent(workflow, config=config, **options)
+    assert str(exc_info.value) == _UNAVAILABLE
+    assert (exc_info.value.unavailable, exc_info.value.hint) == (True, False)
 
 
 @pytest.mark.asyncio
@@ -293,6 +346,9 @@ async def test_subagent_prefix_skips_corrupt_and_symlinked_siblings(tmp_path: Pa
         (root / f"{sid}{suffix}").unlink(missing_ok=True)
         (root / f"{sid}{suffix}").symlink_to(ext)
     assert await resolve_subagent_id(prefix, owner=owner, runtime_paths=paths, depth=0) == clean_own
+    with pytest.raises(SubagentSessionError) as exc_info:
+        await resolve_subagent_id(prefix + "0", owner=owner, runtime_paths=paths, depth=0)
+    assert str(exc_info.value) == f'{_UNAVAILABLE} Did you mean "{clean_own}"?'
 
     await symlink_handle(f"cafebabe{'0' * 24}")
     with pytest.raises(SubagentSessionError, match="not available"):
@@ -300,5 +356,6 @@ async def test_subagent_prefix_skips_corrupt_and_symlinked_siblings(tmp_path: Pa
 
     (root / f"{clean_own}.lock").unlink(missing_ok=True)
     (root / f"{clean_own}.lock").symlink_to(ext)
+    await _save_handle(paths, config, owner, f"{prefix}{'7' * 24}")
     with pytest.raises(SubagentSessionError, match="symlinks"):
         await load_subagent(clean_own, owner=owner, config=config, runtime_paths=paths, depth=0)
