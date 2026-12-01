@@ -1,6 +1,8 @@
 # `pre-commit install` also installs the commit-msg hook; hooks without explicit stages still run only before commits.
 default_install_hook_types: [pre-commit, commit-msg]
 default_stages: [pre-commit]
+default_language_version:
+  python: python3.13
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v6.0.0
@@ -25,73 +27,94 @@ repos:
   - repo: local
     hooks:
       - id: ty
-        name: ty
-        entry: .venv/bin/ty check
+        name: ty (Linux)
+        entry: env -u VIRTUAL_ENV uv run --all-extras ty check --python-platform linux src tests
         language: system
         types: [python]
         files: ^(src/|tests/)
         pass_filenames: false
-        args: [src, tests]
+
+      - id: ty-darwin
+        name: ty (macOS)
+        entry: env -u VIRTUAL_ENV uv run --all-extras ty check --python-platform darwin src tests
+        language: system
+        types: [python]
+        files: ^(src/|tests/)
+        pass_filenames: false
 
       - id: vulture
         name: vulture
-        entry: bash -c 'env -u VIRTUAL_ENV uv run vulture'
-        language: system
+        entry: vulture
+        language: python
+        additional_dependencies: ["vulture==2.16"]
         types: [python]
         files: ^(src/|vulture_whitelist\.py$)
         pass_filenames: false
 
-      - id: update-readme-docs
-        name: Update README documentation
-        entry: .venv/bin/markdown-code-runner README.md
-        language: system
-        pass_filenames: false
-        files: ^(src/mindroom/commands\.py|README\.md)$
-
       - id: sync-config-models
         name: Regenerate the hosted instance seed config from the config init starter
-        entry: uv run python scripts/sync_config.py
+        entry: env -u VIRTUAL_ENV uv run --all-extras python scripts/sync_config.py
         language: system
         pass_filenames: false
         files: ^(scripts/sync_config\.py|src/mindroom/cli/config\.py|src/mindroom/model_defaults\.py|cluster/k8s/instance/default-config\.yaml)$
 
-      - id: generate-skill-references
-        name: Regenerate mindroom-docs skill references
-        entry: .venv/bin/python .github/scripts/generate_skill_references.py
+      - id: update-docs
+        name: Update generated documentation
+        entry: env -u VIRTUAL_ENV TERM=dumb NO_COLOR=1 uv run --all-extras python docs/run_markdown_code_runner.py
         language: system
         pass_filenames: false
-        files: ^(docs/.*\.md|zensical\.toml|\.github/scripts/generate_skill_references\.py)$
+        files: ^(docs/|src/mindroom/|README\.md$|pyproject\.toml$|uv\.lock$)
+
+      - id: generate-skill-references
+        name: Regenerate mindroom-docs skill references
+        entry: python .github/scripts/generate_skill_references.py
+        language: python
+        additional_dependencies: ["pyyaml==6.0.3"]
+        pass_filenames: false
+        files: ^(docs/.*\.md|zensical\.toml|\.github/scripts/generate_skill_references\.py|skills/mindroom-docs/references/.*)$
 
       - id: generate-config-schema
         name: Regenerate the dashboard config schema snapshot
-        entry: .venv/bin/python .github/scripts/generate_config_schema.py
+        entry: env -u VIRTUAL_ENV uv run --all-extras python .github/scripts/generate_config_schema.py
         language: system
         pass_filenames: false
-        files: ^(src/mindroom/.*\.py|\.github/scripts/generate_config_schema\.py)$
+        files: ^(src/mindroom/.*\.py|\.github/scripts/generate_config_schema\.py|frontend/src/test/fixtures/config-schema\.json)$
 
       - id: check-tool-extras-sync
         name: Check tool extras stay in sync with pyproject.toml
-        entry: .venv/bin/python .github/scripts/check_tool_extras_sync.py
-        language: system
+        entry: python .github/scripts/check_tool_extras_sync.py
+        language: python
+        additional_dependencies: ["packaging==26.3"]
         pass_filenames: false
-        files: ^(pyproject\.toml|src/mindroom/tools/.*\.py)$
+        files: ^(pyproject\.toml|src/mindroom/tools/.*\.py|\.github/scripts/check_tool_extras_sync\.py)$
 
       - id: tach-check
         name: Enforce full Tach boundaries and acyclicity
-        entry: bash -c 'env -u VIRTUAL_ENV uv run tach check'
-        language: system
+        entry: tach check --dependencies --interfaces --exact
+        language: python
+        additional_dependencies: ["tach==0.35.3"]
         pass_filenames: false
+        files: ^(pyproject\.toml|tach\.toml|uv\.lock|src/.*\.py)$
+
+      - id: tach-visibility
+        name: Ratchet Tach module coverage and configuration
+        entry: pytest --noconftest -o addopts="" tests/test_tach_visibility.py
+        language: python
+        additional_dependencies: ["pytest==9.2.0"]
+        pass_filenames: false
+        files: ^(pyproject\.toml|tach\.toml|tests/test_tach_visibility\.py|uv\.lock|src/.*\.py)$
 
       - id: privata
         name: Enforce module privacy
-        entry: bash -c 'env -u VIRTUAL_ENV uv run privata --methods .'
-        language: system
+        entry: privata --methods .
+        language: python
+        additional_dependencies: ["privata==0.8.0"]
         pass_filenames: false
 
       - id: check-commit-attribution
         name: Reject AI agent attribution in commit messages
-        entry: .venv/bin/python .github/scripts/check_commit_attribution.py
-        language: system
+        entry: python .github/scripts/check_commit_attribution.py
+        language: python
         stages: [commit-msg]
 
   - repo: https://github.com/tox-dev/pyproject-fmt
