@@ -2323,6 +2323,8 @@ async def test_describe_without_function_resolves_singletons_and_dedups_overflow
                 op = ToolDescribeOperation(operation="tools.describe", toolkit=toolkit)
                 described = await owner.operation(window="bash", operation=op)
                 assert (described["toolkit"], described["function"]) == expected
+                assert "output_schema" not in described
+                assert "returns" not in described
 
             short = await owner.operation(
                 window="bash",
@@ -2338,6 +2340,41 @@ async def test_describe_without_function_resolves_singletons_and_dedups_overflow
     finally:
         await owner.close()
     assert loaded == ["attachments", "workflow"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("paged", [False, True], ids=["inline", "paged"])
+async def test_describe_includes_output_metadata(tmp_path: Path, *, paged: bool) -> None:
+    # Only the output schema pushes this descriptor past the inline limit.
+    output_schema = {"type": "object", "description": "Item data. " * (3000 if paged else 1)}
+    returns = "The selected item."
+    toolkit = _toolkit("data", _named_tool("read_item"))
+    (function,) = toolkit.functions
+    toolkit = replace(toolkit, functions=(replace(function, output_schema=output_schema, returns=returns),))
+    owner = await _native_owner(tmp_path, [], _allow, extra_toolkits=(toolkit,))
+
+    try:
+        async with owner._window("bash"):
+            descriptor = await owner.operation(
+                window="bash",
+                operation=ToolDescribeOperation(operation="tools.describe", toolkit="data"),
+            )
+            assert ("context" in descriptor) is paged
+            if paged:
+                page = await owner.operation(
+                    window="bash",
+                    operation=ContextReadOperation(
+                        operation="context.read",
+                        name=descriptor["context"]["name"],
+                        limit=65536,
+                    ),
+                )
+                assert page["next_offset"] is None
+                descriptor = json.loads(page["text"])
+            assert descriptor["output_schema"] == output_schema
+            assert descriptor["returns"] == returns
+    finally:
+        await owner.close()
 
 
 @pytest.mark.asyncio
