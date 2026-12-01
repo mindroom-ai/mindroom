@@ -8,9 +8,11 @@ sequence of send and edit calls the state machine produces.
 from __future__ import annotations
 
 import asyncio
+import gc
 import itertools
 import tempfile
 import threading
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -70,7 +72,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
     from contextlib import AbstractAsyncContextManager
 
-    from mindroom.streaming import ProgressPublisher
+    from mindroom.streaming import ProgressEditPublisher
     from tests.streaming_helpers import ReplyStreamHooks
 
 
@@ -1066,7 +1068,10 @@ async def test_cancellation_mid_stream_leaves_the_partial_text_without_a_note(co
     assert exc_info.value.args == (USER_STOP_CANCEL_MSG,)
 
 
-def _progress_edits(config: Config) -> AbstractAsyncContextManager[ProgressPublisher]:
+def _progress_edits(
+    config: Config,
+    records: FakeReplyRecords | None = None,
+) -> AbstractAsyncContextManager[ProgressEditPublisher]:
     return stream_progress_edits(
         make_matrix_client_mock(user_id="@mindroom_helper:localhost"),
         MessageTarget.resolve("!test:localhost", "$thread", "$original_123"),
@@ -1074,7 +1079,7 @@ def _progress_edits(config: Config) -> AbstractAsyncContextManager[ProgressPubli
         runtime_paths_for(config),
         event_id="$waiting",
         show_tool_calls=True,
-        **FakeReplyRecords().progress_hooks(),
+        **(records if records is not None else FakeReplyRecords()).progress_hooks(),
     )
 
 
@@ -1263,16 +1268,56 @@ class _BlockingEdit:
             self.finished.set()
 
 
+class _ProgressProvenance:
+    """A weak-referenceable stand-in for an opaque provenance value."""
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fake_clock")
+async def test_blocked_progress_edit_does_not_retain_superseded_provenance(config: Config) -> None:
+    """Only the captured edit and the latest publication survive when producers outrun Matrix."""
+    blocked = _BlockingEdit()
+    records = FakeReplyRecords()
+    first = _ProgressProvenance()
+    latest = _ProgressProvenance()
+    superseded: list[weakref.ReferenceType[_ProgressProvenance]] = []
+    with patch("mindroom.streaming.edit_message_result", new=blocked.edit):
+        async with _progress_edits(config, records) as publish:
+            await publish(StructuredStreamChunk(content="Working"), provenance=first)
+            try:
+                await asyncio.wait_for(blocked.started.wait(), timeout=5)
+                for index in range(100):
+                    interim = _ProgressProvenance()
+                    superseded.append(weakref.ref(interim))
+                    await publish(StructuredStreamChunk(content=f"Working {index}"), provenance=interim)
+                    del interim
+                await publish(StructuredStreamChunk(content="Done"), provenance=latest)
+                gc.collect()
+                assert all(ref() is None for ref in superseded)
+            finally:
+                blocked.release.set()
+
+    assert [(write.kind, write.progress.provenance) for write in records.writes] == [
+        ("progress", first),
+        ("progress_delivered", first),
+        ("progress", latest),
+        ("progress_delivered", latest),
+    ]
+
+
 @pytest.mark.asyncio
 async def test_cancelled_progress_shutdown_waits_for_the_in_flight_edit_to_end(config: Config) -> None:
     """A stop that arrives while progress drains cannot leave an edit in flight past its owner."""
     blocking = _BlockingEdit()
     exiting = asyncio.Event()
+    records = FakeReplyRecords()
+    first = _ProgressProvenance()
 
     async def owner() -> None:
-        async with _progress_edits(config) as publish:
-            await publish(StructuredStreamChunk(content="Before."))
+        async with _progress_edits(config, records) as publish:
+            await publish(StructuredStreamChunk(content="Before."), provenance=first)
             await blocking.started.wait()
+            await publish(StructuredStreamChunk(content="Buffered."), provenance=_ProgressProvenance())
             exiting.set()
 
     with patch("mindroom.streaming.edit_message_result", new=blocking.edit):
@@ -1285,6 +1330,7 @@ async def test_cancelled_progress_shutdown_waits_for_the_in_flight_edit_to_end(c
         blocking.release.set()
 
     assert blocking.landed == []
+    assert [(write.kind, write.progress.provenance) for write in records.writes] == [("progress", first)]
 
 
 @pytest.mark.asyncio

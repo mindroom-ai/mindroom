@@ -95,6 +95,7 @@ __all__ = [
     "FinalTextTransform",
     "PausePresentationError",
     "ProgressDelivered",
+    "ProgressEditPublisher",
     "ProgressPermission",
     "ProgressPublisher",
     "ProgressState",
@@ -110,6 +111,7 @@ __all__ = [
     "UnfinishedStreamedReply",
     "build_restart_interrupted_body",
     "clean_partial_reply_text",
+    "copy_changed_tool_trace",
     "current_task_is_process_shutdown",
     "format_stream_error_note",
     "interactive_response_for_visible_body",
@@ -304,6 +306,7 @@ class _CommittedDeliveryState:
     untransformed_text: str | None = None
     tool_trace_version: int = 0
     ai_run_version: tuple[int, str | None] | None = None
+    progress_provenance: object | None = None
 
 
 def _normalize_stream_accumulated_text(text: str) -> str:
@@ -342,9 +345,9 @@ def _tool_entry_live_started_at(entry: ToolTraceEntry) -> float | None:
     return entry.started_at if entry.type == "tool_call_started" else None
 
 
-def _copy_changed_tool_trace(
-    existing: list[ToolTraceEntry],
-    incoming: list[ToolTraceEntry],
+def copy_changed_tool_trace(
+    existing: Sequence[ToolTraceEntry],
+    incoming: Sequence[ToolTraceEntry],
 ) -> list[ToolTraceEntry]:
     """Return owned trace entries, reusing unchanged existing entries and copying changed or new ones."""
     return [
@@ -434,6 +437,7 @@ class _StreamingDeliverySnapshot:
     suppress_push: bool = False
     tool_trace_version: int = 0
     ai_run_version: tuple[int, str | None] | None = None
+    progress_provenance: object | None = None
 
 
 def _progress_state(committed: _CommittedDeliveryState) -> ProgressState:
@@ -443,6 +447,7 @@ def _progress_state(committed: _CommittedDeliveryState) -> ProgressState:
         presentation_state=deepcopy(committed.presentation_state),
         placeholder_only=committed.visible_body_state == "placeholder_only",
         untransformed_text=committed.untransformed_text,
+        provenance=committed.progress_provenance,
     )
 
 
@@ -549,6 +554,7 @@ def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _Pr
             untransformed_text=snapshot.untransformed_text,
             tool_trace_version=snapshot.tool_trace_version,
             ai_run_version=snapshot.ai_run_version,
+            progress_provenance=snapshot.progress_provenance,
         ),
         had_warmup_suffix=bool(snapshot.warmup_suffix_lines),
         chars_since_last_update=snapshot.chars_since_last_update,
@@ -565,6 +571,7 @@ class ProgressState:
     placeholder_only: bool
     # The whole reply before the final transform reshaped it into ``text``, when it did.
     untransformed_text: str | None = None
+    provenance: object | None = None
 
 
 class ProgressPermission(Enum):
@@ -595,6 +602,14 @@ type TerminalSend = Callable[..., Awaitable[DeliveredMatrixEvent | None]]
 type FinalTextTransform = Callable[[str], Awaitable[str]]
 # One complete presentation of a response whose terminal delivery has another owner.
 type ProgressPublisher = Callable[[StructuredStreamChunk], Awaitable[None]]
+
+
+class ProgressEditPublisher(Protocol):
+    """A transport publisher that can carry an opaque value with its presentation."""
+
+    def __call__(self, chunk: StructuredStreamChunk, *, provenance: object | None = None) -> Awaitable[None]:
+        """Publish the presentation and its optional provenance as one unit."""
+        ...
 
 
 @dataclass
@@ -712,6 +727,8 @@ class StreamingResponse:
     )
     # The last live frame the last landed progress edit covers.
     _committed_live_seq: int = field(default=-1, init=False, repr=False)
+    # The latest publication supersedes the previous one; only a captured edit can still hold it.
+    _progress_provenance: object | None = field(default=None, init=False, repr=False)
     _inflight_nonterminal_capture: asyncio.Future[None] | None = field(default=None, init=False, repr=False)
     _inflight_nonterminal_capture_state: _CommittedDeliveryState | None = field(default=None, init=False, repr=False)
     # The model's reasoning this stream showed, which the terminal update keeps, and how long it was observed.
@@ -828,7 +845,7 @@ class StreamingResponse:
             for a, b in zip(existing, incoming, strict=True)
         ):
             return False
-        merged = _copy_changed_tool_trace(existing, incoming)
+        merged = copy_changed_tool_trace(existing, incoming)
         self.tool_trace = merged if prefix_len == 0 else [*self.tool_trace[:prefix_len], *merged]
         if durable_changed:
             self._tool_trace_version += 1
@@ -1401,6 +1418,7 @@ class StreamingResponse:
             chars_since_last_update=self.chars_since_last_update,
             tool_trace_version=self._tool_trace_version,
             ai_run_version=ai_run_version,
+            progress_provenance=self._progress_provenance,
         )
 
     def _active_model_payload(self) -> dict[str, str] | None:
@@ -2757,7 +2775,7 @@ async def stream_progress_edits(
     visible_progress_callback: Callable[[str, Sequence[ToolTraceEntry]], None] | None = None,
     pending_mid_turn_callback: Callable[[], tuple[dict[str, str], ...]] | None = None,
     transport_is_current: Callable[[], Awaitable[bool]] | None = None,
-) -> AsyncIterator[ProgressPublisher]:
+) -> AsyncIterator[ProgressEditPublisher]:
     """Stream progress into one existing reply whose terminal update belongs to the caller.
 
     Each publication is the caller's complete presentation. Appended text is
@@ -2811,10 +2829,11 @@ async def stream_progress_edits(
         )
         live_task = _start_live_frames(client, streaming, delivery_queue)
 
-        async def publish(chunk: StructuredStreamChunk) -> None:
+        async def publish(chunk: StructuredStreamChunk, *, provenance: object | None = None) -> None:
             nonlocal published
             if delivery_task.done():
                 return
+            streaming._progress_provenance = provenance
             if chunk.tool_progress is not None:
                 # Only live frames show it; no write carries it.
                 streaming.replace_tool_progress(chunk.tool_progress)
