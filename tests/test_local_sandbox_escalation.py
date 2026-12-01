@@ -103,6 +103,28 @@ def test_escalation_visibility(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["run_shell_command", _ESCALATE])
+async def test_shell_tools_reject_the_removed_argument(tmp_path: Path, name: str) -> None:
+    """An old call fails argument validation before it can launch a command."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
+    toolkit = shell_tools()(
+        base_dir=tmp_path,
+        local_sandbox="read_only",
+        runtime_paths=paths,
+        allow_without_worker=True,
+    )
+    function = toolkit_function(toolkit, name)
+    assert function is not None
+    assert "kill_after" in function.parameters["properties"]
+    assert "timeout" not in function.parameters["properties"]
+    arguments: dict[str, object] = {"args": "echo hi", "timeout": 1}
+    if name == _ESCALATE:
+        arguments["justification"] = "Example host command."
+    with pytest.raises(ValueError, match=r"timeout\n  Unexpected keyword argument"):
+        await function.entrypoint(**arguments)
+
+
+@pytest.mark.asyncio
 async def test_escalation_rejects_blank_justification(tmp_path: Path) -> None:
     """Even a call that reached the tool's body must say why it needs host access."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
@@ -160,6 +182,7 @@ async def test_each_escalation_asks_even_with_an_auto_approve_window(  # noqa: P
     args: dict[str, object] = {
         "args": [sys.executable, "-c", "import pathlib, sys; pathlib.Path(sys.argv[1]).touch()", str(marker)],
         "justification": "Writing this one host file is necessary for the test.",
+        "kill_after": 20,
     }
     try:
         waiting = []

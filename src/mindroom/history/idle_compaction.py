@@ -6,15 +6,16 @@ import asyncio
 import json
 import time
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.history.compaction import compact_scope_history, scope_usage_recorder
 from mindroom.history.replay import estimate_prompt_visible_history_tokens, estimate_summary_tokens, scope_visible_runs
-from mindroom.history.runtime import scope_fork_from_warm_frame, summary_cap_for_runs
-from mindroom.history.storage import read_scope_state
+from mindroom.history.runtime import history_budget_for_runs, scope_fork_from_warm_frame
+from mindroom.history.storage import latest_summary_row_id, read_scope_state, set_pending_idle_compaction
 from mindroom.history.summarizer import Summarizer, SummaryModel
 from mindroom.history.tool_pruning import tier1_min_headroom
-from mindroom.history.types import owner_scope
+from mindroom.history.types import PendingIdleCompaction, owner_scope
 from mindroom.llm.prompt_cache import prompt_activity_window
 from mindroom.llm.provider import answering_identity
 from mindroom.llm.runs import RunStatus
@@ -23,6 +24,7 @@ from mindroom.model_usage import message_context_tokens
 from mindroom.native_compaction import native_checkpoint_id
 from mindroom.providers.identity import model_identity
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
+from mindroom.session_storage.lanes import run_session_storage_operation
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -38,6 +40,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelIdentity, ModelProvider
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import MessageMetrics, ProviderCall
+    from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
 
 
@@ -205,7 +208,7 @@ def _idle_replay_budget(
     *,
     now: float,
     timing: tuple[float | None, float | None],
-) -> tuple[int, int] | None:
+) -> tuple[int, int, int | None] | None:
     size = fork.sizer.size(fork.request, now=now)
     if size.tokens < threshold:
         return None
@@ -220,8 +223,10 @@ def _idle_replay_budget(
         )
         if before - estimate_summary_tokens(session, model) >= tier1_min_headroom(threshold):
             limit = inputs.execution_plan.limit_tokens
-            cap = before - 1 if limit is None else min(before - 1, summary_cap_for_runs(runs, limit, model.identity))
-            return before, cap
+            if limit is None:
+                return before, before - 1, None
+            budget = history_budget_for_runs(runs, limit, model.identity)
+            return before, min(before - 1, limit // 2, budget), budget if limit > 0 else None
         reason = "insufficient_headroom"
     idle_elapsed_s, cache_age_s = timing
     logger.info(
@@ -239,11 +244,7 @@ def _idle_replay_budget(
     return None
 
 
-async def _identity_complete(outcome: CompactionOutcome) -> CompactionOutcome:
-    return outcome
-
-
-async def compact_idle_scope(
+async def compact_idle_scope(  # noqa: C901
     context: ScopeSessionContext,
     inputs: HistoryPreparationInputs,
     model: ModelProvider,
@@ -276,7 +277,7 @@ async def compact_idle_scope(
     )
     if budget is None:
         return None
-    before, cap = budget
+    before, cap, history_budget = budget
     record_usage = scope_usage_recorder(storage, session.session_id)
     last_usage: MessageMetrics | None = None
 
@@ -304,26 +305,34 @@ async def compact_idle_scope(
         before_request=before_request,
         clock=clock,
     )
-    outcome = await compact_scope_history(
-        storage=storage,
-        session=session,
-        mode="auto",
-        kind="idle",
-        summarizer=summarizer,
-        available_history_budget=cap,
-        max_summary_tokens=cap,
-        before_tokens=before,
-        replay_window_tokens=plan.replay_window_tokens,
-        threshold_tokens=idle_threshold,
-        progress=None,
-        complete=_identity_complete,
-        model=fork.sizer.model,
-        fork=fork,
-        fork_only=True,
-        require_unmodified_tail=True,
-        guard_commit=guard_commit,
-    )
-    if outcome is not None:
+
+    async def persist_pending_marker(outcome: CompactionOutcome) -> CompactionOutcome:
+        if (summary := session.summary) is None or (row_id := summary.row_id) is None:
+            logger.warning("Idle compaction summary row not loaded", session_id=session.session_id)
+            return outcome
+        duration_ms = max(0, int((time.monotonic() - started_mono) * 1000))
+        pending = PendingIdleCompaction(
+            id=uuid4().hex,
+            started_at=int(started_wall * 1000),
+            duration_ms=duration_ms,
+            summary_model=outcome.summary_model,
+            before_tokens=outcome.before_tokens,
+            after_tokens=outcome.after_tokens,
+            runs_before=outcome.runs_before,
+            compacted_run_count=outcome.compacted_run_count,
+            history_budget_tokens=outcome.history_budget_tokens,
+            summary_row_id=row_id,
+        )
+
+        def persist(opened: ConversationStore) -> None:
+            # The append loaded its own row id. Do not adopt a different summary if the log changed since.
+            if latest_summary_row_id(opened, session) == pending.summary_row_id:
+                set_pending_idle_compaction(opened, session=session, pending=pending)
+
+        try:
+            await run_session_storage_operation(lambda: storage, persist)
+        except Exception:
+            logger.exception("Could not persist idle compaction reply entry", session_id=session.session_id)
         tok = last_usage.tokens if last_usage is not None else None
         logger.info(
             "Idle compaction completed",
@@ -338,6 +347,25 @@ async def compact_idle_scope(
             cache_read_tokens=tok.cache_read_tokens if tok is not None else None,
             idle_elapsed_s=idle_elapsed_s,
             cache_age_s=cache_age_s,
-            duration_ms=int((time.monotonic() - started_mono) * 1000),
+            duration_ms=duration_ms,
         )
-    return outcome
+        return outcome
+
+    return await compact_scope_history(
+        storage=storage,
+        session=session,
+        mode="auto",
+        kind="idle",
+        summarizer=summarizer,
+        available_history_budget=history_budget,
+        max_summary_tokens=cap,
+        before_tokens=before,
+        replay_window_tokens=plan.replay_window_tokens,
+        threshold_tokens=idle_threshold,
+        progress=None,
+        complete=persist_pending_marker,
+        model=fork.sizer.model,
+        fork=fork,
+        require_unmodified_tail=True,
+        guard_commit=guard_commit,
+    )

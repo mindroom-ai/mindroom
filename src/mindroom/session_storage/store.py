@@ -35,8 +35,9 @@ from mindroom.constants import (
     MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
     MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY,
     MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY,
+    RECEIVED_DELEGATIONS_KEY,
 )
-from mindroom.delegation.cost import receipts_metadata, stored_receipts, subagent_cost_metadata
+from mindroom.delegation.cost import receipts_metadata, received_delegation_ids, stored_receipts, subagent_cost_metadata
 from mindroom.history.types import HistoryScope, ScopeSummary, history_scope_state_from_metadata, owner_scope
 from mindroom.llm.messages import Message, ModelProvenance
 from mindroom.llm.runs import RunStatus, TeamRunRecord, ToolExecution, provider_calls_from_dicts
@@ -434,9 +435,12 @@ class ConversationStore:
                 return False
             parent_run_id, scope_key, status, seq, stored = row
             # A patch that carries receipts, as a delegation state's does, merges them into the row's.
-            metadata = {**(decoded_mapping(stored) or {}), **changes}
+            saved_metadata = decoded_mapping(stored)
+            metadata = {**(saved_metadata or {}), **changes}
             if patched := stored_receipts(changes):
-                metadata.update(receipts_metadata(stored_receipts(decoded_mapping(stored)), patched))
+                metadata.update(receipts_metadata(stored_receipts(saved_metadata), patched))
+            if received := received_delegation_ids(changes):
+                metadata[RECEIVED_DELEGATIONS_KEY] = sorted(received_delegation_ids(saved_metadata) | received)
             connection.execute(f"UPDATE {runs} SET metadata = ? WHERE run_id = ?", (json.dumps(metadata), run_id))  # noqa: S608
             if parent_run_id is None and status not in _NON_VISIBLE:
                 _join_covering_row(connection, self.names, session_id, scope_key, seq, metadata)
@@ -1297,13 +1301,13 @@ def _replay_summary(
 ) -> ScopeSummary | None:
     """Return the text of the owner scope's latest summary row, which the session replays; a barrier has none."""
     latest = connection.execute(
-        f"SELECT summary, created_at FROM {summaries} WHERE session_id = ? AND scope_key = ? "  # noqa: S608
+        f"SELECT summary, created_at, id FROM {summaries} WHERE session_id = ? AND scope_key = ? "  # noqa: S608
         "ORDER BY id DESC LIMIT 1",
         (session_id, owner_scope),
     ).fetchone()
     if latest is None or latest[0] is None:
         return None
-    return ScopeSummary(text=latest[0], updated_at=datetime.fromtimestamp(latest[1], UTC))
+    return ScopeSummary(text=latest[0], updated_at=datetime.fromtimestamp(latest[1], UTC), row_id=latest[2])
 
 
 def source_event_ids(metadata: object) -> set[str]:

@@ -152,6 +152,7 @@ if TYPE_CHECKING:
         CompactionLifecycleProgress,
         CompactionLifecycleStart,
         CompactionOutcome,
+        PendingIdleCompaction,
     )
     from mindroom.hooks import MessageEnvelope
     from mindroom.response_lifecycle import ResponseHookService
@@ -526,6 +527,10 @@ class MatrixCompactionLifecycle:
     delivery_gateway: DeliveryGateway
     target: MessageTarget
     reply_to_event_id: str | None
+
+    def record_idle(self, pending: PendingIdleCompaction, on_delivered: Callable[[], Awaitable[None]]) -> bool:  # noqa: ARG002
+        """Leave idle compactions for a reply rather than sending a separate notice."""
+        return False
 
     async def start(self, event: CompactionLifecycleStart) -> str | None:
         """Send the initial visible lifecycle notice."""
@@ -1153,6 +1158,15 @@ class DeliveryGateway:
             # Refused before or while sending: what was recorded still ran its transaction.
             refused_failure = exc.failure
             delivery = ReplyRowDelivery(enqueue=recorded[0] if recorded else None)
+        finally:
+            # Once the outbox owns the entry, a later reply must not repeat it, even if Matrix is down.
+            if (
+                write.handle is not None
+                and not write.placeholder_only
+                and write.handle.compactions.has_pending_acknowledgments()
+                and recorded
+            ):
+                await self._acknowledge_reply_compactions(write.handle.compactions, recorded[0])
         if delivery.enqueue is not None:
             await self._run_reply_effects(delivery.enqueue.applied.post_commit)
             if delivery.enqueue.delivery_id is None:
@@ -1170,6 +1184,27 @@ class DeliveryGateway:
         # Every row shows on the reply's event, even one prepared as a create and aimed at that event when claimed.
         event_id = delivery.event_id if reply is None or reply.event_id is None else reply.event_id
         return DeliveredMatrixEvent(event_id=event_id, content_sent=content)
+
+    async def _acknowledge_reply_compactions(self, recorder: ReplyCompactions, row: ReplyRowEnqueue) -> None:
+        """Consume entries only from the actual frozen row, not the regenerated payload of a retry."""
+        if row.delivery_id is None or row.stage is None:
+            return
+        try:
+            frozen = await self.deps.outbox.load_matrix_delivery(delivery_id=row.delivery_id, stage=row.stage)
+        except Exception:
+            self.deps.logger.exception(
+                "Could not read reply row to acknowledge compaction entry",
+                delivery_id=row.delivery_id,
+            )
+            return
+        if (
+            frozen is not None
+            and not frozen.permanently_failed
+            and not frozen.retired
+            and frozen.reply_row is not None
+            and not frozen.reply_row.placeholder_only
+        ):
+            await recorder.mark_delivered(frozen.payload.get(constants.COMPACTIONS_CONTENT_KEY))
 
     async def _run_reply_effects(self, effects: tuple[PostCommitEffect, ...]) -> None:
         """Run the work a committed reply transition left for after its commit."""

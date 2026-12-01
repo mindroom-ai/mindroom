@@ -33,6 +33,8 @@ if TYPE_CHECKING:
 
     from playwright.async_api import BrowserContext, Page
 
+_NAVIGATE_ALLOWED_PARAMS = frozenset({"targetUrl", "targetId", "observation", "settle_ms", "settleMs"})
+_ACT_ALLOWED_PARAMS = frozenset({"request", "targetId", "observation", "settle_ms", "settleMs"})
 _SNAPSHOT_ALLOWED_PARAMS = frozenset(
     {
         "targetId",
@@ -48,7 +50,7 @@ _SNAPSHOT_ALLOWED_PARAMS = frozenset(
         "diff",
     },
 )
-_SCREENSHOT_ALLOWED_PARAMS = frozenset({"targetId", "fullPage", "ref", "element", "type"})
+_SCREENSHOT_ALLOWED_PARAMS = frozenset({"targetId", "fullPage", "ref", "element", "type", "max_width", "maxWidth"})
 _UPLOAD_ALLOWED_PARAMS = frozenset({"paths", "ref", "inputRef", "element", "targetId", "timeoutMs"})
 _DIALOG_ALLOWED_PARAMS = frozenset({"accept", "promptText", "targetId", "timeoutMs"})
 
@@ -185,21 +187,71 @@ async def _run_close(host: LocalBrowserActionHost, parameters: dict[str, object]
     return BrowserProviderResult({**host.base_payload("close", running=True), "targetId": resolved_id})
 
 
+def _optional_observation(parameters: dict[str, object]) -> str | None:
+    raw = optional_browser_str(parameters, "observation")
+    if raw is None:
+        return None
+    try:
+        return pc.normalize_observation(raw)
+    except ValueError as exc:
+        raise PlaywrightBrowserError(str(exc)) from exc
+
+
+def _optional_settle_ms(parameters: dict[str, object]) -> int | None:
+    snake = optional_browser_nonnegative_int(parameters, "settle_ms")
+    camel = optional_browser_nonnegative_int(parameters, "settleMs")
+    if snake is not None and camel is not None and pc.normalize_settle_ms(snake) != pc.normalize_settle_ms(camel):
+        msg = "Conflicting settle_ms and settleMs browser parameters."
+        raise PlaywrightBrowserError(msg)
+    raw = snake if snake is not None else camel
+    return pc.normalize_settle_ms(raw) if raw is not None else None
+
+
+def _optional_max_width(parameters: dict[str, object]) -> int | None:
+    snake = optional_browser_nonnegative_int(parameters, "max_width")
+    camel = optional_browser_nonnegative_int(parameters, "maxWidth")
+    if snake is not None and camel is not None and snake != camel:
+        msg = "Conflicting max_width and maxWidth browser parameters."
+        raise PlaywrightBrowserError(msg)
+    return snake if snake is not None else camel
+
+
 async def _run_navigate(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
-    """Navigate one bound live tab to a validated URL."""
-    reject_unexpected_browser_params(parameters, frozenset({"targetUrl", "targetId"}))
+    """Navigate one bound live tab to a validated URL, settling and optionally returning a snapshot."""
+    reject_unexpected_browser_params(parameters, _NAVIGATE_ALLOWED_PARAMS)
+    observation = _optional_observation(parameters)
+    settle_ms = _optional_settle_ms(parameters)
+    resolved_settle = pc.DEFAULT_SETTLE_MAX_WAIT_MS if settle_ms is None else settle_ms
     validated_url = await host.validate_url(required_browser_str(parameters, "targetUrl"))
     resolved_id, tab = await host.require_bound_tab(optional_browser_str(parameters, "targetId"), action="navigate")
 
-    async def do_navigate() -> tuple[str, str]:
-        title, url = await pc.navigate_tab(tab, validated_url, timeout_ms=pc.DEFAULT_TIMEOUT_MS)
+    async def do_navigate() -> tuple[str, str, dict[str, Any] | None]:
+        title, url = await pc.navigate_tab(
+            tab,
+            validated_url,
+            timeout_ms=pc.DEFAULT_TIMEOUT_MS,
+            settle_ms=resolved_settle,
+        )
         host.registry.active_target_id = resolved_id
-        return title, url
+        obs = (
+            await pc.capture_observation_snapshot(tab, max_chars=MAX_RESULT_CHARS)
+            if observation == "snapshot"
+            else None
+        )
+        return title, url, obs
 
-    title, url = await host.run_dispatched("navigate", do_navigate())
-    return BrowserProviderResult(
-        {**host.base_payload("navigate", running=True), "targetId": resolved_id, "title": title, "url": url},
-    )
+    title, url, obs = await host.run_dispatched("navigate", do_navigate())
+    payload: dict[str, object] = {
+        **host.base_payload("navigate", running=True),
+        "targetId": resolved_id,
+        "title": title,
+        "url": url,
+    }
+    if obs is not None:
+        if isinstance(obs.get("snapshot"), str):
+            obs = {**obs, "snapshot": truncate_result_text(obs["snapshot"], max_chars=MAX_RESULT_CHARS)}
+        payload.update(obs)
+    return BrowserProviderResult(payload)
 
 
 async def _run_snapshot(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
@@ -250,6 +302,10 @@ async def _run_screenshot(host: LocalBrowserActionHost, parameters: dict[str, ob
     if image_type is not None and image_type not in {"png", "jpeg"}:
         msg = "Browser parameter type must be 'png' or 'jpeg'."
         raise PlaywrightBrowserError(msg)
+    max_width = _optional_max_width(parameters)
+    resolved_max_width = (
+        None if max_width == 0 else (pc.DEFAULT_SCREENSHOT_MAX_WIDTH if max_width is None else max_width)
+    )
     resolved_id, tab = await host.require_bound_tab(optional_browser_str(parameters, "targetId"), action="screenshot")
     image_bytes, resolved_type, selector = await host.run_dispatched(
         "screenshot",
@@ -259,12 +315,13 @@ async def _run_screenshot(host: LocalBrowserActionHost, parameters: dict[str, ob
             ref=optional_browser_str(parameters, "ref"),
             element=optional_browser_str(parameters, "element"),
             image_type=image_type,
+            max_width=resolved_max_width,
         ),
     )
     return BrowserProviderResult(
         payload={
             **host.base_payload("screenshot", running=True),
-            "fullPage": full_page,
+            "fullPage": full_page and selector is None,
             "selector": selector,
             "targetId": resolved_id,
             "type": resolved_type,
@@ -420,8 +477,10 @@ async def _run_upload(host: LocalBrowserActionHost, parameters: dict[str, object
     )
 
 
-def _parse_act_parameters(parameters: dict[str, object]) -> tuple[dict[str, Any], str | None]:
-    reject_unexpected_browser_params(parameters, frozenset({"request", "targetId"}))
+def _parse_act_parameters(
+    parameters: dict[str, object],
+) -> tuple[dict[str, Any], str | None, str | None, int | None]:
+    reject_unexpected_browser_params(parameters, _ACT_ALLOWED_PARAMS)
     raw_request = parameters.get("request")
     if not isinstance(raw_request, dict):
         msg = "Browser parameter request must be an object."
@@ -432,12 +491,36 @@ def _parse_act_parameters(parameters: dict[str, object]) -> tuple[dict[str, Any]
     if param_target_id is not None and request_target_id is not None and param_target_id != request_target_id:
         msg = "Conflicting targetId values in act parameters and request."
         raise PlaywrightBrowserError(msg)
-    return request, request_target_id or param_target_id
+    return (
+        request,
+        request_target_id or param_target_id,
+        _optional_observation(parameters),
+        _optional_settle_ms(parameters),
+    )
+
+
+def _build_act_payload(
+    host: LocalBrowserActionHost,
+    *,
+    kind: str,
+    target_id: str,
+    extra: dict[str, Any],
+) -> dict[str, object]:
+    payload: dict[str, object] = {**host.base_payload("act", running=True), "kind": kind, "targetId": target_id}
+    if "result" in extra:
+        bounded_result, truncated = bound_json_value(extra["result"])
+        extra = {**extra, "result": bounded_result}
+        if truncated:
+            payload["result_truncated"] = True
+    if "snapshot" in extra and isinstance(extra["snapshot"], str):
+        extra = {**extra, "snapshot": truncate_result_text(extra["snapshot"], max_chars=MAX_RESULT_CHARS)}
+    payload.update(extra)
+    return payload
 
 
 async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
-    """Validate and execute one ``act`` request on a bound live tab."""
-    request, requested_target_id = _parse_act_parameters(parameters)
+    """Validate and execute one ``act`` request (or ``batch``) on a bound live tab."""
+    request, requested_target_id, observation, settle_ms = _parse_act_parameters(parameters)
     if (
         request.get("kind") == "close"
         and (closed_unattached := await host.close_unattached_tab(requested_target_id)) is not None
@@ -456,7 +539,14 @@ async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) 
         host.registry.remove(resolved_id)
 
     async def do_act() -> tuple[str, dict[str, Any]]:
-        kind, extra = await pc.execute_act(tab, request, on_close=_on_close)
+        kind, extra = await pc.execute_act(
+            tab,
+            request,
+            on_close=_on_close,
+            observation=observation,
+            settle_ms=settle_ms,
+            snapshot_max_chars=MAX_RESULT_CHARS,
+        )
         if kind != "close":
             host.registry.active_target_id = resolved_id
         return kind, extra
@@ -465,17 +555,11 @@ async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) 
         kind, extra = await host.run_dispatched("act", do_act())
     except PlaywrightActionOutcomeUnknownError as exc:
         if isinstance(exc.__cause__, ValueError):
-            raise PlaywrightBrowserError(str(exc.__cause__)) from exc.__cause__
+            detail = truncate_result_text(str(exc.__cause__), max_chars=MAX_RESULT_CHARS)
+            raise PlaywrightBrowserError(detail) from exc.__cause__
         raise
 
-    payload: dict[str, object] = {**host.base_payload("act", running=True), "kind": kind, "targetId": resolved_id}
-    if "result" in extra:
-        bounded_result, truncated = bound_json_value(extra["result"])
-        extra = {**extra, "result": bounded_result}
-        if truncated:
-            payload["result_truncated"] = True
-    payload.update(extra)
-    return BrowserProviderResult(payload)
+    return BrowserProviderResult(_build_act_payload(host, kind=kind, target_id=resolved_id, extra=extra))
 
 
 async def run_tab_state(

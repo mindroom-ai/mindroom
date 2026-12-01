@@ -147,7 +147,7 @@ async def test_run_shell_command_cancellation_kills_subprocess(tmp_path: Path) -
     ]
 
     with patch("mindroom.shell._process_target.os.killpg", wraps=os.killpg) as killpg_mock:
-        task = asyncio.create_task(run_shell_command(command, timeout=120))
+        task = asyncio.create_task(run_shell_command(command, kill_after=120))
         pid = await _wait_for_pid(pid_file)
         await asyncio.sleep(0.1)
 
@@ -183,7 +183,7 @@ async def test_run_shell_command_cancellation_cleans_up_reader_tasks(tmp_path: P
         str(pid_file),
     ]
 
-    task = asyncio.create_task(run_shell_command(command, timeout=120))
+    task = asyncio.create_task(run_shell_command(command, kill_after=120))
     pid = await _wait_for_pid(pid_file)
     await asyncio.sleep(0.2)
 
@@ -273,7 +273,7 @@ async def test_run_shell_command_cancellation_after_foreground_exit_does_not_ter
         patch.object(ActiveCommand, "_drain_readers", new=blocked_reader_grace),
         patch.object(ManagedProcess, "terminate_tree", new=terminate_process_group),
     ):
-        task = asyncio.create_task(run_shell_command(command, timeout=120))
+        task = asyncio.create_task(run_shell_command(command, kill_after=120))
         try:
             child_pid = await _wait_for_pid(pid_file)
             await asyncio.wait_for(grace_entered.wait(), timeout=2)

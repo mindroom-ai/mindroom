@@ -9,7 +9,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
-from mindroom.desktop import macos_capture, macos_input, macos_paste
+from mindroom.desktop import macos_capture, macos_input, macos_paste, os_safety
 from mindroom.desktop.accessibility import (
     AccessibilityActionOutcomeUnknownError,
     AccessibilityBackend,
@@ -31,6 +31,7 @@ from mindroom.desktop.input import (
     normalize_key_chord,
 )
 from mindroom.desktop.native_config import MAX_JPEG_QUALITY, MIN_JPEG_QUALITY
+from mindroom.desktop.os_safety import UserInterruptedError, protected_security_app_error, tag_macos_synthetic_event
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -38,6 +39,7 @@ if TYPE_CHECKING:
     from PIL.Image import Image as PillowImage
 
 _MACOS_UNICODE_CHUNK_LENGTH = 20
+_WINDOW_BINDING_ERROR = "macOS could not bind the accessibility target to one exact application window."
 
 
 class DesktopProviderError(RuntimeError):
@@ -90,6 +92,16 @@ def request_macos_desktop_permissions() -> tuple[str, ...]:
     if not screen_recording_allowed:
         missing.append("Screen Recording")
     return tuple(missing)
+
+
+@dataclass(frozen=True, slots=True)
+class _BackgroundPointerTarget:
+    """Resolved macOS background pointer destination and its pinned pre-event guard."""
+
+    pid: int
+    window_id: int
+    window_rect: DesktopRect
+    check: Callable[[tuple[int, int]], None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +244,7 @@ class DesktopProvider(Protocol):
         end_y: int,
         duration_ms: int = 500,
         allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Drag within one observed window and release even if movement fails."""
         ...
@@ -244,6 +257,7 @@ class DesktopProvider(Protocol):
         text: str,
         element_index: int | None = None,
         allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Type bounded text after revalidating and focusing the app."""
         ...
@@ -285,6 +299,7 @@ class DesktopProvider(Protocol):
         fmt: str = "text",
         element_index: int | None = None,
         allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Paste plain, Markdown, or HTML content into a validated app or focused text element."""
         ...
@@ -445,55 +460,82 @@ class PyAutoGuiDesktopProvider:
             },
         )
 
+    def _capture_primary_screen_region(
+        self,
+        region: DesktopRect,
+        *,
+        screen_width: int,
+        screen_height: int,
+    ) -> tuple[macos_capture.EncodedCapture | None, PillowImage | None]:
+        _validate_region(region, screen_width=screen_width, screen_height=screen_height)
+        if (blocked := os_safety.find_visible_protected_security_app()) is not None:
+            raise DesktopProviderError(protected_security_app_error(blocked, via_primary_screen=True))
+        encoded: macos_capture.EncodedCapture | None = None
+        image: PillowImage | None = None
+        if self._capture_screen is _capture_macos_primary_screen:
+            encoded, image = _capture_macos_primary_screen_fast(
+                region,
+                screen_width=screen_width,
+                screen_height=screen_height,
+                max_width=self._max_screenshot_width,
+                jpeg_quality=self._jpeg_quality,
+            )
+        else:
+            image = self._capture_screen()
+            source_width, source_height = image.size
+            left = round(region.x * source_width / screen_width)
+            top = round(region.y * source_height / screen_height)
+            right = round((region.x + region.width) * source_width / screen_width)
+            bottom = round((region.y + region.height) * source_height / screen_height)
+            image = image.crop((left, top, right, bottom))
+        if (blocked := os_safety.find_visible_protected_security_app()) is not None:
+            raise DesktopProviderError(protected_security_app_error(blocked, via_primary_screen=True))
+        return encoded, image
+
+    def _capture_target_window_region(
+        self,
+        target: AccessibilityCapture,
+        region: DesktopRect,
+    ) -> tuple[macos_capture.EncodedCapture | None, PillowImage | None]:
+        assert target.process_id is not None
+        if self._capture_app_window is None:
+            msg = "Window-bound capture is unavailable for this accessibility backend."
+            raise DesktopProviderError(msg)
+        if self._capture_app_window is _capture_macos_window:
+            return _capture_macos_window_fast(
+                target.process_id,
+                region,
+                target.window_id,
+                attached_sheets=target.attached_sheets,
+                allow_xpc_panel=target.allow_xpc_panel,
+                max_width=self._max_screenshot_width,
+                jpeg_quality=self._jpeg_quality,
+            )
+        return (
+            None,
+            self._capture_app_window(
+                target.process_id,
+                region,
+                target.window_id,
+                attached_sheets=target.attached_sheets,
+                allow_xpc_panel=target.allow_xpc_panel,
+            ),
+        )
+
     def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:
         """Revalidate, capture, and downscale one allowed app as JPEG."""
         target = self._accessibility.prepare_capture(app_id, state_id)
-        state = target.state
-        region = state.window
+        region = target.state.window
         screen_width, screen_height = self._screen_size()
         display = self._mapped_display(region)
-        encoded: macos_capture.EncodedCapture | None = None
-        image: PillowImage | None = None
         if target.process_id is None:
-            _validate_region(region, screen_width=screen_width, screen_height=screen_height)
-            if self._capture_screen is _capture_macos_primary_screen:
-                encoded, image = _capture_macos_primary_screen_fast(
-                    region,
-                    screen_width=screen_width,
-                    screen_height=screen_height,
-                    max_width=self._max_screenshot_width,
-                    jpeg_quality=self._jpeg_quality,
-                )
-            else:
-                image = self._capture_screen()
-                source_width, source_height = image.size
-                left = round(region.x * source_width / screen_width)
-                top = round(region.y * source_height / screen_height)
-                right = round((region.x + region.width) * source_width / screen_width)
-                bottom = round((region.y + region.height) * source_height / screen_height)
-                image = image.crop((left, top, right, bottom))
+            encoded, image = self._capture_primary_screen_region(
+                region,
+                screen_width=screen_width,
+                screen_height=screen_height,
+            )
         else:
-            if self._capture_app_window is None:
-                msg = "Window-bound capture is unavailable for this accessibility backend."
-                raise DesktopProviderError(msg)
-            if self._capture_app_window is _capture_macos_window:
-                encoded, image = _capture_macos_window_fast(
-                    target.process_id,
-                    region,
-                    target.window_id,
-                    attached_sheets=target.attached_sheets,
-                    allow_xpc_panel=target.allow_xpc_panel,
-                    max_width=self._max_screenshot_width,
-                    jpeg_quality=self._jpeg_quality,
-                )
-            else:
-                image = self._capture_app_window(
-                    target.process_id,
-                    region,
-                    target.window_id,
-                    attached_sheets=target.attached_sheets,
-                    allow_xpc_panel=target.allow_xpc_panel,
-                )
+            encoded, image = self._capture_target_window_region(target, region)
         if self._mapped_display(region) != display:
             msg = "The display changed during capture; request fresh app state."
             raise DesktopProviderError(msg)
@@ -579,6 +621,8 @@ class PyAutoGuiDesktopProvider:
             process_id=fallback_target.process_id,
             window_rect=fallback_target.window,
             window_id=fallback_target.window_id,
+            input_window_id=fallback_target.input_window_id,
+            allow_xpc_panel=fallback_target.allow_xpc_panel,
         )
 
     def set_value(self, *, app_id: str, state_id: str, element_index: int, value: str) -> None:
@@ -619,6 +663,8 @@ class PyAutoGuiDesktopProvider:
             process_id=target.process_id,
             window_id=target.window_id,
             window_rect=target.window,
+            input_window_id=target.input_window_id,
+            allow_xpc_panel=target.allow_xpc_panel,
         )
 
     def perform_action(
@@ -659,6 +705,50 @@ class PyAutoGuiDesktopProvider:
         )
         self._click_input(*point, button=button, count=count, modifiers=normalized_modifiers, target=target)
 
+    def _type_text_background(
+        self,
+        target: KeyboardTarget,
+        *,
+        process_id: int,
+        text: str,
+        is_interrupted: Callable[[], bool] | None,
+    ) -> None:
+        if target.window is None:
+            raise DesktopProviderError(_WINDOW_BINDING_ERROR)
+        resolved_target = _macos_input_target(
+            process_id,
+            target.window,
+            expected_window_id=target.window_id,
+            input_window_id=target.input_window_id,
+            allow_xpc_panel=target.allow_xpc_panel,
+        )
+        target_pid, resolved_window_id, _ = resolved_target
+        chunk_guard: Callable[[], None] = target
+        if target_pid != process_id:
+            verify = self._pinned_input_target_guard(
+                process_id,
+                target.window,
+                window_id=target.window_id,
+                input_window_id=target.input_window_id,
+                allow_xpc_panel=target.allow_xpc_panel,
+                resolved_target=resolved_target,
+                nothing_sent_message=(
+                    "The allowed application window changed before any input was sent; nothing was typed."
+                ),
+                is_interrupted=is_interrupted,
+            )
+
+            def chunk_guard() -> None:
+                target()
+                verify()
+
+        macos_input.type_text_background(
+            target_pid,
+            resolved_window_id,
+            text,
+            before_chunk=_interruptible_chunk_guard(chunk_guard, is_interrupted),
+        )
+
     def type_text(
         self,
         *,
@@ -667,6 +757,7 @@ class PyAutoGuiDesktopProvider:
         text: str,
         element_index: int | None = None,
         allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Type bounded text into a validated app or an exact focused text element."""
         if not text or len(text) > 2000:
@@ -679,6 +770,11 @@ class PyAutoGuiDesktopProvider:
                 "characters; send Enter or Tab with keypress."
             )
             raise DesktopProviderError(msg)
+        if element_index is not None and (type(element_index) is not int or element_index < 0):
+            msg = "element_index must be a nonnegative integer."
+            raise DesktopProviderError(msg)
+        if is_interrupted is not None and is_interrupted():
+            raise UserInterruptedError(input_sent=False)
         if element_index is None:
             target = self._accessibility.prepare_keyboard(
                 app_id,
@@ -686,25 +782,19 @@ class PyAutoGuiDesktopProvider:
                 allow_window_fallback=allow_window_fallback,
             )
         else:
-            if type(element_index) is not int or element_index < 0:
-                msg = "element_index must be a nonnegative integer."
-                raise DesktopProviderError(msg)
             target = self._accessibility.prepare_typing(app_id, state_id, element_index)
         if sys.platform == "darwin":
             if isinstance(target, KeyboardTarget) and target.process_id is not None:
-                if target.window is None:
-                    msg = "macOS could not bind the accessibility target to one exact application window."
-                    raise DesktopProviderError(msg)
-                resolved_window_id = _macos_window_id(
-                    target.process_id,
-                    target.window,
-                    expected_window_id=target.window_id,
+                self._type_text_background(
+                    target,
+                    process_id=target.process_id,
+                    text=text,
+                    is_interrupted=is_interrupted,
                 )
-                macos_input.type_text_background(target.process_id, resolved_window_id, text, before_chunk=target)
             else:
-                _type_macos_unicode(text, before_chunk=target)
+                _type_macos_unicode(text, before_chunk=_interruptible_chunk_guard(target, is_interrupted))
         else:
-            target()
+            _interruptible_chunk_guard(target, is_interrupted)()
             self._pyautogui.write(text, interval=0.01)
 
     def scroll(
@@ -760,6 +850,8 @@ class PyAutoGuiDesktopProvider:
             process_id=target.process_id,
             window_id=target.window_id,
             window_rect=window,
+            input_window_id=target.input_window_id,
+            allow_xpc_panel=target.allow_xpc_panel,
         )
 
     def select_text(
@@ -781,6 +873,44 @@ class PyAutoGuiDesktopProvider:
             raise DesktopProviderError(msg)
         self._accessibility.select_text(app_id, state_id, element_index, text=text, start=start, end=end)
 
+    def _paste_callbacks(
+        self,
+        *,
+        app_id: str,
+        state_id: str,
+        target: KeyboardTarget | Callable[[], None],
+    ) -> tuple[Callable[[], None] | None, Callable[[], None]]:
+        if isinstance(target, KeyboardTarget) and target.process_id is not None:
+            if target.window is None:
+                raise DesktopProviderError(_WINDOW_BINDING_ERROR)
+            process_id = target.process_id
+            target_pid, resolved_window_id, _ = _macos_input_target(
+                process_id,
+                target.window,
+                expected_window_id=target.window_id,
+                input_window_id=target.input_window_id,
+                allow_xpc_panel=target.allow_xpc_panel,
+            )
+
+            def send_paste() -> None:
+                if self._accessibility.perform_menu_shortcut(
+                    app_id,
+                    state_id,
+                    ("command", "v"),
+                    target=target,
+                    is_xpc_panel=target_pid != process_id,
+                ):
+                    return
+                target()
+                macos_input.keypress_background(target_pid, resolved_window_id, ("command", "v"))
+
+            return None, send_paste
+
+        def send_foreground_paste() -> None:
+            self._pyautogui.hotkey("command", "v")
+
+        return target, send_foreground_paste
+
     def paste(
         self,
         *,
@@ -790,54 +920,29 @@ class PyAutoGuiDesktopProvider:
         fmt: str = "text",
         element_index: int | None = None,
         allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Paste plain, Markdown, or HTML content via saved/restored ``NSPasteboard`` and background Cmd+V."""
         _validate_paste_request(text, fmt)
-        if element_index is None:
-            target = self._accessibility.prepare_keyboard(
+        if element_index is not None and (type(element_index) is not int or element_index < 0):
+            msg = "element_index must be a nonnegative integer."
+            raise DesktopProviderError(msg)
+        if is_interrupted is not None and is_interrupted():
+            raise UserInterruptedError(input_sent=False)
+        target = (
+            self._accessibility.prepare_keyboard(
                 app_id,
                 state_id,
                 allow_window_fallback=allow_window_fallback,
             )
-        else:
-            if type(element_index) is not int or element_index < 0:
-                msg = "element_index must be a nonnegative integer."
-                raise DesktopProviderError(msg)
-            target = self._accessibility.prepare_typing(app_id, state_id, element_index)
-        if isinstance(target, KeyboardTarget) and target.process_id is not None:
-            if target.window is None:
-                msg = "macOS could not bind the accessibility target to one exact application window."
-                raise DesktopProviderError(msg)
-            process_id = target.process_id
-            resolved_window_id = _macos_window_id(
-                process_id,
-                target.window,
-                expected_window_id=target.window_id,
-            )
-
-            def send_paste() -> None:
-                if self._accessibility.perform_menu_shortcut(
-                    app_id,
-                    state_id,
-                    ("command", "v"),
-                    target=target,
-                ):
-                    return
-                target()
-                macos_input.keypress_background(process_id, resolved_window_id, ("command", "v"))
-
-            before_paste: Callable[[], None] | None = None
-        else:
-
-            def send_paste() -> None:
-                self._pyautogui.hotkey("command", "v")
-
-            before_paste = target
-
+            if element_index is None
+            else self._accessibility.prepare_typing(app_id, state_id, element_index)
+        )
+        base_before_paste, send_paste = self._paste_callbacks(app_id=app_id, state_id=state_id, target=target)
         macos_paste.paste_with_clipboard(
             text=text,
             fmt=fmt,
-            before_paste=before_paste,
+            before_paste=_interruptible_paste_guard(base_before_paste, is_interrupted),
             send_paste=send_paste,
         )
 
@@ -869,21 +974,23 @@ class PyAutoGuiDesktopProvider:
         target()
         if sys.platform == "darwin" and isinstance(target, KeyboardTarget) and target.process_id is not None:
             if target.window is None:
-                msg = "macOS could not bind the accessibility target to one exact application window."
-                raise DesktopProviderError(msg)
-            resolved_window_id = _macos_window_id(
+                raise DesktopProviderError(_WINDOW_BINDING_ERROR)
+            target_pid, resolved_window_id, _ = _macos_input_target(
                 target.process_id,
                 target.window,
                 expected_window_id=target.window_id,
+                input_window_id=target.input_window_id,
+                allow_xpc_panel=target.allow_xpc_panel,
             )
             if "command" in normalized and self._accessibility.perform_menu_shortcut(
                 app_id,
                 state_id,
                 normalized,
                 target=target,
+                is_xpc_panel=target_pid != target.process_id,
             ):
                 return
-            macos_input.keypress_background(target.process_id, resolved_window_id, normalized)
+            macos_input.keypress_background(target_pid, resolved_window_id, normalized)
         elif len(normalized) == 1:
             self._pyautogui.press(normalized[0])
         else:
@@ -900,21 +1007,19 @@ class PyAutoGuiDesktopProvider:
         )
         if sys.platform == "darwin":
             if target.process_id is not None:
-                resolved_window_id = _macos_window_id(
+                bg = self._background_pointer_target(
                     target.process_id,
                     target.state.window,
-                    expected_window_id=target.window_id,
+                    window_id=target.window_id,
+                    input_window_id=target.input_window_id,
+                    allow_xpc_panel=target.allow_xpc_panel,
                 )
                 macos_input.move_background(
-                    target.process_id,
+                    bg.pid,
                     *point,
-                    window_id=resolved_window_id,
-                    window_rect=target.state.window,
-                    check=self._background_pointer_check(
-                        target.process_id,
-                        resolved_window_id,
-                        target.state.window,
-                    ),
+                    window_id=bg.window_id,
+                    window_rect=bg.window_rect,
+                    check=bg.check,
                 )
             else:
                 macos_input.move(*point)
@@ -955,11 +1060,14 @@ class PyAutoGuiDesktopProvider:
         end_y: int,
         duration_ms: int = 500,
         allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Drag within one observed window and release even if movement fails."""
         if type(duration_ms) is not int or not 100 <= duration_ms <= 2000:
             msg = "duration_ms must be an integer between 100 and 2000."
             raise DesktopProviderError(msg)
+        if is_interrupted is not None and is_interrupted():
+            raise UserInterruptedError(input_sent=False)
         target = self._accessibility.prepare_fallback(
             app_id,
             state_id,
@@ -971,6 +1079,8 @@ class PyAutoGuiDesktopProvider:
         if sys.platform == "darwin":
 
             def before_press() -> AccessibilityCapture:
+                if is_interrupted is not None and is_interrupted():
+                    raise UserInterruptedError(input_sent=True)
                 return self._accessibility.prepare_fallback(
                     app_id,
                     state_id,
@@ -978,23 +1088,22 @@ class PyAutoGuiDesktopProvider:
                 )
 
             if target.process_id is not None:
-                resolved_window_id = _macos_window_id(
+                bg = self._background_pointer_target(
                     target.process_id,
                     target.state.window,
-                    expected_window_id=target.window_id,
+                    window_id=target.window_id,
+                    input_window_id=target.input_window_id,
+                    allow_xpc_panel=target.allow_xpc_panel,
+                    is_interrupted=is_interrupted,
                 )
                 macos_input.drag_background(
-                    target.process_id,
+                    bg.pid,
                     start,
                     end,
                     duration=duration_ms / 1000,
-                    window_id=resolved_window_id,
-                    window_rect=target.state.window,
-                    check=self._background_pointer_check(
-                        target.process_id,
-                        resolved_window_id,
-                        target.state.window,
-                    ),
+                    window_id=bg.window_id,
+                    window_rect=bg.window_rect,
+                    check=bg.check,
                     before_press=before_press,
                 )
             else:
@@ -1002,15 +1111,22 @@ class PyAutoGuiDesktopProvider:
                     start,
                     end,
                     duration=duration_ms / 1000,
+                    check=_interruptible_pointer_check(is_interrupted),
                     before_press=before_press,
                 )
             return
+        if is_interrupted is not None and is_interrupted():
+            raise UserInterruptedError(input_sent=False)
         self._pyautogui.moveTo(*start)
+        if is_interrupted is not None and is_interrupted():
+            raise UserInterruptedError(input_sent=True)
         self._accessibility.prepare_fallback(
             app_id,
             state_id,
             allow_window_fallback=allow_window_fallback,
         )
+        if is_interrupted is not None and is_interrupted():
+            raise UserInterruptedError(input_sent=True)
         try:
             self._pyautogui.mouseDown(button="left")
             self._pyautogui.moveTo(*end, duration=duration_ms / 1000)
@@ -1035,28 +1151,81 @@ class PyAutoGuiDesktopProvider:
         self._mapped_display(target.state.window)
         return point, target
 
-    def _background_pointer_check(
+    def _pinned_input_target_guard(
         self,
         process_id: int,
-        window_id: int,
         window_rect: DesktopRect,
-    ) -> Callable[[tuple[int, int]], None]:
+        *,
+        window_id: int | None,
+        input_window_id: int | None,
+        allow_xpc_panel: bool,
+        resolved_target: tuple[int, int, DesktopRect],
+        nothing_sent_message: str,
+        is_interrupted: Callable[[], bool] | None = None,
+    ) -> Callable[[], None]:
         """Verify the background target window still exists with the same PID/window_id/bounds, ignoring occlusion."""
         posted = False
 
-        def check(_point: tuple[int, int]) -> None:
+        def verify() -> None:
             nonlocal posted
+            if is_interrupted is not None and is_interrupted():
+                raise UserInterruptedError(input_sent=posted)
+            cause: DesktopProviderError | None = None
             try:
-                _macos_window_id(process_id, window_rect, expected_window_id=window_id)
+                current: tuple[int, int, DesktopRect] | None = _macos_input_target(
+                    process_id,
+                    window_rect,
+                    expected_window_id=window_id,
+                    input_window_id=input_window_id,
+                    allow_xpc_panel=allow_xpc_panel,
+                )
             except DesktopProviderError as exc:
+                current, cause = None, exc
+            if current != resolved_target:
                 if not posted:
-                    msg = "The allowed application window changed before any input was sent; nothing was sent."
-                    raise AccessibilityError(msg) from exc
+                    raise AccessibilityError(nothing_sent_message) from cause
                 msg = "The allowed application window changed; input stopped and its outcome may be partial."
-                raise AccessibilityActionOutcomeUnknownError(msg) from exc
+                raise AccessibilityActionOutcomeUnknownError(msg) from cause
+            if is_interrupted is not None and is_interrupted():
+                raise UserInterruptedError(input_sent=posted)
             posted = True
 
-        return check
+        return verify
+
+    def _background_pointer_target(
+        self,
+        process_id: int,
+        window_rect: DesktopRect,
+        *,
+        window_id: int | None = None,
+        input_window_id: int | None = None,
+        allow_xpc_panel: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
+    ) -> _BackgroundPointerTarget:
+        """Resolve the background pointer target and return a guard pinned to its PID, window ID, and bounds."""
+        resolved_target = _macos_input_target(
+            process_id,
+            window_rect,
+            expected_window_id=window_id,
+            input_window_id=input_window_id,
+            allow_xpc_panel=allow_xpc_panel,
+        )
+        verify = self._pinned_input_target_guard(
+            process_id,
+            window_rect,
+            window_id=window_id,
+            input_window_id=input_window_id,
+            allow_xpc_panel=allow_xpc_panel,
+            resolved_target=resolved_target,
+            nothing_sent_message="The allowed application window changed before any input was sent; nothing was sent.",
+            is_interrupted=is_interrupted,
+        )
+        return _BackgroundPointerTarget(
+            pid=resolved_target[0],
+            window_id=resolved_target[1],
+            window_rect=resolved_target[2],
+            check=lambda _point: verify(),
+        )
 
     def _click_input(
         self,
@@ -1077,6 +1246,8 @@ class PyAutoGuiDesktopProvider:
             process_id=target.process_id,
             window_rect=target.state.window,
             window_id=target.window_id,
+            input_window_id=target.input_window_id,
+            allow_xpc_panel=target.allow_xpc_panel,
         )
 
     def _click_point(
@@ -1090,28 +1261,28 @@ class PyAutoGuiDesktopProvider:
         window_rect: DesktopRect,
         window_id: int | None = None,
         modifiers: tuple[str, ...] = (),
+        input_window_id: int | None = None,
+        allow_xpc_panel: bool = False,
     ) -> None:
         if sys.platform == "darwin":
             modifier_kwargs: dict[str, object] = {"modifiers": modifiers} if modifiers else {}
             if process_id is not None:
-                resolved_window_id = _macos_window_id(
+                bg = self._background_pointer_target(
                     process_id,
                     window_rect,
-                    expected_window_id=window_id,
+                    window_id=window_id,
+                    input_window_id=input_window_id,
+                    allow_xpc_panel=allow_xpc_panel,
                 )
                 macos_input.click_background(
-                    process_id,
+                    bg.pid,
                     x,
                     y,
                     button=button,
                     count=count,
-                    window_id=resolved_window_id,
-                    window_rect=window_rect,
-                    check=self._background_pointer_check(
-                        process_id,
-                        resolved_window_id,
-                        window_rect,
-                    ),
+                    window_id=bg.window_id,
+                    window_rect=bg.window_rect,
+                    check=bg.check,
                     **modifier_kwargs,  # ty: ignore[invalid-argument-type]
                 )
             else:
@@ -1144,19 +1315,27 @@ class PyAutoGuiDesktopProvider:
         process_id: int | None,
         window_rect: DesktopRect,
         window_id: int | None = None,
+        input_window_id: int | None = None,
+        allow_xpc_panel: bool = False,
     ) -> None:
         if sys.platform == "darwin":
             if process_id is not None:
-                resolved_window_id = _macos_window_id(process_id, window_rect, expected_window_id=window_id)
-                macos_input.scroll_background(
+                bg = self._background_pointer_target(
                     process_id,
+                    window_rect,
+                    window_id=window_id,
+                    input_window_id=input_window_id,
+                    allow_xpc_panel=allow_xpc_panel,
+                )
+                macos_input.scroll_background(
+                    bg.pid,
                     x,
                     y,
                     clicks=clicks,
                     horizontal=direction in {"left", "right"},
-                    window_id=resolved_window_id,
-                    window_rect=window_rect,
-                    check=self._background_pointer_check(process_id, resolved_window_id, window_rect),
+                    window_id=bg.window_id,
+                    window_rect=bg.window_rect,
+                    check=bg.check,
                 )
             else:
                 macos_input.scroll(x, y, clicks=clicks, horizontal=direction in {"left", "right"})
@@ -1350,6 +1529,84 @@ def _is_xpc_panel_pid(owner_pid: int) -> bool:
     return running_app is not None and running_app.bundleIdentifier() == macos_capture.XPC_PANEL_SERVICE_BUNDLE_ID
 
 
+def _macos_window_bounds(quartz: Any, info: Any) -> DesktopRect | None:  # noqa: ANN401
+    raw_bounds = info.get(quartz.kCGWindowBounds)
+    if raw_bounds is None:
+        return None
+    converted, bounds = quartz.CGRectMakeWithDictionaryRepresentation(raw_bounds, None)
+    if not converted:
+        return None
+    return DesktopRect(
+        round(bounds.origin.x),
+        round(bounds.origin.y),
+        round(bounds.size.width),
+        round(bounds.size.height),
+    )
+
+
+def _match_base_macos_window(
+    quartz: Any,  # noqa: ANN401
+    window_infos: Sequence[Any],
+    process_id: int,
+    region: DesktopRect,
+    *,
+    expected_window_id: int | None = None,
+    allow_xpc_panel: bool = False,
+) -> tuple[int, int]:
+    matches: list[tuple[int, int]] = []
+    for info in window_infos:
+        window_number = int(info.get(quartz.kCGWindowNumber, -1))
+        if expected_window_id is not None and window_number != expected_window_id:
+            continue
+        owner_pid = int(info.get(quartz.kCGWindowOwnerPID, -1))
+        if owner_pid != process_id and not (
+            allow_xpc_panel and expected_window_id is not None and _is_xpc_panel_pid(owner_pid)
+        ):
+            continue
+        if expected_window_id is None and int(info.get(quartz.kCGWindowLayer, -1)) != 0:
+            continue
+        if _macos_window_bounds(quartz, info) == region:
+            matches.append((owner_pid, window_number))
+    if len(matches) != 1:
+        raise DesktopProviderError(_WINDOW_BINDING_ERROR)
+    return matches[0]
+
+
+def _match_input_window(
+    quartz: Any,  # noqa: ANN401
+    window_infos: Sequence[Any],
+    host_process_id: int,
+    base_target: tuple[int, int],
+    region: DesktopRect,
+    input_window_id: int,
+) -> tuple[int, int, DesktopRect]:
+    base_owner_pid, base_window_id = base_target
+    matches: list[tuple[int, int, DesktopRect]] = []
+    for info in window_infos:
+        window_number = int(info.get(quartz.kCGWindowNumber, -1))
+        if window_number <= 0 or window_number != input_window_id:
+            continue
+        owner_pid = int(info.get(quartz.kCGWindowOwnerPID, -1))
+        if owner_pid == host_process_id:
+            matches.append((base_owner_pid, base_window_id, region))
+            continue
+        if not _is_xpc_panel_pid(owner_pid):
+            continue
+        bounds = _macos_window_bounds(quartz, info)
+        if bounds is not None and rect_inside(bounds, region):
+            matches.append((owner_pid, window_number, bounds))
+    if len(matches) != 1:
+        raise DesktopProviderError(_WINDOW_BINDING_ERROR)
+    return matches[0]
+
+
+def _macos_window_snapshot() -> tuple[Any, Sequence[Any]]:
+    import Quartz  # noqa: PLC0415
+
+    options = Quartz.kCGWindowListOptionAll | Quartz.kCGWindowListExcludeDesktopElements  # ty: ignore[missing-attribute]
+    return Quartz, Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID) or ()  # ty: ignore[missing-attribute]
+
+
 def _macos_window_id(
     process_id: int,
     region: DesktopRect,
@@ -1358,40 +1615,47 @@ def _macos_window_id(
     allow_xpc_panel: bool = False,
 ) -> int:
     """Resolve the exact Core Graphics window across all Spaces without capturing unrelated pixels."""
-    import Quartz  # noqa: PLC0415
+    quartz, window_infos = _macos_window_snapshot()
+    return _match_base_macos_window(
+        quartz,
+        window_infos,
+        process_id,
+        region,
+        expected_window_id=expected_window_id,
+        allow_xpc_panel=allow_xpc_panel,
+    )[1]
 
-    options = Quartz.kCGWindowListOptionAll | Quartz.kCGWindowListExcludeDesktopElements  # ty: ignore[missing-attribute]
-    window_infos = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID) or ()  # ty: ignore[missing-attribute]
-    matching_window_ids: list[int] = []
-    for info in window_infos:
-        window_number = int(info.get(Quartz.kCGWindowNumber, -1))  # ty: ignore[missing-attribute]
-        if expected_window_id is not None and window_number != expected_window_id:
-            continue
-        owner_pid = int(info.get(Quartz.kCGWindowOwnerPID, -1))  # ty: ignore[missing-attribute]
-        if owner_pid != process_id and not (
-            allow_xpc_panel and expected_window_id is not None and _is_xpc_panel_pid(owner_pid)
-        ):
-            continue
-        if expected_window_id is None and int(info.get(Quartz.kCGWindowLayer, -1)) != 0:  # ty: ignore[missing-attribute]
-            continue
-        raw_bounds = info.get(Quartz.kCGWindowBounds)  # ty: ignore[missing-attribute]
-        if raw_bounds is None:
-            continue
-        converted, bounds = Quartz.CGRectMakeWithDictionaryRepresentation(raw_bounds, None)  # ty: ignore[missing-attribute]
-        if not converted:
-            continue
-        candidate = DesktopRect(
-            round(bounds.origin.x),
-            round(bounds.origin.y),
-            round(bounds.size.width),
-            round(bounds.size.height),
+
+def _macos_input_target(
+    process_id: int,
+    region: DesktopRect,
+    *,
+    expected_window_id: int | None = None,
+    input_window_id: int | None = None,
+    allow_xpc_panel: bool = False,
+) -> tuple[int, int, DesktopRect]:
+    """Resolve ``(target_pid, target_window_id, target_window_rect)`` for macOS background input."""
+    if not allow_xpc_panel and (input_window_id is None or input_window_id == expected_window_id):
+        return process_id, _macos_window_id(process_id, region, expected_window_id=expected_window_id), region
+    quartz, window_infos = _macos_window_snapshot()
+    base_owner_pid, base_window_id = _match_base_macos_window(
+        quartz,
+        window_infos,
+        process_id,
+        region,
+        expected_window_id=expected_window_id,
+        allow_xpc_panel=allow_xpc_panel,
+    )
+    if input_window_id is not None and input_window_id != base_window_id:
+        return _match_input_window(
+            quartz,
+            window_infos,
+            process_id,
+            (base_owner_pid, base_window_id),
+            region,
+            input_window_id,
         )
-        if candidate == region:
-            matching_window_ids.append(window_number)
-    if len(matching_window_ids) != 1:
-        msg = "macOS could not bind the accessibility target to one exact application window."
-        raise DesktopProviderError(msg)
-    return matching_window_ids[0]
+    return base_owner_pid, base_window_id, region
 
 
 def _pillow_image_from_macos_capture(cg_image: object) -> PillowImage:
@@ -1411,6 +1675,60 @@ def _pillow_image_from_macos_capture(cg_image: object) -> PillowImage:
         return image.copy()
 
 
+def _interruptible_chunk_guard(
+    guard: Callable[[], None],
+    is_interrupted: Callable[[], bool] | None,
+) -> Callable[[], None]:
+    if is_interrupted is None:
+        return guard
+    chunks_started = 0
+
+    def checked() -> None:
+        nonlocal chunks_started
+        if is_interrupted():
+            raise UserInterruptedError(input_sent=chunks_started > 0)
+        guard()
+        if is_interrupted():
+            raise UserInterruptedError(input_sent=chunks_started > 0)
+        chunks_started += 1
+
+    return checked
+
+
+def _interruptible_paste_guard(
+    guard: Callable[[], None] | None,
+    is_interrupted: Callable[[], bool] | None,
+) -> Callable[[], None] | None:
+    if is_interrupted is None:
+        return guard
+
+    def checked() -> None:
+        if is_interrupted():
+            raise UserInterruptedError(input_sent=False)
+        if guard is not None:
+            guard()
+        if is_interrupted():
+            raise UserInterruptedError(input_sent=False)
+
+    return checked
+
+
+def _interruptible_pointer_check(
+    is_interrupted: Callable[[], bool] | None,
+) -> Callable[[tuple[int, int]], None] | None:
+    if is_interrupted is None:
+        return None
+    posted = False
+
+    def check(_point: tuple[int, int]) -> None:
+        nonlocal posted
+        if is_interrupted():
+            raise UserInterruptedError(input_sent=posted)
+        posted = True
+
+    return check
+
+
 def _type_macos_unicode(text: str, *, before_chunk: Callable[[], None]) -> None:
     """Post layout-independent Unicode keyboard events to the active macOS app after each focus check."""
     import Quartz  # noqa: PLC0415
@@ -1424,6 +1742,8 @@ def _type_macos_unicode(text: str, *, before_chunk: Callable[[], None]) -> None:
         if key_down is None or key_up is None:
             msg = "macOS could not create a Unicode keyboard event."
             raise DesktopProviderError(msg)
+        tag_macos_synthetic_event(Quartz, key_down)
+        tag_macos_synthetic_event(Quartz, key_up)
         Quartz.CGEventKeyboardSetUnicodeString(key_down, utf16_length, chunk)  # ty: ignore[missing-attribute]
         Quartz.CGEventKeyboardSetUnicodeString(key_up, utf16_length, chunk)  # ty: ignore[missing-attribute]
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, key_down)  # ty: ignore[missing-attribute]

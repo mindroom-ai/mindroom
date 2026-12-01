@@ -173,7 +173,7 @@ async def test_a_paused_delegation_resumes_its_child_and_then_the_parent(
     paused_state = DelegationState.from_metadata(run.paused.metadata)
     assert DelegationState.from_metadata(stored.metadata) == replace(
         paused_state,
-        children=[replace(child, status="completed", result="42")],
+        children=[replace(child, status="completed", result="42", own_cost_unknown=True)],
         hooks={call_id: replace(hook, after_called=True) for call_id, hook in paused_state.hooks.items()},
         pending_tools=[],
         pending_tool_sources={},

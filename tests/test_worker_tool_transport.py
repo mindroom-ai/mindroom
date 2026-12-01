@@ -182,7 +182,7 @@ def _worker_shell(tmp_path: Path, command: str) -> object:
         tool_name="shell",
         function_name="run_shell_command",
         args=(),
-        kwargs={"args": command, "timeout": 30},
+        kwargs={"args": command, "kill_after": 30},
         credentials_manager=None,
     )
 
@@ -230,7 +230,7 @@ async def test_workflow_shell_node_on_a_worker_carries_the_real_exit_status(
     """A worker-routed `shell()` settles `completed` with its status, so a resume never runs the command again."""
     with workflow_stack(tmp_path, process_env=_PROXY_ENV) as stack:
         await stack.start()
-        command = tool_args("shell", "run_shell_command", args="echo 'Exit code 7'; exit 3", timeout=30)
+        command = tool_args("shell", "run_shell_command", args="echo 'Exit code 7'; exit 3", kill_after=30)
 
         result = await stack.result("@0", "tool", command)
 
@@ -250,11 +250,11 @@ async def test_workflow_shell_refusal_on_a_worker_fails_with_its_reason(
         await stack.start()
 
         with pytest.raises(NodeFailed) as ended:
-            await stack.result("@0", "tool", tool_args("shell", "run_shell_command", args="echo never", timeout=0))
+            await stack.result("@0", "tool", tool_args("shell", "run_shell_command", args="echo never", kill_after=0))
 
         await stack.engine.close()
     assert (ended.value.kind, len(worker_requests)) == ("failed", 1)
-    assert str(ended.value) == "Error: timeout must be a positive number of seconds; omit it for the default limit."
+    assert str(ended.value) == "Error: kill_after must be a positive number of seconds; omit it for the default limit."
 
 
 def _lost(_answer: httpx.Response) -> httpx.Response:
@@ -322,7 +322,7 @@ async def test_workflow_call_that_reached_its_worker_and_did_not_succeed_is_neve
     effect = tmp_path / "effect.txt"
     with workflow_stack(tmp_path, process_env=_PROXY_ENV) as stack:
         await stack.start()
-        command = tool_args("shell", "run_shell_command", args=f"echo ran >> {effect}", timeout=30)
+        command = tool_args("shell", "run_shell_command", args=f"echo ran >> {effect}", kill_after=30)
 
         with pytest.raises(NodeFailed) as ended:
             await stack.result("@0", "tool", command)
@@ -375,7 +375,7 @@ async def test_workflow_call_for_a_worker_is_safe_to_rerun_only_while_it_never_l
         await stack.start()
 
         with pytest.raises(NodeFailed) as ended:
-            await stack.result("@0", "tool", tool_args("shell", "run_shell_command", args="true", timeout=30))
+            await stack.result("@0", "tool", tool_args("shell", "run_shell_command", args="true", kill_after=30))
 
         await stack.engine.close()
     assert (ended.value.kind, len(ran), len(worker_requests)) == (kind, sent, sent)
@@ -397,7 +397,7 @@ async def test_workflow_write_on_a_worker_whose_result_could_not_be_sent_is_not_
     effect = tmp_path / "effect.txt"
     with workflow_stack(tmp_path, process_env=_PROXY_ENV) as stack:
         await stack.start()
-        command = tool_args("shell", "run_shell_command", args=f"echo ran >> {effect}", timeout=30)
+        command = tool_args("shell", "run_shell_command", args=f"echo ran >> {effect}", kill_after=30)
 
         with pytest.raises(NodeFailed) as ended:
             await stack.result("@0", "tool", command)
@@ -457,7 +457,7 @@ async def test_workflow_call_is_known_not_to_have_started_only_by_the_worker_s_o
         await stack.start()
 
         with pytest.raises(NodeFailed) as ended:
-            await stack.result("@0", "tool", tool_args("shell", "run_shell_command", args="true", timeout=30))
+            await stack.result("@0", "tool", tool_args("shell", "run_shell_command", args="true", kill_after=30))
 
         await stack.engine.close()
     assert (ended.value.kind, worker_requests) == (kind, [])

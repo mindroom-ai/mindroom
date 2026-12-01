@@ -118,9 +118,9 @@ def shell_request_budget_seconds(
     """
     if tool_name != "shell" or function_name != SHELL_FUNCTION:
         return 0.0
-    raw_timeout = kwargs.get("timeout")
+    raw_kill_after = kwargs.get("kill_after")
     try:
-        timeout = _DEFAULT_RUN_TIMEOUT_SECONDS if raw_timeout is None else max(0.0, float(raw_timeout))
+        timeout = _DEFAULT_RUN_TIMEOUT_SECONDS if raw_kill_after is None else max(0.0, float(raw_kill_after))
     except (TypeError, ValueError):
         timeout = _DEFAULT_RUN_TIMEOUT_SECONDS
     if auto_background:

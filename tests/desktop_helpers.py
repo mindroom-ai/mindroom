@@ -345,8 +345,10 @@ class FakeProvider:
         fmt: str = "text",
         element_index: int | None = None,
         allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Record one rich paste action."""
+        del is_interrupted
         self.calls.append(("paste", (app_id, state_id, text, fmt, element_index)))
         self.window_fallback_calls.append(("paste", allow_window_fallback))
 
@@ -383,8 +385,10 @@ class FakeProvider:
         text: str,
         element_index: int | None = None,
         allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Record fallback text and the element it targets, if any."""
+        del is_interrupted
         self.calls.append(("type_text", (app_id, state_id, text, element_index)))
         self.window_fallback_calls.append(("type_text", allow_window_fallback))
 
@@ -431,8 +435,14 @@ class FakeProvider:
         """Record a hover."""
         self.calls.append(("hover", parameters))
 
-    def drag(self, **parameters: object) -> None:
+    def drag(
+        self,
+        *,
+        is_interrupted: Callable[[], bool] | None = None,
+        **parameters: object,
+    ) -> None:
         """Record a drag."""
+        del is_interrupted
         self.calls.append(("drag", parameters))
 
 

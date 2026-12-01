@@ -21,13 +21,17 @@ from uuid import UUID, uuid4
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterator
 
-from mindroom.agent_cli.client import AgentCliClient, AgentCliRefusedError, AgentCliUnavailableError
+from mindroom.agent_cli.client import (
+    MAX_LONG_POLL_SECONDS,
+    AgentCliClient,
+    AgentCliRefusedError,
+    AgentCliUnavailableError,
+)
 from mindroom.agent_cli.json_io import MAX_ENVELOPE_BYTES, canonical_json, read_json
 from mindroom.agent_cli.ptc_runner import run_python
 from mindroom.script_runs.launch_contract import RUN_ID_ENV
 from mindroom.script_sdk import MindRoomToolCallError, MindRoomTools
 
-_CALL_TIMEOUT_SECONDS = 30
 # How long a command in a named worker may run when `workers run` names no limit.
 _WORKER_COMMAND_TIMEOUT_SECONDS = 3600
 # `workers run` exits with its command's exit code, so its own failures use codes commands rarely do, as `timeout` and
@@ -79,12 +83,11 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
             command.add_argument(
                 "--timeout",
                 type=int,
-                # Unset rather than 30, so a background script, whose calls always wait, can refuse an explicit one.
                 default=None,
                 help=(
-                    "Seconds to wait before returning a pending receipt (exit 3) so one script can start several "
-                    "calls before 'calls wait' (default: 30; 0 returns at once); the enclosing Bash tool still "
-                    "waits for admitted calls to finish"
+                    "Limit waiting to this many seconds (default: wait until completion); return the current receipt "
+                    "(exit 3 if still pending; 0 skips polling after submission). The enclosing Bash tool still waits "
+                    "for admitted calls to finish"
                 ),
             )
             inputs = command.add_mutually_exclusive_group()
@@ -102,8 +105,11 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
             command.add_argument(
                 "--timeout",
                 type=int,
-                default=30,
-                help="Seconds to poll before returning the current receipt (exit 3 if still pending; default: 30)",
+                default=None,
+                help=(
+                    "Limit waiting to this many seconds (default: wait until completion); return the current receipt "
+                    "(exit 3 if still pending; 0 fetches once without long-polling)"
+                ),
             )
     context = groups.add_parser(
         "context",
@@ -243,25 +249,39 @@ def _progress_revision(result: dict[str, object] | None) -> int | None:
     return revision if type(revision) is int and revision >= 0 else None
 
 
-def _wait(client: AgentCliClient, call_id: str, result: dict[str, object] | None, timeout: int) -> dict[str, object]:
-    """Long-poll a pending receipt until it settles or ``timeout`` seconds pass."""
-    deadline = time.monotonic() + timeout
+def _wait(
+    client: AgentCliClient,
+    call_id: str,
+    result: dict[str, object] | None,
+    timeout: int | None,
+) -> dict[str, object]:
+    """Long-poll until the receipt settles or an explicit timeout expires."""
+    deadline = None if timeout is None else time.monotonic() + timeout
     while result is None or _exit_code(result) == 3:
         poll_started_at = time.monotonic()
-        if (remaining := deadline - poll_started_at) <= 0:
+        remaining = None if deadline is None else deadline - poll_started_at
+        if remaining is not None and remaining <= 0:
             break
         after_progress = _progress_revision(result)
-        result = client.receipt(
-            call_id,
-            timeout=remaining + 5.0,
-            wait=remaining,
-            after_progress=after_progress,
-        )
-        if _exit_code(result) != 3 or (remaining := deadline - (now := time.monotonic())) <= 0:
+        if remaining is None:
+            result = client.receipt(call_id, wait=MAX_LONG_POLL_SECONDS, after_progress=after_progress)
+        else:
+            result = client.receipt(
+                call_id,
+                timeout=remaining + 5.0,
+                wait=remaining,
+                after_progress=after_progress,
+            )
+        if _exit_code(result) != 3:
+            break
+        now = time.monotonic()
+        sleep_seconds = 0.2 if deadline is None else min(0.2, deadline - now)
+        if sleep_seconds <= 0:
             break
         next_progress = _progress_revision(result)
         if now - poll_started_at < 0.05 and (next_progress is None or next_progress == after_progress):
-            time.sleep(min(0.2, remaining))
+            time.sleep(sleep_seconds)
+    # `calls wait --timeout 0` still needs a receipt, unlike `tools call`.
     return client.receipt(call_id) if result is None else result
 
 
@@ -561,7 +581,7 @@ def _worker_run_arguments(args: argparse.Namespace) -> dict[str, object]:
     arguments: dict[str, object] = {
         "args": args.command,
         "worker": args.name,
-        "timeout": args.timeout,
+        "kill_after": args.timeout,
         "tail": args.tail,
     }
     if args.resource_profile is not None:
@@ -736,8 +756,7 @@ def _submit_tool_call(
     result = client.operation(payload)
     # The call is admitted; if polling fails, print its submission receipt so `calls wait` can resume.
     with suppress(AgentCliUnavailableError):
-        timeout = _CALL_TIMEOUT_SECONDS if args.timeout is None else args.timeout
-        result = _wait(client, call_id, result, timeout)
+        result = _wait(client, call_id, result, args.timeout)
     return result
 
 
