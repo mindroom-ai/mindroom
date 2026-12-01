@@ -97,21 +97,20 @@ def test_oversized_trusted_upstream_jwt_is_rejected_before_key_lookup(
     monkeypatch: pytest.MonkeyPatch,
     connections_auth_client: Callable[..., TestClient],
 ) -> None:
-    """Oversized assertions must be bounded before any remote signing-key lookup."""
-    key_lookups: list[str] = []
+    """Oversized assertions must be bounded before parsing or looking up a signing key."""
 
-    def record_key_lookup(_client: jwt.PyJWKClient, token: str) -> None:
-        key_lookups.append(token)
-        raise jwt.InvalidTokenError
+    def unexpected_lookup(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("Oversized assertions must not be parsed or looked up")
 
-    monkeypatch.setattr(jwt.PyJWKClient, "get_signing_key_from_jwt", record_key_lookup)
+    monkeypatch.setattr(jwt, "get_unverified_header", unexpected_lookup)
+    monkeypatch.setattr(jwt.PyJWKClient, "get_signing_keys", unexpected_lookup)
+    token = _signed_headers("alice")["X-Trusted-Jwt"] + "x" * (16 * 1024)
     response = connections_auth_client().get(
         "/api/connections/identity",
-        headers={"X-Trusted-Jwt": "x" * (16 * 1024 + 1)},
+        headers={"X-Trusted-Jwt": token},
     )
 
     assert response.status_code == 401
-    assert key_lookups == []
 
 
 @pytest.mark.parametrize("path", ["/", "/agents", "/connections-admin", "/connections_extra"])

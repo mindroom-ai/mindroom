@@ -4580,19 +4580,19 @@ def test_trusted_upstream_jwt_resolves_jwks_off_event_loop(
     tmp_path: Path,
 ) -> None:
     """JWKS resolution should not block the async request event loop."""
-    original_get_signing_key = jwt.PyJWKClient.get_signing_key_from_jwt
+    original_get_signing_keys = jwt.PyJWKClient.get_signing_keys
     running_loops: list[bool] = []
 
-    def wrapped_get_signing_key(client: jwt.PyJWKClient, token: str | bytes) -> jwt.PyJWK:
+    def wrapped_get_signing_keys(client: jwt.PyJWKClient, refresh: bool = False) -> list[jwt.PyJWK]:
         try:
             asyncio.get_running_loop()
         except RuntimeError:
             running_loops.append(False)
         else:
             running_loops.append(True)
-        return original_get_signing_key(client, token)
+        return original_get_signing_keys(client, refresh=refresh)
 
-    monkeypatch.setattr(jwt.PyJWKClient, "get_signing_key_from_jwt", wrapped_get_signing_key)
+    monkeypatch.setattr(jwt.PyJWKClient, "get_signing_keys", wrapped_get_signing_keys)
     response = _signed_whoami(monkeypatch, tmp_path)
 
     assert response.status_code == 200
