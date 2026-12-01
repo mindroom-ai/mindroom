@@ -260,70 +260,20 @@ def _resolve_mention_token(
     allowed_entity_names: Collection[str] | None,
 ) -> _MentionResolution | None:
     """Resolve one scanned mention token into an entity or literal-user target."""
-    if token.explicit_user_id is not None:
-        return _resolve_explicit_matrix_id_token(
-            token,
-            registry=registry,
-            config=config,
-            allowed_entity_names=allowed_entity_names,
-        )
-    return _resolve_entity_alias_token(
-        token.localpart,
-        has_server_name=token.has_server_name,
-        registry=registry,
-        config=config,
-        allow_generated_agent_localparts=allow_generated_agent_localparts,
-        allowed_entity_names=allowed_entity_names,
-    )
-
-
-def _resolve_explicit_matrix_id_token(
-    token: _MentionToken,
-    *,
-    registry: EntityIdentityRegistry,
-    config: Config,
-    allowed_entity_names: Collection[str] | None,
-) -> _MentionResolution:
-    """Resolve one explicit full MXID token."""
-    explicit_user_id = token.explicit_user_id
-    if explicit_user_id is None:
-        msg = "Explicit MXID token is missing explicit_user_id"
-        raise ValueError(msg)
-
-    entity_name = registry.current_entity_name_for_user_id(explicit_user_id, include_router=False)
-    if entity_name is not None and (allowed_entity_names is None or entity_name in allowed_entity_names):
-        return _entity_mention_resolution(
-            entity_name,
-            registry=registry,
-            config=config,
-        )
-    return _literal_user_resolution(explicit_user_id)
-
-
-def _resolve_entity_alias_token(
-    localpart: str,
-    *,
-    has_server_name: bool,
-    registry: EntityIdentityRegistry,
-    config: Config,
-    allow_generated_agent_localparts: bool,
-    allowed_entity_names: Collection[str] | None,
-) -> _MentionResolution | None:
-    """Resolve one alias-style token to a local configured agent or team, if any."""
-    if has_server_name:
+    user_id = token.explicit_user_id
+    if user_id is not None:
+        entity_name = registry.current_entity_name_for_user_id(user_id, include_router=False)
+    elif token.has_server_name:
         return None
-    entity_name = _find_matching_entity_name_for_localpart(
-        localpart,
-        config,
-        allow_generated_agent_localparts=allow_generated_agent_localparts,
-    )
-    if entity_name is not None and (allowed_entity_names is None or entity_name in allowed_entity_names):
-        return _entity_mention_resolution(
-            entity_name,
-            registry=registry,
-            config=config,
+    else:
+        entity_name = _find_matching_entity_name_for_localpart(
+            token.localpart,
+            config,
+            allow_generated_agent_localparts=allow_generated_agent_localparts,
         )
-    return None
+    if entity_name is not None and (allowed_entity_names is None or entity_name in allowed_entity_names):
+        return _entity_mention_resolution(entity_name, registry=registry, config=config)
+    return _literal_user_resolution(user_id) if user_id is not None else None
 
 
 def _entity_mention_resolution(

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.coalescing.batch import coalesced_prompt, tagged_coalesced_prompt
+from mindroom.conversation_resolver import latest_visible_sources
 from mindroom.entity_resolution import persisted_bot_user_ids
 from mindroom.hooks import hook_ingress_policy
 from mindroom.logging_config import get_logger
@@ -18,7 +19,7 @@ from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_sources import ResponseSources, Unclaimed
 from mindroom.runtime_protocols import SupportsClientConfigMemberships  # noqa: TC001
-from mindroom.thread_utils import analyze_message_mentions, should_skip_mentions
+from mindroom.thread_utils import unjoined_mentions_in_contents
 from mindroom.timestamp_formatting import normalize_timestamp_ms
 from mindroom.turn_policy import ResponseAction
 from mindroom.turn_record import RevisionSnapshotChangedError, canonicalize_turn_record
@@ -245,7 +246,7 @@ class EditRegenerator:
             # The answer still runs or waits for an approval: the edit stops it, which cancels that approval,
             # and the regeneration takes its place.
             await self.deps.stop_reply(reply, await self.deps.receipt_order())
-        request = self._request(
+        request = await self._request(
             room,
             record,
             context,
@@ -296,7 +297,7 @@ class EditRegenerator:
                 return tagged, True
         return coalesced_prompt([part for part in parts if part is not None]), False
 
-    def _unjoined_mentions(
+    async def _unjoined_mentions(
         self,
         room: nio.MatrixRoom,
         record: TurnRecord,
@@ -305,28 +306,15 @@ class EditRegenerator:
     ) -> list[MatrixID]:
         if not record.is_coalesced:
             return context.unjoined_mentioned_agents
-        history = {message.event_id: message.content for message in context.thread_history}
-        prompts = record.source_event_prompts or {}
         edited_id = record.prompt_source_event_id(edited.source_event_id)
-        unjoined: list[MatrixID] = []
-        for source_id in edited.live_source_event_ids:
-            if source_id == edited_id:
-                unjoined.extend(context.unjoined_mentioned_agents)
-                continue
-            content = history.get(source_id, {"body": prompts.get(source_id, "")})
-            if not should_skip_mentions(content):
-                unjoined.extend(
-                    analyze_message_mentions(
-                        {"content": content},
-                        None,
-                        self.deps.runtime.config,
-                        self.deps.runtime_paths,
-                        room=room,
-                    ).unjoined_mentioned_agents,
-                )
-        return list(dict.fromkeys(unjoined))
+        siblings = [source_id for source_id in edited.live_source_event_ids if source_id != edited_id]
+        sources = await latest_visible_sources(self._client(), room.room_id, siblings, context.thread_history)
+        prompts = record.source_event_prompts or {}
+        contents = (sources[key].content if key in sources else {"body": prompts.get(key, "")} for key in siblings)
+        mentions = unjoined_mentions_in_contents(contents, room, self.deps.runtime.config, self.deps.runtime_paths)
+        return list(dict.fromkeys((*context.unjoined_mentioned_agents, *mentions)))
 
-    def _request(
+    async def _request(
         self,
         room: nio.MatrixRoom,
         record: TurnRecord,
@@ -361,7 +349,7 @@ class EditRegenerator:
             await self.deps.turn_store.remove_stale_runs_for_edit(turn_record=record, requester_user_id=requester_id)
 
         absent_mentions_item = absent_mentioned_entities_item(
-            self._unjoined_mentions(room, record, context, edited),
+            await self._unjoined_mentions(room, record, context, edited),
             envelope=envelope,
             config=self.deps.runtime.config,
             runtime_paths=self.deps.runtime_paths,

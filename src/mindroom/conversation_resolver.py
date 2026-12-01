@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from mindroom.attachments.storage import parse_attachment_ids_from_event_source
-from mindroom.constants import ROUTE_EVENT_TYPE
+from mindroom.constants import UNREADABLE_EDIT_NOTICE, UNREADABLE_SIDECAR_NOTICE
 from mindroom.dispatch_source import (
     ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND,
     SILENT_SCHEDULE_SOURCE_KIND,
@@ -18,6 +18,7 @@ from mindroom.dispatch_source import (
 )
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.matrix.client_delivery import cached_room as matrix_cached_room
+from mindroom.matrix.client_visible_messages import read_visible_message
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES
 from mindroom.matrix.conversation_reads import (
     ConversationReader,
@@ -27,8 +28,7 @@ from mindroom.matrix.conversation_reads import (
     projected_thread_history,
 )
 from mindroom.matrix.event_info import EventInfo
-from mindroom.matrix.message_content import read_optional_event_source, resolve_event_source_content
-from mindroom.matrix.room_membership import room_membership_is_complete
+from mindroom.matrix.message_content import resolve_event_source_content
 from mindroom.matrix.thread_diagnostics import is_thread_history_degraded
 from mindroom.matrix.thread_fork_access import authorize_cross_room_fork_access
 from mindroom.matrix.thread_forks import is_thread_fork_root, with_fork_prefix
@@ -45,7 +45,7 @@ from mindroom.matrix.thread_membership import (
 )
 from mindroom.message_target import MessageTarget
 from mindroom.runtime_protocols import SupportsClientConfig  # noqa: TC001
-from mindroom.thread_utils import RoomMentionAnalysis, analyze_message_mentions, should_skip_mentions
+from mindroom.thread_utils import analyze_message_mentions
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
@@ -60,10 +60,33 @@ if TYPE_CHECKING:
     from mindroom.matrix.identity import MatrixID
     from mindroom.matrix.media import MatrixMediaEvent
     from mindroom.matrix.relation_lookup import RelationLookup
+    from mindroom.thread_utils import RoomMentionAnalysis
     from mindroom.turns.facts import IngressFacts
 
 # nio retries a stalled or rate-limited homeserver read without limit.
 _RELATED_THREAD_LOOKUP_TIMEOUT_SECONDS = 10.0
+
+
+async def latest_visible_sources(
+    client: nio.AsyncClient | None,
+    room_id: str,
+    event_ids: Sequence[str],
+    history: Sequence[ResolvedVisibleMessage],
+) -> dict[str, ResolvedVisibleMessage]:
+    """Read source revisions from folded history first, then from Matrix's event and bundled edit."""
+    sources = {message.event_id: message for message in history if message.event_id in event_ids}
+    if client is not None:
+        with suppress(TimeoutError):
+            async with asyncio.timeout(_RELATED_THREAD_LOOKUP_TIMEOUT_SECONDS):
+                for event_id in event_ids:
+                    if event_id not in sources and (message := await read_visible_message(client, room_id, event_id)):
+                        sources[event_id] = message
+    return {
+        event_id: message
+        for event_id in event_ids
+        if (message := sources.get(event_id)) is not None
+        and not message.body.endswith((UNREADABLE_SIDECAR_NOTICE, UNREADABLE_EDIT_NOTICE))
+    }
 
 
 @dataclass
@@ -78,15 +101,13 @@ class MessageContext:
     has_non_agent_mentions: bool
     requires_model_history_refresh: bool = False
     unjoined_mentioned_agents: list[MatrixID] = field(default_factory=list)
-    raw_mentioned_agents: list[MatrixID] | None = None
+    raw_mentioned_agent_groups: tuple[tuple[MatrixID, ...], ...] = ()
 
     @property
     def all_mentioned_agents(self) -> list[MatrixID]:
         """Return message targets in their original order, without route metadata."""
-        if self.raw_mentioned_agents is not None:
-            return self.raw_mentioned_agents
-        if self.unjoined_mentioned_agents:
-            return [*self.mentioned_agents, *self.unjoined_mentioned_agents]
+        if self.raw_mentioned_agent_groups:
+            return list(dict.fromkeys(agent for group in self.raw_mentioned_agent_groups for agent in group))
         return self.mentioned_agents
 
     @property
@@ -152,39 +173,27 @@ class ConversationResolver:
             raise RuntimeError(msg)
         return client
 
-    def _mention_facts(
-        self,
-        event_source: dict[str, Any],
-        *,
-        room: nio.MatrixRoom,
-    ) -> RoomMentionAnalysis:
-        """Return mention facts from one already-normalized event source."""
-        if should_skip_mentions(event_source.get("content")):
-            return RoomMentionAnalysis.empty()
-        return analyze_message_mentions(
-            event_source,
-            self.deps.matrix_id,
-            self.deps.runtime.config,
-            self.deps.runtime_paths,
-            room=room,
-        )
-
-    def _dispatch_mention_facts(
+    def _source_mentions(
         self,
         source: dict[str, Any],
         room: nio.MatrixRoom,
         payload_metadata: DispatchPayloadMetadata | None,
-    ) -> RoomMentionAnalysis:
-        if payload_metadata is None or payload_metadata.mention_sources is None:
-            return self._mention_facts(source, room=room)
-        facts = [self._mention_facts({"content": content}, room=room) for content in payload_metadata.mention_sources]
-        return RoomMentionAnalysis(
-            list(dict.fromkeys(agent for fact in facts for agent in fact.mentioned_agents)),
-            list(dict.fromkeys(agent for fact in facts for agent in fact.unjoined_mentioned_agents)),
-            list(dict.fromkeys(agent for fact in facts for agent in fact.raw_mentioned_agents)),
-            any(fact.am_i_mentioned for fact in facts),
-            any(fact.has_non_agent_mentions for fact in facts),
+    ) -> list[RoomMentionAnalysis]:
+        sources = (
+            [source]
+            if payload_metadata is None or payload_metadata.mention_sources is None
+            else [{"content": content} for content in payload_metadata.mention_sources]
         )
+        return [
+            analyze_message_mentions(
+                event,
+                self.deps.matrix_id,
+                self.deps.runtime.config,
+                self.deps.runtime_paths,
+                room=room,
+            )
+            for event in sources
+        ]
 
     def _mentioned_agent_names(self, mentioned_agents: Sequence[MatrixID]) -> tuple[str, ...]:
         """Return canonical entity names for mentioned managed users."""
@@ -199,8 +208,10 @@ class ConversationResolver:
         payload_metadata: DispatchPayloadMetadata | None = None,
     ) -> tuple[list[MatrixID], bool]:
         """Return whom one event mentions and whether it mentions this entity, without reading conversation history."""
-        analysis = self._dispatch_mention_facts(event.source, room, payload_metadata)
-        return analysis.mentioned_agents, analysis.am_i_mentioned
+        facts = self._source_mentions(event.source, room, payload_metadata)
+        return list(dict.fromkeys(agent for fact in facts for agent in fact.mentioned_agents)), any(
+            fact.am_i_mentioned for fact in facts
+        )
 
     def _sender_is_managed_entity(self, user_id: str) -> bool:
         """Return whether one Matrix user ID belongs to a managed entity."""
@@ -509,37 +520,6 @@ class ConversationResolver:
             source_degraded=source_degraded,
         )
 
-    async def _routed_unjoined_mentions(
-        self,
-        room: nio.MatrixRoom,
-        source_ids: Sequence[str],
-        history: Sequence[ResolvedVisibleMessage],
-    ) -> list[MatrixID]:
-        """Read absent mentions from the originals, never from data published by the steward."""
-        by_id = {message.event_id: message.content for message in history}
-        sources: list[dict[str, Any]] = []
-        client = self._client()
-        try:
-            async with asyncio.timeout(_RELATED_THREAD_LOOKUP_TIMEOUT_SECONDS):
-                for event_id in source_ids:
-                    content = by_id.get(event_id)
-                    source = (
-                        {"content": content}
-                        if content is not None
-                        else await read_optional_event_source(
-                            client,
-                            room.room_id,
-                            event_id,
-                        )
-                    )
-                    if source is not None:
-                        sources.append(source)
-        except TimeoutError:
-            self.deps.logger.debug("Timed out reading routed mentions", room_id=room.room_id)
-        return [
-            agent for source in sources for agent in self._mention_facts(source, room=room).unjoined_mentioned_agents
-        ]
-
     async def _message_context(
         self,
         room: nio.MatrixRoom,
@@ -551,21 +531,21 @@ class ConversationResolver:
     ) -> MessageContext:
         """Assemble one context from the event's mentions and its thread's history, which is ``None`` while deferred."""
         resolved_event_source = await resolve_event_source_content(event.source, self._client())
-        analysis = self._dispatch_mention_facts(resolved_event_source, room, payload_metadata)
-        unjoined = list(analysis.unjoined_mentioned_agents)
-        if (route_event_ids := event.source.get(ROUTE_EVENT_TYPE)) and room_membership_is_complete(room):
-            unjoined.extend(await self._routed_unjoined_mentions(room, route_event_ids, thread_history or ()))
-        if analysis.am_i_mentioned:
+        facts = self._source_mentions(resolved_event_source, room, payload_metadata)
+        am_i_mentioned = any(fact.am_i_mentioned for fact in facts)
+        if am_i_mentioned:
             self.deps.logger.info("Mentioned", event_id=event.event_id, room_id=room.room_id)
         return MessageContext(
-            am_i_mentioned=analysis.am_i_mentioned,
+            am_i_mentioned=am_i_mentioned,
             is_thread=thread_id is not None,
             thread_id=thread_id,
             thread_history=() if thread_history is None else thread_history,
-            mentioned_agents=analysis.mentioned_agents,
-            has_non_agent_mentions=analysis.has_non_agent_mentions,
-            unjoined_mentioned_agents=list(dict.fromkeys(unjoined)),
-            raw_mentioned_agents=analysis.raw_mentioned_agents,
+            mentioned_agents=list(dict.fromkeys(agent for fact in facts for agent in fact.mentioned_agents)),
+            has_non_agent_mentions=any(fact.has_non_agent_mentions for fact in facts),
+            unjoined_mentioned_agents=list(
+                dict.fromkeys(agent for fact in facts for agent in fact.unjoined_mentioned_agents),
+            ),
+            raw_mentioned_agent_groups=tuple(tuple(fact.raw_mentioned_agents) for fact in facts),
             requires_model_history_refresh=(
                 thread_id is not None and (thread_history is None or not thread_history.is_full_history)
             ),

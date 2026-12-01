@@ -4439,6 +4439,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.matrix_conversation_operations"
 depends_on = [
+    "mindroom.matrix.room_membership",
     "mindroom.constants",
     "mindroom.contacts.policy",
     "mindroom.contacts.turns",
@@ -4618,6 +4619,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.edit_regenerator"
 depends_on = [
+    "mindroom.conversation_resolver",
     "mindroom.thread_utils",
     "mindroom.reply_turn.enrichment",
     "mindroom.entity_resolution",
@@ -5614,6 +5616,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.reply_turn.enrichment"
 depends_on = [
+    "mindroom.contacts.turns",
     "mindroom.authorization",
     "mindroom.managed_room_notice",
     "mindroom.constants",
@@ -5632,7 +5635,7 @@ depends_on = [
 visibility = [
     "mindroom.response_runner",
     "mindroom.approval.continuation_runner",
-    "mindroom.turns.dispatch",
+    "mindroom.response_payload_preparation",
     "mindroom.edit_regenerator",
 ]
 
@@ -7413,6 +7416,7 @@ depends_on = [
     "mindroom.tool_system.events",
 ]
 visibility = [
+    "mindroom.conversation_resolver",
     "mindroom.api.openai_request_parsing",
     "mindroom.approval.continuation_runner",
     "mindroom.custom_tools.matrix_conversation_operations",
@@ -7967,7 +7971,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.conversation_resolver"
 depends_on = [
-    "mindroom.matrix.room_membership",
+    "mindroom.matrix.client_visible_messages",
     "mindroom.constants",
     "mindroom.entity_resolution",
     "mindroom.hooks",
@@ -9783,7 +9787,9 @@ visibility = ["mindroom.turns.ingress"]
 [[modules]]
 path = "mindroom.response_payload_preparation"
 depends_on = [
-    "mindroom.constants",
+    "mindroom.thread_utils",
+    "mindroom.reply_turn.enrichment",
+    "mindroom.conversation_resolver",
     "mindroom.inbound_turn_normalizer",
     "mindroom.matrix.thread_history_result",
     "mindroom.reply_turn.request",
@@ -9958,7 +9964,6 @@ visibility = ["mindroom.bot"]
 [[modules]]
 path = "mindroom.turns.dispatch"
 depends_on = [
-    "mindroom.reply_turn.enrichment",
     "mindroom.teams.spec",
     "mindroom.bot_runtime_view",
     "mindroom.constants",
@@ -10910,6 +10915,7 @@ expose = [
     "has_redaction_marker",
     "is_visible_room_message",
     "message_preview",
+    "read_visible_message",
     "replace_visible_message",
     "resolve_visible_event_source",
     "resolve_latest_visible_messages",

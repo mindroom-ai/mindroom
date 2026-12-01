@@ -278,21 +278,6 @@ async def extract_edit_body(
     return None, None
 
 
-async def read_optional_event_source(
-    client: nio.AsyncClient,
-    room_id: str,
-    event_id: str,
-) -> dict[str, Any] | None:
-    """Read one event for optional context, skipping sources that cannot be fetched or hydrated."""
-    try:
-        response = await client.room_get_event(room_id, event_id)
-        if isinstance(response, nio.RoomGetEventResponse) and response.event.event_id == event_id:
-            return await resolve_event_source_content(response.event.source, client)
-    except Exception:
-        logger.debug("Optional Matrix event source unavailable", room_id=room_id, event_id=event_id, exc_info=True)
-    return None
-
-
 async def resolve_event_source_content(
     event_source: dict[str, Any],
     client: nio.AsyncClient | None = None,

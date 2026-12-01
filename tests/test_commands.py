@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -831,7 +832,7 @@ async def _command_owners(
             room,
             dispatch.requester_user_id,
             command,
-            dispatch.context.mentioned_agents,
+            dispatch.context.all_mentioned_agents,
             dispatch.context.planning_thread_history,
             source_event_id=_EVENT_ID,
         ):
@@ -981,6 +982,8 @@ async def test_desktop_rule_unchanged(tmp_path: Path, owner_account_joined: bool
 
     assert await _command_owners(config, "!desktop status", {"general": room}) == ["general"]
     assert await _command_owners(config, "!help", {"general": room}) == []
+    absent = replace(_context(), raw_mentioned_agent_groups=((_entity_id(config, "research"),),))
+    assert await _command_owners(config, "@research !desktop disconnect confirm", {"general": room}, absent) == []
 
 
 @pytest.mark.asyncio
@@ -1012,6 +1015,13 @@ async def test_desktop_named_agent_owns_command_in_multi_agent_room(tmp_path: Pa
 
     assert await _command_owners(config, "!desktop setup research", {"general": room, "research": room}) == ["research"]
     assert await _command_owners(config, "!desktop setup", {"general": room, "research": room}) == []
+    rooms = {"general": room, "research": room}
+    general = _context(mentioned=[_entity_id(config, "general")])
+    research = _context(mentioned=[_entity_id(config, "research")])
+    assert await _command_owners(config, "@general !desktop disconnect research confirm", rooms, general) == []
+    assert await _command_owners(config, "@research !desktop disconnect research confirm", rooms, research) == [
+        "research",
+    ]
 
 
 @pytest.mark.asyncio

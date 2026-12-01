@@ -24,7 +24,7 @@ from mindroom.dispatch_source import ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND, Schedu
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.managed_room_notice import managed_room_notice, responder_display_names
-from mindroom.matrix.room_membership import cached_joined_member_ids, room_membership_is_complete
+from mindroom.matrix.room_membership import cached_joined_member_ids
 from mindroom.matrix.rooms import is_dm_room
 from mindroom.mid_turn import MidTurnMode
 from mindroom.responder_availability import filter_materializable_responders
@@ -212,21 +212,12 @@ class TurnPolicy:
 
     def _classify_candidates(self, room: nio.MatrixRoom, requester_id: str) -> ResponderCandidatePermissions:
         """Classify the room's responder candidates for one requester from its cached membership."""
-        candidates = classify_responder_candidates_from_cached_room(
+        return classify_responder_candidates_from_cached_room(
             room,
             requester_id,
             self.deps.runtime.config,
             self.deps.runtime_paths,
             self.deps.agent_reply_memberships,
-        )
-        if not room_membership_is_complete(room):
-            return candidates
-        # A managed room can list an entity that hasn't joined and cannot answer here.
-        joined = cached_joined_member_ids(room)
-        return replace(
-            candidates,
-            allowed=[agent for agent in candidates.allowed if agent.full_id in joined],
-            pending=[agent for agent in candidates.pending if agent.full_id in joined],
         )
 
     def adaptive_participation(
@@ -486,38 +477,46 @@ class TurnPolicy:
         self,
         *,
         mentioned_agents: Sequence[MatrixID],
-        raw_mentioned_agents: Sequence[MatrixID],
+        mention_groups: Sequence[Sequence[MatrixID]],
         requester_user_id: str,
     ) -> tuple[list[MatrixID], bool]:
-        """Retain off-room mentions only for an explicit request with at least two visible agents."""
-        live_mentions = list(mentioned_agents)
-        if max(len(mentioned_agents), len(raw_mentioned_agents)) < 2:
-            return live_mentions, False
+        """Only a single source with two visible agent tags can ask for a team."""
         config, paths = self.deps.runtime.config, self.deps.runtime_paths
-        live = set(live_mentions)
-        unjoined = [agent for agent in raw_mentioned_agents if agent not in live]
-        ordered_visible = live_mentions
-        if unjoined:
-            visible = live.union(
-                filter_responders_by_sender_permissions(
-                    unjoined,
-                    requester_user_id,
-                    config,
-                    paths,
-                    self.deps.agent_reply_memberships,
-                    room_id=None,
-                ),
+        live = set(mentioned_agents)
+        for group in mention_groups:
+            if len(group) < 2:
+                continue
+            registry = entity_identity_registry(config, paths)
+            agents = [
+                agent
+                for agent in dict.fromkeys(group)
+                if registry.current_entity_name_for_user_id(agent.full_id) in config.agents
+            ]
+            unjoined = [agent for agent in agents if agent not in live]
+            visible = (
+                live.union(
+                    filter_responders_by_sender_permissions(
+                        unjoined,
+                        requester_user_id,
+                        config,
+                        paths,
+                        self.deps.agent_reply_memberships,
+                        room_id=None,
+                    ),
+                )
+                if unjoined
+                else live
             )
-            ordered_visible = [agent for agent in raw_mentioned_agents if agent in visible]
-        registry = entity_identity_registry(config, paths)
-        distinct_ids = {agent.full_id for agent in ordered_visible}
-        count = sum(registry.current_entity_name_for_user_id(user_id) in config.agents for user_id in distinct_ids)
-        return (ordered_visible, True) if count >= 2 else (live_mentions, False)
+            ordered = [agent for agent in agents if agent in visible]
+            if len(ordered) >= 2:
+                return ordered, True
+        # Ordinary mentions block DM auto-formation, but never combine to make an explicit request.
+        return list(mentioned_agents[:1]), False
 
     def _context_team_mentions(self, context: MessageContext, requester_id: str) -> tuple[list[MatrixID], bool]:
         return self._explicit_team_mentions(
             mentioned_agents=context.mentioned_agents,
-            raw_mentioned_agents=context.all_mentioned_agents,
+            mention_groups=context.raw_mentioned_agent_groups or (context.mentioned_agents,),
             requester_user_id=requester_id,
         )
 
@@ -546,6 +545,7 @@ class TurnPolicy:
         # An unknown status forms no DM auto team for this message.
         is_dm = (
             not context.is_thread
+            and not tagged_agents
             and len(available_responders_in_room) > 1
             and await is_dm_room(self._client(), room.room_id) is True
         )
@@ -585,30 +585,29 @@ class TurnPolicy:
         """
         config = self.deps.runtime.config
         me = self.deps.matrix_id
-        joined = cached_joined_member_ids(room)
-        # The device a model selection names was admitted at its own ingress, so no other candidate is awaited.
-        candidates = [
-            candidate
-            for candidate in ([] if names_me else await self.responder_candidates_for_room(room, requester_user_id))
-            if candidate.full_id in joined
-        ]
-        desktop_agent = (
-            desktop_room_agent(
+        if command.type is CommandType.DESKTOP:
+            desktop_agent = desktop_room_agent(
                 config,
                 self.deps.runtime_paths,
                 room,
                 requester_user_id,
                 args_text=command.args.get("args_text", ""),
             )
-            if command.type is CommandType.DESKTOP and not mentioned_agents and not names_me
-            else None
-        )
+            # A saved claim cannot override Desktop's current room-derived target.
+            if desktop_agent != self.deps.agent_name or (mentioned_agents and list(mentioned_agents) != [me]):
+                return False
+            names_me = True
+        joined = cached_joined_member_ids(room)
+        # Device-named selections and matching Desktop commands do not wait for other responders' grants.
+        candidates = [
+            candidate
+            for candidate in ([] if names_me else await self.responder_candidates_for_room(room, requester_user_id))
+            if candidate.full_id in joined
+        ]
         if names_me:
             aimed_at = [me]
         elif mentioned_agents:
             aimed_at = [candidate for candidate in candidates if candidate in mentioned_agents]
-        elif desktop_agent is not None:
-            aimed_at = [me] if desktop_agent == self.deps.agent_name else []
         else:
             in_thread = get_agents_in_thread(thread_history, config, self.deps.runtime_paths, room_id=room.room_id)
             aimed_at = [candidate for candidate in candidates if candidate in in_thread]
@@ -839,7 +838,7 @@ class TurnPolicy:
             return False
         team_mentions, has_explicit_team = self._explicit_team_mentions(
             mentioned_agents=analysis.mentioned_agents,
-            raw_mentioned_agents=analysis.raw_mentioned_agents,
+            mention_groups=(analysis.raw_mentioned_agents,),
             requester_user_id=envelope.requester_id,
         )
         if has_explicit_team:

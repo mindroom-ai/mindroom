@@ -130,7 +130,7 @@ def payload_metadata_from_source(
     if media_caption is not None:
         visible_content["body"] = media_caption
     if trust_internal_metadata and (content.get(SKIP_MENTIONS_KEY) or visible_content.get(SKIP_MENTIONS_KEY)):
-        mention_sources = ()
+        mention_sources: tuple[dict[str, object], ...] = ()
     else:
         visible_content.pop(SKIP_MENTIONS_KEY, None)
         mention_sources = (visible_content,)

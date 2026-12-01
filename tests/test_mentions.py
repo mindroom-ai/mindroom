@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import nio
 import pytest
@@ -107,7 +107,7 @@ def _parse_mentions_in_text(
     return parse_mentions_in_text(text, config, _runtime_paths_for(config))
 
 
-def _format_message_with_mentions(config: Config, text: str, **kwargs: object) -> dict[str, object]:
+def _format_message_with_mentions(config: Config, text: str, **kwargs: Any) -> dict[str, object]:  # noqa: ANN401
     return format_message_with_mentions(config, _runtime_paths_for(config), text, **kwargs)
 
 

@@ -4078,11 +4078,11 @@ async def test_desktop_command_an_agent_wrote_for_a_human_is_refused(tmp_path: P
     credentials = get_runtime_credentials_manager(runtime_paths_for(config))
     save_desktop_credentials(credentials, {"device_id": "DEVICE"}, requester_id=_SENDER, agent_name="code")
 
-    def disconnect_event(sender: str, event_id: str) -> nio.RoomMessageText:
+    def disconnect_event(sender: str, event_id: str, *, named: bool = False) -> nio.RoomMessageText:
         return nio.RoomMessageText.from_dict(
             {
                 "content": {
-                    "body": "!desktop disconnect confirm",
+                    "body": "!desktop disconnect code confirm" if named else "!desktop disconnect confirm",
                     "msgtype": "m.text",
                     "m.mentions": {"user_ids": [_entity_user_id(config, "code")]},
                     constants.ACTING_REQUESTER_KEY: _SENDER,
@@ -4097,7 +4097,7 @@ async def test_desktop_command_an_agent_wrote_for_a_human_is_refused(tmp_path: P
 
     await harness.deliver(
         shared_room,
-        disconnect_event(_entity_user_id(config, "general"), "$agent-command:localhost"),
+        disconnect_event(_entity_user_id(config, "general"), "$agent-command:localhost", named=True),
     )
 
     assert harness.gateway.sent[-1].response_text == "❌ Agents cannot run this command for you. Send it yourself."
@@ -8259,8 +8259,8 @@ async def test_a_batch_source_ended_before_its_reply_hands_the_rest_back_once_th
     assert not await harness.turn_store.is_handled(_ROOM_ID, second.event_id)
 
 
-async def _prepared_model_prompt(harness: _Harness, request: ResponseRequest) -> str:
-    """Build the request's payload as the runner does under the lock; return what the model reads of the prompt."""
+async def _prepare_response_request(harness: _Harness, request: ResponseRequest) -> ResponseRequest:
+    """Build the request payload as the runner does under the lock."""
     deps = harness.dispatcher.deps
     preparer = ResponsePayloadPreparer(
         normalizer=deps.normalizer,
@@ -8268,7 +8268,11 @@ async def _prepared_model_prompt(harness: _Harness, request: ResponseRequest) ->
         agent_name="general",
         logger=deps.logger,
     )
-    prepared = await preparer.prepare(request)
+    return await preparer.prepare(request)
+
+
+async def _prepared_model_prompt(harness: _Harness, request: ResponseRequest) -> str:
+    prepared = await _prepare_response_request(harness, request)
     return prepared.model_prompt if prepared.model_prompt is not None else prepared.prompt
 
 
@@ -9919,7 +9923,7 @@ def test_team_route_rejects_malformed_members(config: Config, members: object) -
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-@pytest.mark.parametrize("case", ["invited", "joined-before-delivery", "missing-source"])
+@pytest.mark.parametrize("case", ["invited", "joined-before-delivery", "missing-source", "edited"])
 async def test_routed_answer_reads_visible_absent_mentions_without_publishing_them(
     config: Config,
     tmp_path: Path,
@@ -9927,9 +9931,9 @@ async def test_routed_answer_reads_visible_absent_mentions_without_publishing_th
     case: str,
 ) -> None:
     """A routed follow-up preserves off-room context, not targets, and rechecks membership before answering."""
-    for name in ("visible", "hidden"):
+    for name in ("visible", "hidden", "revised"):
         config.agents[name] = AgentConfig(display_name=name.title())
-    for name in ("general", "research", "visible", ROUTER_AGENT_NAME):
+    for name in ("general", "research", "visible", "revised", ROUTER_AGENT_NAME):
         with_responder_access(config, name, users=[_SENDER])
     with_responder_access(config, "hidden", current_room_members=True)
     for name in ("general", "research", "visible"):
@@ -9964,6 +9968,13 @@ async def test_routed_answer_reads_visible_absent_mentions_without_publishing_th
     receiver = _build_harness(config, tmp_path, agent_name="general")
     client = receiver.runtime.client
     assert isinstance(client, AsyncMock)
+    if case == "edited":
+        edit = _text_event("* @revised please check", event_id="$edit", origin_server_ts=1_000_002)
+        edit.source["content"] |= {
+            "m.relates_to": {"rel_type": "m.replace", "event_id": event.event_id},
+            "m.new_content": {"msgtype": "m.text", "body": "@revised please check"},
+        }
+        event.source["unsigned"] = {"m.relations": {"m.replace": edit.source}}
     read = nio.RoomGetEventResponse()
     read.event = event
     client.room_get_event.side_effect = None
@@ -9976,9 +9987,13 @@ async def test_routed_answer_reads_visible_absent_mentions_without_publishing_th
 
     [request] = receiver.runner.requests
     assert request.response_envelope.mentioned_agents == ("general",)
-    assert [item.text for item in request.transient_enrichment_items] == (
-        ["Visible was mentioned but is not in this room and cannot see this message."] if case == "invited" else []
+    prepared = await _prepare_response_request(receiver, request)
+    expected = {"invited": "Visible", "edited": "Revised"}.get(case)
+    assert [item.text for item in prepared.transient_enrichment_items] == (
+        [f"{expected} was mentioned but is not in this room and cannot see this message."] if expected else []
     )
+    if case == "edited":
+        assert prepared.prompt == "@revised please check"
 
 
 @pytest.mark.asyncio
@@ -10018,13 +10033,14 @@ async def test_a_batch_keeps_each_sources_mention_rules(config: Config, tmp_path
     await harness.dispatcher.handle_prepared_turn(batch)
     await harness.runner.settle_inbox_responses()
 
-    if case in {"team", "mixed"}:
+    if case == "team":
         assert not harness.runner.requests
         [rejection] = harness.gateway.sent
         assert "Team request" in rejection.response_text
         assert "'dev'" in rejection.response_text
     else:
         [request] = harness.runner.requests
-        assert [item.text for item in request.transient_enrichment_items] == (
+        prepared = await _prepare_response_request(harness, request)
+        assert [item.text for item in prepared.transient_enrichment_items] == (
             [] if case == "exact" else ["Dev was mentioned but is not in this room and cannot see this message."]
         )

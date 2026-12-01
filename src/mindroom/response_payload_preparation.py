@@ -19,19 +19,22 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from mindroom.attachments.ids import merge_attachment_ids
-from mindroom.constants import UNREADABLE_EDIT_NOTICE, UNREADABLE_SIDECAR_NOTICE
+from mindroom.conversation_resolver import latest_visible_sources
 from mindroom.inbound_turn_normalizer import (
     BatchMediaAttachmentRequest,
     DispatchPayloadWithAttachmentsRequest,
 )
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
+from mindroom.reply_turn.enrichment import absent_mentioned_entities_item
 from mindroom.reply_turn.request import correlation_id_for_request
 from mindroom.room_settings import room_instructions_item
+from mindroom.thread_utils import unjoined_mentions_in_contents
 from mindroom.timing import elapsed_ms_between, emit_elapsed_timing
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    import nio
     import structlog
 
     from mindroom.dispatch_handoff import MediaDispatchEvent
@@ -93,6 +96,7 @@ class ResponsePayloadPreparation:
     """
 
     dispatch: PreparedDispatch
+    room: nio.MatrixRoom
     prompt: str
     action_kind: str
     payload_inputs: DispatchPayloadInputs
@@ -124,15 +128,39 @@ class ResponsePayloadPreparer:
         if pipeline_timing is not None:
             pipeline_timing.mark("response_payload_start")
 
-        # A lone routed message is answered as this thread holds it, when that is a whole edit newer than the route's.
-        lone = request.prompt_source_event_ids if len(request.prompt_source_event_ids) == 1 else ()
-        read = preparation.routed_revision
-        read = tuple(read) if isinstance(read, list) and [type(part) for part in read] == [int, str] else (0, "")
-        text = [m for m in request.thread_history if m.event_id in lone and m.content.get("msgtype") == "m.text"]
-        # An edit whose long-text file, or own later edit, could not be read ends in the notice its read appended.
-        whole = [m for m in text if not m.body.endswith((UNREADABLE_SIDECAR_NOTICE, UNREADABLE_EDIT_NOTICE))]
-        newer = [m.body for m in whole if m.edited_timestamp and (m.edited_timestamp, m.latest_event_id) > read]
-        preparation = replace(preparation, prompt=newer[0]) if newer else preparation
+        deps = self.normalizer.deps
+        runtime = deps.runtime
+        unjoined = preparation.dispatch.context.unjoined_mentioned_agents
+        if route_ids := request.prompt_source_event_ids:
+            sources = await latest_visible_sources(
+                runtime.client,
+                preparation.room.room_id,
+                route_ids,
+                request.thread_history,
+            )
+            if len(route_ids) == 1 and (source := sources.get(route_ids[0])) is not None:
+                revision = (source.edited_timestamp or 0, source.latest_event_id)
+                read = preparation.routed_revision
+                read = (
+                    tuple(read) if isinstance(read, list) and [type(part) for part in read] == [int, str] else (0, "")
+                )
+                if revision < read:
+                    sources.clear()  # Never describe stale mentions beside the newer text the steward supplied.
+                elif source.edited_timestamp and revision > read and source.content.get("msgtype") == "m.text":
+                    preparation = replace(preparation, prompt=source.body)
+            unjoined = unjoined_mentions_in_contents(
+                (source.content for source in sources.values()),
+                preparation.room,
+                runtime.config,
+                deps.runtime_paths,
+            )
+        absent_note = absent_mentioned_entities_item(
+            unjoined,
+            envelope=preparation.dispatch.envelope,
+            config=runtime.config,
+            runtime_paths=deps.runtime_paths,
+            membership_index=runtime.agent_reply_memberships,
+        )
         payload = await self._build_payload(preparation, thread_history=request.thread_history)
 
         prepared_payload = await self.ingress_hook_runner.apply_message_enrichment(
@@ -165,6 +193,7 @@ class ResponsePayloadPreparer:
             response_envelope=prepared_payload.envelope,
             transient_enrichment_items=(
                 *request.transient_enrichment_items,
+                *((absent_note,) if absent_note else ()),
                 *prepared_payload.transient_enrichment_items,
             ),
             requires_model_history_refresh=False,

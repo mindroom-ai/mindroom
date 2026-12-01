@@ -83,7 +83,7 @@ class RoomMentionAnalysis:
         return cls([], [], [], False, False)
 
 
-def should_skip_mentions(content: dict[str, Any] | None) -> bool:
+def _should_skip_mentions(content: dict[str, Any] | None) -> bool:
     """Return whether mentions in this message content should be ignored."""
     if not isinstance(content, dict):
         return False
@@ -116,7 +116,7 @@ def history_mentioned_user_ids(
     runtime_paths: RuntimePaths,
 ) -> list[str]:
     """Return the user IDs a thread message counts as mentioning when a later message reads the thread's history."""
-    if not should_skip_mentions(content):
+    if not _should_skip_mentions(content):
         return _extract_mentioned_user_ids(content, config, runtime_paths)
     # A skip-marked message mentions nobody, but a thread-move copy keeps whom its original mentioned.
     copied = content.get(COPIED_MENTIONS_KEY)
@@ -179,6 +179,8 @@ def analyze_message_mentions(
 ) -> RoomMentionAnalysis:
     """Resolve managed and human room mentions, failing closed on incomplete membership."""
     raw_content = event_source.get("content", {})
+    if _should_skip_mentions(raw_content):
+        return RoomMentionAnalysis.empty()
     content = visible_content_from_content(raw_content) if isinstance(raw_content, dict) else {}
     all_mentioned_ids = _extract_mentioned_user_ids(content, config, runtime_paths)
     registry = entity_identity_registry(config, runtime_paths)
@@ -198,6 +200,28 @@ def analyze_message_mentions(
     )
 
     return RoomMentionAnalysis(live, unjoined, raw, agent_id in raw, has_non_agent_mentions)
+
+
+def unjoined_mentions_in_contents(
+    contents: Iterable[dict[str, Any]],
+    room: nio.MatrixRoom,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> list[MatrixID]:
+    """Collect absent mentions from independent visible message sources, in source order."""
+    return list(
+        dict.fromkeys(
+            agent
+            for content in contents
+            for agent in analyze_message_mentions(
+                {"content": content},
+                None,
+                config,
+                runtime_paths,
+                room=room,
+            ).unjoined_mentioned_agents
+        ),
+    )
 
 
 def check_agent_mentioned(

@@ -11,6 +11,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import nio
 import pytest
 
 from mindroom.ai import _compose_current_turn_prompt
@@ -61,6 +62,7 @@ def _preparation(
     routed_revision: object = None,
 ) -> ResponsePayloadPreparation:
     return ResponsePayloadPreparation(
+        room=nio.MatrixRoom(target.room_id, "@test:localhost"),
         dispatch=PreparedDispatch(
             requester_user_id="@user:localhost",
             context=MessageContext(

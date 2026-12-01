@@ -29,7 +29,7 @@ from mindroom.logging_config import get_logger, setup_logging
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.response_sources import ResponseSources
-from mindroom.thread_utils import history_mentioned_user_ids, should_skip_mentions
+from mindroom.thread_utils import analyze_message_mentions, history_mentioned_user_ids
 from tests.bot_helpers import make_test_agent_bot
 from tests.conftest import (
     TEST_PASSWORD,
@@ -62,15 +62,23 @@ if TYPE_CHECKING:
         pytest.param({"body": "Regular message @email_agent"}, False, id="unmarked"),
         pytest.param({"body": "Explicit false @email_agent", SKIP_MENTIONS_KEY: False}, False, id="explicit_false"),
         pytest.param(
-            {"body": "* ✅ Scheduled task. @email_agent", "m.new_content": {"body": "✅", SKIP_MENTIONS_KEY: True}},
+            {
+                "body": "* ✅ Scheduled task. @email_agent",
+                "m.new_content": {"body": "✅ @email_agent", SKIP_MENTIONS_KEY: True},
+            },
             True,
             id="edit_marked_in_new_content",
         ),
     ],
 )
-def test_should_skip_mentions(content: dict[str, object], *, expected: bool) -> None:
+def test_should_skip_mentions(tmp_path: Path, content: dict[str, object], *, expected: bool) -> None:
     """Mentions are skipped when the content, or an edit's replacement content, carries the metadata."""
-    assert should_skip_mentions(content) is expected
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(Config(agents={"email_agent": AgentConfig(display_name="Email")}), paths)
+    agent = entity_ids(config, paths)["email_agent"]
+    room = nio.MatrixRoom("!room:localhost", agent.full_id)
+    analysis = analyze_message_mentions({"content": content}, agent, config, paths, room=room)
+    assert analysis.raw_mentioned_agents == ([] if expected else [agent])
 
 
 def test_skip_marked_message_does_not_count_its_agents_as_mentioned_earlier(tmp_path: Path) -> None:

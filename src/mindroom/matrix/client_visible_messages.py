@@ -698,6 +698,29 @@ async def resolve_latest_visible_messages(
     return messages_by_event_id
 
 
+async def read_visible_message(client: nio.AsyncClient, room_id: str, event_id: str) -> ResolvedVisibleMessage | None:
+    """Read one optional visible message, folding the same-sender replacement bundled by Matrix."""
+    try:
+        response = await client.room_get_event(room_id, event_id)
+        if not isinstance(response, nio.RoomGetEventResponse):
+            return None
+        original = response.event.source
+        if has_redaction_marker(original) or not (
+            resolved := decrypt_event_with_edit(client, original, room_id=room_id)
+        ):
+            return None
+        events = [nio.Event.parse_event(source) for source in resolved if source is not None]
+        visible = [event for event in events if is_visible_room_message(event)]
+        if not visible or len(visible) != len(events) or visible[0].event_id != event_id:
+            return None
+        message = (await resolve_latest_visible_messages(visible, client)).get(event_id)
+        # An unreadable replacement must not make the original look like the current revision.
+        return message if message is not None and message.latest_event_id == visible[-1].event_id else None
+    except Exception:
+        # Optional context cannot hold the reply if the homeserver or its event is unreadable.
+        return None
+
+
 __all__ = [
     "EditCandidates",
     "ResolvedVisibleMessage",
@@ -710,6 +733,7 @@ __all__ = [
     "has_redaction_marker",
     "is_visible_room_message",
     "message_preview",
+    "read_visible_message",
     "replace_visible_message",
     "resolve_latest_visible_messages",
     "resolve_visible_event_source",

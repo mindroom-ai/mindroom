@@ -114,10 +114,12 @@ def joined_mention_entity_names(
     config: Config,
     runtime_paths: RuntimePaths,
 ) -> frozenset[str] | None:
-    """Return the entities whose aliases can be expanded for this room, if membership is known."""
-    room = client.rooms.get(room_id) if client is not None and isinstance(client.rooms, Mapping) else None
-    if not isinstance(room, nio.MatrixRoom) or not room_membership_is_complete(room):
+    """Expand only entities proven joined, including when the roster is partial or missing."""
+    if client is None:
         return None
+    room = client.rooms.get(room_id) if isinstance(client.rooms, Mapping) else None
+    if not isinstance(room, nio.MatrixRoom):
+        return frozenset()
     registry = entity_identity_registry(config, runtime_paths)
     return frozenset(
         name

@@ -259,6 +259,7 @@ def _message_context() -> MessageContext:
 def _payload_preparation(target: MessageTarget) -> ResponsePayloadPreparation:
     """Build a minimal under-lock preparation carrier bound to ``target``."""
     return ResponsePayloadPreparation(
+        room=nio.MatrixRoom(target.room_id, "@test:localhost"),
         dispatch=PreparedDispatch(
             requester_user_id="@user:localhost",
             context=_message_context(),
@@ -4105,6 +4106,7 @@ async def test_late_latched_steer_under_lock_bypasses_participation_and_adds_car
     assert notice.stopped_reply
 
     payload_preparation = ResponsePayloadPreparation(
+        room=nio.MatrixRoom(target.room_id, "@test:localhost"),
         dispatch=PreparedDispatch(
             requester_user_id=alice,
             context=MessageContext(

@@ -52,7 +52,6 @@ from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.thread_diagnostics import is_thread_history_degraded
 from mindroom.matrix.thread_forks import fork_parent_thread_id, fork_reference
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
-from mindroom.reply_turn.enrichment import absent_mentioned_entities_item
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_payload_preparation import (
@@ -1300,6 +1299,7 @@ class TurnDispatcher:
                         )
             payload_preparation = ResponsePayloadPreparation(
                 dispatch=dispatch,
+                room=room,
                 prompt=event.body,
                 action_kind=action.kind,
                 payload_inputs=payload_inputs,
@@ -1309,15 +1309,7 @@ class TurnDispatcher:
                 routed_revision=event.source.get("content", {}).get(ROUTE_REVISION_KEY),
             )
 
-            absent_mentions_item = absent_mentioned_entities_item(
-                dispatch.context.unjoined_mentioned_agents,
-                envelope=dispatch.envelope,
-                config=self.deps.runtime.config,
-                runtime_paths=self.deps.runtime_paths,
-                membership_index=self.deps.runtime.agent_reply_memberships,
-            )
             response_request = ResponseRequest(
-                transient_enrichment_items=() if absent_mentions_item is None else (absent_mentions_item,),
                 thread_history=dispatch.context.thread_history,
                 member_display_names=room_member_display_names(room),
                 prompt=event.body,

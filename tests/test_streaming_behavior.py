@@ -3772,6 +3772,9 @@ class TestStreamingBehavior:
     async def test_worker_warmup_visible_body_uses_canonical_matrix_body(self) -> None:
         """Warmup metadata should preserve the canonical Matrix body, not the pre-mention display text."""
         mock_client = _make_matrix_client_mock()
+        room = nio.MatrixRoom("!test:localhost", "@mindroom_helper:localhost")
+        room.add_member(room.own_user_id, None, None)
+        mock_client.rooms[room.room_id] = room
         mock_response = MagicMock()
         mock_response.__class__ = nio.RoomSendResponse
         mock_response.event_id = "$warmup_visible_body"

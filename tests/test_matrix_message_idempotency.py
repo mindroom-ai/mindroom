@@ -16,7 +16,7 @@ from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.custom_tools import matrix_message_idempotency as durable
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.delegation.lifecycle import child_run_context, start_child_turn
-from mindroom.matrix.state import MatrixState
+from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.conftest import make_latest_thread_event_id_mock, make_thread_reply_lookup
 from tests.identity_helpers import entity_ids
@@ -434,7 +434,7 @@ async def test_claim_denies_room_the_requester_has_not_joined(
 
 async def test_room_alias_reuses_receipt(context: ToolRuntimeContext, transport: MatrixTransport) -> None:
     """Room names and resolved IDs must address the same receipt scope."""
-    state = MatrixState()
+    state = matrix_state_for_runtime(context.runtime_paths)
     state.add_room("lobby", room_id=context.room_id, alias="#lobby:localhost", name="Lobby")
     save_matrix_state(state, context.runtime_paths)
     with tool_runtime_context(context):

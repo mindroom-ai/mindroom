@@ -13,8 +13,11 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom import ai
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot_runtime_view import BotRuntimeState
+from mindroom.config.access import ResponderAccessConfig
+from mindroom.config.agent import AgentConfig
 from mindroom.contacts.flow import ContactActor, announce_acceptance
 from mindroom.contacts.parties import remote_party
 from mindroom.contacts.store import (
@@ -62,6 +65,7 @@ from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn_judgment import create_mid_turn_gate
 from mindroom.participation import ParticipationDecision, ParticipationGate
+from mindroom.reply_turn.enrichment import absent_mentioned_entities_item
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.reply_turn.request import ResponseRequest, response_typing_indicator
 from mindroom.response_lifecycle import answer_suppression
@@ -654,6 +658,42 @@ def _request(room_id: str) -> ResponseRequest:
             origin=replace(message_origin(sender_id=OWNER, requester_id=CO_OWNER), acts_for_requester=True),
         ),
         sources=ResponseSources(pending_event_ids=(EVENT_ID,), logical_source_event_ids=(EVENT_ID,)),
+    )
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+def test_contact_counterparty_cannot_enrich_a_reply_with_the_owners_private_agent(tmp_path: Path) -> None:
+    """The request runs as Bob, but Alice in his contact room cannot disclose Bob's other agent."""
+    config, paths = _setup(tmp_path)
+    _contact(paths)
+    config.agents["bob_private"] = AgentConfig(
+        display_name="Bob's private agent",
+        access=ResponderAccessConfig(users=[CO_OWNER]),
+    )
+    persist_entity_accounts(config, paths)
+    envelope = replace(_request(CONTACT_ROOM).response_envelope, body="Ask @bob_private")
+    absent = [current_entity_id("bob_private", paths)]
+    index = AgentReplyMembershipIndex()
+    assert (
+        absent_mentioned_entities_item(
+            absent,
+            envelope=envelope,
+            config=config,
+            runtime_paths=paths,
+            membership_index=index,
+        )
+        is None
+    )
+    owner = replace(envelope, origin=message_origin(sender_id=CO_OWNER, requester_id=CO_OWNER))
+    assert (
+        absent_mentioned_entities_item(
+            absent,
+            envelope=owner,
+            config=config,
+            runtime_paths=paths,
+            membership_index=index,
+        )
+        is not None
     )
 
 

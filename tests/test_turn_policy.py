@@ -1336,7 +1336,7 @@ async def test_an_absent_mention_follows_the_rooms_ordinary_reply_rules(
         _context(thread_id=thread_id),
         mentioned_agents=analysis.mentioned_agents,
         unjoined_mentioned_agents=analysis.unjoined_mentioned_agents,
-        raw_mentioned_agents=analysis.raw_mentioned_agents,
+        raw_mentioned_agent_groups=(tuple(analysis.raw_mentioned_agents),),
     )
     dispatch = _dispatch(context, agent_name="general")
 
@@ -1404,7 +1404,7 @@ async def test_off_room_team_requests_reject_once_without_disclosing_hidden_agen
                 full_history=case != "degraded-thread",
             ),
             mentioned_agents=analysis.mentioned_agents,
-            raw_mentioned_agents=analysis.raw_mentioned_agents,
+            raw_mentioned_agent_groups=(tuple(analysis.raw_mentioned_agents),),
         )
         dispatch = _dispatch(context, agent_name=name, room_id=room.room_id)
         if name != ROUTER_AGENT_NAME:
@@ -1449,7 +1449,7 @@ async def test_unlisted_mention_rejection_does_not_advertise_an_absent_room_cand
     )
     context = replace(
         _context(mentioned=analysis.mentioned_agents, am_i_mentioned=True),
-        raw_mentioned_agents=analysis.raw_mentioned_agents,
+        raw_mentioned_agent_groups=(tuple(analysis.raw_mentioned_agents),),
     )
 
     plan = await policy.plan_turn(

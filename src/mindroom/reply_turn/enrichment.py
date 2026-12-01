@@ -12,6 +12,7 @@ from mindroom.constants import (
     ORIGINAL_SENDER_KEY,
     SILENT_SCHEDULE_NO_REPLY_TOKEN,
 )
+from mindroom.contacts.turns import contact_room
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.history.interrupted_replay import render_stopped_attempt
@@ -96,6 +97,14 @@ def absent_mentioned_entities_item(
 ) -> EnrichmentItem | None:
     """Tell the model about absent mentions the human requester may address outside this room."""
     if not unjoined_mentioned_agents or not envelope.origin.may_answer_interactive_prompt:
+        return None
+    # A contact turn uses the agent owner's authority, not the counterparty's view of its agents.
+    if envelope.origin.acts_for_requester and contact_room(
+        config,
+        runtime_paths,
+        envelope.room_id,
+        envelope.agent_name,
+    ):
         return None
     visible = filter_responders_by_sender_permissions(
         unjoined_mentioned_agents,

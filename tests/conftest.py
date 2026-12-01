@@ -3186,6 +3186,7 @@ async def prepare_payload_via_seam(bot: RuntimeBot, execute_args: tuple[object, 
             prompt=event.body,
             response_envelope=dispatch.envelope,
             payload_preparation=ResponsePayloadPreparation(
+                room=cast("nio.MatrixRoom", execute_args[0]),
                 dispatch=dispatch,
                 prompt=event.body,
                 action_kind="individual",
@@ -3276,7 +3277,9 @@ def replace_edit_regenerator_deps(bot: RuntimeBot, **changes: object) -> EditReg
     store_field_names = set(unwrap_extracted_collaborator(bot._turn_store).deps.__dataclass_fields__)
     unknown = set(changes) - regenerator_field_names - store_field_names
     assert not unknown, f"not an edit regenerator or turn store collaborator: {sorted(unknown)}"
-    rebuilt_changes = {name: value for name, value in changes.items() if name in regenerator_field_names}
+    rebuilt_changes: dict[str, Any] = {
+        name: value for name, value in changes.items() if name in regenerator_field_names
+    }
     if "receipt_order" not in rebuilt_changes:
         receipt_orders = count(1)
 
