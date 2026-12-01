@@ -416,11 +416,13 @@ async def _collect_oopif_frames(
             await detach_cdp_session(frame_cdp, fast=frame_status.timed_out)
 
 
-async def _collect_warm_main_frame(
-    warm_cdp: WarmCDPSession,
+async def _collect_main_frame_snapshot(
+    page: Page,
     cfg: _CollectConfig,
     *,
     limit: int,
+    warm_cdp: WarmCDPSession | None,
+    new_cdp_session: Any,  # noqa: ANN401 - callable BrowserContext.new_cdp_session or None
 ) -> tuple[list[SnapshotElement], set[str], set[str], bool] | None:
     main_status = _SessionStatus()
 
@@ -435,59 +437,30 @@ async def _collect_warm_main_frame(
             status=main_status,
         )
 
-    try:
-        return await warm_cdp.run(
-            _collect,
-            timeout_s=lambda: cfg.budget(is_main=True),
-            retry_on_detach=True,
-            can_retry=lambda: (cfg.deadline - time.monotonic()) > 0.05,
-        )
-    except Exception:
-        if main_status.timed_out:
-            await warm_cdp.invalidate(fast=True)
+    if warm_cdp is not None:
+        try:
+            return await warm_cdp.run(
+                _collect,
+                timeout_s=lambda: cfg.budget(is_main=True),
+                retry_on_detach=True,
+                can_retry=lambda: (cfg.deadline - time.monotonic()) > 0.05,
+            )
+        except Exception:
+            if main_status.timed_out:
+                await warm_cdp.invalidate(fast=True)
+            return None
+    if not callable(new_cdp_session):
         return None
-
-
-async def _collect_transient_main_frame(
-    page: Page,
-    cfg: _CollectConfig,
-    *,
-    limit: int,
-    new_cdp_session: Any,  # noqa: ANN401 - callable BrowserContext.new_cdp_session
-) -> tuple[list[SnapshotElement], set[str], set[str], bool] | None:
     try:
-        cdp = await asyncio.wait_for(new_cdp_session(page), timeout=cfg.budget(is_main=True))
+        cdp: CDPSession = await asyncio.wait_for(new_cdp_session(page), timeout=cfg.budget(is_main=True))
     except Exception:
         return None
-    main_status = _SessionStatus()
     try:
-        return await _collect_session_snapshot(
-            cdp,
-            cfg,
-            base_offset=(0.0, 0.0),
-            is_oopif=False,
-            remaining_limit=limit,
-            status=main_status,
-        )
+        return await _collect(cdp)
     except Exception:
         return None
     finally:
         await detach_cdp_session(cdp, fast=main_status.timed_out)
-
-
-async def _collect_main_frame_snapshot(
-    page: Page,
-    cfg: _CollectConfig,
-    *,
-    limit: int,
-    warm_cdp: WarmCDPSession | None,
-    new_cdp_session: Any,  # noqa: ANN401 - callable BrowserContext.new_cdp_session or None
-) -> tuple[list[SnapshotElement], set[str], set[str], bool] | None:
-    if warm_cdp is not None:
-        return await _collect_warm_main_frame(warm_cdp, cfg, limit=limit)
-    if not callable(new_cdp_session):
-        return None
-    return await _collect_transient_main_frame(page, cfg, limit=limit, new_cdp_session=new_cdp_session)
 
 
 async def capture_cdp_ax_snapshot(

@@ -1760,8 +1760,13 @@ async def test_scroll_act_viewport_container_validation_and_batch(tmp_path: Path
       body { margin: 0; width: 2200px; height: 2400px; }
       #pane { width: 320px; height: 180px; overflow: auto; border: 1px solid #999; }
       #pane-inner { width: 900px; height: 1000px; padding: 12px; }
+      #visible-wrap { height: 40px; overflow: visible; }
+      #visible-wrap-tall { height: 240px; }
     </style></head><body>
-      <div id="pane"><div id="pane-inner"><button id="pane-btn" type="button">Pane Item</button></div></div>
+      <div id="pane"><div id="pane-inner">
+        <button id="pane-btn" type="button">Pane Item</button>
+        <div id="visible-wrap"><div id="visible-wrap-tall"><button id="wrap-btn" type="button">Wrapped Item</button></div></div>
+      </div></div>
       <div style="margin-top: 1500px;"><button id="bottom-btn" type="button">Bottom Button</button></div>
     </body></html>"""
 
@@ -1814,7 +1819,31 @@ async def test_scroll_act_viewport_container_validation_and_batch(tmp_path: Path
         )
         assert int(str(pane_scroll.payload["scrollY"])) > 0
         assert int(str(pane_scroll.payload["maxScrollY"])) > 500
-        assert await provider.registry.tabs[target_id].page.evaluate("() => window.scrollY") == 0
+        page = provider.registry.tabs[target_id].page
+        assert await page.evaluate("() => window.scrollY") == 0
+
+        # 2b. Element with overflowing content but overflow:visible (and its child) walks up to the scrollable ancestor.
+        assert await page.evaluate(
+            """() => {
+              const w = document.getElementById("visible-wrap");
+              document.getElementById("pane").scrollTop = 0;
+              return (w.scrollHeight - w.clientHeight) > 1 && getComputedStyle(w).overflowY === "visible";
+            }""",
+        )
+        wrap_btn_ref = _ref_for_name(str(opened.payload["snapshot"]), "Wrapped Item")
+        for scroll_target in ("#visible-wrap", wrap_btn_ref):
+            await page.evaluate("() => { document.getElementById('pane').scrollTop = 0; }")
+            wrap_scroll = await provider.execute(
+                "act",
+                {
+                    "targetId": target_id,
+                    "observation": "none",
+                    "request": {"kind": "scroll", "direction": "down", "ref": scroll_target},
+                },
+            )
+            assert int(str(wrap_scroll.payload["scrollY"])) > 0
+            assert await page.evaluate("() => document.getElementById('pane').scrollTop") > 0
+            assert await page.evaluate("() => window.scrollY") == 0
 
         # 3. Scroll inside batch succeeds.
         batch = await provider.execute(
@@ -2049,3 +2078,119 @@ async def test_cdp_click_same_site_cross_origin_iframe_coordinates_and_parent_mo
             assert await child_frame.evaluate("() => window.__innerClicks") == 2
             assert await child_frame.evaluate("() => document.getElementById('inner-cb').checked") is False
             assert await tab.page.evaluate("() => window.__decoyClicks") == 0
+
+
+@pytest.mark.asyncio
+async def test_cdp_click_oopif_regular_and_hidden_toggle_parent_modal_obstruction(
+    tmp_path: Path,
+) -> None:
+    """Real Chromium OOPIF (127.0.0.1 parent -> localhost child): parent fixed modal blocks both regular and hidden-toggle clicks."""
+    child_html = """<!doctype html><html><head><title>OOPIF Child</title><style>
+      body { margin: 0; padding: 0; }
+      #oopif-btn { position: absolute; left: 10px; top: 10px; width: 140px; height: 40px; }
+      #oopif-cb { position: absolute; left: 10px; top: 70px; width: 1px; height: 1px; clip-path: inset(50%); }
+      #oopif-cb-label { position: absolute; left: 10px; top: 70px; display: inline-block; padding: 8px; }
+    </style></head><body>
+      <button id="oopif-btn" type="button">OOPIF Action</button>
+      <label id="oopif-cb-label" for="oopif-cb">OOPIF Toggle</label>
+      <input id="oopif-cb" type="checkbox" />
+      <script>
+        window.__oopifClicks = 0;
+        document.getElementById("oopif-btn").addEventListener("click", (e) => {
+          if (e.isTrusted) window.__oopifClicks += 1;
+        });
+      </script>
+    </body></html>"""
+
+    async with _loopback_app({"/": child_html}) as child_loopback_url:
+        child_localhost_url = child_loopback_url.replace("127.0.0.1", "localhost")
+        parent_html = f"""<!doctype html><html><head><title>OOPIF Parent</title><style>
+          body {{ margin: 0; padding: 0; height: 1800px; }}
+          #oopif-frame {{
+            position: absolute;
+            left: 240px;
+            top: 260px;
+            width: 260px;
+            height: 180px;
+            border: 8px solid #333;
+            padding: 12px;
+          }}
+          #parent-modal {{
+            position: fixed;
+            inset: 0;
+            z-index: 9999;
+            background: rgba(0, 0, 0, 0.45);
+            display: none;
+          }}
+        </style></head><body>
+          <iframe id="oopif-frame" src="{child_localhost_url}/"></iframe>
+          <div id="parent-modal">Parent Modal Overlay</div>
+          <script>
+            window.__modalClicks = 0;
+            document.getElementById("parent-modal").addEventListener("click", () => {{ window.__modalClicks += 1; }});
+          </script>
+        </body></html>"""
+
+        async with _loopback_app({"/": parent_html}) as parent_url, _local_browser(tmp_path) as provider:
+            opened = await provider.execute("open", {"targetUrl": f"{parent_url}/"})
+            target_id = str(opened.payload["targetId"])
+            snap_text = str(opened.payload["snapshot"])
+            tab = provider.registry.tabs[target_id]
+
+            btn_ref = _ref_for_name(snap_text, "OOPIF Action")
+            cb_ref = _ref_for_name(snap_text, "OOPIF Toggle")
+            assert tab.ref_targets[btn_ref].is_oopif is True
+            assert tab.ref_targets[cb_ref].is_oopif is True
+            oopif_frame = next(frame for frame in tab.page.frames if "localhost" in frame.url)
+
+            # (a) Regular OOPIF button works unobstructed (including when the parent page is scrolled).
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": btn_ref}},
+            )
+            assert await oopif_frame.evaluate("() => window.__oopifClicks") == 1
+            await tab.page.evaluate("() => window.scrollTo(0, 140)")
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": btn_ref}},
+            )
+            assert await oopif_frame.evaluate("() => window.__oopifClicks") == 2
+            assert await tab.page.evaluate("() => window.__modalClicks") == 0
+
+            # (b) Visually hidden checkbox inside OOPIF toggles unobstructed.
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": cb_ref}},
+            )
+            assert await oopif_frame.evaluate("() => document.getElementById('oopif-cb').checked") is True
+
+            # Parent fixed modal covering the OOPIF MUST refuse BOTH regular button and hidden checkbox!
+            await oopif_frame.evaluate("() => { document.getElementById('oopif-cb').checked = false; }")
+            await tab.page.evaluate("() => { document.getElementById('parent-modal').style.display = 'block'; }")
+            for blocked_ref in (btn_ref, cb_ref):
+                with pytest.raises(PlaywrightBrowserError, match=r"<div#parent-modal>.*intercepts pointer events"):
+                    await provider.execute(
+                        "act",
+                        {
+                            "targetId": target_id,
+                            "observation": "none",
+                            "request": {"kind": "click", "ref": blocked_ref},
+                        },
+                    )
+            assert await oopif_frame.evaluate("() => window.__oopifClicks") == 2
+            assert await oopif_frame.evaluate("() => document.getElementById('oopif-cb').checked") is False
+            assert await tab.page.evaluate("() => window.__modalClicks") == 0
+
+            # Dismissing the parent modal restores both OOPIF button and hidden checkbox clicks.
+            await tab.page.evaluate("() => { document.getElementById('parent-modal').style.display = 'none'; }")
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": btn_ref}},
+            )
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "observation": "none", "request": {"kind": "click", "ref": cb_ref}},
+            )
+            assert await oopif_frame.evaluate("() => window.__oopifClicks") == 3
+            assert await oopif_frame.evaluate("() => document.getElementById('oopif-cb').checked") is True
+            assert await tab.page.evaluate("() => window.__modalClicks") == 0

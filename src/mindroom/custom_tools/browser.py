@@ -1686,15 +1686,25 @@ class BrowserTools(Toolkit):
             "title": await page.title(),
             "url": page.url,
         }
-        if pc.normalize_observation(observation) == "snapshot" and (tab := state.tabs.get(target_id)) is not None:
-            try:
-                obs = await pc.capture_observation_snapshot(tab)
-            except Exception as exc:
-                payload["snapshotError"] = str(exc) or type(exc).__name__
-            else:
-                if obs is not None:
-                    payload.update(obs)
+        if (tab := state.tabs.get(target_id)) is not None:
+            await self._attach_observation_snapshot(payload, tab, observation)
         return payload
+
+    @staticmethod
+    async def _attach_observation_snapshot(
+        payload: dict[str, Any],
+        tab: pc.BrowserTabState,
+        observation: str | None,
+    ) -> None:
+        if pc.normalize_observation(observation) != "snapshot":
+            return
+        try:
+            obs = await pc.capture_observation_snapshot(tab)
+        except Exception as exc:
+            payload["snapshotError"] = str(exc) or type(exc).__name__
+        else:
+            if obs is not None:
+                payload.update(obs)
 
     async def _focus_tab(self, profile_name: str, target_id: str) -> dict[str, Any]:
         state = await self._ensure_profile(profile_name)
@@ -1741,14 +1751,7 @@ class BrowserTools(Toolkit):
             "title": title,
             "url": url,
         }
-        if pc.normalize_observation(observation) == "snapshot":
-            try:
-                obs = await pc.capture_observation_snapshot(tab)
-            except Exception as exc:
-                payload["snapshotError"] = str(exc) or type(exc).__name__
-            else:
-                if obs is not None:
-                    payload.update(obs)
+        await self._attach_observation_snapshot(payload, tab, observation)
         return payload
 
     async def _console(self, profile_name: str, target_id: str | None, level: str | None) -> dict[str, Any]:

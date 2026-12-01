@@ -299,7 +299,6 @@ async def _run_snapshot(host: LocalBrowserActionHost, parameters: dict[str, obje
     reject_unexpected_browser_params(parameters, _SNAPSHOT_ALLOWED_PARAMS)
     max_chars = optional_browser_nonnegative_int(parameters, "maxChars")
     snapshot_mode = optional_browser_str(parameters, "mode")
-    raw_diff = optional_browser_bool(parameters, "diff")
     _, tab = await host.require_bound_tab(optional_browser_str(parameters, "targetId"), action="snapshot")
     effective_max_chars = min(max_chars, MAX_RESULT_CHARS) if max_chars and max_chars > 0 else MAX_RESULT_CHARS
     snapshot_payload = await host.run_dispatched(
@@ -315,7 +314,7 @@ async def _run_snapshot(host: LocalBrowserActionHost, parameters: dict[str, obje
             compact=optional_browser_bool(parameters, "compact"),
             depth=optional_browser_positive_int(parameters, "depth"),
             selector=optional_browser_str(parameters, "selector"),
-            diff=bool(raw_diff),
+            diff=bool(optional_browser_bool(parameters, "diff")),
         ),
     )
     if "snapshot" in snapshot_payload and isinstance(snapshot_payload["snapshot"], str):
@@ -553,10 +552,7 @@ def _build_act_payload(
         extra = {**extra, "result": bounded_result}
         if truncated:
             payload["result_truncated"] = True
-    for key in ("snapshot", "snapshotError"):
-        if isinstance(extra.get(key), str):
-            extra = {**extra, key: truncate_result_text(extra[key], max_chars=MAX_RESULT_CHARS)}
-    payload.update(extra)
+    _apply_observation_payload(payload, extra)
     return payload
 
 

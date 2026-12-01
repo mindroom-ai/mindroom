@@ -515,34 +515,11 @@ class LocalPlaywrightDesktopBrowser:
         return None
 
     @staticmethod
-    async def _lookup_browser_context_id(
-        new_page_cdp: Callable[[Page], Awaitable[Any]] | None,
-        existing_page: Page,
-        *,
-        reuse_cdp: Any | None = None,  # noqa: ANN401
-    ) -> str | None:
-        if reuse_cdp is None and new_page_cdp is None:
-            return None
-        page_cdp: Any = None
-        try:
-            with suppress(Exception):
-                if reuse_cdp is not None:
-                    page_cdp = reuse_cdp
-                else:
-                    assert new_page_cdp is not None
-                    page_cdp = await new_page_cdp(existing_page)
-                target_info = await page_cdp.send("Target.getTargetInfo")
-                raw_bcid = (
-                    (target_info.get("targetInfo") or {}).get("browserContextId")
-                    if isinstance(target_info, dict)
-                    else None
-                )
-                if isinstance(raw_bcid, str) and raw_bcid:
-                    return raw_bcid
-        finally:
-            if page_cdp is not None and page_cdp is not reuse_cdp:
-                with suppress(Exception):
-                    await page_cdp.detach()
+    async def _lookup_browser_context_id(cdp: Any) -> str | None:  # noqa: ANN401
+        with suppress(Exception):
+            info = await cdp.send("Target.getTargetInfo")
+            bcid = (info.get("targetInfo") or {}).get("browserContextId") if isinstance(info, dict) else None
+            return bcid if isinstance(bcid, str) and bcid else None
         return None
 
     async def open_background_page(self, context: BrowserContext) -> Page:
@@ -559,19 +536,21 @@ class LocalPlaywrightDesktopBrowser:
         cdp: Any = None
         created_target_id: str | None = None
         try:
+            bcid: str | None = None
             if callable(new_browser_cdp):
                 cdp = await new_browser_cdp()
-                reuse_cdp = None
+                if callable(new_page_cdp):
+                    with suppress(Exception):
+                        page_cdp = await new_page_cdp(existing_page)
+                        try:
+                            bcid = await self._lookup_browser_context_id(page_cdp)
+                        finally:
+                            await page_cdp.detach()
             else:
                 assert callable(new_page_cdp)
                 cdp = await new_page_cdp(existing_page)
-                reuse_cdp = cdp
+                bcid = await self._lookup_browser_context_id(cdp)
             params: dict[str, Any] = {"url": "about:blank", "background": True}
-            bcid = await self._lookup_browser_context_id(
-                new_page_cdp if callable(new_page_cdp) else None,
-                existing_page,
-                reuse_cdp=reuse_cdp,
-            )
             if bcid is not None:
                 params["browserContextId"] = bcid
             async with expect_event("page", timeout=5_000) as page_info:

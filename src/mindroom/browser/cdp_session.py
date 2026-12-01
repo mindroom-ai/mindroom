@@ -45,13 +45,14 @@ def is_session_detach_error(exc: BaseException) -> bool:
 def _start_detach_task(
     cdp: CDPSession,
     *,
-    timeout_s: float = CDP_DETACH_TIMEOUT_SECONDS,
+    timeout_s: float | None = None,
 ) -> asyncio.Task[None] | None:
     """Schedule one bounded background ``cdp.detach()`` task when an event loop is running."""
+    resolved = CDP_DETACH_TIMEOUT_SECONDS if timeout_s is None else timeout_s
 
     async def _do_detach() -> None:
         with suppress(Exception):
-            await asyncio.wait_for(cdp.detach(), timeout=timeout_s)
+            await asyncio.wait_for(cdp.detach(), timeout=resolved)
 
     try:
         loop = asyncio.get_running_loop()
@@ -68,15 +69,13 @@ async def detach_cdp_session(
     *,
     fast: bool = False,
     timeout_s: float | None = None,
-    fast_timeout_s: float | None = None,
 ) -> None:
     """Detach ``cdp`` with a bounded wait; on timeout let cleanup finish asynchronously."""
     resolved_timeout = CDP_DETACH_TIMEOUT_SECONDS if timeout_s is None else timeout_s
-    resolved_fast = CDP_FAST_DETACH_TIMEOUT_SECONDS if fast_timeout_s is None else fast_timeout_s
     task = _start_detach_task(cdp, timeout_s=resolved_timeout)
     if task is None:
         return
-    wait_s = min(resolved_fast, resolved_timeout) if fast else resolved_timeout
+    wait_s = min(CDP_FAST_DETACH_TIMEOUT_SECONDS, resolved_timeout) if fast else resolved_timeout
     with suppress(TimeoutError, Exception):
         await asyncio.wait_for(asyncio.shield(task), timeout=wait_s)
 
