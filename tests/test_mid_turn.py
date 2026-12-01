@@ -2823,7 +2823,6 @@ async def test_held_follow_up_only_signals_again_when_its_own_dispatch_waits_for
         assert lifecycle.reserve_waiting_human_message(target=bob.target, response_envelope=bob, mode=mode) is None
         if not stopped_earlier:
             notice.update(replace(bob, body="Use the other file, please"), mentions_nobody=True)
-        assert not notice.active
         assert queue.pending_human_messages == 0
         assert not changed.is_set()
 
@@ -2850,6 +2849,9 @@ async def test_held_follow_up_only_signals_again_when_its_own_dispatch_waits_for
         await finish_batch.wait()
         ended, _ = await _steers_after_tool_batch(queue)
         assert (ended is True) is stops_job
+        assert queue.pending_mid_turn_snapshot() == (
+            () if cancel else ({"event_id": "$bob", "state": "steering" if stops_job else "queued"},)
+        )
 
     async def bobs_reply() -> None:
         assert not queue._waiting_entries

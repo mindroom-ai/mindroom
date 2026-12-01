@@ -214,9 +214,14 @@ class _WaitingEntry:
     message: QueuedMessage
     signaling: bool = True
     stopped_reply: bool = False  # Judge verdict on this text, not the composer's Steer.
+    retained_stop: bool = False  # Earlier signaling cycles affect the follow-up, not the live steering badge.
     admitted_for_active_requester: bool = False
     explicit_steer: bool = False  # Latched even if an edit clears the badge's requester admission.
     hidden: bool = False
+
+    @property
+    def has_stopped_reply(self) -> bool:
+        return self.stopped_reply or self.explicit_steer or self.retained_stop
 
 
 @dataclass
@@ -269,7 +274,7 @@ class _Conversation:
                 or entry.stopped_reply
                 or (gate is not None and gate.is_stopping_message(message))
             )
-            kept = entry.stopped_reply or entry.admitted_for_active_requester or entry.explicit_steer
+            kept = entry.has_stopped_reply or entry.admitted_for_active_requester
             if message.is_ambient_for(self.active_requester_id) and not (steering or kept):
                 continue
             for display_id in message.display_event_ids:
@@ -312,7 +317,7 @@ class _Conversation:
         requester = self.active_requester_id
         if entry.signaling and requester is not None and entry.message.requester_id == requester:
             entry.admitted_for_active_requester = True
-            entry.explicit_steer |= entry.message.mode is MidTurnMode.STEER
+            entry.explicit_steer = entry.message.mode is MidTurnMode.STEER
 
     @property
     def pending_human_messages(self) -> int:
@@ -356,13 +361,9 @@ class _Conversation:
             mode=mode,
             visible_event_ids=visible_event_ids,
         )
-        if entry is None:
-            entry = self._waiting_entries[source_event_id] = _WaitingEntry(message)
-        else:
-            # The follow-up reached its own lock wait. Refresh what the running reply sees, not the earlier stop.
-            entry.message = message
-            entry.signaling = True
-            entry.hidden = False
+        # Re-arming keeps the admission slot and any earlier stop, but starts a fresh live judgment.
+        retained_stop = entry is not None and entry.has_stopped_reply
+        entry = self._waiting_entries[source_event_id] = _WaitingEntry(message, retained_stop=retained_stop)
         self._remember_requester_message(entry)
         self._notify_changed()
         self._notify_activity()
@@ -486,7 +487,7 @@ class QueuedHumanNoticeReservation:
         """Return whether this message steered or was judged unable to wait, even after lock acquisition."""
         if self._closed_stop is not None:
             return self._closed_stop
-        return (entry := self._entry) is not None and (entry.stopped_reply or entry.explicit_steer)
+        return (entry := self._entry) is not None and entry.has_stopped_reply
 
     def update(self, response_envelope: MessageEnvelope, *, mentions_nobody: bool) -> None:
         """Update the waiting entry and show its badge again without re-arming a held notice."""
