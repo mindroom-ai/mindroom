@@ -4341,16 +4341,19 @@ async def test_late_call_finalization_uses_pinned_config_and_published_policy(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("deny_incoming", [False, True])
+@pytest.mark.parametrize("reload", ["none", "deny-all", "chat-model-change"])
 async def test_shutdown_keeps_the_real_file_memory_reference(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    deny_incoming: bool,
+    reload: str,
 ) -> None:
     """Local call memory is always saved, but its semantic refresh must honor an incoming denial."""
     config = _config()
     config.agents["helper"].memory_backend = "file"
+    config.ai_policy = AIPolicyConfig(default=["trusted"], purposes={"speech": "any"})
+    config.memory.embedder.tags = ["trusted"]
     config.memory.search = MemorySearchConfig(mode="semantic", include=["calls/*.md"], include_entrypoint=True)
+    config.models["chat"] = ModelConfig(provider="openai", id="chat-before")
     refresh = AsyncMock()
     monkeypatch.setattr("mindroom.knowledge.refresh_runner.refresh_knowledge_binding_in_subprocess", refresh)
     client = _client()
@@ -4367,10 +4370,17 @@ async def test_shutdown_keeps_the_real_file_memory_reference(
     await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
     transcript = _record_two_minute_exchange(bridge)
 
-    incoming = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+    incoming = None
+    if reload == "deny-all":
+        incoming = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+    elif reload == "chat-model-change":
+        incoming = config.model_copy(update={"models": {"chat": ModelConfig(provider="openai", id="chat-after")}})
     scheduler = runtime._knowledge_refresh_scheduler
     try:
-        with capture_logs() as logs, incoming_reload_config(runtime, incoming) if deny_incoming else nullcontext():
+        with (
+            capture_logs() as logs,
+            incoming_reload_config(runtime, incoming) if incoming is not None else nullcontext(),
+        ):
             await manager.shutdown()
             await asyncio.gather(*scheduler._tasks.values(), return_exceptions=True)
     finally:
@@ -4380,7 +4390,7 @@ async def test_shutdown_keeps_the_real_file_memory_reference(
     memory = (transcript.reference_root / "MEMORY.md").read_text(encoding="utf-8")
     assert f"Transcript: calls/{transcript.path.name}" in memory
     assert "Book the train" not in memory
-    if deny_incoming:
+    if reload == "deny-all":
         refresh.assert_not_awaited()
         assert any(
             log["event"] == "Background knowledge refresh failed" and isinstance(log.get("exc_info"), AIPolicyError)
@@ -4388,6 +4398,7 @@ async def test_shutdown_keeps_the_real_file_memory_reference(
         )
     else:
         refresh.assert_awaited_once()
+        assert refresh.await_args.kwargs["config"].models["chat"].id == "chat-before"
 
 
 @pytest.mark.asyncio

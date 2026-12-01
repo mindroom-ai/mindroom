@@ -1038,17 +1038,12 @@ class _MultiAgentOrchestrator:
                 await self._script_runtime.finish_reload()
 
     def _knowledge_refresh_config(self) -> Config:
-        """Keep the published refresh config, or veto refreshes during teardown when AI policy or targets change."""
+        """Keep the published refresh config, or veto refreshes during teardown when AI policy or embedder changes."""
         published = self.config
         incoming = effective_policy_config(self, published)
         if incoming is published or (incoming.ai_policy is None and published.ai_policy is None):
             return published
-        if (
-            incoming.ai_policy == published.ai_policy
-            and incoming.memory.embedder == published.memory.embedder
-            and incoming.models == published.models
-            and incoming.knowledge_bases == published.knowledge_bases
-        ):
+        if incoming.ai_policy == published.ai_policy and incoming.memory.embedder == published.memory.embedder:
             return published
         return published.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
 

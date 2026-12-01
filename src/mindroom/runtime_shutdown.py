@@ -50,7 +50,10 @@ _INCOMING_RELOAD_CONFIGS: dict[int, Config] = {}
 
 @contextmanager
 def incoming_reload_config(owner: object, config: Config) -> Iterator[None]:
-    """Expose ``config`` as ``owner``'s incoming policy during reload teardown before publication."""
+    """Expose ``config`` as ``owner``'s incoming policy during reload teardown before publication.
+
+    Reloads are serialized per runtime under ``config_update_lock``, so this scope never nests for one owner.
+    """
     key = id(owner)
     _INCOMING_RELOAD_CONFIGS[key] = config
     try:
