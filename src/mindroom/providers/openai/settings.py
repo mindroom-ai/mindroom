@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from mindroom.providers.extra_kwargs import SECRET
-from mindroom.providers.wire_options import canonicalize_headers, extract_header, merge_headers
+from mindroom.providers.wire_options import canonicalize_headers, non_secret_routing_query
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -51,6 +51,8 @@ class _WireSettings:
     organization: str | None = None
     request_params: dict[str, Any] | None = None
     client_params: dict[str, Any] | None = field(default=None, metadata=SECRET)
+    extra_query: dict[str, Any] | None = field(default=None, metadata=SECRET)
+    default_query: dict[str, Any] | None = field(default=None, metadata=SECRET)
 
     def effective_extra_body(self) -> Mapping[str, Any]:
         """Return the one extra body the SDK merges, even if the raw option clears the configured one."""
@@ -74,21 +76,19 @@ class _WireSettings:
         """Return the configured request header map, with the raw request option taking precedence."""
         return canonicalize_headers((self.request_params or {}).get("extra_headers", self.extra_headers))
 
-    def effective_organization(self) -> str | None:
-        """Return the organization set by the configured headers or client options."""
-        return self._effective_tenant("OpenAI-Organization", "organization", self.organization)
+    def client_tenant_headers(self) -> dict[str, str | None]:
+        """Return the SDK's configured tenant defaults before its custom headers overlay them."""
+        options = self.client_params or {}
+        return {
+            "OpenAI-Organization": options.get("organization", self.organization),
+            "OpenAI-Project": options.get("project"),
+        }
 
-    def effective_project(self) -> str | None:
-        """Return the project set by the configured headers or client options."""
-        return self._effective_tenant("OpenAI-Project", "project")
-
-    def _effective_tenant(self, header: str, option: str, authored: str | None = None) -> str | None:
-        headers = merge_headers(
-            {header: (self.client_params or {}).get(option, authored)},
-            self.effective_default_headers(),
-            self.effective_request_headers(),
-        )
-        return extract_header(headers, header)
+    def routing_query(self) -> dict[str, Any]:
+        """Return the non-credential query the SDK sends, with request options over client defaults."""
+        default = (self.client_params or {}).get("default_query", self.default_query)
+        extra = (self.request_params or {}).get("extra_query", self.extra_query)
+        return non_secret_routing_query(default) | non_secret_routing_query(extra)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -113,12 +113,10 @@ class ChatSettings(_WireSettings):
     top_p: float | None = None
     service_tier: str | None = None
     strict_output: bool = True
-    extra_query: dict[str, Any] | None = field(default=None, metadata=SECRET)
     # Client parameters.
     api_key: str | None = field(default=None, metadata=SECRET)
     base_url: str | None = None
     timeout: float | None = None
-    default_query: dict[str, Any] | None = field(default=None, metadata=SECRET)
     # Cerebras.
     top_k: int | None = None
     repetition_penalty: float | None = None
@@ -193,7 +191,6 @@ class ResponsesSettings(_WireSettings):
     user: str | None = None
     service_tier: str | None = None
     strict_output: bool = True
-    extra_query: dict[str, Any] | None = field(default=None, metadata=SECRET)
     # Mark the stable system message, the first, with an explicit prompt-cache breakpoint where the route takes one.
     cache_system_prompt: bool = True
     prompt_cache_retention: str | None = None
@@ -201,7 +198,6 @@ class ResponsesSettings(_WireSettings):
     api_key: str | None = field(default=None, metadata=SECRET)
     base_url: str | None = None
     timeout: float | None = None
-    default_query: dict[str, Any] | None = field(default=None, metadata=SECRET)
     # Codex CLI login.
     codex_home: str | None = None
     prompt_cache_key: str | None = None

@@ -1315,12 +1315,39 @@ def test_portable_replay_drops_an_authored_continuation(tmp_path: Path, authored
     assert "previous_response_id" not in json.dumps(request)
 
 
+def test_clearing_the_response_id_only_invalidates_a_chained_prefix(tmp_path: Path) -> None:
+    """A null continuation leaves a full replay intact, but detaches a suffix from its provider-side prefix."""
+    adapter = responses_adapter(tmp_path, request_params={"previous_response_id": None})
+    before = [Message(role="user", content="First question.")]
+    answer = Message(role="assistant", content="First answer.", provider_data=_stored_response("resp_1", before))
+    messages = [*before, answer, Message(role="user", content="Follow up.")]
+    body = _request(adapter, messages)
+    assert body["previous_response_id"] is None
+    assert body["input"] == [{"role": "user", "content": "Follow up."}]
+    assert adapter.context_key(ModelRequest(messages=before)) is not None
+    assert adapter.context_key(ModelRequest(messages=messages)) is None
+
+
 @pytest.mark.parametrize("key", ["context_management", "store", "previous_response_id", "background"])
 def test_an_authored_replay_policy_turns_native_compaction_off(tmp_path: Path, key: str) -> None:
     """A raw SDK override must not contradict automatic compaction's replay policy."""
     adapter = responses_adapter(tmp_path, request_params={"extra_body": {key: None}})
 
     assert adapter.native_compaction_settings(threshold=1024, history_generation="", allow_authored=False) is None
+
+
+def test_responses_context_identifies_the_replay_route_not_the_trigger_threshold(tmp_path: Path) -> None:
+    """The replay route, breakpoint, and encrypted replay change the prefix; the future trigger does not."""
+    adapter = responses_adapter(tmp_path, model_id="gpt-6.2-sol")
+    native = adapter.native_compaction_settings(threshold=1024, history_generation="one", allow_authored=False)
+    assert native is not None
+    request = ModelRequest(messages=_messages("Monday"), native_compaction=native)
+    key = adapter.context_key(request)
+    assert key == adapter.context_key(replace(request, native_compaction=replace(native, threshold=2048)))
+    assert key == adapter.context_key(replace(request, portable_replay=True, compact_on_demand=True))
+    assert key != adapter.context_key(replace(request, native_compaction=replace(native, route="other")))
+    assert key != adapter.context_key(replace(request, overrides=RequestOverrides(prompt_cache=False)))
+    assert key != adapter.context_key(replace(request, strip_encrypted_replay=True))
 
 
 @pytest.mark.parametrize(

@@ -40,7 +40,7 @@ from mindroom.llm.media import Image
 from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message, MessageMeta, ModelProvenance
 from mindroom.llm.provider import DeferredTools, ModelRequest, TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.provider import ReasoningDelta as ReasoningEvent
-from mindroom.llm.request_identity import cache_routing_digest, request_prefixes
+from mindroom.llm.request_identity import request_prefixes, v2_digest
 from mindroom.llm.runs import FailingTool, RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics, RunMetrics
 from mindroom.tool_system.events import build_tool_trace_content, format_tool_completed_event
@@ -124,6 +124,7 @@ async def test_a_text_answer_streams_deltas_records_usage_and_ends_the_loop() ->
     assert assistant.meta == MessageMeta(
         model=ModelProvenance("scripted-model", "Synthetic"),
         request_identity=request_prefixes(model, request)[-1],
+        cache_routing=model.cache_route_key,
     )
     assert request.messages == tuple(messages[:2])
     assert request.tools == ()
@@ -151,13 +152,11 @@ async def test_an_answer_to_another_request_than_the_loop_sent_records_no_reques
     )
 
 
-async def test_cache_routing_digest_stamping_in_model_loop() -> None:
+async def test_cache_route_stamping_in_model_loop() -> None:
     """Answers on routed models record the cache-routing digest unless the attempt was rewritten."""
     params = {"prompt_cache_key": "cache-alice", "session_id": "sess-alice"}
-    expected_digest = cache_routing_digest(params)
-    assert expected_digest is not None
-
     normal_model = ScriptedModel([answer("ok", metrics=usage(10, 2))], model_params=params)
+    expected_digest = normal_model.cache_route_key
     normal_messages = _prompt()
     await run_loop(spec(normal_model), normal_messages)
     [normal_request] = normal_model.requests
@@ -167,13 +166,15 @@ async def test_cache_routing_digest_stamping_in_model_loop() -> None:
         cache_routing=expected_digest,
     )
 
-    # A pipeline stage (e.g. prompt hold) may pre-stamp request_identity; routing digest is still stamped.
+    # Preserve stamps recorded by a pipeline stage or the dispatched provider.
+    attempt_route = v2_digest("routed at dispatch")
+    held_identity = v2_digest("held prompt")
     prestamped_turn = TurnCompleted(
         message=Message(
             role="assistant",
             content="held",
             metrics=usage(10, 2),
-            meta=MessageMeta(request_identity="held-identity"),
+            meta=MessageMeta(request_identity=held_identity, cache_routing=attempt_route),
         ),
         stop_reason="end",
     )
@@ -182,8 +183,8 @@ async def test_cache_routing_digest_stamping_in_model_loop() -> None:
     await run_loop(spec(held_model), held_messages)
     assert held_messages[-1].meta == MessageMeta(
         model=ModelProvenance("scripted-model", "Synthetic"),
-        request_identity="held-identity",
-        cache_routing=expected_digest,
+        request_identity=held_identity,
+        cache_routing=attempt_route,
     )
 
     # A rewritten attempt records neither request identity nor cache routing digest.
@@ -1307,6 +1308,7 @@ async def test_a_turn_interrupted_after_it_completed_and_before_the_loop_took_it
         aggregate_usage=retried,
         model=ModelProvenance("scripted-model", "Synthetic"),
         request_identity=request_prefixes(model, request)[-1] if ending == "completes" else None,
+        cache_routing=model.cache_route_key if ending == "completes" else None,
         cut_off_text="done" if ending != "completes" else None,
     )
     assert record.metrics is not None

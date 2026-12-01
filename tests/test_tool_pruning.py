@@ -394,6 +394,8 @@ def _scope(
         request = scope.request(session)
         index = next(i for i, message in enumerate(request.messages) if message.id == answer_message.id)
         stamp_request_identity(answer_message, scope.model, replace(request, messages=request.messages[:index]))
+        if guard == "legacy":
+            answer_message.meta = replace(answer_message.meta, request_identity="a" * 64, cache_routing="b" * 64)
     if guard == "unverified":
         scope.frame = request_frame("Question C", system="Changed system")
     if guard == "paused":
@@ -473,6 +475,7 @@ async def test_cold_pruning_is_sticky_across_a_sqlite_reload_and_warm_fork(tmp_p
         (0, "", PromptCacheStatus.WARM),
         (300, "", PromptCacheStatus.EXPIRING),
         (0, "unverified", PromptCacheStatus.UNKNOWN),
+        (0, "legacy", PromptCacheStatus.UNKNOWN),
         (400, "disabled", PromptCacheStatus.DISABLED),
         (400, "paused", PromptCacheStatus.COLD),
         (400, "limited", PromptCacheStatus.COLD),

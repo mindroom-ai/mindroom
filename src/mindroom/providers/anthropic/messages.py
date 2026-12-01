@@ -53,7 +53,8 @@ from mindroom.llm.provider import (
     hosted_tool_started,
     structured_output_tools,
 )
-from mindroom.llm.request_context import with_request_headers
+from mindroom.llm.request_context import apply_request_headers
+from mindroom.llm.request_identity import v2_digest, wire_context_key
 from mindroom.logging_config import get_logger
 from mindroom.model_defaults import ANTHROPIC_BASE_URL_DEFAULT
 from mindroom.native_compaction import native_compaction_route
@@ -110,14 +111,20 @@ from mindroom.providers.identity import model_identity
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.names import provider_route
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
-from mindroom.providers.wire_options import split_comma_header
+from mindroom.providers.wire_options import (
+    merge_body_layers,
+    merge_headers,
+    non_secret_routing_headers,
+    non_secret_routing_query,
+    split_comma_header,
+)
 from mindroom.runtime_env_policy import AWS_ENV_BY_KEY, VERTEXAI_CLAUDE_ENV_BY_KEY
 from mindroom.token_counting.families import counter_for_model
-from mindroom.token_counting.requests import route_context_key, route_request_tokens
+from mindroom.token_counting.requests import route_request_tokens
 from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dependency_environment
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Sequence
+    from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 
     import httpx2
     from anthropic.lib.bedrock import AsyncAnthropicBedrockMantle
@@ -162,6 +169,9 @@ _SAMPLING_WARNED: set[tuple[str, str]] = set()
 # The SDK's ``messages.stream`` arguments that are request options or headers, not body fields. The SDK adds its own
 # ``stream`` flag to the body, and its Vertex AI and Bedrock clients rewrite the body for their platform.
 _SDK_OPTION_KEYS = ("extra_headers", "extra_query", "extra_body", "timeout", "betas")
+_NON_CONTEXT_FIELDS = frozenset(
+    {"messages", "stream", "max_tokens", "stop_sequences", "metadata", *_SAMPLING_CONTROL_NAMES},
+)
 
 
 def vertex_project_and_region(settings: ClaudeSettings) -> tuple[str | None, str | None]:
@@ -264,6 +274,58 @@ class ClaudeProvider:
         return settings_params(self.settings)
 
     @property
+    def cache_route_key(self) -> str:
+        """Fingerprint the static, non-secret routing and cache policy of this Messages endpoint."""
+        return self._cache_route_key()
+
+    def _cache_route_key(
+        self,
+        headers: Mapping[str, str] | None = None,
+        added_betas: Collection[str] = (),
+    ) -> str:
+        settings = self.settings
+        client_params = settings.client_params or {}
+        extra_headers, authored_betas = settings.authored_beta_options()
+        legacy_version = self.keeps_legacy_api_version
+        routing_headers = non_secret_routing_headers(
+            merge_headers(
+                {"anthropic-version": _BEDROCK_LEGACY_API_VERSION} if legacy_version else None,
+                settings.authored_default_headers(),
+                extra_headers,
+                headers,
+            ),
+        )
+        routing_headers.pop("anthropic-beta", None)
+        query = non_secret_routing_query(
+            merge_body_layers(client_params.get("default_query"), (settings.request_params or {}).get("extra_query")),
+        )
+        endpoint, region = self.identity.endpoint, None
+        if self.route == "bedrock_claude":
+            region = client_params["aws_region"] if "aws_region" in client_params else _bedrock_region(settings)
+            # Bedrock has no native-history endpoint identity, but the SDK can send to a configured gateway.
+            if (base_url := client_params.get("base_url")) is not None:
+                endpoint = str(base_url).rstrip("/")
+        return v2_digest(
+            (
+                self.identity.id,
+                self.identity.provider,
+                endpoint,
+                self.route,
+                settings.sent_model_id(self.identity.id),
+                region,
+                settings.cache_system_prompt,
+                settings.effective_cache_ttl(),
+                settings.effective_cache_control(),
+                legacy_version,
+                routing_headers,
+                sorted(set(authored_betas).union(added_betas)),
+                query,
+                # OpenRouter can change the upstream behind the same Messages URL based on these fields.
+                tuple(settings.effective_body_field(name) for name in ("provider", "models", "fallbacks")),
+            ),
+        )
+
+    @property
     def token_counter(self) -> TokenCounter:
         """Claude's tokenizer does not run locally, so the route estimates; a Bedrock profile ARN need not name Claude."""
         return counter_for_model(self.identity, family="claude")
@@ -307,7 +369,7 @@ class ClaudeProvider:
         """
         timer = TurnTimer()
         client, body = await asyncio.to_thread(self._prepare, request)
-        kwargs = _with_injected_betas(with_request_headers(body.kwargs))
+        kwargs, routing = self._dispatch_kwargs(body.kwargs, warm_cache_only=request.overrides.warm_cache_only)
         try:
             await request.on_send(sdk_request_body(kwargs, _SDK_OPTION_KEYS))
             if request.compact_on_demand:
@@ -317,7 +379,7 @@ class ClaudeProvider:
                 timeout = client.timeout
                 kwargs.setdefault("timeout", 600.0 if timeout is None else timeout)
                 response = await client.beta.messages.create(**kwargs)
-                for ending in self._finished_turn(response, request, body, timer):
+                for ending in self._finished_turn(response, request, body, timer, cache_routing=routing):
                     yield ending
                 return
             beta = body.beta or bool(kwargs.get("betas"))
@@ -328,7 +390,7 @@ class ClaudeProvider:
                         # The SDK has already added the event's usage to its accumulated message.
                         yield UsageReported(parse_claude_usage(events.current_message_snapshot.usage), final=False)
                     elif isinstance(event, (ParsedMessageStopEvent, ParsedBetaMessageStopEvent)):
-                        for ending in self._finished_turn(event.message, request, body, timer):
+                        for ending in self._finished_turn(event.message, request, body, timer, cache_routing=routing):
                             yield ending
                     elif (output := _output_event(event)) is not None:
                         yield timer.output(output)
@@ -341,12 +403,37 @@ class ClaudeProvider:
             failure.rejected_media = _rejected_media(error, request.messages)
             raise failure from error
 
+    def _dispatch_kwargs(
+        self,
+        static: dict[str, Any],
+        *,
+        warm_cache_only: bool,
+    ) -> tuple[dict[str, Any], str | None]:
+        """Overlay the bound headers once and verify their effective routing before the request goes out."""
+        effective, injected = apply_request_headers(static)
+        effective = _with_injected_betas(effective)
+        if not (routing := non_secret_routing_headers(injected, dynamic=True)):
+            return effective, None
+        # Read the final header values and beta list after the request's own betas have been merged in.
+        headers = non_secret_routing_headers(effective.get("extra_headers"), dynamic=True)
+        headers = {name: headers[name] for name in routing.keys() & headers.keys()}
+        added_betas = set(effective.get("betas") or ()).difference(static.get("betas") or ())
+        actual = self._cache_route_key(headers, added_betas) if headers or added_betas else None
+        if actual is None or actual == self.cache_route_key:
+            return effective, None
+        if warm_cache_only:
+            reason = "routing_key_mismatch"
+            raise WarmCacheUnavailableError(reason)
+        return effective, actual
+
     def _finished_turn(
         self,
         response: AnthropicMessage | BetaMessage,
         request: ModelRequest,
         body: _RequestBody,
         timer: TurnTimer,
+        *,
+        cache_routing: str | None,
     ) -> list[StreamEvent]:
         """Return the events that end a finished response, its message stamped with provenance and timings."""
         message = assistant_message_from_response(
@@ -354,6 +441,8 @@ class ClaudeProvider:
             record_context_management=self.settings.context_management is not None,
         )
         stamp_finished_turn(message, self.identity, timer)
+        if cache_routing is not None:
+            message.meta = replace(message.meta, cache_routing=cache_routing)
         record_native_checkpoint_on(
             message,
             request.native_compaction,
@@ -511,11 +600,37 @@ class ClaudeProvider:
 
     def request_tokens(self, request: ModelRequest, *, start: int = 0) -> int:
         """Estimate what ``request`` gives the model, from the body ``stream`` sends for it."""
+        if self.settings.has_body_overrides(("messages",)):
+            # Raw messages replace the typed turns, but not the separately rendered system prompt.
+            system = tuple(message for message in request.messages if message.role == "system")
+            request = replace(request, messages=system)
         return route_request_tokens(self.token_counter, request, start, self._parts)
 
-    def context_key(self, request: ModelRequest) -> str:
-        """Identify the system prompt, tools, and settings the body ``stream`` sends for ``request``."""
-        return route_context_key(self.identity, self.token_counter, request, self._parts)
+    def context_key(self, request: ModelRequest) -> str | None:
+        """Fingerprint the wire context apart from its messages, or None when raw messages replace them."""
+        if self.settings.has_body_overrides(("messages",)):
+            return None
+        body = self._request_body(replace(request, messages=(), compact_on_demand=False))
+        effective = sdk_request_body(body.kwargs, _SDK_OPTION_KEYS)
+        effective = {key: value for key, value in effective.items() if key not in _NON_CONTEXT_FIELDS}
+        replay = request.native_compaction
+        if (
+            replay is not None
+            and replay.threshold is not None
+            and not self.capabilities.native_compaction_client_triggered
+            and not self.settings.has_body_overrides(("context_management",))
+        ):
+            # The automatic limit can move without invalidating replay of the same native history route.
+            if (authored := self.settings.effective_context_management()) is None:
+                effective.pop("context_management", None)
+            else:
+                effective["context_management"] = authored
+        return wire_context_key(
+            cache_route_key=self.cache_route_key,
+            body=effective,
+            request=request,
+            flags=(*body.flags, *sorted(set(body.kwargs.get("betas") or ()))),
+        )
 
     def _parts(self, request: ModelRequest, start: int, parts: RequestParts) -> None:
         """Add what the body for ``request`` gives the model, its messages from ``start`` on.
@@ -542,8 +657,6 @@ class ClaudeProvider:
             loaded=loaded,
             static=not start,
         )
-        parts.flag(body.flags)
-        parts.flag((effective.get("thinking"), effective.get("output_config"), effective.get("tool_choice")))
 
     def _request_body(self, request: ModelRequest) -> _RequestBody:
         """Build the wire body of one request, without its client."""
@@ -892,6 +1005,11 @@ def _raw_request_params(settings: ClaudeSettings, *, omit_thinking_setting: bool
     return request_params
 
 
+def _bedrock_region(settings: ClaudeSettings) -> str | None:
+    """Return the region the Bedrock client gets before any client-parameter override."""
+    return settings.aws_region if settings.session is None else settings.aws_region or settings.session.region_name
+
+
 def _bedrock_credentials(settings: ClaudeSettings) -> dict[str, Any]:
     """Return this request's AWS credentials; a boto3 session resolves rotating credentials every time."""
     if settings.session is None:
@@ -913,7 +1031,7 @@ def _bedrock_credentials(settings: ClaudeSettings) -> dict[str, Any]:
         "aws_access_key": credentials.access_key,
         "aws_secret_key": credentials.secret_key,
         "aws_session_token": credentials.token,
-        "aws_region": settings.aws_region or settings.session.region_name,
+        "aws_region": _bedrock_region(settings),
     }
 
 

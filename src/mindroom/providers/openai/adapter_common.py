@@ -6,6 +6,9 @@ import asyncio
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
+from mindroom.llm.errors import WarmCacheUnavailableError
+from mindroom.providers.wire_options import merge_headers, non_secret_routing_headers
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping
 
@@ -14,7 +17,31 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import Capabilities, RequestOverrides
     from mindroom.providers.openai.settings import ChatSettings, ResponsesSettings
 
-__all__ = ["SDKClients", "request_settings", "with_large_fields_untyped"]
+__all__ = [
+    "SDKClients",
+    "cache_route_stamp",
+    "dynamic_routing_headers",
+    "request_settings",
+    "with_large_fields_untyped",
+]
+
+
+def dynamic_routing_headers(kwargs: dict[str, Any], injected: Mapping[str, str]) -> dict[str, str]:
+    """Return the injected routing headers and give them the spelling the SDK overlays its defaults with."""
+    dynamic = non_secret_routing_headers(injected, dynamic=True)
+    if dynamic:
+        kwargs["extra_headers"] = merge_headers(kwargs["extra_headers"], dynamic)
+    return dynamic
+
+
+def cache_route_stamp(static: str, dispatched: str, *, warm_only: bool) -> str | None:
+    """Record a changed dispatch route, or reject it before a warm-only request can leave."""
+    if dispatched == static:
+        return None
+    if warm_only:
+        reason = "routing_key_mismatch"
+        raise WarmCacheUnavailableError(reason)
+    return dispatched
 
 
 def with_large_fields_untyped(kwargs: Mapping[str, Any], large: Collection[str]) -> dict[str, Any]:

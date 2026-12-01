@@ -13,7 +13,7 @@ import aiohttp
 import google.auth.exceptions
 import httpx
 import pytest
-from google.genai.types import GenerateContentConfig, HttpOptions
+from google.genai.types import GenerateContentConfig, HttpOptions, ResourceScope
 from google.oauth2.credentials import Credentials
 from pydantic import BaseModel
 
@@ -40,6 +40,7 @@ from mindroom.llm.provider import (
     TurnCompleted,
     UsageReported,
 )
+from mindroom.llm.request_identity import is_v2_stamp, request_prefixes
 from mindroom.providers import credentials as provider_credentials
 from mindroom.providers import google_adc, synthetic_adapter
 from mindroom.providers.gemini import adapter as gemini_adapter
@@ -501,7 +502,7 @@ async def test_gemini_sends_one_attempt_whatever_retries_the_config_authors(tmp_
 
 @pytest.mark.asyncio
 async def test_gemini_resolves_the_http_options_that_reach_generation(tmp_path: Path) -> None:
-    """Typed HTTP options keep the transport; the winning request body replaces lower patches, not the REST body."""
+    """The effective body patch affects context, while decoding and API credentials do not."""
     sent: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -535,13 +536,69 @@ async def test_gemini_resolves_the_http_options_that_reach_generation(tmp_path: 
         )
         assert resolved.headers == {"x-client-route": "gateway"}
         assert adapter.settings.effective_http_extra_body() == body_patch
-        _completed([event async for event in adapter.stream(_request())])
+        model_request = _request()
+        route, context = adapter.cache_route_key, adapter.context_key(model_request)
+        assert is_v2_stamp(route)
+        assert is_v2_stamp(context)
 
-    (request,) = sent
+        def with_patch(
+            patch: dict[str, Any],
+            *,
+            scope: ResourceScope | None = None,
+        ) -> gemini_adapter.GeminiProvider:
+            options = HttpOptions(extra_body=patch, headers={"X-Client-Route": "winner"}, base_url_resource_scope=scope)
+            return replace(
+                adapter,
+                settings=replace(adapter.settings, generative_model_kwargs={"httpOptions": options}),
+            )
+
+        rotated = with_patch({"generationConfig": {"temperature": 0.7}})
+        rotated.settings = replace(
+            rotated.settings,
+            api_key="rotated-key",
+            top_p=0.8,
+            generation_config={"maxOutputTokens": 30},
+        )
+        assert (rotated.cache_route_key, rotated.context_key(model_request)) == (route, context)
+        assert with_patch({}).context_key(model_request) == context
+
+        patched = with_patch({**body_patch, "cachedContent": "cachedContents/example"})
+        assert patched.cache_route_key == route
+        assert patched.context_key(model_request) != context
+        thinking = with_patch({"generationConfig": {"thinkingConfig": {"thinkingBudget": 128}}})
+        assert thinking.context_key(model_request) != context
+        scoped = with_patch(body_patch, scope=ResourceScope.COLLECTION)
+        assert scoped.cache_route_key != route
+        for model in (adapter, rotated, patched, scoped):
+            _completed([event async for event in model.stream(model_request)])
+
+        raw_text = 'Which "example"?\nPlease summarize the first one.'
+        contents = [{"role": "user", "parts": [{"text": raw_text}]}]
+        raw = with_patch({"contents": contents})
+        assert raw.context_key(model_request) is None
+        assert request_prefixes(raw, model_request) == [None] * (len(model_request.messages) + 1)
+        overridden = _request(
+            model_request.messages[0],
+            Message(role="user", content="Not sent", images=[Image(content=PNG)]),
+        )
+        equivalent = _request(model_request.messages[0], Message(role="user", content=raw_text))
+        assert raw.request_tokens(overridden) == adapter.request_tokens(equivalent)
+        _completed([event async for event in raw.stream(overridden)])
+
+    request, rotated_request, patched_request, scoped_request, raw_request = sent
     assert request.url.host == "gemini.test"
     assert request.url.path.startswith("/v1alpha/")
     assert request.headers.get_list("x-client-route") == ["winner"]
     assert json.loads(request.content)["generationConfig"] == {"topP": 0.9, "temperature": 0.4}
+    assert rotated_request.headers["x-goog-api-key"] == "rotated-key"
+    assert json.loads(rotated_request.content)["generationConfig"] == {
+        "topP": 0.8,
+        "temperature": 0.7,
+        "maxOutputTokens": 30,
+    }
+    assert json.loads(patched_request.content)["cachedContent"] == "cachedContents/example"
+    assert scoped_request.url.path == request.url.path.removeprefix("/v1alpha")
+    assert json.loads(raw_request.content)["contents"] == contents
 
 
 @pytest.mark.asyncio
@@ -649,6 +706,29 @@ async def test_gemini_and_ollama_send_every_system_message_as_one_system_prompt(
     assert ollama["body"]["messages"][:2] == [
         {"role": "system", "content": "Stable instructions.\n\nToday is Monday."},
         {"role": "user", "content": "Hi"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_gemini_authored_system_instruction_fingerprints_only_when_sent(tmp_path: Path) -> None:
+    """Authored instructions supply the system prompt only without a typed one."""
+    sent: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return gemini_sse(_gemini_chunk({"text": "ok"}))
+
+    base = build_adapter(GEMINI, tmp_path, respond)
+    authored = build_adapter(_config(GEMINI, generation_config={"system_instruction": "Authored."}), tmp_path, respond)
+    typed = _request()
+    no_system = _request(typed.messages[-1])
+    assert authored.context_key(no_system) != base.context_key(no_system)
+    assert authored.context_key(typed) == base.context_key(typed)
+    for request in (no_system, typed):
+        _completed([event async for event in authored.stream(request)])
+    assert [json.loads(request.content)["systemInstruction"]["parts"] for request in sent] == [
+        [{"text": "Authored."}],
+        [{"text": "Be brief."}],
     ]
 
 
@@ -812,12 +892,14 @@ async def test_gemini_decision_requests_fail_on_client_body_overrides(tmp_path: 
         adapter = gemini_adapter.build_provider(ModelConfig(**config), runtime_paths_for(tmp_path))
         request = _request(tools=[WEATHER], tool_choice="none")
 
+        assert adapter.context_key(request) is None
         with pytest.raises(ValueError, match="body overrides"):
             [event async for event in adapter.stream(request)]
         assert sent == []
 
         adapter.settings = replace(adapter.settings, generation_config={"http_options": {"extraBody": {}}})
         assert adapter.settings.effective_http_extra_body() == {}
+        assert is_v2_stamp(adapter.context_key(request))
         _completed([event async for event in adapter.stream(request)])
 
     assert json.loads(sent[0].content)["tools"] == [_WEATHER_DECLARATIONS]
@@ -2138,7 +2220,7 @@ async def test_ollama_api_key_variable_supplies_a_missing_key(tmp_path: Path, mo
 
 @pytest.mark.asyncio
 async def test_ollama_native_settings_reach_the_chat_request(tmp_path: Path) -> None:
-    """Options, keep_alive, format, and request_params pass through; a temperature override joins the options."""
+    """The effective context window affects context, while decoding and API credentials do not."""
     config = _config(
         OLLAMA,
         options={"num_ctx": 8192},
@@ -2147,34 +2229,71 @@ async def test_ollama_native_settings_reach_the_chat_request(tmp_path: Path) -> 
         request_params={"think": False},
     )
 
-    request, _ = await run_adapter(
-        config,
-        _request(overrides=RequestOverrides(temperature=0.1)),
-        tmp_path,
-        ollama_ndjson(_ollama_done()),
-    )
+    sent: list[httpx.Request] = []
 
-    body = request["body"]
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return ollama_ndjson(_ollama_done())
+
+    provider = build_adapter(config, tmp_path, respond)
+    model_request = _request(overrides=RequestOverrides(temperature=0.1))
+    route, context = provider.cache_route_key, provider.context_key(model_request)
+    assert is_v2_stamp(route)
+    assert is_v2_stamp(context)
+    assert provider.context_key(_request()) == context
+
+    penalties = {"repeat_penalty": 1.2, "presence_penalty": 0.3, "frequency_penalty": 0.4}
+    rotated = build_adapter(
+        _config({**config, "api_key": "rotated-key"}, options={"num_ctx": 8192, **penalties}),
+        tmp_path,
+        respond,
+    )
+    assert (rotated.cache_route_key, rotated.context_key(model_request)) == (route, context)
+    patched = build_adapter(
+        _config(config, request_params={"think": False, "options": {"num_ctx": 4096}}),
+        tmp_path,
+        respond,
+    )
+    assert patched.cache_route_key == route
+    assert patched.context_key(model_request) != context
+    for model in (provider, rotated, patched):
+        _completed([event async for event in model.stream(model_request)])
+
+    request, rotated_request, patched_request = sent
+    body = json.loads(request.content)
     assert body["options"] == {"num_ctx": 8192, "temperature": 0.1}
     assert body["keep_alive"] == "5m"
     assert body["format"] == "json"
     assert body["think"] is False
-    assert request["url"] == "http://ollama.test:11434/api/chat"
+    assert str(request.url) == "http://ollama.test:11434/api/chat"
+    assert rotated_request.headers["authorization"] == "Bearer rotated-key"
+    assert json.loads(rotated_request.content)["options"] == {**body["options"], **penalties}
+    assert json.loads(patched_request.content)["options"] == {"num_ctx": 4096}
 
 
 @pytest.mark.asyncio
 async def test_ollama_request_params_merge_over_the_request_but_keep_it_streaming(tmp_path: Path) -> None:
     """Authored ``request_params`` merge over MindRoom's fields, as on other routes, and the request still streams."""
+    raw_text = 'Which "example"?\nPlease summarize the first one.'
+    messages = [{"role": "user", "content": raw_text}]
     config = _config(
         OLLAMA,
         keep_alive="5m",
-        request_params={"model": "other", "messages": [], "stream": False, "keep_alive": 0},
+        request_params={"model": "other", "messages": messages, "stream": False, "keep_alive": 0},
     )
 
-    request, _ = await run_adapter(config, _request(), tmp_path, ollama_ndjson(_ollama_done()))
+    provider = build_ollama_provider(ModelConfig(**config), runtime_paths_for(tmp_path))
+    model_request = _request(Message(role="user", content="Not sent", images=[Image(content=PNG)]))
+    assert provider.context_key(model_request) is None
+    assert request_prefixes(provider, model_request) == [None] * (len(model_request.messages) + 1)
+    base = build_ollama_provider(ModelConfig(**OLLAMA), runtime_paths_for(tmp_path))
+    assert provider.request_tokens(model_request) == base.request_tokens(
+        _request(Message(role="user", content=raw_text)),
+    )
+    request, _ = await run_adapter(config, model_request, tmp_path, ollama_ndjson(_ollama_done()))
 
     body = request["body"]
-    assert (body["model"], body["messages"], body["stream"]) == ("other", [], True)
+    assert (body["model"], body["messages"], body["stream"]) == ("other", messages, True)
     assert body["keep_alive"] == 0
 
 

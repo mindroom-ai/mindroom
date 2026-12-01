@@ -23,7 +23,7 @@ from mindroom.llm.prompt_cache import (
     prompt_activity_window,
 )
 from mindroom.llm.provider import ModelRequest, RequestOverrides
-from mindroom.llm.request_identity import cache_routing_digest
+from mindroom.llm.request_identity import v2_digest
 from mindroom.llm.usage import MessageMetrics
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from tests.fakes.scripted_model import ScriptedModel
@@ -147,13 +147,30 @@ def test_cold_safety_scan_uses_the_newest_timestamp_on_matching_routing() -> Non
     model, original = _cache_request()
     old = original.messages[-1]
     recent = replace(old, created_at=1300, meta=replace(old.meta, request_identity=None, attempt_rewritten=True))
-    routing = cache_routing_digest({"prompt_cache_key": "other"})
+    routing = v2_digest("other route")
     different_key = replace(recent, created_at=1400, meta=replace(recent.meta, cache_routing=routing))
     request = replace(original, messages=(*original.messages, recent, old, different_key))
     assert assess_request_prompt_cache(model, request, now=1450).reason == "prefix_unverified"
     assert assess_request_prompt_cache(model, request, now=1660).reason == "idle_expired"
     assert assess_request_prompt_cache(model, request, now=1450, boundary=4).reason == "routing_mismatch"
     assert assess_request_prompt_cache(model, request, now=1200).reason == "clock_skew"
+
+
+@pytest.mark.parametrize("policy", [EXTENDED_PROMPT_CACHE, FIXED_24H_PROMPT_CACHE])
+def test_legacy_stamps_never_prove_warmth_or_early_expiry(policy: PromptCachePolicy) -> None:
+    """Unversioned stamps protect valuable prefixes until the cold TTL, without proving a hit."""
+    model, request = _cache_request()
+    model.capabilities = replace(model.capabilities, prompt_cache=policy)
+    answer = request.messages[-1]
+    answer.meta = replace(answer.meta, request_identity="a" * 64, cache_routing="b" * 64)
+
+    expires = 1000 + policy.cold_ttl_seconds
+    recent = assess_request_prompt_cache(model, request, now=expires - 1)
+    assert (recent.status, recent.reason) == (PromptCacheStatus.UNKNOWN, "prefix_unverified")
+    assert recent.should_preserve_prefix
+    assert not recent.allows_prefix_mutation
+    idle = assess_request_prompt_cache(model, request, now=expires)
+    assert (idle.status, idle.reason) == (PromptCacheStatus.COLD, "idle_expired")
 
 
 def test_an_override_disables_even_an_exact_anchor() -> None:

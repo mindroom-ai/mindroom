@@ -10,19 +10,23 @@ credentials file from the config, else ``GOOGLE_CLOUD_PROJECT``, ``GOOGLE_CLOUD_
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from contextlib import aclosing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from google import genai
 from google.genai.errors import APIError
 from pydantic import ValidationError
+from pydantic.alias_generators import to_camel
 
 from mindroom.constants import PROVIDER_ENV_KEYS
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.llm.errors import QUOTA_EXHAUSTED, InvalidRequest, ProviderError
+from mindroom.llm.messages import system_text
 from mindroom.llm.provider import Capabilities, ModelIdentity
+from mindroom.llm.request_identity import v2_digest, wire_context_key
 from mindroom.model_defaults import GOOGLE_PROVIDER_DEFAULT_SAMPLING_MODEL_SUFFIXES
 from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, finished_turn
 from mindroom.providers.credentials import gemini_uses_vertexai, model_api_key
@@ -47,11 +51,12 @@ from mindroom.providers.google_adc import with_runtime_application_credentials
 from mindroom.providers.identity import model_identity
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.providers.tool_policy import disables_tools
+from mindroom.providers.wire_options import merge_headers, non_secret_routing_headers
 from mindroom.token_counting.families import counter_for_model
-from mindroom.token_counting.requests import route_context_key, route_request_tokens
+from mindroom.token_counting.requests import RequestParts, route_request_tokens
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Mapping
+    from collections.abc import AsyncGenerator, AsyncIterator
 
     from google.genai import Client
     from google.genai.types import GenerateContentConfig, GenerateContentResponse
@@ -59,9 +64,28 @@ if TYPE_CHECKING:
     from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import ModelRequest, StreamEvent, TokenCounter
-    from mindroom.token_counting.requests import RequestParts
 
 _SAMPLING_CONTROL_NAMES = frozenset({"temperature", "top_p", "top_k"})
+_DECODING_CONFIG_FIELDS = _SAMPLING_CONTROL_NAMES | {
+    "max_output_tokens",
+    "stop_sequences",
+    "seed",
+    "presence_penalty",
+    "frequency_penalty",
+    "logprobs",
+    "response_logprobs",
+    "candidate_count",
+}
+_REST_DECODING_CONFIG_FIELDS = frozenset(map(to_camel, _DECODING_CONFIG_FIELDS))
+_NON_CONTEXT_CONFIG_FIELDS = (
+    _DECODING_CONFIG_FIELDS
+    | _REST_DECODING_CONFIG_FIELDS
+    | {
+        "http_options",
+        "system_instruction",
+        "systemInstruction",
+    }
+)
 # How the SDK's ``ValueError`` begins when a Gemini API client has no API key at all.
 _NO_API_KEY_ERROR = "No API key was provided."
 # The generation a Gemini model id names, as in ``gemini-3.1-pro-preview`` or ``models/gemini-4-pro``; an alias
@@ -92,11 +116,80 @@ class GeminiProvider:
 
     def request_tokens(self, request: ModelRequest, *, start: int = 0) -> int:
         """Estimate what ``request`` gives the model, from the parts and declarations ``stream`` sends for it."""
+        extra_body = self.settings.effective_http_extra_body()
+        if "contents" in extra_body:
+            # Raw history has no matching typed suffix or media costs.
+            parts = RequestParts(self.token_counter)
+            tools = ()
+            if not start:
+                config = self._generation_config(request, system_text(request.messages) or None)
+                instruction = config.get("system_instruction", config.get("systemInstruction"))
+                _raw_content_parts(extra_body.get("systemInstruction", instruction), parts)
+                tools = extra_body.get("tools", config.get("tools"))
+            contents = extra_body["contents"]
+            if isinstance(contents, (list, tuple)):
+                for content in contents:
+                    _raw_content_parts(content, parts)
+            else:
+                parts.value(contents)
+            for tool in tools if isinstance(tools, (list, tuple)) else (tools,):
+                parts.value(tool)
+            return parts.counted()
         return route_request_tokens(self.token_counter, request, start, self._parts)
 
-    def context_key(self, request: ModelRequest) -> str:
-        """Identify the tools ``stream`` sends for ``request``."""
-        return route_context_key(self.identity, self.token_counter, request, self._parts)
+    @property
+    def cache_route_key(self) -> str:
+        """Identify the authored Gemini route without constructing a client or reading credentials."""
+        identity, settings = self.identity, self.settings
+        client = settings.resolved_client_options()
+        gen_http = settings.resolved_generation_config()["http_options"]
+        scope = (
+            gen_http.get("base_url_resource_scope")
+            or gen_http.get("baseUrlResourceScope")
+            or client.http_options.get("base_url_resource_scope")
+            or client.http_options.get("baseUrlResourceScope")
+        )
+        return v2_digest(
+            (
+                identity.id,
+                identity.provider,
+                identity.endpoint,
+                client.vertexai,
+                client.project,
+                client.location,
+                client.api_version,
+                client.base_url,
+                gen_http.get("api_version"),
+                gen_http.get("base_url"),
+                scope,
+                settings.cached_content,
+                settings.cache_system_prompt,
+                non_secret_routing_headers(merge_headers(client.headers, gen_http.get("headers"))),
+            ),
+        )
+
+    def context_key(self, request: ModelRequest) -> str | None:
+        """Fingerprint the effective generation config and body overrides that can change cache accounting."""
+        extra_body = self.settings.effective_http_extra_body()
+        if "contents" in extra_body or (disables_tools(request.tool_choice) and extra_body):
+            return None
+        config = self._request_config(replace(request, messages=()), None)
+        if not isinstance(config, dict):
+            config = config.model_dump(mode="json", exclude_none=True, exclude={"http_options"})
+        # Typed system text takes precedence; it already contributes through the message prefixes.
+        authored_system = None
+        if not any(message.role == "system" and message.get_content_string() for message in request.messages):
+            authored_system = config.get("system_instruction", config.get("systemInstruction"))
+        return wire_context_key(
+            cache_route_key=self.cache_route_key,
+            body={
+                "config": {key: value for key, value in config.items() if key not in _NON_CONTEXT_CONFIG_FIELDS},
+                "system_instruction": authored_system,
+                "extra_body": _cache_body_overrides(extra_body),
+            },
+            request=request,
+            flags=(self._sends_server_tool_parts(request), request.tool_choice, request.overrides.prompt_cache),
+        )
 
     def _parts(self, request: ModelRequest, start: int, parts: RequestParts) -> None:
         gemini_request_parts(
@@ -304,6 +397,27 @@ def _provider_error(error: Exception, *, provider: str) -> ProviderError:
         # The SDK rejected an authored generation setting; the same request cannot succeed.
         return InvalidRequest(str(error), provider=provider)
     raise error
+
+
+def _raw_content_parts(content: object, parts: RequestParts) -> None:
+    """Count raw Gemini text unescaped and conservatively size other parts as JSON."""
+    if isinstance(content, Mapping) and isinstance(items := content.get("parts"), (list, tuple)):
+        for item in items:
+            parts.value(item["text"] if isinstance(item, Mapping) and isinstance(item.get("text"), str) else item)
+    else:
+        parts.value(content)
+
+
+def _cache_body_overrides(extra_body: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep raw REST overrides except known decoding settings nested in ``generationConfig``."""
+    body = dict(extra_body)
+    if isinstance(config := body.get("generationConfig"), Mapping):
+        context = {key: value for key, value in config.items() if key not in _REST_DECODING_CONFIG_FIELDS}
+        if context:
+            body["generationConfig"] = context
+        else:
+            body.pop("generationConfig")
+    return body
 
 
 def _sent_body(call: Mapping[str, Any]) -> dict[str, Any]:

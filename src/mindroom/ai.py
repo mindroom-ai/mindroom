@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
@@ -63,10 +62,9 @@ from mindroom.hooks import (
 )
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import ReasoningDelta, RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
-from mindroom.llm.messages import Message, stable_serialize
+from mindroom.llm.messages import Message
 from mindroom.llm.prompt_cache import PromptCachePolicy
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
-from mindroom.llm.request_identity import cache_routing_digest
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.logging_config import get_logger
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks, offered_tool_output_version
@@ -803,12 +801,11 @@ def _memory_conversation(
         return None
     session = scope_context.session
     compaction = compaction_marker(session) if session is not None else (None, None)
-    route = (identity.id, identity.provider, identity.endpoint, cache_routing_digest(provider.model_params))
     return ConversationRef(
         compaction,
         entrypoint_snapshot_path(scope_context.storage.path, scope_context.session_id),
         cache_policy=policy,
-        route_key=hashlib.sha256(stable_serialize(route).encode()).hexdigest(),
+        route_key=provider.cache_route_key,
     )
 
 

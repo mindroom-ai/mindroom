@@ -4,7 +4,7 @@ An agent that already took part in a thread decides whether to reply again. The 
 judgment backend first, which reads tool calls and files as placeholders; when that backend abstains or cannot read
 the conversation, the reply's own model answers a decision request: the reply's request with the decision prompt
 appended to its exact messages and tool selection disabled, so the decision carries the reply's tools and settings,
-such as deferred tool search and native compaction, and the provider's prompt cache serves the reply that follows.
+such as deferred tool search and native compaction, and the provider's prompt cache can serve the reply that follows.
 """
 
 from __future__ import annotations
@@ -212,9 +212,12 @@ async def _reply_model_decision(
     decision_messages = [deepcopy(message) for message in state.messages]
     decision_messages.append(Message(role="user", content=render_transient_context([prompt])))
     try:
+        request = state.request(decision_messages)
+        # Tool selection can change the wire context; only the reply may write its prompt hold.
+        pin = [] if request.prompt_hold is not None else request.prompt_hold_pin
         turn = await complete(
             model,
-            replace(state.request(decision_messages), tool_choice="none"),
+            replace(request, tool_choice="none", prompt_hold_pin=pin),
         )
         assert state.record.metrics is not None
         count_turn_usage(state.record.metrics, turn, model.identity)

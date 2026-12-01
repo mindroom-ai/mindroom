@@ -131,14 +131,14 @@ def as_stored[RecordT: AnyRunRecord](record: RecordT) -> RecordT:
 def settled[RecordT: AnyRunRecord](record: RecordT) -> RecordT:
     """Return a copy of ``record`` whose random ids and clock readings are fixed, its member runs' too.
 
-    An answer's record of the request it answered digests that whole request, so it is left out too.
+    An answer's request and routing stamps depend on the rendered request and model; leave them out too.
     """
     copy = deepcopy(record)
     copy.created_at = 0
     for message in copy.messages:
         message.id, message.created_at = "", 0
-        if message.meta.request_identity is not None:
-            message.meta = replace(message.meta, request_identity=None)
+        if message.meta.request_identity is not None or message.meta.cache_routing is not None:
+            message.meta = replace(message.meta, request_identity=None, cache_routing=None)
     if copy.metrics is not None:
         copy.metrics.duration = copy.metrics.time_to_first_token = None
     if isinstance(copy, TeamRunRecord):

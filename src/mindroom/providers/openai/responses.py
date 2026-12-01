@@ -11,13 +11,21 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.llm.errors import ENCRYPTED_REPLAY_REJECTED, InvalidRequest, ProviderError, RateLimited
 from mindroom.llm.provider import NativeCompactionReplay
-from mindroom.llm.request_context import with_request_headers
+from mindroom.llm.request_context import apply_request_headers
+from mindroom.llm.request_identity import v2_digest, wire_context_key
 from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
 from mindroom.native_compaction import native_compaction_route
 from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, finished_turn
 from mindroom.providers.extra_kwargs import sdk_request_body, settings_params
-from mindroom.providers.openai.adapter_common import SDKClients, request_settings, with_large_fields_untyped
+from mindroom.providers.openai.adapter_common import (
+    SDKClients,
+    cache_route_stamp,
+    dynamic_routing_headers,
+    request_settings,
+    with_large_fields_untyped,
+)
 from mindroom.providers.openai.chat_wire import SDK_OPTION_KEYS
+from mindroom.providers.openai.codex_auth import codex_account_id, codex_session_headers
 from mindroom.providers.openai.errors import provider_error, rejected_media, sdk_failures
 from mindroom.providers.openai.replay_estimate import (
     responses_body_parts,
@@ -34,8 +42,9 @@ from mindroom.providers.openai.responses_wire import (
     responses_stop_reason,
     usage_report,
 )
+from mindroom.providers.wire_options import extract_header, merge_headers, non_secret_routing_headers
 from mindroom.token_counting.families import counter_for_model
-from mindroom.token_counting.requests import route_context_key, route_request_tokens
+from mindroom.token_counting.requests import route_request_tokens
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.usage.limit_store import normalize_codex_scope_key, record_codex_headers
 
@@ -59,6 +68,22 @@ __all__ = ["ResponsesAdapter", "recover_sticky_replay"]
 
 # OpenRouter's rejection of encrypted replay items that its routing keeps from the upstream that created them.
 _STICKY_PROVIDER_ERROR = "can only be processed by the provider that created it"
+_CODEX_ACCOUNT_HEADER = "ChatGPT-Account-ID"
+
+_NON_CONTEXT_FIELDS = frozenset(
+    {
+        "input",
+        "stream",
+        "previous_response_id",
+        "max_output_tokens",
+        "max_tool_calls",
+        "temperature",
+        "top_p",
+        "metadata",
+        "user",
+        "truncation",
+    },
+)
 
 
 def recover_sticky_replay(
@@ -100,7 +125,69 @@ class ResponsesAdapter:
     @property
     def model_params(self) -> dict[str, Any]:
         """The route's JSON-safe, non-secret settings."""
-        return settings_params(replace(self.settings, organization=self.settings.effective_organization()))
+        return settings_params(self.settings)
+
+    @property
+    def cache_route_key(self) -> str:
+        """Fingerprint the configured Responses route and its effective cache partition."""
+        return self._cache_route_key()
+
+    def _cache_route_key(
+        self,
+        injected: Mapping[str, str] | None = None,
+        *,
+        client_headers: Mapping[str, Any] | None = None,
+    ) -> str:
+        settings = self.settings
+        field = settings.effective_body_field
+        cache_key = settings.prompt_cache_key if self.wire.route == "codex" else None
+        return v2_digest(
+            (
+                self.identity.id,
+                self.identity.provider,
+                self.identity.endpoint,
+                self.wire.route,
+                field("model", self.identity.id),
+                self._routing_headers(injected, client_headers),
+                settings.routing_query(),
+                field("prompt_cache_key", cache_key or None),
+                field("prompt_cache_retention", settings.prompt_cache_retention),
+                field("prompt_cache_options", settings.prompt_cache_options),
+                field("provider"),
+                field("models"),
+                field("route"),
+                field("preset"),
+            ),
+        )
+
+    def _routing_headers(
+        self,
+        injected: Mapping[str, str] | None,
+        client_headers: Mapping[str, Any] | None,
+    ) -> dict[str, str]:
+        settings = self.settings
+        codex = self.wire.route == "codex"
+        default = settings.effective_default_headers()
+        if codex:
+            if client_headers is not None:
+                # Only the borrowed account can replace a configured default here, not unrelated SDK defaults.
+                default.pop(_CODEX_ACCOUNT_HEADER, None)
+                account = extract_header(client_headers, _CODEX_ACCOUNT_HEADER)
+            elif "default_headers" not in (settings.client_params or {}):
+                account = codex_account_id(codex_home=settings.codex_home)
+            else:
+                account = None
+            default = merge_headers(default, {_CODEX_ACCOUNT_HEADER: account})
+        session = codex_session_headers(settings.session_id) if codex and settings.session_id else None
+        return non_secret_routing_headers(
+            merge_headers(
+                settings.client_tenant_headers(),
+                default,
+                session,
+                settings.effective_request_headers(),
+                injected,
+            ),
+        )
 
     @property
     def token_counter(self) -> TokenCounter:
@@ -151,9 +238,41 @@ class ResponsesAdapter:
         except InvalidRequest:
             return size()
 
-    def context_key(self, request: ModelRequest) -> str:
+    def context_key(self, request: ModelRequest) -> str | None:
         """Identify the instructions, tools, and settings the body ``stream`` sends for ``request``."""
-        return route_context_key(self.identity, self.token_counter, request, self._parts)
+        if self.settings.has_body_overrides(("input",)):
+            return None
+        if self.settings.effective_body_field("conversation") is not None:
+            # The server prepends hidden conversation history even during portable replay.
+            return None
+        if (
+            not request.portable_replay
+            and self.settings.has_body_overrides(("previous_response_id",))
+            and (
+                self.settings.effective_body_field("previous_response_id")
+                or request_replay(self.wire, request).previous_response_id is not None
+            )
+        ):
+            # An authored continuation can point outside the typed history or detach a typed history suffix.
+            return None
+        rendered = replace(request, messages=(), portable_replay=True, compact_on_demand=False)
+        body = sdk_request_body(self._request_kwargs(rendered), SDK_OPTION_KEYS)
+        if request.native_compaction is not None:
+            # The replay route identifies the prefix, not the threshold of a future checkpoint.
+            if self.settings.has_body_overrides(("context_management",)):
+                body["context_management"] = self.settings.effective_body_field("context_management")
+            else:
+                body.pop("context_management", None)
+        return wire_context_key(
+            cache_route_key=self.cache_route_key,
+            body={key: value for key, value in body.items() if key not in _NON_CONTEXT_FIELDS},
+            request=request,
+            flags=(
+                request.native_compaction.route if request.native_compaction is not None else None,
+                self.wire.explicit_breakpoint and self.settings.cache_system_prompt and request.overrides.prompt_cache,
+                request.strip_encrypted_replay,
+            ),
+        )
 
     def _parts(self, request: ModelRequest, start: int, parts: RequestParts) -> None:
         # Each message replays as its own items, so the answer at ``start`` and what follows it render alone, and only
@@ -171,12 +290,6 @@ class ResponsesAdapter:
             chained=chained,
             static=not start,
         )
-        parts.flag(request.native_compaction.route if request.native_compaction is not None else None)
-        reasoning, text = body.get("reasoning"), body.get("text")
-        effort = reasoning.get("effort") if isinstance(reasoning, Mapping) else None
-        output_format = text.get("format") if isinstance(text, Mapping) else None
-        if effort is not None or output_format is not None:
-            parts.flag((effort, output_format))
 
     def _marked(self, failure: ProviderError) -> ProviderError:
         """Mark OpenRouter's rejection of encrypted replay items, as an HTTP 400 or as a failed response's error."""
@@ -197,6 +310,27 @@ class ResponsesAdapter:
             wire=self.wire,
             provider=self.identity.provider,
         )
+
+    async def _dispatch_client(
+        self,
+        dynamic: Mapping[str, str],
+        *,
+        warm_only: bool,
+    ) -> tuple[AsyncOpenAI, str | None]:
+        if self.wire.route == "codex":
+            # Check the on-disk account before borrowing: the borrow may refresh or race a new login.
+            static = await asyncio.to_thread(self._cache_route_key)
+            client = await self.clients.client()
+            dispatched = self._cache_route_key(dynamic, client_headers=client.default_headers)
+            cache_route_stamp(static, dispatched, warm_only=warm_only)
+            # Keep the dispatched route even if it matched: auth.json can change again while receiving the stream.
+            return client, dispatched
+        routing = (
+            cache_route_stamp(self.cache_route_key, self._cache_route_key(dynamic), warm_only=warm_only)
+            if dynamic
+            else None
+        )
+        return await self.clients.client(), routing
 
     async def _streamed(
         self,
@@ -226,7 +360,8 @@ class ResponsesAdapter:
             msg = "This Responses route does not support on-demand compaction."
             raise ValueError(msg)
         timer = TurnTimer()
-        kwargs = with_request_headers(await asyncio.to_thread(self._request_kwargs, request))
+        kwargs, injected = apply_request_headers(await asyncio.to_thread(self._request_kwargs, request))
+        dynamic = dynamic_routing_headers(kwargs, injected)
         accumulator = ResponsesStream(
             provider=self.identity.provider,
             store=request_store(self.wire, request),
@@ -237,7 +372,7 @@ class ResponsesAdapter:
             encrypted_replay_reset=self.wire.reset_scope if request.strip_encrypted_replay else None,
         )
         try:
-            client = await self.clients.client()
+            client, cache_routing = await self._dispatch_client(dynamic, warm_only=request.overrides.warm_cache_only)
             await request.on_send(sdk_request_body(kwargs, SDK_OPTION_KEYS))
             events = self._streamed(client, kwargs, accumulator, timer)
             async with closing_async_stream(events):
@@ -274,7 +409,7 @@ class ResponsesAdapter:
             reasoning=parts.reasoning,
             tool_calls=parts.tool_calls,
             provider_data=parts.provider_data,
-            meta=parts.meta,
+            meta=replace(parts.meta, cache_routing=cache_routing) if cache_routing is not None else parts.meta,
             usage=parts.usage,
             stop_reason=stop_reason,
             raw_stop_reason=(parts.incomplete_reason or parts.status if stop_reason in ABNORMAL_STOP_REASONS else None),

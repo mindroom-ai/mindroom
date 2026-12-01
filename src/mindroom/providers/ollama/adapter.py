@@ -9,17 +9,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Mapping
 from contextlib import aclosing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 from uuid import uuid4
 
 from ollama import AsyncClient
+from ollama import Message as OllamaMessage
 
 from mindroom.credentials.sync import get_ollama_api_key, get_ollama_host
 from mindroom.llm.messages import stored_tool_call, tool_result_view, with_joined_system
 from mindroom.llm.provider import Capabilities, ModelIdentity, ReasoningDelta, TextDelta, ToolCallReady, UsageReported
+from mindroom.llm.request_identity import v2_digest, wire_context_key
 from mindroom.llm.tool_search import call_arguments
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, ThinkTagSplitter, TurnTimer, finished_turn
@@ -30,11 +33,12 @@ from mindroom.providers.ollama.errors import provider_error
 from mindroom.providers.ollama.settings import OllamaSettings
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.providers.tool_policy import disables_tools
+from mindroom.providers.wire_options import non_secret_routing_headers
 from mindroom.token_counting.families import counter_for_model
-from mindroom.token_counting.requests import route_context_key, route_request_tokens
+from mindroom.token_counting.requests import RequestParts, route_request_tokens
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
+    from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 
     from ollama import ChatResponse
 
@@ -43,7 +47,18 @@ if TYPE_CHECKING:
     from mindroom.llm.media import Image
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest, StopReason, StreamEvent, TokenCounter, ToolSpec
-    from mindroom.token_counting.requests import RequestParts
+
+_DECODING_OPTIONS = {
+    "temperature",
+    "top_p",
+    "top_k",
+    "seed",
+    "num_predict",
+    "stop",
+    "repeat_penalty",
+    "presence_penalty",
+    "frequency_penalty",
+}
 
 
 @dataclass(slots=True)
@@ -91,11 +106,48 @@ class OllamaProvider:
 
     def request_tokens(self, request: ModelRequest, *, start: int = 0) -> int:
         """Estimate what ``request`` gives the model, from the messages and tools ``stream`` sends for it."""
+        if "messages" in (params := self.settings.request_params or {}):
+            # Raw history has no matching typed suffix or media costs.
+            parts = RequestParts(self.token_counter)
+            messages = params["messages"]
+            if isinstance(messages, (list, tuple)):
+                for message in messages:
+                    _chat_message_parts(message, parts)
+            else:
+                parts.value(messages)
+            if not start:
+                parts.value(self._chat_kwargs(request).get("tools"))
+            return parts.counted()
         return route_request_tokens(self.token_counter, request, start, self._parts)
 
-    def context_key(self, request: ModelRequest) -> str:
-        """Identify the tool definitions ``stream`` sends for ``request``."""
-        return route_context_key(self.identity, self.token_counter, request, self._parts)
+    @property
+    def cache_route_key(self) -> str:
+        """Identify the model's server route and keep-alive policy without including credentials."""
+        identity, settings = self.identity, self.settings
+        return v2_digest(
+            (
+                identity.id.strip(),
+                identity.provider,
+                identity.endpoint,
+                settings.effective_host(identity.endpoint),
+                settings.effective_keep_alive(),
+                non_secret_routing_headers(settings.effective_headers()),
+            ),
+        )
+
+    def context_key(self, request: ModelRequest) -> str | None:
+        """Fingerprint the chat parameters that can change cache accounting, unless history is overridden."""
+        if "messages" in (self.settings.request_params or {}):
+            return None
+        kwargs = self._chat_kwargs(replace(request, messages=()))
+        body = {key: value for key, value in kwargs.items() if key not in {"messages", "stream"}}
+        if isinstance(options := body.get("options"), Mapping):
+            context_options = {key: value for key, value in options.items() if key not in _DECODING_OPTIONS}
+            if context_options:
+                body["options"] = context_options
+            else:
+                body.pop("options")
+        return wire_context_key(cache_route_key=self.cache_route_key, body=body, request=request)
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Send one streamed chat request and yield its events."""
@@ -147,9 +199,7 @@ class OllamaProvider:
         """
         messages = request.messages[start:] if start else with_joined_system(request.messages)
         for message in messages:
-            formatted = _message_dict(message)
-            parts.text(formatted.get("content"))
-            parts.value(formatted.get("tool_calls"))
+            _chat_message_parts(_message_dict(message), parts)
         if not start:
             parts.value(self._chat_kwargs(request).get("tools"))
 
@@ -252,6 +302,15 @@ async def _format_message(message: Message, provider: str) -> dict[str, Any]:
         if images:
             formatted["images"] = images
     return formatted
+
+
+def _chat_message_parts(message: object, parts: RequestParts) -> None:
+    """Count chat text unescaped and conservatively size any opaque raw values."""
+    if isinstance(message, (Mapping, OllamaMessage)):
+        for key in ("content", "thinking", "tool_calls", "images"):
+            parts.value(message.get(key))
+    else:
+        parts.value(message)
 
 
 def _message_dict(message: Message) -> dict[str, Any]:

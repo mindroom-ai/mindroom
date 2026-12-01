@@ -12808,6 +12808,7 @@ depends_on = [
     "mindroom.providers.ollama.errors",
     "mindroom.providers.ollama.settings",
     "mindroom.providers.tool_policy",
+    "mindroom.providers.wire_options",
     "mindroom.token_counting.families",
     "mindroom.token_counting.requests",
 ]
