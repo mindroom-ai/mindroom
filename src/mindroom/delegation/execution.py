@@ -647,11 +647,19 @@ async def _complete_approved_child_tools(
 ) -> None:
     """Publish each resumed tool's result, read from its exact approved attempt, in the parent's live trace."""
     for pending_tool in pending_tools:
-        call_id = ToolExecution.from_dict(pending_tool).tool_call_id
+        pending_exec = ToolExecution.from_dict(pending_tool)
+        call_id = pending_exec.tool_call_id
         source = tool_sources[call_id]
         response = await read_child_run(source.child, config, runtime_paths)
-        for tool in (response.tools or ()) if response is not None else ():
-            if tool.tool_call_id == source.tool_call_id and not tool.is_paused:
+        if response is None:
+            continue
+        # Provider call IDs can recur; without a pause ID, prefer the latest completed occurrence.
+        for tool in reversed(response.tools or ()):
+            if (
+                tool.tool_call_id == source.tool_call_id
+                and not tool.is_paused
+                and (pending_exec.pause_id is None or tool.pause_id == pending_exec.pause_id)
+            ):
                 on_event(ToolCompleted(replace(tool.call, tool_call_id=call_id)))
                 break
 

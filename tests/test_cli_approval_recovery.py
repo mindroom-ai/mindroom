@@ -1077,7 +1077,7 @@ async def test_recovered_hidden_delegation_keeps_a_new_anchor_for_a_reused_call_
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A saved pending anchor completes once, and a later pause under the same caller ID gets its own slot."""
+    """A reused call ID gets a new anchor and each approval fills its own slot with its own result."""
     runtime = _helper_runtime(tmp_path, tools=["shell"], delegate_to=["code"])
     config, paths = runtime.config, runtime.runtime_paths
     config.memory.backend = "none"
@@ -1093,6 +1093,7 @@ async def test_recovered_hidden_delegation_keeps_a_new_anchor_for_a_reused_call_
         [
             calls(tool_call("run_subagent", "same-id", task="First report", agent_name="writer")),
             calls(tool_call("run_subagent", "same-id", task="Second report", agent_name="writer")),
+            answer("Code done"),
         ],
     )
     writer = ScriptedModel([answer("First written")])
@@ -1135,12 +1136,17 @@ async def test_recovered_hidden_delegation_keeps_a_new_anchor_for_a_reused_call_
             )
         finally:
             await catalog.close()
-        assert isinstance(paused, PausedAttempt)
-        assert paused.cli_call is not None
-        [first] = paused.tools
-        presentation = CollectedStreamPresentation(show_tool_calls=True)
-        presentation.start_tool(first.call, origin=ToolCallOrigin("bash-parent", "delegate"))
+
+    async def recover(
+        pause: PausedAttempt,
+        paused_answer: PausedAnswer,
+        *,
+        approved: bool,
+    ) -> CompletedApprovalRun | PausedAttempt | cli_approval_recovery.CliFollowUpTurn:
+        assert pause.cli_call is not None
+        [tool] = pause.tools
         continuation = approval_continuation(
+            approval_id=f"approval-{tool.pause_id}",
             run_id=record.run_id,
             session_id=session.session_id,
             entity_name="helper",
@@ -1149,25 +1155,36 @@ async def test_recovered_hidden_delegation_keeps_a_new_anchor_for_a_reused_call_
             requester_id=runtime.requester_id,
             state="claimed",
             show_tool_calls=True,
-            calls=approval_calls_for_cli_pause(paused, "helper", [RunRequirement(replace(first, confirmed=True))]),
-            cli_call=paused.cli_call,
+            calls=approval_calls_for_cli_pause(pause, "helper", [RunRequirement(replace(tool, confirmed=approved))]),
+            cli_call=pause.cli_call,
         )
         saved = store.get_run(record.run_id)
         assert isinstance(saved, RunRecord)
-        recovered = await cli_approval_recovery.continue_cli_approval(
-            build,
-            continuation,
-            CliApprovalCall.from_dict(paused.cli_call),
-            saved,
-            storage,
-            paused_answer=PausedAnswer(text=presentation.final_text(), tool_trace=tuple(presentation.tool_trace)),
-            runtime_context=runtime,
-            tool_trace_collector=[],
-            refresh_scheduler=None,
-            authorize=AsyncMock(),
-            progress=None,
-            run_child=ai.run_delegated_child_response,
-        )
+        with tool_runtime_context(runtime):
+            return await cli_approval_recovery.continue_cli_approval(
+                build,
+                continuation,
+                CliApprovalCall.from_dict(pause.cli_call),
+                saved,
+                storage,
+                paused_answer=paused_answer,
+                runtime_context=runtime,
+                tool_trace_collector=[],
+                refresh_scheduler=None,
+                authorize=AsyncMock(),
+                progress=None,
+                run_child=ai.run_delegated_child_response,
+            )
+
+    assert isinstance(paused, PausedAttempt)
+    [first] = paused.tools
+    presentation = CollectedStreamPresentation(show_tool_calls=True)
+    presentation.start_tool(first.call, origin=ToolCallOrigin("bash-parent", "delegate"))
+    recovered = await recover(
+        paused,
+        PausedAnswer(text=presentation.final_text(), tool_trace=tuple(presentation.tool_trace)),
+        approved=True,
+    )
 
     assert isinstance(recovered, PausedAttempt)
     [second] = recovered.tools
@@ -1180,6 +1197,24 @@ async def test_recovered_hidden_delegation_keeps_a_new_anchor_for_a_reused_call_
         (second.tool_call_id, "tool_call_started"),
     ]
     require_ordered_pause_presentation(recovered, show_tool_calls=True)
+
+    continued = await recover(
+        recovered,
+        PausedAnswer(text=recovered.response_text, tool_trace=recovered.tool_trace),
+        approved=False,
+    )
+
+    assert isinstance(continued, cli_approval_recovery.CliFollowUpTurn)
+    completed_trace = continued.presentation.tool_trace
+    assert [(entry.tool_call_id, entry.type) for entry in completed_trace] == [
+        (first.tool_call_id, "tool_call_completed"),
+        (second.tool_call_id, "tool_call_completed"),
+    ]
+    written, denied = completed_trace
+    assert written.result_preview is not None
+    assert written.result_preview.startswith("First written")
+    assert written.is_error is False
+    assert (denied.result_preview, denied.is_error) == ("Delegation denied by requester; child was not executed.", True)
     assert len(writer.requests) == 1
 
 
