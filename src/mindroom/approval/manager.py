@@ -1163,6 +1163,19 @@ class ApprovalManager:
                 failed.add((delivery_id, DeliveryStage.FINAL))
         return failed
 
+    async def _still_unacknowledged(self, deliveries: set[tuple[str, DeliveryStage]]) -> set[tuple[str, DeliveryStage]]:
+        """Return the reported delivery failures that still have unacknowledged outbox rows."""
+        assert self.cards is not None
+        remaining: set[tuple[str, DeliveryStage]] = set()
+        cursor: tuple[int, str, str] | None = None
+        while len(remaining) < len(deliveries):
+            batch = await self.cards.unacknowledged_matrix_deliveries(event_type=_EVENT_TYPE, after=cursor)
+            if not batch:
+                break
+            remaining.update(deliveries.intersection((row.delivery_id, row.stage) for row in batch))
+            cursor = (batch[-1].created_at_ns, batch[-1].delivery_id, batch[-1].stage.value)
+        return remaining
+
     async def recover_cards_on_startup(self) -> _ApprovalStartupSweep:
         """Run generic delivery recovery, deadline decisions, and domain retirement."""
         if self.cards is None:
@@ -1171,6 +1184,7 @@ class ApprovalManager:
         transport_failures = set(outcome.failed_deliveries)
         failed = outcome.failed - len(transport_failures)
         transport_failures.update(await self._maintain_automatic_approvals())
+        unsettled_cards: set[str] = set()
         scanned = 0
         retired = 0
         for room_id in await self.cards.approvals.pending_approval_room_ids():
@@ -1185,8 +1199,15 @@ class ApprovalManager:
                         delivery for delivery in transport_failures if delivery[0] != card.delivery_id
                     }
                     retired += 1
-                elif settled is False and not had_transport_failure:
-                    failed += 1
+                elif settled is False:
+                    unsettled_cards.add(card.delivery_id)
+                    if not had_transport_failure:
+                        failed += 1
+        # A live flush may have retired a busy delivery before the pending-card scan saw it.
+        recheck_failures = {delivery for delivery in transport_failures if delivery[0] not in unsettled_cards}
+        if recheck_failures:
+            transport_failures.difference_update(recheck_failures)
+            transport_failures.update(await self._still_unacknowledged(recheck_failures))
         self._ensure_deadline_sweep()
         return _ApprovalStartupSweep(
             discarded=retired,
