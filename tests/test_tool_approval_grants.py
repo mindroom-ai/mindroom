@@ -2291,6 +2291,33 @@ async def test_grant_maintenance_preserves_revocation_debt_until_acknowledged(
 
 
 @pytest.mark.asyncio
+async def test_startup_counts_retired_revocation_failure(journal_store: EventJournalStore, tmp_path: Path) -> None:
+    """Grant maintenance can still owe a revocation whose outbox row was retired."""
+    room = "!room:test"
+    cards = journal_store.principal("router@shared")
+    manager = _manager(journal_store, tmp_path)
+    try:
+        card = await _card(journal_store, manager, "first")
+        await _approve(manager, card)
+        await manager.shutdown()  # Stop the background sweep before recording revocation debt.
+        target = {"room_id": room, "card_event_id": card}
+        grant = await cards.approvals.approval_grant_for_card(**target)
+        assert grant is not None
+        await cards.approvals.revoke_approval_grant(**target, sender_id="@human:test", grant_id=grant.grant_id)
+        (delivery_id,) = await cards.approvals.maintain_automatic_approvals()
+        stage = DeliveryStage.FINAL
+        await cards.retire_matrix_delivery(delivery_id=delivery_id, stage=stage, room_id=room, membership_epoch=0)
+        assert not await cards.unacknowledged_matrix_deliveries(event_type="io.mindroom.tool_approval")
+
+        sweep = await manager.recover_cards_on_startup()
+
+        assert sweep.failed == 1
+        assert sweep.complete is False
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_a_second_delivery_pass_waits_for_an_in_flight_send_instead_of_repeating_it(
     journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,

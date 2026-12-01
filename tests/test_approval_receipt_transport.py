@@ -1,7 +1,7 @@
 """The asking account sends and edits its approval cards, and large argument evidence stays usable."""
 
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -32,6 +32,7 @@ from mindroom.event_journal import (
     PrincipalStore,
 )
 from mindroom.event_journal.identity import journal_principal_id
+from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker, RecoveryOutcome
 from mindroom.matrix.large_messages import content_fits_normal_event
 from mindroom.tool_system.toolkits import adapt_toolkit
 from tests.approval_continuation_helpers import approval_continuation
@@ -373,6 +374,51 @@ async def test_restart_edits_card_through_its_recorded_sender(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("sending_clients")
+@pytest.mark.parametrize("retire", [True, False], ids=["retired", "unsettled"])
+async def test_startup_rechecks_a_busy_terminal_delivery(
+    tmp_path: Path,
+    journal: EventJournalStore,
+    monkeypatch: pytest.MonkeyPatch,
+    retire: bool,
+) -> None:
+    """A concurrent edit can clear the outbox before the sweep checks for unsettled cards."""
+    cards = journal.principal(_BOOKS)
+    manager = _manager(tmp_path, {"code": _bot("code")}, cards)
+    try:
+        call = await _reserve_card(cards)
+        assert call is not None
+        worker = await manager._worker("card-1")
+        card_event_id = await worker.flush(delivery_id="card-1", stage=DeliveryStage.INITIAL)
+        assert card_event_id is not None
+        await cards.approvals.resolve_approval_call(call, requested_status="denied", reason="No.")
+        recover = MatrixDeliveryWorker.recover
+
+        async def recover_during_flush(
+            scanning_worker: MatrixDeliveryWorker,
+            worker_for: Callable[[str], Awaitable[MatrixDeliveryWorker]] | None,
+        ) -> RecoveryOutcome:
+            async with worker._delivery_lock("card-1"):
+                outcome = await recover(scanning_worker, worker_for)
+            assert outcome.failed_deliveries == {("card-1", DeliveryStage.FINAL)}
+            # Finish the live flush before the sweep reads pending cards.
+            assert (await manager._flush_card_delivery("card-1", card_event_id)) is retire
+            return outcome
+
+        monkeypatch.setattr(MatrixDeliveryWorker, "recover", recover_during_flush)
+        if not retire:
+            monkeypatch.setattr(type(cards.approvals), "retire_approval_card", AsyncMock(return_value=False))
+
+        sweep = await manager.recover_cards_on_startup()
+
+        assert not await cards.unacknowledged_matrix_deliveries(event_type=_CARD_TYPE)
+        assert sweep.complete is retire
+        assert sweep.failed == (0 if retire else 1)
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("sender", ["stopped", "absent"])
 async def test_recovery_without_the_senders_client_leaves_a_fresh_card_unattempted(
     tmp_path: Path,
@@ -392,11 +438,14 @@ async def test_recovery_without_the_senders_client_leaves_a_fresh_card_unattempt
     try:
         await _reserve_card(cards)
 
-        assert not (await manager.recover_cards_on_startup()).complete
+        sweep = await manager.recover_cards_on_startup()
+        assert not sweep.complete
+        assert sweep.failed == 1
 
         initial = await cards.load_matrix_delivery(delivery_id="card-1", stage=DeliveryStage.INITIAL)
         assert initial is not None
         assert not initial.attempted
+        assert not initial.resolved
         bot.running = True
         bots["code"] = bot
         assert (await manager.recover_cards_on_startup()).complete
