@@ -415,7 +415,7 @@ SNAPSHOT_JS = """
   if (!root) return [];
 
   const maxItems = Math.max(1, Number.isFinite(limit) ? Number(limit) : 200);
-  const maxDepth = Math.max(1, Number.isFinite(depth) ? Number(depth) : 12);
+  const maxDepth = Math.max(1, Number.isFinite(depth) ? Math.floor(depth) : 12);
 
   const isVisible = (el) => {
     if (!(el instanceof HTMLElement)) return false;
@@ -446,49 +446,61 @@ SNAPSHOT_JS = """
     return "";
   };
 
+  const siblingCache = new WeakMap();
+  const siblingsFor = (parent) => {
+    let info = siblingCache.get(parent);
+    if (!info) {
+      const counts = new Map();
+      const indices = new WeakMap();
+      for (let child = parent.firstElementChild; child; child = child.nextElementSibling) {
+        const tag = child.tagName;
+        const index = (counts.get(tag) || 0) + 1;
+        counts.set(tag, index);
+        indices.set(child, index);
+      }
+      info = { counts, indices };
+      siblingCache.set(parent, info);
+    }
+    return info;
+  };
+
   const selectorFor = (el) => {
-    if (el.id) return `#${CSS.escape(el.id)}`;
     const parts = [];
     let node = el;
     let safety = 0;
     while (node && node.nodeType === Node.ELEMENT_NODE && safety < 12) {
-      let part = node.tagName.toLowerCase();
+      if (node.id) {
+        parts.unshift(`#${CSS.escape(node.id)}`);
+        break;
+      }
+      const tag = node.tagName;
+      let part = tag.toLowerCase();
       const parent = node.parentElement;
       if (parent) {
-        const siblings = Array.from(parent.children).filter((sib) => sib.tagName === node.tagName);
-        if (siblings.length > 1) {
-          const idx = siblings.indexOf(node) + 1;
-          part += `:nth-of-type(${idx})`;
+        const { counts, indices } = siblingsFor(parent);
+        if (counts.get(tag) > 1) {
+          part += `:nth-of-type(${indices.get(node)})`;
         }
       }
       parts.unshift(part);
-      if (node.id) {
-        parts[0] = `#${CSS.escape(node.id)}`;
-        break;
-      }
       node = parent;
       safety += 1;
     }
     return parts.join(" > ");
   };
 
-  const depthFromRoot = (el) => {
-    let d = 0;
-    let node = el;
-    while (node && node !== root) {
-      d += 1;
-      node = node.parentElement;
-      if (d > 200) break;
-    }
-    return d;
-  };
-
-  const candidates = [root, ...root.querySelectorAll("*")];
+  const stack = [[root, 0]];
   const rows = [];
-  for (const el of candidates) {
+  while (stack.length && rows.length < maxItems) {
+    const [el, nodeDepth] = stack.pop();
+    // Traverse through non-HTML elements (e.g. SVG foreignObject) without emitting them.
+    if (nodeDepth < maxDepth) {
+      for (let child = el.lastElementChild; child; child = child.previousElementSibling) {
+        stack.push([child, nodeDepth + 1]);
+      }
+    }
     if (!(el instanceof HTMLElement)) continue;
     if (interactiveOnly && !isInteractive(el)) continue;
-    if (depthFromRoot(el) > maxDepth) continue;
     if (!isVisible(el)) continue;
     const inputType = (el.getAttribute("type") || "").trim();
     const autocomplete = (el.getAttribute("autocomplete") || "").trim();
@@ -511,7 +523,6 @@ SNAPSHOT_JS = """
       tag: el.tagName.toLowerCase(),
       type: (el.getAttribute("type") || "").trim(),
     });
-    if (rows.length >= maxItems) break;
   }
   return rows;
 }
