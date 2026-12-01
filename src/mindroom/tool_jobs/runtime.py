@@ -74,7 +74,7 @@ if TYPE_CHECKING:
     from mindroom.tool_jobs.conversation import ConversationKey
     from mindroom.tool_jobs.execution_authority import JobTool
 
-type HumanWaitKind = Literal["secret", "desktop", "user"]
+type _HumanWaitKind = Literal["secret", "desktop", "user"]
 type JobWaitingOn = Literal["approval", "secret", "desktop", "user"]
 type _OutcomeStatus = Literal["completed", "failed", "cancelled", "denied", "interrupted"]
 # A running job that waits for a human decision is `awaiting_approval`.
@@ -442,7 +442,7 @@ class _Entry:
     # Whether the job's approval cards wait for decisions (`set_awaiting_approval`), and how many other human decisions
     # its calls wait for at once (`human_decision_wait`); the job is `awaiting_approval` while either is set.
     approval_cards_open: bool = False
-    human_waits: Counter[HumanWaitKind] = field(default_factory=Counter)
+    human_waits: Counter[_HumanWaitKind] = field(default_factory=Counter)
     # How the restart that stopped the job would have ended it, set once this process kept the job running instead;
     # without a task the job waits to be continued, or to end this way.
     interruption: BackgroundOutcome | None = None
@@ -1409,7 +1409,7 @@ class ToolJobRuntime:
             await self._publish_awaiting(entry, prev_waiting_on, adapter_patch=patch)
 
     @asynccontextmanager
-    async def human_decision_wait(self, job_id: str, *, kind: HumanWaitKind) -> AsyncIterator[None]:
+    async def human_decision_wait(self, job_id: str, *, kind: _HumanWaitKind) -> AsyncIterator[None]:
         """Keep a running job `awaiting_approval` while one of its calls waits for a person, as approval cards do.
 
         Concurrent waits are counted, so the job is `running` again only when its last wait and its approval cards
@@ -1432,7 +1432,7 @@ class ToolJobRuntime:
             if entry is not None:
                 await run_coroutine_until_complete(self._end_human_wait(entry, kind=kind, cancelled=cancelled))
 
-    async def _end_human_wait(self, entry: _Entry, *, kind: HumanWaitKind, cancelled: bool) -> None:
+    async def _end_human_wait(self, entry: _Entry, *, kind: _HumanWaitKind, cancelled: bool) -> None:
         async with self._lock:
             prev_waiting_on = _entry_waiting_on(entry)
             entry.human_waits[kind] -= 1
