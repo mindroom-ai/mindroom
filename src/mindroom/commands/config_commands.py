@@ -20,10 +20,10 @@ from mindroom.config.main import (
 )
 from mindroom.config.runtime import load_config_or_user_error, validate_config_with_runtime
 from mindroom.config.schema_hints import redaction_marker_location
-from mindroom.event_journal.opening import describe_in_force_event_journal, pending_event_journal_restart
+from mindroom.event_journal.opening import describe_in_force_event_journal
 from mindroom.logging_config import get_logger
 from mindroom.redaction import REDACTED
-from mindroom.tool_jobs.settings import pending_background_tool_jobs_restart
+from mindroom.startup_pinned_settings import pending_restart_reasons
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
@@ -356,11 +356,12 @@ async def apply_config_change(
 
         # Startup-pinned settings (the shared event journal store, background tool jobs) keep their in-force
         # value until restart; saying the change affects new interactions would be untrue for them.
+        pending = pending_restart_reasons(commit.config, runtime_paths)
         restart_notices = []
-        if pending_background_tool_jobs_restart(commit.config, runtime_paths):
+        if "background_tool_jobs" in pending:
             restart_notices.append("⚠️ Background tool jobs keep their startup setting until MindRoom restarts.")
         in_force_journal = describe_in_force_event_journal(runtime_paths)
-        if in_force_journal is not None and pending_event_journal_restart(commit.config, runtime_paths):
+        if in_force_journal is not None and "event_journal" in pending:
             restart_notices.append(
                 f"⚠️ The event journal in force is still {in_force_journal}; the new value applies after MindRoom restarts.",
             )

@@ -137,7 +137,8 @@ async def test_failure_keeps_publication_identity_separate_from_runtime_receipt(
     assert lifecycle.watched_source_files == frozenset(digests)
     assert lifecycle.fully_applied_config is current
     assert lifecycle.status == ConfigReloadStatus(
-        status="failed", fingerprint=None if failure == "parse" else fingerprint
+        status="failed",
+        fingerprint=None if failure == "parse" else fingerprint,
     )
     assert "private error payload" not in lifecycle.status.model_dump_json()
     if failure == "apply":
