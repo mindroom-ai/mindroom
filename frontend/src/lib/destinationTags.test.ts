@@ -121,6 +121,18 @@ describe("withoutStaleDestinationTags", () => {
       { team: "b" },
     ],
     [
+      "Bedrock AWS profile",
+      ["extra_kwargs", "aws_profile"],
+      "profile-a",
+      "profile-b",
+    ],
+    [
+      "OpenRouter preset",
+      ["extra_kwargs", "extra_body", "preset"],
+      "preset-a",
+      "preset-b",
+    ],
+    [
       "deeply nested mixed-case host",
       ["config", "nested", "defaults", "Proxy_Host"],
       "proxy-a",
@@ -135,6 +147,34 @@ describe("withoutStaleDestinationTags", () => {
         "tags",
       );
       expect(after.tags).toEqual(tags);
+    },
+  );
+
+  it.each([
+    [
+      "Gemini HTTP timeout",
+      ["extra_kwargs", "client_params", "http_options", "timeout"],
+      5,
+      10,
+    ],
+    [
+      "request metadata region",
+      ["extra_kwargs", "metadata", "region"],
+      "label-a",
+      "label-b",
+    ],
+    [
+      "preset outside extra_body",
+      ["extra_kwargs", "preset"],
+      "mode-a",
+      "mode-b",
+    ],
+  ] as const)(
+    "preserves tags on a change to %s",
+    (_name, path, previous, next) => {
+      const before = setPathValue({ tags }, path, previous);
+      const after = setPathValue(before, path, next);
+      expect(withoutStaleDestinationTags(before, after)).toBe(after);
     },
   );
 

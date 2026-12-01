@@ -12,7 +12,7 @@ const ROUTING_KEYS = new Set([
   "region",
   "vertexai",
   "enterprise",
-  "httpoptions",
+  "awsprofile",
 ]);
 const ROUTING_SUFFIXES = ["baseurl", "endpoint", "url", "host", "region"];
 
@@ -40,25 +40,23 @@ function equalConfigValue(before: unknown, after: unknown): boolean {
 function routingFieldsChanged(
   before: unknown,
   after: unknown,
-  clientParams = false,
+  parent = "",
 ): boolean {
   if (Object.is(before, after)) return false;
   const left = isPlainObject(before) ? before : {};
   const right = isPlainObject(after) ? after : {};
   return Object.keys({ ...left, ...right }).some((key) => {
     const normalized = key.toLowerCase().replace(/_/g, "");
-    if (normalized === "tags") return false;
+    if (normalized === "tags" || normalized === "metadata") return false;
     const routing =
       ROUTING_KEYS.has(normalized) ||
       ROUTING_SUFFIXES.some((suffix) => normalized.endsWith(suffix)) ||
-      (clientParams && (normalized === "profile" || normalized === "config"));
+      (parent === "clientparams" &&
+        (normalized === "profile" || normalized === "config")) ||
+      (parent === "extrabody" && normalized === "preset");
     return routing
       ? !equalConfigValue(left[key], right[key])
-      : routingFieldsChanged(
-          left[key],
-          right[key],
-          normalized === "clientparams",
-        );
+      : routingFieldsChanged(left[key], right[key], normalized);
   });
 }
 

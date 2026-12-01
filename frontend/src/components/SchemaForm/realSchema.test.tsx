@@ -301,6 +301,45 @@ describe("forms rendered from the real configuration schema", () => {
     expect(judgment).toHaveDisplayValue("Default (judgments.default)");
   });
 
+  it("starts AI policy allowlists empty and explicitly labels unrestricted access", () => {
+    render(<Settings />);
+    fireEvent.click(screen.getByRole("button", { name: "Other" }));
+    fireEvent.click(
+      screen.getByRole("checkbox", { name: /^Configure AI policy$/i }),
+    );
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "New purposes key" }),
+      {
+        target: { value: "embedding" },
+      },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Add purposes key" }));
+
+    const policy = () =>
+      getPathValue(useConfigStore.getState().config, ["ai_policy"]);
+    expect(policy()).toEqual({ default: [], purposes: { embedding: [] } });
+
+    const defaultMode = screen.getByRole("combobox", { name: "Default mode" });
+    const purposeMode = screen.getByRole("combobox", {
+      name: "embedding mode",
+    });
+    for (const mode of [defaultMode, purposeMode]) {
+      const labels = within(mode)
+        .getAllByRole("option")
+        .map((option) => option.textContent);
+      expect(labels).toEqual(["Any (unrestricted)", "List"]);
+      expect(mode).toHaveDisplayValue("List");
+    }
+
+    const unrestricted = within(purposeMode).getByRole<HTMLOptionElement>(
+      "option",
+      { name: "Any (unrestricted)" },
+    );
+    fireEvent.change(purposeMode, { target: { value: unrestricted.value } });
+    expect(purposeMode).toHaveDisplayValue("Any (unrestricted)");
+    expect(policy()).toEqual({ default: [], purposes: { embedding: "any" } });
+  });
+
   it("leaves Agent Keys settings out, so nothing of the broker shows while it is off", () => {
     const roots = resolveSettingsSections(ROOT).flatMap((section) =>
       section.entries.map((entry) => entry.root),

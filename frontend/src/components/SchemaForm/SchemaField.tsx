@@ -969,10 +969,12 @@ function UnionEditor({
       : index >= 0
         ? `variant-${index}`
         : "";
+  // The mode picker already displays boolean and constant values in full.
+  const selected = variantNodes[index];
   const selectedNode =
-    index >= 0 && variantNodes[index].kind !== "boolean"
-      ? variantNodes[index]
-      : null;
+    selected?.kind === "boolean" || selected?.kind === "const"
+      ? null
+      : selected;
   return (
     <div className="space-y-3">
       <NativeSelect
