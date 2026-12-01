@@ -442,3 +442,201 @@ async def test_extension_controller_drops_closed_pending_attach_and_wraps_hub_st
     broken_controller = ExtensionBrowserController(registry, extension_hub=BrowserExtensionHub(socket_path=occupied))
     with pytest.raises(PlaywrightBrowserError, match="Failed to start browser extension relay hub"):
         await broken_controller.start_relay(on_relay_invalidated=lambda _relay: None)
+
+
+def _make_fake_relay_with_announced_tab() -> tuple[Any, Any, Any, list[tuple[str, dict[str, Any]]]]:
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from mindroom.desktop.extension_cdp_relay import ExtensionCDPRelay  # noqa: PLC0415
+
+    rpc_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakePeer:
+        peer_id = "peer-1"
+        user_agent = "Mozilla/5.0 Chrome/135.0.0.0"
+        connected = True
+
+        async def request(
+            self,
+            method: str,
+            params: dict[str, Any],
+            *,
+            timeout_seconds: float = 30.0,
+            on_response: Any = None,  # noqa: ANN401
+        ) -> dict[str, Any]:
+            _ = timeout_seconds
+            rpc_calls.append((method, dict(params)))
+            res: dict[str, Any] = {"ok": True}
+            if on_response is not None:
+                on_response(res, None)
+            return res
+
+    peer = _FakePeer()
+    relay = ExtensionCDPRelay(SimpleNamespace(), peer)  # type: ignore[arg-type]
+    session = relay._register_tab_session(
+        7,
+        {"targetId": "t-7", "type": "page", "title": "Tab 7", "url": "https://a.test"},
+    )
+    return relay, peer, session, rpc_calls
+
+
+@pytest.mark.asyncio
+async def test_extension_cdp_relay_root_attach_preserves_primary_and_browser_session_mints_virtual() -> None:
+    """Root attachToTarget keeps primary sessionId; browser-session attachToTarget mints virtual sessions with clean detach/cleanup."""
+    from mindroom.desktop.browser_extension_hub import ExtensionRPCError  # noqa: PLC0415
+
+    relay, peer, session, rpc_calls = _make_fake_relay_with_announced_tab()
+    await relay._handle_root_command("Target.setAutoAttach", {"autoAttach": True, "flatten": True})
+    assert session.announced is True
+    relay._pending_events.clear()
+
+    # 1. Root Target.attachToTarget on an already-announced tab returns the primary sessionId without duplicate root events.
+    root_attached = await relay._handle_root_command("Target.attachToTarget", {"targetId": "t-7", "flatten": True})
+    assert root_attached == {"sessionId": session.session_id}
+    assert list(relay._pending_events) == []
+
+    # 2. Browser-session Target.attachToTarget mints a distinct virtual sessionId scoped to browser_sid.
+    browser_sid = (await relay._handle_root_command("Target.attachToBrowserTarget", {}))["sessionId"]
+    vsid = (
+        await relay._handle_session_command(browser_sid, "Target.attachToTarget", {"targetId": "t-7", "flatten": True})
+    )["sessionId"]
+    assert vsid != session.session_id
+    attached_ev = relay._pending_events.popleft()
+    assert attached_ev["sessionId"] == browser_sid
+    assert attached_ev["method"] == "Target.attachedToTarget"
+    assert attached_ev["params"]["sessionId"] == vsid
+    assert attached_ev["params"]["targetInfo"]["attached"] is True
+
+    # Commands on the virtual session route to chrome tab 7 WITHOUT passing virtual sessionId to debugger.sendCommand.
+    assert (await relay._handle_session_command(vsid, "Target.getTargetInfo", {}))["targetInfo"]["targetId"] == "t-7"
+    assert rpc_calls == []
+    await relay._handle_session_command(vsid, "Page.getFrameTree", {})
+    assert rpc_calls[-1] == ("debugger.sendCommand", {"tabId": 7, "method": "Page.getFrameTree", "params": {}})
+
+    # Detaching the virtual session emits scoped Target.detachedFromTarget without calling tabs.detach or breaking primary session.
+    relay._pending_events.clear()
+    await relay._handle_session_command(browser_sid, "Target.detachFromTarget", {"sessionId": vsid})
+    assert relay._pending_events.popleft() == {
+        "method": "Target.detachedFromTarget",
+        "params": {"sessionId": vsid, "targetId": "t-7"},
+        "sessionId": browser_sid,
+    }
+    assert not any(method == "tabs.detach" for method, _ in rpc_calls)
+    await relay._handle_session_command(session.session_id, "Runtime.evaluate", {"expression": "1+1"})
+    assert rpc_calls[-1][1]["tabId"] == 7
+
+    # 3. Tab debugger detach cleans up remaining virtual sessions and emits detached events for both virtual and primary.
+    vsid2 = (
+        await relay._handle_session_command(browser_sid, "Target.attachToTarget", {"targetId": "t-7", "flatten": True})
+    )["sessionId"]
+    relay._pending_events.clear()
+    relay._on_peer_event(peer, "chrome.debugger.onDetach", [{"tabId": 7}, "target_closed"])
+    detached_sids = [
+        ev["params"]["sessionId"] for ev in relay._pending_events if ev["method"] == "Target.detachedFromTarget"
+    ]
+    assert vsid2 in detached_sids
+    assert session.session_id in detached_sids
+    with pytest.raises(ExtensionRPCError, match="Session with given id not found"):
+        await relay._handle_session_command(vsid2, "Page.getFrameTree", {})
+
+
+@pytest.mark.asyncio
+async def test_extension_cdp_relay_oopif_virtual_sessions_and_browser_session_detach() -> None:
+    """OOPIF virtual sessions route to real Chrome child sessionIds and browser-session detach cleans up its children."""
+    relay, _peer, _session, rpc_calls = _make_fake_relay_with_announced_tab()
+    await relay._handle_root_command("Target.setAutoAttach", {"autoAttach": True, "flatten": True})
+    browser_sid = (await relay._handle_root_command("Target.attachToBrowserTarget", {}))["sessionId"]
+
+    relay._handle_debugger_event(
+        {"tabId": 7},
+        "Target.attachedToTarget",
+        {
+            "sessionId": "real-child-1",
+            "targetInfo": {"targetId": "oopif-1", "type": "iframe", "url": "https://b.test"},
+        },
+    )
+    relay._pending_events.clear()
+    vsid_oopif = (
+        await relay._handle_session_command(
+            browser_sid,
+            "Target.attachToTarget",
+            {"targetId": "oopif-1", "flatten": True},
+        )
+    )["sessionId"]
+    assert vsid_oopif != "real-child-1"
+    await relay._handle_session_command(vsid_oopif, "DOM.getBoxModel", {"backendNodeId": 5})
+    assert rpc_calls[-1] == (
+        "debugger.sendCommand",
+        {"tabId": 7, "method": "DOM.getBoxModel", "params": {"backendNodeId": 5}, "sessionId": "real-child-1"},
+    )
+
+    # Detaching the OOPIF virtual session preserves the real Chrome child session.
+    relay._pending_events.clear()
+    await relay._handle_session_command(browser_sid, "Target.detachFromTarget", {"sessionId": vsid_oopif})
+    assert relay._pending_events.popleft() == {
+        "method": "Target.detachedFromTarget",
+        "params": {"sessionId": vsid_oopif, "targetId": "oopif-1"},
+        "sessionId": browser_sid,
+    }
+    assert "real-child-1" in relay._child_sessions
+
+    # Detaching browser_sid from root cleans up any still-attached virtual sessions under it.
+    vsid_tab = (
+        await relay._handle_session_command(browser_sid, "Target.attachToTarget", {"targetId": "t-7", "flatten": True})
+    )["sessionId"]
+    relay._pending_events.clear()
+    await relay._handle_root_command("Target.detachFromTarget", {"sessionId": browser_sid})
+    detached = [(ev.get("sessionId"), ev["params"]["sessionId"]) for ev in relay._pending_events]
+    assert (browser_sid, vsid_tab) in detached
+    assert (None, browser_sid) in detached
+    assert vsid_tab not in relay._virtual_sessions
+    assert browser_sid not in relay._browser_sessions
+
+
+@pytest.mark.asyncio
+async def test_extension_e2e_cdp_ax_snapshot_shadow_dom_and_oopif_targeting(tmp_path: Path) -> None:
+    """Extension mode uses full CDP AX snapshots (not DOM fallback) and targets Shadow DOM + cross-origin OOPIFs."""
+    child_runner, child_port = await start_fixture_http_server(
+        {
+            "/child": (
+                "<!doctype html><html><body>"
+                "<button id='oopif-btn' onclick='window.__oopifClicks=(window.__oopifClicks||0)+1'>OOPIF Action</button>"
+                "</body></html>"
+            ),
+        },
+    )
+    parent_html = f"""<!doctype html><html><head><title>Extension CDP AX</title></head><body>
+      <button id="main-btn">Main Action</button>
+      <div id="sh-host"></div>
+      <iframe id="xorigin" src="http://localhost:{child_port}/child" width="320" height="120"></iframe>
+      <script>
+        const sh = document.getElementById("sh-host").attachShadow({{ mode: "open" }});
+        sh.innerHTML = '<button id="sh-btn" onclick="window.__shClicks=(window.__shClicks||0)+1">Shadow Action</button>';
+      </script>
+    </body></html>"""
+    parent_runner, parent_port = await start_fixture_http_server({"/parent": parent_html})
+    try:
+        async with extension_e2e_harness(tmp_path, initial_url=f"http://127.0.0.1:{parent_port}/parent") as (
+            _hub,
+            _sim,
+            provider,
+        ):
+            tabs = (await provider.execute("tabs", {})).payload["tabs"]
+            target_id = str(next(t for t in tabs if "/parent" in t["url"])["targetId"])
+            snap = await provider.execute("snapshot", {"targetId": target_id})
+            assert snap.payload["status"] == "ok"
+            tab = provider.registry.tabs[target_id]
+            assert any(ref.backend_dom_node_id is not None for ref in tab.ref_targets.values())
+
+            sh_ref = next(ref for ref, target in tab.ref_targets.items() if target.in_shadow_dom)
+            oopif_ref = next(ref for ref, target in tab.ref_targets.items() if target.is_oopif)
+            await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": sh_ref}})
+            await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": oopif_ref}})
+
+            assert await tab.page.evaluate("() => window.__shClicks") == 1
+            child_frame = next(frame for frame in tab.page.frames if "/child" in frame.url)
+            assert await child_frame.evaluate("() => window.__oopifClicks") == 1
+            assert await tab.page.title() == "Extension CDP AX"
+    finally:
+        await parent_runner.cleanup()
+        await child_runner.cleanup()
