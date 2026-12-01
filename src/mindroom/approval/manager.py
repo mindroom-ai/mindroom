@@ -781,6 +781,7 @@ class ApprovalManager:
         if card.decided:
             if before_consume is not None:
                 await before_consume()
+            await self._flush_card_delivery(card.delivery_id, card_event_id, room_id=room_id)
             self.ensure_deadline_sweep()
             return ApprovalActionResult(consumed=True, card_event_id=card_event_id)
         if (
@@ -1224,8 +1225,6 @@ class ApprovalManager:
 
     def _card_decided(self, card: DecidedCard) -> None:
         """Send the terminal edit of a card whose call was just decided."""
-        if self._closed:
-            return
         flush = asyncio.create_task(
             self._flush_card_delivery(card.delivery_id, card.card_event_id, room_id=card.room_id),
             name=f"approval_decided_card:{card.delivery_id}",
@@ -1374,5 +1373,7 @@ async def shutdown_approval_manager() -> None:
     global _MANAGER
     manager = _MANAGER
     if manager is not None:
-        await manager.shutdown()
-        _MANAGER = None
+        try:
+            await manager.shutdown()
+        finally:
+            _MANAGER = None

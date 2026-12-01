@@ -69,7 +69,6 @@ from mindroom.event_journal import (
     delivery_transaction_id,
 )
 from mindroom.event_journal.approval_cards import terminal_content
-from mindroom.event_journal.approval_signals import DecidedCard
 from mindroom.event_journal.matrix_delivery import RecoveryOutcome
 from mindroom.matrix.large_messages import (
     _MATRIX_EVENT_HARD_LIMIT,
@@ -133,7 +132,10 @@ async def test_terminal_approval_action_is_consumed_without_delivery_recovery(tm
 
 
 @pytest.mark.asyncio
-async def test_decided_card_action_is_consumed_before_transport_or_approver_validation(tmp_path: Path) -> None:
+async def test_decided_card_action_is_consumed_before_transport_or_approver_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A duplicate click cannot escape while its deterministic terminal edit is still owed."""
     cards = MagicMock()
     cards.approvals.approval_card = AsyncMock(return_value=card_view(decided=True))
@@ -143,6 +145,7 @@ async def test_decided_card_action_is_consumed_before_transport_or_approver_vali
         send_approval_delivery=AsyncMock(),
     )
     before_consume = AsyncMock()
+    monkeypatch.setattr(manager, "_flush_card_delivery", AsyncMock(return_value=False))
 
     try:
         result = await handle_matrix_approval_action(
@@ -258,11 +261,22 @@ async def test_deadline_sweep_starts_once_and_live_actions_do_not_wake_it(tmp_pa
     """Subscribing is synchronous, but the sweep waits a full interval even after live actions."""
     cards = MagicMock()
     cards.approvals.approval_card = AsyncMock(return_value=card_view(decided=True))
+    cards.approvals.retire_approval_card = AsyncMock(return_value=True)
     manager = approval_manager_for_test(test_runtime_paths(tmp_path), cards=cards)
-    worker = MagicMock(flush=AsyncMock())
+    worker = MagicMock(flush=AsyncMock(return_value="$sent"))
     follow = cards.approvals.signals.follow_decided_cards
+    sleeps: asyncio.Queue[float] = asyncio.Queue()
+    tick = asyncio.Event()
+
+    async def gated_sleep(delay: float) -> None:
+        sleeps.put_nowait(delay)
+        await tick.wait()
+        tick.clear()
+
+    interval = approval_manager._DEADLINE_SWEEP_SECONDS
     try:
         with (
+            patch.object(approval_manager, "asyncio", wraps=asyncio, sleep=gated_sleep),
             patch.object(manager, "recover_cards_on_startup", new_callable=AsyncMock) as recover,
             patch.object(manager, "_worker", return_value=worker),
         ):
@@ -270,10 +284,10 @@ async def test_deadline_sweep_starts_once_and_live_actions_do_not_wake_it(tmp_pa
             task = manager._deadline_task
             assert task is not None
             follow.assert_called_once_with(manager._card_decided)
-            await asyncio.sleep(0)
+            assert await asyncio.wait_for(sleeps.get(), timeout=5) == interval
 
             manager.ensure_deadline_sweep()
-            await manager._publish_reserved_cards(["approval-card-1"])
+            await manager._publish_reserved_cards(["new-card"])
             result = await handle_card_response_for_test(
                 manager,
                 room_id="!room:localhost",
@@ -287,43 +301,48 @@ async def test_deadline_sweep_starts_once_and_live_actions_do_not_wake_it(tmp_pa
             assert result.consumed
             assert manager._deadline_task is task
             follow.assert_called_once()
+            assert worker.flush.await_args_list == [
+                call(delivery_id="new-card", stage=DeliveryStage.INITIAL),
+                call(delivery_id="approval-card-1", stage=DeliveryStage.FINAL),
+            ]
             recover.assert_not_awaited()
+
+            tick.set()
+            assert await asyncio.wait_for(sleeps.get(), timeout=5) == interval
+            recover.assert_awaited_once_with()
     finally:
         await manager.shutdown()
 
 
 @pytest.mark.asyncio
 async def test_deadline_sweep_cannot_restart_during_or_after_shutdown(tmp_path: Path) -> None:
-    """Even an already queued decision callback cannot start a flush after shutdown begins."""
+    """Shutdown unsubscribes from decisions before awaiting recovery cleanup."""
     cards = MagicMock()
     follow = cards.approvals.signals.follow_decided_cards
     manager = approval_manager_for_test(test_runtime_paths(tmp_path), cards=cards)
     manager.ensure_deadline_sweep()
-    (decided,) = follow.call_args.args
-    card = MagicMock(
-        spec=DecidedCard,
-        delivery_id="approval-card-1",
-        card_event_id="$approval",
-        room_id="!room:localhost",
-    )
+    task = manager._deadline_task
+    assert task is not None
 
     async def close() -> None:
-        follow.return_value.assert_called_once()
-        decided(card)
-        assert not manager._decided_flushes
+        follow.return_value.assert_called_once_with()
+        manager.ensure_deadline_sweep()
+        assert manager._deadline_task is task
+        follow.assert_called_once()
 
     manager.recovery = MagicMock(close=close)
     await manager.shutdown()
     manager.ensure_deadline_sweep()
-    decided(card)
 
     assert manager._deadline_task is None
-    assert not manager._decided_flushes
     follow.assert_called_once()
 
 
 @pytest.mark.asyncio
-async def test_action_binds_its_exact_visible_card_after_changed_device_recovery_misses(tmp_path: Path) -> None:
+async def test_action_binds_its_exact_visible_card_after_changed_device_recovery_misses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """An exact action target closes accepted-before-ack debt without a blind resend."""
     delivery = MatrixDelivery(
         delivery_id="approval-card-1",
@@ -356,6 +375,7 @@ async def test_action_binds_its_exact_visible_card_after_changed_device_recovery
         sender_device_id=AsyncMock(return_value="NEW-DEVICE"),
     )
     before_consume = AsyncMock()
+    monkeypatch.setattr(manager, "_flush_card_delivery", AsyncMock(return_value=False))
 
     try:
         result = await handle_card_response_for_test(
@@ -2244,6 +2264,19 @@ def test_get_approval_store_returns_initialized_store(tmp_path: Path) -> None:
     store = initialize_approval_store_for_test(runtime_paths)
 
     assert get_approval_store() is store
+
+
+@pytest.mark.asyncio
+async def test_cancelled_shutdown_releases_approval_store(tmp_path: Path) -> None:
+    manager = initialize_approval_store_for_test(test_runtime_paths(tmp_path))
+
+    with (
+        patch.object(manager, "shutdown", side_effect=asyncio.CancelledError),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await shutdown_approval_runtime()
+
+    assert get_approval_store() is None
 
 
 @pytest.mark.asyncio
