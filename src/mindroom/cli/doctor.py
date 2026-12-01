@@ -43,7 +43,11 @@ from mindroom.matrix.provisioning_env import (
     registration_token_from_env,
 )
 from mindroom.model_defaults import ANTHROPIC_BASE_URL_DEFAULT
-from mindroom.providers.credentials import model_uses_own_credential, unset_api_key_variable
+from mindroom.providers.credentials import (
+    anthropic_auth_header_overrides_key,
+    model_uses_own_credential,
+    unset_api_key_variable,
+)
 from mindroom.providers.key_checks import PROVIDER_KEY_CHECKS, model_uses_probe_endpoint
 from mindroom.providers.key_checks import provider_endpoint_variables as _endpoint_variables
 from mindroom.providers.names import provider_route
@@ -816,8 +820,11 @@ def _check_memory_llm(config: Config, runtime_paths: RuntimePaths) -> tuple[int,
     if llm.provider == "gemini" and llm.config.get("vertexai"):
         print_literal("[yellow]![/yellow] ", f"{subject}: API key not checked (Vertex AI uses ADC)")
         return 0, 0, 1
-    env_key = env_key_for_provider(llm.provider)
     route = provider_route(llm.provider)
+    if route == "anthropic" and anthropic_auth_header_overrides_key(runtime_paths):
+        print_literal("[yellow]![/yellow] ", f"{subject}: API key not checked (auth set by ANTHROPIC_CUSTOM_HEADERS)")
+        return 0, 0, 1
+    env_key = env_key_for_provider(llm.provider)
     configured_key = llm.config.get("api_key")
     if configured_key:
         api_key, key_name = configured_key, "memory.llm.config.api_key"

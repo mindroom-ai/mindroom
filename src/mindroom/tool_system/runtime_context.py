@@ -27,7 +27,7 @@ from mindroom.tool_system.context_scope import (
     current_budget_monitor,  # noqa: F401
     current_requester_id,  # noqa: F401
     detached_requester_context,
-    get_detached_requester_context,  # noqa: F401
+    get_detached_requester_context,
     get_tool_runtime_context,
 )
 from mindroom.tool_system.context_scope import tool_runtime_context as _bind_tool_runtime_context
@@ -593,6 +593,16 @@ class CallOutputStream:
 
 
 _CALL_OUTPUT_STREAM: ContextVar[CallOutputStream | None] = ContextVar("call_output_stream", default=None)
+
+
+def live_runtime_config() -> Config | None:
+    """Return this conversation or detached request's current runtime config, if available."""
+    if (context := get_tool_runtime_context()) is not None:
+        if context.config_provider is None and context.orchestrator is not None:
+            return context.orchestrator.config
+        return context.current_config
+    detached = get_detached_requester_context()
+    return detached.config_provider() if detached is not None else None
 
 
 def require_tool_runtime_context() -> ToolRuntimeContext:

@@ -10429,6 +10429,7 @@ visibility = ["mindroom.knowledge.utils"]
 [[modules]]
 path = "mindroom.knowledge.utils"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.embeddings.errors",
     "mindroom.knowledge.file_memory_knowledge",
     "mindroom.knowledge.availability",
@@ -10439,6 +10440,7 @@ depends_on = [
     "mindroom.runtime_protocols",
     "mindroom.config.resolution",
     "mindroom.logging_config",
+    "mindroom.tool_system.runtime_context",
 ]
 
 [[modules]]
@@ -10672,6 +10674,7 @@ from = ["mindroom.ai"]
 
 [[interfaces]]
 expose = [
+    "anthropic_auth_header_overrides_key",
     "api_key_env_reference",
     "dashboard_api_key",
     "gemini_uses_vertexai",
@@ -11169,6 +11172,7 @@ expose = [
     "get_tool_runtime_context",
     "get_tool_runtime_media_attachment",
     "list_tool_runtime_attachment_ids",
+    "live_runtime_config",
     "member_tool_scope",
     "require_tool_runtime_context",
     "scope_hook_context_kwargs",

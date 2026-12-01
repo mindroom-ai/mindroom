@@ -7,9 +7,9 @@ memory extraction that happens after every response.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal, Protocol, Self
+from typing import TYPE_CHECKING, Literal
 
-from mindroom.ai_policy import AIPolicyError, require_embedder_allowed, require_mem0_llm_allowed
+from mindroom.ai_policy import AIPolicyError, require_embedder_allowed, require_mem0_llm_allowed, retained_destination
 from mindroom.config.resolution import memory_backend
 from mindroom.embeddings.errors import classified_embedder_error, is_embedder_auth_failure_detail
 from mindroom.failure_text import failure_text
@@ -25,11 +25,9 @@ from mindroom.memory import (
 )
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.runtime_context import live_runtime_config
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.memory import MemoryResult, MemorySearchOutcome
@@ -164,25 +162,6 @@ def _validate_memory_params(
     return None
 
 
-class _TaggedDestination(Protocol):
-    @property
-    def tags(self) -> list[str]: ...
-
-    def model_copy(self, *, update: Mapping[str, object]) -> Self: ...
-
-
-def _retained_destination[T: _TaggedDestination](pinned: T, live: _TaggedDestination | None) -> T:
-    """Keep routing intact; live tags attest to the retained destination only if its settings still match."""
-    if live == pinned:
-        return pinned
-    tags = (
-        [tag for tag in pinned.tags if tag in live.tags]
-        if live is not None and live.model_copy(update={"tags": pinned.tags}) == pinned
-        else []
-    )
-    return pinned.model_copy(update={"tags": tags})
-
-
 class MemoryTools(Toolkit):
     """Tools that let an agent explicitly store and search its own memories."""
 
@@ -206,9 +185,8 @@ class MemoryTools(Toolkit):
     def _live_policy_config(self) -> Config:
         """Apply current trust rules without rebinding the turn's workspace, stores, or destinations."""
         pinned = self._config
-        context = get_tool_runtime_context()
-        live = pinned if context is None else context.current_config
-        if live is pinned or (live.ai_policy is None and pinned.ai_policy is None):
+        live = live_runtime_config()
+        if live is None or live is pinned or (live.ai_policy is None and pinned.ai_policy is None):
             return pinned
         if live.ai_policy is None:
             return pinned.model_copy(update={"ai_policy": None})
@@ -218,11 +196,11 @@ class MemoryTools(Toolkit):
                 "ai_policy": live.ai_policy,
                 "memory": pinned.memory.model_copy(
                     update={
-                        "embedder": _retained_destination(pinned.memory.embedder, live.memory.embedder),
-                        "llm": None if llm is None else _retained_destination(llm, live.memory.llm),
+                        "embedder": retained_destination(pinned.memory.embedder, live.memory.embedder),
+                        "llm": None if llm is None else retained_destination(llm, live.memory.llm),
                     },
                 ),
-                "reranker": None if reranker is None else _retained_destination(reranker, live.reranker),
+                "reranker": None if reranker is None else retained_destination(reranker, live.reranker),
             },
         )
 
@@ -291,7 +269,7 @@ class MemoryTools(Toolkit):
             await add_agent_memory(
                 content,
                 self._agent_name,
-                self._live_policy_config(),
+                config,
                 self._runtime_paths,
                 metadata={"source": "explicit_tool"},
                 execution_identity=self._execution_identity,

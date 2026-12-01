@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 __all__ = [
+    "anthropic_auth_header_overrides_key",
     "api_key_env_reference",
     "dashboard_api_key",
     "gemini_uses_vertexai",
@@ -157,6 +158,16 @@ def model_api_key(model_config: ModelConfig, runtime_paths: RuntimePaths) -> str
     return get_api_key_for_provider(model_config.provider, runtime_paths=runtime_paths)
 
 
+def anthropic_auth_header_overrides_key(runtime_paths: RuntimePaths) -> bool:
+    """Whether the direct Anthropic SDK reads a replacement credential from process headers."""
+    headers = runtime_paths.process_env.get("ANTHROPIC_CUSTOM_HEADERS", "")
+    return any(
+        line.split(":", 1)[0].strip().casefold() in {"x-api-key", "authorization"}
+        for line in headers.splitlines()
+        if ":" in line
+    )
+
+
 def model_uses_own_credential(model_name: str, model_config: ModelConfig, runtime_paths: RuntimePaths) -> bool:
     """Return whether a model authenticates without the provider's shared key.
 
@@ -165,15 +176,8 @@ def model_uses_own_credential(model_name: str, model_config: ModelConfig, runtim
     (``model:<name>``). Reading the dashboard key raises ``OSError`` or ``ValueError`` when the
     credential store cannot be opened.
     """
-    if provider_route(model_config.provider) == "anthropic":
-        # The direct Anthropic SDK reads these newline-delimited headers from the process environment only.
-        headers = runtime_paths.process_env.get("ANTHROPIC_CUSTOM_HEADERS", "")
-        if any(
-            line.split(":", 1)[0].strip().casefold() in {"x-api-key", "authorization"}
-            for line in headers.splitlines()
-            if ":" in line
-        ):
-            return True
+    if provider_route(model_config.provider) == "anthropic" and anthropic_auth_header_overrides_key(runtime_paths):
+        return True
     return bool(
         own_api_key(model_config)
         or uses_alternative_auth(model_config, runtime_paths)

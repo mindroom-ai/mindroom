@@ -66,11 +66,15 @@ from mindroom.tool_system import dependencies, metadata, tool_hooks
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.invocation import ToolCall, ToolCallContext, execute_tool_call
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.runtime_context import (
+    DetachedRequesterContext,
+    detached_requester_context,
+    tool_runtime_context,
+)
 from mindroom.tool_system.tool_function import ToolFunction
 from mindroom.voice import handler as voice_handler
 from tests.agent_tool_helpers import call_entrypoint, toolkit_offers
-from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.authorization_helpers import isolated_membership_index, make_test_tool_runtime_context
 from tests.conftest import bind_runtime_paths, make_turn_context, request_envelope, test_runtime_paths
 from tests.contacts.test_turns import CONTACT_ROOM, DAVE, DAVE_PERSON, _bot, _contact, _record
 from tests.contacts.test_turns import _setup as _setup_contacts
@@ -830,14 +834,31 @@ async def _retained_memory_call(
     live: Config,
     runtime_paths: RuntimePaths,
     arguments: dict[str, str],
+    *,
+    detached: bool = False,
 ) -> str:
     active_config = config
-    context = _retained_tool_context(config, runtime_paths, lambda: active_config)
+
+    def current_config() -> Config:
+        return active_config
+
+    context = _retained_tool_context(config, runtime_paths, current_config)
+    authority = DetachedRequesterContext(
+        requester_id=context.requester_id,
+        config=config,
+        runtime_paths=runtime_paths,
+        agent_reply_memberships=isolated_membership_index(),
+        config_provider=current_config,
+        budget_monitor=None,
+    )
     toolkit = MemoryTools("agent", config, runtime_paths, context.execution_identity)
     offered = replace(toolkit_offers(toolkit, "memory"), registered_toolkit="memory")
     middleware = tool_hooks.build_tool_hook_middleware(HookBindings(), config, runtime_paths)
     active_config = live
-    with tool_runtime_context(context):
+    with (
+        tool_runtime_context(None if detached else context),
+        detached_requester_context(authority if detached else None),
+    ):
         outcome = await execute_tool_call(
             offered,
             arguments,
@@ -852,6 +873,7 @@ async def _retained_memory_call(
     ("arguments", "change", "denied"),
     [
         ({"action": "search", "query": "notes"}, "embedding-policy", "memory.embedder"),
+        ({"action": "search", "query": "notes"}, "detached-embedding-policy", "memory.embedder"),
         ({"action": "search", "query": "notes"}, "embedder-tags", "memory.embedder"),
         ({"action": "search", "query": "notes"}, "embedder-host", "memory.embedder"),
         ({"action": "search", "query": "notes"}, "unrestricted-embedder-host", None),
@@ -887,7 +909,7 @@ async def test_retained_memory_tool_checks_live_mem0_policy(
     assert live.ai_policy is not None
     assert live.memory.llm is not None
     match change:
-        case "embedding-policy":
+        case "embedding-policy" | "detached-embedding-policy":
             live.ai_policy.purposes["embedding"] = []
         case "embedder-tags":
             live.memory.embedder.tags.clear()
@@ -902,7 +924,13 @@ async def test_retained_memory_tool_checks_live_mem0_policy(
     prepare = Mock(wraps=memory_module._get_memory_config)
     monkeypatch.setattr(memory_module, "_get_memory_config", prepare)
 
-    result = await _retained_memory_call(config, live, runtime_paths, arguments)
+    result = await _retained_memory_call(
+        config,
+        live,
+        runtime_paths,
+        arguments,
+        detached=change == "detached-embedding-policy",
+    )
 
     if denied is not None:
         assert f"{denied} is blocked for " in result
@@ -959,6 +987,44 @@ async def test_retained_file_memory_search_applies_live_destination_tags(
         assert "memory.embedder is blocked for embedding" in result
         search.assert_not_awaited()
     submit.assert_not_called()
+    assert forbid_outbound_network == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["policy", "tags", "endpoint", "removed"])
+async def test_retained_reranker_keeps_search_order_after_live_denial(
+    runtime_paths: RuntimePaths,
+    forbid_outbound_network: list[str],
+    change: str,
+) -> None:
+    """A reranker retained by knowledge search cannot send documents under its old policy or trust tags."""
+    config = Config.model_validate(
+        {
+            "ai_policy": {"default": ["trusted"]},
+            "reranker": {"provider": "cohere", "model": "test", "api_key": "test-cohere-key", "tags": ["trusted"]},
+        },
+    )
+    reranker = configured_reranker(config, runtime_paths)
+    assert reranker is not None
+    live = config.model_copy(deep=True)
+    assert live.ai_policy is not None
+    assert live.reranker is not None
+    match change:
+        case "policy":
+            live.ai_policy.purposes["rerank"] = []
+        case "tags":
+            live.reranker.tags.clear()
+        case "endpoint":
+            live.reranker = live.reranker.model_copy(update={"url": "https://new-reranker.example.test"})
+        case "removed":
+            live.reranker = None
+    context = _retained_tool_context(config, runtime_paths, lambda: live)
+    candidates = [Candidate("first", "first document", 0.8), Candidate("second", "second document", 0.7)]
+
+    with tool_runtime_context(context):
+        with pytest.raises(AIPolicyError, match="reranker is blocked for rerank"):
+            await reranker.ascore("query", [candidate.text for candidate in candidates])
+        assert await retrieve("query", candidates, Selection(limit=2), reranker=reranker) == candidates
     assert forbid_outbound_network == []
 
 

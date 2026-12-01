@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from threading import Lock
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, Self
 
 from mindroom.config.ai_policy import canonical_tool_name
 from mindroom.logging_config import get_logger
@@ -28,6 +28,7 @@ __all__ = [
     "require_tags_allowed",
     "require_tool_allowed",
     "reset_reported_blocks",
+    "retained_destination",
 ]
 
 logger = get_logger(__name__)
@@ -110,6 +111,25 @@ def require_tags_allowed(
         consequence=consequence,
     ):
         raise error
+
+
+class _TaggedDestination(Protocol):
+    @property
+    def tags(self) -> list[str]: ...
+
+    def model_copy(self, *, update: Mapping[str, object]) -> Self: ...
+
+
+def retained_destination[T: _TaggedDestination](pinned: T, live: _TaggedDestination | None) -> T:
+    """Keep routing intact; live tags attest to the retained destination only if its settings still match."""
+    if live == pinned:
+        return pinned
+    tags = (
+        [tag for tag in pinned.tags if tag in live.tags]
+        if live is not None and live.model_copy(update={"tags": pinned.tags}) == pinned
+        else []
+    )
+    return pinned.model_copy(update={"tags": tags})
 
 
 def require_embedder_allowed(config: Config) -> None:

@@ -1657,6 +1657,31 @@ def test_memory_llm_key_is_checked_at_the_provider_s_own_api_without_endpoint_se
     assert sent == [sent_request]
 
 
+@pytest.mark.parametrize(
+    "headers",
+    ["X-Api-Key: replacement", "anthropic-beta: test\nAuthorization: Bearer replacement"],
+)
+@pytest.mark.parametrize("inline", [False, True], ids=["shared-key", "inline-key"])
+def test_memory_llm_anthropic_auth_header_skips_key_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    headers: str,
+    inline: bool,
+) -> None:
+    """Mem0 uses the header credential, so doctor does not send either key to the public API."""
+    paths = _runtime_with_env(tmp_path, {"ANTHROPIC_API_KEY": "sk-shared"}, {"ANTHROPIC_CUSTOM_HEADERS": headers})
+    sent = _record_key_checks(monkeypatch)
+    llm_config = {"model": "m", **({"api_key": "sk-inline"} if inline else {})}
+    config = Config(memory={"backend": "mem0", "llm": {"provider": "anthropic", "config": llm_config}})
+
+    assert _check_memory_llm(config, paths) == (0, 0, 1)
+    assert sent == []
+    output = " ".join(capsys.readouterr().out.split())
+    assert "API key not checked" in output
+    assert "ANTHROPIC_CUSTOM_HEADERS" in output
+
+
 def test_memory_llm_lines_name_a_model_that_looks_like_markup_as_written(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],

@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING
 
+from mindroom.ai_policy import retained_destination
 from mindroom.config.resolution import agent_knowledge_base_ids
 from mindroom.embeddings.errors import extract_classified_embedder_detail
 from mindroom.knowledge.availability import KnowledgeAvailability
@@ -28,6 +29,7 @@ from mindroom.knowledge.rerank import build_reranker
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
 from mindroom.logging_config import get_logger
 from mindroom.runtime_protocols import SupportsConfigOrchestrator  # noqa: TC001
+from mindroom.tool_system.runtime_context import live_runtime_config
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -365,7 +367,12 @@ class _DeferredReranker:
     ai_policy: AIPolicyConfig | None
 
     async def ascore(self, query: str, documents: Sequence[str]) -> list[float]:
-        reranker = await build_reranker(self.config, self.runtime_paths, ai_policy=self.ai_policy)
+        config, policy = self.config, self.ai_policy
+        if (live := live_runtime_config()) is not None:
+            policy = live.ai_policy
+            if policy is not None:
+                config = retained_destination(config, live.reranker)
+        reranker = await build_reranker(config, self.runtime_paths, ai_policy=policy)
         return await reranker.ascore(query, documents)
 
 

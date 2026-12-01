@@ -53,7 +53,12 @@ from mindroom.tool_system.call_record import tool_call_recorder
 from mindroom.tool_system.declarations import is_ai_service_tool
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.progress import tool_progress_through
-from mindroom.tool_system.runtime_context import current_execution_identity, current_plugins, get_tool_runtime_context
+from mindroom.tool_system.runtime_context import (
+    current_execution_identity,
+    current_plugins,
+    get_tool_runtime_context,
+    live_runtime_config,
+)
 from mindroom.tool_system.tool_calls import ToolCallTiming, record_tool_failure, record_tool_success
 from mindroom.tool_system.tool_environment import (
     ToolEnvironment,
@@ -215,8 +220,7 @@ class _ResolvedToolContext:
     @property
     def current_config(self) -> Config:
         """Read the live runtime config, or fall back to the resolved snapshot when detached."""
-        runtime_context = get_tool_runtime_context()
-        return runtime_context.current_config if runtime_context is not None else self.config
+        return live_runtime_config() or self.config
 
     @property
     def agent_name(self) -> str | None:
