@@ -195,7 +195,7 @@ def _structured_outcome(event: AgentToolCallStep, metadata: dict[str, object]) -
         return "failed", result.failure_text
     if event.saved_output is not None:
         return "completed", event.saved_output
-    value = client_tool_result(result.value)
+    value = client_tool_result(result.value, structured=True)
     return "completed", {"exit_code": code, "output": value} if shell_exit else value
 
 

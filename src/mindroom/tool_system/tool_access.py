@@ -16,6 +16,8 @@ from jsonschema.exceptions import ValidationError
 from pydantic import ValidationError as PydanticValidationError
 from referencing import Registry
 
+from mindroom.logging_config import get_logger
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Sequence
     from collections.abc import Set as AbstractSet
@@ -23,6 +25,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ToolSpec
     from mindroom.tool_system.tool_function import ToolFunction
 
+logger = get_logger(__name__)
 
 _VALIDATION_MESSAGE_LIMIT = 256
 _PROPERTY_PREVIEW_LIMIT = 48
@@ -194,8 +197,9 @@ def validate_tool_arguments(
         Draft202012Validator(validation_schema, registry=Registry()).validate(arguments)
     except ValidationError as exc:
         raise InvalidToolArgumentsError(_validation_detail(exc)) from None
-    except Exception:  # Malformed schemas and blocked references must remain opaque.
-        raise InvalidToolArgumentsError from None
+    except Exception as exc:  # Malformed schemas and blocked references must remain opaque to callers.
+        logger.warning("tool_argument_schema_error", error_type=type(exc).__name__)
+        raise InvalidToolArgumentsError from exc
 
 
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")

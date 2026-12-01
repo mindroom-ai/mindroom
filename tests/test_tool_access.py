@@ -7,6 +7,7 @@ from typing import Optional
 
 import pytest
 from pydantic import ValidationError, validate_call
+from structlog.testing import capture_logs
 
 from mindroom.llm.provider import ToolSpec
 from mindroom.tool_system.authoring import passthrough_tool
@@ -252,8 +253,17 @@ def test_validate_tool_arguments_rejects_malformed_and_remote_schemas() -> None:
     validate_tool_arguments(schema, {"path": "/documents"})
     with pytest.raises(ValueError, match="Invalid tool arguments"):
         validate_tool_arguments(schema, {"path": 42})
-    with pytest.raises(ValueError, match=r"^Invalid tool arguments$"):
-        validate_tool_arguments({"$ref": "https://schema.example.org/remote.json"}, {})
+    ref = "https://schema.example.org/private-schema.json"
+    with capture_logs() as logs, pytest.raises(InvalidToolArgumentsError, match=r"^Invalid tool arguments$") as exc:
+        validate_tool_arguments({"$ref": ref}, {"private-key": "private-value"})
+
+    cause = exc.value.__cause__
+    assert cause is not None
+    assert ref in str(cause)
+    event = "tool_argument_schema_error"
+    assert [log for log in logs if log["event"] == event] == [
+        {"event": event, "log_level": "warning", "error_type": type(cause).__name__},
+    ]
 
 
 def test_validate_tool_arguments_allows_explicit_null_only_for_derived_nullable_optional_parameters() -> None:

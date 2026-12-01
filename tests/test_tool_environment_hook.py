@@ -45,7 +45,7 @@ from mindroom.tool_system import sandbox_proxy
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.invocation import ToolCallContext, client_tool_result, execute_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
-from mindroom.tool_system.progress import report_tool_progress, structured_tool_result, tool_progress_reporter
+from mindroom.tool_system.progress import report_tool_progress, tool_progress_reporter
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import detached_tool_scope, tool_runtime_context
 from mindroom.tool_system.tool_environment import ToolEnvironment, current_tool_environment
@@ -1053,10 +1053,10 @@ async def test_a_tool_value_loses_a_given_secret_in_text_and_structured_content(
         if value.structured_content is None
         else {REDACTED: [f"raw:{REDACTED}", REDACTED, {"ok": True, "count": 3}], "rows": [[REDACTED]]}
     )
-    with structured_tool_result(), _recorded_results() as recorded:
+    with _recorded_results() as recorded:
         outcome = await shell.call(HookRegistry.empty(), {"args": ["true"]}, function=function)
-        assert client_tool_result(outcome) == (masked if structured is None else structured)
 
+    assert client_tool_result(outcome, structured=True) == (masked if structured is None else structured)
     assert recorded == [replace(value, content=masked, structured_content=structured)]
     assert outcome.content == masked
     assert outcome.structured_content == structured

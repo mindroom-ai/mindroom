@@ -8785,7 +8785,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.tool_system.tool_access"
-depends_on = []
+depends_on = ["mindroom.logging_config"]
 
 [[interfaces]]
 from = ["mindroom.tool_system.tool_access"]
@@ -9135,7 +9135,6 @@ visibility = [
     "mindroom.custom_tools.code_mode",
     "mindroom.agent_cli.turn",
     "mindroom.tool_system.agent_tool_calls",
-    "mindroom.tool_system.invocation",
     "mindroom.agent_loop",
     "mindroom.delegation.activity",
     "mindroom.delegation.lifecycle",
@@ -9229,7 +9228,6 @@ depends_on = [
     "mindroom.tool_system.context_scope",
     "mindroom.tool_system.toolkits",
     "mindroom.tool_system.output_files",
-    "mindroom.tool_system.progress",
     "mindroom.tool_system.tool_function",
     "mindroom.tool_system.context_bound_streams",
     "mindroom.failure_text",
@@ -17894,6 +17892,7 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.custom_tools.job",
     "mindroom.delegation.state",
+    "mindroom.logging_config",
     "mindroom.monty_runtime",
     "mindroom.redaction",
     "mindroom.tool_system.agent_tool_calls",
