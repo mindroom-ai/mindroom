@@ -23,6 +23,7 @@ from mindroom.custom_tools.python_sandbox import (
 )
 from mindroom.delegation.lifecycle import running_child_id
 from mindroom.delegation.state import is_delegate_toolkit_function
+from mindroom.llm.runs import ToolFailureOutcome
 from mindroom.monty_runtime import MontyExecutionError, drive_monty, monty_checkout
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.agent_tool_calls import (
@@ -235,17 +236,32 @@ class _ScriptCalls:
                             if not isinstance(event, AgentToolCallStep) or event.kind != "completed":
                                 continue
                             outcome = event.structured
-                            if outcome is not None and outcome.succeeded:
-                                result = client_tool_result(outcome.value)
-                                if _plain_data(result):
-                                    self.calls[index] = name, "ok"
-                                    return result
-                                failure = f"Tool {name} returned data Code Mode cannot use. Call it directly instead."
-                            elif (
-                                event.call.is_error and event.call.result and (outcome is None or outcome.error is None)
+                            succeeded = outcome is not None and outcome.succeeded
+                            if (
+                                not succeeded
+                                and event.call.is_error
+                                and event.call.result
+                                and (outcome is None or outcome.error is None)
                             ):
                                 # Forward only redacted, deliberate tool failures and catalog refusals, not exceptions.
                                 failure = redact_sensitive_text(event.call.result, max_length=500)
+                            if outcome is not None:
+                                self.scope.failure_outcomes.append(
+                                    ToolFailureOutcome(
+                                        tool_name=binding.function.name,
+                                        is_error=not succeeded,
+                                        counts_as_tool_failure=event.counts_as_tool_failure,
+                                        result=failure if not succeeded and event.counts_as_tool_failure else None,
+                                    ),
+                                )
+                                if succeeded:
+                                    result = client_tool_result(outcome.value)
+                                    if _plain_data(result):
+                                        self.calls[index] = name, "ok"
+                                        return result
+                                    failure = (
+                                        f"Tool {name} returned data Code Mode cannot use. Call it directly instead."
+                                    )
                             break
             except PermissionError:
                 raise

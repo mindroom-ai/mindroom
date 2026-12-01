@@ -17602,6 +17602,7 @@ depends_on = [
     "mindroom.custom_tools.python_sandbox",
     "mindroom.delegation.lifecycle",
     "mindroom.delegation.state",
+    "mindroom.llm",
     "mindroom.monty_runtime",
     "mindroom.redaction",
     "mindroom.tool_system.agent_tool_calls",

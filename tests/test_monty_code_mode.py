@@ -24,7 +24,7 @@ from mindroom.delegation.state import DelegationChild
 from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, hook
 from mindroom.llm.events import ToolProgress
 from mindroom.llm.messages import Message
-from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.llm.runs import RunRecord, RunStatus, ToolFailureOutcome
 from mindroom.message_target import MessageTarget
 from mindroom.session_storage.types import ConversationSession
 from mindroom.teams.members import _as_member
@@ -35,6 +35,7 @@ from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.progress import report_tool_progress, structured_result_requested
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import (
+    CodeModeRun,
     DetachedRequesterContext,
     ToolRuntimeContext,
     current_code_mode_run,
@@ -271,6 +272,7 @@ tool('data.total', scores=record['scores'])
 @pytest.mark.parametrize("stopped", [False, True], ids=["records-status", "keeps-stop-check"])
 async def test_guest_recorder_keeps_status_and_stop_without_payloads(
     authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
     *,
     stopped: bool,
 ) -> None:
@@ -278,11 +280,22 @@ async def test_guest_recorder_keeps_status_and_stop_without_payloads(
     started: dict[str, dict[str, object]] = {}
     finished: dict[str, tuple[dict[str, object], object]] = {}
     ran: list[str] = []
+    scopes: list[CodeModeRun] = []
+    original_bind = CodeModeRun.bind
+
+    async def capture(scope: CodeModeRun, call: ToolCall, call_next: ToolNext) -> object:
+        scopes.append(scope)
+        return await original_bind(scope, call, call_next)
+
+    monkeypatch.setattr(CodeModeRun, "bind", capture)
 
     class Recorder:
         async def started(self, tool_name: str, args: Mapping[str, object]) -> str:
             started[tool_name] = dict(args)
             if stopped and tool_name == "reject":
+                assert scopes[0].failure_outcomes == [
+                    ToolFailureOutcome(tool_name="read", is_error=False, counts_as_tool_failure=True, result=None),
+                ]
                 raise asyncio.CancelledError
             return tool_name
 
@@ -314,6 +327,8 @@ except RuntimeError:
         else:
             _, record = await _run(_script(source), authority, data, hooks=LoopHooks(tool_middleware=(policy,)))
             assert "data.reject failed" in _result(record)
+    assert len(scopes) == 1
+    assert scopes[0].failure_outcomes == []
     assert started["code_mode"]["code"] == source
     assert started["read"] == started["reject"] == {}
     assert finished["read"] == ({}, ToolOutcome(content="Code Mode tool call completed.", is_error=False))
@@ -921,6 +936,155 @@ refusal(lambda: tool('data.fail'), 'guest bypassed failure breaker')
     _, record = await _run(model, authority, data)
     assert ran == MAX_CONSECUTIVE_TOOL_FAILURES
     assert "Result: breaker enforced" in _result(record, MAX_CONSECUTIVE_TOOL_FAILURES)
+
+
+@pytest.mark.asyncio
+async def test_guest_failures_trip_the_shared_breaker_once_per_model_request(
+    authority: DetachedRequesterContext,
+) -> None:
+    """Eight failing batches, not eight calls, block the next guest and direct calls without retaining payloads."""
+    private_arg, secret = "private breaker argument from host", "guest-breaker-secret-token"
+    seen: list[str] = []
+
+    def seed() -> str:
+        return private_arg
+
+    def fail(value: str) -> ToolOutcome:
+        seen.append(value)
+        return ToolOutcome(content=f"Try again.\nAuthorization: Bearer {secret}" + "\nx" * 1024, is_error=True)
+
+    source = f"""\
+{_REFUSAL}
+value = tool('data.seed')
+error = refusal(lambda: tool('data.fail', value=value), 'guest call did not fail')
+assert 'Try again.' in error
+"""
+    ninth = f"""\
+{_REFUSAL}
+assert len(list_tools()) == 1
+error = refusal(lambda: tool('data.fail', value='blocked'), 'guest breaker did not refuse')
+assert 'not available to Code Mode' in error
+'guest refused'
+"""
+    model = ScriptedModel(
+        [
+            calls(
+                tool_call(
+                    "code_mode",
+                    "two-failures",
+                    code=source + "refusal(lambda: tool('data.fail', value=value), 'second call did not fail')",
+                ),
+            ),
+            *(
+                calls(tool_call("code_mode", f"failure-{n}", code=source))
+                for n in range(1, MAX_CONSECUTIVE_TOOL_FAILURES)
+            ),
+            calls(
+                tool_call("code_mode", "guest-refused", code=ninth),
+                tool_call("fail", "direct-refused", value="blocked"),
+            ),
+            answer("done"),
+        ],
+    )
+    data = adapt_toolkit(Toolkit(name="data", tools=[seed, fail]), key="data")
+    _, record = await _run(model, authority, data)
+    assert seen == [private_arg] * (MAX_CONSECUTIVE_TOOL_FAILURES + 1)
+    assert len(model.requests) == MAX_CONSECUTIVE_TOOL_FAILURES + 2
+    assert set(record.failing_tools) == {"fail"}
+    failure = record.failing_tools["fail"]
+    assert failure.failures == MAX_CONSECUTIVE_TOOL_FAILURES
+    assert failure.last_error is not None
+    assert failure.last_error.startswith("Try again.")
+    assert len(failure.last_error) <= 500
+    assert "Result: guest refused" in _result(record, MAX_CONSECUTIVE_TOOL_FAILURES)
+    assert "not executed" in _result(record, MAX_CONSECUTIVE_TOOL_FAILURES + 1, error=True)
+    stored = json.dumps(record.to_dict())
+    assert private_arg not in stored
+    assert secret not in stored
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guest_result", ["plain", "opaque", "noncounting"])
+async def test_guest_host_success_clears_native_failure_streak_without_retaining_payloads(
+    authority: DetachedRequesterContext,
+    guest_result: str,
+) -> None:
+    """Host success clears the streak even when the guest cannot use the result, as does a non-counting error."""
+    private_arg, private_result = "private breaker argument from host", "private breaker success from host"
+    seen = []
+
+    class Opaque:
+        def __str__(self) -> str:
+            return private_result
+
+    def seed() -> str:
+        return private_arg
+
+    def probe(value: str = "") -> object:
+        seen.append(value)
+        if not value:
+            return ToolOutcome(content="Initial failure", is_error=True)
+        if guest_result == "opaque":
+            return Opaque()
+        if guest_result == "noncounting":
+            return ToolOutcome(content="Expected failure", is_error=True, counts_as_tool_failure=False)
+        return private_result
+
+    guest_call = "tool('data.probe', value=tool('data.seed'))"
+    if guest_result == "plain":
+        source = f"ignored = {guest_call}\n'guest done'"
+    else:
+        expected = "returned data Code Mode cannot use" if guest_result == "opaque" else "Expected failure"
+        source = (
+            f"{_REFUSAL}\nassert {expected!r} in refusal(lambda: {guest_call}, 'guest call did not fail')\n'guest done'"
+        )
+    model = ScriptedModel(
+        [
+            calls(tool_call("probe", "establish-failure")),
+            calls(tool_call("code_mode", "clear-failure", code=source)),
+            answer("done"),
+        ],
+    )
+    data = adapt_toolkit(Toolkit(name="data", tools=[seed, probe]), key="data")
+    _, record = await _run(model, authority, data)
+    assert seen == ["", private_arg]
+    assert "Initial failure" in _result(record, error=True)
+    assert "Result: guest done" in _result(record, 1)
+    assert record.failing_tools == {}
+    stored = json.dumps(record.to_dict())
+    assert private_arg not in stored
+    assert private_result not in stored
+
+
+@pytest.mark.asyncio
+async def test_guest_catalog_argument_refusal_does_not_count_as_a_tool_failure(
+    authority: DetachedRequesterContext,
+) -> None:
+    """A real catalog shape refusal has no structured host outcome to count."""
+    seen = []
+
+    def probe(value: int) -> ToolOutcome:
+        seen.append(value)
+        return ToolOutcome(content="Initial failure", is_error=True)
+
+    source = f"""\
+{_REFUSAL}
+assert 'Invalid tool arguments' in refusal(lambda: tool('data.probe'), 'missing argument accepted')
+'refused'
+"""
+    model = ScriptedModel(
+        [
+            calls(tool_call("probe", "establish-failure", value=1)),
+            calls(tool_call("code_mode", "invalid-guest-call", code=source)),
+            answer("done"),
+        ],
+    )
+    data = adapt_toolkit(Toolkit(name="data", tools=[probe]), key="data")
+    _, record = await _run(model, authority, data)
+    assert seen == [1]
+    assert "Result: refused" in _result(record, 1)
+    assert record.failing_tools["probe"].failures == 1
+    assert record.failing_tools["probe"].last_error == "Initial failure"
 
 
 @pytest.mark.asyncio

@@ -244,6 +244,16 @@ class RunRequirement:
         self.tool_execution.result = result
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ToolFailureOutcome:
+    """Transient breaker input for an executed call without a separate model-facing tool execution."""
+
+    tool_name: str
+    is_error: bool
+    counts_as_tool_failure: bool
+    result: str | None  # A safe failure message only; never a successful return value.
+
+
 @dataclass(kw_only=True)
 class FailingTool:
     """A tool whose calls that ran kept failing in one run, which the agent loop stops running past a limit.
@@ -547,6 +557,7 @@ __all__ = [
     "RunStatus",
     "TeamRunRecord",
     "ToolExecution",
+    "ToolFailureOutcome",
     "denial_note_for",
     "joined_texts",
     "provider_calls_from_dicts",

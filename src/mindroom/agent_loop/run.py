@@ -350,6 +350,7 @@ async def drive_run[R: AnyRunRecord](
             max_tool_calls_per_turn=spec.max_tool_calls_per_turn,
         )
         functions = {**functions, function.name: replace(function, middleware=(*function.middleware, code_mode.bind))}
+        hooks = replace(hooks, drain_tool_failure_outcomes=code_mode.drain_tool_failure_outcomes)
     try:
         await connect_toolkits(spec.toolkits, closes)
         if entry is not None:
@@ -392,11 +393,19 @@ async def drive_run[R: AnyRunRecord](
         yield RunFinished(record)
     finally:
         try:
-            if code_mode is not None and code_mode.prepared is not None:
-                catalog, _ = code_mode.prepared
-                await run_coroutine_until_complete(catalog.close())
+            if code_mode is not None:
+                await _close_code_mode(code_mode)
         finally:
             await close_toolkits(closes)
+
+
+async def _close_code_mode(scope: CodeModeRun) -> None:
+    try:
+        if scope.prepared is not None:
+            catalog, _ = scope.prepared
+            await run_coroutine_until_complete(catalog.close())
+    finally:
+        scope.failure_outcomes.clear()
 
 
 async def _store_interrupted[R: AnyRunRecord](

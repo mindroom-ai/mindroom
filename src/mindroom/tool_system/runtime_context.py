@@ -56,7 +56,7 @@ if TYPE_CHECKING:
     from mindroom.delegation.state import SubagentPersona
     from mindroom.event_journal import PrincipalStore
     from mindroom.history.types import HistoryScope
-    from mindroom.llm.runs import AnyRunRecord, RunRequirement
+    from mindroom.llm.runs import AnyRunRecord, RunRequirement, ToolFailureOutcome
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.matrix.identity import MatrixID
     from mindroom.matrix.relation_lookup import RelationLookup
@@ -86,11 +86,17 @@ class CodeModeRun:
     max_tool_calls_per_turn: int | None
     prepared: tuple[PreparedAgentToolCatalog, ResolvedWorkerTarget] | None = None
     prepare_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    failure_outcomes: list[ToolFailureOutcome] = field(default_factory=list, init=False, repr=False)
 
     async def bind(self, call: ToolCall, call_next: ToolNext) -> object:
         """Expose this run to the native Code Mode entrypoint."""
         with code_mode_dispatch_scope(self):
             return await call_next(call.arguments)
+
+    def drain_tool_failure_outcomes(self) -> list[ToolFailureOutcome]:
+        """Take completed guest outcomes for this batch's shared failure count."""
+        outcomes, self.failure_outcomes = self.failure_outcomes, []
+        return outcomes
 
     def reserve(self, count: int) -> bool:
         """Charge a guest batch against the native calls already recorded and past guest reservations."""

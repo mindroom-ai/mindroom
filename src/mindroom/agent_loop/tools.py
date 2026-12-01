@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.spec import RunContext
     from mindroom.llm.provider import ToolSpec
+    from mindroom.llm.runs import ToolFailureOutcome
     from mindroom.tool_system.invocation import ToolMiddleware
     from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolValue
 
@@ -162,7 +163,10 @@ class ToolBatch:
         ]
 
 
-def count_tool_failures(failing_tools: dict[str, FailingTool], executions: Iterable[ToolExecution]) -> None:
+def count_tool_failures(
+    failing_tools: dict[str, FailingTool],
+    executions: Iterable[ToolExecution | ToolFailureOutcome],
+) -> None:
     """Fold one batch's calls that ran into ``failing_tools``, the run's failing tools by name.
 
     A tool with a call of the batch that succeeded leaves ``failing_tools``. A tool with only failed calls in the batch

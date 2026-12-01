@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from itertools import chain
 from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_loop.tools import (
@@ -57,12 +58,12 @@ from mindroom.logging_config import get_logger
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 
     from mindroom.agent_loop.spec import RunContext
     from mindroom.agent_loop.tools import PreparedTools, ToolBatch
     from mindroom.llm.provider import ModelIdentity, ModelProvider, StopReason, ToolSpec
-    from mindroom.llm.runs import AnyRunRecord, ToolExecution
+    from mindroom.llm.runs import AnyRunRecord, ToolExecution, ToolFailureOutcome
     from mindroom.llm.usage import MessageMetrics, RunMetrics
     from mindroom.tool_system.invocation import ToolMiddleware
     from mindroom.tool_system.tool_function import ToolFunction
@@ -147,6 +148,7 @@ class LoopHooks:
       whose record holds the batch's executions, and the planned calls before any call of the batch runs (minimal
       mode's checkpoint of the batch); a resume awaits it with each approved call before that call runs.
     - ``tool_middleware``: wraps every tool call the loop executes, outermost first (job admission, the hook bridge).
+    - ``drain_tool_failure_outcomes``: takes any additional completed calls for the batch's failure count, also on resume.
     - ``after_tool_batch``: awaited in order with the live messages and the batch's result messages after the
       results and any media follow-up are appended, before the loop continues; a batch that stops the run, by a
       result or by calling again a tool refused for failing, runs none (queued-message and job notices). A hook that
@@ -170,6 +172,7 @@ class LoopHooks:
     rewrite_tool_calls: RewriteToolCalls | None = None
     before_dispatch: BeforeDispatchHook | None = None
     tool_middleware: tuple[ToolMiddleware, ...] = ()
+    drain_tool_failure_outcomes: Callable[[], Sequence[ToolFailureOutcome]] | None = None
     after_tool_batch: tuple[AfterToolBatchHook, ...] = ()
     on_resume_entry: tuple[AfterToolBatchHook, ...] = ()
     on_usage_updated: TurnProgressHook | None = None
@@ -471,7 +474,7 @@ async def _run_tool_batch(
             executed.append(result)
             yield ToolCompleted(call.execution.call)
     # The calls that ran tell whether their tools work, in call order whatever order they finished in.
-    count_tool_failures(record.failing_tools, (call.execution for call in batch.planned))
+    _count_batch_failures(record, (call.execution for call in batch.planned), hooks)
     count_tool_refusals(record.failing_tools, batch)
     # A call of this batch paused, or a tool left a decision on the record (a delegation whose member paused).
     progress.paused = batch.paused or _waits_for_decision(record)
@@ -552,10 +555,15 @@ async def _answer_resumed(
             results.append(tool_result_message(execution))
             execution.external_execution_required = False
             answered.append(execution)
-    count_tool_failures(state.record.failing_tools, answered)
+    _count_batch_failures(state.record, answered, hooks)
     progress.paused = _waits_for_decision(state.record)
     async for event in _settle_batch(results, state, progress, hooks.on_resume_entry):
         yield event
+
+
+def _count_batch_failures(record: AnyRunRecord, calls: Iterable[ToolExecution], hooks: LoopHooks) -> None:
+    extra = () if hooks.drain_tool_failure_outcomes is None else hooks.drain_tool_failure_outcomes()
+    count_tool_failures(record.failing_tools, chain(calls, extra))
 
 
 def _entity(record: AnyRunRecord) -> str | None:
