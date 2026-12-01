@@ -168,6 +168,39 @@ def test_add_preserves_umask_and_existing_mode(tmp_path: Path, monkeypatch: pyte
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="Root bypasses file write permissions")
+@pytest.mark.parametrize(
+    "hunk",
+    ["*** Update File: readonly.txt\n-before\n+after", "*** Add File: readonly.txt\n+after"],
+    ids=["update", "add-overwrite"],
+)
+def test_read_only_file_cannot_be_replaced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hunk: str) -> None:
+    """Atomic replacement must not bypass the destination's permissions."""
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "readonly.txt"
+    target.write_bytes(b"before\n")
+    target.chmod(0o444)
+
+    with pytest.raises(ApplyPatchError, match="Permission denied"):
+        apply_patch(_patch(hunk))
+    assert target.read_bytes() == b"before\n"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o444
+
+
+def test_move_onto_a_hard_link_removes_the_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The destination no longer aliases the source after atomic replacement."""
+    monkeypatch.chdir(tmp_path)
+    source = tmp_path / "old.txt"
+    source.write_bytes(b"before\n")
+    destination = tmp_path / "hardlink.txt"
+    destination.hardlink_to(source)
+    patch = _patch("*** Update File: old.txt\n*** Move to: hardlink.txt\n-before\n+after")
+
+    assert apply_patch(patch) == ["M hardlink.txt"]
+    assert destination.read_bytes() == b"after\n"
+    assert not source.exists()
+
+
 @pytest.mark.parametrize(
     "hunk",
     [

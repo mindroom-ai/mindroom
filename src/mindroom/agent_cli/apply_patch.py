@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import os
 import re
@@ -12,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from mindroom.atomic_file import atomic_write_bytes_at
+from mindroom.atomic_file import atomic_write_file_at
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -234,34 +235,47 @@ def _update(path: Path, hunk: _Hunk) -> str:
     return "".join(result)
 
 
-def _regular_mode(path: Path) -> int:
-    mode = path.stat().st_mode
+def _regular_stat(path: Path) -> os.stat_result:
+    info = path.stat()
+    mode = info.st_mode
     if not stat.S_ISREG(mode):
         kind = "Is a directory" if stat.S_ISDIR(mode) else "Not a regular file"
         msg = f"{kind}: {path}"
         raise ApplyPatchError(msg)
-    return stat.S_IMODE(mode) & 0o777
+    return info
 
 
-def _write_file(path: Path, payload: bytes, mode: int | None = None) -> None:
-    if mode is None:
+def _writable_stat(path: Path) -> os.stat_result:
+    info = _regular_stat(path)
+    if not os.access(path, os.W_OK):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+    return info
+
+
+def _write_file(path: Path, payload: bytes, owner_stat: os.stat_result | None = None) -> None:
+    if owner_stat is None:
         # A new Add uses the process umask; exclusive creation cannot truncate an existing file.
         try:
             new_file = path.open("xb")
         except FileExistsError:
-            mode = _regular_mode(path)
+            owner_stat = _writable_stat(path)
         else:
             with new_file:
                 new_file.write(payload)
             return
     else:
-        # Atomic replacement must not turn a special file (e.g. a device) into a regular file.
         with suppress(FileNotFoundError):
-            _regular_mode(path)
+            _writable_stat(path)
 
+    mode = stat.S_IMODE(owner_stat.st_mode) & 0o777
     directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        atomic_write_bytes_at(directory_fd, path.name, payload, file_mode=mode)
+        with atomic_write_file_at(directory_fd, path.name, file_mode=mode) as output:
+            for uid in (owner_stat.st_uid, -1):
+                with suppress(OSError):
+                    os.fchown(output.fileno(), uid, owner_stat.st_gid)
+                    break
+            output.write(payload)
     finally:
         os.close(directory_fd)
 
@@ -280,10 +294,10 @@ def _same_file(path: Path, destination: Path) -> bool:
 
 def _apply_update(path: Path, hunk: _Hunk) -> None:
     source = _target(path)
-    mode = _regular_mode(source)
+    owner_stat = _regular_stat(source)
     payload = _update(source, hunk).encode("utf-8")
     if hunk.destination is None:
-        _write_file(source, payload, mode)
+        _write_file(source, payload, owner_stat)
         return
 
     destination = Path(hunk.destination)
@@ -297,13 +311,13 @@ def _apply_update(path: Path, hunk: _Hunk) -> None:
         and os.path.samestat(path.lstat(), destination.lstat())
     ):
         # On case-insensitive filesystems, write the entry once, then change its spelling.
-        _write_file(source, payload, mode)
+        _write_file(source, payload, owner_stat)
         path.rename(destination)
         return
 
     target = _target(destination)
-    _write_file(target, payload, mode)
-    if not same_file and not _same_file(path, destination) and not _same_file(path, target):
+    _write_file(target, payload, owner_stat)
+    if not _same_file(path, destination) and not _same_file(path, target):
         path.unlink()
 
 
