@@ -18028,6 +18028,7 @@ depends_on = [
     "mindroom.tool_system.call_record",
     "mindroom.tool_system.context_bound_streams",
     "mindroom.tool_system.invocation",
+    "mindroom.tool_system.media_transport",
     "mindroom.tool_system.progress",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_access",

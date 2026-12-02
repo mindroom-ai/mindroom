@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import time
 from contextlib import asynccontextmanager
@@ -18,7 +19,7 @@ from structlog.testing import capture_logs
 
 from mindroom import monty_runtime, secret_requests
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS, LoopHooks
-from mindroom.agent_loop.run import run_agent
+from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.authorization import is_sender_allowed_for_responder
@@ -28,13 +29,16 @@ from mindroom.config.main import Config
 from mindroom.config.models import ToolConfigEntry
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES, resolve_runtime_paths
 from mindroom.custom_tools import code_mode
-from mindroom.custom_tools.code_mode import _SESSION
+from mindroom.custom_tools.code_mode import _MAX_STATE_BYTES, _SESSION, CodeModeTools, _decode_state, _StateError
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
 from mindroom.delegation.lifecycle import child_run_context, child_tool_runtime_context, start_child_turn
 from mindroom.delegation.state import DelegationChild
+from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
+from mindroom.history.request_messages import build_resume_request
 from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, hook
 from mindroom.llm.events import ToolProgress
+from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image, Video
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.mcp.errors import MCPToolCallError
@@ -46,6 +50,7 @@ from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.declarations import ToolCategory, ToolExecutionTarget, ToolFileAccess, ToolStatus
+from mindroom.tool_system.media_transport import MAX_MEDIA_BYTES
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.progress import report_tool_progress, structured_result_requested
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -57,7 +62,7 @@ from mindroom.tool_system.runtime_context import (
     member_tool_scope,
     tool_runtime_context,
 )
-from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
+from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, ToolValue
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.tool_schema import validated_entrypoint
 from mindroom.tool_system.toolkits import adapt_toolkit
@@ -65,7 +70,7 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity, serialize
 from mindroom.workers.models import WorkerSandboxConfig
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
 from tests.access_schema_support import joined_members_response, member_event, refresh_memberships
-from tests.agent_loop.helpers import collect, context, spec, toolkit
+from tests.agent_loop.helpers import collect, context, gated, spec, toolkit
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.bot_helpers import _hook_plugin
 from tests.conftest import make_conversation_reader_mock, make_relation_lookup
@@ -111,9 +116,9 @@ def test_registration() -> None:
 
 @pytest.mark.asyncio
 async def test_timeout_is_not_a_code_mode_argument() -> None:
-    """The provider schema and runtime validation accept only the script source."""
+    """The provider schema and runtime validation reject timeout and expose only code and reset_state."""
     (function,) = adapt_toolkit(code_mode.CodeModeTools(), key="code_mode").functions
-    assert set(function.parameters["properties"]) == {"code"}
+    assert set(function.parameters["properties"]) == {"code", "reset_state"}
     with pytest.raises(ValidationError, match="timeout"):
         await function.entrypoint(code="1", timeout=30)
 
@@ -1862,3 +1867,596 @@ async def test_large_partial_output_keeps_one_line_memory_error(authority: Detac
     assert stdout.endswith("... (truncated)")
     assert summary.startswith("Tool calls: 0 attempted")
     assert len(result.encode("utf-8")) <= DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
+
+
+def _cm(call_id: str, code: str, **kwargs: object) -> object:
+    return calls(tool_call("code_mode", call_id, code=code, **kwargs))
+
+
+def _follow_up(model: ScriptedModel, request_index: int = 1) -> Message | None:
+    msg = model.requests[request_index].messages[-1]
+    return msg if msg.role == "user" and msg.content != "process data" else None
+
+
+def _follow_up_image_ids(model: ScriptedModel, request_index: int = 1) -> list[str]:
+    msg = _follow_up(model, request_index)
+    return [img.id for img in (msg.images or ())] if msg is not None else []
+
+
+@pytest.mark.asyncio
+async def test_media_passthrough_preserves_kinds_ids_order_and_dedups(authority: DetachedRequesterContext) -> None:
+    """All 4 media kinds flow verbatim into media_follow_up in deterministic call order with dedup."""
+    second_done = asyncio.Event()
+
+    def viewed() -> ToolValue:
+        return ToolValue(
+            content="viewed",
+            images=(Image(id=f"{VIEWED_IMAGE_ID_PREFIX}att1", content=b"png-viewed", mime_type="image/png"),),
+        )
+
+    async def desktop(tag: str) -> ToolValue:
+        if tag == "first":
+            await second_done.wait()
+            return ToolValue(content="first", images=(Image(id="desk-1", content=b"png-1", mime_type="image/png"),))
+        second_done.set()
+        return ToolValue(content="second", images=(Image(id="desk-2", content=b"png-2", mime_type="image/png"),))
+
+    def dup_second() -> ToolValue:
+        return ToolValue(content="dup", images=(Image(id="desk-2-dup", content=b"png-2", mime_type="image/png"),))
+
+    def mixed() -> ToolValue:
+        return ToolValue(
+            content="mixed",
+            audios=(Audio(id="aud-1", content=b"wav-1", mime_type="audio/wav"),),
+            videos=(Video(id="vid-1", url="https://example.test/clip.mp4", mime_type="video/mp4"),),
+            files=(
+                File(id="file-str", content="hello text", mime_type="text/plain"),
+                File(id="file-bytes", content=b"hello text", mime_type="text/plain"),
+                File(id="file-path", filepath="workspace/report.pdf", mime_type="application/pdf"),
+            ),
+        )
+
+    def dup_refs() -> ToolValue:
+        return ToolValue(
+            content="dup-refs",
+            videos=(Video(id="vid-dup", url="https://example.test/clip.mp4", mime_type="video/mp4"),),
+            files=(File(id="file-path-dup", filepath="workspace/report.pdf", mime_type="application/pdf"),),
+        )
+
+    source = """\
+assert 'attachments' in tool('media.viewed')
+rows = batch([('media', 'desktop', {'tag': 'first'}), ('media', 'desktop', {'tag': 'second'})])
+assert [r['ok'] for r in rows] == [True, True]
+tool('media.dup_second')
+tool('media.mixed')
+tool('media.dup_refs')
+'done'
+"""
+    model = _script(source)
+    media_tk = adapt_toolkit(Toolkit(name="media", tools=[viewed, desktop, dup_second, mixed, dup_refs]), key="media")
+    _, record = await _run(model, authority, media_tk)
+    result = _result(record)
+    assert result.endswith("Media attached: 3 images, 1 audio, 1 video, 2 files.")
+    assert "omitted" not in result
+    tool_msg = next(m for m in model.requests[1].messages if m.role == "tool")
+    assert (tool_msg.images, tool_msg.audio, tool_msg.videos, tool_msg.files) == (None, None, None, None)
+    follow_up = _follow_up(model)
+    assert follow_up is not None
+    assert _follow_up_image_ids(model) == [f"{VIEWED_IMAGE_ID_PREFIX}att1", "desk-1", "desk-2-dup"]
+    assert [a.id for a in follow_up.audio or ()] == ["aud-1"]
+    assert [v.url for v in follow_up.videos or ()] == ["https://example.test/clip.mp4"]
+    assert [f.id for f in follow_up.files or ()] == ["file-bytes", "file-path-dup"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit_kind", ["count", "single_item_bytes", "total_bytes"])
+async def test_media_caps_keep_newest_items_and_report_omissions(
+    authority: DetachedRequesterContext,
+    limit_kind: str,
+) -> None:
+    """Count, per-item byte, and total byte caps retain the newest fitting items in ascending order."""
+
+    def emit(idx: int) -> ToolValue:
+        payload = (
+            f"img-{idx}".encode()
+            if limit_kind == "count"
+            else b"x" * (MAX_MEDIA_BYTES + 1)
+            if limit_kind == "single_item_bytes"
+            else bytes([idx]) * (8 * 1024 * 1024)
+        )
+        return ToolValue(content=f"emit-{idx}", images=(Image(id=f"m-{idx}", content=payload, mime_type="image/png"),))
+
+    count = {"count": 10, "single_item_bytes": 1, "total_bytes": 3}[limit_kind]
+    model = _script(f"for i in range({count}):\n    tool('media.emit', idx=i)\n'done'")
+    _, record = await _run(model, authority, adapt_toolkit(Toolkit(name="media", tools=[emit]), key="media"))
+    result = _result(record)
+    if limit_kind == "count":
+        assert _follow_up_image_ids(model) == [f"m-{i}" for i in range(2, 10)]
+        assert result.endswith("Media attached: 8 images (2 omitted due to limits).")
+    elif limit_kind == "single_item_bytes":
+        assert _follow_up(model) is None
+        assert result.endswith("Media attached: none (1 omitted due to limits).")
+    else:
+        assert _follow_up_image_ids(model) == ["m-1", "m-2"]
+        assert result.endswith("Media attached: 2 images (1 omitted due to limits).")
+
+
+@pytest.mark.asyncio
+async def test_media_discarded_on_inner_failures_and_worker_crash_but_kept_on_script_error(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failed/refused/opaque inner calls and worker crashes drop media; script errors/timeouts keep captured media."""
+
+    class Opaque:
+        pass
+
+    def good() -> ToolValue:
+        return ToolValue(content="ok", images=(Image(id="good-img", content=b"ok-png", mime_type="image/png"),))
+
+    def fail_media() -> ToolOutcome:
+        return ToolOutcome(content="bad", is_error=True, images=(Image(id="b", content=b"b", mime_type="image/png"),))
+
+    def opaque_media() -> ToolValue:
+        return ToolValue(
+            content="opaque",
+            structured_content=Opaque(),
+            images=(Image(id="op", content=b"op", mime_type="image/png"),),
+        )
+
+    def needs_int(n: int) -> ToolValue:
+        return ToolValue(content=str(n), images=(Image(id="ref", content=b"ref", mime_type="image/png"),))
+
+    monkeypatch.setattr(code_mode, "_COMPUTE_TIMEOUT_SECONDS", 0.5)
+    media_tk = adapt_toolkit(
+        Toolkit(name="media", tools=[good, fail_media, opaque_media, needs_int]),
+        key="media",
+    )
+    discard_code = (
+        f"{_REFUSAL}\nrefusal(lambda: tool('media.fail_media'), 'f')\n"
+        "refusal(lambda: tool('media.opaque_media'), 'o')\nrefusal(lambda: tool('media.needs_int'), 'r')\n'clean'"
+    )
+    model = ScriptedModel(
+        [
+            _cm("discard", discard_code),
+            _cm("err", "print('before-err')\ntool('media.good')\n1 / 0"),
+            _cm("timeout", "tool('media.good')\nwhile True:\n    pass"),
+            answer("done"),
+        ],
+    )
+    async with asyncio.timeout(15):
+        _, record = await _run(model, authority, media_tk)
+    assert "Media attached:" not in _result(record, 0)
+    assert _follow_up(model, 1) is None
+    err_out = _result(record, 1, error=True)
+    assert "before-err" in err_out
+    assert err_out.endswith("Media attached: 1 image.")
+    assert _follow_up_image_ids(model, 2) == ["good-img"]
+    timeout_out = _result(record, 2, error=True)
+    assert "TimeoutError" in timeout_out
+    assert timeout_out.endswith("Media attached: 1 image.")
+    assert _follow_up_image_ids(model, 3) == ["good-img"]
+    assert "code_mode" not in record.failing_tools
+
+    original_drive, feed_count = monty_runtime.drive_monty, 0
+
+    async def crash_after_script(snapshot: object, reply: object, *, unsupported: Exception) -> object:
+        nonlocal feed_count
+        feed_count += 1
+        if feed_count == 2:
+            err = "worker died"
+            raise monty_runtime.MontyExecutionError(err, worker_failed=True)
+        return await original_drive(snapshot, reply, unsupported=unsupported)
+
+    monkeypatch.setattr(monty_runtime, "drive_monty", crash_after_script)
+    crash_model = _script("tool('media.good')\n'ok'")
+    _, crash_record = await _run(crash_model, authority, media_tk)
+    crash_out = _result(crash_record, error=True)
+    assert "worker died" in crash_out
+    assert "Media attached:" not in crash_out
+    assert _follow_up(crash_model, 1) is None
+    assert "code_mode" in crash_record.failing_tools
+
+
+@pytest.mark.asyncio
+async def test_state_persists_resets_and_clears_across_calls_in_one_run(authority: DetachedRequesterContext) -> None:
+    """State persists across calls in one run, tracks bool/int deltas, handles unbinding, and supports reset_state."""
+    unbind = "assert state == {'n': 2, 'f': True} and type(state['f']) is bool\ntry:\n    1 / 0\nexcept ZeroDivisionError as state:\n    pass\n'unbound'"
+    model = ScriptedModel(
+        [
+            _cm("c0", "assert state == {}\nstate['n'] = 1\nstate['f'] = 1\nstate['drop'] = 'x'\n's0'"),
+            _cm(
+                "c1",
+                "assert state == {'n': 1, 'f': 1, 'drop': 'x'}\nstate['n'] += 1\nstate['f'] = True\nstate.pop('drop')\n's1'",
+            ),
+            _cm("c2", unbind),
+            _cm("c3", "assert state == {}\nstate['pre'] = 1\n'seeded'"),
+            _cm("c4", "assert state == {}\nstate['post'] = 2\n'reset'", reset_state=True),
+            _cm("c5", "assert state == {'post': 2}\n'ok'"),
+            _cm("c6", "1", reset_state=1),
+            _cm("c7", "assert state == {'post': 2}\n'still-ok'"),
+            answer("done"),
+        ],
+    )
+    _, record = await _run(model, authority)
+    for idx, expected in (
+        (0, "s0"),
+        (1, "s1"),
+        (2, "unbound"),
+        (3, "seeded"),
+        (4, "reset"),
+        (5, "ok"),
+        (7, "still-ok"),
+    ):
+        assert f"Result: {expected}" in _result(record, idx)
+    assert "Input should be a valid boolean" in _result(record, 6, error=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_code",
+    [
+        pytest.param("state = [1, 2]", id="non-dict"),
+        pytest.param("state = {(1, 2): 'a'}", id="non-json-key"),
+        pytest.param("state['s'] = {1, 2}", id="non-json-set"),
+        pytest.param("state['x'] = float('nan')", id="nan"),
+        pytest.param("state['self'] = state", id="cycle"),
+        pytest.param("d = 1\nfor _ in range(32):\n    d = {'a': d}\nstate['d'] = d", id="depth-33"),
+        pytest.param("state['big'] = 'x' * 70000", id="oversized"),
+        pytest.param("dict = list\njson = 123\nstate = [1, 2]", id="shadowed-dict-invalid"),
+        pytest.param("state['changed'] = True\n1 / 0", id="script-error"),
+    ],
+)
+async def test_invalid_state_and_script_errors_roll_back_without_counting_as_tool_failure(
+    authority: DetachedRequesterContext,
+    bad_code: str,
+) -> None:
+    """Invalid state and script failures keep stdout/media, roll back state, and never trip the circuit breaker."""
+
+    def pic() -> ToolValue:
+        return ToolValue(content="pic", images=(Image(id="kept-img", content=b"png", mime_type="image/png"),))
+
+    model = ScriptedModel(
+        [
+            _cm("seed", "state['seed'] = 'ok'\n'seeded'"),
+            _cm("bad", f"print('kept-stdout')\ntool('media.pic')\n{bad_code}"),
+            _cm("check", "assert state == {'seed': 'ok'}\n'rolled-back'"),
+            answer("done"),
+        ],
+    )
+    _, record = await _run(model, authority, adapt_toolkit(Toolkit(name="media", tools=[pic]), key="media"))
+    bad_out = _result(record, 1, error=True)
+    assert "kept-stdout" in bad_out
+    assert bad_out.endswith("Media attached: 1 image.")
+    assert _follow_up_image_ids(model, 2) == ["kept-img"]
+    assert "Result: rolled-back" in _result(record, 2)
+    assert record.failing_tools == {}
+
+
+@pytest.mark.asyncio
+async def test_state_valid_boundaries_shadowing_and_host_decode_defense(authority: DetachedRequesterContext) -> None:
+    """Depth 32 and shadowed builtins (id, type, len, dict, Exception, json) persist cleanly; host decode defends."""
+    shadow_code = (
+        "id = 'abc'\ntype = 'image'\nlen = 1\ndict = 1\nlist = 1\nset = 1\n"
+        "Exception = 1\nNameError = 1\nValueError = 1\njson = 123\n"
+        "d = 1\nfor _ in range(31):\n    d = {'a': d}\n"
+        "state['deep'] = d\nstate['ok'] = [1, 'v', True, None]\n"
+        "state['tuple'] = (1, 2)\nstate['int_key'] = {1: 'a'}\n'saved'"
+    )
+    verify_code = (
+        "assert state['ok'] == [1, 'v', True, None]\n"
+        "assert state['tuple'] == [1, 2]\n"
+        "assert state['int_key'] == {'1': 'a'}\n"
+        "assert 'deep' in state\n'ok'"
+    )
+    model = ScriptedModel([_cm("shadow", shadow_code), _cm("verify", verify_code), answer("done")])
+    _, record = await _run(model, authority)
+    assert "Result: ok" in _result(record, 1)
+
+    deep33 = json.dumps({"a": 1})
+    for _ in range(32):
+        deep33 = f'{{"a":{deep33}}}'
+    for payload in (123, b"x" * (_MAX_STATE_BYTES + 1), b"{bad", b"[1,2]", b'{"x":NaN}', deep33.encode()):
+        with pytest.raises(_StateError):
+            _decode_state(payload)
+
+
+@pytest.mark.asyncio
+async def test_reset_state_is_atomic_on_failures_and_clears_on_success(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failed reset_state=True calls leave prior committed state intact; succeeding ones replace or clear it."""
+    monkeypatch.setattr(code_mode, "_COMPUTE_TIMEOUT_SECONDS", 0.5)
+    model = ScriptedModel(
+        [
+            _cm("seed", "state['seed'] = 'keep'\nstate['n'] = 1\n'seeded'"),
+            _cm("fail-err", "assert state == {}\nstate['tmp'] = 1\n1 / 0", reset_state=True),
+            _cm("check-after-err", "assert state == {'seed': 'keep', 'n': 1}\n'intact-err'"),
+            _cm("fail-timeout", "assert state == {}\nstate['tmp'] = 2\nwhile True:\n    pass", reset_state=True),
+            _cm("check-after-timeout", "assert state == {'seed': 'keep', 'n': 1}\n'intact-timeout'"),
+            _cm("fail-nondict", "state = [1, 2]", reset_state=True),
+            _cm("check-after-nondict", "assert state == {'seed': 'keep', 'n': 1}\n'intact-nondict'"),
+            _cm("fail-nan", "state['x'] = float('nan')", reset_state=True),
+            _cm("check-after-nan", "assert state == {'seed': 'keep', 'n': 1}\n'intact-nan'"),
+            _cm("replace", "assert state == {}\nstate['fresh'] = 2\n'replaced'", reset_state=True),
+            _cm("check-replaced", "assert state == {'fresh': 2}\n'verified-replaced'"),
+            _cm("clear", "assert state == {}\n'cleared'", reset_state=True),
+            _cm("check-cleared", "assert state == {}\n'verified-cleared'"),
+            answer("done"),
+        ],
+    )
+    async with asyncio.timeout(15):
+        _, record = await _run(model, authority)
+    assert "ZeroDivisionError" in _result(record, 1, error=True)
+    assert "Result: intact-err" in _result(record, 2)
+    assert "TimeoutError" in _result(record, 3, error=True)
+    assert "Result: intact-timeout" in _result(record, 4)
+    assert "dict" in _result(record, 5, error=True)
+    assert "Result: intact-nondict" in _result(record, 6)
+    assert "JSON" in _result(record, 7, error=True)
+    assert "Result: intact-nan" in _result(record, 8)
+    assert "Result: replaced" in _result(record, 9)
+    assert "Result: verified-replaced" in _result(record, 10)
+    assert "Result: cleared" in _result(record, 11)
+    assert "Result: verified-cleared" in _result(record, 12)
+    assert record.failing_tools == {}
+
+
+@pytest.mark.asyncio
+async def test_state_resets_across_approval_pause_resume_and_never_persists(
+    authority: DetachedRequesterContext,
+) -> None:
+    """Resuming a paused run starts with empty state and never persists guest state into RunRecord or session_state."""
+    secret_leg1, secret_leg2 = "in-memory-leg1-98765", "in-memory-leg2-98765"
+
+    def fetch_secret(leg: int) -> str:
+        return secret_leg1 if leg == 1 else secret_leg2
+
+    def approve_me(label: str) -> str:
+        return f"approved:{label}"
+
+    session = ConversationSession(session_id="session-1", kind="agent", owner_id="code")
+    model = ScriptedModel(
+        [
+            _cm("pre0", "state['secret'] = tool('vault.fetch_secret', leg=1)\n'pre0'"),
+            _cm("pre1", f"assert list(state) == ['secret'] and len(state['secret']) == {len(secret_leg1)}\n'pre1'"),
+            calls(tool_call("approve_me", "gate-1", label="ship")),
+            _cm("post0", "assert state == {}\nstate['secret'] = tool('vault.fetch_secret', leg=2)\n'post0'"),
+            _cm("post1", f"assert list(state) == ['secret'] and len(state['secret']) == {len(secret_leg2)}\n'post1'"),
+            answer("done"),
+        ],
+    )
+    vault = adapt_toolkit(Toolkit(name="vault", tools=[fetch_secret]), key="vault")
+    agent = replace(
+        spec(model, _registered(authority), vault, gated(approve_me)),
+        id="code",
+    )
+    run_ctx = replace(context(), user_id=authority.requester_id, session=session)
+    _, paused = await collect(
+        run_agent(
+            agent,
+            [Message(role="user", content="go")],
+            ctx=run_ctx,
+            hooks=NO_HOOKS,
+            persist=None,
+            request_template=EMPTY_REQUEST,
+        ),
+    )
+    assert paused.status is RunStatus.paused
+    assert "Result: pre0" in _result(paused, 0)
+    assert "Result: pre1" in _result(paused, 1)
+    paused_payload = paused.to_dict()
+    assert secret_leg1 not in json.dumps(paused_payload)
+    assert session.session_state == {}
+
+    stored = RunRecord.from_dict(paused_payload)
+    (waiting,) = [requirement.tool_execution for requirement in stored.requirements]
+    approved = [
+        ApprovalCall(
+            tool_call_id=waiting.tool_call_id,
+            tool_name=waiting.tool_name,
+            invoking_agent=agent.id,
+            toolkit_name="gated",
+            arguments_digest=approval_arguments_digest(waiting.tool_args),
+            expires_at_ns=0,
+        ),
+    ]
+    _, finished = await collect(
+        resume_agent(
+            agent,
+            stored,
+            build_resume_request(paused=stored.messages, summary=None, history=[]),
+            approved=approved,
+            denied={},
+            external_results={},
+            context=lambda run_id: replace(context(run_id=run_id), user_id=authority.requester_id, session=session),
+            hooks=NO_HOOKS,
+            persist=None,
+            request_template=EMPTY_REQUEST,
+        ),
+    )
+    assert finished.status is RunStatus.completed
+    by_id = {entry.tool_call_id: entry for entry in finished.tools or ()}
+    assert by_id["gate-1"].result == "approved:ship"
+    assert not by_id["post0"].is_error
+    assert "Result: post0" in str(by_id["post0"].result)
+    assert not by_id["post1"].is_error
+    assert "Result: post1" in str(by_id["post1"].result)
+    finished_json = json.dumps(finished.to_dict())
+    assert secret_leg1 not in finished_json
+    assert secret_leg2 not in finished_json
+    assert session.session_state == {}
+
+
+@pytest.mark.asyncio
+async def test_parallel_code_mode_calls_merge_disjoint_keys_and_guard_reset_epoch(
+    authority: DetachedRequesterContext,
+) -> None:
+    """Parallel calls merge disjoint keys, enforce merged byte cap, and drop stale pre-reset commits."""
+    merge_ev, size_ev = [asyncio.Event(), asyncio.Event()], [asyncio.Event(), asyncio.Event()]
+    stale_ready, reset_done = asyncio.Event(), asyncio.Event()
+
+    async def barrier(group: str, slot: int) -> str:
+        if group == "merge":
+            merge_ev[slot].set()
+            await merge_ev[1 - slot].wait()
+        elif group == "size":
+            size_ev[slot].set()
+            await size_ev[1 - slot].wait()
+        elif group == "epoch":
+            stale_ready.set()
+            await reset_done.wait()
+        return "go"
+
+    async def coordinate_reset(call: ToolCall, call_next: ToolNext) -> object:
+        if call.context.call_id == "reset-call":
+            await stale_ready.wait()
+            try:
+                return await call_next(call.arguments)
+            finally:
+                reset_done.set()
+        return await call_next(call.arguments)
+
+    model = ScriptedModel(
+        [
+            _cm("seed", "state['seed'] = 0\n's'"),
+            calls(
+                tool_call("code_mode", "pa", code="tool('sync.barrier', group='merge', slot=0)\nstate['a'] = 1\n'a'"),
+                tool_call("code_mode", "pb", code="tool('sync.barrier', group='merge', slot=1)\nstate['b'] = 2\n'b'"),
+            ),
+            _cm("check-merge", "assert state == {'seed': 0, 'a': 1, 'b': 2}\n'merged'"),
+            calls(
+                tool_call(
+                    "code_mode",
+                    "ba",
+                    code="tool('sync.barrier', group='size', slot=0)\nstate['a'] = 'a' * 40000",
+                ),
+                tool_call(
+                    "code_mode",
+                    "bb",
+                    code="tool('sync.barrier', group='size', slot=1)\nstate['b'] = 'b' * 40000",
+                ),
+            ),
+            _cm("seed-epoch", "state['old'] = 1\n'old'", reset_state=True),
+            calls(
+                tool_call(
+                    "code_mode",
+                    "stale",
+                    code="tool('sync.barrier', group='epoch', slot=0)\nstate['stale'] = 42",
+                ),
+                tool_call("code_mode", "reset-call", code="assert state == {}\nstate['fresh'] = 99", reset_state=True),
+            ),
+            _cm("check-epoch", "assert state == {'fresh': 99}\n'guarded'"),
+            answer("done"),
+        ],
+    )
+    sync_tk = adapt_toolkit(Toolkit(name="sync", tools=[barrier]), key="sync")
+    _, record = await _run(model, authority, sync_tk, hooks=LoopHooks(tool_middleware=(coordinate_reset,)))
+    assert "Result: merged" in _result(record, 3)
+    assert sorted(bool(record.tools[i].is_error) for i in (4, 5)) == [False, True]
+    assert record.failing_tools == {}
+    assert "Result: guarded" in _result(record, 9)
+
+
+@pytest.mark.asyncio
+async def test_state_isolation_across_runs_cached_toolkit_team_members_and_subagents(
+    authority: DetachedRequesterContext,
+) -> None:
+    """State never leaks across separate runs sharing a cached CodeModeTools, team members, or subagents."""
+    shared = adapt_toolkit(CodeModeTools(), key="code_mode")
+
+    async def run_shared(
+        model: ScriptedModel,
+        *extra: AdaptedToolkit,
+        hooks: LoopHooks = NO_HOOKS,
+        agent: str = "code",
+    ) -> RunRecord:
+        run = replace(
+            context(),
+            user_id=authority.requester_id,
+            session=ConversationSession(session_id="session-1", kind="agent", owner_id=agent),
+        )
+        _, rec = await collect(
+            run_agent(
+                replace(spec(model, shared, *extra), id=agent),
+                [Message(role="user", content="go")],
+                ctx=run,
+                hooks=hooks,
+                persist=None,
+                request_template=EMPTY_REQUEST,
+            ),
+        )
+        assert rec.status is RunStatus.completed
+        return rec
+
+    assert "Result: r1" in _result(await run_shared(_script("assert state == {}\nstate['run'] = 1\n'r1'")))
+    assert "Result: r2" in _result(await run_shared(_script("assert state == {}\nstate['run'] = 2\n'r2'")))
+    m1 = await run_shared(
+        _script("assert state == {}\nstate['m'] = 'a'\n'ma'"),
+        hooks=LoopHooks(tool_middleware=(_as_member("code", "m-a"),)),
+    )
+    m2 = await run_shared(
+        _script("assert state == {}\nstate['m'] = 'b'\n'mb'"),
+        hooks=LoopHooks(tool_middleware=(_as_member("leader", "m-b"),)),
+        agent="leader",
+    )
+    assert "Result: ma" in _result(m1)
+    assert "Result: mb" in _result(m2)
+
+    async def run_child() -> str:
+        child_rec = await run_shared(
+            _script("assert state == {}\nstate['scope'] = 'child'\n'child-ok'"),
+            agent="leader",
+        )
+        assert "Result: child-ok" in _result(child_rec)
+        return "child-done"
+
+    parent_model = ScriptedModel(
+        [
+            _cm("p0", "state['scope'] = 'parent'\nassert tool('sub.run_child') == 'child-done'\n'p0'"),
+            _cm("p1", "assert state == {'scope': 'parent'}\n'isolated'"),
+            answer("done"),
+        ],
+    )
+    parent_rec = await run_shared(parent_model, adapt_toolkit(Toolkit(name="sub", tools=[run_child]), key="sub"))
+    assert "Result: isolated" in _result(parent_rec, 1)
+
+
+@pytest.mark.asyncio
+async def test_state_and_media_do_not_leak_to_run_record_or_tool_calls_jsonl(
+    authority: DetachedRequesterContext,
+) -> None:
+    """State values and raw/failed media payloads stay out of tool_calls.jsonl and persisted RunRecord."""
+    authority.config.debug.log_llm_requests = True
+    private_value = "private-state-value-98765"
+    ok_bytes, failed_bytes = b"OK-IMG-SECRET-BYTES", b"FAILED-IMG-SECRET-BYTES"
+
+    def fetch() -> ToolValue:
+        return ToolValue(content=private_value, images=(Image(id="ok-img", content=ok_bytes, mime_type="image/png"),))
+
+    def fail_pic() -> ToolOutcome:
+        return ToolOutcome(
+            content="no",
+            is_error=True,
+            images=(Image(id="fail-img", content=failed_bytes, mime_type="image/png"),),
+        )
+
+    store_code = (
+        f"{_REFUSAL}\nstate['k'] = tool('data.fetch')['content']\nrefusal(lambda: tool('data.fail_pic'), 'f')\n'ok'"
+    )
+    model = ScriptedModel([_cm("store", store_code), _cm("use", "len(state['k'])"), answer("done")])
+    policy = build_tool_hook_middleware(HookBindings(), authority.config, authority.runtime_paths)
+    data = adapt_toolkit(Toolkit(name="data", tools=[fetch, fail_pic]), key="data")
+    with recording_tool_calls(None):
+        _, record = await _run(model, authority, data, hooks=LoopHooks(tool_middleware=(policy,)))
+    assert f"Result: {len(private_value)}" in _result(record, 1)
+    stored = json.dumps(record.to_dict())
+    log = (authority.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl").read_text(encoding="utf-8")
+    assert private_value not in stored
+    assert private_value not in log
+    for raw in (ok_bytes, failed_bytes):
+        assert raw.decode() not in log
+        assert base64.b64encode(raw).decode() not in log
+    assert failed_bytes.decode() not in stored
+    assert base64.b64encode(failed_bytes).decode() not in stored
