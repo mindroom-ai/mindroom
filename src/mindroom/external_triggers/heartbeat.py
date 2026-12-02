@@ -155,7 +155,10 @@ class ExternalTriggerHeartbeatMonitor:
             client=client,
             snapshot=snapshot,
             text=f"⚠️ Trigger `{latest.trigger_id}` has gone quiet: no heartbeat {since}.",
+            status="failed",
             conversation_reader=bot.conversation_reader,
+            error_code="heartbeat_missed",
+            detail=f"No heartbeat {since}.",
             transaction_id=f"mindroom-heartbeat-quiet:{latest.uid}:{anchor}",
         )
         return event_id is not None

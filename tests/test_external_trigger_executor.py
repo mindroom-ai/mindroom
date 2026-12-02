@@ -37,6 +37,7 @@ from tests.matrix_state_helpers import save_matrix_state
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import Literal
 
 
 def _config(tmp_path: Path) -> Config:
@@ -485,7 +486,27 @@ async def test_execute_external_trigger_reopen_on_fire_ordering_skips_and_resili
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("new_thread", [False, True], ids=["fixed-thread", "per-fire"])
-async def test_heartbeat_notice_does_not_reopen_thread(monkeypatch: pytest.MonkeyPatch, new_thread: bool) -> None:
+@pytest.mark.parametrize(
+    ("status", "error_code", "detail", "expected_fields"),
+    [
+        (
+            "failed",
+            "heartbeat_missed",
+            "No heartbeat yet.",
+            {"error_code": "heartbeat_missed", "detail": "No heartbeat yet."},
+        ),
+        ("recovered", "", "", {}),
+    ],
+    ids=["failed", "recovered"],
+)
+async def test_heartbeat_notice_does_not_reopen_thread(
+    monkeypatch: pytest.MonkeyPatch,
+    new_thread: bool,
+    status: Literal["failed", "recovered"],
+    error_code: str,
+    detail: str,
+    expected_fields: dict[str, str],
+) -> None:
     """Notices never generate tag transitions, even when normal deliveries reopen the thread."""
     snapshot = _snapshot(
         room_id="campground",
@@ -504,6 +525,9 @@ async def test_heartbeat_notice_does_not_reopen_thread(monkeypatch: pytest.Monke
         client=client,
         snapshot=snapshot,
         text="Still waiting.",
+        status=status,
+        error_code=error_code,
+        detail=detail,
         conversation_reader=reader,
         transaction_id="heartbeat-tx",
     )
@@ -513,6 +537,13 @@ async def test_heartbeat_notice_does_not_reopen_thread(monkeypatch: pytest.Monke
     assert send.await_args.args[:2] == (client, "!fixed:localhost")
     assert send.await_args.kwargs == {"transaction_id": "heartbeat-tx"}
     content = send.await_args.args[2]
+    assert content[SOURCE_KIND_KEY] == "trigger_health"
+    assert content["io.mindroom.trigger_health"] == {
+        "status": status,
+        "trigger_id": snapshot.trigger_id,
+        **expected_fields,
+    }
+    assert source_kind_from_content(content) is None
     assert PER_FIRE_THREAD_ROOT_KEY not in content
     if new_thread:
         reader.latest_thread_event_id.assert_not_awaited()
