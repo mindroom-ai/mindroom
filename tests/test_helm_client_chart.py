@@ -186,6 +186,30 @@ def test_client_chart_serves_pairing_notices_and_app_links_like_the_image(base_p
 
 
 @pytest.mark.parametrize("base_path", ["/", "/chat"])
+def test_client_chart_returns_404_for_unserved_provisioning_routes(base_path: str) -> None:
+    """Origin-root provisioning requests must not fall through to the SPA or build files."""
+    prefix = base_path.rstrip("/")
+    asset = "assets/app-1a2b.js"
+    provisioning_paths = [f"/v1/local-mindroom/{path}" for path in ("connections", "check-agents", asset)]
+    responses = _serve(
+        _client_nginx_conf(f"basePath={base_path}", "nginx.ipv6=false"),
+        {
+            "/usr/share/nginx/html/index.html": "app shell",
+            f"/usr/share/nginx/html/{asset}": "app bundle",
+        },
+        [*provisioning_paths, f"{prefix}/connections", f"{prefix}/{asset}"],
+        (),
+    )
+
+    for path in provisioning_paths:
+        status, body = responses[path]
+        assert status == "404", path
+        assert "app shell" not in body, path
+    assert responses[f"{prefix}/connections"] == ("200", "app shell")
+    assert responses[f"{prefix}/{asset}"] == ("200", "app bundle")
+
+
+@pytest.mark.parametrize("base_path", ["/", "/chat"])
 def test_client_chart_answers_404_below_the_files_a_gateway_makes_public(base_path: str) -> None:
     """A gateway rule that makes a file public also covers every path below it.
 

@@ -246,6 +246,11 @@ server {
   }
 {{- end }}
 
+  # Do not serve the SPA shell for provisioning routes when the provisioning service is absent.
+  location ^~ /v1/local-mindroom/ {
+    return 404;
+  }
+
   # index.html loads /runtime-config.js from the origin root regardless of basePath.
   location = /runtime-config.js {
     default_type application/javascript;
