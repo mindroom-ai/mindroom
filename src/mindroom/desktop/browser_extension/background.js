@@ -506,7 +506,8 @@ async function handleRpc(method, params = {}) {
       const tab = await chrome.tabs.get(params.tabId);
       const url = tab.url || tab.pendingUrl || "";
       if (!isAttachableUrl(url)) throw new Error(`Cannot attach to restricted browser URL: ${url || "(empty)"}`);
-      return { tabId: params.tabId, targetInfo: await attachTabDebugger(params.tabId) };
+      const targetInfo = await attachTabDebugger(params.tabId);
+      return { tabId: params.tabId, targetInfo, agentCreated: agentCreatedTabs.has(params.tabId) };
     }
     case "tabs.detach":
       await detachTabDebugger(params.tabId);
@@ -655,7 +656,7 @@ chrome.tabs.onCreated.addListener(async (tab) => {
       sendMessage({
         t: "event",
         method: "chrome.tabs.onPopupAttached",
-        params: [{ tabId: tab.id, openerTabId: tab.openerTabId, targetInfo }],
+        params: [{ tabId: tab.id, openerTabId: tab.openerTabId, targetInfo, agentCreated: agentCreatedTabs.has(tab.id) }],
       });
     })
     .catch(() => {});
@@ -730,7 +731,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           throw new Error("This page cannot be attached.");
         }
         const targetInfo = await attachTabDebugger(activeTab.id);
-        sendMessage({ t: "event", method: "extension.userAttachTab", params: [{ tabId: activeTab.id, targetInfo }] });
+        sendMessage({
+          t: "event",
+          method: "extension.userAttachTab",
+          params: [{ tabId: activeTab.id, targetInfo, agentCreated: agentCreatedTabs.has(activeTab.id) }],
+        });
         return await buildPopupStatus();
       }
       case "detachTab":

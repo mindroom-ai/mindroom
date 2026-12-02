@@ -128,6 +128,7 @@ class SimulatedChromeExtension:
         self._next_group_id = 100
 
         self.attach_calls = self.detach_all_calls = self.chunked_frames_sent = self.child_commands_routed = 0
+        self.list_tabs_calls = 0
         self.detach_all_close_flags: list[bool] = []
         self.child_sessions_seen: set[str] = set()
 
@@ -408,16 +409,18 @@ class SimulatedChromeExtension:
         info = await self._cdp_send("Target.getTargetInfo", {"targetId": target_id})
         return dict(info.get("targetInfo") or self._target_infos.get(target_id, {}))
 
-    async def trigger_user_attach_tab(self, tab_id: int) -> None:
+    async def trigger_user_attach_tab(self, tab_id: int, *, include_ownership: bool = False) -> None:
         """Simulate the user clicking 'Attach Active Tab' in the extension popup."""
-        target_info = await self._attach_tab_cdp(tab_id)
-        await self._uds_send(
-            {
-                "t": "event",
-                "method": "extension.userAttachTab",
-                "params": [{"tabId": tab_id, "targetInfo": target_info}],
-            },
-        )
+        payload = {"tabId": tab_id, "targetInfo": await self._attach_tab_cdp(tab_id)}
+        if include_ownership:
+            payload["agentCreated"] = tab_id in self._agent_created_tabs
+        await self._uds_send({"t": "event", "method": "extension.userAttachTab", "params": [payload]})
+
+    async def navigate_as_user(self, tab_id: int, url: str) -> None:
+        """Navigate directly in Chromium without announcing the tab to the relay."""
+        await self._attach_tab_cdp(tab_id)
+        result = await self._cdp_send("Page.navigate", {"url": url}, session_id=self._tab_to_cdp_sid[tab_id])
+        assert "errorText" not in result, result
 
     async def _handle_rpc(self, msg: dict[str, Any]) -> None:
         req_id, method, params = msg["id"], msg["method"], msg.get("params") or {}
@@ -458,6 +461,7 @@ class SimulatedChromeExtension:
             await self._cdp_send(params["method"], params.get("params") or {}, session_id=target_sid, on_done=_on_done)
 
     async def _rpc_tabs_list(self, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        self.list_tabs_calls += 1
         targets = (await self._cdp_send("Target.getTargets", {})).get("targetInfos", [])
         out = []
         for info in targets:

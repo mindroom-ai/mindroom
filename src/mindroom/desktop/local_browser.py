@@ -624,9 +624,20 @@ class LocalPlaywrightDesktopBrowser:
         raise PlaywrightBrowserError(msg)
 
     async def _ensure_bound_tab_guards(self, tab: pc.BrowserTabState) -> None:
+        extension = self._extension
+        if (
+            extension is not None
+            and tab.page not in self.owned_pages
+            and not extension.has_known_ownership(tab.target_id)
+        ):
+            # LEGACY_COMPAT: Browser extension attaches without ownership metadata.
+            # Legacy format: Attach messages omit agentCreated, leaving the target's ownership unknown.
+            # Last legacy release: Browser extension v1.1.0; v1.2.0 sends agentCreated on attach.
+            # Handling: Read tabs.list before dispatch so agent-created tabs regain network guards.
+            # Coverage: tests/test_desktop_extension_cdp_relay.py::test_extension_e2e_guards_popup_reattach_before_listing
+            await extension.list_tabs()
         if self._mode in {"cdp", "extension"} and (
-            tab.page in self.owned_pages
-            or (self._extension is not None and self._extension.is_target_owned(tab.target_id))
+            tab.page in self.owned_pages or (extension is not None and extension.is_target_owned(tab.target_id))
         ):
             self.owned_pages.add(tab.page)
             tab.owns_tab = True

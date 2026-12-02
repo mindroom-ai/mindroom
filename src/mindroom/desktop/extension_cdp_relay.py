@@ -44,6 +44,7 @@ class _TabSession:
     session_id: str
     target_id: str
     target_info: dict[str, Any]
+    agent_created: bool | None = None
     announced: bool = False
 
 
@@ -79,7 +80,7 @@ class ExtensionCDPRelay:
         peer: ExtensionPeer,
         *,
         rpc_timeout_seconds: float = 30.0,
-        on_before_attach_event: Callable[[int], None] | None = None,
+        on_before_attach_event: Callable[[int, bool | None], None] | None = None,
         on_tab_detached: Callable[[int, str], None] | None = None,
         on_tab_removed: Callable[[int], None] | None = None,
         on_peer_disconnect: Callable[[], None] | None = None,
@@ -200,8 +201,8 @@ class ExtensionCDPRelay:
                     self._emit_attached(existing)
                 return dict(existing.target_info)
             response = await self._rpc("tabs.attach", {"tabId": chrome_tab_id})
-            raw_info = response.get("targetInfo") if isinstance(response, dict) else {}
-            session = self._register_tab_session(chrome_tab_id, raw_info if isinstance(raw_info, dict) else {})
+            payload = response if isinstance(response, dict) else {}
+            session = self._register_tab_session(chrome_tab_id, payload)
             if self._auto_attach:
                 self._emit_attached(session)
             return dict(session.target_info)
@@ -269,19 +270,21 @@ class ExtensionCDPRelay:
         session.announced = True
         if self._on_before_attach_event is not None:
             with suppress(Exception):
-                self._on_before_attach_event(session.chrome_tab_id)
+                self._on_before_attach_event(session.chrome_tab_id, session.agent_created)
         params = {"sessionId": session.session_id, "targetInfo": session.target_info, "waitingForDebugger": False}
         self._enqueue_ws_event({"method": "Target.attachedToTarget", "params": params})
 
     def _register_tab_session(
         self,
         chrome_tab_id: int,
-        raw_info: dict[str, Any],
+        payload: dict[str, Any],
         *,
         opener_target_id: str | None = None,
     ) -> _TabSession:
         if (existing := self._tab_sessions.get(chrome_tab_id)) is not None:
             return existing
+        raw_info = payload["targetInfo"] if isinstance(payload.get("targetInfo"), dict) else {}
+        owned = value if isinstance(value := payload.get("agentCreated"), bool) else None
         raw_tid = raw_info.get("targetId")
         target_id = raw_tid if isinstance(raw_tid, str) and raw_tid else f"tab-{uuid4().hex[:12]}"
         if target_id in self._target_to_tab:
@@ -298,7 +301,7 @@ class ExtensionCDPRelay:
             "browserContextId": raw_ctx if isinstance(raw_ctx, str) and raw_ctx else "default",
             **({"openerId": opener_target_id} if opener_target_id else {}),
         }
-        session = _TabSession(chrome_tab_id, f"mr-tab-{uuid4().hex[:16]}", target_id, normalized)
+        session = _TabSession(chrome_tab_id, f"mr-tab-{uuid4().hex[:16]}", target_id, normalized, agent_created=owned)
         self._tab_sessions[chrome_tab_id] = session
         self._session_to_tab[session.session_id] = chrome_tab_id
         self._target_to_tab[target_id] = chrome_tab_id
@@ -460,8 +463,7 @@ class ExtensionCDPRelay:
                 "active": params.get("background") is False,
             }
             created = await self._rpc("tabs.create", rpc_params)
-            raw_info = created.get("targetInfo") if isinstance(created, dict) else {}
-            session = self._register_tab_session(int(created["tabId"]), raw_info if isinstance(raw_info, dict) else {})
+            session = self._register_tab_session(int(created["tabId"]), {**created, "agentCreated": True})
             self._emit_attached(session)
             return {"targetId": session.target_id}
 
@@ -652,12 +654,11 @@ class ExtensionCDPRelay:
     async def _attach_from_event(self, payload: dict[str, Any]) -> None:
         if not _is_int(tab_id := payload.get("tabId")):
             return
-        raw_info = payload["targetInfo"] if isinstance(payload.get("targetInfo"), dict) else {}
         opener_id = payload.get("openerTabId")
         async with self._attach_gate:
             opener = self._tab_sessions.get(opener_id) if _is_int(opener_id) else None
             opener_tid = opener.target_id if opener else None
-            session = self._register_tab_session(tab_id, raw_info, opener_target_id=opener_tid)
+            session = self._register_tab_session(tab_id, payload, opener_target_id=opener_tid)
             if self._auto_attach:
                 self._emit_attached(session)
 
