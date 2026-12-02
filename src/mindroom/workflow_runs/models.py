@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from mindroom.script_runs.models import utc_timestamp
+from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -123,7 +124,7 @@ class WorkflowRun:
     error: str | None = None
     created_at: str = field(default_factory=utc_timestamp)
     finished_at: str | None = None
-    hook_source: str | None = None
+    turn_restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
 
     @property
     def entry(self) -> Literal["workflow"]:

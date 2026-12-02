@@ -33,7 +33,11 @@ from mindroom.reactive_triggers.dispatch import (
     dispatch_reactive_trigger,
 )
 from mindroom.reactive_triggers.github_pr import GitHubPRPoller
-from mindroom.reactive_triggers.matching import is_reactive_trigger_event_content, matches_room_message
+from mindroom.reactive_triggers.matching import (
+    is_reactive_trigger_event_content,
+    matches_room_message,
+    observed_room_message_denials,
+)
 from mindroom.reactive_triggers.models import (
     ExternalEventSourceSpec,
     FiringRecord,
@@ -58,6 +62,7 @@ from mindroom.thread_tags import (
     parse_thread_tag_record,
     parse_thread_tag_state_key,
 )
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY
 
 if TYPE_CHECKING:
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
@@ -353,6 +358,13 @@ class ReactiveTriggerService:
         if event.source_type != "external_event" or event.source_id != source_id:
             msg = f"Event source_type/source_id mismatch for {source_id!r}"
             raise ValueError(msg)
+        event = event.model_copy(
+            update={
+                "denied_capabilities": tuple(
+                    sorted({AUTOMATION_WRITE_CAPABILITY, *source.denied_capabilities, *event.denied_capabilities}),
+                ),
+            },
+        )
         effective_dedupe_key = event.event_id if dedupe_key is None else dedupe_key.strip()
         if not effective_dedupe_key:
             msg = "dedupe_key must not be empty"
@@ -1125,6 +1137,14 @@ class ReactiveTriggerService:
             thread_id=msg.thread_id,
             actor=msg.sender,
             text=msg.body,
+            denied_capabilities=observed_room_message_denials(
+                msg.sender,
+                msg.content,
+                config=config,
+                runtime_paths=self.runtime_paths,
+            )
+            if rule.source.include_bots
+            else (),
             data={
                 "room_id": source_room_id,
                 "event_id": msg.event_id,
@@ -1322,6 +1342,7 @@ class ReactiveTriggerService:
                 target_bot=self.bots().get(rule.target.agent),
                 source_bot=self._pick_bot_for_source(rule),
                 config=dispatch_config,
+                config_provider=self.config_provider,
                 runtime_paths=self.runtime_paths,
                 memberships=self.memberships,
                 event_sources=self.event_sources,

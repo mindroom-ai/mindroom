@@ -42,7 +42,7 @@ from mindroom.script_runs.manager import ScriptRunManagerError
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.tool_jobs import runtime as job_runtime_module
 from mindroom.tool_jobs.execution import assembled_job_tools
-from mindroom.tool_jobs.follow_ups import follow_up_watch_hook_source
+from mindroom.tool_jobs.follow_ups import follow_up_turn_restrictions
 from mindroom.tool_jobs.publication import _job_state
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import BackgroundJob
@@ -50,6 +50,7 @@ from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_toolkit, toolkit_function_names
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
 from mindroom.workflow_runs.limits import WorkflowLimits, ceiling
 from mindroom.workflow_runs.models import WorkflowRunState
 from mindroom.workflow_runs.start import reserve_workflow
@@ -1195,30 +1196,33 @@ async def test_resume_registers_a_new_job_when_the_old_one_ended(stack: Workflow
 @pytest.mark.asyncio
 async def test_resume_from_watch_turn_tightens_run_and_later_human_attempts(stack: WorkflowStack) -> None:
     """A human resume inherits the workflow's restriction in both its attempt and its background follow-up."""
+    human = stack.context
+    automation = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
+    slack = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
+    all_denials = TurnRestrictions(automation.denied | slack.denied)
+    stack.context = replace(human, turn_restrictions=automation)
     await _started(stack)
     await stack.finish_attempt("First attempt")
-    human = stack.context
-    hook_source = "event_source:slack"
-    stack.context = replace(human, hook_source=hook_source)
+    stack.context = replace(human, turn_restrictions=slack)
     run = await stack.resume(stack.run_id)
-    assert run.hook_source == stack.attempt.hook_source == hook_source
+    assert run.turn_restrictions == stack.attempt.turn_restrictions == all_denials
     await stack.finish_attempt("Watch attempt")
     stack.context = human
     handle = json.loads(await stack.call("workflow_write", action="resume", run_id=stack.run_id))
     await stack.until(lambda: stack.store.get_run(stack.run_id).attempt == 3)
     run = stack.store.get_run(stack.run_id)
-    assert run.hook_source == stack.attempt.hook_source == hook_source
+    assert run.turn_restrictions == stack.attempt.turn_restrictions == all_denials
     await stack.finish_attempt("Human resume report")
     await wait_for_status(stack.jobs, handle["job_id"], "completed")
     job = stack.jobs.retained_job(handle["job_id"])
     assert job is not None
-    assert follow_up_watch_hook_source((job,)) == hook_source
+    assert follow_up_turn_restrictions((job,)) == all_denials
 
     bot = MagicMock(admit_job_follow_up=AsyncMock())
     stack.coordinator.bot_provider = lambda _name: bot
     await stack.coordinator._admit_follow_ups(stack.jobs)
     bot.admit_job_follow_up.assert_awaited_once()
-    assert bot.admit_job_follow_up.await_args.kwargs == {"hook_source": hook_source}
+    assert bot.admit_job_follow_up.await_args.kwargs == {"turn_restrictions": all_denials}
 
 
 @pytest.mark.asyncio

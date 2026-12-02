@@ -46,6 +46,7 @@ from mindroom.matrix.thread_forks import with_fork_prefix
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.thread_summary.notices import set_initial_thread_summary
 from mindroom.tool_system.events import body_without_tool_markers, has_tool_trace, strip_visible_tool_markers
+from mindroom.turn_restrictions import turn_restrictions_extra_content
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -205,7 +206,7 @@ class MatrixMessageOperations:
             thread_id=thread_id,
             known_latest_thread_event_id=known_latest_thread_event_id,
         )
-        extra_content: dict[str, Any] = {}
+        extra_content: dict[str, Any] = turn_restrictions_extra_content(context.turn_restrictions, derived=True)
         if recipient_user_id is None:
             extra_content[SKIP_MENTIONS_KEY] = True
         else:
@@ -716,6 +717,7 @@ class MatrixMessageOperations:
             formatted_text = contact_verdict.text
         content = room_message_formatter(context.client, room_id, context.config, context.runtime_paths)(
             formatted_text,
+            extra_content=turn_restrictions_extra_content(context.turn_restrictions, derived=True) or None,
         )
         with _policy_approved(contact_verdict):
             delivered = await edit_message_result(

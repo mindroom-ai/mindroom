@@ -12,7 +12,7 @@ from mindroom.config.triggers import EVENT_SOURCE_ID_PATTERN
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Mapping
+    from collections.abc import Callable, Collection, Mapping
 
     import nio
 
@@ -27,15 +27,7 @@ logger = get_logger(__name__)
 _RESERVED_BUILTIN_SOURCE_IDS: frozenset[str] = frozenset({"slack"})
 
 _EVENT_SOURCE_HOOK_PREFIX = "event_source:"
-_GITHUB_EVENT_SOURCE_HOOK_PREFIX = "event_source:github:"
 _GITHUB_PR_WATCH_HOOK_PREFIX = "github_pr:"
-# LEGACY_COMPAT: Turns emitted by legacy slack/watches.py carried `slack-watch/<watch_id>` hook sources.
-# Legacy format: `hook_source` starting with `"slack-watch/"` on queued or resumed runs across upgrade.
-# Last legacy release: v2026.11.651; replacement: `event_source:slack` on reactive trigger dispatches.
-# Handling: Keep treating both `event_source:*` and `slack-watch/*` as watch-originated turns for mutation/write guards.
-# Coverage: tests/slack/test_toolkit.py::test_writes_refused_during_watch_turn,
-#   tests/test_event_source_seam.py::test_triggers_tool_registered_event_source_paused_test_history_and_watch_guard.
-LEGACY_SLACK_WATCH_HOOK_PREFIX = "slack-watch/"
 
 type ExternalMatchValue = str | bool | int | list[str]
 type ExternalBindingValue = str | bool | int
@@ -49,40 +41,6 @@ def event_source_hook_source(source_id: str) -> str:
 def github_pr_hook_source(webhook_source_id: str | None) -> str:
     """Return the provenance for a PR watch firing, including poll-only watches."""
     return f"{_GITHUB_PR_WATCH_HOOK_PREFIX}{webhook_source_id or 'poll'}"
-
-
-def github_event_source_hook_source(source_id: str) -> str:
-    """Stamp a YAML GitHub event source's kind and ID at delivery."""
-    return f"{_GITHUB_EVENT_SOURCE_HOOK_PREFIX}{source_id}"
-
-
-def github_event_source_id_from_hook_source(hook_source: str | None) -> str | None:
-    """Extract the source ID only when delivery established GitHub provenance."""
-    if hook_source and hook_source.startswith(_GITHUB_EVENT_SOURCE_HOOK_PREFIX):
-        return hook_source.removeprefix(_GITHUB_EVENT_SOURCE_HOOK_PREFIX).strip() or None
-    return None
-
-
-def is_event_source_watch_turn(hook_source: str | None) -> bool:
-    """Return whether ``hook_source`` marks an external event-source, Slack, or GitHub PR watch turn."""
-    return hook_source is not None and hook_source.startswith(
-        (_EVENT_SOURCE_HOOK_PREFIX, LEGACY_SLACK_WATCH_HOOK_PREFIX, _GITHUB_PR_WATCH_HOOK_PREFIX),
-    )
-
-
-def combine_watch_hook_sources(sources: Iterable[str | None]) -> str | None:
-    """Keep the strictest watch restrictions when work from multiple turns is combined."""
-    watches = dict.fromkeys(
-        source for source in sources if isinstance(source, str) and is_event_source_watch_turn(source)
-    )
-    slack = event_source_hook_source("slack")
-    for source in watches:
-        if source == slack or source.startswith(LEGACY_SLACK_WATCH_HOOK_PREFIX):
-            return source
-    if len(watches) > 1:
-        # Distinct non-Slack sources cannot safely inherit the GitHub watch_pr exception.
-        return github_pr_hook_source(None)
-    return next(iter(watches), None)
 
 
 class EventSourceInactiveError(RuntimeError):
@@ -150,6 +108,7 @@ class EventSource:
     default_thread_key_from_event: bool = False
     default_reopen_on_fire: bool = False
     private_room_only: bool = False
+    denied_capabilities: frozenset[str] = frozenset()
     default_max_fires_per_hour: int | None = None
 
     async def describe_for_user(self, ctx: EventSourceContext) -> EventSourceDescriptor | None:

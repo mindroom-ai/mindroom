@@ -20,8 +20,10 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from mindroom.tool_system.construction import ToolConstruction
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.toolkits import ToolkitFinishing
+    from mindroom.turn_restrictions import TurnRestrictions
 
 _TOOL_MARK = "__mindroom_tool__"
 
@@ -39,6 +41,9 @@ class ToolMark:
     offer_background_after: bool | None = None
     offer_output_path: bool | None = None
     read_only: bool = False
+    required_capability: str | Callable[[Mapping[str, Any]], str | None] | None = None
+    capability_verifier: Callable[[ToolRuntimeContext, Mapping[str, Any], TurnRestrictions], str | None] | None = None
+    capability_error_formatter: Callable[[str], str] | None = None
 
 
 def _marking[F](mark: ToolMark) -> Callable[[F], F]:
@@ -62,6 +67,9 @@ def tool[F](
     offer_background_after: bool | None = None,
     offer_output_path: bool | None = None,
     read_only: bool = False,
+    required_capability: str | Callable[[Mapping[str, Any]], str | None] | None = None,
+    capability_verifier: Callable[[ToolRuntimeContext, Mapping[str, Any], TurnRestrictions], str | None] | None = None,
+    capability_error_formatter: Callable[[str], str] | None = None,
 ) -> Callable[[F], F]: ...
 
 
@@ -75,6 +83,9 @@ def tool[F](
     offer_background_after: bool | None = None,
     offer_output_path: bool | None = None,
     read_only: bool = False,
+    required_capability: str | Callable[[Mapping[str, Any]], str | None] | None = None,
+    capability_verifier: Callable[[ToolRuntimeContext, Mapping[str, Any], TurnRestrictions], str | None] | None = None,
+    capability_error_formatter: Callable[[str], str] | None = None,
 ) -> F | Callable[[F], F]:
     """Mark a method as one of its toolkit's functions and return it unchanged, so it stays directly callable.
 
@@ -82,6 +93,8 @@ def tool[F](
     ``returns`` is a short hint about the return value for discovery, not shown in model tool definitions.
     ``offer_background_after`` and ``offer_output_path`` override the toolkit's defaults for advertising those reserved
     parameters in the schema. ``read_only=True`` promises the function can be replayed after it started.
+    ``required_capability`` names the permission a turn needs for the given arguments. A verifier may allow a
+    scoped exception, and an error formatter can preserve the tool's response format on refusal.
     A static or class method may be marked before or after it becomes one.
     """
     mark: Callable[[F], F] = _marking(
@@ -92,6 +105,9 @@ def tool[F](
             offer_background_after=offer_background_after,
             offer_output_path=offer_output_path,
             read_only=read_only,
+            required_capability=required_capability,
+            capability_verifier=capability_verifier,
+            capability_error_formatter=capability_error_formatter,
         ),
     )
     return mark if function is None else mark(function)

@@ -935,6 +935,7 @@ class TurnDispatcher:
                     prepared.dispatch.target.resolved_thread_id,
                     message=turn.event.body if turn.media_events else None,
                     requester_user_id=prepared.dispatch.requester_user_id,
+                    restrictions=turn.facts.restrictions,
                     extra_content=extra_content,
                     media_events=list(turn.media_events) or None,
                     handled_turn=None

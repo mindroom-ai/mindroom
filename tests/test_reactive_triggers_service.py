@@ -23,9 +23,11 @@ from mindroom.config.models import ModelConfig
 from mindroom.config.triggers import GitHubEventSourceConfig, TriggersConfig
 from mindroom.constants import (
     AGENT_AUTHORED_KEY,
+    HOOK_SOURCE_KEY,
     SOURCE_KIND_KEY,
     STREAM_STATUS_KEY,
     STREAM_STATUS_STREAMING,
+    TURN_RESTRICTIONS_KEY,
 )
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.event_journal import ConversationCursor, RefreshRequest, RoomPage, VisibleMessage
@@ -50,6 +52,7 @@ from mindroom.reactive_triggers import (
     TriggerEvent,
     TriggerTargetSpec,
 )
+from mindroom.reactive_triggers.matching import REACTIVE_TRIGGER_DEDUPE_KEY
 from mindroom.reactive_triggers.service import (
     _MAX_MESSAGES_PER_POLL,
     _REFETCH_WAIT_SECONDS,
@@ -58,6 +61,15 @@ from mindroom.reactive_triggers.service import (
     ReactiveTriggerService,
 )
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    GitHubPRScope,
+    TurnRestrictions,
+    github_allowed_repos_digest,
+    turn_restrictions_extra_content,
+    turn_restrictions_from_trusted_content,
+)
 from tests.conftest import (
     SETTLE_TIMEOUT_SECONDS,
     bind_runtime_paths,
@@ -2688,8 +2700,8 @@ async def test_include_bots_polling_and_dispatch_allow_other_mindroom_bot_and_bl
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-async def test_include_bots_polling_requires_persisted_account_and_rejects_synthetic_id(tmp_path: Path) -> None:
-    """Polling with include_bots=True accepts a bot's renamed persisted account and rejects its unconfigured synthetic ID."""
+async def test_include_bots_derives_only_trusted_managed_message_restrictions(tmp_path: Path) -> None:
+    """Only a managed sender carries restrictions through watch_room; a derived wake loses PR scope."""
     config = bind_runtime_paths(
         Config(
             agents={
@@ -2706,6 +2718,18 @@ async def test_include_bots_polling_requires_persisted_account_and_rejects_synth
     state.add_account("agent_helper", "renamed_helper", "pw", domain="localhost")
     save_matrix_state(state, runtime_paths)
 
+    restrictions = TurnRestrictions(
+        denied=frozenset({AUTOMATION_WRITE_CAPABILITY}),
+        github_pr_scope=GitHubPRScope(
+            source_id="gh",
+            requester_id=_OWNER,
+            agent_name="helper",
+            room_id=_ROOM_A,
+            thread_id=_THREAD_A,
+            allowed_repos_digest=github_allowed_repos_digest(["org/repo"]),
+        ),
+    )
+    wire = turn_restrictions_extra_content(restrictions)
     store = ReactiveTriggerStore(runtime_paths)
     page = RoomPage(
         messages=(
@@ -2714,18 +2738,33 @@ async def test_include_bots_polling_requires_persisted_account_and_rejects_synth
                 sender="@renamed_helper:localhost",
                 body="persisted bot message",
                 created_ts=20_100,
-                content_extra={AGENT_AUTHORED_KEY: True},
+                content_extra={AGENT_AUTHORED_KEY: True, **wire},
             ),
             _visible_message(
                 "$m_synthetic_spoof",
                 sender="@mindroom_helper:localhost",
                 body="unconfigured synthetic account",
                 created_ts=20_200,
+                content_extra=wire,
+            ),
+            _visible_message(
+                "$m_legacy_helper",
+                sender="@renamed_helper:localhost",
+                body="managed output queued before the upgrade",
+                created_ts=20_300,
+                content_extra={HOOK_SOURCE_KEY: "slack-watch/w1"},
+            ),
+            _visible_message(
+                "$m_human",
+                sender=_OWNER,
+                body="human cannot supply trusted restrictions",
+                created_ts=20_400,
+                content_extra=wire,
             ),
         ),
         refresh_pending=(),
         more=False,
-        last_cursor=ConversationCursor(created_ts=20_200, logical_event_id="$m_synthetic_spoof"),
+        last_cursor=ConversationCursor(created_ts=20_400, logical_event_id="$m_human"),
         stopped_at=None,
     )
     research_bot = _make_fake_bot(
@@ -2757,4 +2796,20 @@ async def test_include_bots_polling_requires_persisted_account_and_rejects_synth
         await service.poll_room_messages_once()
 
     due = store.list_due_firings()
-    assert [firing.dedupe_key for firing in due] == ["$m_persisted_helper"]
+    assert {firing.dedupe_key: set(firing.event.denied_capabilities) for firing in due} == {
+        "$m_persisted_helper": {AUTOMATION_WRITE_CAPABILITY},
+        "$m_legacy_helper": {AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY},
+        "$m_human": set(),
+    }
+    send = AsyncMock(return_value=DeliveredMatrixEvent(event_id="$wake", content_sent={}))
+    with (
+        patch("mindroom.reactive_triggers.dispatch.read_room_state", new=AsyncMock(return_value=snapshot)),
+        patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send),
+    ):
+        await service.drain_due_firings_once()
+    by_key = {call.args[2][REACTIVE_TRIGGER_DEDUPE_KEY]: call.args[2] for call in send.await_args_list}
+    assert turn_restrictions_from_trusted_content(by_key["$m_persisted_helper"]) == restrictions.derived()
+    assert turn_restrictions_from_trusted_content(by_key["$m_legacy_helper"]) == TurnRestrictions(
+        denied=frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),
+    )
+    assert TURN_RESTRICTIONS_KEY not in by_key["$m_human"]

@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
 from mindroom.workflow_runs import store as store_module
 from mindroom.workflow_runs.graph import graph_rows
 from mindroom.workflow_runs.models import (
@@ -868,7 +869,7 @@ def test_migrations_run_in_order_from_version_zero(
     path = tmp_path / "w.sqlite3"
     store = open_store(path)
     store.reserve_run(_run())
-    assert _schema_version(path) == store_module.SCHEMA_VERSION == 3
+    assert _schema_version(path) == store_module.SCHEMA_VERSION == 4
 
     calls: list[str] = []
 
@@ -1183,10 +1184,7 @@ def test_v1_to_v2_migration_adds_attempt_column_and_scopes_log_queries(open_stor
         cols = [row[1] for row in conn.execute("PRAGMA table_info(workflow_log)")]
         assert "attempt" not in cols
         for run, line in ((_run(_RUN_A, attempt=1), "legacy attempt 1"), (_run(_RUN_B, attempt=2), "legacy multi")):
-            values = {
-                **store_module._row_values(store_module.asdict(run), store_module._RUN_JSON_FIELDS),
-                "reservation_digest": "d",
-            }
+            values = store_module._run_values(run)
             store_module._insert(conn, "INSERT INTO workflow_runs", values)
             conn.execute(
                 "INSERT INTO workflow_log (run_id, created_at, text) VALUES (?, ?, ?)",
@@ -1216,19 +1214,31 @@ def test_v1_to_v2_migration_adds_attempt_column_and_scopes_log_queries(open_stor
     assert store.log(_RUN_A, attempt=2) == ["attempt 2"]
 
 
-def test_v2_migration_preserves_runs_and_adds_hook_source(open_store: OpenStore, tmp_path: Path) -> None:
-    """A pre-provenance database opens without guessing old origins and can persist new ones."""
+@pytest.mark.parametrize("schema", [2, 3])
+def test_migration_preserves_run_turn_restrictions(open_store: OpenStore, tmp_path: Path, schema: int) -> None:
+    """Known watch origins retain their denials without a scope; unknown origins stay unrestricted."""
     path = tmp_path / "workflow.sqlite3"
     with closing(WorkflowRunStore(path)) as legacy:
         legacy.reserve_run(_run())
     with closing(sqlite3.connect(path)) as connection, connection:
-        connection.execute("ALTER TABLE workflow_runs DROP COLUMN hook_source")
-        connection.execute("UPDATE workflow_schema SET version = 2")
+        connection.execute("ALTER TABLE workflow_runs DROP COLUMN turn_restrictions_json")
+        if schema == 3:
+            connection.execute("ALTER TABLE workflow_runs ADD COLUMN hook_source TEXT")
+            connection.execute("UPDATE workflow_runs SET hook_source = 'event_source:github:gh'")
+        connection.execute("UPDATE workflow_schema SET version = ?", (schema,))
 
     migrated = open_store(path)
-    assert migrated.get_run(_RUN_A).hook_source is None
-    migrated.reserve_run(_run(_RUN_B, hook_source="event_source:slack"))
-    assert open_store(path).get_run(_RUN_B).hook_source == "event_source:slack"
+    assert _schema_version(path) == 4
+    automation_denial = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
+    assert migrated.get_run(_RUN_A).turn_restrictions == (automation_denial if schema == 3 else TurnRestrictions())
+    migrated.reserve_run(_run(_RUN_B, turn_restrictions=automation_denial))
+    assert open_store(path).get_run(_RUN_B).turn_restrictions == automation_denial
+
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("UPDATE workflow_runs SET turn_restrictions_json = '{'")
+    assert migrated.get_run(_RUN_A).turn_restrictions == TurnRestrictions(
+        frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),
+    )
 
 
 def test_usage_summary_scopes_by_node_to_current_generations_while_keeping_totals(

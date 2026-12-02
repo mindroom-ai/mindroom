@@ -226,6 +226,9 @@ def _adapt_function(
             offer_output_path=toolkit.offer_output_path if offer_output_path is None else offer_output_path,
             allow_output_files=toolkit.allow_output_files,
             read_only=mark.read_only,
+            required_capability=mark.required_capability,
+            capability_verifier=mark.capability_verifier,
+            capability_error_formatter=mark.capability_error_formatter,
             entrypoint=validated_entrypoint(function) if derived else function,
         ),
     )

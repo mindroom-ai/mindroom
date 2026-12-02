@@ -30,6 +30,7 @@ from mindroom.external_triggers.policy import is_source_subscriber_allowed
 from mindroom.reactive_triggers.github_pr import nudge_github_pr_watches_for_webhook
 from mindroom.reactive_triggers.matching import lookup_data_key, matches_external_event
 from mindroom.reactive_triggers.models import ExternalEventSourceSpec, TriggerEvent
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -352,7 +353,12 @@ def fan_out_external_event(
 ) -> int:
     """Enqueue deduplicated firings for all matching, authorized, unexpired rules subscribed to source_id."""
     current_time = time.time() if now is None else now
-    verified_event = event.model_copy(update={"verified_source_kind": source.kind})
+    verified_event = event.model_copy(
+        update={
+            "verified_source_kind": source.kind,
+            "denied_capabilities": tuple(sorted({AUTOMATION_WRITE_CAPABILITY, *event.denied_capabilities})),
+        },
+    )
     matched_count = 0
     for rule in store.list_active_external_rules(source_id, current_time, registered=False):
         assert isinstance(rule.source, ExternalEventSourceSpec)

@@ -81,6 +81,7 @@ from mindroom.tool_system.worker_routing import (
     serialize_tool_execution_identity,
     worker_root_path,
 )
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
 from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.models import ConfiguredWorkerBackend, WorkerHandle, WorkerSpec
 from tests.authorization_helpers import make_test_tool_runtime_context
@@ -3853,24 +3854,17 @@ def test_live_resolver_reports_a_restarting_agent_runtime(tmp_path: Path, bot_st
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("hook_source", "turn_id", "parent_turn_id"),
-    [
-        pytest.param(None, None, None, id="human"),
-        pytest.param("github_pr:poll", None, None, id="watch"),
-        pytest.param("github_pr:poll", "existing-turn", "existing-parent", id="inline-watch"),
-    ],
-)
+@pytest.mark.parametrize("restricted_run", [False, True])
 async def test_live_resolver_rebuilds_exact_context_and_worker_authority(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    hook_source: str | None,
-    turn_id: str | None,
-    parent_turn_id: str | None,
+    restricted_run: bool,
 ) -> None:
     """The resolver rebuilds exact runtime, worker, and approval authority."""
     runtime_paths = _runtime_paths(tmp_path)
-    run = replace(_run(runtime_paths), hook_source=hook_source)
+    saved = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY})) if restricted_run else TurnRestrictions()
+    live = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
+    run = replace(_run(runtime_paths), turn_restrictions=saved)
     expected_context = make_test_tool_runtime_context(
         agent_name="watcher",
         requester_id=run.owner_user_id,
@@ -3880,8 +3874,10 @@ async def test_live_resolver_rebuilds_exact_context_and_worker_authority(
         client=MagicMock(),
         relations=make_relation_lookup(),
         conversation_reader=make_conversation_reader_mock(),
-        turn_id=turn_id,
-        parent_turn_id=parent_turn_id,
+        turn_id="existing-turn",
+        parent_turn_id="existing-parent",
+        hook_source="custom-hook",
+        turn_restrictions=live,
     )
     support = SimpleNamespace(build_context=MagicMock(return_value=expected_context))
     bot = SimpleNamespace(agent_name="watcher", running=True, tool_runtime_support=support)
@@ -3915,12 +3911,8 @@ async def test_live_resolver_rebuilds_exact_context_and_worker_authority(
         timeout_seconds=30.0,
     )
 
-    assert context.hook_source == hook_source
-    if hook_source is None:
-        assert context is expected_context
-    else:
-        assert context.turn_id == (turn_id or f"run:{run.run_id}")
-        assert context.parent_turn_id == (parent_turn_id or f"run:{run.run_id}")
+    assert context.turn_restrictions == TurnRestrictions(live.denied | saved.denied)
+    assert context == replace(expected_context, turn_restrictions=context.turn_restrictions)
     assert authority.worker_id == "worker-1"
     assert authority.worker_target.worker_scope is None
     assert decision.approved is True

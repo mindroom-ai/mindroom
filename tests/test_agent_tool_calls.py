@@ -33,7 +33,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_system import agent_tool_calls
-from mindroom.tool_system.authoring import Toolkit, current_call, passthrough_tool
+from mindroom.tool_system.authoring import Toolkit, current_call, passthrough_tool, tool
 from mindroom.tool_system.declarations import ApprovalAlias, ToolCategory, ToolFileAccess, ToolMetadata
 from mindroom.tool_system.invocation import ToolCall, current_tool_call
 from mindroom.tool_system.progress import structured_tool_result
@@ -47,6 +47,7 @@ from mindroom.tool_system.tool_access import ToolKey, UnknownToolError
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolGate, ToolOutcome, ToolValue
 from mindroom.tool_system.tool_hooks import run_async_entrypoint_blocking_call
 from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions, default_capability_denial_message
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import gc_paused, make_conversation_reader_mock, make_relation_lookup, test_runtime_paths
@@ -396,6 +397,34 @@ async def test_a_waiting_cli_call_stores_how_its_function_s_gate_pauses_it(
     keys = ("requires_confirmation", "approval_type", "external_execution_required")
     # A field left unset is not stored, and reads as None.
     assert (*(stored.get(key) for key in keys), stored["tool_args"]) == (*paused, {"value": 3})
+
+
+@pytest.mark.asyncio
+async def test_cli_refuses_restricted_tool_before_requesting_approval(tmp_path: Path) -> None:
+    """CLI admission never pauses a restricted write."""
+
+    @tool(required_capability=AUTOMATION_WRITE_CAPABILITY)
+    def action() -> None:
+        """Write only in a permitted turn."""
+        pytest.fail("Policy must prevent the body")
+
+    runtime = _runtime(tmp_path).with_turn_restrictions(TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY})))
+    catalog = agent_tool_calls.PreparedAgentToolCatalog(
+        run=RunContext(
+            run_id="run",
+            user_id="@alice:test",
+            session=ConversationSession(session_id="session", kind="agent", owner_id="helper"),
+        ),
+        authority=runtime,
+        store=None,
+        middleware=(),
+        max_tool_calls_per_turn=None,
+    )
+    await catalog.prepare(_authored([_function(action, gate=ToolGate.POLICY)], None))
+    [refused] = await _events(catalog, "actions", "action")
+    assert isinstance(refused, agent_tool_calls.AgentToolCallStep)
+    assert refused.call.is_error
+    assert refused.call.result == default_capability_denial_message(AUTOMATION_WRITE_CAPABILITY)
 
 
 @pytest.mark.asyncio

@@ -24,6 +24,7 @@ from mindroom.constants import (
     ROUTER_AGENT_NAME,
     SOURCE_KIND_KEY,
     STREAM_STATUS_KEY,
+    TURN_RESTRICTIONS_KEY,
 )
 from mindroom.custom_tools.matrix_api import MatrixApiTools, _MatrixSearchResponse
 from mindroom.custom_tools.matrix_helpers import check_rate_limit
@@ -33,6 +34,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
@@ -279,7 +281,7 @@ async def test_matrix_api_send_event_happy_path() -> None:
         pytest.param(
             {
                 "body": "* hello",
-                "m.new_content": {"body": "hello", ORIGINAL_SENDER_KEY: "@admin:localhost"},
+                "m.new_content": {"body": "hello", TURN_RESTRICTIONS_KEY: {"denied": [AUTOMATION_WRITE_CAPABILITY]}},
             },
             id="nested-edit",
         ),
@@ -465,9 +467,11 @@ async def test_matrix_api_send_event_room_message_names_the_human_requester(
     requester_id: str,
     acting_requester: str | None,
 ) -> None:
-    """Agents a raw message mentions must act for the human or bot account the agent answers, not for the agent."""
+    """Room messages carry denials independently of whom they act for, without propagating exemptions."""
     tool = MatrixApiTools()
     ctx = replace(_make_context(), requester_id=requester_id)
+    scope = GitHubPRScope("github", ctx.requester_id, ctx.agent_name, ctx.room_id, "$root", "1" * 64)
+    ctx = replace(ctx, turn_restrictions=TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope))
     ctx.config.bot_accounts = ["@telegram:localhost"]
     content = {
         "msgtype": "m.text",
@@ -484,7 +488,10 @@ async def test_matrix_api_send_event_room_message_names_the_human_requester(
     assert payload["status"] == "ok"
     sent = ctx.client.room_send.await_args.kwargs["content"]
     assert sent.get(ACTING_REQUESTER_KEY) == acting_requester
-    assert {key: value for key, value in sent.items() if key != ACTING_REQUESTER_KEY} == content
+    assert {key: value for key, value in sent.items() if key != ACTING_REQUESTER_KEY} == {
+        **content,
+        TURN_RESTRICTIONS_KEY: {"denied": [AUTOMATION_WRITE_CAPABILITY]},
+    }
 
 
 @pytest.mark.asyncio
@@ -543,7 +550,7 @@ async def test_matrix_api_send_event_room_message_preserves_matrix_error_details
 async def test_matrix_api_send_event_room_mode_edit_stays_room_level() -> None:
     """An edit of a room-level message has known membership, so it is sent."""
     tool = MatrixApiTools()
-    ctx = _make_context()
+    ctx = replace(_make_context(), turn_restrictions=TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY})))
     ctx.client.room_get_event.return_value = _event_response(
         event_id="$room-message",
         room_id="!room:localhost",
@@ -570,6 +577,14 @@ async def test_matrix_api_send_event_room_mode_edit_stays_room_level() -> None:
         )
 
     assert payload["status"] == "ok"
+    sent = ctx.client.room_send.await_args.kwargs["content"]
+    assert (
+        sent[TURN_RESTRICTIONS_KEY]
+        == sent["m.new_content"][TURN_RESTRICTIONS_KEY]
+        == {
+            "denied": [AUTOMATION_WRITE_CAPABILITY],
+        }
+    )
 
 
 @pytest.mark.asyncio

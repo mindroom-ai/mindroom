@@ -48,7 +48,6 @@ from mindroom.delegation.background import carried_job_cost
 from mindroom.dispatch_source import is_automation_source_kind
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import log_reply_error, model_error_labels
-from mindroom.event_sources import combine_watch_hook_sources
 from mindroom.final_delivery import (
     Cancelled,
     Completed,
@@ -155,7 +154,7 @@ from mindroom.tool_jobs.follow_ups import (
     follow_up_envelope,
     follow_up_jobs,
     follow_up_key,
-    follow_up_watch_hook_source,
+    follow_up_turn_restrictions,
 )
 from mindroom.tool_jobs.runtime import get_background_runtime, saved_jobs
 from mindroom.tool_system.agent_tools import room_turn_offers
@@ -173,6 +172,7 @@ from mindroom.turn_model import (
 from mindroom.turn_origin import SenderKind, TurnIntent
 from mindroom.turn_plan import has_turn_planners, resolve_turn_plan
 from mindroom.turn_record import RevisionSnapshotChangedError
+from mindroom.turn_restrictions import TurnRestrictions
 
 from .delivery_gateway import (
     FinalDeliveryRequest,
@@ -829,8 +829,10 @@ class ResponseRunner:
         """
         slot = current_slot()
         assert slot is not None, "a reply is claimed inside its span scope"
-        if request.follow_up_key is not None and not await self._follow_up_due(request):
-            return Unclaimed(UnclaimedReason.NOT_DUE)
+        if request.follow_up_key is not None:
+            if not await self._follow_up_due(request):
+                return Unclaimed(UnclaimedReason.NOT_DUE)
+            request = await self._tighten_follow_up_request(request)
         handle = await self.deps.replies.claim(
             sources=request.sources,
             room_id=request.room_id,
@@ -942,22 +944,12 @@ class ResponseRunner:
         key = follow_up_key(event, self.deps.agent_name)
         runtime = get_background_runtime(self.deps.runtime_paths)
         blocker = event.source.get("subagent_update") is True
-        jobs_hook = None
         if runtime is not None:
-            all_active = await runtime.active_blocker_jobs(key)
-            all_updates = await runtime.active_parent_update_jobs(key)
-            all_ended = await runtime.ended_jobs(key)
-            active, ended = follow_up_jobs(all_active), follow_up_jobs(all_ended)
+            active = follow_up_jobs(await runtime.active_blocker_jobs(key))
+            ended = follow_up_jobs(await runtime.ended_jobs(key))
             # The child can finish before the queued turn runs; then the normal collect prompt applies.
             blocker = bool(active) and (blocker or not ended)
-            # Jobs that cannot wake an automatic follow-up may still be reported or collected by one.
-            jobs_hook = follow_up_watch_hook_source((*all_active, *all_updates, *all_ended))
-        journal_hook = event.source.get("hook_source")
-        hook_source = combine_watch_hook_sources((journal_hook if isinstance(journal_hook, str) else None, jobs_hook))
-        # Persist restrictions from late jobs before the turn can collect them and then be replayed.
-        if hook_source is not None and hook_source != journal_hook:
-            await self.deps.replies.store.record_follow_up_hook_source(event.event_id, hook_source)
-        request = self._job_follow_up_request(key, event.event_id, blocker=blocker, hook_source=hook_source)
+        request = self._job_follow_up_request(key, event.event_id, blocker=blocker)
         fate = await self._generate_job_follow_up(request)
         if isinstance(fate, Unclaimed):
             await self.deps.settle_ignored_sources((event.event_id,))
@@ -1074,13 +1066,32 @@ class ResponseRunner:
         reply = await replies.for_sources((request.response_envelope.source_event_id,))
         return reply is not None and not reply.terminal
 
+    async def _tighten_follow_up_request(self, request: ResponseRequest) -> ResponseRequest:
+        """Persist the jobs' current denials before the locked turn can read or acknowledge them."""
+        key = request.follow_up_key
+        assert key is not None
+        envelope = request.response_envelope
+        restrictions = envelope.origin.restrictions
+        if (runtime := get_background_runtime(self.deps.runtime_paths)) is not None:
+            # Even jobs that cannot wake a follow-up may still be collected or send an update to it.
+            updates = await runtime.active_parent_update_jobs(key)
+            ended = await runtime.ended_jobs(key)
+            restrictions = TurnRestrictions.combine((restrictions, follow_up_turn_restrictions((*updates, *ended))))
+        restrictions = await self.deps.replies.store.record_follow_up_turn_restrictions(
+            envelope.source_event_id,
+            restrictions,
+        )
+        return replace(
+            request,
+            response_envelope=replace(envelope, origin=replace(envelope.origin, restrictions=restrictions)),
+        )
+
     def _job_follow_up_request(
         self,
         key: ConversationKey,
         follow_up_id: str,
         *,
         blocker: bool = False,
-        hook_source: str | None = None,
     ) -> ResponseRequest:
         """Build the turn that reports a conversation's ended jobs in a new reply; its start note lists the jobs."""
         prompt_name = "BACKGROUND_JOBS_SILENT_FOLLOW_UP_PROMPT" if key.silent else "BACKGROUND_JOBS_FOLLOW_UP_PROMPT"
@@ -1097,7 +1108,6 @@ class ResponseRunner:
             sender_id=self.deps.matrix_full_id,
             prompt=prompt,
             requester_entity_name=requester_entity_name,
-            hook_source=hook_source,
         )
         return ResponseRequest(
             thread_history=(),

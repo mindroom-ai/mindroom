@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.llm.media import File, named_by_resource
 from mindroom.llm.provider import ToolSpec
+from mindroom.turn_restrictions import default_capability_denial_message
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
@@ -18,6 +19,8 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import MediaKind
     from mindroom.llm.runs import ToolExecution
     from mindroom.tool_system.invocation import ToolMiddleware
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.turn_restrictions import TurnRestrictions
 
 type ToolkitClose = Callable[[], Awaitable[None]]
 type ToolkitConnect = Callable[[], Awaitable[ToolkitClose | None]]
@@ -114,6 +117,9 @@ class ToolFunction:
     allow_output_files: bool = True
     # Only tools explicitly proven not to mutate may be replayed after an uncertain outcome.
     read_only: bool = False
+    required_capability: str | Callable[[Mapping[str, Any]], str | None] | None = None
+    capability_verifier: Callable[[ToolRuntimeContext, Mapping[str, Any], TurnRestrictions], str | None] | None = None
+    capability_error_formatter: Callable[[str], str] | None = None
     entrypoint: Callable[..., Any]
     middleware: tuple[ToolMiddleware, ...] = ()
     bind_run: ToolRunBind | None = None
@@ -233,15 +239,42 @@ class ToolOutcome(ToolValue):
     fails it. ``counts_as_tool_failure`` says whether a failed outcome counts toward the agent loop's consecutive
     tool-failure circuit breaker (``False`` when the tool itself worked, such as a shell command exiting non-zero or
     timing out). ``refused_by`` is set only by the tool-call policy, for a call it refused before the body ran: a
-    plugin hook declined it, or the run's approval gate denied it; a failed outcome a tool answers with leaves it
+    plugin hook declined it, or approval or turn restrictions denied it; a failed outcome a tool answers with leaves it
     unset.
     """
 
     stop_after_call: bool = False
     is_error: bool = False
     counts_as_tool_failure: bool = True
-    refused_by: Literal["plugin_hook", "approval"] | None = None
+    refused_by: Literal["plugin_hook", "approval", "turn_restrictions"] | None = None
     saved_output: dict[str, object] | None = None
+
+
+def check_turn_restrictions(
+    restrictions: TurnRestrictions,
+    *,
+    function: ToolFunction,
+    arguments: Mapping[str, Any],
+    runtime_context: ToolRuntimeContext | None,
+) -> str | None:
+    """Refuse a denied capability unless its verifier admits a bound exception."""
+    required = function.required_capability
+    capability = required if isinstance(required, str) or required is None else required(arguments)
+    if not isinstance(capability, str) or not restrictions.denies(capability):
+        return None
+    if function.capability_verifier is not None and runtime_context is not None:
+        return function.capability_verifier(runtime_context, arguments, restrictions)
+    return default_capability_denial_message(capability)
+
+
+def turn_restrictions_refusal(function: ToolFunction, denial: str) -> ToolOutcome:
+    """Format the policy refusal in the tool's normal error format."""
+    formatter = function.capability_error_formatter
+    return ToolOutcome(
+        content=formatter(denial) if formatter else denial,
+        is_error=True,
+        refused_by="turn_restrictions",
+    )
 
 
 def tool_outcome(

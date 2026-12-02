@@ -48,7 +48,6 @@ from mindroom.event_journal import (
     job_delegation_id_from_payload,
     tool_job_updated_at_us,
 )
-from mindroom.event_sources import is_event_source_watch_turn
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
 from mindroom.shell.background_scope import bind_shell_background_scope
@@ -64,7 +63,9 @@ from mindroom.tool_jobs.instances import get_background_runtime, tool_job_instan
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.progress import cap_progress, tool_progress_reporter
+from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, parse_tool_execution_identity_payload
+from mindroom.turn_restrictions import TurnRestrictions, from_legacy_hook_source, parse_turn_restrictions
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Sequence
@@ -94,7 +95,9 @@ _JOB_PREFIX_PATTERN = re.compile(r"[a-f0-9]{8,63}")
 _JOB_SUMMARY_MAX_CHARS = 500
 PRE_EXECUTION_APPROVAL_KEY = "pre_execution_approval"
 SOURCE_TURN_KEY = "source_turn"
-WATCH_HOOK_SOURCE_KEY = "watch_hook_source"
+JOB_TURN_RESTRICTIONS_KEY = "turn_restrictions"
+FOLLOW_UP_ID_PREFIX = "job-follow-up:"
+_LEGACY_WATCH_HOOK_SOURCE_KEY = "watch_hook_source"
 _SOURCE_TURN_TEXT = ("automation_origin", "hook_source", "correlation_id", "turn_id")
 SOURCE_TURN_FIELDS = (*_SOURCE_TURN_TEXT, "message_received_depth")
 # Ended jobs, read or not, are deleted this long after their last change, once their originating turn has finished.
@@ -238,9 +241,43 @@ class BackgroundJob:
     progress: str | None = None
 
 
+def _saved_job_restrictions(payload: Mapping[str, object], legacy_key: str) -> TurnRestrictions:
+    # LEGACY_COMPAT: Job adapters with string watch provenance.
+    # Legacy format: `source_turn.hook_source` and/or a top-level `watch_hook_source` instead of typed restrictions.
+    # Last legacy release: v2026.12.80 is the newest native writer at implementation; replacement: unreleased.
+    # Handling: decode each location independently, using its legacy text only when its typed field is absent.
+    # Coverage: tests/test_tool_job_source_turn.py::test_job_restrictions_restore_from_each_adapter_format.
+    if JOB_TURN_RESTRICTIONS_KEY in payload:
+        return parse_turn_restrictions(payload[JOB_TURN_RESTRICTIONS_KEY])
+    legacy = payload.get(legacy_key)
+    return from_legacy_hook_source(legacy if isinstance(legacy, str) else None)
+
+
+def job_turn_restrictions(job: BackgroundJob) -> TurnRestrictions:
+    """Read the denials a job passes on to continuations and to a turn that reports it."""
+    source = job.adapter.get(SOURCE_TURN_KEY)
+    return TurnRestrictions.combine(
+        (
+            _saved_job_restrictions(source, "hook_source") if isinstance(source, Mapping) else None,
+            _saved_job_restrictions(job.adapter, _LEGACY_WATCH_HOOK_SOURCE_KEY),
+        ),
+    ).derived()
+
+
+def job_visible_to_current_follow_up(job: BackgroundJob) -> bool:
+    """Leave newly discovered, stricter jobs unread until a turn includes their restrictions."""
+    context = get_tool_runtime_context()
+    return (
+        context is None
+        or context.membership_turn_id is None
+        or not context.membership_turn_id.startswith(FOLLOW_UP_ID_PREFIX)
+        or job_turn_restrictions(job).denied <= context.turn_restrictions.denied
+    )
+
+
 def _admitted_operation(job: BackgroundJob) -> tuple[object, ...]:
     """A reattaching call matches the operation, not its provenance or approval phase."""
-    ignored = {SOURCE_TURN_KEY, WATCH_HOOK_SOURCE_KEY}
+    ignored = {SOURCE_TURN_KEY, JOB_TURN_RESTRICTIONS_KEY, _LEGACY_WATCH_HOOK_SOURCE_KEY}
     if job.kind == "tool":
         ignored.add(PRE_EXECUTION_APPROVAL_KEY)
     adapter = {key: value for key, value in job.adapter.items() if key not in ignored}
@@ -949,7 +986,11 @@ class ToolJobRuntime:
 
     def _visible(self, entry: _Entry, owner: ToolExecutionIdentity, depth: int) -> bool:
         """Whether a caller owns a job it may still access."""
-        return self._owns(entry.job, owner, depth) and self._grant(entry.job) == "allowed"
+        return (
+            self._owns(entry.job, owner, depth)
+            and self._grant(entry.job) == "allowed"
+            and job_visible_to_current_follow_up(entry.job)
+        )
 
     async def _parse_cold_rows(self, saved: Sequence[SavedToolJob]) -> tuple[BackgroundJob, ...]:
         """Parse saved rows absent from memory so hot entries always shadow DB snapshots."""
@@ -1008,7 +1049,7 @@ class ToolJobRuntime:
         owner: ToolExecutionIdentity,
         depth: int,
     ) -> tuple[_Entry, bool]:
-        if entry is None or not self._owns(entry.job, owner, depth):
+        if entry is None or not self._owns(entry.job, owner, depth) or not job_visible_to_current_follow_up(entry.job):
             raise JobUnavailableError(_UNAVAILABLE)
         grant = self._grant(entry.job)
         if grant == "denied":
@@ -1211,14 +1252,13 @@ class ToolJobRuntime:
         after it, with no await before the task's creation. A Stop of the job's reply that lands from here on has the
         effect a Stop has on a working job (`cancel_stopped_reply`): the job is refused its next approval.
         """
-        adapter_patch = None
-        if (
-            isinstance(entry.job.adapter, Mapping)
-            and SOURCE_TURN_KEY in entry.job.adapter
-            and SOURCE_TURN_KEY not in spec.adapter
-        ):
-            adapter_patch = {SOURCE_TURN_KEY: entry.job.adapter[SOURCE_TURN_KEY]}
+        adapter_patch: dict[str, object] = {}
+        if SOURCE_TURN_KEY in entry.job.adapter and SOURCE_TURN_KEY not in spec.adapter:
+            adapter_patch[SOURCE_TURN_KEY] = entry.job.adapter[SOURCE_TURN_KEY]
         job = _updated(entry.job, adapter=spec.adapter)
+        restrictions = TurnRestrictions.combine((job_turn_restrictions(entry.job), job_turn_restrictions(job)))
+        if restrictions.is_restricted:
+            adapter_patch[JOB_TURN_RESTRICTIONS_KEY] = restrictions.to_dict()
         # A job that goes on with the turn that waited for approvals still waits; any other works.
         await self._publish(
             entry,
@@ -1348,7 +1388,7 @@ class ToolJobRuntime:
         """Publish accepted ownership, then launch it unless its reply span was stopped; callers finish this first."""
         adapter_patch = None
         if (turn := self._source_turn()) is not None and (
-            self._continues(entry.job) or is_event_source_watch_turn(turn.get("hook_source"))
+            self._continues(entry.job) or parse_turn_restrictions(turn.get(JOB_TURN_RESTRICTIONS_KEY)).is_restricted
         ):
             adapter_patch = {SOURCE_TURN_KEY: turn}
         await self._publish(entry, entry.job, accepted=True, adapter_patch=adapter_patch)

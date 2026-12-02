@@ -34,6 +34,7 @@ from mindroom.routing_judgment import ResponderSelection
 from mindroom.teams.formation import TeamResolution
 from mindroom.thread_utils import AgentResponseDecision
 from mindroom.turn_record import TurnRecord
+from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.turns.dispatch import TurnDispatcher, _PreparedTextDispatch
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import (
@@ -200,6 +201,7 @@ class TestAgentBot(AgentBotTestBase):
             handled_turn=None,
             prompt_is_structured=False,
             mid_turn_mode=MidTurnMode.AUTO,
+            restrictions=TurnRestrictions(),
         )
 
     @pytest.mark.asyncio
@@ -567,6 +569,7 @@ class TestAgentBot(AgentBotTestBase):
             "general" if sender == ids["general"].full_id else None
         )
         ingress.sender_is_trusted_for_ingress_metadata.return_value = False
+        ingress.classify.return_value.restrictions = TurnRestrictions()
         resolver = MagicMock()
         resolver.build_message_target.return_value = MessageTarget.resolve(room.room_id, None, event.event_id)
         source_turn = TurnRecord.create([event.event_id])

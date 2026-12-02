@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from mindroom.commands.parsing import command_parser
@@ -14,6 +14,7 @@ from mindroom.dispatch_source import (
     is_visible_router_voice_echo_content,
 )
 from mindroom.turn_origin import TurnOrigin, classify_turn_origin
+from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
     from mindroom.commands.parsing import Command
@@ -61,6 +62,7 @@ class IngressFacts:
     aimed_at_owner: bool = False
     # Whether contact admission refused the event; only an active contact's agents can take turns in its room.
     contact_refused: bool = False
+    restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
 
     @property
     def routed_event_id(self) -> str | None:
@@ -137,6 +139,7 @@ class IngressFacts:
             acts_for_requester=self.acts_for_requester,
             routed=self._routed,
             automation_origin=self.automation_origin,
+            restrictions=self.restrictions,
         )
 
 

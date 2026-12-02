@@ -35,6 +35,8 @@ from mindroom.tool_system.runtime_context import (
     tool_runtime_context,
 )
 from mindroom.tool_system.tool_function import ToolGate
+from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions, default_capability_denial_message
 from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
@@ -392,12 +394,16 @@ async def test_scheduler_tool_edit_calls_backend() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("hook_source", [None, "event_source:github:gh"])
-async def test_scheduler_tool_list_calls_backend(hook_source: str | None) -> None:
+@pytest.mark.parametrize("restricted", [False, True])
+async def test_scheduler_tool_list_calls_backend(restricted: bool) -> None:
     """List action should call list_scheduled_tasks with correct arguments."""
-    tools = SchedulerTools()
     config = _general_config()
-    context = replace(_make_context(config), hook_source=hook_source)
+    context = replace(
+        _make_context(config),
+        turn_restrictions=TurnRestrictions(
+            denied=frozenset({AUTOMATION_WRITE_CAPABILITY}) if restricted else frozenset(),
+        ),
+    )
 
     with (
         patch(
@@ -406,9 +412,10 @@ async def test_scheduler_tool_list_calls_backend(hook_source: str | None) -> Non
         ) as mock_list,
         tool_runtime_context(context),
     ):
-        result = await tools.scheduler(action="list")
+        result = await _call("scheduler", {"action": "list"}, context=context)
 
-    assert "Scheduled Tasks" in result
+    assert result.status == "ok"
+    assert "Scheduled Tasks" in str(result.value)
     mock_list.assert_awaited_once_with(
         client=context.client,
         room_id=context.room_id,
@@ -420,22 +427,38 @@ async def test_scheduler_tool_list_calls_backend(hook_source: str | None) -> Non
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("backend", "args"),
+    ("name", "backend", "args"),
     [
-        ("schedule_task", {"action": "create", "message": "Check CI", "new_thread": False, "delay_seconds": 60}),
-        ("edit_scheduled_task", {"action": "edit", "task_id": "task", "message": "Check CI"}),
-        ("cancel_scheduled_task", {"action": "cancel", "task_id": "task"}),
+        (
+            "scheduler",
+            "schedule_task",
+            {"action": "create", "message": "Check CI", "new_thread": False, "delay_seconds": 60},
+        ),
+        ("scheduler", "edit_scheduled_task", {"action": "edit", "task_id": "task", "message": "Check CI"}),
+        ("scheduler", "cancel_scheduled_task", {"action": "cancel", "task_id": "task"}),
+        ("scheduler", "schedule_task", {"action": "unknown"}),
+        ("scheduler", "schedule_task", {}),
+        ("schedule_tool_call", "prepare_scheduled_call", {}),
+        ("run_scheduled_call", "run_scheduled_call", {"task_id": "task"}),
     ],
 )
-async def test_scheduler_watch_turn_refuses_mutation_before_backend(backend: str, args: dict[str, object]) -> None:
-    """A PR watch firing cannot create, edit, or cancel a task."""
-    context = replace(_make_context(_general_config()), hook_source="github_pr:poll")
+async def test_scheduler_watch_turn_refuses_mutation_before_backend(
+    name: str,
+    backend: str,
+    args: dict[str, object],
+) -> None:
+    """Restricted turns cannot change schedules or run scheduled calls, even with malformed arguments."""
+    context = replace(
+        _make_context(_general_config()),
+        turn_restrictions=TurnRestrictions(denied=frozenset({AUTOMATION_WRITE_CAPABILITY})),
+    )
     with (
         patch(f"mindroom.custom_tools.scheduler.{backend}", new_callable=AsyncMock) as mutate,
         tool_runtime_context(context),
-        pytest.raises(SchedulingError, match="Ask me in a new message to change or run scheduled tasks"),
     ):
-        await SchedulerTools().scheduler(**args)
+        result = await _call(name, args, context=context)
+    assert result.status == "denied"
+    assert result.failure_text == default_capability_denial_message(AUTOMATION_WRITE_CAPABILITY)
     mutate.assert_not_awaited()
 
 
@@ -512,13 +535,21 @@ async def test_scheduler_tool_validates_action_parameters(
         await tools.scheduler(**kwargs)  # type: ignore[arg-type]
 
 
-async def _call(name: str, arguments: dict[str, object]) -> CallResult:
-    """Run one scheduler function as an agent run calls it, under no tool-call policy."""
+async def _call(
+    name: str,
+    arguments: dict[str, object],
+    *,
+    context: ToolRuntimeContext | None = None,
+) -> CallResult:
+    """Run an adapted scheduler function, with live policy when a conversation is supplied."""
+    middleware = (
+        () if context is None else (build_tool_hook_middleware(context.hooks, context.config, context.runtime_paths),)
+    )
     return await run_tool_call(
         toolkit_offers(SchedulerTools(), name),
         arguments,
         ToolCallContext(run_id="run", session_id="session", call_id="call-1", user_id=None),
-        middleware=(),
+        middleware=middleware,
     )
 
 

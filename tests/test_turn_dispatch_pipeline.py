@@ -110,6 +110,7 @@ if TYPE_CHECKING:
 
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation, _Conversation
+    from mindroom.turn_restrictions import TurnRestrictions
 
 
 @pytest.fixture
@@ -950,6 +951,7 @@ class TestAgentBot(AgentBotTestBase):
             message: str | None = None,
             *,
             requester_user_id: str,
+            restrictions: TurnRestrictions,
             extra_content: dict[str, Any] | None = None,
             media_events: list[object] | None = None,
             handled_turn: TurnRecord | None = None,
@@ -959,6 +961,7 @@ class TestAgentBot(AgentBotTestBase):
             assert message is None
             assert mid_turn_mode is MidTurnMode.AUTO
             assert requester_user_id == "@user:localhost"
+            assert not restrictions.is_restricted
             assert extra_content is None
             assert media_events is None
             assert handled_turn is not None

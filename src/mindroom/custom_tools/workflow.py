@@ -13,13 +13,12 @@ from uuid import uuid4
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.constants import RuntimePaths  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.delegation.lifecycle import running_child_id, running_child_run
-from mindroom.event_sources import combine_watch_hook_sources
 from mindroom.matrix.event_types import WORKFLOW_ANSWER_EVENT_TYPE
 from mindroom.matrix.state import resolve_room_aliases
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload
 from mindroom.tool_jobs.runtime import (
-    WATCH_HOOK_SOURCE_KEY,
+    JOB_TURN_RESTRICTIONS_KEY,
     BackgroundOutcome,
     JobSpec,
     ManagedJobToolkit,
@@ -31,6 +30,7 @@ from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.invocation import current_tool_call
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, get_tool_runtime_context, tool_runtime_context
 from mindroom.tools.native_helpers import validate_action_params
+from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 from mindroom.workflow_runs.answers import handle_workflow_answer
 from mindroom.workflow_runs.limits import WorkflowLimits, ceiling, limit_reached, run_usage, validate_max_cost_usd
@@ -686,6 +686,8 @@ def _run_job(
     first, unless the run is this job's already.
     """
     run_id = run.run_id
+    restrictions = TurnRestrictions.combine((run.turn_restrictions, context.turn_restrictions)).derived()
+    context = context.with_turn_restrictions(restrictions)
 
     async def operation() -> BackgroundOutcome:
         launch = partial(engine.launch, run_id, context, limits, owner=job_id)
@@ -704,8 +706,8 @@ def _run_job(
         return json.dumps({"job_id": job.job_id, "run_id": run_id, "status": job.status, "title": run.title})
 
     adapter = {"workflow_job": job_id, "workflow": run_id} | ({"resume": resume} if resume is not None else {})
-    if (watch_hook := combine_watch_hook_sources((run.hook_source, context.hook_source))) is not None:
-        adapter[WATCH_HOOK_SOURCE_KEY] = watch_hook
+    if (payload := restrictions.to_dict()) is not None:
+        adapter[JOB_TURN_RESTRICTIONS_KEY] = payload
     return JobSpec(
         tool_name="workflow",
         kind="workflow",

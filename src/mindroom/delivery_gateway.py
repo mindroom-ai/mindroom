@@ -139,6 +139,7 @@ from mindroom.streaming import (
     stream_progress_edits,
 )
 from mindroom.tool_system.events import tool_markers_in_text
+from mindroom.turn_restrictions import turn_restrictions_extra_content
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping, Sequence
@@ -1959,7 +1960,7 @@ class DeliveryGateway:
 
         interactive_response = interactive.parse_and_format_interactive(draft.response_text, extract_mapping=True)
         display_text = interactive_response.formatted_text
-        delivery_extra_content = dict(draft.extra_content or {}) | self._acting_requester_content(request.identity)
+        delivery_extra_content = dict(draft.extra_content or {}) | self._reply_provenance_content(request.identity)
         if interactive_response.interactive_metadata is not None:
             delivery_extra_content.update(
                 interactive.build_prompt_content(
@@ -2232,12 +2233,13 @@ class DeliveryGateway:
         with response_shutdown_phase(ResponseShutdownPhase.STREAMING_RESPONSE):
             return await self._deliver_stream(request)
 
-    def _acting_requester_content(self, identity: ResponseIdentity) -> dict[str, str]:
-        """Name a human or bot-account requester on the reply, so entities it mentions act for that requester."""
-        requester_id = identity.response_envelope.requester_id
-        if not is_access_checked_requester_id(requester_id, self.deps.runtime.config, self.deps.runtime_paths):
-            return {}
-        return {ACTING_REQUESTER_KEY: requester_id}
+    def _reply_provenance_content(self, identity: ResponseIdentity) -> dict[str, object]:
+        """Propagate turn denials and, separately, whom a reply acts for."""
+        envelope = identity.response_envelope
+        content = turn_restrictions_extra_content(envelope.origin.restrictions, derived=True)
+        if is_access_checked_requester_id(envelope.requester_id, self.deps.runtime.config, self.deps.runtime_paths):
+            content[ACTING_REQUESTER_KEY] = envelope.requester_id
+        return content
 
     async def _maybe_suppress_final_push(
         self,
@@ -2295,7 +2297,7 @@ class DeliveryGateway:
             adopt_existing_placeholder=request.adopt_existing_placeholder,
             # A live view, because the caller keeps adding run metadata to its dict while the stream runs.
             extra_content=ChainMap(
-                self._acting_requester_content(request.identity),
+                self._reply_provenance_content(request.identity),
                 request.extra_content if request.extra_content is not None else {},
             ),
             tool_trace_collector=request.tool_trace_collector,
@@ -2477,7 +2479,8 @@ class DeliveryGateway:
             self.deps.runtime_paths,
             event_id=event_id,
             show_tool_calls=show_tool_calls,
-            extra_content=extra_content,
+            extra_content=dict(extra_content or {})
+            | turn_restrictions_extra_content(identity.response_envelope.origin.restrictions, derived=True),
             active_model=lambda: handle.reply_model,
             ai_run_progress=handle.ai_run_progress,
             visible_progress_callback=visible_progress_callback,

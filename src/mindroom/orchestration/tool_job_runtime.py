@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, NoReturn, TypedDict
+from typing import TYPE_CHECKING, Any, NoReturn
 from uuid import uuid4
 
 from mindroom.authorization import ReplyMembershipPendingError, accessed_entities, is_sender_allowed_for_responder
@@ -45,7 +45,7 @@ from mindroom.tool_jobs.authorization import locally_allowed, toolkit_offered
 from mindroom.tool_jobs.conversation import current_source_turn, restored_job_context, unheld_jobs
 from mindroom.tool_jobs.follow_ups import (
     follow_up_jobs,
-    follow_up_watch_hook_source,
+    follow_up_turn_restrictions,
     held_jobs,
     held_notice,
     next_blocker_follow_up_id,
@@ -66,9 +66,10 @@ from mindroom.tool_jobs.runtime import (
 from mindroom.tool_system.catalog import ToolConfigOverrideError
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_context
+from mindroom.turn_restrictions import turn_restrictions_extra_content
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping
 
     import nio
 
@@ -84,6 +85,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+    from mindroom.turn_restrictions import TurnRestrictions
     from mindroom.workflow_runs.engine import WorkflowEngine
 
 logger = get_logger(__name__)
@@ -94,15 +96,6 @@ _ACCESS_WAIT_SECONDS = 600.0
 _REFUSED_NOT_AUTHORIZED = "Tool execution is no longer authorized for this caller."
 _REFUSED_RUNTIME_UNAVAILABLE = "This tool is currently unavailable in the current runtime."
 _REFUSED_PLUGIN_NOT_LOADED = "The plugin that supplied this tool for this turn did not load in the current runtime."
-
-
-class _FollowUpHookArgs(TypedDict, total=False):
-    hook_source: str
-
-
-def _follow_up_hook_kwargs(jobs: Sequence[BackgroundJob]) -> _FollowUpHookArgs:
-    hook_source = follow_up_watch_hook_source(jobs)
-    return {"hook_source": hook_source} if hook_source is not None else {}
 
 
 def _caller_refusal_reason(
@@ -227,6 +220,7 @@ async def _post_held_notice(
     text: str,
     *,
     mention_requester: bool,
+    turn_restrictions: TurnRestrictions,
 ) -> bool:
     """Post the agent's notice that the limit holds jobs; a failed send is retried on a later pass, as the same transaction."""
     if mention_requester:
@@ -245,6 +239,7 @@ async def _post_held_notice(
             CONVERSATION_CONTENT_KEY: True,
             EXACT_MENTIONS_KEY: True,
             "m.mentions": {"user_ids": mentioned_user_ids},
+            **turn_restrictions_extra_content(turn_restrictions, derived=True),
         },
     )
     delivered = await send_message_result(client, key.room_id, content, operation="send_job_hold", transaction_id=txn)
@@ -738,7 +733,11 @@ class ToolJobRuntimeCoordinator:
             if jobs := follow_up_jobs(ended):
                 follow_up_id = next_follow_up_id(key, jobs)
                 if follow_up_id not in self._admitted_follow_ups:
-                    await bot.admit_job_follow_up(key, follow_up_id, **_follow_up_hook_kwargs(jobs))
+                    await bot.admit_job_follow_up(
+                        key,
+                        follow_up_id,
+                        turn_restrictions=follow_up_turn_restrictions(jobs),
+                    )
                     self._admitted_follow_ups.add(follow_up_id)
                     blocker_keys.discard(key)
                 due.add(follow_up_id)
@@ -750,6 +749,7 @@ class ToolJobRuntimeCoordinator:
                     key,
                     notice_id,
                     text,
+                    turn_restrictions=follow_up_turn_restrictions(held),
                     mention_requester=_mention_held_notice_requester(
                         self.config_provider(),
                         self.runtime_paths,
@@ -788,7 +788,7 @@ class ToolJobRuntimeCoordinator:
                     key,
                     next_blocker_follow_up_id(key, jobs),
                     subagent_update=True,
-                    **_follow_up_hook_kwargs(jobs),
+                    turn_restrictions=follow_up_turn_restrictions(jobs),
                 )
                 for job in jobs:
                     await runtime.mark_blocker_woke(job.job_id, latest_blocker_seq(parent_channel(job)))

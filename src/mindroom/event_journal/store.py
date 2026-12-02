@@ -48,6 +48,7 @@ if TYPE_CHECKING:
 
     from mindroom.interactive_models import InteractivePrompt
     from mindroom.turn_record import TurnRecord
+    from mindroom.turn_restrictions import TurnRestrictions
 
     from .approval_continuations import ApprovalContinuation
     from .backend import Backend, Transaction
@@ -130,9 +131,13 @@ class PrincipalStore(
         """Admit one event and update the projection in a single transaction."""
         return await self._write(journal.admit_snapshotting_source, event, projected)
 
-    async def record_follow_up_hook_source(self, event_id: str, hook_source: str) -> None:
-        """Keep tightened watch provenance for any replay of a pending job follow-up."""
-        await self._write(journal.record_follow_up_hook_source, event_id, hook_source)
+    async def record_follow_up_turn_restrictions(
+        self,
+        event_id: str,
+        restrictions: TurnRestrictions,
+    ) -> TurnRestrictions:
+        """Persist and return the combined restrictions for a pending job follow-up."""
+        return await self._write(journal.record_follow_up_turn_restrictions, event_id, restrictions)
 
     async def response_recovery_state(self, turn_record: TurnRecord) -> ResponseRecoveryState:
         """Read one response's durable handoff through the reserved recovery lane."""
