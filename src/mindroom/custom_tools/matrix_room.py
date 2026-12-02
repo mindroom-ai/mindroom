@@ -16,7 +16,7 @@ from aiohttp import ClientError
 from mindroom.approval.manager import get_approval_store
 from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.custom_tools.attachment_helpers import resolve_requested_room_id, room_access_allowed
-from mindroom.custom_tools.matrix_agent_discovery import available_room_agents
+from mindroom.custom_tools.matrix_agent_discovery import CONTACT_STATUS_UNAVAILABLE, available_room_agents
 from mindroom.custom_tools.matrix_helpers import check_rate_limit
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.entity_resolution import persisted_bot_user_ids
@@ -539,7 +539,10 @@ class MatrixRoomTools(Toolkit):
             return self._payload("error", action="threads", room_id="all", message=message)
         identities = self._labelling_identities(context) if workflow is not None else None
         # Privacy boundary: a room is read only once the requester is proven joined to it now.
-        room_ids = await shared_room_ids(context, contact_room_ok=True)
+        try:
+            room_ids = await shared_room_ids(context, contact_room_ok=True)
+        except (OSError, ValueError):
+            return self._payload("error", action="threads", room_id="all", message=CONTACT_STATUS_UNAVAILABLE)
         reads = asyncio.Semaphore(self._SUMMARY_READ_CONCURRENCY)
 
         async def read_room(
@@ -742,21 +745,13 @@ class MatrixRoomTools(Toolkit):
         resolved_room_id, room_error = await resolve_requested_room_id(context, room_id)
         if room_error is not None or resolved_room_id is None:
             return self._payload("error", action=action, message=room_error)
-        if not await room_access_allowed(context, resolved_room_id, contact_room_ok=True):
-            return self._payload(
-                "error",
-                action=action,
-                room_id=resolved_room_id,
-                message="Not authorized to access the target room.",
-            )
-
-        if (limit_error := self._check_rate_limit(context, resolved_room_id)) is not None:
-            return self._payload(
-                "error",
-                action=action,
-                room_id=resolved_room_id,
-                message=limit_error,
-            )
+        try:
+            allowed = await room_access_allowed(context, resolved_room_id, contact_room_ok=True)
+            access_error = None if allowed else "Not authorized to access the target room."
+        except (OSError, ValueError):
+            access_error = CONTACT_STATUS_UNAVAILABLE
+        if (error := access_error or self._check_rate_limit(context, resolved_room_id)) is not None:
+            return self._payload("error", action=action, room_id=resolved_room_id, message=error)
 
         if action == "room_info":
             return await self._room_info(context, room_id=resolved_room_id)
@@ -764,12 +759,12 @@ class MatrixRoomTools(Toolkit):
             return await self._members(context, room_id=resolved_room_id)
         if action == "agents":
             agents = await available_room_agents(context, resolved_room_id)
-            return self._payload(
-                "ok",
-                action="agents",
-                room_id=resolved_room_id,
-                agents=[asdict(agent) for agent in agents],
+            status, fields = (
+                ("error", {"message": CONTACT_STATUS_UNAVAILABLE})
+                if agents is None
+                else ("ok", {"agents": [asdict(agent) for agent in agents]})
             )
+            return self._payload(status, action=action, room_id=resolved_room_id, **fields)
         if action == "threads":
             return await self._threads(
                 context,

@@ -112,11 +112,25 @@ def test_managed_room_initial_state_does_not_embed_admin_ownership_metadata() ->
 
     power_levels = initial_state[0]["content"]
     assert "io.mindroom.managed_room_admins" not in power_levels
+    assert "invite" not in power_levels
     assert power_levels["users"] == {
         "@power:example.com": 50,
         "@admin:example.com": 100,
         "@router:example.com": 100,
     }
+
+
+@pytest.mark.asyncio
+async def test_create_room_can_raise_invite_power_level() -> None:
+    """A local contact room can require elevated power to invite; other rooms keep the Matrix default."""
+    client = AsyncMock(access_token=None, user_id="@agent:example.com")
+    client.room_create.return_value = nio.RoomCreateResponse("!contact:example.com")
+
+    assert await client_room_admin.create_room(client, "Contact", invite_power_level=50) == "!contact:example.com"
+
+    (state,) = client.room_create.await_args.kwargs["initial_state"]
+    assert state["type"] == "m.room.power_levels"
+    assert state["content"]["invite"] == 50
 
 
 @pytest.mark.asyncio

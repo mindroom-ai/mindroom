@@ -75,6 +75,7 @@ type _Decision = Literal["accept", "decline"]
 
 _PERSON_HAS_NO_SIDE = "A person has no rules or tools; only an agent's side can have them"
 _REMOTE_NEEDS_AN_AGENT = "Only your agent can contact an agent of another MindRoom deployment, so ask with party=agent"
+_CONTACT_ROOM_INVITE_POWER_LEVEL = 50
 _NOT_PENDING: dict[_Decision, str] = {
     "accept": "Only a pending contact can be accepted",
     "decline": "Only a pending contact can be declined",
@@ -438,6 +439,7 @@ async def _request_remote(
         raise ValueError(msg)
     bot, client = running
     # The other agent gets its power once it joins, so until then this agent can still withdraw the invite.
+    # Keep the default invite level: the accepting agent invites its owner before federation grants it power.
     room_id = await create_room(
         client,
         f"{party_name(actor.config, requester)} ↔ {target.id}",
@@ -840,7 +842,12 @@ async def _accept_here(
     config, paths, contact_id = actor.config, actor.runtime_paths, record.id
     _, client = agents[_room_admin(record)]
     room_name = f"{party_name(config, record.requester)} ↔ {party_name(config, record.target)}"
-    room_id = await create_room(client, room_name, initial_state=_CONTACT_ROOM_STATE)
+    room_id = await create_room(
+        client,
+        room_name,
+        initial_state=_CONTACT_ROOM_STATE,
+        invite_power_level=_CONTACT_ROOM_INVITE_POWER_LEVEL,
+    )
     if room_id is None:
         msg = "The contact room could not be created; accept again to retry"
         raise ValueError(msg)
