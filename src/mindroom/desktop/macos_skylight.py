@@ -88,7 +88,8 @@ def _pyobjc_ptr(obj: object) -> int | None:
     try:
         import objc  # noqa: PLC0415
 
-        return int(objc.pyobjc_id(obj)) or None
+        # PyObjC exports pyobjc_id at runtime but omits it from its type stubs.
+        return int(objc.pyobjc_id(obj)) or None  # ty: ignore[missing-attribute]
     except (ImportError, AttributeError, TypeError, ValueError):
         return None
 
