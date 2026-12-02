@@ -50,6 +50,10 @@ _PARALLEL_BROWSER_ACTIONS = {
 _PARALLEL_BATCH_STEPS = frozenset({"click", "fill", "type", "press", "select", "scroll", "wait", "hover"})
 _PARALLEL_ACT_KINDS = _PARALLEL_BATCH_STEPS | {"drag", "batch"}
 PARALLEL_EXPLICIT_TARGETS = "parallel_explicit_targets"
+BROWSER_OUTCOME_UNKNOWN_WARNING = (
+    "The desktop action outcome is unknown and it may have completed; do not repeat the action automatically. "
+    "Request browser_read(action='tabs' or 'snapshot', target='desktop') before deciding the next step."
+)
 
 
 def browser_command_parameters(parameters: dict[str, object]) -> tuple[str, dict[str, object]]:
@@ -272,6 +276,7 @@ def json_string_size(value: str) -> int:
 
 __all__ = [
     "ALL_BROWSER_ACTIONS",
+    "BROWSER_OUTCOME_UNKNOWN_WARNING",
     "MAX_IMAGE_BYTES",
     "MAX_RESULT_CHARS",
     "MAX_RESULT_JSON_BYTES",

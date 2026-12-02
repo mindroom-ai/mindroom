@@ -30,6 +30,7 @@ from mindroom.desktop.accessibility import (
     state_fingerprint,
 )
 from mindroom.desktop.browser_contract import (
+    BROWSER_OUTCOME_UNKNOWN_WARNING,
     PARALLEL_EXPLICIT_TARGETS,
     BrowserImage,
     BrowserProvider,
@@ -351,6 +352,7 @@ class DesktopBridge:
     _control_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _user_interrupted_event: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
     _interrupted_controllers: set[str] = field(default_factory=set, init=False, repr=False)
+    _escape_pending: bool = field(default=False, init=False, repr=False)
     _active_controls: dict[_ActiveControl, str] = field(
         default_factory=dict,
         init=False,
@@ -408,7 +410,24 @@ class DesktopBridge:
 
     def _is_controller_interrupted(self, controller_key: str) -> bool:
         with self._control_lock:
+            self._latch_admitted_controls()
             return controller_key in self._interrupted_controllers
+
+    def _latch_admitted_controls(self) -> None:
+        """Under the control lock, sample the journal on its owning thread, not the event tap."""
+        if self._escape_pending:
+            self._interrupted_controllers.update(self._journal.pending_control_owners())
+            self._escape_pending = False
+
+    def _clear_interruption(self, controller_key: str) -> bool:
+        """Under the control lock, never release a gate while earlier input can still run."""
+        self._latch_admitted_controls()
+        if controller_key in self._interrupted_controllers and (
+            controller_key in self._active_controls.values() or controller_key in self._journal.pending_control_owners()
+        ):
+            return False
+        self._interrupted_controllers.discard(controller_key)
+        return True
 
     def _disarm_safety_guards(self) -> None:
         with self._control_lock:
@@ -449,17 +468,13 @@ class DesktopBridge:
             if not self._escape_kill_switch_armed:
                 return
             self._user_interrupted_event.set()
+            self._escape_pending = True
             # Keep the leases but invalidate dialog consent, even after re-observation clears the latch.
             self._control_grants = {key: replace(grant) for key, grant in self._control_grants.items()}
             for operation, key in self._active_controls.items():
                 if isinstance(operation, asyncio.Task) and self._accepting and key not in self._interrupted_controllers:
                     operation.get_loop().call_soon_threadsafe(operation.cancel, _BROWSER_ESCAPE)
-            # A different controller may already have browser input queued behind the interrupted commands.
-            self._interrupted_controllers.update(
-                self._controllers
-                if any(op is not None for op in self._active_controls)
-                else self._active_controls.values(),
-            )
+            self._interrupted_controllers.update(self._active_controls.values())
         logger.info("desktop_control_interrupted_by_user_escape")
 
     def _match_controller(self, event: AuthenticatedToDeviceEvent) -> str | None:
@@ -819,10 +834,9 @@ class DesktopBridge:
             raise ValueError(msg)
         target = self._primary_controller_key() if controller_key is None else self._require_controller(controller_key)
         with self._control_lock:
-            if target in self._interrupted_controllers and target in self._active_controls.values():
+            if not self._clear_interruption(target):
                 msg = "Wait for interrupted desktop control to finish before granting control again."
                 raise ValueError(msg)
-            self._interrupted_controllers.discard(target)
             self._control_grants[target] = _ControlGrant(
                 deadline=math.inf if duration_seconds is None else self.monotonic_clock() + duration_seconds,
                 expires_at_ms=None if duration_seconds is None else round((self.clock() + duration_seconds) * 1000),
@@ -889,8 +903,7 @@ class DesktopBridge:
         with self._control_lock:
             for key in invalidated_keys:
                 self._control_grants.pop(key, None)
-                if key not in self._active_controls.values():
-                    self._interrupted_controllers.discard(key)
+                self._clear_interruption(key)
         if self.shell is not None:
             for key in invalidated_keys:
                 self.shell.revoke(controller_key=key)
@@ -1636,9 +1649,10 @@ class DesktopBridge:
 
     def _control_policy_error(self, controller_key: str | None = None) -> str | None:
         key = self._primary_controller_key() if controller_key is None else controller_key
-        if self._is_controller_interrupted(key):
-            return USER_INTERRUPTED_ERROR
         with self._control_lock:
+            self._latch_admitted_controls()
+            if key in self._interrupted_controllers:
+                return USER_INTERRUPTED_ERROR
             grant = self._control_grants.get(key)
         if grant is None:
             return "Desktop control is disabled; this bridge is observe-only."
@@ -1706,7 +1720,8 @@ class DesktopBridge:
             and (action == "snapshot" or result.payload.get("tabs") == [])
         ):
             with self._control_lock:
-                self._interrupted_controllers.discard(controller_key)
+                if not self._clear_interruption(controller_key):
+                    return self._user_interrupted_response(command)
         return _Execution(
             {**result.payload, PARALLEL_EXPLICIT_TARGETS: self._parallel_browser_enabled()},
             browser_image=result.image,
@@ -1726,6 +1741,8 @@ class DesktopBridge:
 
         def check() -> None:
             with self._control_lock:
+                if self._accepting and control:
+                    self._latch_admitted_controls()
                 controller = self._controllers.get(controller_key)
                 if not self._accepting:
                     msg = "Desktop access stopped while browser action was running."
@@ -2756,7 +2773,7 @@ class DesktopBridge:
         )
         if command.action in _READ_STATE_PARAMETERS:
             with self._control_lock:
-                self._interrupted_controllers.discard(controller_key)
+                self._clear_interruption(controller_key)
         return success_response(command, result=candidate, screenshot=screenshot)
 
     @staticmethod
@@ -2946,16 +2963,13 @@ class DesktopBridge:
                 "The shell command outcome is unknown and it may have completed; do not repeat it automatically. "
                 "Inspect its effects before deciding the next step."
             )
+        elif command.action in DESKTOP_BROWSER_ACTIONS:
+            warning = BROWSER_OUTCOME_UNKNOWN_WARNING
         else:
-            recovery_action = (
-                "browser_read(action='tabs' or 'snapshot', target='desktop')"
-                if command.action in DESKTOP_BROWSER_ACTIONS
-                else "get_app_state"
-            )
             warning = (
                 "The desktop action outcome is unknown and it may have completed; "
                 "do not repeat the action automatically. "
-                f"Request {recovery_action} before deciding the next step."
+                "Request get_app_state before deciding the next step."
             )
         if reason is not None:
             warning = f"{reason} {warning}"

@@ -1874,11 +1874,13 @@ async def test_esc_stops_both_browser_batches_and_gates_each_controller_until_re
     """A physical Esc cancels browser provider work, not the executor or the other caller's recovery."""
     second = PinnedMatrixDevice("@second:example.org", "SECOND", "second-fingerprint")
     third = PinnedMatrixDevice("@third:example.org", "THIRD", "third-fingerprint")
+    idle = PinnedMatrixDevice("@idle:example.org", "IDLE", "idle-fingerprint")
     monkeypatch.setattr(
         "mindroom.desktop.bridge.authenticated_sender_matches",
         lambda _client, event, pin: event.sender == pin.user_id,
     )
     key_a, key_b = (controller_journal_key(pin) for pin in (CONTROLLER, second))
+    key_c, key_idle = (controller_journal_key(pin) for pin in (third, idle))
     armed: list[str] = []
     entered = {tab: asyncio.Event() for tab in ("a", "b")}
     unwinding, release = asyncio.Event(), asyncio.Event()
@@ -1933,7 +1935,7 @@ async def test_esc_stops_both_browser_batches_and_gates_each_controller_until_re
             policy,
             controllers=tuple(
                 DesktopControllerPolicy(pin, frozenset({ALICE}), frozenset({"computer"}))
-                for pin in (CONTROLLER, second, third)
+                for pin in (CONTROLLER, second, third, idle)
             ),
         ),
         browser,
@@ -1957,9 +1959,10 @@ async def test_esc_stops_both_browser_batches_and_gates_each_controller_until_re
         async with asyncio.timeout(3):
             await bridge.on_to_device_event(_event(batch(1, "a")))
             await bridge.on_to_device_event(_event(batch(2, "b"), second))
+            await bridge.on_to_device_event(_event(_browser_command("snapshot", 3, "a"), third))
             await bridge.on_to_device_event(
-                _event(batch(3, "a"), third),
-            )  # This idle controller already has input queued on the first tab.
+                _event(batch(4, "a"), third),
+            )  # An observation ahead of this queued control must not restart it.
             await asyncio.gather(*(event.wait() for event in entered.values()))
             assert armed == ["start"]
             await asyncio.to_thread(bridge._on_physical_escape)
@@ -1971,27 +1974,36 @@ async def test_esc_stops_both_browser_batches_and_gates_each_controller_until_re
             assert armed == ["start"]  # The first operation is still unwinding.
             with pytest.raises(ValueError, match="Wait for interrupted"):
                 bridge.grant_local_control(60, controller_key=key_a)
-            await bridge.on_to_device_event(_event(_browser_command("snapshot", 4, "a")))
+            with pytest.raises(ValueError, match="Wait for interrupted"):
+                bridge.grant_local_control(60, controller_key=key_c)
+            assert "interrupted_by_user" not in bridge.local_status()["controllers"][key_idle]
+            await bridge.on_to_device_event(_event(_browser_command("snapshot", 5, "a")))
             await bridge.on_to_device_event(
                 _event(
-                    _command("request_status", request_id="status", sequence=5, parameters={"request_id": "request-1"}),
+                    _command("request_status", request_id="status", sequence=6, parameters={"request_id": "request-1"}),
                 ),
             )
             assert (await replies.get()).result["state"] == "running"
             assert len(browser.calls) == 2  # Snapshot cannot clear the gate while interrupted work is pending.
             release.set()
-            a, queued, snapshot = [await replies.get() for _ in range(3)]
+            a, early_snapshot, queued, snapshot = [await replies.get() for _ in range(4)]
             assert (a.request_id, a.result["action_outcome"], a.result["requires_requery"]) == (
                 "request-1",
                 "unknown",
                 True,
             )
-            assert (queued.request_id, queued.result["interrupted_by_user"]) == ("request-3", True)
-            assert (snapshot.request_id, snapshot.ok) == ("request-4", True)
+            assert (early_snapshot.request_id, early_snapshot.result["requires_requery"]) == ("request-3", True)
+            assert (queued.request_id, queued.result["interrupted_by_user"]) == ("request-4", True)
+            assert (snapshot.request_id, snapshot.ok) == ("request-5", True)
             assert sorted(steps) == [("a", "first"), ("b", "first")]
             assert not bridge._is_controller_interrupted(key_a)
             assert bridge._is_controller_interrupted(key_b)
+            assert bridge._is_controller_interrupted(key_c)
             assert armed == ["start", "stop:False"]
+            fresh = _browser_command("act", 7, "fresh", steps=[{"kind": "press", "key": "fresh"}])
+            await bridge.on_to_device_event(_event(fresh, idle))
+            assert (await replies.get()).ok  # No requery or replacement lease for the genuinely idle caller.
+            assert steps[-1] == ("fresh", "fresh")
     finally:
         release.set()
         worker.cancel()
@@ -2085,11 +2097,22 @@ async def test_prearmed_browser_dialog_uses_live_control_at_dispatch(
     page = _FakePage()
     manager = _FakePlaywrightManager(profile_context=_FakeContext([page]))
     monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
+    monkeypatch.setattr(
+        "mindroom.desktop.bridge.authenticated_sender_matches",
+        lambda _client, event, pin: event.sender == pin.user_id,
+    )
+    peer = PinnedMatrixDevice("@peer:example.org", "PEER", "peer-fingerprint")
+    policy = _policy(allow_control=True, browser_enabled=True)
     browser = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path)
     bridge = DesktopBridge(
         object(),
         FakeProvider(),
-        _policy(allow_control=True, browser_enabled=True),
+        replace(
+            policy,
+            controllers=tuple(
+                DesktopControllerPolicy(pin, frozenset({ALICE}), frozenset({"computer"})) for pin in (CONTROLLER, peer)
+            ),
+        ),
         browser,
         clock=lambda: NOW_SECONDS,
         escape_monitor_factory=Monitor,
@@ -2111,6 +2134,7 @@ async def test_prearmed_browser_dialog_uses_live_control_at_dispatch(
                             "browser_parameters": {"targetId": target, "accept": True, "promptText": "fixture-answer"},
                         },
                     ),
+                    peer,
                 ),
             )
             assert _response(transport).result["armed"] is True
@@ -2132,13 +2156,14 @@ async def test_prearmed_browser_dialog_uses_live_control_at_dispatch(
                 await bridge.stop()
             elif fence == "escape":
                 with bridge._active_control_scope(controller_journal_key(CONTROLLER), "browser_setup"):
-                    bridge._on_physical_escape()
+                    await asyncio.to_thread(bridge._on_physical_escape)
                 await _handle(bridge, _event(_browser_command("snapshot", 3, target)))
                 assert _response(transport).ok
                 page.emit("dialog", dialog)  # Re-observation must not resurrect old consent.
             else:
-                bridge.revoke_local_control()
-                bridge.grant_local_control(60)
+                key = controller_journal_key(peer)
+                bridge.revoke_local_control(key)
+                bridge.grant_local_control(60, controller_key=key)
             await asyncio.sleep(0)
             dialog.accept.assert_not_awaited()
             dialog.dismiss.assert_not_awaited()
@@ -2361,10 +2386,13 @@ async def test_stop_access_does_not_launch_profile_after_proxy_setup(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prior_dispatch", [False, True])
 async def test_replaced_browser_grant_denies_deferred_click_but_not_other_bridge(
     transport: AsyncMock,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    *,
+    prior_dispatch: bool,
 ) -> None:
     """A read-only locator probe can finish, but the actual dispatch needs the original live grant."""
     probing, release = asyncio.Event(), asyncio.Event()
@@ -2401,9 +2429,9 @@ async def test_replaced_browser_grant_denies_deferred_click_but_not_other_bridge
             first, second = [
                 str((await browser.execute("start", {})).payload["tabs"][0]["targetId"]) for browser in browsers
             ]
-            active = asyncio.create_task(
-                _handle(bridges[0], _event(_browser_command("act", 1, first, steps=[{"kind": "click", "ref": "#ok"}]))),
-            )
+            steps = [{"kind": "press", "key": "Tab"}] if prior_dispatch else []
+            command = _event(_browser_command("act", 1, first, steps=[*steps, {"kind": "click", "ref": "#ok"}]))
+            active = asyncio.create_task(_handle(bridges[0], command))
             await probing.wait()
             bridges[0].revoke_local_control()
             bridges[0].grant_local_control(60)
@@ -2416,8 +2444,14 @@ async def test_replaced_browser_grant_denies_deferred_click_but_not_other_bridge
             release.set()
             await active
             denied = _response(transport)
-            assert not denied.ok
-            assert "action_outcome" not in denied.result
+            assert denied.ok is prior_dispatch  # Exact wire compatibility does not imply a successful tool call.
+            assert denied.result.get("action_outcome") == ("unknown" if prior_dispatch else None)
+            if prior_dispatch:
+                assert "grant ended or was replaced" in str(denied.result["warning"])
+                assert "do not repeat" in str(denied.result["warning"])
+            await _handle(bridges[0], command)
+            assert _response(transport) == denied
+            assert pages[0].actions == ([("press", "Tab")] if prior_dispatch else [])
             locator.click.assert_not_awaited()
             await _handle(
                 bridges[0],

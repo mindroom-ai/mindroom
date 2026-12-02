@@ -1445,11 +1445,14 @@ async def _matrix_runtime(tmp_path: Path, config: Config, agent_name: str) -> To
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("monty")
+@pytest.mark.parametrize("wire_ok", [False, True], ids=["escape", "unknown"])
 async def test_batch_marks_interrupted_desktop_browser_call_failed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    wire_ok: bool,
 ) -> None:
-    """Code Mode sees Esc as a failed item with the helper's recovery information."""
+    """Code Mode sees interruptions and unknown outcomes as failures, never as successful calls."""
     config = Config.model_validate({"agents": {"code": {"display_name": "Code", "tools": ["code_mode"]}}})
     runtime = await _matrix_runtime(tmp_path, config, "code")
     monkeypatch.setattr(runtime.client, "add_to_device_callback", Mock())
@@ -1464,9 +1467,11 @@ async def test_batch_marks_interrupted_desktop_browser_call_failed(
         return_value=DesktopResponse(
             "request",
             "session",
-            False,
-            error="Interrupted by Esc.",
-            result={"interrupted_by_user": True, "requires_requery": True, "action_outcome": "not_sent"},
+            wire_ok,
+            error=None if wire_ok else "Interrupted by Esc.",
+            result={"action_outcome": "unknown", "warning": "Driver detail: private fixture page text."}
+            if wire_ok
+            else {"interrupted_by_user": True, "requires_requery": True, "action_outcome": "not_sent"},
         ),
     )
     monkeypatch.setattr("mindroom.desktop.client.DesktopResponseRouter.request", request)
@@ -1479,9 +1484,15 @@ async def test_batch_marks_interrupted_desktop_browser_call_failed(
             adapt_toolkit(browser, key="browser"),
         )
     assert "Result: False" in result, result
-    assert "Interrupted by Esc." in result
-    assert '"action_outcome": "not_sent"' in result
-    assert '"requires_requery": true' in result
+    if wire_ok:
+        assert '"action_outcome": "unknown"' in result
+        assert "do not repeat the action automatically" in result
+        assert "snapshot" in result
+        assert "private fixture page text" not in result
+    else:
+        assert "Interrupted by Esc." in result
+        assert '"action_outcome": "not_sent"' in result
+        assert '"requires_requery": true' in result
     request.assert_awaited_once()
 
 

@@ -43,7 +43,11 @@ from mindroom.custom_tools.desktop_attachment import (
     register_runtime_screenshot_attachment,
     screenshot_attachment_result_fields,
 )
-from mindroom.desktop.browser_contract import SUPPORTED_BROWSER_ACTIONS, browser_action_requires_control
+from mindroom.desktop.browser_contract import (
+    BROWSER_OUTCOME_UNKNOWN_WARNING,
+    SUPPORTED_BROWSER_ACTIONS,
+    browser_action_requires_control,
+)
 from mindroom.desktop.client import desktop_response_router
 from mindroom.desktop.configuration import DesktopConfigurationStatus
 from mindroom.desktop.media import download_encrypted_screenshot
@@ -1513,6 +1517,13 @@ class BrowserTools(Toolkit):
                     counts_as_tool_failure=False,
                 )
             raise ValueError(error_message)
+        if response.result.get("action_outcome") == "unknown":
+            # The wire receipt may include raw Playwright diagnostics; publish only the recovery advice.
+            return ToolOutcome(
+                content=json.dumps({"action_outcome": "unknown", "warning": BROWSER_OUTCOME_UNKNOWN_WARNING}),
+                is_error=True,
+                counts_as_tool_failure=False,
+            )
         result_payload = dict(response.result)
         if response.screenshot is None:
             return json.dumps(result_payload, sort_keys=True, ensure_ascii=False)

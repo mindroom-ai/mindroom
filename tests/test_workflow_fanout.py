@@ -52,9 +52,12 @@ def _node(stack: WorkflowStack, key: str) -> WorkflowNode:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("wire_ok", [False, True], ids=["escape", "unknown"])
 async def test_foreach_desktop_browser_interruption_is_not_a_completed_node(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    wire_ok: bool,
 ) -> None:
     """A workflow lane with a possibly applied browser action is indeterminate, not a success."""
     stack.context.config.agents["watcher"].tools.append(
@@ -72,9 +75,11 @@ async def test_foreach_desktop_browser_interruption_is_not_a_completed_node(
         return_value=DesktopResponse(
             "request",
             "session",
-            False,
-            error="Interrupted by Esc.",
-            result={"interrupted_by_user": True, "requires_requery": True, "action_outcome": "unknown"},
+            wire_ok,
+            error=None if wire_ok else "Interrupted by Esc.",
+            result={"action_outcome": "unknown", "warning": "Driver detail: private fixture page text."}
+            if wire_ok
+            else {"interrupted_by_user": True, "requires_requery": True, "action_outcome": "unknown"},
         ),
     )
     monkeypatch.setattr("mindroom.desktop.client.DesktopResponseRouter.request", request)
@@ -82,12 +87,23 @@ async def test_foreach_desktop_browser_interruption_is_not_a_completed_node(
     await stack.start()
     await stack.submit("@0", "group", _FOREACH, {"members": ["/0:browser"]})
 
-    with pytest.raises(NodeFailed, match="Interrupted by Esc") as failure:
-        await stack.result("/0:browser@0", "tool", tool_args("browser", "browser_control", action="start"))
+    arguments = tool_args("browser", "browser_control", action="start")
+    pattern = "do not repeat the action automatically" if wire_ok else "Interrupted by Esc"
+    with pytest.raises(NodeFailed, match=pattern) as failure:
+        await stack.result("/0:browser@0", "tool", arguments)
 
     assert failure.value.kind == "indeterminate"
     assert '"action_outcome": "unknown"' in str(failure.value)
-    assert '"requires_requery": true' in str(failure.value)
+    if wire_ok:
+        assert "snapshot" in str(failure.value)
+        assert "private fixture page text" not in str(failure.value)
+    else:
+        assert '"requires_requery": true' in str(failure.value)
+    await stack.end_attempt(ScriptRunState.FAILED)
+    await stack.resume(stack.run_id)
+    await stack.submit("@0", "group", _FOREACH, {"members": ["/0:browser"]})
+    with pytest.raises(NodeFailed, match=pattern):
+        await stack.result("/0:browser@0", "tool", arguments)
     request.assert_awaited_once()
 
 
