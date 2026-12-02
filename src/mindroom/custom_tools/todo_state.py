@@ -22,7 +22,7 @@ _T = TypeVar("_T")
 
 TERMINAL_STATUSES = frozenset({"done", "cancelled"})
 PRIORITY_ORDER: dict[str, int] = {"critical": 0, "high": 1, "medium": 2, "low": 3}
-VALID_STATUSES = frozenset({"open", *TERMINAL_STATUSES})
+VALID_STATUSES = frozenset({"open", "waiting", *TERMINAL_STATUSES})
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,12 +60,13 @@ def todo_item(
     assigned_agent: str,
     requester_id: str,
     now: str,
+    status: str = "open",
 ) -> dict[str, Any]:
-    """Return one new open todo item in its stored shape."""
+    """Return one new todo item in its stored shape."""
     return {
         "id": item_id,
         "title": title,
-        "status": "open",
+        "status": status,
         "priority": priority,
         "depends_on": depends_on,
         "assigned_agent": assigned_agent,

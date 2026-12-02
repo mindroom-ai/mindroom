@@ -13283,7 +13283,7 @@
     "functions": [
       {
         "name": "todo",
-        "description": "Manage this thread's visible work plan (tasks, priorities, dependencies, assignees, and reusable templates).\n- `plan`: batch-create from newline-separated `tasks` (optional `[low|medium|high|critical]` prefix).\n- `add`: add one task (`title`; optional `priority`, `depends_on`, `assigned_agent`).\n- `list`: list actionable (priority-ordered) and blocked tasks (`show_all=True` adds done/cancelled).\n- `update`: update `todo_id` (marking `done`/`cancelled` reports newly unblocked tasks).\n- `apply_template` / `list_templates`: expand (`template_name`, `params`, `dry_run`) or list built-in/workspace templates.",
+        "description": "Manage this thread's visible work plan (tasks, priorities, dependencies, assignees, and reusable templates).\n- `plan`: batch-create from newline-separated `tasks` (optional `[low|medium|high|critical]` prefix).\n- `add`: add one task (`title`; optional `priority`, `status`, `depends_on`, `assigned_agent`).\n- `list`: list actionable, waiting, and dependency-blocked tasks (`show_all=True` adds done/cancelled).\n- `update`: update `todo_id` (marking `done`/`cancelled` reports newly unblocked tasks).\n- `apply_template` / `list_templates`: expand (`template_name`, `params`, `dry_run`) or list built-in/workspace templates.\n\nUse `status=\"waiting\"` for work blocked on a human or other external input. It is never auto-poked.\nSet it back to `open` when ready to resume; its dependents stay blocked until it is `done` or `cancelled`.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -13317,7 +13317,7 @@
             },
             "status": {
               "type": "string",
-              "description": "`open`, `done`, or `cancelled` (`update`)."
+              "description": "`open` (`add` default) or `waiting`; `update` also accepts `done` and `cancelled`."
             },
             "depends_on": {
               "type": "string",

@@ -682,7 +682,7 @@ def _default_assignee(context_agent_name: str) -> str:
 
 _ALLOWED_TODO_PARAMS: dict[str, frozenset[str]] = {
     "plan": frozenset({"tasks"}),
-    "add": frozenset({"title", "priority", "depends_on", "assigned_agent"}),
+    "add": frozenset({"title", "priority", "status", "depends_on", "assigned_agent"}),
     "list": frozenset({"show_all"}),
     "update": frozenset({"todo_id", "title", "priority", "status", "depends_on", "assigned_agent"}),
     "apply_template": frozenset({"template_name", "params", "dry_run"}),
@@ -770,10 +770,13 @@ class TodoTools(Toolkit):
         """Manage this thread's visible work plan (tasks, priorities, dependencies, assignees, and reusable templates).
 
         - `plan`: batch-create from newline-separated `tasks` (optional `[low|medium|high|critical]` prefix).
-        - `add`: add one task (`title`; optional `priority`, `depends_on`, `assigned_agent`).
-        - `list`: list actionable (priority-ordered) and blocked tasks (`show_all=True` adds done/cancelled).
+        - `add`: add one task (`title`; optional `priority`, `status`, `depends_on`, `assigned_agent`).
+        - `list`: list actionable, waiting, and dependency-blocked tasks (`show_all=True` adds done/cancelled).
         - `update`: update `todo_id` (marking `done`/`cancelled` reports newly unblocked tasks).
         - `apply_template` / `list_templates`: expand (`template_name`, `params`, `dry_run`) or list built-in/workspace templates.
+
+        Use `status="waiting"` for work blocked on a human or other external input. It is never auto-poked.
+        Set it back to `open` when ready to resume; its dependents stay blocked until it is `done` or `cancelled`.
 
         Args:
             action: Operation to perform.
@@ -781,7 +784,7 @@ class TodoTools(Toolkit):
             todo_id: Target ID (`update`).
             title: Task title (`add` required; `update` empty keeps current).
             priority: `low`, `medium` (`add` default), `high`, or `critical`.
-            status: `open`, `done`, or `cancelled` (`update`).
+            status: `open` (`add` default) or `waiting`; `update` also accepts `done` and `cancelled`.
             depends_on: Comma-separated prerequisite IDs (`add`/`update`; cycle-checked; `update`: null keeps current, empty string clears).
             assigned_agent: Agent name (`add` defaults to caller; `update`: null/empty keeps current, single space " " clears).
             show_all: Include done/cancelled (`list`).
@@ -814,6 +817,7 @@ class TodoTools(Toolkit):
                 title=title,
                 depends_on="" if depends_on is None else depends_on,
                 priority="medium" if priority is None else priority,
+                status="open" if status is None else status,
                 assigned_agent="" if assigned_agent is None else assigned_agent,
             )
         if action == "list":
@@ -894,12 +898,13 @@ class TodoTools(Toolkit):
             result_lines.append(f"- {marker} `{item['id']}` {item['title']} [{item['priority']}]")
         return "\n".join(result_lines)
 
-    def _add_todo(  # noqa: C901
+    def _add_todo(  # noqa: C901, PLR0911
         self,
         title: str,
         depends_on: str = "",
         priority: str = "medium",
         assigned_agent: str = "",
+        status: str = "open",
     ) -> str:
         """Add one task to this thread's visible work plan, with optional priority, dependencies, and assignee.
 
@@ -908,8 +913,13 @@ class TodoTools(Toolkit):
             depends_on: Comma-separated prerequisite todo IDs (blocks until those are done/cancelled).
             priority: `low`, `medium` (default), `high`, or `critical`.
             assigned_agent: Configured agent name (defaults to caller).
+            status: `open` (default) or `waiting`.
 
         """
+        status = status.lower()
+        if status not in {"open", "waiting"}:
+            return f"Invalid status '{status}'. Must be: open, waiting."
+
         path, room_id, thread_id, agent_name = _current_scope()
         clean_title = title.strip()
         if not clean_title:
@@ -926,7 +936,7 @@ class TodoTools(Toolkit):
             return assignee_error
         requester_id = _runtime_context().requester_id
 
-        def create_item(data: dict[str, Any]) -> dict[str, Any] | str | NoWriteResult:
+        def create_item(data: dict[str, Any]) -> dict[str, Any] | NoWriteResult:
             _ensure_thread_state(data, room_id, thread_id)
             items_by_id = {item["id"]: item for item in data["items"]}
             for dep_id in dep_ids:
@@ -942,6 +952,7 @@ class TodoTools(Toolkit):
                 assigned_agent=resolved_agent,
                 requester_id=requester_id,
                 now=now,
+                status=status,
             )
             data["items"].append(item)
             data["updated_at"] = now
@@ -950,7 +961,7 @@ class TodoTools(Toolkit):
         if dep_ids and not path.exists():
             return f"Dependency `{dep_ids[0]}` not found."
 
-        result = locked_update_json(path, create_item)
+        result: dict[str, Any] | str = locked_update_json(path, create_item)
         if isinstance(result, str):
             return result
 
@@ -963,7 +974,7 @@ class TodoTools(Toolkit):
         return message
 
     def _list_todos(self, show_all: bool = False) -> str:
-        """List this thread's work plan grouped by actionable (priority-ordered) and blocked items.
+        """List this thread's work plan grouped by actionable, waiting, and dependency-blocked items.
 
         Args:
             show_all: Also include done and cancelled items.
@@ -978,19 +989,20 @@ class TodoTools(Toolkit):
 
         items_by_id = {item["id"]: item for item in items}
         actionable = [item for item in items if is_actionable(item, items_by_id)]
+        waiting = [item for item in items if item["status"] == "waiting"]
         blocked = [item for item in items if item["status"] == "open" and is_blocked(item, items_by_id)]
         done = [item for item in items if item["status"] in TERMINAL_STATUSES]
-        actionable.sort(key=lambda item: PRIORITY_ORDER.get(item.get("priority", "medium"), 9))
 
         result_lines = [f"Work plan: {len(done)}/{len(items)} complete.\n"]
-        if actionable:
-            result_lines.append("**Actionable:**")
-            for item in actionable:
-                marker = _PRIORITY_EMOJI.get(item.get("priority", "medium"), "")
+        for heading, group in (("**Actionable:**", actionable), ("\n**Waiting:**", waiting)):
+            if not group:
+                continue
+            result_lines.append(heading)
+            for item in sorted(group, key=lambda item: PRIORITY_ORDER.get(item.get("priority", "medium"), 9)):
+                priority = item.get("priority", "medium")
+                marker = _PRIORITY_EMOJI.get(priority, "")
                 assigned = f" @{item['assigned_agent']}" if item.get("assigned_agent") else ""
-                result_lines.append(
-                    f"- {marker} `{item['id']}` {item['title']} [{item.get('priority', 'medium')}]{assigned}",
-                )
+                result_lines.append(f"- {marker} `{item['id']}` {item['title']} [{priority}]{assigned}")
         if blocked:
             result_lines.append("\n**Blocked:**")
             for item in blocked:
@@ -1006,7 +1018,7 @@ class TodoTools(Toolkit):
             result_lines.extend(f"- {item['status']} `{item['id']}` {item['title']}" for item in done)
         return "\n".join(result_lines)
 
-    def _update_todo(  # noqa: C901, PLR0915
+    def _update_todo(  # noqa: C901
         self,
         todo_id: str,
         title: str = "",
@@ -1021,7 +1033,7 @@ class TodoTools(Toolkit):
             todo_id: Target todo ID.
             title: New title (empty keeps current).
             priority: `low`, `medium`, `high`, or `critical` (empty keeps current).
-            status: `open`, `done`, or `cancelled` (empty keeps current).
+            status: `open`, `waiting`, `done`, or `cancelled` (empty keeps current).
             depends_on: Comma-separated prerequisite IDs replacing current (`""` clears; null keeps current; cycle-checked).
             assigned_agent: Configured agent name (empty keeps current; whitespace clears).
 
@@ -1031,7 +1043,8 @@ class TodoTools(Toolkit):
         if priority and priority.lower() not in PRIORITY_ORDER:
             return f"Invalid priority '{priority}'. Must be: low, medium, high, critical."
         if status and status.lower() not in VALID_STATUSES:
-            return f"Invalid status '{status}'. Must be: open, done, cancelled."
+            return f"Invalid status '{status}'. Must be: open, waiting, done, cancelled."
+        status = status.lower()
         new_agent = assigned_agent.strip()
         if new_agent:
             unknown_agent = _unknown_assigned_agent_message(new_agent, _configured_agent_names())
@@ -1056,8 +1069,13 @@ class TodoTools(Toolkit):
                 unauthorized_agent = _unauthorized_assignee_message(target_agent)
                 if unauthorized_agent is not None:
                     return no_write(unauthorized_agent)
-            dep_ids: list[str] | None = None
-            now = _now_iso()
+            fields: dict[str, Any] = {}
+            if clean_title:
+                fields["title"] = clean_title
+            if priority:
+                fields["priority"] = priority.lower()
+            if status:
+                fields["status"] = status
             if depends_on is not None:
                 dep_ids = _dependency_ids(depends_on)
                 for dep_id in dep_ids:
@@ -1068,40 +1086,37 @@ class TodoTools(Toolkit):
                     if _would_create_cycle(items_by_id, todo_id, dep_id):
                         return no_write(f"Adding dependency `{dep_id}` would create a cycle.")
 
-            changes: list[str] = []
-            if clean_title:
-                item["title"] = clean_title
-                changes.append(f"title='{clean_title}'")
-            if priority:
-                item["priority"] = priority.lower()
-                changes.append(f"priority={priority.lower()}")
-            if status:
-                item["status"] = status.lower()
-                item["completed_at"] = now if item["status"] == "done" else None
-                changes.append(f"status={item['status']}")
-            if dep_ids is not None:
-                item["depends_on"] = dep_ids
-                changes.append(f"depends_on={dep_ids}")
+                fields["depends_on"] = dep_ids
             # A whitespace-only assigned_agent clears the assignee; an empty one leaves it unchanged.
             if assigned_agent:
-                item["assigned_agent"] = new_agent
-                changes.append(f"assigned={new_agent}")
-            if not changes:
+                fields["assigned_agent"] = new_agent
+            if not fields:
                 return no_write("No fields to update.")
+            if item.get("requester_id") == requester_id and all(
+                item.get(key) == value for key, value in fields.items()
+            ):
+                return no_write("No changes.")
 
             # The assignee works on the item as whoever last changed it.
-            item["requester_id"] = requester_id
-            item["updated_at"] = now
+            now = _now_iso()
+            status_changed = bool(status) and item["status"] != status
+            item.update(fields, requester_id=requester_id, updated_at=now)
+            if status_changed:
+                item["completed_at"] = now if status == "done" else None
             data["updated_at"] = now
             unblocked_message = ""
-            if status and status.lower() in TERMINAL_STATUSES:
+            if status_changed and status in TERMINAL_STATUSES:
                 unblocked = _newly_unblocked(data["items"], todo_id)
                 if unblocked:
                     names = ", ".join(
                         f"`{unblocked_item['id']}` {unblocked_item['title']}" for unblocked_item in unblocked
                     )
                     unblocked_message = f"\nNow unblocked: {names}"
-            return f"Updated `{todo_id}`: {', '.join(changes)}{unblocked_message}"
+            changes = ", ".join(
+                f"title='{value}'" if key == "title" else f"{'assigned' if key == 'assigned_agent' else key}={value}"
+                for key, value in fields.items()
+            )
+            return f"Updated `{todo_id}`: {changes}{unblocked_message}"
 
         return locked_update_json(path, do_update)
 
