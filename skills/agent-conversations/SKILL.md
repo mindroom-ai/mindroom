@@ -62,6 +62,6 @@ Never thank or acknowledge an agent with a mention, because that starts another 
 
 ## Without the matrix_message tool
 
-Ask in your reply instead: put the request on its own line starting with the agent's `@name`, such as `@critic`, because adding a `:server` part points the mention at a different account.
+Ask in your reply instead: put the request on its own line starting with the agent's `@name`, such as @critic, because adding a `:server` part points the mention at a different account.
 Mention no other agent in that reply, yourself included.
 End the request with the sentence from Asking an agent that fits, writing "When done, reply to me with a mention." in place of the one that names you.
