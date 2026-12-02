@@ -416,20 +416,21 @@ async def test_simple_edit_regenerates_and_records_new_response(tmp_path: Path) 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("before", "after", "expected"),
+    ("before", "after", "goal_mode"),
     [
-        ("inspect", "/goal inspect", "inspect"),
-        ("/goal", "/goal summarize the report", "summarize the report"),
-        ("/goal", "summarize the report", None),
-        ("/goal inspect", "inspect normally", None),
-        ("inspect", "/goal", None),
+        ("inspect", "/goal inspect", True),
+        ("/goal", "!goal summarize the report", True),
+        ("/goal", "summarize the report", False),
+        ("/goal inspect", "inspect normally", False),
+        ("inspect", "/goal", False),
     ],
 )
 async def test_edit_of_a_lone_routed_source_replaces_its_goal_mode(
     tmp_path: Path,
     before: str,
     after: str,
-    expected: str | None,
+    *,
+    goal_mode: bool,
 ) -> None:
     """Regeneration parses the human's edit, not its stored route or previous invocation."""
     route = "$route:example.org"
@@ -447,8 +448,8 @@ async def test_edit_of_a_lone_routed_source_replaces_its_goal_mode(
     call = harness.generate_response.await_args
     assert call is not None
     request = call.args[0]
-    assert request.goal_mode is (expected is not None)
-    assert request.prompt == (expected if expected is not None else after)
+    assert request.goal_mode is goal_mode
+    assert request.prompt == after
     assert (request.rejection_message is not None) is (after == "/goal")
     assert harness.turn_store.record_edit.call_args.kwargs["prompt"] == after
 

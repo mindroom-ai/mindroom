@@ -311,7 +311,7 @@ async def prepare_rerun_replay(bot: AgentBot, event: JournalEvent) -> ResponseRe
         if not isinstance(prepared, ResponseRequest):
             return None
         # The reaction hook has a short deadline. Only the detached journal owner may read Matrix here.
-        # A routed turn's own source IDs belong to its relay, which may have stripped /goal.
+        # A routed turn's own source IDs belong to its relay; check the authored events for goal invocations.
         authored_ids = tuple(
             metadata.discovery_event_id
             if (metadata := (record.source_event_metadata or {}).get(event_id)) and metadata.discovery_event_id
@@ -324,17 +324,4 @@ async def prepare_rerun_replay(bot: AgentBot, event: JournalEvent) -> ResponseRe
             return prepared
         if not goal_batch_has_task(record.source_event_prompts or {}, goals):
             return None
-        prompt, structured = bot._edit_regenerator.reconstruct_prompt(
-            room,
-            record,
-            record.source_event_ids,
-            goals=goals,
-        )
-        assert prompt is not None
-        return replace(
-            prepared,
-            prompt=prompt,
-            response_envelope=replace(prepared.response_envelope, body=prompt),
-            current_prompt_is_structured=structured,
-            goal_mode=True,
-        )
+        return replace(prepared, goal_mode=True)

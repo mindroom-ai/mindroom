@@ -954,11 +954,9 @@ class TestAgentBot(AgentBotTestBase):
             media_events: list[object] | None = None,
             handled_turn: TurnRecord | None = None,
             prompt_is_structured: bool = False,  # noqa: ARG001
-            goal_prompt: str | None = None,
             mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
         ) -> None:
             assert message is None
-            assert goal_prompt is None
             assert mid_turn_mode is MidTurnMode.AUTO
             assert requester_user_id == "@user:localhost"
             assert extra_content is None

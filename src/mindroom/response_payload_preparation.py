@@ -232,7 +232,7 @@ class ResponsePayloadPreparer:
             goal_mode=goal is not None and not bare,
             rejection_message=GOAL_USAGE_NOTICE if bare else None,
         )
-        return request, replace(preparation, prompt=goal.prompt if goal is not None and not bare else source.body)
+        return request, replace(preparation, prompt=source.body)
 
     async def with_system_enrichment(
         self,

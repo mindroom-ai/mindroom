@@ -9288,12 +9288,18 @@ def _two_agent_config(tmp_path: Path) -> Config:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bare", [False, True], ids=["task", "bare"])
+@pytest.mark.parametrize(
+    "bodies",
+    [
+        pytest.param(("/goal inspect the report",), id="task"),
+        pytest.param(("/goal",), id="bare"),
+        pytest.param(("inspect the report", "!goal"), id="batched-task"),
+    ],
+)
 async def test_goal_follows_a_steward_handoff_without_becoming_a_command(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    bare: bool,
+    bodies: tuple[str, ...],
 ) -> None:
     """A steward routes a task normally, but picks a usage responder without a routing model for bare goals."""
     config = _two_agent_config(tmp_path)
@@ -9302,31 +9308,41 @@ async def test_goal_follows_a_steward_handoff_without_becoming_a_command(
     responder = _build_harness(config, tmp_path / "responder")
     choose = AsyncMock(return_value=ResponderSelection("general"))
     monkeypatch.setattr("mindroom.router.relay.suggest_responder_for_message", choose)
-    event = _text_event("/goal" if bare else "/goal inspect the report")
+    monkeypatch.setattr(steward.ingress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0))
+    events = [
+        _text_event(body, event_id=f"$goal-{i}:localhost", thread_id=_THREAD_ROOT, origin_server_ts=1_000_000 + i)
+        for i, body in enumerate(bodies)
+    ]
 
-    await steward.deliver(room, event)
+    for event in events:
+        await steward.ingress.handle_text_event(room, event)
+    await steward.gate.drain_all()
 
     [route] = steward.gateway.routes
-    assert steward.gate_batches[0].handled_turn.source_event_prompts == {event.event_id: event.body}
+    [batch] = steward.gate_batches
+    assert batch.handled_turn.source_event_prompts == {event.event_id: event.body for event in events}
+    assert route["body"] == batch.event.body
+    for body in bodies:
+        assert body in route["body"]
+    bare = bodies == ("/goal",)
     if bare:
         choose.assert_not_awaited()
         assert constants.GOAL_MODE_KEY not in route
+        assert route[constants.ROUTE_BARE_GOAL_KEY] is True
     else:
         choose.assert_awaited_once()
         assert route[constants.GOAL_MODE_KEY] is True
-        assert route["body"] == "inspect the report"
 
     await responder.deliver(room, _route_as_delivered(config, route, steward=ROUTER_AGENT_NAME))
 
+    [request] = responder.runner.requests
+    assert request.prompt == route["body"]
     if bare:
-        [request] = responder.runner.requests
         assert request.rejection_message == constants.GOAL_USAGE_NOTICE
         assert not request.goal_mode
     else:
-        [request] = responder.runner.requests
         assert request.goal_mode
-        assert request.prompt == "inspect the report"
-        assert request.reply_to_event_id == event.event_id
+        assert request.reply_to_event_id == events[-1].event_id
 
 
 @pytest.mark.asyncio
@@ -9350,7 +9366,7 @@ async def test_goal_dispatch_replays_authored_text_not_fake_route_metadata(tmp_p
 
     [request] = harness.runner.requests
     assert request.goal_mode is goal_mode
-    assert request.prompt == "inspect the report"
+    assert request.prompt == event.body
     assert request.response_envelope.body == event.body
     assert request.response_envelope.origin.intent is TurnIntent.USER_MESSAGE
 

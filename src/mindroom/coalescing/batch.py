@@ -162,8 +162,6 @@ class PreparedTurn:
     mid_turn_mode: MidTurnMode = MidTurnMode.AUTO
     goal_mode: bool = False
     goal_is_bare: bool = False
-    # Keep the event body and source record raw for routing, hooks and replay.
-    goal_prompt: str | None = None
 
 
 _COALESCED_MESSAGES_INTRO = (
@@ -500,26 +498,11 @@ def build_prepared_turn(
         if (goal := goal_invocation_for(pending.facts, source_event_prompts[pending.event.event_id])) is not None
     }
     goal_mode = goal_batch_has_task(source_event_prompts, goals)
-    is_coalesced = len(ordered_pending_events) > 1
     prompt_rendering = _render_coalesced_prompt(
         ordered_pending_events,
         active_follow_up=active_follow_up,
         timestamp_formatter=timestamp_formatter,
-        is_coalesced=is_coalesced,
-    )
-    goal_prompt = (
-        _render_coalesced_prompt(
-            [
-                replace(pending, event=replace(pending.event, body=goal.prompt)) if goal is not None else pending
-                for pending in ordered_pending_events
-                if (goal := goals.get(pending.event.event_id)) is None or not goal.is_bare
-            ],
-            active_follow_up=active_follow_up,
-            timestamp_formatter=timestamp_formatter,
-            is_coalesced=is_coalesced,
-        ).prompt
-        if goal_mode
-        else None
+        is_coalesced=len(ordered_pending_events) > 1,
     )
     source_event_ids = tuple(source_event_prompts)
     source_event_metadata = _batch_source_event_metadata(ordered_pending_events)
@@ -567,7 +550,6 @@ def build_prepared_turn(
         queues_other_run=queues_other_run,
         goal_mode=goal_mode,
         goal_is_bare=bool(goals) and not goal_mode,
-        goal_prompt=goal_prompt,
         detach_notices=detach_notices,
         mid_turn_mode=coalesced_mid_turn_mode(
             tuple(mid_turn_mode(pending_event.event.source.get("content")) for pending_event in ordered_pending_events),

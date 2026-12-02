@@ -271,15 +271,9 @@ class EditRegenerator:
         live_sources: tuple[str, ...],
         *,
         single_source_text: str | None = None,
-        goals: Mapping[str, GoalInvocation] | None = None,
     ) -> tuple[str | None, bool]:
         """Rebuild a turn from all selected source bodies, and say whether it is structured."""
-        prompt_map = {**(record.source_event_prompts or {})}
-        if goals:
-            prompt_map.update({event_id: goal.prompt for event_id, goal in goals.items()})
-            live_sources = tuple(
-                event_id for event_id in live_sources if event_id not in goals or not goals[event_id].is_bare
-            )
+        prompt_map = dict(record.source_event_prompts or {})
         if not record.is_coalesced:
             if single_source_text is not None:
                 return single_source_text, False
@@ -305,7 +299,7 @@ class EditRegenerator:
         record: TurnRecord,
         sources: Mapping[str, ResolvedVisibleMessage],
     ) -> dict[str, GoalInvocation]:
-        """Re-parse known human sources, using the original visible text when a relay stripped the modifier."""
+        """Re-parse known human sources, using the original visible event for routed sources."""
         goals: dict[str, GoalInvocation] = {}
         ingress = self.deps.ingress
         if ingress is None:
@@ -363,15 +357,6 @@ class EditRegenerator:
             {event_id: prompts.get(event_id, "") for event_id in edited.live_source_event_ids},
             goals,
         )
-        if goal_mode:
-            goal_prompt, structured = self.reconstruct_prompt(
-                room,
-                record,
-                edited.live_source_event_ids,
-                goals=goals,
-            )
-            assert goal_prompt is not None  # All source bodies were checked before the old reply stopped.
-            prompt = goal_prompt
 
         async def prepare_snapshot(history: Sequence[ResolvedVisibleMessage]) -> SourcePreparation:
             stale = await self.deps.turn_store.prepare_edit_snapshot(

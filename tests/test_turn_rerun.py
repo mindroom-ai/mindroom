@@ -63,7 +63,12 @@ async def _original(
 ) -> str:
     request = _plain_request(_target(thread_id="$root"))
     if goal is not None:
-        request = replace(request, prompt=goal, goal_mode=True)
+        request = replace(
+            request,
+            prompt=goal,
+            response_envelope=replace(request.response_envelope, body=goal),
+            goal_mode=True,
+        )
     store = turn.bot._turn_store
     record = await store.get_turn_record("$event")
     assert record is not None
@@ -73,7 +78,7 @@ async def _original(
                 ["$event"],
                 has_media=None if legacy else False,
                 discovery_event_ids=["$visible"] if routed else [],
-                source_event_prompts={"$event": f"/goal {goal}" if goal is not None else request.prompt},
+                source_event_prompts={"$event": request.prompt},
                 source_event_metadata={"$event": SourceEventMetadata("@other:localhost" if mixed else request.user_id)},
                 visible_echoes={"$event": "$echo"} if echo else None,
                 requester_id=request.user_id,
@@ -210,7 +215,7 @@ async def test_reaction_rerun_has_its_own_goal_completion(
     restart: bool,
 ) -> None:
     """Rerun the goal afresh but don't reopen it after its own completion receipt was stored."""
-    task = "Summarize the report"
+    task = "/goal Summarize the report"
     writing_final = asyncio.Event()
     turn = await _turn(
         tmp_path,
@@ -229,10 +234,10 @@ async def test_reaction_rerun_has_its_own_goal_completion(
     original = await _original(turn, goal=task)
     source = ResolvedVisibleMessage(
         sender="@user:localhost",
-        body=f"/goal {task}",
+        body=task,
         timestamp=1,
         event_id="$event",
-        content={"msgtype": "m.text", "body": f"/goal {task}"},
+        content={"msgtype": "m.text", "body": task},
         thread_id="$root",
         latest_event_id="$event",
     )
@@ -277,7 +282,6 @@ async def test_reaction_rerun_has_its_own_goal_completion(
     rerun_request = turn.models["default"].requests[2]
     assert COMPLETE_GOAL_TOOL_NAME in {tool.name for tool in rerun_request.tools}
     assert task in rerun_request.messages[-1].get_content_string()
-    assert "/goal" not in rerun_request.messages[-1].get_content_string()
     assert any("Rerun." in body for body in turn.homeserver.bodies)
 
 

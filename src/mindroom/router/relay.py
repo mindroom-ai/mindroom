@@ -370,7 +370,6 @@ async def execute_router_relay(  # noqa: PLR0911
     media_events: list[MediaDispatchEvent] | None = None,
     handled_turn: TurnRecord | None = None,
     prompt_is_structured: bool = False,
-    goal_prompt: str | None = None,
     mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
 ) -> ResponseAction | None:
     """Route as the room's steward, returning a response action only when the steward answers locally."""
@@ -466,7 +465,7 @@ async def execute_router_relay(  # noqa: PLR0911
         team_members=[member.full_id for member in action.form_team.eligible_members]
         if action.form_team is not None
         else None,
-        body=goal_prompt if goal_prompt is not None else message or event.body,
+        body=message or event.body,
         prompt_is_structured=prompt_is_structured,
         extra_content=routed_extra_content,
         source_content=event.source.get("content", {}),

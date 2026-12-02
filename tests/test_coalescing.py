@@ -355,8 +355,6 @@ def test_goal_in_voice_and_media_batch_keeps_raw_source_prompts() -> None:
 
     assert turn.goal_mode
     assert not turn.goal_is_bare
-    assert turn.goal_prompt is not None
-    assert "<![CDATA[inspect this]]>" in turn.goal_prompt
     assert "<![CDATA[🎤 /goal inspect this]]>" in turn.event.body
     assert turn.handled_turn.source_event_prompts is not None
     assert turn.handled_turn.source_event_prompts["$voice"] == "🎤 /goal inspect this"
@@ -364,7 +362,7 @@ def test_goal_in_voice_and_media_batch_keeps_raw_source_prompts() -> None:
 
 
 def test_bare_goal_uses_a_substantive_sibling_as_its_task() -> None:
-    """The batch answers both sources without handing the bare modifier to the model."""
+    """Keep both the bare modifier and its task in the batch's prompt."""
     room = nio.MatrixRoom("!room:localhost", "@mindroom:localhost")
     report = make_pending_event(
         _text_event("$report", "Summarize the report", 1000),
@@ -382,9 +380,8 @@ def test_bare_goal_uses_a_substantive_sibling_as_its_task() -> None:
     assert turn.goal_mode
     assert not turn.goal_is_bare
     assert turn.current_prompt_is_structured
-    assert turn.goal_prompt is not None
-    assert "Summarize the report" in turn.goal_prompt
-    assert "$goal" not in turn.goal_prompt
+    assert "<![CDATA[Summarize the report]]>" in turn.event.body
+    assert "<![CDATA[/goal]]>" in turn.event.body
     assert turn.handled_turn.source_event_ids == ("$report", "$goal")
 
 

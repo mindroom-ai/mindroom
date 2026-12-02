@@ -25,27 +25,24 @@ from mindroom.turns.facts import IngressFacts, goal_invocation_for
 @pytest.mark.parametrize(
     ("message", "expected"),
     [
-        (
-            "🎤 @Research Expert @Code !GoAl\n  inspect\nthis  ",
-            GoalInvocation("@Research Expert @Code inspect\nthis", False),
-        ),
-        ("/goal inspect", GoalInvocation("inspect", False)),
-        (" /goal inspect this", GoalInvocation("inspect this", False)),
-        (" /goal inspect this  ", GoalInvocation("inspect this", False)),
-        (" !goal inspect this  ", GoalInvocation("inspect this", False)),
-        ("  /goal  ", GoalInvocation("", True)),
-        ("@Code /goal\n\t", GoalInvocation("@Code ", True)),
+        ("🎤 @Research Expert @Code !GoAl\n  inspect\nthis  ", GoalInvocation(is_bare=False)),
+        ("/goal inspect", GoalInvocation(is_bare=False)),
+        (" /goal inspect this", GoalInvocation(is_bare=False)),
+        (" /goal inspect this  ", GoalInvocation(is_bare=False)),
+        (" !goal inspect this  ", GoalInvocation(is_bare=False)),
+        ("  /goal  ", GoalInvocation(is_bare=True)),
+        ("@Code /goal\n\t", GoalInvocation(is_bare=True)),
         ("/goalkeeper", None),
         ("/goal/task", None),
         ("> /goal inspect", None),
         ('"/goal inspect"', None),
         ("@Unknown /goal inspect", None),
-        ("Code /goal inspect", GoalInvocation("Code inspect", False)),
-        ("Code !goal inspect", GoalInvocation("Code inspect", False)),
+        ("Code /goal inspect", GoalInvocation(is_bare=False)),
+        ("Code !goal inspect", GoalInvocation(is_bare=False)),
     ],
 )
 def test_goal_invocation(message: str, expected: GoalInvocation | None) -> None:
-    """A goal starts at the command token after known mentions; other text is not changed."""
+    """A goal starts at the modifier token after known mentions, with or without a task."""
     names = ("Research Expert", "Research", "Code")
     assert parse_goal_invocation(message, names) == expected
     if expected is not None:
@@ -73,7 +70,7 @@ _HUMAN = IngressFacts("@human:localhost", MESSAGE_SOURCE_KIND, "@human:localhost
 )
 def test_human_source_can_request_goal(kind: str) -> None:
     """All ordinary human input modalities use the same modifier."""
-    assert goal_invocation_for(replace(_HUMAN, source_kind=kind), "/goal inspect") == GoalInvocation("inspect", False)
+    assert goal_invocation_for(replace(_HUMAN, source_kind=kind), "/goal inspect") == GoalInvocation(is_bare=False)
 
 
 @pytest.mark.parametrize(

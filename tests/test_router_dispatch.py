@@ -199,7 +199,6 @@ class TestAgentBot(AgentBotTestBase):
             media_events=[event],
             handled_turn=None,
             prompt_is_structured=False,
-            goal_prompt=None,
             mid_turn_mode=MidTurnMode.AUTO,
         )
 

@@ -272,11 +272,11 @@ async def test_a_lone_routed_message_is_answered_as_edited_only_past_the_edit_it
 
 
 @pytest.mark.parametrize(
-    ("initial_mode", "edited", "goal_mode", "model_text"),
+    ("initial_mode", "edited", "goal_mode"),
     [
-        (False, "/goal inspect the report", True, "inspect the report"),
-        (True, "inspect normally", False, "inspect normally"),
-        (True, "!goal", False, None),
+        (False, "/goal inspect the report", True),
+        (True, "inspect normally", False),
+        (True, "!goal", False),
     ],
 )
 @pytest.mark.asyncio
@@ -285,7 +285,6 @@ async def test_the_newer_edit_of_a_lone_routed_human_source_controls_goal_mode(
     initial_mode: bool,
     edited: str,
     goal_mode: bool,
-    model_text: str | None,
 ) -> None:
     """The responder uses the latest human-authored task, or rejects it without building a model payload."""
     bot = _bot(tmp_path)
@@ -302,12 +301,12 @@ async def test_the_newer_edit_of_a_lone_routed_human_source_controls_goal_mode(
         result = await bot._request_payload_preparer.prepare(replace(request, goal_mode=initial_mode))
 
     assert result.goal_mode is goal_mode
-    if model_text is None:
+    if edited == "!goal":
         build.assert_not_awaited()
         assert result.rejection_message == GOAL_USAGE_NOTICE
     else:
         assert result.rejection_message is None
-        assert result.prompt == model_text
+        assert result.prompt == edited
 
 
 @pytest.mark.asyncio

@@ -860,9 +860,7 @@ class TurnDispatcher:
         response_task = self.deps.response_runner.inbox.track_inbox_response(
             self._execute_response_action(
                 room,
-                replace(prepared.turn.event, body=prepared.turn.goal_prompt)
-                if prepared.turn.goal_prompt is not None
-                else prepared.turn.event,
+                prepared.turn.event,
                 prepared.dispatch,
                 response_action,
                 payload_inputs,
@@ -957,7 +955,6 @@ class TurnDispatcher:
                     if ids in ((), (turn.event.event_id,), (route_event.event_id,))
                     else prepared.handled_turn,
                     prompt_is_structured=turn.current_prompt_is_structured,
-                    goal_prompt=turn.goal_prompt,
                     mid_turn_mode=prepared.dispatch.mid_turn_mode,
                 )
 

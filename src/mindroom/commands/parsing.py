@@ -176,20 +176,18 @@ def _without_leading_mentions(text: str, names: tuple[str, ...]) -> str:
 
 @dataclass(frozen=True, slots=True)
 class GoalInvocation:
-    """Model-facing task text and whether the user omitted the task."""
+    """A goal modifier and whether the user omitted the task."""
 
-    prompt: str
     is_bare: bool
 
 
 def parse_goal_invocation(message: str, mention_names: tuple[str, ...] = ()) -> GoalInvocation | None:
-    """Remove the goal token while keeping any addressing mentions and the task's text."""
+    """Recognize the goal modifier without changing the message."""
     text = message.strip().removeprefix(VOICE_PREFIX)
     rest = _without_leading_mentions(text, mention_names)
     if (match := _GOAL_PATTERN.fullmatch(rest)) is None:
         return None
-    body = match.group(1) or ""
-    return GoalInvocation(text.removesuffix(rest) + body, is_bare=not body.strip())
+    return GoalInvocation(is_bare=not (match.group(1) or "").strip())
 
 
 def goal_batch_has_task(prompts: Mapping[str, str], goals: Mapping[str, GoalInvocation]) -> bool:

@@ -83,6 +83,7 @@ The agent continues working until it calls `complete_goal` or reaches a run limi
 Set a clear task and say what counts as done.
 
 `/goal` modifies an ordinary turn; it does not use the command handling rules above.
+The agent sees the `/goal` or `!goal` text as part of your message.
 Use normal mentions and routing, and enter the task in the same message as `/goal`. You can use it in a message, a media caption, or a transcribed voice message.
 Only your own messages can start a goal; messages from automations or agents do not activate it.
 
