@@ -27,7 +27,7 @@ from mindroom.delegation.lifecycle import (
 )
 from mindroom.llm.messages import Message
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
-from mindroom.tool_jobs.conversation import ConversationKey
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_event
 from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
 from mindroom.tool_jobs.notices import JobNotices, job_notice_context, job_notice_hook
