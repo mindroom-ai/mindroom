@@ -3934,7 +3934,8 @@ Read one with matrix_message(action="read", thread_id="...") if it bears on this
 
 Each line has the thread's title (its current summary title, else the first line of its first message), who wrote there by display name, how many new messages and when the last one came, and whether the agent itself replied there.
 The note never quotes messages beyond the title, never lists the current thread or another room's threads, and lists only messages the agent's own Matrix account received in that room.
-The agent decides from the note whether to read a thread with `matrix_message`, so the note appears only for agents that have the `matrix_message` tool.
+The agent decides from the note whether to read a thread with `matrix_message`.
+The note appears only when the turn offers `matrix_message` directly or through tool search, not when it is configured with `defer: "code_mode"`.
 
 ```yaml
 defaults:
@@ -9949,7 +9950,7 @@ Use them for agents with many optional tools.
 
 | Field | Type | Default | Effect |
 | --- | --- | --- | --- |
-| `defer` | bool | `false` | Keep the tool's function definitions out of the model's context until the agent searches for them. |
+| `defer` | bool or `"code_mode"` | `false` | Use `true` for tool search, or `"code_mode"` to offer the toolkit only through [Code Mode or `mindroom-agent`](https://docs.mindroom.chat/tools/code-mode/#keep-toolkit-schemas-out-of-standard-requests). |
 | `initial` | bool | `false` | Send a deferred tool as an ordinary tool on every request; requires `defer: true`. |
 
 A tool with neither flag is eager and appears in every request.
@@ -9972,6 +9973,7 @@ agents:
 These configurations fail validation:
 
 - `initial: true` without `defer: true` fails with `Tool entry initial=true requires defer=true`.
+- The `code_mode` toolkit itself cannot use `defer: "code_mode"`.
 - Deferral is per agent, so `defaults.tools` entries reject both flags with `defaults.tools does not support defer or initial flags: <tools>`.
 - Presets such as [`openclaw_compat`](https://docs.mindroom.chat/openclaw/) cannot be deferred; set the flags on the individual member tools instead.
 - The control-plane tools `agent_manager`, `contacts`, `delegate`, `dynamic_tools`, and `self_config` cannot be deferred and fail with `'<tool>' is a control-plane tool and cannot be deferred; defer/initial are only valid on runtime tools.`
@@ -9993,8 +9995,8 @@ Deferred tools keep their toolkit and function instructions.
 
 ## MindRoom Tool Search
 
-On every other model, an agent with at least one deferred tool gets the `dynamic_tools` toolkit, with `tool_search(query, max_results)` and `call_tool(name, arguments)`.
-Voice calls and subagent personas with their own tool list send deferred tools as ordinary tools instead.
+On every other model, an agent with a tool deferred to search (`defer: true`) gets the `dynamic_tools` toolkit, with `tool_search(query, max_results)` and `call_tool(name, arguments)`.
+Voice calls and turns with an explicit tool list can load `defer: true` toolkits up front instead; `defer: "code_mode"` toolkits stay out of direct calls.
 The system prompt lists the deferred toolkits with their descriptions.
 `tool_search` ranks function names, toolkit names, descriptions, and parameter names with BM25, and returns the full definitions of up to `max_results` functions (default 5, at most 20) with the instructions they and their toolkit would otherwise add to the system prompt.
 Within a single model run, repeat keyword searches return compact `already_returned: true` stubs for functions already shown earlier in that run and omit duplicate toolkit instructions; searching by a function's exact bare or `toolkit.function` name always re-fetches its full definition and instructions.
@@ -10194,6 +10196,16 @@ The guest catalog excludes the `shell` and `filesystem` toolkits, approval-gated
 An in-memory JSON-serializable `state` dict persists across calls within the current turn and resets when the turn finishes or pauses for approval (pass `reset_state=True` to start a call with an empty dict).
 Media returned by successful inner tool calls attaches natively to the `code_mode` result.
 Nested calls leave summaries in history, not their arguments or raw results.
+
+### Keep Toolkit Schemas Out Of Standard Requests
+
+Set [`defer: "code_mode"`](https://docs.mindroom.chat/tools/dynamic-tools/#configuration) on a toolkit to keep it out of standard-mode requests and both kinds of tool search, including `call_tool`.
+For example, `tools: [code_mode, {calculator: {defer: "code_mode"}}]` lets the agent discover and call `calculator` inside a Code Mode snippet without a top-level `calculate` tool.
+With an eligible standard-mode shell or in CLI-enabled minimal mode, `mindroom-agent` can also discover and call these toolkits.
+Both routes apply their own eligibility and approval rules; if neither route can reach the toolkit, the agent cannot use it in that turn.
+Voice calls, sandboxed subagents, and turns with an explicit tool list do not expose these toolkits directly.
+[Contact turns](https://docs.mindroom.chat/agent-contacts/) require direct `matrix_message` access, so set `defer: false` or `defer: true` on that agent's `matrix_message` entry instead of `defer: "code_mode"`.
+Use this setting to reduce request size, not to restrict access.
 
 # Minimal Agent Mode
 

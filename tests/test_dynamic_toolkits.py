@@ -53,6 +53,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
+    from mindroom.config.models import ToolDeferMode
     from mindroom.tool_system.tool_function import AdaptedToolkit
 
 
@@ -219,6 +220,31 @@ def test_config_accepts_inline_deferred_tool_flags(tmp_path: Path) -> None:
     ]
 
 
+def test_code_mode_deferral_round_trips_without_injecting_tool_search(tmp_path: Path) -> None:
+    """The alias is canonicalized and the exact mode survives resolution, serialization and revalidation."""
+    raw = _base_config_data()
+    raw["agents"]["code"]["tools"] = [{"file": {"defer": "code_mode", "enable_delete_file": True}}]  # type: ignore[index]
+    config = _validated_config(tmp_path, raw)
+
+    dumped = config.authored_model_dump()
+    assert dumped["agents"]["code"]["tools"] == [{"filesystem": {"defer": "code_mode", "enable_delete_file": True}}]
+    round_tripped = _validated_config(tmp_path, dumped)
+    tools = resolve_agent_tools(round_tripped, "code", builtin_tool_registry())
+    assert tools.candidates(deferred=[], portable_search=True) == ()
+    (entry,) = tools.candidates(portable_search=True)
+    assert (entry.name, entry.defer) == ("filesystem", "code_mode")
+    assert entry.tool_config_overrides == {"enable_delete_file": True}
+
+
+def test_code_mode_deferral_rejects_initial_and_self_deferral() -> None:
+    """Only boolean deferral supports initial and Code Mode cannot hide its own entrypoint."""
+    with pytest.raises(ValidationError, match="initial=true requires defer=true"):
+        ToolConfigEntry(name="calculator", defer="code_mode", initial=True)
+    with pytest.raises(ValidationError, match="'code_mode' cannot use defer='code_mode'"):
+        ToolConfigEntry(name="code_mode", defer="code_mode")
+    assert ToolConfigEntry(name="code_mode", defer=True).defer is True
+
+
 def test_config_rejects_invalid_lazy_flag_locations(tmp_path: Path) -> None:
     """Lazy flags should be valid only on per-agent deferred tool entries."""
     raw = _base_config_data()
@@ -226,7 +252,7 @@ def test_config_rejects_invalid_lazy_flag_locations(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="initial=true requires defer=true"):
         _validated_config(tmp_path, raw)
 
-    for lazy_flags in ({"defer": True}, {"defer": False}, {"initial": False}):
+    for lazy_flags in ({"defer": True}, {"defer": False}, {"defer": "code_mode"}, {"initial": False}):
         raw = _base_config_data()
         raw["defaults"] = {"tools": [{"shell": lazy_flags}]}
         with pytest.raises(ValueError, match=r"defaults\.tools does not support defer or initial flags: shell"):
@@ -821,9 +847,9 @@ def test_scope_incompatible_deferred_tools_reject_at_config_and_runtime(tmp_path
     assert "homeassistant" not in {entry.name for entry in candidates}
 
 
-@pytest.mark.parametrize("defer", [False, True])
-def test_matrix_metadata_injection_follows_configured_matrix_message(tmp_path: Path, *, defer: bool) -> None:
-    """Matrix prompt metadata appears whenever matrix_message is configured, deferred or not."""
+@pytest.mark.parametrize("defer", [False, True, "code_mode"])
+def test_matrix_metadata_injection_follows_configured_matrix_message(tmp_path: Path, defer: ToolDeferMode) -> None:
+    """Matrix targeting context also matters for code-only matrix_message calls."""
     raw = _base_config_data()
     assert not room_turn_offers(_validated_config(tmp_path, raw), "code", "matrix_message")
 
@@ -849,6 +875,7 @@ def test_native_tool_search_attaches_deferred_toolkits_and_skips_portable_tool_s
     raw["agents"]["code"]["tools"] = [  # type: ignore[index]
         {"sleep": {"defer": True}},
         {"calculator": {"defer": True, "initial": True}},
+        {"website": {"defer": "code_mode"}},
     ]
     config = _validated_config(tmp_path, raw)
 
@@ -857,10 +884,17 @@ def test_native_tool_search_attaches_deferred_toolkits_and_skips_portable_tool_s
     function_names = _function_names(agent)
     assert "sleep" in function_names
     assert "calculate" in function_names
+    assert "website_read_url" in agent.spec.functions
+    assert "website_read_url" not in agent.spec.model_functions
     # Lookup defers alongside sleep; the initial calculator stays eager.
     assert _native_deferred_names(agent) == frozenset({"sleep", "read_tool_output"})
     assert "tool_search" not in function_names
     assert not any(block.startswith("## Deferred Tools\n") for block in agent.prompt.instructions)
+
+    eager = _code_agent(config, tmp_path, eager_deferred_tools=True)
+    assert "website_read_url" in eager.spec.functions
+    assert "website_read_url" not in eager.spec.model_functions
+    assert "website_read_url" not in _native_deferred_names(eager)
 
 
 @pytest.mark.parametrize(

@@ -1169,12 +1169,13 @@ async def test_a_resume_refuses_a_run_that_is_not_paused() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_resume_refuses_an_approved_tool_the_agent_no_longer_offers() -> None:
+@pytest.mark.parametrize("hidden", [False, True], ids=["removed", "code-mode-only"])
+async def test_a_resume_refuses_an_approved_tool_the_agent_no_longer_offers(hidden: bool) -> None:
     paused = _paused_record(_gated_add())
 
     with pytest.raises(ValueError, match="no longer offered"):
         await _resume(
-            spec(ScriptedModel([answer("never")]), gated(echo)),
+            spec(ScriptedModel([answer("never")]), replace(gated(add), model_visible=False) if hidden else gated(echo)),
             paused,
             approved=[_approval("c1", "add", {"a": 1, "b": 2})],
         )

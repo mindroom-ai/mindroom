@@ -46,8 +46,8 @@ _FOOTER = f'Read one with {_READ_TOOL}(action="read", thread_id="...") if it bea
 
 
 def _offers_read_tool(ctx: ResponseTurnContext, config: Config) -> bool:
-    """Return whether this turn can read another thread, without which the note only costs tokens."""
-    return room_turn_offers(config, ctx.entity_label, _READ_TOOL) and (
+    """Return whether this turn offers the thread-read tool to the model."""
+    return room_turn_offers(config, ctx.entity_label, _READ_TOOL, include_code_mode_only=False) and (
         ctx.tool_names is None or _READ_TOOL in ctx.tool_names
     )
 

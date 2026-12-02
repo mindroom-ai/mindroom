@@ -33,6 +33,8 @@ from tests.conftest import test_runtime_paths
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.config.models import ToolDeferMode
+
 
 def _entry(user_id: str = "@Alice.Smith:example.org", **kwargs: object) -> PersonalAgentRosterEntry:
     username = personal_agent_username(user_id)
@@ -294,6 +296,30 @@ def test_broken_override_for_user_not_onboarded_fails(tmp_path: Path) -> None:
     data["personal_agents"]["mind"]["users"] = {"@carol:example.org": {"knowledge_bases": ["missing"]}}
     with pytest.raises(ConfigRuntimeValidationError, match="personal_agents would generate an invalid agent"):
         _runtime_config(tmp_path, data, roster=(_entry(),))
+
+
+@pytest.mark.parametrize(
+    "defer",
+    ["code_mode", False, True],
+    ids=["inherited", "eager-override", "tool-search-override"],
+)
+def test_personal_contacts_require_direct_matrix_message(tmp_path: Path, defer: ToolDeferMode) -> None:
+    """Enabling contacts per user must not inherit a code-only toolkit, even before onboarding."""
+    data = deepcopy(BASE)
+    template = data["personal_agents"]["mind"]
+    template["agent"]["tools"] = [{"matrix_message": {"defer": "code_mode"}}]
+    owner = _entry()
+    override: dict[str, object] = {"contacts": {}}
+    template["users"] = {owner.user_id: override}
+
+    if defer == "code_mode":
+        with pytest.raises(ConfigRuntimeValidationError, match="contact turns require direct matrix_message access"):
+            _runtime_config(tmp_path, data)
+    else:
+        override["tools"] = [{"matrix_message": {"defer": defer}}]
+        agent = _runtime_config(tmp_path, data, roster=(owner,)).agents[owner.agent_name]
+        assert agent.contacts is not None
+        assert agent.tools[0].defer is defer
 
 
 def test_authored_collision_is_a_config_error(tmp_path: Path) -> None:
