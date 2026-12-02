@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING
 
-from mindroom.ai_policy import AIPolicyError
+from mindroom.ai_policy import AIPolicyError, allowed_tags
 from mindroom.config.models import fallback_references
 from mindroom.embeddings.health_state import (
     EmbedderHealthRecorder,
@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Hashable
 
     from mindroom.config.main import Config
+    from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.refresh_runner import KnowledgeRefreshResult
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -57,6 +58,23 @@ def _max_concurrent_refreshes(runtime_paths: RuntimePaths) -> int:
     return value
 
 
+def _chunk_context_route(
+    config: Config,
+    base_id: str,
+) -> tuple[tuple[tuple[str, ModelConfig], ...], frozenset[str] | None] | None:
+    """Describe the context route and its permissions for this semantic base only."""
+    base = config.knowledge_bases.get(base_id)
+    if base is None or base.mode != "semantic" or (model := base.chunk_context_model) is None:
+        return None
+    refs = (model, *fallback_references(config.models, model))
+    return tuple((ref, config.models[ref]) for ref in refs), allowed_tags(config.ai_policy, "memory")
+
+
+def _refresh_policy_changed(base_id: str) -> AIPolicyError:
+    hint = "AI destinations or policy changed; retry after reload."
+    return AIPolicyError(purpose="embedding", destination=base_id, tags=(), accepted=frozenset(), hint=hint)
+
+
 @dataclass(frozen=True, slots=True)
 class _ScheduledRefresh:
     config: Config
@@ -82,6 +100,8 @@ class KnowledgeRefreshScheduler:
 
     max_concurrent_refreshes: int = _DEFAULT_MAX_CONCURRENT_REFRESHES
     config_provider: Callable[[], Config] | None = None
+    # An incoming config can veto a refresh but never replace the published config.
+    policy_config_provider: Callable[[], Config] | None = None
     _tasks: dict[KnowledgeRefreshTarget, asyncio.Task[None]] = field(default_factory=dict, init=False)
     _pending: dict[KnowledgeRefreshTarget, _ScheduledRefresh] = field(default_factory=dict, init=False)
     _scheduled_at: dict[Hashable, float] = field(default_factory=dict, init=False)
@@ -273,12 +293,34 @@ class KnowledgeRefreshScheduler:
     def _current_config(self, target: KnowledgeRefreshTarget, request: _ScheduledRefresh) -> Config:
         saved = request.config
         live = self.config_provider() if self.config_provider is not None else None
-        if live is None or live is saved or (live.ai_policy is None and saved.ai_policy is None):
+        if live is None:
             return saved
         base_id = target.base_id
         saved_base = saved.knowledge_bases.get(base_id)
-        # Check any existing live base before reattaching the request's overlay.
+        # Check the published base before reattaching any overlay from the request.
         live_base = live.knowledge_bases.get(base_id)
+        incoming = self.policy_config_provider() if self.policy_config_provider is not None else live
+        incoming_base = incoming.knowledge_bases.get(base_id)
+        files_only = (
+            saved_base is not None
+            and saved_base.mode == "files"
+            and live_base is not None
+            and live_base.mode == "files"
+            and (incoming_base is None or incoming_base.mode == "files")
+        )
+        if (
+            incoming is not live
+            and not files_only
+            and (incoming.ai_policy is not None or live.ai_policy is not None)
+            and (
+                incoming.memory.embedder != live.memory.embedder
+                or allowed_tags(incoming.ai_policy, "embedding") != allowed_tags(live.ai_policy, "embedding")
+                or _chunk_context_route(incoming, base_id) != _chunk_context_route(live, base_id)
+            )
+        ):
+            raise _refresh_policy_changed(base_id)
+        if live is saved or (live.ai_policy is None and saved.ai_policy is None):
+            return saved
         saved_model = saved_base.chunk_context_model if saved_base else None
         live_model = live_base.chunk_context_model if live_base else None
         model = saved_model or live_model
@@ -289,8 +331,7 @@ class KnowledgeRefreshScheduler:
             or (saved_base and live_base and (saved_base.mode, saved_model) != (live_base.mode, live_model))
             or any(saved.models.get(ref) != live.models.get(ref) for ref in refs if ref is not None)
         ):
-            hint = "AI destinations or policy changed; retry after reload."
-            raise AIPolicyError(purpose="embedding", destination=base_id, tags=(), accepted=frozenset(), hint=hint)
+            raise _refresh_policy_changed(base_id)
         if (overlay := saved.runtime_knowledge_base_overlay(base_id)) is not None:
             live = live.with_runtime_knowledge_base_overlay(base_id, overlay)
         elif live_base is None and saved_base is not None:

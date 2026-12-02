@@ -1483,10 +1483,6 @@ class AgentBot:
         call_manager = self._call_manager
         return () if call_manager is None else call_manager.active_call_requesters
 
-    def disallow_call_mem0_extraction(self) -> Callable[[], None] | None:
-        """Fence call memory before quiescing can revoke access to an active call."""
-        return None if self._call_manager is None else self._call_manager.disallow_mem0_extraction()
-
     def schedule_pending_invite_reconciliation(self) -> None:
         """Recheck cached invites in the background while this bot accepts work, so its own drain covers the task."""
         if not self._accepting_work or self.client is None:
@@ -1765,9 +1761,10 @@ class AgentBot:
 
     async def _register_call_manager_callbacks(self, client: nio.AsyncClient) -> None:
         """Build the optional call manager and wire its Matrix callbacks."""
-        self._call_manager = await maybe_build_call_manager(
+        initial_config = self.config
+        call_manager = await maybe_build_call_manager(
             agent_name=self.agent_name,
-            config=self.config,
+            config=initial_config,
             client=client,
             runtime_paths=self.runtime_paths,
             ssl_verify=constants.runtime_matrix_ssl_verify(self.runtime_paths),
@@ -1777,12 +1774,20 @@ class AgentBot:
             response_admission_gate=self._runtime_view.response_admission_gate,
             admission_fence=self._runtime_view.admission_fence,
             is_accepting_work=lambda: self.accepting_work,
+            policy_config_provider=self.orchestrator.effective_policy_config,
         )
 
-        call_manager = self._call_manager
         if call_manager is None:
             return
 
+        # Installing the call extra may have yielded while a new config was published.
+        config = self.config
+        if config is not initial_config:
+            if not config.calls.enabled or self.agent_name not in config.calls.agents:
+                await call_manager.shutdown()
+                return
+            call_manager.update_config(config)
+        self._call_manager = call_manager
         client.add_to_device_callback(
             _create_best_effort_task_wrapper(
                 call_manager.on_to_device_event,
@@ -2100,7 +2105,7 @@ class AgentBot:
         self._calls_full_reconcile_pending = False
         self._call_rooms_reconcile_pending = set()
         if call_manager is not None:
-            await call_manager.shutdown(allow_mem0_extraction=shutdown_intent.allow_mem0_extraction)
+            await call_manager.shutdown()
 
         failures: list[BaseException] = []
         await self._release(

@@ -336,7 +336,7 @@ def _schedule_refresh_health_check(
     error: str | None,
 ) -> None:
     """Restore the runtime's provider health after a refresh child failed on, or worked with, the embedder."""
-    if embedder_in_use(config):
+    if key.indexing_settings.mode != "files" and embedder_in_use(config):
         create_background_task(
             _check_embedder_after_refresh(config, runtime_paths, health_recorder, error=error),
             name=f"embedder_refresh_health_check:{key.base_id}",
