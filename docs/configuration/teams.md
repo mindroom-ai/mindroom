@@ -6,9 +6,8 @@ icon: lucide/users
 
 A team lets several agents answer one request together, either as a named team under `teams:` that has its own Matrix account, or as an ad hoc team formed when a message involves several agents.
 
-<video controls playsinline preload="metadata" aria-label="Mentioning two agents forms a team that answers together" style="width: 100%" poster="https://github.com/user-attachments/assets/a892a233-6585-4156-932f-8addb1409879" data-poster-light="https://github.com/user-attachments/assets/a892a233-6585-4156-932f-8addb1409879" data-poster-dark="https://github.com/user-attachments/assets/613f4f1e-cae4-4e82-a082-282fbbf2d73b">
-  <source src="https://github.com/user-attachments/assets/fc66ec35-de5f-4a4e-9494-5bb1f361973a" type="video/mp4" media="(prefers-color-scheme: dark)">
-  <source src="https://github.com/user-attachments/assets/0fc87c04-06ed-4508-bc4f-f461720218dc" type="video/mp4">
+<video controls playsinline preload="metadata" aria-label="Tagging two agents makes them answer as a team with one plan" style="width: 100%" poster="MEDIA-UPLOAD/poster-ad-hoc-team.jpg">
+  <source src="MEDIA-UPLOAD/clip-ad-hoc-team.mp4" type="video/mp4">
 </video>
 
 ## Team Modes
