@@ -152,10 +152,10 @@ class TokenSigner:
 
         exp = int(now + self._ttl_seconds)
 
-        # Build payload with sorted keys and compact separators
         # A worker token leaves out `primary_shell`, keeping the format releases without the claim accept.
         signed_claims = {key: value for key, value in asdict(claims).items() if key != "primary_shell" or value}
-        payload_dict = {"claims": signed_claims, "exp": exp}
+        # Sort per-call entropy before the claims so a tail without the nonce does not determine the signed payload.
+        payload_dict = {"call_nonce": secrets.token_urlsafe(16), "claims": signed_claims, "exp": exp}
         payload_bytes = json.dumps(payload_dict, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
         mac = self._mac(payload_bytes)

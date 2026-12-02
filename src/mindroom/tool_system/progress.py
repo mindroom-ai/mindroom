@@ -1,9 +1,9 @@
 """Live progress text that a running tool call reports to whatever owns the call.
 
-A dispatched call masks its tool's latest report and shows it in live reply frames; a background job stores it for
-the agent; a sandbox runner forwards it to the primary. Reports reach tool code through the call's context, which
-tool offloading copies into its threads; a thread a tool starts itself must capture ``report_tool_progress`` from
-that context.
+A dispatched call and a background job mask the latest report before showing it in live reply frames and job
+summaries, respectively; a sandbox runner forwards it to the primary. Reports reach tool code through the call's
+context, which tool offloading copies into its threads; a thread a tool starts itself must capture
+``report_tool_progress`` from that context.
 A call reports structured facts about its result, such as a command's exit status, the same way.
 """
 
@@ -23,10 +23,9 @@ if TYPE_CHECKING:
 _MAX_PROGRESS_CHARS = 2000
 # A live reply shows this much of a running call's output.
 _SHOWN_PROGRESS_CHARS = 1000
-# A listener that shows a report masks credentials before cutting it, so a long credential keeps the label that
-# identifies it: a report carries the shown output plus the longest private key (8192-bit, about 6.5K characters). A
-# secret name that ends its line hides everything after it until it scrolls out of this window, so it stays small.
-_REPORT_WINDOW_CHARS = 8000
+# Keep the larger visible tail (2K characters for jobs) plus about 6.5K characters of lookbehind for an 8192-bit
+# private key. Keep the window bounded: a secret name that ends its line hides everything after it until it scrolls out.
+_REPORT_WINDOW_CHARS = 8500
 
 _REPORTER: ContextVar[Callable[[str], None] | None] = ContextVar("tool_progress_reporter", default=None)
 _RESULT_METADATA: ContextVar[dict[str, object] | None] = ContextVar("tool_result_metadata", default=None)
@@ -73,28 +72,25 @@ def note_tool_output_write() -> None:
 
 
 def cap_progress(text: str) -> str:
-    """Keep only the latest characters of one report."""
-    return text[-_MAX_PROGRESS_CHARS:]
+    """Mask credentials in a report before keeping the latest characters for a job summary."""
+    return redact_sensitive_text(text)[-_MAX_PROGRESS_CHARS:]
 
 
 def shown_progress(text: str) -> str:
-    """Mask credentials in a report and keep the latest characters a live reply shows.
-
-    Masking sees the whole report, so a long credential keeps the label that identifies it.
-    """
+    """Mask credentials in a report before keeping the latest characters for a live reply."""
     return redact_sensitive_text(text)[-_SHOWN_PROGRESS_CHARS:]
 
 
 def cap_report(text: str) -> str:
-    """Keep only the latest characters a report carries, enough for whoever shows it to mask a long credential."""
+    """Bound the unmasked report while preserving lookbehind for credential redaction."""
     return text[-_REPORT_WINDOW_CHARS:]
 
 
 def report_tool_progress(text: str) -> None:
     """Report the call's latest progress, replacing the previous report; nothing happens when nobody listens.
 
-    Listeners receive the report's latest characters unmasked; one that shows them masks credentials before it cuts
-    them, as ``shown_progress`` does.
+    Listeners receive a bounded, unmasked report; ``cap_progress`` and ``shown_progress`` mask it before taking its
+    visible tail so the redactor still sees a long credential's identifying prefix.
     """
     reporter = _REPORTER.get()
     if reporter is not None:
