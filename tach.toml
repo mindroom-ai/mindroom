@@ -18451,11 +18451,21 @@ depends_on = [
     "mindroom.matrix.inline_media",
     "mindroom.matrix.media",
     "mindroom.matrix.message_builder",
+    "mindroom.matrix.provenance",
     "mindroom.matrix.utf16",
     "mindroom.matrix_identifiers",
     "mindroom.tool_system.events",
     "mindroom.logging_config",
 ]
+
+[[modules]]
+path = "mindroom.matrix.provenance"
+depends_on = ["mindroom.constants"]
+
+[[modules]]
+path = "mindroom.matrix.source_provenance"
+depends_on = ["mindroom.turn_restrictions"]
+visibility = []
 
 [[modules]]
 path = "mindroom.matrix.utf16"
