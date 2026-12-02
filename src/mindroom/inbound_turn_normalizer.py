@@ -209,6 +209,7 @@ class InboundTurnNormalizer:
                 self.deps.runtime.config,
                 runtime_paths=self.deps.runtime_paths,
                 thread_id=effective_thread_id,
+                membership_index=self.deps.runtime.agent_reply_memberships,
             )
             return _VoiceNormalizationResult(
                 event=PreparedIngress(
