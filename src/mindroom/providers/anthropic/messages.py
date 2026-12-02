@@ -75,7 +75,6 @@ from mindroom.providers.anthropic.prompt_cache import (
     prepare_request_body,
 )
 from mindroom.providers.anthropic.settings import (
-    ENDPOINT_VARIABLES,
     ClaudeRouteKind,
     ClaudeSettings,
     parse_claude_settings,
@@ -116,7 +115,7 @@ from mindroom.providers.extra_kwargs import force_prewarm_kwargs, sdk_request_bo
 from mindroom.providers.google_adc import load_ambient_google_credentials, with_runtime_application_credentials
 from mindroom.providers.identity import model_identity
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
-from mindroom.providers.names import provider_route
+from mindroom.providers.names import ENDPOINT_VARIABLES, provider_route
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.runtime_env_policy import AWS_ENV_BY_KEY, VERTEXAI_CLAUDE_ENV_BY_KEY
 from mindroom.token_counting.families import counter_for_model

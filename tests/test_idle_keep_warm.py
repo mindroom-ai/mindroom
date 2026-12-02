@@ -32,7 +32,7 @@ from mindroom.llm.request_identity import v2_digest
 from mindroom.llm.runs import RunRecord
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.memory import touch_entrypoint_snapshot
-from mindroom.model_defaults import ANTHROPIC_OPENROUTER_BASE_URL
+from mindroom.model_defaults import ANTHROPIC_BASE_URL_DEFAULT, ANTHROPIC_OPENROUTER_BASE_URL
 from mindroom.providers.identity import model_identity, session_warm_key
 from mindroom.providers.openai.build import build_provider
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from pathlib import Path
 
+    from mindroom.constants import RuntimePaths
     from mindroom.llm.prompt_cache import SessionWarmKey
 
 
@@ -103,12 +104,14 @@ def test_keep_warm_with_no_write_savings_has_zero_cap(write: int) -> None:
     assert keep_warm_ping_cap(PromptCacheKeepWarmConfig(), model) == 0
 
 
-def _session_key(tmp_path: Path, session: str = "thread") -> SessionWarmKey:
-    return session_warm_key(tmp_path, "agent", session, ModelConfig(provider="anthropic", id="claude-sonnet-5-5"))
+def _session_key(paths: RuntimePaths, session: str = "thread") -> SessionWarmKey:
+    model = ModelConfig(provider="anthropic", id="claude-sonnet-5-5")
+    return session_warm_key(paths.storage_root, "agent", session, model, runtime_paths=paths)
 
 
 def test_refresh_window_is_scoped_and_does_not_move_backward(tmp_path: Path) -> None:
     """Only a v2 refresh on this exact prefix and route advances the cache deadline."""
+    paths = test_runtime_paths(tmp_path)
     stamp, route = v2_digest("prefix"), v2_digest("route")
     answer = Message(role="assistant", created_at=100, meta=MessageMeta(request_identity=stamp, cache_routing=route))
     run = RunRecord(run_id="run", messages=[answer])
@@ -120,14 +123,14 @@ def test_refresh_window_is_scoped_and_does_not_move_backward(tmp_path: Path) -> 
         cache_route_key=route,
         started_at=3280,
         finished_at=3282,
-        session_key=_session_key(tmp_path),
+        session_key=_session_key(paths),
     )
     record_prompt_cache_refresh(
         request_identity=stamp,
         cache_route_key=route,
         started_at=130,
         finished_at=131,
-        session_key=_session_key(tmp_path),
+        session_key=_session_key(paths),
     )
     assert effective_activity_window(answer) == (3280, 3282)
     assert effective_activity_window(answer, routing=v2_digest("other-route")) == (100, 100)
@@ -138,13 +141,14 @@ def test_refresh_window_is_scoped_and_does_not_move_backward(tmp_path: Path) -> 
     assert idle_keep_warm_window(100, [run], policy=EXTENDED_PROMPT_CACHE, now=3282) == (6460, 6580)
     assert idle_keep_warm_window(100, [run], policy=EXTENDED_PROMPT_CACHE, now=6580) is None
     assert idle_keep_warm_window(6560, [run], policy=EXTENDED_PROMPT_CACHE, now=6550) is None
-    assert session_warm_touch(_session_key(tmp_path)) == 3282
-    assert session_warm_touch(_session_key(tmp_path, "other")) is None
+    assert session_warm_touch(_session_key(paths)) == 3282
+    assert session_warm_touch(_session_key(paths, "other")) is None
     assert answer.created_at == 100
 
 
 def test_refresh_ledger_is_bounded_lru(tmp_path: Path) -> None:
     """Reading an old entry keeps it around while an untouched entry is evicted."""
+    paths = test_runtime_paths(tmp_path)
     route = v2_digest("route")
 
     def add(i: int) -> None:
@@ -153,7 +157,7 @@ def test_refresh_ledger_is_bounded_lru(tmp_path: Path) -> None:
             cache_route_key=route,
             started_at=2,
             finished_at=3,
-            session_key=_session_key(tmp_path, str(i)),
+            session_key=_session_key(paths, str(i)),
         )
 
     def window(i: int) -> tuple[float, float] | None:
@@ -168,18 +172,18 @@ def test_refresh_ledger_is_bounded_lru(tmp_path: Path) -> None:
     for i in range(512):
         add(i)
     assert window(0) == (2, 3)
-    assert session_warm_touch(_session_key(tmp_path, "0")) == 3
+    assert session_warm_touch(_session_key(paths, "0")) == 3
     add(512)
     assert window(0) == (2, 3)
-    assert session_warm_touch(_session_key(tmp_path, "0")) == 3
+    assert session_warm_touch(_session_key(paths, "0")) == 3
     assert window(1) == (1, 1)
-    assert session_warm_touch(_session_key(tmp_path, "1")) is None
+    assert session_warm_touch(_session_key(paths, "1")) is None
 
 
 @pytest.mark.parametrize(("touch", "idle"), [(0, 90), (10, 90), (85, 15), (101, 90)])
 def test_cold_cache_idle_uses_only_a_newer_non_future_touch(tmp_path: Path, touch: int, idle: int) -> None:
     """Cheap-model selection and planning see keep-warm before opening the stored session."""
-    session_key = _session_key(tmp_path)
+    session_key = _session_key(test_runtime_paths(tmp_path))
     record_prompt_cache_refresh(
         request_identity=v2_digest("prefix"),
         cache_route_key=v2_digest("route"),
@@ -444,7 +448,7 @@ def test_session_warmth_cannot_cross_model_or_private_requester(tmp_path: Path) 
             session_id="thread",
         )
         storage = resolve_agent_storage("agent", config, paths, identity)
-        return session_warm_key(storage.session_state_root, "agent", "thread", models[model])
+        return session_warm_key(storage.session_state_root, "agent", "thread", models[model], runtime_paths=paths)
 
     alice = key("@alice:example.org", "default")
     record_prompt_cache_refresh(
@@ -473,6 +477,42 @@ def test_session_warmth_cannot_cross_model_or_private_requester(tmp_path: Path) 
     assert idle(key("@alice:example.org", "messages_gateway")) == 99
     models["default"].extra_kwargs = {"request_params": {"extra_headers": {"x-workspace": "alternate"}}}
     assert idle(key("@alice:example.org", "default")) == 99
+
+
+@pytest.mark.parametrize("override", [None, "base_url", "client_params"])
+def test_session_warmth_tracks_the_endpoint_file(tmp_path: Path, override: str | None) -> None:
+    """Rotating an env-backed endpoint invalidates its hint except when an authored URL wins."""
+    paths = replace(test_runtime_paths(tmp_path), process_env={"ANTHROPIC_BASE_URL_FILE": "endpoint"})
+    endpoint_file = tmp_path / "endpoint"
+    extra = {"base_url": ANTHROPIC_BASE_URL_DEFAULT}
+    if override == "client_params":
+        extra = {"client_params": extra}
+    model = ModelConfig(provider="anthropic", id="claude-sonnet-5-5", extra_kwargs=extra if override else None)
+
+    endpoint_file.write_text(ANTHROPIC_BASE_URL_DEFAULT + "\n", encoding="utf-8")
+    original = session_warm_key(paths.storage_root, "agent", "thread", model, runtime_paths=paths)
+    endpoint_file.write_text(ANTHROPIC_OPENROUTER_BASE_URL + "\n", encoding="utf-8")
+    current = session_warm_key(paths.storage_root, "agent", "thread", model, runtime_paths=paths)
+    # A ping using the previously built adapter must still record against the old endpoint.
+    built = session_warm_key(
+        paths.storage_root,
+        "agent",
+        "thread",
+        model,
+        runtime_paths=paths,
+        built_endpoint=ANTHROPIC_BASE_URL_DEFAULT,
+    )
+    record_prompt_cache_refresh(
+        request_identity=v2_digest("prefix"),
+        cache_route_key=v2_digest("route"),
+        started_at=90,
+        finished_at=91,
+        session_key=built,
+    )
+    assert built == original
+    assert (current == original) == bool(override)
+    assert session_warm_touch(original) == 91
+    assert session_warm_touch(current) == (91 if override else None)
 
 
 @pytest.mark.parametrize("field", ["cache_control", "system", "messages", "tools"])

@@ -26,12 +26,6 @@ if TYPE_CHECKING:
 
 type ClaudeRouteKind = Literal["anthropic", "vertexai_claude", "bedrock_claude"]
 
-# The runtime env variable that sets a route's endpoint when its config sets none.
-ENDPOINT_VARIABLES: dict[ClaudeRouteKind, str] = {
-    "anthropic": "ANTHROPIC_BASE_URL",
-    "vertexai_claude": "ANTHROPIC_VERTEX_BASE_URL",
-}
-
 # The output cap of a reply whose model config sets no ``max_tokens``. The direct API counts only the output a reply
 # produces against its rate limit (https://platform.claude.com/docs/en/api/rate-limits), so a model there may write
 # its maximum. Bedrock deducts the input plus ``max_tokens`` from its quota when a request starts
@@ -335,7 +329,6 @@ def parse_claude_settings(
 
 __all__ = [
     "ACCEPTED_KEYS",
-    "ENDPOINT_VARIABLES",
     "ClaudeRouteKind",
     "ClaudeSettings",
     "parse_claude_settings",

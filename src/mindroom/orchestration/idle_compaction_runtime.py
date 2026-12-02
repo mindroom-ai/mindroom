@@ -485,6 +485,7 @@ class IdleCompactionService:
                         inputs,
                         model,
                         config,
+                        runtime_paths=paths,
                         runs=runs,
                         answer_id=anchor.answer_id,
                         min_tokens=keep_warm_cfg.min_tokens,

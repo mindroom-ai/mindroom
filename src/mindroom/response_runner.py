@@ -2803,6 +2803,7 @@ class ResponseRunner:
                     self.deps.agent_name,
                     request.response_envelope.target.session_id,
                     config.models[resolved_model],
+                    runtime_paths=self.deps.runtime_paths,
                 ),
             ),
             context=self.locked.judgment_context(request),

@@ -39,7 +39,7 @@ from mindroom.providers.errors import CliLoginError, missing_api_key_error, prov
 from mindroom.providers.extra_kwargs import settings_from_extra_kwargs, settings_keys
 from mindroom.providers.identity import model_identity
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
-from mindroom.providers.names import provider_route
+from mindroom.providers.names import ENDPOINT_VARIABLES, provider_route
 from mindroom.providers.openai.adapter_common import SDKClients, uses_openai_local_tokenizer
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.chat_wire import ChatWire, deepseek_request_thinks
@@ -74,7 +74,6 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
-    "ENDPOINT_VARIABLES",
     "OPENAI_FAMILY_PROVIDERS",
     "ProviderRuntime",
     "accepted_extra_kwargs",
@@ -108,8 +107,6 @@ class _ChatRoute:
     accepted: frozenset[str] = CHAT_FIELDS
     structured_output: StructuredOutput = "native"
     omitted_media: frozenset[MediaKind] = frozenset({"video"})
-    # The runtime env variable that sets the endpoint when the config sets none.
-    base_url_variable: str | None = None
 
 
 _CHAT_ROUTES: dict[str, _ChatRoute] = {
@@ -117,7 +114,6 @@ _CHAT_ROUTES: dict[str, _ChatRoute] = {
         accepted=CHAT_FIELDS | {"prompt_cache_retention", "prompt_cache_options"},
         base_url=OPENAI_BASE_URL_DEFAULT,
         api_key_env=PROVIDER_ENV_KEYS["openai"],
-        base_url_variable="OPENAI_BASE_URL",
     ),
     "azure": _ChatRoute(
         api_key_env=PROVIDER_ENV_KEYS["azure"],
@@ -151,18 +147,14 @@ _CHAT_ROUTES: dict[str, _ChatRoute] = {
         accepted=GROQ_FIELDS,
         structured_output="forced_tool",
         omitted_media=frozenset({"audio", "file", "video"}),
-        base_url_variable="GROQ_BASE_URL",
     ),
     "cerebras": _ChatRoute(
         api_key_env=PROVIDER_ENV_KEYS["cerebras"],
         accepted=CEREBRAS_FIELDS,
         structured_output="json_schema",
         omitted_media=frozenset({"audio", "image", "file", "video"}),
-        base_url_variable="CEREBRAS_BASE_URL",
     ),
 }
-# The endpoint variable of every route that reads one, by route.
-ENDPOINT_VARIABLES = {key: route.base_url_variable for key, route in _CHAT_ROUTES.items() if route.base_url_variable}
 # Every route this module builds, as ``provider_route`` names it.
 OPENAI_FAMILY_PROVIDERS = frozenset(_CHAT_ROUTES) | {"codex"}
 # The ``extra_kwargs`` keys each Responses route accepts.
@@ -286,8 +278,9 @@ def _route_base_url(
 ) -> str:
     """Return a route's endpoint: the config's, else its endpoint variable's, else its default."""
     route = _CHAT_ROUTES[route_key]
+    variable = ENDPOINT_VARIABLES.get(route_key)
     configured = _authored_base_url(client_params, base_url) or (
-        get_secret_from_env(route.base_url_variable, runtime_paths=runtime_paths) if route.base_url_variable else None
+        get_secret_from_env(variable, runtime_paths=runtime_paths) if variable else None
     )
     # Groq and Cerebras endpoints are hosts, as configs for their SDKs give them; the route appends its API path.
     if route_key == "groq":

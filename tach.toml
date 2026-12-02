@@ -1534,7 +1534,7 @@ depends_on = ["mindroom.providers.cache_ladder"]
 
 [[modules]]
 path = "mindroom.providers.identity"
-depends_on = ["mindroom.llm", "mindroom.providers.names", "mindroom.model_defaults"]
+depends_on = ["mindroom.credentials.environment", "mindroom.llm", "mindroom.providers.names", "mindroom.model_defaults"]
 
 # Provider key probes and how configured endpoints relate to them.
 [[modules]]
@@ -1951,6 +1951,7 @@ visibility = [
     "mindroom.providers.anthropic.messages",
     "mindroom.providers.credentials",
     "mindroom.providers.gemini",
+    "mindroom.providers.identity",
     "mindroom.providers.openai",
     "mindroom.reactive_triggers.external_sources",
     "mindroom.usage.provider_accounts",

@@ -1153,6 +1153,17 @@ def _keep_warm_usage(store: ConversationStore) -> list[dict[str, Any]]:
     return [json.loads(row[0]) for row in rows]
 
 
+def _keep_warm_touch(case: _Environment, store: ConversationStore) -> float | None:
+    key = session_warm_key(
+        store.path.parent.parent,
+        "agent",
+        _SESSION,
+        case.config.models["default"],
+        runtime_paths=case.paths,
+    )
+    return session_warm_touch(key)
+
+
 def _keep_warm_snapshot(store: ConversationStore, *, used: bool) -> Path:
     snapshot = entrypoint_snapshot_path(store.path, _SESSION)
     snapshot.parent.mkdir(parents=True)
@@ -1187,12 +1198,7 @@ async def test_keep_warm_replays_only_the_prefix_and_rearms_to_cap(
         assert candidate.wake_at == _T0 + (3300 - 120) * count
         case.now = candidate.wake_at
         await case.due()
-        assert (
-            session_warm_touch(
-                session_warm_key(store.path.parent.parent, "agent", _SESSION, case.config.models["default"]),
-            )
-            == case.now
-        )
+        assert _keep_warm_touch(case, store) == case.now
         assert snapshot.stat().st_mtime == (case.now if snapshot_used else _T0)
     assert not case.service._pending
     assert _stored(store) == before
@@ -1243,10 +1249,7 @@ async def test_keep_warm_failure_never_refreshes_or_changes_history(
     assert len(case.model.requests) == expected_sends
     assert len(_keep_warm_usage(store)) == expected_sends
     assert not case.service._pending
-    assert (
-        session_warm_touch(session_warm_key(store.path.parent.parent, "agent", _SESSION, case.config.models["default"]))
-        is None
-    )
+    assert _keep_warm_touch(case, store) is None
     assert snapshot.stat().st_mtime == _T0
     assert _stored(store) == before
 
@@ -1361,9 +1364,7 @@ async def test_keep_warm_reload_and_fixed_reply_do_not_reset_progress(
     await case.due()
     assert case.service._pending  # The reload requeued while the old candidate was in flight.
     assert snapshot.stat().st_mtime == (case.now if cache_hit else _T0)
-    assert session_warm_touch(
-        session_warm_key(store.path.parent.parent, "agent", _SESSION, case.config.models["default"]),
-    ) == (case.now if cache_hit else None)
+    assert _keep_warm_touch(case, store) == (case.now if cache_hit else None)
     await case.due()
     assert not case.service._pending
     case.note()  # No new stored answer.

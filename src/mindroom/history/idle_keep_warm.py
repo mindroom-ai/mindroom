@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.config.models import ModelConfig, PromptCacheKeepWarmConfig
+    from mindroom.constants import RuntimePaths
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.types import HistoryPreparationInputs
     from mindroom.llm.messages import Message
@@ -94,6 +95,7 @@ async def keep_warm_idle_scope(  # noqa: C901, PLR0911, PLR0915
     model: ModelProvider,
     config: Config,
     *,
+    runtime_paths: RuntimePaths,
     runs: Sequence[AnyRunRecord],
     answer_id: str,
     min_tokens: int,
@@ -149,6 +151,8 @@ async def keep_warm_idle_scope(  # noqa: C901, PLR0911, PLR0915
         context.scope.scope_id,
         context.session_id,
         config.models[inputs.execution_plan.active_model_name],
+        runtime_paths=runtime_paths,
+        built_endpoint=model.identity.endpoint,
     )
     started_at = None
 
