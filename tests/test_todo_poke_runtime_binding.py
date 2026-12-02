@@ -210,11 +210,16 @@ async def test_assigned_agent_query_and_send_wiring(tmp_path: Path) -> None:
         "items": [{"id": "t1", "title": "Ship fix", "priority": "high"}],
         "total_count": 1,
     }
+    body = (
+        "@code **1 todo ready** — continue with this actionable item "
+        "(mark blocked items `waiting`; unchanged items won't be poked again until they change or a human replies):\n"
+        "- Ship fix — High · `t1`"
+    )
     agent_bot.hook_context.send_message.reset_mock()
     await coordinator._send_poke(
         "code",
         "!room:localhost",
-        "@code **1 todo ready** — continue with this actionable item:\n- Ship fix — High · `t1`",
+        body,
         "$thread",
         "@alice:localhost",
         metadata,
@@ -222,7 +227,7 @@ async def test_assigned_agent_query_and_send_wiring(tmp_path: Path) -> None:
 
     agent_bot.hook_context.send_message.assert_awaited_once_with(
         "!room:localhost",
-        "@code **1 todo ready** — continue with this actionable item:\n- Ship fix — High · `t1`",
+        body,
         "$thread",
         "todo_poke",
         {ORIGINAL_SENDER_KEY: "@alice:localhost", TODO_POKE_CONTENT_KEY: metadata},
@@ -234,7 +239,7 @@ async def test_assigned_agent_query_and_send_wiring(tmp_path: Path) -> None:
         await coordinator._send_poke(
             "code",
             "!room:localhost",
-            "@code **1 todo ready** — continue with this actionable item:\n- Ship fix — High · `t1`",
+            body,
             "$thread",
             None,
             metadata,
@@ -242,7 +247,7 @@ async def test_assigned_agent_query_and_send_wiring(tmp_path: Path) -> None:
 
     agent_bot.hook_context.send_message.assert_awaited_once_with(
         "!room:localhost",
-        "@code **1 todo ready** — continue with this actionable item:\n- Ship fix — High · `t1`",
+        body,
         "$thread",
         "todo_poke",
         {TODO_POKE_CONTENT_KEY: metadata},
