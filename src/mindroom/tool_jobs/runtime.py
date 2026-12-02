@@ -7,8 +7,8 @@ import hashlib
 import json
 import re
 from collections import Counter
-from contextlib import asynccontextmanager, contextmanager, suppress
-from contextvars import ContextVar
+from collections.abc import Mapping
+from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -58,20 +58,20 @@ from mindroom.tool_jobs.control import (
     job_control_context,
     pending_human_messages_context,
 )
-from mindroom.tool_jobs.instances import tool_job_instance
+from mindroom.tool_jobs.conversation_key import ConversationKey
+from mindroom.tool_jobs.instances import get_background_runtime, tool_job_instance
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.progress import cap_progress, tool_progress_reporter
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, parse_tool_execution_identity_payload
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Sequence
     from contextlib import AbstractContextManager
 
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.parent_updates import ParentChannelState, ParentUpdate
     from mindroom.event_journal import EventJournalStore, SavedToolJob, ToolJobStore
-    from mindroom.tool_jobs.conversation import ConversationKey
     from mindroom.tool_jobs.execution_authority import JobTool
 
 type _HumanWaitKind = Literal["secret", "desktop", "user"]
@@ -92,6 +92,9 @@ _UNAVAILABLE = "Tool job is not available in this conversation."
 _JOB_PREFIX_PATTERN = re.compile(r"[a-f0-9]{8,63}")
 _JOB_SUMMARY_MAX_CHARS = 500
 PRE_EXECUTION_APPROVAL_KEY = "pre_execution_approval"
+SOURCE_TURN_KEY = "source_turn"
+_SOURCE_TURN_TEXT = ("automation_origin", "hook_source", "correlation_id", "turn_id")
+SOURCE_TURN_FIELDS = (*_SOURCE_TURN_TEXT, "message_received_depth")
 # Ended jobs, read or not, are deleted this long after their last change, once their originating turn has finished.
 _ENDED_JOB_RETENTION = timedelta(days=30)
 # A job whose own call returned its result inline is never listed or reported once it ended, so after its turn only a
@@ -107,7 +110,33 @@ type _Cleanup = Callable[[BackgroundJob], Awaitable[BackgroundOutcome | None]]
 type _Continues = Callable[[BackgroundJob], bool]
 # A job's current access: proven allowed, proven denied, or still resolving, such as while room membership loads.
 type JobGrant = Literal["allowed", "denied", "pending"]
-type FollowUpKey = tuple[str, str, str | None, str, bool]
+
+
+def validate_source_turn(payload: object, *, allow_missing: bool = False) -> dict[str, Any]:
+    """Validate a saved or legacy source-turn provenance payload."""
+    if not isinstance(payload, Mapping):
+        msg = "Saved source turn must be an object"
+        raise ValueError(msg)  # noqa: TRY004 - malformed saved fields share one error contract.
+    if not allow_missing:
+        missing = [name for name in SOURCE_TURN_FIELDS if name not in payload]
+        if missing:
+            msg = f"Saved source turn is missing {', '.join(missing)}"
+            raise ValueError(msg)
+
+    fields: dict[str, Any] = {}
+    for name in _SOURCE_TURN_TEXT:
+        value = payload.get(name) if allow_missing else payload[name]
+        if not isinstance(value, str | None):
+            msg = f"Saved source turn {name} must be a string or null"
+            raise ValueError(msg)  # noqa: TRY004 - malformed saved fields share one error contract.
+        fields[name] = value
+
+    depth = payload.get("message_received_depth", 0) if allow_missing else payload["message_received_depth"]
+    if isinstance(depth, bool) or not isinstance(depth, int) or depth < 0:
+        msg = "Saved source turn message_received_depth must be a non-negative integer"
+        raise ValueError(msg)
+    fields["message_received_depth"] = depth
+    return fields
 
 
 class JobAccessError(ValueError):
@@ -208,10 +237,9 @@ class BackgroundJob:
 
 
 def _admitted_operation(job: BackgroundJob) -> tuple[object, ...]:
-    """A reattaching call must match the admitted operation, not its runtime-owned approval phase."""
-    adapter = job.adapter
-    if job.kind == "tool" and PRE_EXECUTION_APPROVAL_KEY in adapter:
-        adapter = {key: value for key, value in adapter.items() if key != PRE_EXECUTION_APPROVAL_KEY}
+    """A reattaching call matches the operation, not the runtime's source turn or approval phase."""
+    ignored = {SOURCE_TURN_KEY, PRE_EXECUTION_APPROVAL_KEY} if job.kind == "tool" else {SOURCE_TURN_KEY}
+    adapter = {key: value for key, value in job.adapter.items() if key not in ignored}
     return (job.tool_name, job.toolkit_name, job.kind, job.source_event_id, job.source_kind, adapter)
 
 
@@ -276,6 +304,13 @@ def _updated(job: BackgroundJob, **changes: object) -> BackgroundJob:
     return replace(job, **changes, updated_at=datetime.now(UTC).isoformat())
 
 
+def _redacted_job(job: BackgroundJob) -> BackgroundJob:
+    """Hide the result and live updates of a job whose access is still pending."""
+    adapter = job.adapter.copy()
+    adapter.pop(PARENT_CHANNEL_KEY, None)
+    return replace(job, adapter=adapter, result=None, summary_truncated=False, progress=None)
+
+
 def _parse_saved_job(saved: SavedToolJob) -> BackgroundJob:
     """Validate one saved snapshot without claiming or changing its execution."""
     msg = f"Invalid tool job snapshot {saved.job_id!r}."
@@ -286,8 +321,18 @@ def _parse_saved_job(saved: SavedToolJob) -> BackgroundJob:
     except (KeyError, TypeError, ValueError) as error:
         raise ValueError(msg) from error
     sources = (job.source_event_id, job.source_kind)
-    if job.job_id != saved.job_id or not all(isinstance(value, str | None) for value in sources):
+    if (
+        job.job_id != saved.job_id
+        or "adapter" not in payload
+        or not isinstance(job.adapter, dict)
+        or not all(isinstance(value, str | None) for value in sources)
+    ):
         raise ValueError(msg)
+    if SOURCE_TURN_KEY in job.adapter:
+        try:
+            validate_source_turn(job.adapter[SOURCE_TURN_KEY])
+        except ValueError as error:
+            raise ValueError(msg) from error
     return job
 
 
@@ -407,9 +452,18 @@ def _stopped_outcome(*, cancelled: bool, cause: Literal["restart", "shutdown"]) 
     )
 
 
-def format_job_handle(job: BackgroundJob) -> str:
+_ACCESS_PENDING_NOTE = (
+    "Access is still being verified. Do not repeat the underlying call or poll; once access is confirmed, "
+    'uncollected results are reported here or you can retrieve a saved result with job(action="wait").'
+)
+
+
+def format_job_handle(job: BackgroundJob, *, access_pending: bool = False) -> str:
     """Return the job's summary as the machine-readable handle a detached or queued call returns."""
-    return json.dumps(job_summary(job))
+    summary = job_summary(job)
+    if access_pending:
+        summary.update(access="pending", note=_ACCESS_PENDING_NOTE)
+    return json.dumps(summary)
 
 
 @dataclass(frozen=True)
@@ -418,6 +472,13 @@ class _JobWait:
 
     job: BackgroundJob
     claim: JobClaim | None = None
+    access_pending: bool = False
+
+    def handle(self, custom: Callable[[BackgroundJob], str] | None = None) -> str:
+        """Render the waited snapshot using the job's custom handle or the default summary."""
+        return (
+            custom(self.job) if custom is not None else format_job_handle(self.job, access_pending=self.access_pending)
+        )
 
 
 @dataclass
@@ -493,7 +554,7 @@ def _ended_room_key(job: BackgroundJob | None) -> tuple[str, str] | None:
     return (job.owner.recipient, job.owner.room_id)
 
 
-def _follow_up_candidate_key(job: BackgroundJob | None) -> FollowUpKey | None:
+def _follow_up_candidate_key(job: BackgroundJob | None) -> ConversationKey | None:
     if (
         job is None
         or job.status not in TERMINAL_STATUSES
@@ -520,12 +581,16 @@ def _active_parent_entries(
     )
 
 
-def _follow_up_key(job: BackgroundJob) -> FollowUpKey | None:
+def _follow_up_key(job: BackgroundJob) -> ConversationKey | None:
     owner = job.owner
     if owner.room_id is None or owner.requester_id is None:
         return None
     silent = job.source_kind == SILENT_SCHEDULE_SOURCE_KIND
-    return (owner.recipient, owner.room_id, owner.resolved_thread_id, owner.requester_id, silent)
+    return ConversationKey(owner.recipient, owner.room_id, owner.resolved_thread_id, owner.requester_id, silent)
+
+
+def _owner_bucket(key: ConversationKey) -> tuple[str, str, str | None, str]:
+    return (key.recipient, key.room_id, key.thread_id, key.requester_id)
 
 
 def _report_failed_drain(job_id: str, drain: asyncio.Task[BackgroundJob]) -> None:
@@ -562,29 +627,6 @@ def undelivered_workflow_jobs(runtime_paths: RuntimePaths) -> frozenset[str] | N
     """Return job IDs whose terminal outcome is unsaved, or None while no runtime exists."""
     runtime = get_background_runtime(runtime_paths)
     return None if runtime is None else runtime._undelivered_jobs()
-
-
-_SCOPED_RUNTIME: ContextVar[tuple[RuntimePaths, ToolJobRuntime | None] | None] = ContextVar(
-    "scoped_tool_job_runtime",
-    default=None,
-)
-
-
-@contextmanager
-def background_runtime_scope(runtime_paths: RuntimePaths, runtime: ToolJobRuntime | None) -> Iterator[None]:
-    """Use only this invocation's jobs, masking the managed instance even when no jobs are present."""
-    token = _SCOPED_RUNTIME.set((runtime_paths, runtime))
-    try:
-        yield
-    finally:
-        _SCOPED_RUNTIME.reset(token)
-
-
-def get_background_runtime(runtime_paths: RuntimePaths) -> ToolJobRuntime | None:
-    """Find the scoped or managed runtime for one storage root, if present."""
-    if (scoped := _SCOPED_RUNTIME.get()) is not None:
-        return scoped[1] if scoped[0] == runtime_paths else None
-    return instance.runtime if (instance := tool_job_instance(runtime_paths)) is not None else None
 
 
 def register_background_runtime(runtime_paths: RuntimePaths, runtime: ToolJobRuntime) -> None:
@@ -676,6 +718,7 @@ class ToolJobRuntime:
         authorize_execution: Callable[[ToolExecutionIdentity, JobTool, Mapping[str, Any]], None],
         cancel: _Cleanup,
         continues: _Continues = lambda _job: False,
+        source_turn: Callable[[], dict[str, Any] | None] = lambda: None,
         reply_stopped: Callable[[BackgroundJob], Awaitable[bool]] | None = None,
     ) -> None:
         # Saves land only while this runtime's generation owns the jobs, which its creator takes before recovery.
@@ -685,6 +728,7 @@ class ToolJobRuntime:
         self.authorize_execution = authorize_execution
         self._cancel = cancel
         self._continues = continues
+        self._source_turn = source_turn
         # Reads whether a job's reply recorded a Stop since the job began; the reply's record is a Stop's authority.
         self._reply_stopped = reply_stopped
         self._entries: dict[str, _Entry] = {}
@@ -693,8 +737,8 @@ class ToolJobRuntime:
         self._by_conversation: dict[tuple[str, str | None, str | None, str | None], dict[str, _Entry]] = {}
         self._live: dict[str, _Entry] = {}
         self._claimed: set[str] = set()
-        self._follow_up_candidates: dict[FollowUpKey, dict[str, _Entry]] = {}
-        self._follow_up_revisions: dict[FollowUpKey, int] = {}
+        self._follow_up_candidates: dict[ConversationKey, dict[str, _Entry]] = {}
+        self._follow_up_revisions: dict[ConversationKey, int] = {}
         self._candidate_revision = 0
         self._ended_room_counts: dict[tuple[str, str], int] = {}
         # Refreshed after deletions; expire_ended is the sole delete path for cold rows.
@@ -761,11 +805,11 @@ class ToolJobRuntime:
                     results[saved.job_id] = entry.job
         return tuple(results.values())
 
-    def follow_up_candidate_revisions(self) -> dict[FollowUpKey, int]:
+    def follow_up_candidate_revisions(self) -> dict[ConversationKey, int]:
         """Return the current revision for every conversation with unconsumed depth-0 terminal candidates."""
         return dict(self._follow_up_revisions)
 
-    def follow_up_candidate_jobs(self, key: FollowUpKey) -> tuple[BackgroundJob, ...]:
+    def follow_up_candidate_jobs(self, key: ConversationKey) -> tuple[BackgroundJob, ...]:
         """Return one conversation's unconsumed depth-0 terminal candidates."""
         return tuple(entry.job for entry in self._follow_up_candidates.get(key, {}).values())
 
@@ -790,7 +834,7 @@ class ToolJobRuntime:
             if entry.job.status == "awaiting_approval" and (reason := _entry_waiting_on(entry)) is not None
         }
 
-    def _bump_candidate_revision(self, key: FollowUpKey) -> None:
+    def _bump_candidate_revision(self, key: ConversationKey) -> None:
         self._candidate_revision += 1
         self._follow_up_revisions[key] = self._candidate_revision
 
@@ -1011,7 +1055,8 @@ class ToolJobRuntime:
                     approval_end_reason=_approval_end_reason(entry, job),
                 )
             # Preserve the exact adapter mapping the live operation owns, but only after the save lands.
-            job.adapter.update(patch)
+            if patch:
+                job.adapter.update(patch)
             self._apply_published(entry, job)
             self.changed.set()
 
@@ -1126,7 +1171,7 @@ class ToolJobRuntime:
 
         A job being cancelled is left out, and so is one whose requester's access is unresolved or gone.
         """
-        entries = self._by_conversation.get((key.recipient, key.room_id, key.thread_id, key.requester_id), {})
+        entries = self._by_conversation.get(_owner_bucket(key), {})
         return tuple(
             entry.job
             for entry in entries.values()
@@ -1162,9 +1207,20 @@ class ToolJobRuntime:
         after it, with no await before the task's creation. A Stop of the job's reply that lands from here on has the
         effect a Stop has on a working job (`cancel_stopped_reply`): the job is refused its next approval.
         """
+        adapter_patch = None
+        if (
+            isinstance(entry.job.adapter, Mapping)
+            and SOURCE_TURN_KEY in entry.job.adapter
+            and SOURCE_TURN_KEY not in spec.adapter
+        ):
+            adapter_patch = {SOURCE_TURN_KEY: entry.job.adapter[SOURCE_TURN_KEY]}
         job = _updated(entry.job, adapter=spec.adapter)
         # A job that goes on with the turn that waited for approvals still waits; any other works.
-        await self._publish(entry, job if waited_for_approval(job) else replace(job, status="running"))
+        await self._publish(
+            entry,
+            job if waited_for_approval(job) else replace(job, status="running"),
+            adapter_patch=adapter_patch,
+        )
         if self._grant(entry.job) == "allowed":
             entry.cancel = spec.cancel
             entry.task = asyncio.create_task(self._run(entry, spec.operation), name=f"tool-job:{entry.job.job_id}")
@@ -1280,11 +1336,16 @@ class ToolJobRuntime:
                         raise
                     entry, readable = self._reattach_entry(cold, job, owner, depth)
             snapshot = await self._snapshot(entry)
+            if not readable:
+                snapshot = _redacted_job(snapshot)
             return snapshot, self._claim_waited_entry(entry, readable=readable, claim=None)
 
     async def _admit(self, entry: _Entry, operation: _Operation, span_stopped: Callable[[], bool] | None) -> None:
         """Publish accepted ownership, then launch it unless its reply span was stopped; callers finish this first."""
-        await self._publish(entry, entry.job, accepted=True)
+        adapter_patch = None
+        if self._continues(entry.job) and (turn := self._source_turn()) is not None:
+            adapter_patch = {SOURCE_TURN_KEY: turn}
+        await self._publish(entry, entry.job, accepted=True, adapter_patch=adapter_patch)
         self._add_entry(entry)
         if span_stopped is not None and span_stopped():
             await self._request_cancel(entry)
@@ -1357,7 +1418,7 @@ class ToolJobRuntime:
         include: Callable[[ParentChannelState], bool],
     ) -> tuple[BackgroundJob, ...]:
         async with self._lock:
-            entries = self._by_conversation.get((key.recipient, key.room_id, key.thread_id, key.requester_id), {})
+            entries = self._by_conversation.get(_owner_bucket(key), {})
             return tuple(
                 [
                     await self._snapshot(entry)
@@ -1379,7 +1440,7 @@ class ToolJobRuntime:
         """Return jobs still eligible to wake their idle caller."""
         return await self._active_parent_jobs(key, can_wake_for_blocker)
 
-    def blocker_follow_up_candidate_keys(self) -> set[FollowUpKey]:
+    def blocker_follow_up_candidate_keys(self) -> set[ConversationKey]:
         """Return conversations that may have an idle blocker to admit."""
         return {
             key
@@ -1471,9 +1532,7 @@ class ToolJobRuntime:
         async with self._lock:
             entry = self._entries[job_id]
             if entry.job.status not in TERMINAL_STATUSES:
-                # The adapter is the exact mapping the job was admitted with, so its operation and cleanup see it too.
-                entry.job.adapter.update(changes)
-                await self._publish(entry, _updated(entry.job))
+                await self._publish(entry, _updated(entry.job), adapter_patch=changes)
 
     async def _run(self, entry: _Entry, operation: _Operation) -> None:  # noqa: C901
         outcome = None
@@ -1542,11 +1601,11 @@ class ToolJobRuntime:
             return job
         return replace(job, progress=entry.progress)
 
-    async def _wait_snapshot(self, entry: _Entry, *, readable: bool) -> BackgroundJob:
+    async def _unclaimed_wait(self, entry: _Entry, *, readable: bool) -> _JobWait:
         job = await self._snapshot(entry)
-        if not readable:
-            job.adapter.pop(PARENT_CHANNEL_KEY, None)
-        return job
+        if readable:
+            return _JobWait(job)
+        return _JobWait(_redacted_job(job), access_pending=True)
 
     async def _list_cold_jobs(
         self,
@@ -1671,7 +1730,7 @@ class ToolJobRuntime:
             job_id = entry.job.job_id
             claim = self._claim_waited_entry(entry, readable=readable, claim=claim)
             if claim is None:
-                return _JobWait(await self._wait_snapshot(entry, readable=readable))
+                return await self._unclaimed_wait(entry, readable=readable)
             # A starting call owns its claim before entering this loop, so a blocker in that gap also releases it.
             start_blocker_seq = 0 if already_claimed else latest_blocker_seq(parent_channel(entry.job))
         # A newer human message in the waiting reply's own conversation releases the wait unless the mid-turn judge
@@ -1686,7 +1745,7 @@ class ToolJobRuntime:
                 async with self._lock:
                     _, readable = await self._waited_entry(job_id, owner, depth)
                     if not readable:
-                        return _JobWait(await self._wait_snapshot(entry, readable=False))
+                        return await self._unclaimed_wait(entry, readable=False)
                     if entry.job.status in TERMINAL_STATUSES:
                         # A released claim can be taken again unless another waiter has claimed the outcome since.
                         claim = self._claim_for(entry, claim)
@@ -1935,12 +1994,7 @@ class ToolJobRuntime:
                 return ()
             ended = [
                 await self._snapshot(entry)
-                for entry in list(
-                    self._follow_up_candidates.get(
-                        (key.recipient, key.room_id, key.thread_id, key.requester_id, key.silent),
-                        {},
-                    ).values(),
-                )
+                for entry in list(self._follow_up_candidates.get(key, {}).values())
                 if entry.job.status in TERMINAL_STATUSES
                 and not entry.job.consumed
                 and entry.claim is None
@@ -1961,10 +2015,7 @@ class ToolJobRuntime:
                 return _ConversationWorkingState()
             has_active = False
             ended: list[BackgroundJob] = []
-            for entry in self._by_conversation.get(
-                (key.recipient, key.room_id, key.thread_id, key.requester_id),
-                {},
-            ).values():
+            for entry in self._by_conversation.get(_owner_bucket(key), {}).values():
                 if (entry.job.source_kind == SILENT_SCHEDULE_SOURCE_KIND) != key.silent:
                     continue
                 status = entry.job.status

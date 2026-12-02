@@ -56,8 +56,8 @@ from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.store import ConversationStore
 from mindroom.tool_jobs.control import JobControl, job_control_context, job_owns_execution
 from mindroom.tool_jobs.execution import with_job_admission
+from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.resources import execution_resources
-from mindroom.tool_jobs.runtime import background_runtime_scope
 from mindroom.tool_system.agent_tool_calls import DeferredAgentToolkit
 from mindroom.tool_system.authoring import Toolkit, current_call, passthrough_tool
 from mindroom.tool_system.output_files import ToolOutputFilePolicy

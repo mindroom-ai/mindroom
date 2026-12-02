@@ -485,6 +485,11 @@ def test_delegation_dependencies_point_toward_state_and_storage(module: str, for
     _assert_probe_clean(module, forbidden)
 
 
+def test_tool_hooks_do_not_load_tool_job_runtime() -> None:
+    """Authority hooks look up the current runtime without importing job execution."""
+    _assert_probe_clean("mindroom.tool_system.tool_hooks", ("mindroom.tool_jobs.runtime",))
+
+
 def test_shell_supervisor_stays_independent_of_tool_jobs_and_background_scope() -> None:
     """Supervisor startup must not load job runtime or turn background-scope modules."""
     _assert_probe_clean(

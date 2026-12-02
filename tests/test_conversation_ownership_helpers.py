@@ -48,7 +48,7 @@ from mindroom.response_sources import Owned
 from mindroom.response_turn import ResponseTurnContext, TurnRunState
 from mindroom.session_storage.agent_storage import create_state_storage
 from mindroom.session_storage.types import ConversationSession
-from mindroom.tool_jobs.conversation import ConversationKey
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_event
 from mindroom.turn_record import TurnRecord
 from tests.access_schema_support import refresh_memberships

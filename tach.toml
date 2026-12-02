@@ -13931,6 +13931,7 @@ depends_on = [
     "mindroom.approval.receipt_readers",
     "mindroom.event_journal",
     "mindroom.tool_jobs.control",
+    "mindroom.tool_jobs.conversation_key",
     "mindroom.tool_system.worker_routing",
     "mindroom.tool_jobs.instances",
     "mindroom.tool_jobs.resources",
@@ -13962,7 +13963,6 @@ visibility = [
     "mindroom.tool_jobs.consumption",
     "mindroom.tool_jobs.execution",
     "mindroom.tool_jobs.conversation",
-    "mindroom.tool_jobs.execution_authority",
     "mindroom.tool_jobs.approvals",
     "mindroom.tool_jobs.notices",
     # A secret request waits on its card as an approval does, so a Stop cancels its job.
@@ -13971,13 +13971,15 @@ visibility = [
     "mindroom.orchestration.workflow_runtime",
     "mindroom.workflow_runs.agent_nodes",
     "mindroom._headless_workflow",
-    "mindroom.headless",
 ]
 
 [[modules]]
 path = "mindroom.tool_jobs.instances"
 depends_on = []
 visibility = [
+    "mindroom._headless_workflow",
+    "mindroom.headless",
+    "mindroom.tool_jobs.execution_authority",
     "mindroom.orchestration.tool_job_runtime",
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_jobs.settings",
@@ -14168,7 +14170,7 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_jobs.execution_authority"
 depends_on = [
-    "mindroom.tool_jobs.runtime",
+    "mindroom.tool_jobs.instances",
     "mindroom.tool_system.runtime_context",
 ]
 visibility = [
@@ -14518,7 +14520,7 @@ depends_on = [
     "mindroom.delegation.parent_updates",
     "mindroom.event_journal",
     "mindroom.hooks.context",
-    "mindroom.tool_jobs.conversation",
+    "mindroom.tool_jobs.conversation_key",
     "mindroom.dispatch_source",
     "mindroom.message_target",
     "mindroom.turn_origin",
@@ -14530,11 +14532,23 @@ visibility = [
 ]
 
 [[modules]]
+path = "mindroom.tool_jobs.conversation_key"
+depends_on = []
+visibility = ["mindroom.tool_jobs.conversation", "mindroom.tool_jobs.follow_ups", "mindroom.tool_jobs.runtime"]
+
+[[modules]]
+path = "mindroom.tool_jobs.legacy_source_turn"
+depends_on = ["mindroom.dispatch_source", "mindroom.turn_origin"]
+visibility = ["mindroom.tool_jobs.conversation"]
+
+[[modules]]
 path = "mindroom.tool_jobs.conversation"
 depends_on = [
     "mindroom.reply_lifecycle",
     "mindroom.reply_scope",
     "mindroom.tool_jobs.control",
+    "mindroom.tool_jobs.conversation_key",
+    "mindroom.tool_jobs.legacy_source_turn",
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_system.runtime_context",
     "mindroom.dispatch_source",
@@ -14545,7 +14559,6 @@ visibility = [
     "mindroom.orchestration.tool_job_runtime",
     "mindroom.response_runner",
     "mindroom.tool_jobs.execution",
-    "mindroom.tool_jobs.follow_ups",
     "mindroom.tool_jobs.notices",
 ]
 
@@ -18949,7 +18962,7 @@ depends_on = [
     "mindroom._headless_gateway",
     "mindroom._headless_workflow",
     "mindroom.script_runs.manager",
-    "mindroom.tool_jobs.runtime",
+    "mindroom.tool_jobs.instances",
     "mindroom.workflow_runs.store",
 ]
 
@@ -19474,6 +19487,7 @@ depends_on = [
     "mindroom.script_runs.store",
     "mindroom.script_runs.worker_client",
     "mindroom.shell.supervisor",
+    "mindroom.tool_jobs.instances",
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.output_files",

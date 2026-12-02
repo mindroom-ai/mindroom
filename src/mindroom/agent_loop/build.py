@@ -86,6 +86,8 @@ class AgentBuild:
     surface: AgentSurface
     tool_policy: tuple[ToolMiddleware, ...]
     tool_jobs: JobActor | None
+    # The configured model name that supplied spec.model, independent of the provider's model ID.
+    model_name: str | None = None
 
 
 def tool_owners_by_agent(build: AgentBuild) -> dict[tuple[str, str], str]:
