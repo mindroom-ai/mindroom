@@ -511,15 +511,15 @@ async def test_concurrent_minimal_turns_share_storage_but_not_grants(
                 )
                 return response.status_code
 
-            assert await status(url_a, token_a) == 200
+            assert await status(url_a, token_a) == 409
             assert await status(url_b, token_a) == 401
-            assert await status(url_b, token_b) == 200
+            assert await status(url_b, token_b) == 409
             turns["a"].cancel()
             with pytest.raises(asyncio.CancelledError):
                 await turns["a"]
             with pytest.raises(httpx.ConnectError):
                 await client.get(url_a)
-            assert await status(url_b, token_b) == 200
+            assert await status(url_b, token_b) == 409
             registries["b"].close()
             assert await status(url_b, token_b) == 401
         finish.set()

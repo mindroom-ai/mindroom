@@ -37,6 +37,7 @@ from mindroom.entity_rooms import get_rooms_for_entity
 from mindroom.event_sources import (
     EventSourceContext,
     delivery_pause_reason,
+    github_event_source_id_from_hook_source,
     is_event_source_watch_turn,
     safe_describe_event_source,
 )
@@ -245,6 +246,8 @@ _WRITE_ALLOWED_PARAMS: dict[str, frozenset[str]] = {
 }
 _DEFAULT_MAX_FIRES_PER_HOUR = 10
 _WATCH_TURN_MUTATION_ERROR = "Ask me in a new message to change your triggers."
+_WATCH_PR_THREAD_ERROR = "A watch turn can only watch a PR in the current thread."
+_DEFAULT_PR_WATCH_HOURS = 720.0
 
 
 type _TriggerParams = Mapping[str, Any]
@@ -860,12 +863,20 @@ class TriggersTools(Toolkit):
     ) -> str:
         try:
             context = require_external_trigger_owner_context(self._CONTEXT_LABEL)
+            watch_github_source = None
+            if (
+                write
+                and action in allowed_by_action
+                and is_event_source_watch_turn(context.hook_source)
+                and (action != "watch_pr" or (watch_github_source := _watch_turn_github_source(context)) is None)
+            ):
+                return self._payload("error", message=_WATCH_TURN_MUTATION_ERROR)
             if (
                 error := validate_action_params(function_name, action, allowed_by_action, args, sibling=sibling)
             ) is not None:
                 return self._payload("error", message=error)
-            if write and is_event_source_watch_turn(context.hook_source):
-                return self._payload("error", message=_WATCH_TURN_MUTATION_ERROR)
+            if write and action == "watch_pr":
+                return await self._watch_pr(context, args, watch_github_source=watch_github_source)
             return await handlers[action](self, context, args)
         except OAuthConnectionRequired as exc:
             return self._payload("error", **oauth_connection_required_payload(exc))
@@ -1094,7 +1105,13 @@ class TriggersTools(Toolkit):
             **extra,
         )
 
-    async def _watch_pr(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
+    async def _watch_pr(
+        self,
+        context: ToolRuntimeContext,
+        args: _TriggerParams,
+        *,
+        watch_github_source: GitHubEventSourceConfig | None,
+    ) -> str:
         resolved_repo = _require_non_empty_arg(args["repo"], "repo", "watch_pr")
         raw_number = args["number"]
         if raw_number is None:
@@ -1105,16 +1122,14 @@ class TriggersTools(Toolkit):
             raise ValueError(msg)
         pol, now = self._require_reactive_policy(context), time.time()
         tid = _validate_optional_trigger_id(args["trigger_id"])
-        raw_expires = 720.0 if args["expires_in_hours"] is None else args["expires_in_hours"]
+        raw_expires = _DEFAULT_PR_WATCH_HOURS if args["expires_in_hours"] is None else args["expires_in_hours"]
         exp = _validate_expires_in_hours(raw_expires, now=now)
         src = _build_github_pr_source_spec(args, repo=resolved_repo, number=raw_number, policy=pol)
-        wh_id = ghpr.find_covering_github_webhook_source(
-            context.requester_id,
-            src.repo,
-            src.events,
-            context.config,
-            context.runtime_paths,
-        )
+        current_room_id = None
+        if watch_github_source is not None:
+            current_room_id = _require_watch_pr_scope(context, args, src, watch_github_source, raw_expires)
+        webhook_lookup = (context.requester_id, src.repo, src.events, context.config, context.runtime_paths)
+        wh_id = ghpr.find_covering_github_webhook_source(*webhook_lookup)
         src = src.model_copy(update={"webhook_source_id": wh_id})
         p_def = f"GitHub PR {src.repo}#{src.number} had new activity. Inspect the event data below and take any needed action."
         p_text = p_def if args["prompt"] is None else _require_non_empty_arg(args["prompt"], "prompt", "watch_pr")
@@ -1126,9 +1141,19 @@ class TriggersTools(Toolkit):
             "description": desc,
         }
         target = await self._resolve_reactive_target(context, ta, prompt=p_text)
-        if wh_id is None and not pol.github_pr_polling_enabled:
-            msg = f"GitHub PR polling is disabled and no webhook source covers {src.repo}."
-            raise ReactiveTriggerStoreError(msg)
+        if current_room_id is not None and (
+            target.room_id != current_room_id
+            or target.thread_id != context.resolved_thread_id
+            or target.new_thread is not False
+            or target.agent != context.agent_name
+        ):
+            raise ReactiveTriggerStoreError(_WATCH_PR_THREAD_ERROR)
+        fallback_hint = None
+        if wh_id is None:
+            fallback_hint = ghpr.missing_github_webhook_coverage_hint(*webhook_lookup)
+            if not pol.github_pr_polling_enabled:
+                msg = f"GitHub PR polling is disabled and no webhook source covers {src.repo}."
+                raise ReactiveTriggerStoreError(f"{msg} {fallback_hint}" if fallback_hint is not None else msg)
         seeded = await ghpr.seed_github_pr_watch(
             src.repo,
             src.number,
@@ -1162,6 +1187,7 @@ class TriggersTools(Toolkit):
             auth_mode=seeded.auth_mode,
             pr_state=cp.pr_state,
             head_sha=cp.head_sha,
+            **({"webhook_fallback_hint": fallback_hint} if fallback_hint is not None else {}),
         )
 
     async def _watch_script(self, context: ToolRuntimeContext, args: _TriggerParams) -> str:
@@ -1843,7 +1869,6 @@ class TriggersTools(Toolkit):
     ] = {
         "watch_room": _watch_room,
         "watch_thread": _watch_thread,
-        "watch_pr": _watch_pr,
         "watch_script": _watch_script,
         "subscribe_event": _subscribe_event,
         "create": _create_trigger,
@@ -2022,6 +2047,55 @@ def _resolve_event_source(
         )
         raise ValueError(msg)
     return yaml_config, registered
+
+
+def _watch_turn_github_source(context: ToolRuntimeContext) -> GitHubEventSourceConfig | None:
+    """Only a threaded, non-delegated watch turn from an authorized YAML GitHub source may author a PR watch."""
+    source_id = github_event_source_id_from_hook_source(context.hook_source)
+    if source_id is None or context.is_delegated_child or context.parent_turn_id is not None:
+        return None
+    config = context.current_config
+    source = config.triggers.event_sources.get(source_id)
+    registry = _event_sources_registry(context)
+    if not isinstance(source, GitHubEventSourceConfig) or (
+        registry is not None and registry.get(source_id) is not None
+    ):
+        return None
+    if not is_source_subscriber_allowed(source, context.requester_id, config, context.runtime_paths):
+        return None
+    thread_id = context.resolved_thread_id
+    return source if isinstance(thread_id, str) and thread_id.strip() else None
+
+
+def _require_watch_pr_scope(
+    context: ToolRuntimeContext,
+    args: _TriggerParams,
+    source: GitHubPRSourceSpec,
+    watch_source: GitHubEventSourceConfig,
+    expires_in_hours: float,
+) -> str:
+    """Refuse out-of-scope PR watches before target resolution and return the current room ID."""
+    if not any(source.repo.lower() == repo.lower() for repo in watch_source.allowed_repos):
+        msg = "This watch turn's GitHub source does not allow that repository."
+        raise ReactiveTriggerStoreError(msg)
+    if source.auto_disable_on_close is not True or expires_in_hours > _DEFAULT_PR_WATCH_HOURS:
+        msg = f"A PR watch created by a watch turn requires auto_disable_on_close=True and expires within {_DEFAULT_PR_WATCH_HOURS:g} hours."
+        raise ReactiveTriggerStoreError(msg)
+    if args["new_thread"] is True or (
+        args["target_thread_id"] is not None and args["target_thread_id"] != context.resolved_thread_id
+    ):
+        raise ReactiveTriggerStoreError(_WATCH_PR_THREAD_ERROR)
+    if args["target_agent"] is not None and args["target_agent"] != context.agent_name:
+        msg = "A watch turn can only watch a PR for the current agent."
+        raise ReactiveTriggerStoreError(msg)
+    current_room_id = resolve_room_id(context.room_id, context.runtime_paths)
+    if (room := args["target_room_id"]) is not None and (
+        not names_room(context.config, room, context.runtime_paths)
+        or resolve_room_id(room, context.runtime_paths) != current_room_id
+    ):
+        msg = "A watch turn can only watch a PR in the current room."
+        raise ReactiveTriggerStoreError(msg)
+    return current_room_id
 
 
 async def _build_event_source_context(

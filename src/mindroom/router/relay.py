@@ -10,6 +10,7 @@ from mindroom.attachments.storage import parse_attachment_ids_from_event_source
 from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
     AUTOMATION_ORIGIN_KEY,
+    HOOK_SOURCE_KEY,
     MID_TURN_MODE_KEY,
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
@@ -26,6 +27,7 @@ from mindroom.dispatch_source import (
     source_kind_from_content,
 )
 from mindroom.entity_resolution import entity_identity_registry
+from mindroom.event_sources import is_event_source_watch_turn
 from mindroom.logging_config import bound_log_context
 from mindroom.matrix.media import is_matrix_media_dispatch_event
 from mindroom.matrix.message_content import MXC_TEXT_MAX_BYTES
@@ -271,6 +273,7 @@ def _router_handoff_extra_content(
     routed_extra_content.pop(PER_FIRE_THREAD_ROOT_EVENT_ID_KEY, None)
     routed_extra_content.pop(PER_FIRE_THREAD_ROOT_KEY, None)
     routed_extra_content.pop(AUTOMATION_ORIGIN_KEY, None)
+    routed_extra_content.pop(HOOK_SOURCE_KEY, None)
     routed_extra_content.pop(MID_TURN_MODE_KEY, None)
     if mid_turn_mode is not MidTurnMode.AUTO:
         routed_extra_content[MID_TURN_MODE_KEY] = mid_turn_mode.value
@@ -293,6 +296,8 @@ def _router_handoff_extra_content(
     event_content = event.source.get("content") if isinstance(event.source, dict) else None
     if not deps.ingress.sender_is_trusted_for_ingress_metadata(event.sender) or not isinstance(event_content, dict):
         return routed_extra_content
+    if isinstance(hook_source := event_content.get(HOOK_SOURCE_KEY), str) and is_event_source_watch_turn(hook_source):
+        routed_extra_content[HOOK_SOURCE_KEY] = hook_source
     if content_owns_per_fire_thread_root(event_content):
         routed_extra_content[PER_FIRE_THREAD_ROOT_KEY] = True
         if thread_event_id is not None:

@@ -32,7 +32,8 @@ class AgentCliShellEnv:
     # Prepended to PATH where `mindroom-agent` is not already installed on it.
     bin_dir: str | None = None
     # The shell command this environment is exported to, so its CLI calls belong to it.
-    window: str | None = None
+    window: str | None = field(default=None, repr=False)
+    gateway_only: bool = False
 
     def env(self) -> dict[str, str]:
         """Return the variables `mindroom-agent` reads; only an environment bound to a command's window is exported."""

@@ -249,7 +249,7 @@ def resume_planned(
 def check_approved_tools_offered(spec: AgentSpec, approved: Sequence[ApprovedCall]) -> None:
     """Refuse a resume with an approved call whose tool the spec no longer offers."""
     for call in approved:
-        if call.tool_name not in spec.functions:
+        if call.tool_name not in spec.model_functions:
             msg = f"Approved tool {call.tool_name!r} is no longer offered to agent {spec.id!r}"
             raise ValueError(msg)
 
@@ -339,7 +339,7 @@ async def drive_run[R: AnyRunRecord](
     closes: list[ToolkitClose] = []
     run_closes = AsyncExitStack()
     run_closes.push_async_callback(close_toolkits, closes)  # Toolkit connections close last.
-    functions, limit = spec.functions, spec.max_tool_calls_per_turn
+    functions, limit = spec.model_functions, spec.max_tool_calls_per_turn
     nested_host = None
     try:
         await connect_toolkits(spec.toolkits, closes)

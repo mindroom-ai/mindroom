@@ -10,6 +10,7 @@ import pytest
 
 from mindroom import ai as ai_module
 from mindroom.config.agent import AgentConfig
+from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig
 from mindroom.config.models import ModelConfig
 from mindroom.custom_tools.delegate import DelegateTools
@@ -41,6 +42,7 @@ from tests.delegation_helpers import (
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
+from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
 from tests.test_delegation_direct_audit import _identity
 
 if TYPE_CHECKING:
@@ -484,6 +486,71 @@ async def test_native_resume_uses_frozen_persona_after_profile_delete(
         skills=(),
         knowledge=("docs",),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("running_api")
+async def test_persona_resumes_approval_without_its_cli_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A CLI-only calculator is reachable at admission, not required again when the approved sleep resumes."""
+    config = _config(tools=("shell", {"calculator": {"defer": "code_mode"}}, "sleep"))
+    config.tool_approval.rules = [ApprovalRuleConfig(match="sleep", action="require_approval")]
+    paths = _runtime_paths(tmp_path)
+    entity_ids(config, paths)
+    identity = _identity()
+    child = ScriptedModel([calls(tool_call("sleep", "approved-sleep", seconds=0)), answer("Child finished.")])
+    parent = ScriptedModel(
+        [
+            calls(
+                tool_call(
+                    "run_subagent",
+                    "delegate",
+                    task="Wait.",
+                    system_prompt="Wait for approval.",
+                    tools=["shell", "calculator", "sleep"],
+                ),
+            ),
+            answer("Parent finished."),
+        ],
+    )
+    ScriptedAgents({"leader": child}, by_session={identity.session_id: parent}).install(monkeypatch)
+    options = {"config": config, "runtime_paths": paths, "identity": identity}
+
+    paused = await respond("leader", "Delegate", **options, run_id="parent-run")
+    assert isinstance(paused, PausedAttempt)
+    assert [tool.tool_name for tool in paused.tools] == ["sleep"]
+    assert "calculate" not in offered_tools(child)[0]
+    state = DelegationState.from_metadata(stored_run("leader", "parent-run", **options).metadata)
+    approvals = _saved_approval_calls(state)
+    result = await resume(
+        approval_executor(config, paths),
+        paused,
+        approvals,
+        agent_name="leader",
+        **options,
+        decisions={call.tool_call_id: True for call in approvals},
+    )
+
+    assert isinstance(result, CompletedApprovalRun)
+    assert any("Child finished." in text for text in _last_tool_results(parent))
+    assert any("Slept for 0 seconds" in text for text in _last_tool_results(child))
+
+
+@pytest.mark.asyncio
+async def test_persona_refuses_a_pruned_scheduler_helper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A hidden scheduler cannot offer scheduled approvals in a child that has no CLI runner."""
+    pytest.importorskip("pydantic_monty")
+    config = _config(tools=("code_mode", {"scheduler": {"defer": "code_mode"}}, "calculator"), approval=True)
+    harness = _Harness(tmp_path, monkeypatch, config)
+    result = await harness.run(
+        harness.toolkit.run_subagent(
+            task="Schedule a calculation.",
+            system_prompt="Schedule work.",
+            tools=["code_mode", "scheduler.schedule_tool_call", "calculator"],
+        ),
+    )
+
+    assert "tool 'scheduler.schedule_tool_call' is not available to you" in direct_failure_text(result)
+    assert harness.model.requests == []
 
 
 @pytest.mark.asyncio

@@ -354,17 +354,22 @@ def _offered_function_names(build: AgentBuild) -> set[str]:
     return {function.name for toolkit in build.spec.toolkits for function in toolkit.functions}
 
 
-@pytest.mark.parametrize("defer", [False, True], ids=["eager", "deferred"])
+@pytest.mark.parametrize(
+    ("defer", "hide_calculator"),
+    [(False, False), (True, False), (False, True)],
+    ids=["eager", "deferred", "unreachable-code-mode-only-calculator"],
+)
 def test_openai_compatible_native_request_does_not_offer_code_mode(
     test_config: Config,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     defer: bool,
+    hide_calculator: bool,
 ) -> None:
-    """A detached OpenAI-compatible turn offers normal tools, not Code Mode."""
+    """A detached turn offers neither Code Mode nor tools that depend on it."""
     test_config.agents["code"].tools = [
-        ToolConfigEntry(name="calculator"),
+        ToolConfigEntry(name="calculator", defer="code_mode" if hide_calculator else False),
         ToolConfigEntry(name="code_mode", defer=defer),
     ]
     runtime_paths = resolve_runtime_paths(
@@ -373,7 +378,7 @@ def test_openai_compatible_native_request_does_not_offer_code_mode(
     )
     model = ScriptedModel([answer("Done")])
     install_model_providers(monkeypatch, {"default": model})
-    with _openai_client(test_config, runtime_paths) as client:
+    with capture_logs() as logs, _openai_client(test_config, runtime_paths) as client:
         response = client.post(
             "/v1/chat/completions",
             json={"model": "code", "messages": [{"role": "user", "content": "Hi"}]},
@@ -382,9 +387,12 @@ def test_openai_compatible_native_request_does_not_offer_code_mode(
     assert response.status_code == 200
     (request,) = model.requests
     names = {tool.name for tool in request.tools}
-    assert "calculate" in names
+    assert ("calculate" in names) is not hide_calculator
     assert "code_mode" not in names
     assert "code_mode" not in request.deferred_tools.names
+    assert "Discover and call these toolkits only through" not in str(request.messages)
+    warnings = [row["toolkits"] for row in logs if row["event"] == "code_mode_deferred_tools_unreachable"]
+    assert warnings == ([["calculator"]] if hide_calculator else [])
 
 
 def test_openai_compatible_agent_hides_approval_gated_tools(

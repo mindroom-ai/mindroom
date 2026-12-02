@@ -53,6 +53,9 @@ triggers:
       allowed_events:
         - pull_request
         - pull_request_review
+        - pull_request_review_comment
+        - issue_comment
+        - check_run
         - check_suite
         - release
         - issues
@@ -355,6 +358,9 @@ triggers:
       allowed_events:
         - pull_request
         - pull_request_review
+        - pull_request_review_comment
+        - issue_comment
+        - check_run
         - check_suite
         - release
         - issues
@@ -363,6 +369,8 @@ triggers:
         - "@alice:example.org"
       max_body_bytes: 262144
 ```
+
+Subscribe to the same events in GitHub's webhook delivery settings; `allowed_events` only controls what MindRoom accepts.
 
 | Field | Default | Valid values | Meaning |
 | --- | --- | --- | --- |
@@ -564,9 +572,18 @@ Use `triggers_write(action="watch_pr", repo="owner/repo", number=..., events=...
     Webhook-backed watches do not poll while idle and check the PR immediately when an in-scope webhook other than `ping` arrives for `repo`.
     Later revocation fails closed without falling back to periodic polling.
   - **`"poll"`:** Selected at creation when no covering webhook source exists and `triggers.github_pr_polling_enabled` is `true` (interval clamped to `min_github_pr_poll_interval_seconds..86400`, default `300s`).
+    If an authorized source covers the repository but lacks required events, the success result includes `webhook_fallback_hint`; when polling is disabled, the error includes the same hint.
 - **CI scope (`"ci"`):** Tracks GitHub Check Runs (fail-fast on failed runs and one all-green notification when every Check Run passes); legacy GitHub Commit Statuses are not tracked.
 - **Auth modes (`auth_mode`):** Uses the watch owner's connected GitHub credentials (`"app"` or `"token"`), falling back to `"anonymous"` only when no owner credentials exist. Unreadable owner credential stores fail closed and never downgrade to anonymous requests.
 - **Auto-disable (`pr_closed`):** When `auto_disable_on_close=True` (default), closing or merging the PR disables the watch with `disabled_reason="pr_closed"` once any terminal firing settles (or immediately if close/merge is not subscribed). Retired `pr_closed` watches do not consume `max_reactive_triggers_per_owner` or `max_github_pr_watches_per_owner`, and re-enabling enforces both quotas and silently re-seeds the checkpoint.
+
+External event-source watch turns cannot change triggers, create or change scheduled tasks, run pre-approved scheduled calls, or mint callbacks; they can still list schedules.
+The exception is `watch_pr` in a non-delegated turn from a configured GitHub event source the requester may subscribe to: the repository must be on that source's allowlist, the watch must stay with the current agent in the same room and thread, expire within 720 hours, and auto-disable on close.
+Leave `target_thread_id` unset or use the current thread's root event ID, not a reply event ID.
+Both webhook and poll deliveries from `watch_pr` are leaf watch turns (`github_pr:*`), so they cannot create another watch.
+Delegated children, including workflow agent turns, keep the write restrictions and cannot use the GitHub exception.
+Automatic follow-ups to background jobs keep watch restrictions, even when they also report jobs from a human turn; jobs from distinct watch sources do not inherit the GitHub exception.
+Scripts and workflows started or resumed from a watch turn also keep its write restrictions, without the GitHub exception; read-only trigger and schedule calls remain available if granted.
 
 ## Sending Events
 

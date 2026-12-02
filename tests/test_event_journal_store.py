@@ -53,8 +53,12 @@ from mindroom.event_journal import (
     EventKind,
     HistoryRecoveryOutcome,
     InboundEvent,
+    IngestionBatchAdmission,
+    IngestionBatchValidationError,
     IngestionConsumer,
     IngestionConsumerBindingError,
+    IngestionRecordAdmission,
+    IngestionRecordDisposition,
     InteractiveSelection,
     ProjectedEvent,
     SemanticConsumer,
@@ -71,7 +75,7 @@ from mindroom.event_journal import (
     turn_rows,
 )
 from mindroom.event_journal.approval_signals import ApprovalSignals, EndedApproval, PausedReply
-from mindroom.event_journal.identity import agent_of_principal, journal_principal_id
+from mindroom.event_journal.identity import agent_of_principal, encode_thread_id, journal_principal_id
 from mindroom.event_journal.offloading import ThreadOffload, settled
 from mindroom.event_journal.reads import _CONVERSATION_CURSOR_CLAUSE, _ROOM_CURSOR_CLAUSE, _ROOM_UNTIL_CLAUSE
 from mindroom.event_journal.replies import ApprovalEnded
@@ -2097,6 +2101,33 @@ class TestStoreGeneration:
 class TestAdmittedThreadId:
     """What the journal already knows about an event's place in a thread."""
 
+    @pytest.mark.parametrize(
+        "thread_id",
+        ["thread\x00root", "thread\ud800", "$" + "a" * 5_000],
+        ids=["nul", "surrogate", "overlong"],
+    )
+    async def test_encode_thread_id_rejects_unstorable_text(self, thread_id: str) -> None:
+        """Typed thread IDs must be safe for either SQL backend before encoding them for storage."""
+        with pytest.raises(ValueError, match="thread ID must be storable text"):
+            encode_thread_id(thread_id)
+
+    @pytest.mark.parametrize(
+        "target",
+        ["$target\x00suffix", "$target\ud800", "$" + "a" * 5_000],
+        ids=["nul", "surrogate", "overlong"],
+    )
+    @pytest.mark.parametrize("field_name", ["thread_id", "replaces_event_id", "redacts_event_id"])
+    async def test_direct_batch_admission_rejects_unstorable_targets(self, target: str, field_name: str) -> None:
+        """A caller cannot bypass relation extraction by supplying an invalid admission view."""
+        event, projected = message("$event", thread_id=target if field_name == "thread_id" else None)
+        record = IngestionRecordAdmission(
+            IngestionRecordDisposition.SEMANTIC_EVENT,
+            event=event,
+            projected=replace(projected, **{field_name: target}),
+        )
+        with pytest.raises(IngestionBatchValidationError, match="Invalid ingestion record admission"):
+            journal.validate_ingestion_batch_admission(IngestionBatchAdmission(uuid.uuid4(), 1, (record,)))
+
     async def test_an_unseen_event_is_reported_as_unseen(self, alice: PrincipalStore) -> None:
         """An unseen event is reported as unseen, not as thread-less."""
         assert await alice.admitted_thread_id(room_id=ROOM, event_id="$never") == (False, None)
@@ -2357,6 +2388,24 @@ class TestRoomThreadActivity:
         assert [(thread.thread_id, len(thread.recent)) for thread in limited] == [("$t3", 2)]
         with pytest.raises(ValueError, match="positive"):
             await self._activity(alice, row_limit=0)
+
+    async def test_activity_ignores_a_legacy_sqlite_thread_id(self, tmp_path: Path) -> None:
+        """A historical unstorable thread ID is not counted as thread activity."""
+        store = EventJournalStore.open_sqlite(tmp_path / "legacy.db")
+        try:
+            alice = store.principal(ALICE)
+            await admit(alice, "$valid", thread_id="$root", ts=2_000)
+            await admit(alice, "$legacy", ts=3_000)
+            await store.backend.write(
+                lambda tx: tx.execute(
+                    "UPDATE visible_messages SET thread_id = ? WHERE logical_event_id = '$legacy'",
+                    ("$legacy\x00thread",),
+                ),
+            )
+
+            assert [thread.thread_id for thread in await self._activity(alice, thread_limit=1)] == ["$root"]
+        finally:
+            await store.close()
 
     async def test_loads_only_summaries_among_the_thread_s_newest_messages(self, alice: PrincipalStore) -> None:
         """Summary notices come with their content, oldest first; other messages and older summaries do not."""
@@ -3051,6 +3100,51 @@ class TestProjectedInteractivePrompts:
             await alice.admit(reaction)
 
         assert await alice.load_event("$reaction") is None
+
+    @pytest.mark.parametrize("prompt_location", [None, "target", "payload"])
+    async def test_only_an_interactive_edit_holds_the_projection_gate(
+        self,
+        journal_store: EventJournalStore,
+        alice: PrincipalStore,
+        prompt_location: str | None,
+    ) -> None:
+        """An ordinary edit cannot change a prompt unless its target or new content is a prompt."""
+        await admit(alice, "$turn", sender=BOB)
+        prompt = interactive_prompt("Choose?", "yes", source_event_id="$turn")
+        content = prompt if prompt_location == "target" else {"msgtype": "m.text", "body": "Original"}
+        await admit(alice, "$target", sender="alice", content=content, thread_id="$actual-thread")
+        payload = (
+            interactive_edit("$target", "New?", "yes", source_event_id="$turn")
+            if prompt_location == "payload"
+            else edit("$target", "Revised")
+        )
+        await alice.enqueue_matrix_delivery(
+            delivery_id="$edit",
+            stage=DeliveryStage.FINAL,
+            room_id=ROOM,
+            thread_id=None,
+            payload=payload,
+            edits_event_id="$target",
+        )
+        assert await alice.claim_matrix_delivery(delivery_id="$edit", stage=DeliveryStage.FINAL) is not None
+
+        def pending(tx: Transaction) -> tuple[bool, ...]:
+            lookup = partial(
+                outbox.has_attempted_unacknowledged_prompt_delivery,
+                tx,
+                alice.principal_id,
+                room_id=ROOM,
+                membership_epoch=0,
+            )
+            return (
+                lookup(),
+                lookup(target_event_id="$target"),
+                lookup(thread_id="$actual-thread"),
+                lookup(thread_id=None),
+            )
+
+        is_prompt = prompt_location is not None
+        assert await journal_store.backend.read(pending) == (is_prompt, is_prompt, is_prompt, False)
 
     async def test_old_prompt_delivery_does_not_park_a_current_reaction(
         self,
@@ -9994,6 +10088,33 @@ class TestHotQueriesAreIndexCovered:
         assert len(steps) == len(columns), steps
         for column, plan in zip(columns, steps, strict=True):
             assert column in plan, plan
+            if column == "membership_epoch=?":
+                assert "question_event_id=?" in plan, plan
+                assert "SCAN " not in plan, plan
+
+    @pytest.mark.parametrize("target", ["$prompt", None], ids=["reaction", "text"])
+    async def test_scoped_prompt_delivery_seeks_the_membership_and_exact_events(
+        self,
+        tmp_path: Path,
+        target: str | None,
+    ) -> None:
+        """Both the edited prompt and its visible target are looked up by event ID, not a room scan."""
+        with closing(_plan_database(tmp_path / "prompt-delivery-plan.db")) as database:
+            recorder = PlanRecorder(database)
+            outbox.has_attempted_unacknowledged_prompt_delivery(
+                cast("Transaction", recorder),
+                "principal",
+                room_id=ROOM,
+                membership_epoch=1,
+                target_event_id=target,
+                thread_id="$thread",
+                oldest_question_event_id="$prompt" if target is None else None,
+            )
+        [plan] = recorder.plans
+        assert "membership_epoch=?" in plan, plan
+        assert "question_event_id=?" in plan, plan
+        assert "logical_event_id=?" in plan, plan
+        assert "SCAN " not in plan, plan
 
     async def test_room_activity_titles_load_by_primary_key(self, tmp_path: Path) -> None:
         """Roots and summary notices are loaded by their IDs, not by walking the room's index to find them."""

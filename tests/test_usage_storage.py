@@ -5,26 +5,36 @@ from __future__ import annotations
 import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, get_args
 
 import pytest
 
+from mindroom.budgets.pricing import PricedModel
+from mindroom.budgets.spend import collect_monthly_spend
+from mindroom.config.main import Config
+from mindroom.config.models import ModelPricing
 from mindroom.history.types import HistoryScope
 from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics, ModelMetrics, RunMetrics, TokenCounts
 from mindroom.session_storage.agent_storage import create_agent_state_storage
+from mindroom.session_storage.schema import usage_upsert_sql
 from mindroom.session_storage.store import ConversationStore, persist_to, watch_session_row
 from mindroom.session_storage.types import ConversationSession
-from mindroom.usage.stats_storage import UsageSessionRow, UsageStorageSource, iter_usage_storage_rows
+from mindroom.usage.stats import collect_admin_usage
+from mindroom.usage.stats_storage import UsageSessionRow, UsageStorageSource, _extract_run, iter_usage_storage_rows
 from mindroom.usage.storage import (
+    _LEGACY_USAGE_KINDS,
     COMPACTED_REQUESTS_METADATA_KEY,
+    USAGE_KINDS,
+    IndependentUsageKind,
     _message_request_snapshot,
     request_usage,
     run_usage_snapshot,
 )
-from tests.conftest import delete_runs, persist_runs, seed_session_row
+from tests.conftest import delete_runs, persist_entity_accounts, persist_runs, seed_session_row, test_runtime_paths
 from tests.history_helpers import compact_runs
 
 if TYPE_CHECKING:
@@ -375,3 +385,69 @@ def test_carried_request_usage_is_not_counted_again_while_its_message_is_saved()
 
     assert [request["metrics"]["input_tokens"] for request in requests] == [100, 50]
     assert all("message_id" not in request for request in requests)
+
+
+def test_legacy_dynamic_workflow_usage_row_is_preserved(tmp_path: Path) -> None:
+    """Historical SQLite usage rows with kind='dynamic_workflow' keep counting in usage reports and monthly budgets."""
+    assert "dynamic_workflow" not in get_args(IndependentUsageKind.__value__)
+    assert "dynamic_workflow" in _LEGACY_USAGE_KINDS
+    assert "dynamic_workflow" in USAGE_KINDS
+
+    now = datetime(2026, 9, 20, 12, 0, tzinfo=UTC)
+    created_at = int(now.timestamp())
+    legacy_row = {
+        "run_id": "dynamic_workflow:deadbeef",
+        "parent_run_id": None,
+        "team_id": None,
+        "user_id": "@alice:localhost",
+        "model_provider": "openai",
+        "model": "gpt-6-astra",
+        "created_at": created_at,
+        "metrics": {"input_tokens": 20, "output_tokens": 2, "total_tokens": 22},
+        "requests": [],
+        "kind": "dynamic_workflow",
+    }
+    extracted = _extract_run(legacy_row, row_requester="@alice:localhost", include_team_members=False)
+    assert extracted is not None
+    assert extracted.kind == "dynamic_workflow"
+
+    paths = test_runtime_paths(tmp_path)
+    config = Config.model_validate(
+        {
+            "models": {"default": {"provider": "openai", "id": "gpt-6-astra"}},
+            "agents": {"planner": {"display_name": "Planner"}},
+        },
+    )
+    persist_entity_accounts(config, paths)
+    storage = create_agent_state_storage("planner", paths.storage_root / "agents" / "planner")
+    live_run = RunRecord(
+        run_id="live-run-1",
+        agent_id="planner",
+        session_id="session-1",
+        user_id="@alice:localhost",
+        model="gpt-6-astra",
+        model_provider="openai",
+        created_at=created_at,
+        status=RunStatus.completed,
+        metrics=RunMetrics(tokens=TokenCounts(input_tokens=100, output_tokens=50, total_tokens=150)),
+    )
+    persist_runs(storage, ConversationSession(kind="agent", session_id="session-1", owner_id="planner"), live_run)
+    with storage.transaction(write=True) as conn:
+        conn.execute(
+            usage_upsert_sql(storage.names),
+            ("session-1", "dynamic_workflow:deadbeef", json.dumps(legacy_row)),
+        )
+
+    assert collect_admin_usage(config=config, runtime_paths=paths, include_requests=True).totals.total_tokens == 172
+    spend = collect_monthly_spend(
+        config=config,
+        runtime_paths=paths,
+        now=now,
+        prices={
+            ("openai", "gpt-6-astra"): PricedModel(
+                pricing=ModelPricing(input=1.0, output=1.0),
+                input_includes_cache=True,
+            ),
+        },
+    )
+    assert spend.spend_usd["@alice:localhost"] == pytest.approx(172 / 1_000_000)

@@ -166,8 +166,10 @@ instance_data/
 ## Bridge Registration
 
 ### For Tuwunel/Conduit
+[Grant your own Matrix account server admin](README.md#tuwunel-server-admins) first on a Compose Tuwunel instance.
+
 1. The script generates `registration.yaml`.
-2. Join the admin room `#admins:your-server.com` using an authorized admin account.
+2. Open the admin room `#admins:your-server.com` using an authorized admin account.
 3. Send the command and the complete generated YAML together as **one message**, with the YAML inside triple backticks:
 
    ````text

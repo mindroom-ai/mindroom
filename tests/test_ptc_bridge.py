@@ -326,9 +326,9 @@ async def test_sdk_describes_a_dotted_name_suggested_by_the_live_api(
         return name
 
     toolkit = _toolkit("multi_fn_toolkit", list_items, read_item)
-    async with _live_bridge(tmp_path, running_api, toolkit) as (owner, client), owner._window("describe"):
+    async with _live_bridge(tmp_path, running_api, toolkit) as (owner, client), owner._window("describe") as window:
         monkeypatch.delenv(RUN_ID_ENV, raising=False)
-        monkeypatch.setenv(AGENT_CLI_WINDOW_ENV, "describe")
+        monkeypatch.setenv(AGENT_CLI_WINDOW_ENV, window)
         monkeypatch.setenv(AGENT_CLI_URL_ENV, str(client.base_url.copy_with(path="/")))
         monkeypatch.setenv(AGENT_CLI_TOKEN_ENV, client.headers["Authorization"].removeprefix("Bearer "))
 
@@ -377,19 +377,19 @@ async def test_raw_receipts_are_strict_json_and_private_to_their_window(
 
     toolkit = _toolkit("data", inspect_values, read_data)
     async with _live_bridge(tmp_path, running_api, toolkit) as (owner, client):
-        first = {AGENT_CLI_WINDOW_HEADER: "first"}
-        second = {AGENT_CLI_WINDOW_HEADER: "second"}
-        async with owner._window("first"), owner._window("second"):
-            small = await _submit(client, "inspect_values", window="first")
-            receipt = await _receipt(client, small, window="first")
+        async with owner._window("first") as first_window, owner._window("second") as second_window:
+            first = {AGENT_CLI_WINDOW_HEADER: first_window}
+            second = {AGENT_CLI_WINDOW_HEADER: second_window}
+            small = await _submit(client, "inspect_values", window=first_window)
+            receipt = await _receipt(client, small, window=first_window)
             assert receipt["status"] == "completed"
             assert receipt["outcome"] == {"1": "report.txt", "at": "2026-11-28 00:00:00+00:00", "values": [42]}
             assert receipt["result_ref"] is False
-            bad = await _submit(client, "inspect_values", window="first", nonfinite=True)
-            _assert_result_unavailable(await _receipt(client, bad, window="first"), "strict JSON")
+            bad = await _submit(client, "inspect_values", window=first_window, nonfinite=True)
+            _assert_result_unavailable(await _receipt(client, bad, window=first_window), "strict JSON")
 
-            large = await _submit(client, "read_data", window="first", size=32 * 1024)
-            receipt = await _receipt(client, large, window="first")
+            large = await _submit(client, "read_data", window=first_window, size=32 * 1024)
+            receipt = await _receipt(client, large, window=first_window)
             assert receipt["status"] == "completed"
             assert receipt["result_ref"] is True
             assert receipt["outcome"] is None
@@ -404,7 +404,7 @@ async def test_raw_receipts_are_strict_json_and_private_to_their_window(
             assert (await client.post(f"{small}/cancel", headers=second)).status_code == 401
             invalid = {**first, "Authorization": "Bearer invalid"}
             assert (await client.get(f"{large}/result", headers=invalid)).status_code == 401
-            ordinary = await _submit(client, "read_data", window="first", size=1, raw=False)
+            ordinary = await _submit(client, "read_data", window=first_window, size=1, raw=False)
 
         for route in (small, large, f"{large}/result"):
             assert (await client.get(route, headers=first)).status_code == 401
@@ -432,9 +432,9 @@ async def test_unavailable_raw_result_retains_registered_attachments(
 
     async with _live_bridge(tmp_path, running_api, _toolkit("data", export_report)) as (owner, client):
         owner.catalog.authority = replace(owner.catalog.runtime_context, storage_path=tmp_path / "storage")
-        async with owner._window("first"):
-            route = await _submit(client, "export_report", window="first")
-            receipt = await _receipt(client, route, window="first")
+        async with owner._window("first") as first_window:
+            route = await _submit(client, "export_report", window=first_window)
+            receipt = await _receipt(client, route, window=first_window)
             _assert_result_unavailable(receipt, "per-call limit")
             attachments = receipt["attachments"]
             attachment_ids = owner.catalog.runtime_context.runtime_attachment_ids
@@ -455,20 +455,20 @@ async def test_raw_byte_budget_is_per_call_and_shared_across_live_windows(
 
     async with _live_bridge(tmp_path, running_api, _toolkit("data", read_data)) as (owner, client):
 
-        async def call(size: int, window: str = "first") -> dict[str, object]:
+        async def call(size: int, window: str) -> dict[str, object]:
             route = await _submit(client, "read_data", size=size, window=window)
             return await _receipt(client, route, window=window)
 
         at_limit = (8 * 1024 * 1024 - 2) // 2  # Two bytes per character and two surrounding JSON quotes.
-        async with owner._window("second"):
-            async with owner._window("first"):
-                _assert_result_unavailable(await call(at_limit + 1), "per-call limit")
+        async with owner._window("second") as second:
+            async with owner._window("first") as first:
+                _assert_result_unavailable(await call(at_limit + 1, first), "per-call limit")
                 for _ in range(4):
-                    receipt = await call(at_limit)
+                    receipt = await call(at_limit, first)
                     assert receipt["status"] == "completed"
                     assert receipt["result_ref"] is True
-                _assert_result_unavailable(await call(1, "second"), "live turn limit")
-            receipt = await call(1, "second")
+                _assert_result_unavailable(await call(1, second), "live turn limit")
+            receipt = await call(1, second)
             assert receipt["status"] == "completed"
             assert receipt["outcome"] == "é"
 

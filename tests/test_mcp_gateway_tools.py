@@ -197,8 +197,14 @@ async def test_room_and_conversation_tools_are_hidden_and_cannot_be_selected(
     """Tools that need a Matrix room or an agent conversation cannot be discovered or reached through the gateway."""
     config = context.config.model_copy(deep=True)
     # A control-plane tool cannot be deferred, so it is authored plain in both variants.
-    can_defer = lazy_loading_prohibited_reason(toolkit) is None
-    entry = ToolConfigEntry(name=toolkit, defer=True) if deferred and can_defer else ToolConfigEntry(name=toolkit)
+    # Request the retired name against an agent that explicitly has the real toolkit.
+    authored_toolkit = "workflow" if toolkit == "dynamic_workflow" else toolkit
+    can_defer = lazy_loading_prohibited_reason(authored_toolkit) is None
+    entry = (
+        ToolConfigEntry(name=authored_toolkit, defer=True)
+        if deferred and can_defer
+        else ToolConfigEntry(name=authored_toolkit)
+    )
     config.agents["personal"].tools = ["calculator", entry]
     context = replace(context, config=config)
 

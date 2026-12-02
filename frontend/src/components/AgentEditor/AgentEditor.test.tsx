@@ -485,7 +485,7 @@ describe("AgentEditor", () => {
       screen.queryByRole("button", { name: "Dynamic Tools" }),
     ).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Calculator" }));
-    expect(screen.getByLabelText("Defer until searched")).toBeInTheDocument();
+    expect(screen.getByLabelText("Loading mode")).toBeInTheDocument();
   });
 
   it("shows customized indicators and opens the inline tool settings panel for checked tools", () => {

@@ -76,12 +76,12 @@ def cap_progress(text: str) -> str:
     return redact_sensitive_text(text)[-_MAX_PROGRESS_CHARS:]
 
 
-def shown_progress(text: str) -> str:
-    """Mask credentials in a report and keep the latest characters a live reply shows.
+def shown_progress(text: str, *, limit: int = _SHOWN_PROGRESS_CHARS) -> str:
+    """Mask credentials in a report and keep the latest characters the caller can show.
 
     Masking sees the whole report, so a long credential keeps the label that identifies it.
     """
-    return redact_sensitive_text(text)[-_SHOWN_PROGRESS_CHARS:]
+    return redact_sensitive_text(text)[-limit:]
 
 
 def cap_report(text: str) -> str:
@@ -92,12 +92,12 @@ def cap_report(text: str) -> str:
 def report_tool_progress(text: str) -> None:
     """Report the call's latest progress, replacing the previous report; nothing happens when nobody listens.
 
-    Listeners receive a bounded, unmasked report. ``cap_progress`` and ``shown_progress`` mask it before taking its
-    visible tail.
+    Progress filters see the whole report before listeners receive its bounded tail. ``cap_progress`` and
+    ``shown_progress`` mask it before taking the visible tail.
     """
     reporter = _REPORTER.get()
     if reporter is not None:
-        reporter(cap_report(text))
+        reporter(text)
 
 
 @contextmanager
@@ -124,9 +124,10 @@ def tool_progress_reporter(reporter: Callable[[str], None], *, forward: bool = F
     shadowed = _REPORTER.get() if forward else None
 
     def report(text: str) -> None:
-        reporter(text)
+        bounded = cap_report(text)
+        reporter(bounded)
         if shadowed is not None:
-            shadowed(text)
+            shadowed(bounded)
 
     token = _REPORTER.set(report)
     try:

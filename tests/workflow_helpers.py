@@ -392,9 +392,11 @@ class _StackResolver:
         del run, config
         return True
 
-    def resolve(self, run: ScriptRunRecord, *, correlation_id: str) -> ToolRuntimeContext:
-        del run
-        return replace(self.context, correlation_id=correlation_id)
+    def resolve(self, run: ScriptRunRecord | WorkflowRun, *, correlation_id: str) -> ToolRuntimeContext:
+        return replace(self.context, correlation_id=correlation_id).with_run_watch_provenance(
+            run.run_id,
+            run.hook_source,
+        )
 
     def resolve_worker_authority(
         self,
@@ -475,6 +477,7 @@ class FakeScripts:
                 grants=(),
                 token_hash=token_hash,
                 workflow_run_id=workflow_run_id,
+                hook_source=context.hook_source,
                 resource_profile=resource_profile,
                 local_unsafe=True,
                 max_tool_calls_per_minute=600 if limits is None else limits.max_tool_calls_per_minute,
@@ -784,6 +787,7 @@ class WorkflowStack:
             running=True,
             budgets=None,
             knowledge_refresh_scheduler=None,
+            reactive_triggers=SimpleNamespace(event_sources=None),
             agent_bots={
                 name: SimpleNamespace(
                     client=SimpleNamespace(rooms=rooms),
@@ -843,9 +847,9 @@ class WorkflowStack:
         assert node is not None
         return next(job for job in self.jobs.retained_jobs() if job.job_id == node.links["job_id"])
 
-    def _owner_access(self, _run: WorkflowRun) -> ResumeAccess:
+    def _owner_access(self, run: WorkflowRun) -> ResumeAccess:
         """Answer for the run's saved owner as the live runtime does: the stack's own context, or what `access` says."""
-        return self.access or self.context
+        return self.access or self.context.with_run_watch_provenance(run.run_id, run.hook_source)
 
     def _owner_limits(self, _context: ToolRuntimeContext, _agent_name: str) -> WorkflowLimits:
         return self.limits or WorkflowLimits()

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from hashlib import shake_256
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
@@ -366,11 +367,17 @@ async def test_batch_projection_failure_rolls_back_all_records_and_receipt(
     principal = await principal_for(store, batch.stream_id)
     original = journal._snapshot_interactive_source
 
-    def block_second(transaction: Transaction, principal_id: str, event: InboundEvent) -> None:
+    def block_second(
+        transaction: Transaction,
+        principal_id: str,
+        event: InboundEvent,
+        *,
+        allow_unresolved_prompt_delivery: bool,
+    ) -> None:
         if event.event_id == "$second":
             message = "projection pending"
             raise DeliveryProjectionPendingError(message)
-        original(transaction, principal_id, event)
+        original(transaction, principal_id, event, allow_unresolved_prompt_delivery=allow_unresolved_prompt_delivery)
 
     monkeypatch.setattr(journal, "_snapshot_interactive_source", block_second)
     session = Session(batch)
@@ -395,9 +402,15 @@ async def test_a_batch_freezes_each_admitted_source_once(tmp_path: Path, monkeyp
     original = journal._snapshot_interactive_source
     snapshotted: list[str] = []
 
-    def counting(transaction: Transaction, principal_id: str, event: InboundEvent) -> None:
+    def counting(
+        transaction: Transaction,
+        principal_id: str,
+        event: InboundEvent,
+        *,
+        allow_unresolved_prompt_delivery: bool,
+    ) -> None:
         snapshotted.append(event.event_id)
-        original(transaction, principal_id, event)
+        original(transaction, principal_id, event, allow_unresolved_prompt_delivery=allow_unresolved_prompt_delivery)
 
     monkeypatch.setattr(journal, "_snapshot_interactive_source", counting)
 
@@ -479,10 +492,90 @@ async def test_msgtype_that_is_not_text_settles_and_later_input_is_delivered(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "target",
+    ["$target\x00suffix", "$target\ud800", "$" + shake_256(b"relation target").hexdigest(2_500)],
+    ids=["nul", "surrogate", "overlong"],
+)
+async def test_unstorable_relation_targets_do_not_block_a_batch(journal_store: EventJournalStore, target: str) -> None:
+    """Malformed relations stay out of storage keys while valid events in another room still commit and ACK."""
+    thread_reply = message("$thread-reply")
+    thread_reply.source["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": target}
+
+    edit = message("$edit")
+    edit.source["content"].update(
+        {
+            "m.relates_to": {"rel_type": "m.replace", "event_id": target},
+            "m.new_content": {"msgtype": "m.text", "body": "edited"},
+        },
+    )
+
+    reaction = message("$reaction")
+    reaction.source.update(
+        type="m.reaction",
+        content={"m.relates_to": {"rel_type": "m.annotation", "event_id": target, "key": "👍"}},
+    )
+
+    other_room = "!other:example.org"
+    valid = replace(message("$valid"), room_id=other_room)
+    valid.source["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": "thread-root"}
+    batch = SyncBatch(uuid4(), 1, (thread_reply, edit, reaction, valid))
+    principal = await principal_for(journal_store, batch.stream_id)
+    session = Session(batch)
+
+    facts = await consume_one_ingestion_batch(session, principal, account_id=ACCOUNT)
+
+    assert facts is not None
+    assert facts.receipt_new
+    assert session.acked == [batch]
+    assert [record.semantic_event_new for record in facts.record_facts] == [True] * len(batch.records)
+    assert await principal.admitted_thread_id(room_id=other_room, event_id="$valid") == (True, "thread-root")
+    assert await principal.admitted_thread_id(room_id=ROOM, event_id="$thread-reply") == (True, None)
+    page = await principal.read_conversation(room_id=ROOM, thread_id=None, limit=10)
+    assert {visible.logical_event_id for visible in page.messages} == {"$thread-reply", "$edit"}
+    assert await principal.claim_interactive_reaction(source_event_id="$reaction") is None
+
+
+@pytest.mark.asyncio
+async def test_redelivery_matches_a_legacy_sqlite_thread_id(tmp_path: Path) -> None:
+    """Read and deduplicate an old SQLite row whose Matrix thread target contained a NUL."""
+    store = EventJournalStore.open_sqlite(tmp_path / "journal.db")
+    target = "$old\x00thread"
+    record = message("$legacy")
+    record.source["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": target}
+    batch = SyncBatch(uuid4(), 1, (record,))
+    try:
+        principal = await principal_for(store, batch.stream_id)
+        await consume_one_ingestion_batch(Session(batch), principal, account_id=ACCOUNT)
+        await store.backend.write(
+            lambda txn: txn.execute(
+                "UPDATE journal_events SET thread_id = ? WHERE principal_id = ? AND event_id = ?",
+                (target, ACCOUNT, "$legacy"),
+            ),
+        )
+        stored = await principal.load_event("$legacy")
+        assert stored is not None
+        assert stored.thread_id is None
+
+        redelivery = replace(batch, sequence=2)
+        session = Session(redelivery)
+        facts = await consume_one_ingestion_batch(session, principal, account_id=ACCOUNT)
+
+        assert facts is not None
+        assert facts.receipt_new
+        assert not facts.semantic_event_new
+        assert session.acked == [redelivery]
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["", "$target\x00suffix", "$target\ud800"], ids=["empty", "nul", "surrogate"])
 async def test_redaction_naming_no_event_settles_and_later_input_is_delivered(
     journal_database: Callable[[], EventJournalStore],
+    target: str,
 ) -> None:
-    """A room member's redaction with an empty target must not stall the whole sync."""
+    """A redaction without a storable target must not stall the whole sync."""
     redaction = replace(
         message("$redaction"),
         source={
@@ -490,7 +583,7 @@ async def test_redaction_naming_no_event_settles_and_later_input_is_delivered(
             "sender": "@alice:example.org",
             "event_id": "$redaction",
             "origin_server_ts": 10,
-            "redacts": "",
+            "redacts": target,
             "content": {},
         },
     )
@@ -1080,7 +1173,14 @@ async def test_producer_membership_position_rolls_back_with_failed_admission(
     batch = SyncBatch(stream, 1, (record, message("$blocked")))
     snapshot = journal._snapshot_interactive_source
 
-    def blocked(_transaction: Transaction, _principal_id: str, _event: InboundEvent) -> None:
+    def blocked(
+        _transaction: Transaction,
+        _principal_id: str,
+        _event: InboundEvent,
+        *,
+        allow_unresolved_prompt_delivery: bool,
+    ) -> None:
+        assert not allow_unresolved_prompt_delivery
         message = "pending projection"
         raise DeliveryProjectionPendingError(message)
 

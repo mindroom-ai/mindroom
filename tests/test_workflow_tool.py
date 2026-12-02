@@ -16,6 +16,7 @@ from dataclasses import asdict, replace
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
@@ -41,6 +42,7 @@ from mindroom.script_runs.manager import ScriptRunManagerError
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.tool_jobs import runtime as job_runtime_module
 from mindroom.tool_jobs.execution import assembled_job_tools
+from mindroom.tool_jobs.follow_ups import follow_up_watch_hook_source
 from mindroom.tool_jobs.publication import _job_state
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import BackgroundJob
@@ -1188,6 +1190,35 @@ async def test_resume_registers_a_new_job_when_the_old_one_ended(stack: Workflow
     }
     assert (run.origin_job_id, run.job_id) == (first["job_id"], handle["job_id"])
     assert stack.counting_tool.lines == ["a"]
+
+
+@pytest.mark.asyncio
+async def test_resume_from_watch_turn_tightens_run_and_later_human_attempts(stack: WorkflowStack) -> None:
+    """A human resume inherits the workflow's restriction in both its attempt and its background follow-up."""
+    await _started(stack)
+    await stack.finish_attempt("First attempt")
+    human = stack.context
+    hook_source = "event_source:slack"
+    stack.context = replace(human, hook_source=hook_source)
+    run = await stack.resume(stack.run_id)
+    assert run.hook_source == stack.attempt.hook_source == hook_source
+    await stack.finish_attempt("Watch attempt")
+    stack.context = human
+    handle = json.loads(await stack.call("workflow_write", action="resume", run_id=stack.run_id))
+    await stack.until(lambda: stack.store.get_run(stack.run_id).attempt == 3)
+    run = stack.store.get_run(stack.run_id)
+    assert run.hook_source == stack.attempt.hook_source == hook_source
+    await stack.finish_attempt("Human resume report")
+    await wait_for_status(stack.jobs, handle["job_id"], "completed")
+    job = stack.jobs.retained_job(handle["job_id"])
+    assert job is not None
+    assert follow_up_watch_hook_source((job,)) == hook_source
+
+    bot = MagicMock(admit_job_follow_up=AsyncMock())
+    stack.coordinator.bot_provider = lambda _name: bot
+    await stack.coordinator._admit_follow_ups(stack.jobs)
+    bot.admit_job_follow_up.assert_awaited_once()
+    assert bot.admit_job_follow_up.await_args.kwargs == {"hook_source": hook_source}
 
 
 @pytest.mark.asyncio

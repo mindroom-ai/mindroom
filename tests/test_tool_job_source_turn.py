@@ -1,4 +1,4 @@
-"""Durability and validation of the source turn retained by a continuable job."""
+"""Durability and validation of source turns retained by background jobs."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import pytest
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.orchestration.tool_job_runtime import _continues
 from mindroom.tool_jobs.conversation import current_source_turn, restored_job_context
-from mindroom.tool_jobs.runtime import SOURCE_TURN_KEY, BackgroundJob, BackgroundOutcome, JobSpec
+from mindroom.tool_jobs.runtime import SOURCE_TURN_KEY, WATCH_HOOK_SOURCE_KEY, BackgroundJob, BackgroundOutcome, JobSpec
 from mindroom.tool_jobs.runtime import saved_jobs as readable_saved_jobs
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
@@ -167,18 +167,46 @@ async def test_captures_only_continuable_admissions(tmp_path: Path, monkeypatch:
 
 
 @pytest.mark.asyncio
+async def test_watch_turn_is_saved_for_an_ordinary_tool_job(tmp_path: Path) -> None:
+    """A tool with no continuation still needs watch provenance for its follow-up."""
+    source = _SOURCE | {"hook_source": "event_source:github:gh"}
+    context = replace(_delegate_runtime_context(delegating_config(), _runtime_paths(tmp_path)), **source)
+    runtime = await tool_job_runtime(tmp_path, continues=_continues, source_turn=current_source_turn)
+    try:
+        with tool_runtime_context(context):
+            await start_job(
+                runtime,
+                "watch-tool",
+                owner=job_owner(),
+                tool_name="test",
+                depth=0,
+                adapter={},
+                operation=_hold,
+            )
+        job = (await saved_jobs(tmp_path))["watch-tool"]
+        assert job.kind == "tool"
+        assert job.adapter[SOURCE_TURN_KEY] == source
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("starts_bound", [False, True], ids=["keyless", "with-provenance"])
-async def test_reattach_ignores_source_turn(tmp_path: Path, starts_bound: bool) -> None:
+async def test_reattach_ignores_provenance(tmp_path: Path, starts_bound: bool) -> None:
     """A repeated call matches old or new rows and does not rewrite admitted or incoming provenance."""
     context = _delegate_runtime_context(delegating_config(), _runtime_paths(tmp_path))
     runtime = await tool_job_runtime(tmp_path, continues=_continues, source_turn=current_source_turn)
-    adapter: dict[str, object] = {"input": "same"}
+    adapter: dict[str, object] = {"input": "same", WATCH_HOOK_SOURCE_KEY: "event_source:github:gh"}
     options = {"owner": job_owner(), "tool_name": "test", "depth": 0, "kind": "workflow", "operation": _hold}
     try:
         with tool_runtime_context(replace(context, **_SOURCE) if starts_bound else None):
             await start_job(runtime, "same", adapter=adapter, **options)
         expected = adapter.copy()
-        other = {"input": "same", SOURCE_TURN_KEY: {"turn_id": "different"}}
+        other = {
+            "input": "same",
+            SOURCE_TURN_KEY: {"turn_id": "different"},
+            WATCH_HOOK_SOURCE_KEY: "event_source:slack",
+        }
         with tool_runtime_context(replace(context, turn_id="reattaching")):
             job, _ = await runtime.start("same", adapter=other, reattach=True, **options)
         assert other[SOURCE_TURN_KEY] == {"turn_id": "different"}

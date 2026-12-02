@@ -3,6 +3,7 @@
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from mindroom.config.judgment import JudgmentAlias, JudgmentThreshold
+from mindroom.config.legacy_fields import retired_tool_message
 from mindroom.config.schema_hints import dashboard_hint
 from mindroom.config.tool_aliases import ToolNames
 from mindroom.config.validation import validate_unique_entries
@@ -58,8 +59,11 @@ class ContactsConfig(BaseModel):
     @field_validator("tools")
     @classmethod
     def refuse_control_tools(cls, tools: list[str]) -> list[str]:
-        """Keep the tools that control MindRoom out of contact turns."""
+        """Keep retired tools and tools that control MindRoom out of contact turns."""
         for name in tools:
+            if guidance := retired_tool_message(name):
+                msg = f"contacts.tools: {guidance}"
+                raise ValueError(msg)
             if name in CONTACT_CONTROL_TOOLS:
                 msg = f"contacts.tools may not include {name}"
                 raise ValueError(msg)

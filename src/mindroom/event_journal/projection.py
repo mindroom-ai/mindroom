@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar
+from mindroom.matrix_identifiers import storable_matrix_id
 
 from . import turn_rows
 from .identity import agent_of_principal, encode_thread_id
@@ -62,8 +63,7 @@ def replacement_target(content: Mapping[str, object]) -> str | None:
     relation = _relation(content)
     if relation.get(_REL_TYPE) != _REPLACE_REL_TYPE:
         return None
-    target = relation.get("event_id")
-    return target if isinstance(target, str) and target else None
+    return storable_matrix_id(relation.get("event_id"))
 
 
 def thread_root(content: Mapping[str, object]) -> str | None:
@@ -71,8 +71,7 @@ def thread_root(content: Mapping[str, object]) -> str | None:
     relation = _relation(content)
     if relation.get(_REL_TYPE) != _THREAD_REL_TYPE:
         return None
-    root = relation.get("event_id")
-    return root if isinstance(root, str) and root else None
+    return storable_matrix_id(relation.get("event_id"))
 
 
 def visible_content(content: Mapping[str, object]) -> Mapping[str, object]:

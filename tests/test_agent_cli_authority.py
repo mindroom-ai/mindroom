@@ -187,9 +187,9 @@ async def test_a_reload_that_changed_the_agents_tools_refuses_a_cli_call_before_
     catalog.bind = AsyncMock()
     async with response_cli_lifetime() as lifetime:
         owner = _bound_owner(catalog, lifetime, tmp_path, reload_ends_run=reload_ends_run)
-        async with owner._window("bash"):
+        async with owner._window("bash") as window:
             receipt = await owner.operation(
-                window="bash",
+                window=window,
                 operation=ToolCallOperation(
                     operation="tools.call",
                     call_id=uuid4(),
@@ -247,9 +247,9 @@ async def test_a_reload_adding_approval_rules_checks_only_the_called_tool_before
     catalog.bind = AsyncMock(side_effect=ValueError("reached bind"))
     async with response_cli_lifetime() as lifetime:
         owner = _bound_owner(catalog, lifetime, tmp_path, reload_ends_run=True)
-        async with owner._window("bash"):
+        async with owner._window("bash") as window:
             receipt = await owner.operation(
-                window="bash",
+                window=window,
                 operation=ToolCallOperation(
                     operation="tools.call",
                     call_id=uuid4(),
@@ -500,13 +500,13 @@ async def test_reload_refuses_shorthand_describe_before_materializing_deferred_t
     catalog.add_deferred(DeferredAgentToolkit("pull_requests", "PRs", factory))
     async with response_cli_lifetime() as lifetime:
         owner = _bound_owner(catalog, lifetime, tmp_path, reload_ends_run=True)
-        async with owner._window("bash"):
+        async with owner._window("bash") as window:
             op = ToolDescribeOperation(operation="tools.describe", toolkit="pull_requests")
             if should_refuse:
                 with pytest.raises(CliCatalogReloadedError, match="configuration was reloaded"):
-                    await owner.operation(window="bash", operation=op)
+                    await owner.operation(window=window, operation=op)
             else:
-                described = await owner.operation(window="bash", operation=op)
+                described = await owner.operation(window=window, operation=op)
                 assert (described["toolkit"], described["function"]) == ("pull_requests", "pull_requests")
 
     if should_refuse:
@@ -557,14 +557,14 @@ async def test_toolkit_typo_suggestions_follow_live_membership(tmp_path: Path) -
     describe = ToolDescribeOperation(operation="tools.describe", toolkit="ops")
     async with response_cli_lifetime() as lifetime:
         owner = _bound_owner(catalog, lifetime, tmp_path)
-        async with owner._window("bash"):
+        async with owner._window("bash") as window:
             for authorized in (True, False):
                 hint = "; did you mean 'mcp_ops'?" if authorized else ""
                 with pytest.raises(CliOperationError) as error:
-                    await owner.operation(window="bash", operation=describe)
+                    await owner.operation(window=window, operation=describe)
                 assert str(error.value) == f"No toolkit 'ops'{hint}"
                 receipt = await owner.operation(
-                    window="bash",
+                    window=window,
                     operation=ToolCallOperation(
                         operation="tools.call",
                         call_id=uuid4(),
@@ -615,9 +615,9 @@ async def test_unrelated_approval_reload_allows_prepared_singleton_shorthand_but
     catalog.add_deferred(DeferredAgentToolkit("pull_requests", "PRs", deferred_factory))
     async with response_cli_lifetime() as lifetime:
         owner = _bound_owner(catalog, lifetime, tmp_path, reload_ends_run=True)
-        async with owner._window("bash"):
+        async with owner._window("bash") as window:
             explicit = await owner.operation(
-                window="bash",
+                window=window,
                 operation=ToolDescribeOperation(
                     operation="tools.describe",
                     toolkit="attachments",
@@ -625,7 +625,7 @@ async def test_unrelated_approval_reload_allows_prepared_singleton_shorthand_but
                 ),
             )
             shorthand = await owner.operation(
-                window="bash",
+                window=window,
                 operation=ToolDescribeOperation(operation="tools.describe", toolkit="attachments"),
             )
             assert (explicit["toolkit"], explicit["function"]) == ("attachments", "attachment")
@@ -634,7 +634,7 @@ async def test_unrelated_approval_reload_allows_prepared_singleton_shorthand_but
 
             with pytest.raises(CliCatalogReloadedError, match="configuration was reloaded"):
                 await owner.operation(
-                    window="bash",
+                    window=window,
                     operation=ToolDescribeOperation(operation="tools.describe", toolkit="pull_requests"),
                 )
 

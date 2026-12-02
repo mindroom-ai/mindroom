@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import threading
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import nio
 import pytest
 import structlog
 import yaml
@@ -221,7 +222,12 @@ async def test_accept_creates_room_invites_and_joins(tmp_path: Path) -> None:
         accepted = await _accept(config, paths, runtime, record.id)
 
     client = runtime.clients["mind_bob"]
-    matrix.create.assert_awaited_once_with(client, "Alice's Mind ↔ Bob's Mind", initial_state=ROOM_STATE)
+    matrix.create.assert_awaited_once_with(
+        client,
+        "Alice's Mind ↔ Bob's Mind",
+        initial_state=ROOM_STATE,
+        invite_power_level=50,
+    )
     invitees = (_account(paths, "mind_alice"), OWNER, CO_OWNER)
     assert matrix.invited() == {(client, CONTACT_ROOM, user_id) for user_id in invitees}
     assert matrix.invite.await_count == len(invitees)
@@ -246,7 +252,12 @@ async def test_the_personal_room_agent_accepts_and_the_target_agent_creates_the_
         await _accept(config, paths, runtime, record.id)
 
     client = runtime.clients["work_bob"]
-    matrix.create.assert_awaited_once_with(client, "Alice's Mind ↔ Bob's Work", initial_state=ROOM_STATE)
+    matrix.create.assert_awaited_once_with(
+        client,
+        "Alice's Mind ↔ Bob's Work",
+        initial_state=ROOM_STATE,
+        invite_power_level=50,
+    )
     invitees = (_account(paths, "mind_alice"), OWNER, CO_OWNER)
     assert matrix.invited() == {(client, CONTACT_ROOM, user_id) for user_id in invitees}
     assert _joined(runtime) == _kept(config, paths) == {"mind_alice", "work_bob"}
@@ -268,7 +279,12 @@ async def test_a_person_target_accepts_through_their_personal_agent_and_the_requ
         await _accept(config, paths, runtime, record.id, **carol)
 
     client = runtime.clients["mind_alice"]
-    matrix.create.assert_awaited_once_with(client, f"Alice's Mind ↔ {CAROL}", initial_state=ROOM_STATE)
+    matrix.create.assert_awaited_once_with(
+        client,
+        f"Alice's Mind ↔ {CAROL}",
+        initial_state=ROOM_STATE,
+        invite_power_level=50,
+    )
     assert matrix.invited() == {(client, CONTACT_ROOM, OWNER), (client, CONTACT_ROOM, CAROL)}
     assert _joined(runtime) == _kept(config, paths) == {"mind_alice"}
 
@@ -713,6 +729,69 @@ async def test_a_request_whose_agent_lost_contacts_cannot_be_accepted(tmp_path: 
 
     matrix.create.assert_not_awaited()
     assert [stored.status for stored in _stored(paths)] == ["pending"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("corrupt", [False, True], ids=["recorded", "corrupt"])
+@pytest.mark.parametrize("agent_name", ["mind_carol", "creator"])
+async def test_invite_reconciliation_never_joins_a_non_partys_contact_room(
+    tmp_path: Path,
+    corrupt: bool,
+    agent_name: str,
+) -> None:
+    """An ordinary invite from the counterparty must not join, even with accept_invites enabled."""
+    config, paths = _setup(tmp_path)
+    runtime = _runtime()
+    record = await _pending(config, paths, runtime)
+    with _matrix():
+        await _accept(config, paths, runtime, record.id)
+    if corrupt:
+        _contacts_path(paths).write_text("not json", encoding="utf-8")
+
+    assert config.agents[agent_name].accept_invites is True
+    lifecycle = _room_lifecycle(config, paths, agent_name)
+    invited = nio.MatrixInvitedRoom(CONTACT_ROOM, _account(paths, agent_name))
+    invited.inviter = _account(paths, "mind_bob")
+    lifecycle.deps.runtime.client.invited_rooms = {CONTACT_ROOM: invited}
+    lifecycle.deps.runtime.client.rooms = {}
+    await lifecycle.reconcile_pending_invites()
+
+    lifecycle.deps.change_membership.assert_not_awaited()
+    assert lifecycle._pending_room_invites == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kept_by", ["saved-invite", "space-child"])
+async def test_room_cleanup_drops_a_non_partys_contact_membership(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kept_by: str,
+) -> None:
+    """A saved invite or a canonical room listing cannot keep a non-party in an active contact room."""
+    config, paths = _setup(tmp_path)
+    runtime = _runtime()
+    record = await _pending(config, paths, runtime)
+    with _matrix():
+        await _accept(config, paths, runtime, record.id)
+
+    outsider = _room_lifecycle(config, paths, "creator")
+    outsider.deps = replace(outsider.deps, get_configured_rooms=lambda: [ADHOC_ROOM])
+    if kept_by == "saved-invite":
+        remember_invited_room(invited_rooms_path(paths, "creator"), CONTACT_ROOM)
+    else:
+        client = outsider.deps.runtime.client
+        parent = nio.MatrixRoom(ADHOC_ROOM, _account(paths, "creator"))
+        parent.children.add(CONTACT_ROOM)
+        client.rooms = {ADHOC_ROOM: parent}
+        monkeypatch.setattr("mindroom.bot_room_lifecycle._listed_rooms", AsyncMock(return_value={CONTACT_ROOM: OWNER}))
+        monkeypatch.setattr("mindroom.bot_room_lifecycle.names_canonical_parent", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        "mindroom.bot_room_lifecycle.get_joined_rooms",
+        AsyncMock(return_value=[ADHOC_ROOM, CONTACT_ROOM]),
+    )
+
+    assert await outsider._rooms_to_leave() == [CONTACT_ROOM]
+    assert CONTACT_ROOM not in await _room_lifecycle(config, paths, "mind_bob")._rooms_to_leave()
 
 
 @pytest.mark.asyncio

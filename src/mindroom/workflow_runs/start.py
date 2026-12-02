@@ -15,11 +15,12 @@ from mindroom.background_tasks import run_blocking_or_compensate
 from mindroom.config.resolution import authored_tool_entries
 from mindroom.delegation.lifecycle import running_child_run
 from mindroom.delegation.personas import persona_allows
+from mindroom.event_sources import combine_watch_hook_sources
 from mindroom.script_runs.manager import workflow_placement
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled, toolkit_is_background_excluded
 from mindroom.tool_system.agent_tools import room_turn_offers
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.tool_system.settings import resolve_tool_settings
 from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
 from mindroom.tool_system.worker_routing import durable_conversation_scope, serialize_tool_execution_identity
@@ -33,7 +34,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
+    from mindroom.tool_system.runtime_context import ToolExecutionContext
     from mindroom.workflow_runs.engine import WorkflowEngine
 
 
@@ -133,6 +134,13 @@ async def reserve_workflow(
     raw = await resolve_source(engine, context, arguments) if source is None else source
     text = preflight_source(raw)
     hours = limits.max_runtime_hours
+    parent = engine.store.get_run(outer[0]) if outer else None
+    hook_source = combine_watch_hook_sources(
+        (
+            context.hook_source if isinstance(context, ToolRuntimeContext) else None,
+            parent.hook_source if parent else None,
+        ),
+    )
     intent = WorkflowRun(
         run_id=new_workflow_run_id(),
         agent_name=context.agent_name,
@@ -142,7 +150,7 @@ async def reserve_workflow(
         execution_identity=serialize_tool_execution_identity(context.execution_identity),
         # The tools a narrowed agent was left with are the run's, whatever its agent has, and a run inside a
         # run has no more than that run.
-        persona=ceiling(context, engine.store.get_run(outer[0]).persona if outer else None),
+        persona=ceiling(context, parent.persona if parent else None),
         # Kept whole: a frame that shows it shortens it.
         title=str(title) if title else None,
         source=text,
@@ -157,13 +165,10 @@ async def reserve_workflow(
         job_id=job_id,
         parent_run_id=outer[0] if outer else None,
         parent_node_key=outer[1] if outer else None,
+        hook_source=hook_source,
         # The agents the run runs are subagents of the one that starts it, one level below it. A script that
         # starts a run is no agent: its run's agents are as deep as its own.
-        depth=child.child.depth
-        if (child := running_child_run()) is not None
-        else engine.store.get_run(outer[0]).depth
-        if outer
-        else 0,
+        depth=child.child.depth if (child := running_child_run()) is not None else parent.depth if parent else 0,
     )
     store = engine.store
 

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
     AUTOMATION_ORIGIN_KEY,
+    HOOK_SOURCE_KEY,
     MID_TURN_MODE_KEY,
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
@@ -28,13 +29,14 @@ from mindroom.constants import (
     VOICE_RAW_AUDIO_FALLBACK_KEY,
     VOICE_TRANSCRIPT_KEY,
 )
+from mindroom.event_sources import is_event_source_watch_turn
 from mindroom.matrix.identity import try_parse_historical_matrix_user_id
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-# Only these relay context fields survive normalization into a message.
-ROUTE_CONTEXT_KEYS = (
+# Relay context fields that survive normalization without additional validation.
+_ROUTE_CONTEXT_KEYS = (
     SOURCE_KIND_KEY,
     AUTOMATION_ORIGIN_KEY,
     ORIGINAL_SENDER_KEY,
@@ -53,6 +55,14 @@ ROUTE_CONTEXT_KEYS = (
 )
 ROUTE_SOURCE_MARKS = (ROUTE_EVENT_TYPE, ROUTE_TEAM_OWNER_KEY, ROUTE_HAS_MEDIA_KEY)
 ROUTE_CONTENT_FORBIDDEN_KEYS = (ROUTE_EVENT_TYPE, ROUTE_TEAM_OWNER_KEY)
+
+
+def route_context_extra_content(content: Mapping[str, Any]) -> dict[str, Any]:
+    """Retain relay context and watch restrictions, but do not give the message to an arbitrary hook."""
+    extra = {key: content[key] for key in _ROUTE_CONTEXT_KEYS if key in content}
+    if isinstance(hook := content.get(HOOK_SOURCE_KEY), str) and is_event_source_watch_turn(hook):
+        extra[HOOK_SOURCE_KEY] = hook
+    return extra
 
 
 @dataclass(frozen=True)

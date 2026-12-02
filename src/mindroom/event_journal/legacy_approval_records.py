@@ -35,7 +35,9 @@ logger = get_logger(__name__)
 # converted card shows gets a retired card of its own with a placeholder call, so a click on it is terminal. A live
 # card or receipt whose paused reply and calls are gone gets its decided call back from its own payloads. Pending
 # background-job calls are denied with the reason a restart gives them and their terminal edits are queued.
+# Historical thread IDs keep their exact scope even if a new write would reject them.
 # Coverage: tests/test_legacy_approval_records.py::test_every_recording_converts_to_consistent_rows_once,
+# tests/test_legacy_approval_records.py::test_upgrade_preserves_historical_sqlite_thread_ids,
 # tests/test_legacy_approval_records.py::test_a_pending_card_can_still_be_approved_and_its_reply_becomes_ready,
 # tests/test_legacy_approval_records.py::test_a_scheduled_approval_still_arms_and_claims,
 # tests/test_legacy_approval_records.py::test_timed_grants_keep_their_scope_receipts_and_revocation,
@@ -53,6 +55,14 @@ _DROPPED_TABLES = (
 )
 _REPLACED_TABLES = ("approval_cards", "approval_grants", "scheduled_call_approvals")
 _TOMBSTONE_DELIVERY_PREFIX = "legacy-tombstone:"
+
+
+def _legacy_thread_id(value: object) -> str:
+    """Copy a historical thread key without validating it as a new Matrix ID or broadening its scope."""
+    if not isinstance(value, str) or not value:
+        msg = "Expected a non-empty historical thread ID"
+        raise ValueError(msg)
+    return value
 
 
 def _open_ledger_rooms(transaction: Transaction, tables: frozenset[str]) -> None:
@@ -383,7 +393,7 @@ class _Converted:
                 kind="request" if originating else "grant_receipt",
                 call=call,
                 room_id=str(row["room_id"]),
-                thread_id=encode_thread_id(str(row["thread_id"])),
+                thread_id=_legacy_thread_id(row["thread_id"]),
                 approvable=False,
                 retired=True,
                 event_id=None if grant is None else str(grant["card_event_id"]),
@@ -403,7 +413,7 @@ class _Converted:
                     kind="request",
                     call=CallKey(delivery_id, 0, delivery_id),
                     room_id=str(row["room_id"]),
-                    thread_id=encode_thread_id(str(row["thread_id"])),
+                    thread_id=_legacy_thread_id(row["thread_id"]),
                     approvable=False,
                     retired=True,
                     event_id=str(row["card_event_id"]),
@@ -435,7 +445,7 @@ class _Converted:
                     kind="request",
                     call=call,
                     room_id=str(row["room_id"]),
-                    thread_id=encode_thread_id(str(row["thread_id"])),
+                    thread_id=_legacy_thread_id(row["thread_id"]),
                     approvable=False,
                     retired=True,
                     event_id=cast("str | None", row["card_event_id"]),
@@ -449,7 +459,7 @@ class _Converted:
                     kind="scheduled_receipt",
                     call=call,
                     room_id=str(row["room_id"]),
-                    thread_id=encode_thread_id(str(row["thread_id"])),
+                    thread_id=_legacy_thread_id(row["thread_id"]),
                     approvable=False,
                     retired=receipt.initial is None,
                     event_id=receipt.initial_event_id,

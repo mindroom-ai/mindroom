@@ -76,7 +76,7 @@ from mindroom.matrix.legacy_media_edits import readable_legacy_file_edit
 from mindroom.matrix.message_content import resolve_event_source_content
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar, without_sidecar_reference
 from mindroom.matrix.transport_progress import is_transport_progress_revision, is_unfinished_reply
-from mindroom.matrix_identifiers import has_agent_username
+from mindroom.matrix_identifiers import has_agent_username, storable_matrix_id
 from mindroom.runtime_protocols import SupportsClientConfig  # noqa: TC001
 from mindroom.tool_system.events import tool_markers_in_text
 
@@ -227,7 +227,7 @@ def _redaction_target(event: nio.Event) -> str | None:
     """
     if isinstance(event, nio.RedactionEvent):
         # A redaction is never encrypted, so a decrypted one is a sender's claim the homeserver never checked.
-        return None if event.decrypted else event.redacts
+        return None if event.decrypted else storable_matrix_id(event.redacts)
     if event.source.get("type") != "m.room.message":
         return None
     return event.event_id if _is_redacted(event.source) else None

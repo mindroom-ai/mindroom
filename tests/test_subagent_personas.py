@@ -276,6 +276,17 @@ def _resolve(workspace: Path, **arguments: object) -> _PersonaRequest | str:
     return resolve_persona_request(**{**defaults, **arguments})
 
 
+def test_inline_persona_cannot_select_workflow_by_its_retired_name(tmp_path: Path) -> None:
+    """Even when the caller explicitly has workflow, the old name cannot pass it on to an authored subagent."""
+    result = _resolve(
+        tmp_path,
+        system_prompt="Summarize the results.",
+        tools=["dynamic_workflow.workflow_write"],
+        available_toolkits=lambda: _toolkits("workflow"),
+    )
+    assert result == "Cannot delegate: unknown tool 'dynamic_workflow.workflow_write'. Your tools: workflow."
+
+
 def test_resolve_persona_request_mode_and_model_rules(tmp_path: Path) -> None:
     """Profiles supply model and mode; explicit arguments override them; plain calls pass through."""
     _profile_file(tmp_path, "fast.md", "---\ndescription: D\nmode: minimal\nmodel: haiku\n---\nBe quick.\n")

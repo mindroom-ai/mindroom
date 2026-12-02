@@ -352,6 +352,7 @@ def fan_out_external_event(
 ) -> int:
     """Enqueue deduplicated firings for all matching, authorized, unexpired rules subscribed to source_id."""
     current_time = time.time() if now is None else now
+    verified_event = event.model_copy(update={"verified_source_kind": source.kind})
     matched_count = 0
     for rule in store.list_active_external_rules(source_id, current_time, registered=False):
         assert isinstance(rule.source, ExternalEventSourceSpec)
@@ -359,7 +360,12 @@ def fan_out_external_event(
             continue
         if not matches_external_event(rule.source, event):
             continue
-        if store.enqueue_firing(rule.trigger_id, event.event_id, event, expected_rule_uid=rule.rule_uid):
+        if store.enqueue_firing(
+            rule.trigger_id,
+            verified_event.event_id,
+            verified_event,
+            expected_rule_uid=rule.rule_uid,
+        ):
             matched_count += 1
     repo = event.data.get("repo") if event.kind.split(".", 1)[0] != "ping" else None
     if isinstance(source, GitHubEventSourceConfig) and isinstance(repo, str) and repo:
