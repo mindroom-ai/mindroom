@@ -137,7 +137,7 @@ function ensureOwnershipLoaded() {
     if (paused) updateBadge();
     const stored = session.status === "fulfilled" ? session.value : undefined;
     const handoff = local.status === "fulfilled" ? local.value?.[RELOAD_HANDOFF_STORAGE_KEY] : undefined;
-    const savedId = handoff?.instanceId ?? stored?.[INSTANCE_ID_STORAGE_KEY];
+    const savedId = stored?.[INSTANCE_ID_STORAGE_KEY] ?? handoff?.instanceId;
     instanceId = typeof savedId === "string" && savedId ? savedId : crypto.randomUUID();
     if (handoff) {
       try { await localStorageArea.remove(RELOAD_HANDOFF_STORAGE_KEY); } catch { /* best-effort */ }
@@ -146,7 +146,8 @@ function ensureOwnershipLoaded() {
       if (instanceId !== stored?.[INSTANCE_ID_STORAGE_KEY]) {
         await sessionStorageArea?.set({ [INSTANCE_ID_STORAGE_KEY]: instanceId });
       }
-      const saved = handoff ?? stored?.[TAB_OWNERSHIP_STORAGE_KEY];
+      const sessionSaved = stored?.[TAB_OWNERSHIP_STORAGE_KEY];
+      const saved = sessionSaved && typeof sessionSaved === "object" ? sessionSaved : handoff;
       if (!saved || typeof saved !== "object") return;
       const liveTabs = await chrome.tabs.query({});
       const liveIds = new Set(

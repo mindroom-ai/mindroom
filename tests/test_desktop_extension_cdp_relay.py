@@ -1541,7 +1541,7 @@ async def test_extension_service_worker_restart_preserves_tab_ownership() -> Non
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fail_local_remove", [False, True], ids=["handoff-removed", "handoff-remove-failed"])
 async def test_extension_reload_preserves_pause_instance_and_live_tab_ownership(*, fail_local_remove: bool) -> None:
-    """Explicit reload restores ownership from the local handoff even if removing the key fails."""
+    """Reload restores the handoff, but a worker restart preserves subsequent ownership changes."""
     await _run_extension_js_harness(
         _BG_CREATE_ENV_JS
         + f"const failLocalRemove = {json.dumps(fail_local_remove)};\n"
@@ -1552,6 +1552,7 @@ async def test_extension_reload_preserves_pause_instance_and_live_tab_ownership(
   const agent = await first.api.handleRpc("tabs.create", { url: "https://agent.example" });
   const kept = await first.api.handleRpc("tabs.create", { url: "https://kept.example" });
   const stale = await first.api.handleRpc("tabs.create", { url: "https://stale.example" });
+  const keptAfterReload = await first.api.handleRpc("tabs.create", { url: "https://kept-after-reload.example" });
   await first.popupMsg({ action: "keepTab", tabId: kept.tabId });
   const groupId = first.api.agentTabGroupIds.get(agent.tabId);
   const instanceId = first.calls.frames.find((m) => m.t === "hello").instanceId;
@@ -1568,13 +1569,19 @@ async def test_extension_reload_preserves_pause_instance_and_live_tab_ownership(
   assert((await second.popupMsg({ action: "getStatus" })).status.paused);
   await assert.rejects(second.api.handleRpc("tabs.attach", { tabId: agent.tabId }), /paused/);
   assert.deepEqual(JSON.parse(sessionStore.get("mindroomTabOwnership")), {
-    agentCreatedTabs: [agent.tabId], userKeptTabs: [kept.tabId], agentTabGroupIds: [[agent.tabId, groupId]],
+    agentCreatedTabs: [agent.tabId, keptAfterReload.tabId],
+    userKeptTabs: [kept.tabId], agentTabGroupIds: [[agent.tabId, groupId], [keptAfterReload.tabId, groupId]],
   });
-  assert.equal(localStore.has("mindroomReloadHandoff"), failLocalRemove);
   assert.deepEqual(JSON.parse(JSON.stringify(second.calls.storageGet)), [["mindroomTabOwnership", "mindroomInstanceId"]]);
-  await second.popupMsg({ action: "closeAgentTabs" });
-  assert(!second.tabs.has(agent.tabId));
-  assert(second.tabs.has(kept.tabId));
+  assert((await second.popupMsg({ action: "keepTab", tabId: keptAfterReload.tabId })).ok);
+  assert.equal(localStore.has("mindroomReloadHandoff"), failLocalRemove);
+
+  const third = createEnv({ sessionStore, localStore, sharedTabs: second.tabs, sharedGroups: second.groups });
+  assert((await third.popupMsg({ action: "closeAgentTabs" })).ok);
+  assert(!third.tabs.has(agent.tabId));
+  assert(third.tabs.has(kept.tabId));
+  assert(third.tabs.has(keptAfterReload.tabId));
+  assert(!localStore.has("mindroomReloadHandoff"));
   console.log("{}");
 })();
 """,
