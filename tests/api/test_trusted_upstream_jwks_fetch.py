@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import time
 from base64 import urlsafe_b64encode
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from time import monotonic as real_monotonic
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -77,9 +77,9 @@ class _Clock:
 
 @pytest.fixture
 def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
-    """Advance the JWKS cache clock without waiting in real time."""
+    """Advance the JWKS cache clock without affecting event-loop timeouts."""
     clock = _Clock()
-    monkeypatch.setattr(auth.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(auth, "time", SimpleNamespace(monotonic=clock.monotonic, time=time.time))
     return clock
 
 
@@ -187,8 +187,6 @@ async def test_cancelled_miss_keeps_one_fetch_without_blocking_other_work(
     jwks = trusted_upstream_jwks(key)
     cached, unknown = trusted_upstream_jwt(key), trusted_upstream_jwt(key, kid="unknown")
     loop = asyncio.get_running_loop()
-    # Keep deadlock timeouts on real time while the cache clock is frozen.
-    monkeypatch.setattr(loop, "time", real_monotonic)
     loop.set_default_executor(ThreadPoolExecutor(max_workers=2))
     started, release = asyncio.Event(), threading.Event()
     fetches = 0
@@ -225,12 +223,47 @@ async def test_cancelled_miss_keeps_one_fetch_without_blocking_other_work(
     assert fetches == 2
 
 
-@pytest.mark.parametrize("malformed_response", [False, True], ids=["unavailable", "malformed-response"])
+@pytest.mark.parametrize("enc_only", [False, True], ids=["empty", "encryption-only"])
+@pytest.mark.asyncio
+async def test_jwks_without_signing_keys_revokes_cached_key(
+    jwks_server: _JwksServer,
+    clock: _Clock,
+    enc_only: bool,
+) -> None:
+    """A valid replacement JWKS withdraws its last signing key before the old TTL expires."""
+    key = trusted_upstream_jwt_key()
+    cached, unknown = trusted_upstream_jwt(key), trusted_upstream_jwt(key, kid="unknown")
+    jwks = trusted_upstream_jwks(key)
+    jwks_server.jwks = jwks
+    client = _client(f"{jwks_server.base_url}/jwks")
+    assert (await _verify(client, cached))["sub"] == "user_123"
+
+    if enc_only:
+        jwks["keys"][0].pop("alg")
+        jwks["keys"][0]["use"] = "enc"
+    else:
+        jwks["keys"] = []
+    clock.now += auth._TRUSTED_UPSTREAM_JWKS_REFRESH_COOLDOWN_SECONDS
+    await _reject(client, unknown)
+    await _reject(client, cached)
+    assert jwks_server.fetches == 2
+
+
+@pytest.mark.parametrize(
+    ("status", "response"),
+    [
+        pytest.param(503, b"", id="unavailable"),
+        pytest.param(200, b"<html>Service unavailable</html>", id="html"),
+        pytest.param(200, {"error": "unavailable"}, id="non-jwks-json"),
+        pytest.param(200, {"keys": [{"kty": "RSA", "kid": "corrupt"}]}, id="corrupt-jwk"),
+    ],
+)
 @pytest.mark.asyncio
 async def test_jwks_outage_preserves_fresh_keys_and_throttles_retries(
     jwks_server: _JwksServer,
     clock: _Clock,
-    malformed_response: bool,
+    status: int,
+    response: dict[str, Any] | bytes,
 ) -> None:
     """A failed refresh leaves cached keys usable until TTL expiry, without resetting the TTL."""
     key = trusted_upstream_jwt_key()
@@ -242,10 +275,8 @@ async def test_jwks_outage_preserves_fresh_keys_and_throttles_retries(
     ttl = auth._TRUSTED_UPSTREAM_JWKS_CACHE_SECONDS
     cooldown = auth._TRUSTED_UPSTREAM_JWKS_REFRESH_COOLDOWN_SECONDS
     clock.now += ttl - 1
-    if malformed_response:
-        jwks_server.jwks = b"<html>Service unavailable</html>"
-    else:
-        jwks_server.status = 503
+    jwks_server.status = status
+    jwks_server.jwks = response
     await _reject(client, unknown)
     assert (await _verify(client, cached))["sub"] == "user_123"
     assert jwks_server.fetches == 2

@@ -103,7 +103,7 @@ def test_oversized_trusted_upstream_jwt_is_rejected_before_key_lookup(
         pytest.fail("Oversized assertions must not be parsed or looked up")
 
     monkeypatch.setattr(jwt, "get_unverified_header", unexpected_lookup)
-    monkeypatch.setattr(jwt.PyJWKClient, "get_signing_keys", unexpected_lookup)
+    monkeypatch.setattr(jwt.PyJWKClient, "fetch_data", unexpected_lookup)
     token = _signed_headers("alice")["X-Trusted-Jwt"] + "x" * (16 * 1024)
     response = connections_auth_client().get(
         "/api/connections/identity",

@@ -165,15 +165,26 @@ class _TrustedUpstreamJwksCache:
         msg = "No signing key matched the JWT key ID"
         raise jwt.PyJWKClientError(msg)
 
+    def _fetch_keys(self) -> dict[str, PyJWK]:
+        payload = self._client.fetch_data()
+        if not isinstance(payload, dict) or not isinstance(payload.get("keys"), list):
+            msg = "The JWKS endpoint did not return a valid JWK Set"
+            raise jwt.PyJWKClientError(msg)
+        # PyJWKSet rejects empty lists, but a published empty set withdraws all signing keys.
+        if not payload["keys"]:
+            return {}
+
+        jwk_set = jwt.PyJWKSet.from_dict(payload)
+        keys: dict[str, PyJWK] = {}
+        for key in jwk_set.keys:
+            kid = key.key_id
+            if key.public_key_use in {"sig", None} and isinstance(kid, str) and kid:
+                keys.setdefault(kid, key)
+        return keys
+
     async def _run_refresh(self) -> PyJWTError | None:
         try:
-            signing_keys = await asyncio.to_thread(self._client.get_signing_keys, refresh=True)
-            keys: dict[str, PyJWK] = {}
-            for key in signing_keys:
-                if isinstance(key.key_id, str):
-                    keys.setdefault(key.key_id, key)
-            if not keys:
-                return jwt.PyJWKClientError("The JWKS contained no signing keys with a string key ID")
+            keys = await asyncio.to_thread(self._fetch_keys)
             self._keys = keys
             self._cache_expires_at = time.monotonic() + self._cache_seconds
         except PyJWTError as exc:
