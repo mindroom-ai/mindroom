@@ -97,6 +97,43 @@ def _ip_address_from_host(host: str) -> _IPAddress | None:
         return None
 
 
+def _unmapped_ip_address(address: _IPAddress) -> _IPAddress:
+    """Return the embedded IPv4 address for IPv4-mapped IPv6 literals, otherwise ``address``."""
+    return (address.ipv4_mapped or address) if isinstance(address, ipaddress.IPv6Address) else address
+
+
+def _is_loopback_hostname(hostname: str) -> bool:
+    """Return whether ``hostname`` is ``localhost`` or a valid ``*.localhost`` subdomain."""
+    host = hostname.rstrip(".").lower()
+    if not host or "%" in host:
+        return False
+    try:
+        ascii_host = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return False
+    return ascii_host == "localhost" or ascii_host.endswith(".localhost")
+
+
+def is_loopback_url_target(url: str) -> bool:
+    """Return whether ``url`` is an HTTP(S) URL targeting ``localhost``, ``*.localhost``, or a loopback IP literal."""
+    try:
+        parsed = urlsplit(url.strip())
+        if parsed.scheme.lower() not in _ALLOWED_SCHEMES:
+            return False
+        hostname = parsed.hostname
+    except ValueError:
+        return False
+    if hostname is None:
+        return False
+    host = hostname.rstrip(".").lower()
+    if not host or "%" in host:
+        return False
+    direct_address = _ip_address_from_host(host)
+    if direct_address is not None:
+        return _unmapped_ip_address(direct_address).is_loopback
+    return _is_loopback_hostname(host)
+
+
 def _is_local_hostname(host: str) -> bool:
     """Return whether a hostname is local-only by convention."""
     return host in _LOCAL_HOSTNAMES or host.endswith((".localhost", ".local"))
@@ -139,7 +176,7 @@ def _validate_ip_address(
 
     A private address inside one of `private_networks` is allowed, unless it or an address it embeds is loopback.
     """
-    unmapped_address = (address.ipv4_mapped or address) if isinstance(address, ipaddress.IPv6Address) else address
+    unmapped_address = _unmapped_ip_address(address)
     if allow_loopback and unmapped_address.is_loopback:
         return
     checked_addresses = (address, *_embedded_ipv4_addresses(address))
@@ -238,7 +275,7 @@ def _validated_host_addresses(
     if _is_metadata_hostname(ascii_host):
         _deny("metadata_hostname")
 
-    loopback_hostname = ascii_host == "localhost" or ascii_host.endswith(".localhost")
+    loopback_hostname = _is_loopback_hostname(ascii_host)
     allowed = allow_private_networks or (resolve_lan_names and ascii_host.endswith(".local"))
     if _is_local_hostname(ascii_host) and not (allowed or (allow_loopback and loopback_hostname)):
         _deny("private_hostname")
@@ -247,13 +284,13 @@ def _validated_host_addresses(
 
     addresses = _resolve_host_addresses(ascii_host, port=port, scheme=scheme)
     for address in addresses:
-        local_address = (address.ipv4_mapped or address) if isinstance(address, ipaddress.IPv6Address) else address
+        local_address = _unmapped_ip_address(address)
         if allow_loopback and loopback_hostname and not local_address.is_loopback:
             _deny("private_hostname")
         _validate_ip_address(
             address,
             allow_private_networks=allow_private_networks,
-            allow_loopback=allow_loopback,
+            allow_loopback=allow_loopback and loopback_hostname,
             private_networks=private_networks,
         )
     return addresses

@@ -16,6 +16,7 @@ from uuid import NAMESPACE_OID, uuid5
 
 from mindroom.delegation.state import RUN_SUBAGENT, SubagentPersona
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
+from mindroom.script_runs.faults import hold
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptToolGrant, utc_timestamp
 from mindroom.script_runs.store import (
     ScriptCallNotFoundError,
@@ -51,7 +52,6 @@ from mindroom.workflow_runs.agent_nodes import (
     works,
     write_turn_usage,
 )
-from mindroom.workflow_runs.faults import hold
 from mindroom.workflow_runs.graph import FAN_OUT_OPS, is_shell_command, node_label
 from mindroom.workflow_runs.interactions import asked, close_card, validate_question_options, wait_inbox
 from mindroom.workflow_runs.limits import fits_ceiling

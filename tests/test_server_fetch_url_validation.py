@@ -14,6 +14,8 @@ from mindroom.server_fetch_httpx2 import ServerFetchAsyncHTTPX2Transport
 from mindroom.server_fetch_url import (
     ServerFetchAsyncHTTPTransport,
     ServerFetchUrlError,
+    _is_loopback_hostname,
+    is_loopback_url_target,
     validate_server_fetch_url,
     validated_connect_addresses,
 )
@@ -211,6 +213,111 @@ def test_loopback_only_keeps_ordinary_local_aliases_blocked(monkeypatch: pytest.
     with pytest.raises(ServerFetchUrlError):
         validate_server_fetch_url("http://localhost.localdomain/", allow_loopback=True)
     assert validate_server_fetch_url("http://localhost.localdomain/", allow_private_networks=True)
+
+
+@pytest.mark.parametrize("host", ["evil.com", "127.0.0.1.nip.io", "localhost.evil.com"])
+@pytest.mark.parametrize(
+    ("resolved_ip", "expected_reason"),
+    [("127.0.0.1", "private_address"), ("::1", "blocked_address"), ("::ffff:127.0.0.1", "private_address")],
+)
+def test_loopback_opt_in_blocks_dns_rebinding_from_external_domains(
+    host: str,
+    resolved_ip: str,
+    expected_reason: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """External domains resolving to loopback remain blocked even when allow_loopback=True."""
+    monkeypatch.setattr(
+        "mindroom.server_fetch_url.socket.getaddrinfo",
+        lambda *_args, **_kwargs: _addrinfo(resolved_ip),
+    )
+    with pytest.raises(ServerFetchUrlError) as url_err:
+        validate_server_fetch_url(f"http://{host}:3000/", allow_loopback=True)
+    assert url_err.value.reason == expected_reason
+
+    with pytest.raises(ServerFetchUrlError) as connect_err:
+        validated_connect_addresses(host, port=3000, allow_private_networks=False, allow_loopback=True)
+    assert connect_err.value.reason == expected_reason
+
+
+def test_loopback_opt_in_blocks_mixed_public_and_loopback_dns_rebinding(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A public answer cannot mask a second loopback answer on an external domain."""
+    monkeypatch.setattr(
+        "mindroom.server_fetch_url.socket.getaddrinfo",
+        lambda *_args, **_kwargs: _addrinfo("93.184.216.34") + _addrinfo("127.0.0.1"),
+    )
+    with pytest.raises(ServerFetchUrlError) as exc_info:
+        validate_server_fetch_url("https://rebind.example/api", allow_loopback=True)
+    assert exc_info.value.reason == "private_address"
+
+
+@pytest.mark.parametrize(
+    ("url", "resolved_ip"),
+    [
+        ("http://localhost:3000/", "127.0.0.1"),
+        ("http://foo.localhost:5173/", "::1"),
+        ("http://127.0.0.1:8080/", "127.0.0.1"),
+        ("http://[::1]:8080/", "::1"),
+        ("https://public.example/", "93.184.216.34"),
+    ],
+)
+def test_loopback_opt_in_allows_localhost_subdomains_direct_literals_and_public_hosts(
+    url: str,
+    resolved_ip: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """allow_loopback permits localhost, *.localhost, 127.0.0.1, [::1], and public hosts while keeping private blocked."""
+    monkeypatch.setattr(
+        "mindroom.server_fetch_url.socket.getaddrinfo",
+        lambda *_args, **_kwargs: _addrinfo(resolved_ip),
+    )
+    assert validate_server_fetch_url(url, allow_loopback=True) == url
+
+
+@pytest.mark.parametrize(
+    ("hostname", "expected"),
+    [
+        ("localhost", True),
+        ("LOCALHOST.", True),
+        ("app.localhost", True),
+        ("sub.app.localhost.", True),
+        ("localhost.localdomain", False),
+        ("localhost.evil.com", False),
+        (".localhost", False),
+        ("foo%20.localhost", False),
+        ("127.0.0.1", False),
+        ("::1", False),
+        ("", False),
+    ],
+)
+def test_is_loopback_hostname_classifies_localhost_and_subdomains(hostname: str, expected: bool) -> None:
+    """Shared loopback hostname classifier matches localhost and valid *.localhost subdomains only."""
+    assert _is_loopback_hostname(hostname) is expected
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("http://localhost:3000/app", True),
+        ("https://SUB.LOCALHOST.:5173/", True),
+        ("http://127.0.0.1:8080/", True),
+        ("http://127.0.0.2:8080/", True),
+        ("http://[::1]:8000/", True),
+        ("http://[::ffff:127.0.0.1]:8080/", True),
+        ("http://localhost.localdomain:3000/", False),
+        ("http://localhost.evil.com/", False),
+        ("http://10.0.0.1/", False),
+        ("http://0.0.0.0:8080/", False),
+        ("http://169.254.169.254/", False),
+        ("http://[::1%25lo0]:8080/", False),
+        ("http://.localhost:3000/", False),
+        ("ws://localhost:3000/", False),
+        ("file:///etc/passwd", False),
+    ],
+)
+def test_is_loopback_url_target_classifies_http_loopback_urls(url: str, expected: bool) -> None:
+    """Shared loopback URL target classifier matches HTTP(S) localhost, *.localhost, and loopback IP literals."""
+    assert is_loopback_url_target(url) is expected
 
 
 def test_validate_server_fetch_url_keeps_metadata_blocked_when_private_is_enabled() -> None:

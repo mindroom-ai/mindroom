@@ -45,6 +45,7 @@ from mindroom.custom_tools.browser import (
     _goto,
     _persistent_launch_kwargs,
     _profile_dir,
+    _validate_desktop_browser_url,
 )
 from mindroom.desktop.credentials import delete_desktop_credentials, save_desktop_credentials
 from mindroom.desktop.protocol import DesktopResponse, EncryptedDesktopMedia
@@ -462,8 +463,12 @@ async def test_browser_discovery_distinguishes_host_and_desktop_semantics() -> N
     payload = json.loads(await tool.browser_read(action="help", target="desktop"))
     descriptions = {entry["action"]: entry["description"] for entry in payload["actionTable"]}
 
-    for action in ("focus", "close", "navigate", "upload", "dialog", "act", "pdf"):
-        assert "stable targeting" in descriptions[action]
+    assert "scroll" in payload["actKinds"]
+    assert "focus=true" in descriptions["open"]
+    assert "observation='none'" in descriptions["open"]
+    assert "diff=true" in descriptions["snapshot"]
+    assert "scroll" in descriptions["act"]
+    assert "evaluate defaults to 'none'" in descriptions["act"]
     assert "desktop removes its transient scratch file" in descriptions["screenshot"]
 
 
@@ -472,7 +477,7 @@ def test_browser_function_schema_documents_actions_and_act_request() -> None:
     read_always_hidden = {"node", "frame", "labels", "refs", "mode"}
     read_desktop_only = {"target", "returnAttachment", "element"}
     control_always_hidden = {"node", "inputRef", "element"}
-    control_desktop_only = {"target"}
+    control_desktop_only = {"target", "focus"}
 
     host_tool = BrowserTools(TEST_RUNTIME_PATHS)
     host_read = toolkit_offers(host_tool, "browser_read")
@@ -538,7 +543,7 @@ def test_browser_desktop_schema_documents_desktop_fields_and_host_examples() -> 
     read_always_hidden = {"node", "frame", "labels", "refs", "mode"}
     read_desktop_only = {"target", "returnAttachment", "element"}
     control_always_hidden = {"node", "inputRef", "element"}
-    control_desktop_only = {"target"}
+    control_desktop_only = {"target", "focus"}
 
     host_control_props = toolkit_offers(BrowserTools(TEST_RUNTIME_PATHS), "browser_control").parameters["properties"]
     desktop_tool = BrowserTools(
@@ -558,24 +563,27 @@ def test_browser_desktop_schema_documents_desktop_fields_and_host_examples() -> 
     assert control_desktop_only <= set(desktop_control_props)
     assert desktop_read_props["target"]["enum"] == ["host", "desktop"]
     assert desktop_control_props["target"]["enum"] == ["host", "desktop"]
-    assert "desktop requires stable targeting" in desktop_read_props["targetId"]["description"]
     assert "omit for all-tab console" in desktop_read_props["targetId"]["description"]
+    assert "default False" in desktop_read_props["diff"]["description"]
     assert (
         desktop_read_props["maxChars"]["description"]
         == "Snapshot text char limit (0: unlimited on host; desktop keeps its cap)."
     )
     assert "turn-scoped" in desktop_read_props["returnAttachment"]["description"]
     assert "required for focus" in desktop_control_props["targetId"]["description"]
+    assert "background" in desktop_control_props["focus"]["description"]
+    assert "open/navigate/act" in desktop_control_props["observation"]["description"]
+    assert "scroll" in desktop_control_props["request"]["description"]
     assert '{"action":"open","target":"host","paths":["page.html"]}' in (desktop_control.description or "")
     assert '{"action":"act","target":"host","request":{"kind":"click","ref":"e1"}}' in (
         desktop_control.description or ""
     )
     assert "relative links don't resolve" in desktop_control_props["paths"]["description"]
-    assert "start, stop, open" in desktop_control_props["target"]["description"]
+    assert "extension, profile, and cdp" in desktop_control_props["target"]["description"]
     assert "stable targeting" in desktop_control_props["target"]["description"]
     assert desktop_control_props["request"]["description"] == host_control_props["request"]["description"]
-    for field_name in ("compact", "interactive", "limit", "snapshotFormat"):
-        assert "desktop requires stable targeting" in desktop_read_props[field_name]["description"]
+    for field_name in ("compact", "interactive", "limit", "snapshotFormat", "targetId"):
+        assert "desktop requires stable targeting" not in desktop_read_props[field_name]["description"]
 
 
 def test_browser_offered_schema_follows_desktop_pairing_and_worker_binding(tmp_path: Path) -> None:
@@ -817,7 +825,7 @@ async def test_browser_open_dispatches_to_open_tab(monkeypatch: pytest.MonkeyPat
     raw = await tool.browser_control(action="open", targetUrl="https://example.com")
     payload = json.loads(raw)
 
-    open_tab.assert_awaited_once_with("mindroom", "https://example.com")
+    open_tab.assert_awaited_once_with("mindroom", "https://example.com", observation=None)
     assert payload["action"] == "open"
     assert payload["status"] == "ok"
     assert payload["targetId"] == "tab-1"
@@ -1020,7 +1028,7 @@ async def test_browser_open_allows_private_target_url_when_configured(monkeypatc
     raw = await tool.browser_control(action="open", targetUrl="http://localhost:5173/")
     payload = json.loads(raw)
 
-    open_tab.assert_awaited_once_with("mindroom", "http://localhost:5173/")
+    open_tab.assert_awaited_once_with("mindroom", "http://localhost:5173/", observation=None)
     assert payload["status"] == "ok"
 
 
@@ -1244,6 +1252,197 @@ async def test_desktop_target_dispatches_full_stable_targeting_parity(monkeypatc
         "targetId": "tab-1",
         "timeoutMs": 5000,
     }
+
+
+@pytest.mark.asyncio
+async def test_desktop_target_forwards_loopback_urls_while_blocking_private_and_host_loopback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Desktop browser dispatches localhost/loopback to the Mac bridge while keeping host loopback and LAN/metadata blocked."""
+    dns_queries: list[str] = []
+
+    def fake_getaddrinfo(host: str, port: object, *_args: object, **_kwargs: object) -> list[Any]:
+        dns_queries.append(host)
+        if host == "rebind.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", int(port or 80)))]
+        raise socket.gaierror
+
+    monkeypatch.setattr("mindroom.server_fetch_url.socket.getaddrinfo", fake_getaddrinfo)
+    forwarded_urls = [
+        ("open", "http://localhost:3000/app"),
+        ("open", "http://sub.localhost:5173/dev"),
+        ("navigate", "http://127.0.0.1:5173/dashboard"),
+        ("navigate", "http://[::1]:8000/api"),
+    ]
+    ok_resp = lambda rid, act: DesktopResponse(  # noqa: E731
+        request_id=rid,
+        session_id="session",
+        ok=True,
+        result={"action": act, "mode": "profile", "stable_targeting": True, "status": "ok"},
+    )
+    request = AsyncMock(
+        side_effect=[ok_resp("status", "status"), *(ok_resp(f"req-{i}", a) for i, (a, _) in enumerate(forwarded_urls))],
+    )
+    tool = _desktop_browser(monkeypatch, request)
+    await tool.browser_read(action="status")
+    for action, url in forwarded_urls:
+        await tool.browser_control(action=action, targetUrl=url)
+
+    assert [call.args[1].parameters["browser_parameters"]["targetUrl"] for call in request.await_args_list[1:]] == [
+        url for _action, url in forwarded_urls
+    ]
+    assert dns_queries == []
+
+    # Server-side desktop validation still blocks file://, LANs, link-local, metadata, and DNS-rebound hosts up front.
+    request.reset_mock()
+    for blocked_url in (
+        "file:///etc/passwd",
+        "http://10.0.0.1/internal",
+        "http://192.168.1.10/admin",
+        "http://169.254.169.254/latest/meta-data",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://[fe80::1]/",
+        "http://rebind.example/steal",
+    ):
+        with pytest.raises(ServerFetchUrlError):
+            await tool.browser_control(action="open", targetUrl=blocked_url)
+    request.assert_not_awaited()
+    assert dns_queries == ["rebind.example"]
+
+    # Host browser target (without worker display) still blocks loopback on both open and navigate.
+    host_tool = BrowserTools(TEST_RUNTIME_PATHS)
+    open_tab, navigate = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(host_tool, "_open_tab", open_tab)
+    monkeypatch.setattr(host_tool, "_navigate", navigate)
+    for host_action, host_url in (
+        ("open", "http://localhost:3000/"),
+        ("open", "http://127.0.0.1:5173/"),
+        ("navigate", "http://[::1]:8000/"),
+    ):
+        with pytest.raises(ServerFetchUrlError):
+            await host_tool.browser_control(action=host_action, targetUrl=host_url)
+    open_tab.assert_not_awaited()
+    navigate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "loopback_url", "expected_error"),
+    [
+        ("open", "http://127.0.0.1:8080/", ServerFetchUrlError),
+        ("open", "http://localhost:3000/", ServerFetchUrlError),
+        ("open", "http://[::1]:8080/", ServerFetchUrlError),
+        ("open", "http://[::ffff:127.0.0.1]:8080/", ServerFetchUrlError),
+        ("navigate", "http://127.0.0.1:8080/", ValueError),
+        ("navigate", "http://localhost:3000/", ValueError),
+    ],
+)
+async def test_desktop_legacy_bridge_cold_cache_probes_once_and_rejects_loopback(
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    loopback_url: str,
+    expected_error: type[Exception],
+) -> None:
+    """Legacy bridges (stable_targeting=False) with cold cache probe once and block loopback server-side."""
+    dns_queries: list[str] = []
+
+    def fail_dns(host: str, *_args: object, **_kwargs: object) -> list[Any]:
+        dns_queries.append(host)
+        raise socket.gaierror
+
+    monkeypatch.setattr("mindroom.server_fetch_url.socket.getaddrinfo", fail_dns)
+    status_resp = DesktopResponse(
+        request_id="probe-legacy",
+        session_id="session",
+        ok=True,
+        result={"action": "status", "provider": "playwright_mcp_extension", "stable_targeting": False},
+    )
+    request = AsyncMock(return_value=status_resp)
+    tool = _desktop_browser(monkeypatch, request)
+
+    with pytest.raises(expected_error):
+        await tool.browser_control(action=action, targetUrl=loopback_url)
+
+    assert request.await_count == 1
+    probe_cmd = request.await_args.args[1]
+    assert probe_cmd.action == "browser_observe"
+    assert probe_cmd.parameters == {"browser_action": "status", "browser_parameters": {}}
+
+    # Repeat call within the negative-cache TTL fails closed locally with zero extra Matrix round trips.
+    with pytest.raises(expected_error):
+        await tool.browser_control(action=action, targetUrl=loopback_url)
+    assert request.await_count == 1
+    assert dns_queries == []
+
+    # Direct URL validation never relaxes loopback when stable_targeting is False or uncached (None).
+    for unverified_stable in (False, None):
+        with pytest.raises(ServerFetchUrlError):
+            _validate_desktop_browser_url(
+                loopback_url,
+                allow_private_networks=False,
+                stable_targeting=unverified_stable,
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first_url",
+    [
+        "http://localhost:3000/",
+        "http://127.0.0.1:8080/",
+        "http://[::1]:8080/",
+        "http://[::ffff:127.0.0.1]:8080/",
+    ],
+)
+async def test_desktop_modern_bridge_cold_cache_probes_once_and_forwards_loopback(
+    monkeypatch: pytest.MonkeyPatch,
+    first_url: str,
+) -> None:
+    """Modern bridges (stable_targeting=True) with cold cache probe once and forward loopback URLs without DNS."""
+    dns_queries: list[str] = []
+
+    def fail_dns(host: str, *_args: object, **_kwargs: object) -> list[Any]:
+        dns_queries.append(host)
+        raise socket.gaierror
+
+    monkeypatch.setattr("mindroom.server_fetch_url.socket.getaddrinfo", fail_dns)
+    request = AsyncMock(
+        side_effect=[
+            DesktopResponse(
+                request_id="probe-modern",
+                session_id="session",
+                ok=True,
+                result={"action": "status", "mode": "profile", "stable_targeting": True},
+            ),
+            DesktopResponse(
+                request_id="open-1",
+                session_id="session",
+                ok=True,
+                result={"action": "open", "mode": "profile", "stable_targeting": True, "status": "ok"},
+            ),
+            DesktopResponse(
+                request_id="open-2",
+                session_id="session",
+                ok=True,
+                result={"action": "open", "mode": "profile", "stable_targeting": True, "status": "ok"},
+            ),
+        ],
+    )
+    tool = _desktop_browser(monkeypatch, request)
+
+    await tool.browser_control(action="open", targetUrl=first_url)
+    # Second loopback call reuses the cached stable_targeting=True without re-probing.
+    await tool.browser_control(action="open", targetUrl="http://127.0.0.1:8080/next")
+
+    commands = [call.args[1] for call in request.await_args_list]
+    assert [(cmd.action, cmd.parameters["browser_action"]) for cmd in commands] == [
+        ("browser_observe", "status"),
+        ("browser_control", "open"),
+        ("browser_control", "open"),
+    ]
+    assert commands[1].parameters["browser_parameters"] == {"targetUrl": first_url}
+    assert commands[2].parameters["browser_parameters"] == {"targetUrl": "http://127.0.0.1:8080/next"}
+    assert dns_queries == []
 
 
 @pytest.mark.asyncio
@@ -5146,8 +5345,30 @@ async def test_browser_control_observation_and_batch_forwarding(monkeypatch: pyt
     )
     assert act_payload["completedSteps"] == 2
 
-    with pytest.raises(ValueError, match="observation is only supported for action=act and action=navigate"):
-        await host_tool.browser_control(action="open", targetUrl="https://example.org", observation="snapshot")
+    host_open = AsyncMock(
+        return_value={
+            "action": "open",
+            "profile": "mindroom",
+            "status": "ok",
+            "targetId": "tab-2",
+            "url": "https://example.org",
+        },
+    )
+    monkeypatch.setattr(host_tool, "_open_tab", host_open)
+    await host_tool.browser_control(action="open", targetUrl="https://example.org", observation="none")
+    host_open.assert_awaited_once_with("mindroom", "https://example.org", observation="none")
+
+    with pytest.raises(
+        ValueError,
+        match="observation is only supported for action=act, action=navigate, and action=open",
+    ):
+        await host_tool.browser_control(action="close", observation="snapshot")
+
+    with pytest.raises(ValueError, match="focus is only supported for action=open"):
+        await host_tool.browser_control(action="navigate", targetUrl="https://example.org", focus=True)
+
+    with pytest.raises(ValueError, match="focus requires target=desktop"):
+        await host_tool.browser_control(action="open", targetUrl="https://example.org", focus=True)
 
     with pytest.raises(ValueError, match="observation must be 'none' or 'snapshot'"):
         await host_tool.browser_control(
@@ -5156,7 +5377,7 @@ async def test_browser_control_observation_and_batch_forwarding(monkeypatch: pyt
             observation="invalid",  # type: ignore[arg-type]
         )
 
-    # Desktop stable-targeted forwarding includes observation and batch cleanly.
+    # Desktop stable-targeted forwarding includes open(focus, observation), snapshot(diff=False), navigate, and batch cleanly.
     responses = [
         DesktopResponse(
             request_id=f"obs-{idx}",
@@ -5164,34 +5385,52 @@ async def test_browser_control_observation_and_batch_forwarding(monkeypatch: pyt
             ok=True,
             result={"action": "ok", "mode": "profile", "stable_targeting": True, "status": "ok"},
         )
-        for idx in range(3)
+        for idx in range(5)
     ]
     desktop_request = AsyncMock(side_effect=responses)
     desktop_tool = _desktop_browser(monkeypatch, desktop_request)
-    await desktop_tool.browser_read(action="status")
+    # Cold capability probe triggers automatically for action=open(focus=True, observation='none') and action=snapshot(diff=True).
+    await desktop_tool.browser_control(
+        action="open",
+        target="desktop",
+        targetUrl="https://example.org/new",
+        focus=True,
+        observation="none",
+    )
+    await desktop_tool.browser_read(action="snapshot", target="desktop", diff=True)
     await desktop_tool.browser_control(
         action="navigate",
+        target="desktop",
         targetId="tab-1",
         targetUrl="https://example.org/page",
         observation="snapshot",
     )
     await desktop_tool.browser_control(
         action="act",
+        target="desktop",
         targetId="tab-1",
         observation="snapshot",
         request=batch_req,
     )
     cmds = [call.args[1] for call in desktop_request.await_args_list]
+    assert cmds[0].parameters["browser_action"] == "status"
     assert cmds[1].parameters["browser_parameters"] == {
+        "targetUrl": "https://example.org/new",
+        "observation": "none",
+        "focus": True,
+    }
+    assert cmds[2].parameters["browser_parameters"] == {"diff": True}
+    assert cmds[3].parameters["browser_parameters"] == {
         "targetId": "tab-1",
         "targetUrl": "https://example.org/page",
         "observation": "snapshot",
     }
-    assert cmds[2].parameters["browser_parameters"] == {
+    assert cmds[4].parameters["browser_parameters"] == {
         "targetId": "tab-1",
         "observation": "snapshot",
         "request": batch_req,
     }
+
     with pytest.raises(ValueError, match="Conflicting observation values"):
         await desktop_tool.browser_control(
             action="act",
@@ -5199,3 +5438,77 @@ async def test_browser_control_observation_and_batch_forwarding(monkeypatch: pyt
             observation="snapshot",
             request={"kind": "batch", "observation": "none", "steps": [{"kind": "wait", "timeMs": 5}]},
         )
+
+
+@pytest.mark.asyncio
+async def test_browser_desktop_legacy_bridge_strips_open_focus_and_rejects_diff_true(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Legacy desktop bridge (stable_targeting=False) strips open focus/observation, ignores diff=False, and rejects diff=True."""
+    monkeypatch.setattr("mindroom.custom_tools.browser.validate_server_fetch_url", lambda url, **_kwargs: url)
+    legacy_responses = [
+        DesktopResponse(
+            request_id=f"leg-{idx}",
+            session_id="session",
+            ok=True,
+            result={"action": "ok", "mode": "extension", "stable_targeting": False, "status": "ok"},
+        )
+        for idx in range(3)
+    ]
+    legacy_request = AsyncMock(side_effect=legacy_responses)
+    legacy_tool = _desktop_browser(monkeypatch, legacy_request)
+    await legacy_tool.browser_control(
+        action="open",
+        target="desktop",
+        targetUrl="https://example.org/legacy",
+        focus=True,
+        observation="none",
+    )
+    await legacy_tool.browser_read(action="snapshot", target="desktop", diff=False)
+    legacy_cmds = [call.args[1] for call in legacy_request.await_args_list]
+    assert legacy_cmds[0].parameters["browser_action"] == "status"
+    assert legacy_cmds[1].parameters["browser_parameters"] == {"targetUrl": "https://example.org/legacy"}
+    assert legacy_cmds[2].parameters["browser_parameters"] == {}
+    with pytest.raises(ValueError, match="diff"):
+        await legacy_tool.browser_read(action="snapshot", target="desktop", diff=True)
+
+
+@pytest.mark.asyncio
+async def test_host_browser_close_tab_and_stop_profile_close_warm_cdp_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Host BrowserTools._close_tab and _stop_profile cleanly close and detach tab warm CDP sessions."""
+    from mindroom.browser.page_snapshot import BrowserTabState  # noqa: PLC0415
+    from mindroom.custom_tools.browser import _BrowserProfileState  # noqa: PLC0415
+
+    tool = BrowserTools(TEST_RUNTIME_PATHS)
+    detach_a = AsyncMock()
+    detach_b = AsyncMock()
+    page_a = SimpleNamespace(close=AsyncMock(), is_closed=lambda: False)
+    page_b = SimpleNamespace(close=AsyncMock(), is_closed=lambda: False)
+    tab_a = BrowserTabState(target_id="t-a", page=page_a)  # type: ignore[arg-type]
+    tab_b = BrowserTabState(target_id="t-b", page=page_b)  # type: ignore[arg-type]
+    tab_a.cdp_session._session = SimpleNamespace(detach=detach_a)  # type: ignore[assignment]
+    tab_b.cdp_session._session = SimpleNamespace(detach=detach_b)  # type: ignore[assignment]
+
+    state = _BrowserProfileState(
+        playwright=SimpleNamespace(stop=AsyncMock()),  # type: ignore[arg-type]
+        context=SimpleNamespace(close=AsyncMock()),  # type: ignore[arg-type]
+        launch_settings=SimpleNamespace(),  # type: ignore[arg-type]
+        tabs={"t-a": tab_a, "t-b": tab_b},
+        active_target_id="t-a",
+    )
+    tool._session.profiles["mindroom"] = state
+    monkeypatch.setattr(tool, "_ensure_profile", AsyncMock(return_value=state))
+
+    await tool._close_tab("mindroom", "t-a")
+    detach_a.assert_awaited_once()
+    assert tab_a.cdp_session._session is None
+    assert tab_a.cdp_session._closed is True
+    assert "t-a" not in state.tabs
+
+    await tool._stop_profile("mindroom")
+    detach_b.assert_awaited_once()
+    assert tab_b.cdp_session._session is None
+    assert tab_b.cdp_session._closed is True
+    assert "mindroom" not in tool._session.profiles
