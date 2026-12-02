@@ -946,7 +946,7 @@ class ResponseRunner:
         if runtime is not None:
             all_active = await runtime.active_blocker_jobs(key)
             all_updates = await runtime.active_parent_update_jobs(key)
-            all_ended = await runtime.ended_jobs(key, include_cancelled=False)
+            all_ended = await runtime.ended_jobs(key)
             active, ended = follow_up_jobs(all_active), follow_up_jobs(all_ended)
             # The child can finish before the queued turn runs; then the normal collect prompt applies.
             blocker = bool(active) and (blocker or not ended)

@@ -1372,10 +1372,11 @@ async def test_a_follow_up_a_restart_cut_short_answers_again(tmp_path: Path, *, 
 
 
 @pytest.mark.parametrize(
-    ("admitted_hook", "job_hook", "streak", "expected"),
+    ("admitted_hook", "job_hook", "streak", "status", "expected"),
     [
-        pytest.param("event_source:github:gh", "event_source:hmac", 0, "github_pr:poll", id="mixed"),
-        pytest.param(None, "event_source:slack", _FOLLOW_UP_LIMIT, "event_source:slack", id="capped"),
+        pytest.param("event_source:github:gh", "event_source:hmac", 0, "completed", "github_pr:poll", id="mixed"),
+        pytest.param(None, "event_source:slack", _FOLLOW_UP_LIMIT, "completed", "event_source:slack", id="capped"),
+        pytest.param(None, "event_source:slack", 0, "cancelled", "event_source:slack", id="cancelled"),
     ],
 )
 async def test_follow_up_replay_keeps_tighter_provenance_from_a_collected_late_job(
@@ -1383,6 +1384,7 @@ async def test_follow_up_replay_keeps_tighter_provenance_from_a_collected_late_j
     admitted_hook: str | None,
     job_hook: str,
     streak: int,
+    status: Literal["completed", "cancelled"],
     expected: str,
 ) -> None:
     """A job finishing after admission can tighten a follow-up even after its first reply collects the job."""
@@ -1409,9 +1411,10 @@ async def test_follow_up_replay_keeps_tighter_provenance_from_a_collected_late_j
             await _ended(
                 runtime,
                 "late",
-                BackgroundOutcome("completed", "done"),
+                BackgroundOutcome(status, "done"),
                 owner=owner,
                 source_event_id=_follow_up_event_id(key, (), streak),
+                kind="delegation" if status == "cancelled" else "tool",
             )
         event = await principal.load_event(source_id)
         assert event is not None

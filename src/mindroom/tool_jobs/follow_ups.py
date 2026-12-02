@@ -14,7 +14,7 @@ from mindroom.event_sources import combine_watch_hook_sources, is_event_source_w
 from mindroom.hooks.context import MessageEnvelope
 from mindroom.message_target import MessageTarget
 from mindroom.tool_jobs.conversation_key import ConversationKey
-from mindroom.tool_jobs.runtime import SOURCE_TURN_KEY, parent_channel
+from mindroom.tool_jobs.runtime import SOURCE_TURN_KEY, WATCH_HOOK_SOURCE_KEY, parent_channel
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
 
 if TYPE_CHECKING:
@@ -70,9 +70,12 @@ def next_blocker_follow_up_id(key: ConversationKey, jobs: Sequence[BackgroundJob
 
 def follow_up_watch_hook_source(jobs: Sequence[BackgroundJob]) -> str | None:
     """Return the watch provenance a follow-up must inherit from its jobs."""
-    return combine_watch_hook_sources(
-        turn.get("hook_source") for job in jobs if isinstance(turn := job.adapter.get(SOURCE_TURN_KEY), Mapping)
-    )
+    sources: list[str | None] = []
+    for job in jobs:
+        if isinstance(turn := job.adapter.get(SOURCE_TURN_KEY), Mapping):
+            sources.append(turn.get("hook_source"))
+        sources.append(job.adapter.get(WATCH_HOOK_SOURCE_KEY))
+    return combine_watch_hook_sources(sources)
 
 
 def follow_up_event(

@@ -157,8 +157,8 @@ class ToolRuntimeContext:
         return replace(
             self,
             hook_source=hook_source,
-            turn_id=turn,
-            parent_turn_id=turn,
+            turn_id=self.turn_id or turn,
+            parent_turn_id=self.parent_turn_id or turn,
             _delegated_child=self.is_delegated_child,
         )
 

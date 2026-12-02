@@ -94,6 +94,7 @@ _JOB_PREFIX_PATTERN = re.compile(r"[a-f0-9]{8,63}")
 _JOB_SUMMARY_MAX_CHARS = 500
 PRE_EXECUTION_APPROVAL_KEY = "pre_execution_approval"
 SOURCE_TURN_KEY = "source_turn"
+WATCH_HOOK_SOURCE_KEY = "watch_hook_source"
 _SOURCE_TURN_TEXT = ("automation_origin", "hook_source", "correlation_id", "turn_id")
 SOURCE_TURN_FIELDS = (*_SOURCE_TURN_TEXT, "message_received_depth")
 # Ended jobs, read or not, are deleted this long after their last change, once their originating turn has finished.
@@ -238,8 +239,10 @@ class BackgroundJob:
 
 
 def _admitted_operation(job: BackgroundJob) -> tuple[object, ...]:
-    """A reattaching call matches the operation, not the runtime's source turn or approval phase."""
-    ignored = {SOURCE_TURN_KEY, PRE_EXECUTION_APPROVAL_KEY} if job.kind == "tool" else {SOURCE_TURN_KEY}
+    """A reattaching call matches the operation, not its provenance or approval phase."""
+    ignored = {SOURCE_TURN_KEY, WATCH_HOOK_SOURCE_KEY}
+    if job.kind == "tool":
+        ignored.add(PRE_EXECUTION_APPROVAL_KEY)
     adapter = {key: value for key, value in job.adapter.items() if key not in ignored}
     return (job.tool_name, job.toolkit_name, job.kind, job.source_event_id, job.source_kind, adapter)
 
