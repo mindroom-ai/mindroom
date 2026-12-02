@@ -29,6 +29,7 @@ _SCHEMA_DIGESTS = {
     13: "170aae16eebaeda975f897e98c9dcf8e6ac12613d9d2e63be24194c0e79807e6",
     14: "5ea67313bd11253bfeded87408407a95aa11c7bf2a6207033640641c7de3197b",
     15: "713e07702fafc6329a29fb64d9931103a0e420d8ae7e36b99fcc8c747fe0c6ee",
+    16: "18a6bb3dfd574d1222fe3d1e81103416965facdb02a97a253db3de840909375b",
 }
 # The opt-in fields of each wire model, with the worker protocol that was current when each one was added.
 _OPT_IN_FIELDS = {
@@ -134,6 +135,7 @@ def test_an_execution_identity_field_this_release_does_not_know_is_refused() -> 
 
 def test_the_wire_models_change_only_with_the_protocol_version() -> None:
     """A wire model change without a protocol bump would make same-protocol workers refuse every call."""
+    assert protocol.WORKER_PROTOCOL_VERSION == 16
     assert _wire_schema_digest() == _SCHEMA_DIGESTS.get(protocol.WORKER_PROTOCOL_VERSION)
 
 

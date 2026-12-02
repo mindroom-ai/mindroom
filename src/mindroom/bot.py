@@ -158,7 +158,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.media import MatrixMediaEvent
     from mindroom.room_settings import RoomSetting
     from mindroom.runtime_protocols import OrchestratorRuntime
-    from mindroom.tool_jobs.conversation import ConversationKey
+    from mindroom.tool_jobs.conversation_key import ConversationKey
 
     from .delivery_gateway import ResponseIdentity
     from .dispatch_callback_outcome import TurnDispatchOutcome
@@ -793,6 +793,7 @@ class AgentBot:
                     logger=self.logger,
                 ),
                 turn_policy=self._turn_policy,
+                room_send_guard=self._ingress_validator.room_send_guard,
                 active_runs=active_runs,
                 can_publish_active_run=can_publish_active_run,
             ),
@@ -833,7 +834,6 @@ class AgentBot:
             on_undelivered_source=self._journal_dispatcher.retry_turn_source,
             on_intentionally_ignored_sources=self._journal_dispatcher.settle_intentionally_ignored_turn_sources,
         )
-        lifecycle.queued_follow_up_notices = self._coalescing_gate.queued_follow_up_notices
         self._turn_ingress = TurnIngress(
             TurnIngressDeps(
                 runtime=self._runtime_view,
@@ -990,8 +990,12 @@ class AgentBot:
         return self._runtime_view.ingestion_quiesced
 
     def admission_fence(self) -> AbstractAsyncContextManager[None]:
-        """Reserve runtime-replacement admission for work done as this bot, refused once it stops accepting work."""
+        """Protect this bot's client from replacement, including for work already draining."""
         return self._runtime_view.admission_fence()
+
+    def new_work_admission_fence(self) -> AbstractAsyncContextManager[None]:
+        """Protect this bot's client from replacement and refuse work if it no longer accepts new work."""
+        return self._runtime_view.new_work_admission_fence()
 
     @property
     def _accepting_work(self) -> bool:
@@ -1001,7 +1005,7 @@ class AgentBot:
     @property
     def accepting_work(self) -> bool:
         """Return whether this generation still takes new work, which its removal, replacement, or shutdown ends."""
-        return self._accepting_work and not self.ingestion_quiesced
+        return self._runtime_view.accepting_work
 
     def create_owned_task(self, coro: Coroutine[object, object, None], *, name: str) -> asyncio.Task[None]:
         """Run work done as this bot outside its responses, in a task its stop waits for and then cancels.
@@ -1107,7 +1111,9 @@ class AgentBot:
             return any(
                 matches(job.owner.recipient, job.owner.room_id, job.owner.resolved_thread_id)
                 for job in runtime.live_jobs()
-            ) or any(matches(*key[:3]) for key in runtime.follow_up_candidate_revisions())
+            ) or any(
+                matches(key.recipient, key.room_id, key.thread_id) for key in runtime.follow_up_candidate_revisions()
+            )
 
         async def async_journal_blocked() -> bool:
             store = self.journal_principal()
@@ -1477,6 +1483,10 @@ class AgentBot:
         call_manager = self._call_manager
         return () if call_manager is None else call_manager.active_call_requesters
 
+    def disallow_call_mem0_extraction(self) -> Callable[[], None] | None:
+        """Fence call memory before quiescing can revoke access to an active call."""
+        return None if self._call_manager is None else self._call_manager.disallow_mem0_extraction()
+
     def schedule_pending_invite_reconciliation(self) -> None:
         """Recheck cached invites in the background while this bot accepts work, so its own drain covers the task."""
         if not self._accepting_work or self.client is None:
@@ -1766,6 +1776,7 @@ class AgentBot:
             agent_reply_memberships=self._runtime_view.agent_reply_memberships,
             response_admission_gate=self._runtime_view.response_admission_gate,
             admission_fence=self._runtime_view.admission_fence,
+            is_accepting_work=lambda: self.accepting_work,
         )
 
         call_manager = self._call_manager
@@ -2089,7 +2100,7 @@ class AgentBot:
         self._calls_full_reconcile_pending = False
         self._call_rooms_reconcile_pending = set()
         if call_manager is not None:
-            await call_manager.shutdown()
+            await call_manager.shutdown(allow_mem0_extraction=shutdown_intent.allow_mem0_extraction)
 
         failures: list[BaseException] = []
         await self._release(

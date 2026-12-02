@@ -7085,7 +7085,8 @@
         "gmail_draft",
         "gmail_send",
         "gmail_send_to_self",
-        "gmail_manage"
+        "gmail_manage",
+        "gmail_filters"
       ],
       "helper_text": null,
       "icon": "SiGmail",

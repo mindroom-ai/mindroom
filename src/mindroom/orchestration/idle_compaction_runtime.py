@@ -279,7 +279,12 @@ class IdleCompactionService:
                 return
 
         def before_request() -> None:
-            if self._pending.get(key) is not candidate or _enabled_history(self.config_provider(), entity) is None:
+            # The provider is bound to this config, including its AI policy and model destination.
+            if (
+                self._pending.get(key) is not candidate
+                or self.config_provider() is not config
+                or _enabled_history(config, entity) is None
+            ):
                 raise ConversationChangedError
 
         if self.clock() >= warm_expires_at:
@@ -308,6 +313,7 @@ class IdleCompactionService:
                 paths,
                 model_name,
                 execution_identity=identity,
+                purpose="chat",
             )
             with tool_runtime_context(tool_context):
                 return await compact_idle_scope(

@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING
 
+from mindroom.ai_policy import retained_destination
 from mindroom.config.resolution import agent_knowledge_base_ids
 from mindroom.embeddings.errors import extract_classified_embedder_detail
 from mindroom.knowledge.availability import KnowledgeAvailability
@@ -28,10 +29,12 @@ from mindroom.knowledge.rerank import build_reranker
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
 from mindroom.logging_config import get_logger
 from mindroom.runtime_protocols import SupportsConfigOrchestrator  # noqa: TC001
+from mindroom.tool_system.runtime_context import live_runtime_config
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from mindroom.config.ai_policy import AIPolicyConfig
     from mindroom.config.knowledge import RerankerConfig
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -361,15 +364,21 @@ class _DeferredReranker:
 
     config: RerankerConfig
     runtime_paths: RuntimePaths
+    ai_policy: AIPolicyConfig | None
 
     async def ascore(self, query: str, documents: Sequence[str]) -> list[float]:
-        reranker = await build_reranker(self.config, self.runtime_paths)
+        config, policy = self.config, self.ai_policy
+        if (live := live_runtime_config()) is not None:
+            policy = live.ai_policy
+            if policy is not None:
+                config = retained_destination(config, live.reranker)
+        reranker = await build_reranker(config, self.runtime_paths, ai_policy=policy)
         return await reranker.ascore(query, documents)
 
 
 def configured_reranker(config: Config, runtime_paths: RuntimePaths) -> Reranker | None:
     """Return the configured reranker, built when it scores, or None when none is configured."""
-    return None if config.reranker is None else _DeferredReranker(config.reranker, runtime_paths)
+    return None if config.reranker is None else _DeferredReranker(config.reranker, runtime_paths, config.ai_policy)
 
 
 def _merge_agent_knowledge_resolutions(

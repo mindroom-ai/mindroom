@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import replace
+from difflib import get_close_matches
 from typing import TYPE_CHECKING, TypedDict
 
 from mindroom.agent_cli.session import (
@@ -16,7 +17,7 @@ from mindroom.agent_cli.shell_access import agent_cli_shell_env, minimal_shell_p
 from mindroom.agent_cli.turn import LiveTurnTools
 from mindroom.approval.tool_owners import authorize_prepared_tool_call, check_prepared_catalog_authority
 from mindroom.tool_jobs.execution import agent_tool_middleware
-from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
+from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog, UnknownToolkitError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -75,6 +76,26 @@ def tool_catalog(
     return catalog
 
 
+async def _toolkit_suggestion(
+    catalog: PreparedAgentToolCatalog,
+    name: str,
+    expected_target: ResolvedWorkerTarget,
+) -> str | None:
+    # Only a prepared function can be checked live. A typo must never materialize a deferred toolkit.
+    authorized: set[str] = set()
+    for binding in catalog.bindings():
+        if binding.key.toolkit in authorized:
+            continue
+        try:
+            await authorize_prepared_tool_call(binding, expected_worker_target=expected_target)
+        except (PermissionError, RuntimeError):
+            continue
+        authorized.add(binding.key.toolkit)
+    if (prefixed := f"mcp_{name}") in authorized:
+        return prefixed
+    return next(iter(get_close_matches(name, sorted(authorized), n=1)), None)
+
+
 def _build_cli_authorizer(
     expected_target: ResolvedWorkerTarget,
     *,
@@ -99,7 +120,12 @@ def _build_cli_authorizer(
         check_authority(key)
         binding = None if isinstance(key, str) else bindings.get((id(current), key))
         if binding is None:
-            binding = await current.bind(key, check_current=lambda: check_authority(key))
+            try:
+                binding = await current.bind(key, check_current=lambda: check_authority(key))
+            except UnknownToolkitError as exc:
+                if suggestion := await _toolkit_suggestion(current, exc.toolkit, expected_target):
+                    raise UnknownToolkitError(exc.toolkit, suggestion=suggestion) from None
+                raise
             bindings[(id(current), binding.key)] = binding
         # Again after the bind's awaits, so the same check in the call below, which runs first, never refuses.
         check_authority(binding.key)

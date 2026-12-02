@@ -24,8 +24,10 @@ from mindroom.history.interrupted_replay import (
     stored_turn_input,
 )
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
+from mindroom.history.types import owner_scope
 from mindroom.hooks import EnrichmentItem
 from mindroom.llm.events import ToolCallOrigin, ToolCompleted, ToolStarted
+from mindroom.llm.messages import EMPTY_META, MessageMeta
 from mindroom.media_inputs import MediaInputs
 from mindroom.response_turn import (
     CompletedApprovalRun,
@@ -34,6 +36,7 @@ from mindroom.response_turn import (
     ResponsePausedForApproval,
     ResponseTurnContext,
     apply_exact_approval_decisions,
+    wake_was_folded,
 )
 from mindroom.session_storage.store import write_with_session_state
 from mindroom.tool_system.agent_tool_calls import AgentToolCallMedia, AgentToolCallStep, execute_agent_tool_call
@@ -41,6 +44,7 @@ from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.turn_continuation import continuation_decision_from_tools
+from mindroom.turn_origin import TurnIntent
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -124,12 +128,13 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         msg = "CLI payload no longer matches its exact native approval"
         raise ValueError(msg)
     call_approved = any(call.tool_call_id == call_id for call in approved)
+    active_model_name = build.model_name or continuation.runtime_model_name
     run = RunContext(
         run_id=continuation.run_id,
         user_id=continuation.requester_id,
         session=session,
         metadata=deepcopy(persisted.metadata),
-        model_name=continuation.runtime_model_name,
+        model_name=active_model_name,
         compaction_requests=None,
         tool_output_reader=bind_tool_output_reader(storage),
     )
@@ -200,7 +205,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             origin = ToolCallOrigin(payload.parent_bash_call_id, child_toolkits[child_id])
             if isinstance(event, ToolCompleted):
                 presentation.complete_tool(event.call, origin=origin)
-            elif not any(entry.tool_call_id == child_id for entry in presentation.tool_trace):
+            else:
                 presentation.start_tool(event.call, origin=origin)
 
     result = "Bash was interrupted and its saved command was not resumed."
@@ -225,14 +230,13 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             )
             if isinstance(outcome, PausedAttempt):
                 for tool in outcome.tools:
-                    if not any(entry.tool_call_id == tool.tool_call_id for entry in presentation.tool_trace):
-                        toolkit_name = outcome.toolkit_owners.get(
-                            (outcome.approval_agent_name or continuation.entity_name, tool.tool_name),
-                        )
-                        presentation.start_tool(
-                            tool.call,
-                            origin=ToolCallOrigin(payload.parent_bash_call_id, toolkit_name),
-                        )
+                    toolkit_name = outcome.toolkit_owners.get(
+                        (outcome.approval_agent_name or continuation.entity_name, tool.tool_name),
+                    )
+                    presentation.start_tool(
+                        tool.call,
+                        origin=ToolCallOrigin(payload.parent_bash_call_id, toolkit_name),
+                    )
                 return replace(
                     outcome,
                     response_text=presentation.final_text(),
@@ -315,16 +319,22 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
     for entry in presentation.tool_trace:
         if entry.tool_call_id not in known_ids:
             (completed_trace if entry.type == "tool_call_completed" else interrupted_trace).append(entry)
+    turn_input = stored_turn_input(persisted.messages)
+    wake_folded = continuation.origin.intent is TurnIntent.JOB_FOLLOW_UP and (
+        turn_input.prompt_folded
+        or await wake_was_folded(store, session.session_id, owner_scope(session), continuation.source_event_ids)
+    )
+    prompt = "" if wake_folded else continuation.request_body
     snapshot = build_interrupted_replay_snapshot(
         user_message=continuation.request_body,
-        user_message_is_structured=False,
         partial_text=paused_answer.text,
         completed_tools=completed_trace,
         interrupted_tools=interrupted_trace,
         run_metadata=persisted.metadata,
         response_event_id=continuation.response_event_id,
         # The paused run's metadata marks the thread messages its turn read seen, so the replay run keeps its input.
-        turn_input=stored_turn_input(persisted.messages),
+        turn_input=turn_input,
+        prompt_folded=wake_folded,
     )
     # The replay run and the state the recovered call left commit together.
     await write_with_session_state(
@@ -338,11 +348,8 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             state=state,
         ),
     )
-    decision = continuation_decision_from_tools(
-        controls,
-        original_prompt=continuation.request_body,
-        continuation_count=continuation.continuation_count,
-    )
+    count = continuation.continuation_count
+    decision = continuation_decision_from_tools(controls, original_prompt=prompt, continuation_count=count)
     # A config reload that refused a call of the command, in this recovery or before the restart as the saved run
     # records, ends the turn, as it ends a live minimal turn.
     stopped = next((call.result for call in controls if call.tool_name == CONFIG_RELOAD_CALL), None)
@@ -353,13 +360,18 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             tool_trace_collector.extend(presentation.tool_trace)
         return CompletedApprovalRun(response_text=presentation.final_text(), metadata_content={})
     switch = decision.continuation
+    if wake_folded:
+        prompt = (
+            "[SYSTEM NOTICE - CLI APPROVAL RECOVERY] Continue from the compacted history and saved tool outcome above."
+        )
     # Denied, outer-Bash and delegated outcomes changed the presentation without a live event.
     await presentation.publish(progress)
     return CliFollowUpTurn(
         ctx=replace(
             turn,
+            prompt_meta=EMPTY_META if wake_folded else MessageMeta(runtime_event=turn_input.prompt_runtime_event),
             matrix_run_metadata=deepcopy(persisted.metadata),
-            active_model_name=continuation.runtime_model_name if switch is None else switch.model_name,
+            active_model_name=active_model_name if switch is None else switch.model_name,
             transient_enrichment_items=(
                 EnrichmentItem(
                     key="cli_approval_recovery",
@@ -369,9 +381,9 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
             ),
         ),
         presentation=presentation,
-        prompt=continuation.request_body if switch is None else switch.prompt,
+        prompt=prompt if switch is None else switch.prompt,
         reusable_build=build if switch is None else None,
-        initial_continuation_count=continuation.continuation_count + int(switch is not None),
+        initial_continuation_count=count + int(switch is not None),
         delegation_depth=payload.delegation_depth,
         media=MediaInputs(
             images=(

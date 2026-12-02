@@ -679,19 +679,24 @@ async def test_hidden_child_pause_reuses_native_resume(tmp_path, monkeypatch, mo
             events = [event async for event in execute_agent_tool_call(binding, str(call_id), arguments)]
             requirement = next(event.requirement for event in events if isinstance(event, AgentToolCallWaiting))
             with tool_runtime_context(catalog.runtime_context):
-                paused = await advance_cli_delegation(
-                    binding,
-                    requirement,
-                    parent_bash_call_id="bash-parent",
-                    delegation_depth=0,
-                    refresh_scheduler=None,
-                    approval_calls=None,
-                    on_event=lambda _event: None,
-                    run_child=child_response,
-                )
+                for _ in range(2):
+                    paused = await advance_cli_delegation(
+                        binding,
+                        requirement,
+                        parent_bash_call_id="bash-parent",
+                        delegation_depth=0,
+                        refresh_scheduler=None,
+                        approval_calls=None,
+                        on_event=lambda _event: None,
+                        run_child=child_response,
+                    )
             assert isinstance(paused, PausedAttempt)
             assert paused.cli_call is not None
+            assert paused.toolkit_owners == {("code", "write_report"): "report"}
             assert paused.runtime_model_name == "parent-model"
+            pause_id = requirement.tool_execution.pause_id
+            assert pause_id is not None
+            assert CliApprovalCall.from_dict(paused.cli_call).delegation_pause_id == pause_id
             approved = [
                 RunRequirement(replace(waiting.tool_execution, confirmed=True)) for waiting in paused.requirements
             ]

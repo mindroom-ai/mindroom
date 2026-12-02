@@ -56,8 +56,8 @@ from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.store import ConversationStore
 from mindroom.tool_jobs.control import JobControl, job_control_context, job_owns_execution
 from mindroom.tool_jobs.execution import with_job_admission
+from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.resources import execution_resources
-from mindroom.tool_jobs.runtime import background_runtime_scope
 from mindroom.tool_system.agent_tool_calls import DeferredAgentToolkit
 from mindroom.tool_system.authoring import Toolkit, current_call, passthrough_tool
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
@@ -1933,10 +1933,11 @@ async def test_live_call_retains_frozen_arguments_and_bounds_terminal_output(
 async def test_live_call_without_output_files_retains_parent_media(tmp_path: Path, raw_result: bool) -> None:
     """Opted-out CLI calls return media to the shell without writing text or media to its workspace."""
     text = "x" * (64 * 1024)
+    payload = {"report": text}
     image = Image(content=b"png", mime_type="image/png")
 
     async def produce() -> ToolValue:
-        return ToolValue(content=text, images=(image,))
+        return ToolValue(content=text, structured_content=payload, images=(image,))
 
     toolkit = _toolkit("state", produce)
     (function,) = toolkit.functions
@@ -1959,7 +1960,7 @@ async def test_live_call_without_output_files_retains_parent_media(tmp_path: Pat
         if raw_result:
             assert receipt["result_ref"] is True
             assert json.loads(owner.get_call_result(call_id, window=window)) == {
-                "content": text,
+                "content": payload,
                 "attachments": [{"kind": "image", "mime_type": "image/png"}],
             }
         else:

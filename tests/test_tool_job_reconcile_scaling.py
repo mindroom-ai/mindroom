@@ -23,7 +23,8 @@ from mindroom.orchestration import tool_job_runtime as coord_module
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator, _key_order
 from mindroom.reply_lifecycle import ReplyState
 from mindroom.tool_jobs import publication
-from mindroom.tool_jobs.conversation import ConversationKey, unheld_jobs
+from mindroom.tool_jobs.conversation import unheld_jobs
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import (
     _FOLLOW_UP_LIMIT,
     _follow_up_event_id,
@@ -38,7 +39,6 @@ from mindroom.tool_jobs.runtime import (
     AcknowledgeWait,
     BackgroundJob,
     BackgroundOutcome,
-    FollowUpKey,
     JobClaim,
     JobGrant,
     JobSpec,
@@ -116,8 +116,8 @@ async def _seed_jobs(rt: ToolJobRuntime, jobs: Sequence[BackgroundJob]) -> None:
     await rt.recover()
 
 
-def _scan_candidates(jobs: Sequence[BackgroundJob]) -> dict[FollowUpKey, list[BackgroundJob]]:
-    buckets: dict[FollowUpKey, list[BackgroundJob]] = {}
+def _scan_candidates(jobs: Sequence[BackgroundJob]) -> dict[ConversationKey, list[BackgroundJob]]:
+    buckets: dict[ConversationKey, list[BackgroundJob]] = {}
     for j in jobs:
         o = j.owner
         if (
@@ -129,7 +129,8 @@ def _scan_candidates(jobs: Sequence[BackgroundJob]) -> dict[FollowUpKey, list[Ba
             and o.requester_id
         ):
             silent = j.source_kind == SILENT_SCHEDULE_SOURCE_KIND
-            buckets.setdefault((o.recipient, o.room_id, o.resolved_thread_id, o.requester_id, silent), []).append(j)
+            key = ConversationKey(o.recipient, o.room_id, o.resolved_thread_id, o.requester_id, silent)
+            buckets.setdefault(key, []).append(j)
     return buckets
 
 
@@ -404,7 +405,13 @@ async def test_index_transitions_lifecycle_claims_and_expiry(tmp_path: Path) -> 
         await rt.acknowledge_waits((AcknowledgeWait("job-a", claim_ack),))
         await _assert_indexes(rt)
 
-        b_key = (owner_b.recipient, "!rb:t", owner_b.resolved_thread_id, str(owner_b.requester_id), False)
+        b_key = ConversationKey(
+            recipient=owner_b.recipient,
+            room_id="!rb:t",
+            thread_id=owner_b.resolved_thread_id,
+            requester_id=str(owner_b.requester_id),
+            silent=False,
+        )
         old_rev = rt.follow_up_candidate_revisions()[b_key]
         backdate_job(rt, "job-cancel", datetime.now(UTC) - timedelta(days=31))
         expired = await rt.expire_ended(now=datetime.now(UTC), source_finished=AsyncMock(return_value=True))
@@ -630,7 +637,7 @@ async def test_follow_up_cache_invalidation_and_external_change_retries(
         backdate_job(rt, "b-held", datetime.now(UTC) - timedelta(days=31))
         await rt.expire_ended(now=datetime.now(UTC), source_finished=AsyncMock(return_value=True))
         await coord._reconcile()
-        assert {"!ra:t", "!rb:t"}.isdisjoint({raw[1] for raw in coord._follow_up_known})
+        assert {"!ra:t", "!rb:t"}.isdisjoint({key.room_id for key in coord._follow_up_known})
         assert coord._sent_notices == {}
     finally:
         await rt.shutdown()
@@ -680,10 +687,10 @@ class _FullScanOracle:
         rt: ToolJobRuntime,
         bots: dict[str, MagicMock],
     ) -> tuple[list[tuple[ConversationKey, str]], list[tuple[str, str]]]:
-        raw = {ConversationKey(*k): tuple(v) for k, v in _scan_candidates(rt.retained_jobs()).items()}
+        candidates = _scan_candidates(rt.retained_jobs())
         due, adm_now, notices_now = set(), [], []
-        for key in sorted(raw, key=_key_order):
-            group = raw[key]
+        for key in sorted(candidates, key=_key_order):
+            group = candidates[key]
             cands, held = follow_up_jobs(group), held_jobs(group)
             known = ({next_follow_up_id(key, cands)} if cands else set()) | (
                 {held_notice(key, held)[0]} if held and not key.silent else set()
@@ -714,7 +721,7 @@ class _FullScanOracle:
                     notices_now.append((key.room_id, nid))
                     self.sent_notices[nid] = frozenset(j.job_id for j in held_now)
         self.admitted &= due
-        waiting = {j.job_id for g in raw.values() for j in g}
+        waiting = {j.job_id for group in candidates.values() for j in group}
         self.sent_notices = {nid: ids for nid, ids in self.sent_notices.items() if ids <= waiting}
         return adm_now, notices_now
 
@@ -844,8 +851,7 @@ class _EquivalenceHarness:
         assert self.coord._sent_notices == self.oracle.sent_notices
         assert set(self.coord._sent_notice_revisions) == set(self.coord._sent_notices)
 
-        for raw_key, group in _scan_candidates(self.rt.retained_jobs()).items():
-            key = ConversationKey(*raw_key)
+        for key, group in _scan_candidates(self.rt.retained_jobs()).items():
             ok = [
                 j.job_id
                 for j in group

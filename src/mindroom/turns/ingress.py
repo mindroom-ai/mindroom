@@ -295,9 +295,13 @@ class TurnIngress:
             and message_text.isdigit()
             and len(message_text) == 1
         ):
-            selection = await self.deps.interactive_questions.claim_interactive_text(
-                source_event_id=prepared_event.event_id,
-            )
+            selection = None
+            async with self.deps.runtime.admission_fence():
+                # A steward that may only route this sender's digit must leave the prompt and source alone.
+                if self.deps.turn_policy.can_reply_to_sender_in_room(facts.run_requester_id, room.room_id):
+                    selection = await self.deps.interactive_questions.claim_interactive_text(
+                        source_event_id=prepared_event.event_id,
+                    )
             if selection is not None:
                 # As a reaction's answer does, the response runs on a runner-owned task behind this conversation's
                 # earlier messages, so neither its run nor an approval it waits for holds the room's event lane. The
@@ -432,16 +436,14 @@ class TurnIngress:
             event_source=event.source,
         )
         envelope = self.deps.resolver.build_envelope(event=event, facts=pending_event.facts, target=target)
-        for_this_agent = not self.deps.turn_policy.not_for_this_agent(room, event.source, target, envelope)
-        pending_event.for_this_agent = for_this_agent
-        if not for_this_agent:
-            # A notice a split-off turn already released stays, so no later edit asks the next requester's turn to wrap up.
+        if self.deps.turn_policy.not_for_this_agent(room, event.source, target, envelope):
             if (notice := pending_event.notice) is not None:
                 if notice.active:
                     notice.release()
                     pending_event.notice = None
                 else:
-                    notice.clear_active_requester()
+                    # Keep the held handle so a later edit cannot re-arm it.
+                    notice.hide_for_other_agent()
             return
         mentions_nobody = event.for_another_participant is None
         # A replay its sender edits again carries something new.
@@ -489,39 +491,42 @@ class TurnIngress:
         command = command_for(facts, dispatch_prompt_for_event(event))
         if command is None:
             return False
-        requester_user_id = facts.lane_requester_id
+        requester_user_id = facts.run_requester_id
         self.deps.logger.warning(
             "command_target_not_ready",
             event_id=event.event_id,
             room_id=room.room_id,
             sender=event.sender,
         )
-        mentioned_agents, _am_i_mentioned, _has_non_agent_mentions = check_agent_mentioned(
-            event.source,
-            self.deps.matrix_id,
-            self.deps.runtime.config,
-            self.deps.runtime_paths,
-            room=room,
-        )
-        # A model selection names one device: no other bot answers for it, and that bot shares the command's claim.
-        content = event.source.get("content", {}) if command.type is CommandType.MODEL else {}
-        client = self._client()
-        addressed_elsewhere = model_selection_targets_other_runtime(content, client.user_id, client.device_id)
-        if not addressed_elsewhere and await self.deps.turn_policy.aims_command_at_me(
-            room,
+        async with self.deps.ingress.admitted_reply_decision(
             requester_user_id,
-            command,
-            mentioned_agents,
-            source_event_id=event.event_id,
-            names_me=model_selection_names_runtime(content, client.user_id),
-        ):
-            async with self.deps.ingress.admitted_reply_decision(
+            room.room_id,
+            unanswered=(event.event_id,),
+        ) as allowed:
+            if not allowed:
+                return True
+            mentioned_agents, am_i_mentioned, _has_non_agent_mentions = check_agent_mentioned(
+                event.source,
+                self.deps.matrix_id,
+                self.deps.runtime.config,
+                self.deps.runtime_paths,
+                room=room,
+            )
+            if facts.origin.blocks_unmentioned_managed_sender and not am_i_mentioned:
+                await self.deps.visible_responses.settle_source_events_ignored(TurnRecord.create([event.event_id]))
+                return True
+            # A model selection names one device: no other bot answers for it, and that bot shares the command's claim.
+            content = event.source.get("content", {}) if command.type is CommandType.MODEL else {}
+            client = self._client()
+            addressed_elsewhere = model_selection_targets_other_runtime(content, client.user_id, client.device_id)
+            if not addressed_elsewhere and await self.deps.turn_policy.aims_command_at_me(
+                room,
                 requester_user_id,
-                room.room_id,
-                unanswered=(event.event_id,),
-            ) as allowed:
-                if not allowed:
-                    return True
+                command,
+                mentioned_agents,
+                source_event_id=event.event_id,
+                names_me=model_selection_names_runtime(content, client.user_id),
+            ):
                 target = self.deps.resolver.build_message_target(
                     room_id=room.room_id,
                     thread_id=None,
@@ -550,8 +555,8 @@ class TurnIngress:
                     canonicalize_turn_record(pending_turn, response_event_id=response_event_id),
                 )
                 return True
-        await self.deps.visible_responses.settle_source_events_ignored(TurnRecord.create([event.event_id]))
-        return True
+            await self.deps.visible_responses.settle_source_events_ignored(TurnRecord.create([event.event_id]))
+            return True
 
     async def _dispatch_command_control_input(
         self,

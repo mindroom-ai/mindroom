@@ -64,7 +64,7 @@ final class SettingsMenuTests: XCTestCase {
             return [:]
         })
         let request = DesktopShellRequest(
-            requestID: "shell-1", requesterID: "@person:example.org", agentName: "assistant",
+            approvalID: "approval:1", requestID: "shell-1", requesterID: "@person:example.org", agentName: "assistant",
             command: "ls", cwd: "/Users/test", expiresAtMilliseconds: 1_900_000_000_000
         )
         try await publish(shell: DesktopShellStatus(enabled: true, pending: request), through: helper, to: desktop)

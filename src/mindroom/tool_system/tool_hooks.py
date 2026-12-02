@@ -18,7 +18,9 @@ from functools import reduce
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
+from mindroom.ai_policy import require_tags_allowed
 from mindroom.background_tasks import wait_for_future_until_complete
+from mindroom.config.resolution import authored_tool_entries
 from mindroom.egress_broker.env import egress_broker_enabled
 from mindroom.hooks import (
     EVENT_TOOL_AFTER_CALL,
@@ -49,9 +51,15 @@ from mindroom.timing import elapsed_ms_since, emit_timing_event
 from mindroom.tool_jobs.control import job_checkpoint
 from mindroom.tool_jobs.execution_authority import check_current_execution_authority
 from mindroom.tool_system.call_record import record_call, tool_call_summary, tool_call_summary_only
+from mindroom.tool_system.declarations import is_ai_service_tool
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.progress import tool_progress_through
-from mindroom.tool_system.runtime_context import current_execution_identity, get_tool_runtime_context
+from mindroom.tool_system.runtime_context import (
+    current_execution_identity,
+    current_plugins,
+    get_tool_runtime_context,
+    live_runtime_config,
+)
 from mindroom.tool_system.tool_calls import ToolCallTiming, record_tool_failure, record_tool_success
 from mindroom.tool_system.tool_environment import (
     ToolEnvironment,
@@ -210,6 +218,11 @@ class _ResolvedToolContext:
     shown: bool = False
     turn_id: str | None = None
     parent_turn_id: str | None = None
+
+    @property
+    def current_config(self) -> Config:
+        """Read the live runtime config, or fall back to the resolved snapshot when detached."""
+        return live_runtime_config() or self.config
 
     @property
     def agent_name(self) -> str | None:
@@ -586,9 +599,7 @@ def _record_answer(
             **resolved_context.record_kwargs(),
         )
         return
-    runtime_context = get_tool_runtime_context()
-    log_config = runtime_context.current_config if runtime_context is not None else resolved_context.config
-    if not log_config.debug.log_llm_requests:
+    if not resolved_context.current_config.debug.log_llm_requests:
         return
     record_tool_success(
         tool_name=tool_name,
@@ -627,11 +638,61 @@ def _record_failure(
         "tool_call_failed",
         tool_name=tool_name,
         agent_name=resolved_context.agent_name,
-        error_type=failure_record.error_type,
+        error_type=type(error).__name__ if summary_only else failure_record.error_type,
         error_message=failure_record.error_message,
         duration_ms=failure_record.duration_ms,
         correlation_id=resolved_context.correlation_id,
         channel=resolved_context.channel,
+    )
+
+
+def _authored_tool_overrides(config: Config, agent_name: str | None, toolkit: str) -> dict[str, object] | None:
+    """Return the effective overrides of an offered toolkit, or None if it is no longer configured."""
+    if agent_name is not None and agent_name not in config.agents:
+        return None
+    entries = (
+        ((entry.name, entry.overrides) for entry in config.defaults.tools)
+        if agent_name is None
+        else ((entry.name, entry.tool_config_overrides) for entry in authored_tool_entries(config, agent_name))
+    )
+    expanded: dict[str, object] | None = None
+    for name, overrides in entries:
+        if name == toolkit:
+            return overrides
+        if toolkit in config.expand_tool_names([name]):
+            expanded = {}  # An implied or preset toolkit does not inherit its owner's overrides.
+    return expanded
+
+
+def _require_live_ai_tool_policy(
+    resolved_context: _ResolvedToolContext,
+    registered_toolkit: str | None,
+    construction_config: Config,
+) -> None:
+    """Check live policy against the registered toolkit and its retained endpoint's tags."""
+    live = resolved_context.current_config
+    if registered_toolkit is None or (policy := live.ai_policy) is None:
+        return
+    tools = current_plugins(resolved_context.config, resolved_context.runtime_paths).tools
+    if not is_ai_service_tool(registered_toolkit, tools.get(registered_toolkit)):
+        return
+    tags = policy.tool_tags.get(registered_toolkit, ())
+    if live is not construction_config:
+        old_policy = construction_config.ai_policy
+        old_tags = old_policy.tool_tags.get(registered_toolkit, ()) if old_policy is not None else ()
+        settings = _authored_tool_overrides(live, resolved_context.agent_name, registered_toolkit)
+        unchanged = settings is not None and settings == _authored_tool_overrides(
+            construction_config,
+            resolved_context.agent_name,
+            registered_toolkit,
+        )
+        tags = tuple(tag for tag in tags if tag in old_tags) if unchanged else ()
+    require_tags_allowed(
+        policy,
+        purpose="ai_tool",
+        destination=f"tools.{registered_toolkit}",
+        tags=tags,
+        site="ai_tool",
     )
 
 
@@ -656,6 +717,7 @@ async def _execute_bridge(  # noqa: C901, PLR0915
         runtime_paths=runtime_paths,
         origin=origin,
     )
+    _require_live_ai_tool_policy(resolved_context, registered_toolkit, config)
     hook_registry = resolved_context.hooks.registry
     has_before_hooks = hook_registry.has_hooks(EVENT_TOOL_BEFORE_CALL)
     has_after_hooks = hook_registry.has_hooks(EVENT_TOOL_AFTER_CALL)
@@ -745,7 +807,7 @@ async def _execute_bridge(  # noqa: C901, PLR0915
     # What the requester gave this conversation goes over the hooks' variables: it is the person's own answer.
     # Only a shell command gets it. A terminal started with it would keep it past its lifetime, for everyone who
     # types there.
-    given = await _given_secrets(resolved_context)
+    given = await _given_secrets(resolved_context.execution_identity, resolved_context.runtime_paths)
     if given and (registered_toolkit, tool_name) in _SHELL_COMMANDS:
         environment = environment.then(ToolEnvironment(values=given))
     # The egress broker's env goes over everything else, as the sandbox proxy puts it over a worker call's own.
@@ -814,21 +876,36 @@ async def _primary_shell_broker_environment(resolved_context: _ResolvedToolConte
     )
 
 
-async def _given_secrets(resolved_context: _ResolvedToolContext) -> dict[str, str]:
+async def _given_secrets(identity: ToolExecutionIdentity | None, runtime_paths: RuntimePaths) -> dict[str, str]:
     """Return the temporary secrets the call's requester gave its conversation, by variable name.
 
     Every call reads the store, so the read here touches no file; the store's first read after a start and the
     deletion of an expired value's file run in a thread.
     """
-    holder = secret_holder(resolved_context.execution_identity)
+    holder = secret_holder(identity)
     if holder is None:
         return {}
     store = temporary_secrets()
-    storage_root = resolved_context.runtime_paths.storage_root
+    storage_root = runtime_paths.storage_root
     given = store.values_in_memory(holder, storage_root=storage_root)
     if given is None:
         given = await asyncio.to_thread(store.values, holder, storage_root=storage_root)
     return given
+
+
+def _given_secret_masker(given: Mapping[str, str]) -> Callable[[str], str]:
+    # The longest first, so a value that holds another leaves no tail beside the shorter one's mask.
+    values = sorted(given.values(), key=lambda value: -len(value))
+
+    def masked_text(text: str) -> str:
+        return reduce(lambda current, value: current.replace(value, REDACTED), values, text)
+
+    return masked_text
+
+
+async def mask_given_secret_text(text: str, identity: ToolExecutionIdentity, runtime_paths: RuntimePaths) -> str:
+    """Mask exact copies of active temporary secrets given to the tool's conversation."""
+    return _given_secret_masker(await _given_secrets(identity, runtime_paths))(text)
 
 
 def _without_given_secrets(
@@ -843,11 +920,7 @@ def _without_given_secrets(
     """
     if not given:
         return func
-    # The longest first, so a value that holds another leaves no tail beside the shorter one's mask.
-    values = sorted(given.values(), key=lambda value: -len(value))
-
-    def masked_text(text: str) -> str:
-        return reduce(lambda current, value: current.replace(value, REDACTED), values, text)
+    masked_text = _given_secret_masker(given)
 
     def masked(result: object, *, structured: bool = False) -> object:
         if isinstance(result, str) or (structured and type(result) in (int, float)):

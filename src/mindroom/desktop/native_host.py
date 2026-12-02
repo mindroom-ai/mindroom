@@ -89,7 +89,7 @@ class _NativeBridgeRuntimeProtocol(Protocol):
     def revoke_control(self, *, controller_key: str | None = None) -> dict[str, object]: ...
     def decide_shell(
         self,
-        command_id: str,
+        approval_id: str,
         *,
         approved: bool,
         auto_approve_seconds: int,
@@ -670,11 +670,13 @@ class NativeDesktopHost:
                 raise NativeProtocolError("control_denied", str(exc)) from exc
             return {"status": self.status()}
         if action == "decide_shell":
+            # The legacy field name is an alias, never a fallback to a controller's request ID.
+            id_key = "approval_id" if "approval_id" in parameters else "command_id"
             _expect_keys(
                 parameters,
-                {"command_id", "approved", "auto_approve_seconds"} | ({"auto_approve_until_revoked"} & set(parameters)),
+                {id_key, "approved", "auto_approve_seconds"} | ({"auto_approve_until_revoked"} & set(parameters)),
             )
-            command_id = _required_text(parameters, "command_id")
+            approval_id = _required_text(parameters, id_key)
             approved = parameters.get("approved")
             if not isinstance(approved, bool):
                 raise NativeProtocolError("invalid_request", "Native desktop approved must be a boolean.")
@@ -693,7 +695,7 @@ class NativeDesktopHost:
             runtime = self._require_runtime()
             try:
                 runtime.decide_shell(
-                    command_id,
+                    approval_id,
                     approved=approved,
                     auto_approve_seconds=auto_approve_seconds,
                     auto_approve_until_revoked=auto_approve_until_revoked,
@@ -942,7 +944,7 @@ class NativeBridgeRuntime:
 
     def decide_shell(
         self,
-        command_id: str,
+        approval_id: str,
         *,
         approved: bool,
         auto_approve_seconds: int,
@@ -950,7 +952,7 @@ class NativeBridgeRuntime:
     ) -> dict[str, object]:
         """Approve or deny one exact pending command locally."""
         return self._required_bridge().decide_local_shell(
-            command_id,
+            approval_id,
             approved=approved,
             auto_approve_seconds=auto_approve_seconds,
             auto_approve_until_revoked=auto_approve_until_revoked,

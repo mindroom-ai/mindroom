@@ -45,6 +45,7 @@ from mindroom.turns.facts import IngressFacts
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+    from contextlib import AbstractContextManager
 
     import nio
 
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
     from mindroom.dispatch_handoff import DispatchEvent
     from mindroom.matrix.identity import MatrixID
     from mindroom.matrix.media import MatrixMediaEvent
+    from mindroom.turn_policy import TurnPolicy
     from mindroom.turn_store import TurnStore
 
 logger = get_logger(__name__)
@@ -61,24 +63,6 @@ logger = get_logger(__name__)
 # observer's sync applies their join. The first gate re-decides on each membership publication for this long; a
 # decision still unresolved then fails into the journal's retry, which also re-reads this bot's roster.
 _MEMBERSHIP_CATCH_UP_SECONDS = 1.0
-
-
-class _SenderReplyPolicy(Protocol):
-    """Minimal reply-permission surface needed at the ingress boundary."""
-
-    def can_reply_to_sender_in_room(
-        self,
-        sender_id: str,
-        room_id: str,
-        *,
-        observed_room: nio.MatrixRoom | None = None,
-    ) -> bool:
-        """Return whether this agent may reply to one requester in a room."""
-        ...
-
-    def routes_for_sender_in_room(self, sender_id: str, room_id: str) -> bool:
-        """Return whether this agent routes one requester's messages in a room, as its steward."""
-        ...
 
 
 @dataclass(frozen=True)
@@ -90,7 +74,7 @@ class IngressValidatorDeps:
     agent_name: str
     matrix_id: MatrixID
     turn_store: TurnStore
-    turn_policy: _SenderReplyPolicy
+    turn_policy: TurnPolicy
     # Settles sources nothing will answer, as the room's lane does for an event it ignores.
     settle_ignored_sources: Callable[[tuple[str, ...]], Awaitable[None]]
 
@@ -330,14 +314,16 @@ class IngressValidator:
 
         # The first gate is where a newcomer's first message meets an observer that has not seen the join yet.
         # A steward takes a message it may not answer itself, to route it.
-        if not (
-            await self._can_reply_once_membership_resolves(facts.run_requester_id, room)
-            or self.deps.turn_policy.routes_for_sender_in_room(facts.run_requester_id, room.room_id)
-        ):
+        if not await self._admits_once_membership_resolves(facts.run_requester_id, room):
             await self.deps.turn_store.record_turn(TurnRecord.create([event.event_id]), room_id=room.room_id)
             return False
 
         return True
+
+    def room_send_guard(self, room_id: str) -> AbstractContextManager[None]:
+        """Keep sends into this agent's current or former contact room behind its message policy."""
+        contact = contact_room(self.deps.runtime.config, self.deps.runtime_paths, room_id, self.deps.agent_name)
+        return guarded_room(room_id) if contact is not None else nullcontext()
 
     @asynccontextmanager
     async def admitted_reply_decision(
@@ -365,15 +351,14 @@ class IngressValidator:
             if self.deps.turn_policy.can_reply_to_sender_in_room(requester_id, room_id) or (
                 or_routed and self.deps.turn_policy.routes_for_sender_in_room(requester_id, room_id)
             ):
-                contact = contact_room(self.deps.runtime.config, self.deps.runtime_paths, room_id, self.deps.agent_name)
-                with guarded_room(room_id) if contact is not None else nullcontext():
+                with self.room_send_guard(room_id):
                     yield True
                 return
             await self.deps.settle_ignored_sources(unanswered)
             yield False
 
-    async def _can_reply_once_membership_resolves(self, sender_id: str, room: nio.MatrixRoom) -> bool:
-        """Decide reply access, deciding again on each membership publication while it stays unresolved.
+    async def _admits_once_membership_resolves(self, sender_id: str, room: nio.MatrixRoom) -> bool:
+        """Decide reply then routing access, retrying on publication while either decision stays unresolved.
 
         Only the room observer's published membership grants. The message itself proves only that its sender was joined
         when sending it, not that they still are, so waiting changes when the decision settles, never what it allows.
@@ -384,6 +369,10 @@ class IngressValidator:
                 while True:
                     try:
                         return self.deps.turn_policy.can_reply_to_sender_in_room(
+                            sender_id,
+                            room.room_id,
+                            observed_room=room,
+                        ) or self.deps.turn_policy.routes_for_sender_in_room(
                             sender_id,
                             room.room_id,
                             observed_room=room,

@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, cast, override
 
 from mindroom.constants import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
-from mindroom.delegation.execution import persist_delegation_state
+from mindroom.delegation.execution import _persist_delegation_state
 from mindroom.history.interrupted_replay import persist_interrupted_replay_snapshot
 from mindroom.history.storage import (
     append_compaction_chunk,
@@ -277,9 +277,9 @@ class StoreBackend(Driver):
         record: AnyRunRecord,
         state: DelegationState,
     ) -> SaveOutcome | bool:
-        """Run ``persist_delegation_state``; return its last write's result: a full save's outcome or whether P2 hit."""
+        """Run ``_persist_delegation_state``; return its last write's result: a full save's outcome or whether P2 hit."""
         writes = _Writes(self.store)
-        asyncio.run(persist_delegation_state(cast("ConversationStore", writes), session, record, state))
+        asyncio.run(_persist_delegation_state(cast("ConversationStore", writes), session, record, state))
         saved, result = writes.results[-1]
         if result == "written" and saved is not None:
             self._written(saved)

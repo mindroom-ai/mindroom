@@ -539,18 +539,22 @@ def test_scoped_oauth_client_connection_required_uses_shared_instruction(
     runtime_paths: RuntimePaths,
 ) -> None:
     """Client OAuth prompts should share the service-owned instruction text."""
-    tool = object.__new__(GoogleDriveTools)
-    tool._oauth_provider = GoogleDriveTools._oauth_provider
-    tool._runtime_paths = runtime_paths
-    tool._worker_target = None
-    tool._config = None
-    tool._creds_manager = get_runtime_credentials_manager(runtime_paths)
+    tool = GoogleDriveTools(
+        runtime_paths=runtime_paths,
+        credentials_manager=get_runtime_credentials_manager(runtime_paths),
+    )
 
     seen: list[object] = []
 
-    def connection_required(context: object, *, reason: str | None = None) -> OAuthConnectionRequired:
+    def connection_required(
+        context: object,
+        *,
+        reason: str | None,
+        include_optional_scopes: bool,
+    ) -> OAuthConnectionRequired:
         seen.append(context)
         assert reason is None
+        assert not include_optional_scopes
         return OAuthConnectionRequired(
             "shared instruction: https://connect.example.test",
             provider_id="google_drive",
@@ -2433,11 +2437,11 @@ def test_google_wrapper_service_account_fallback_wins_over_valid_cached_oauth(ru
     class ValidServiceAccountCreds:
         valid = True
 
-    tool = object.__new__(GoogleDriveTools)
-    tool._runtime_paths = runtime_paths
-    tool._provided_credentials = None
-    tool._defer_to_original_auth = True
-    tool._original_auth_completed = False
+    tool = GoogleDriveTools(
+        runtime_paths=runtime_paths,
+        credentials_manager=get_runtime_credentials_manager(runtime_paths),
+        service_account_path=str(runtime_paths.storage_root / "service-account.json"),
+    )
     tool.creds = ValidOAuthCreds()
     calls: list[str] = []
 
@@ -2455,11 +2459,12 @@ def test_google_wrapper_service_account_fallback_wins_over_valid_cached_oauth(ru
 
 def test_google_wrapper_valid_provided_creds_skip_service_account_fallback(runtime_paths: RuntimePaths) -> None:
     """Explicit valid credentials should keep Agno's no-auth constructor contract."""
-    tool = object.__new__(GoogleDriveTools)
-    tool._runtime_paths = runtime_paths
-    tool._provided_credentials = _valid_credentials()
-    tool._defer_to_original_auth = True
-    tool._original_auth_completed = False
+    tool = GoogleDriveTools(
+        runtime_paths=runtime_paths,
+        credentials_manager=get_runtime_credentials_manager(runtime_paths),
+        service_account_path=str(runtime_paths.storage_root / "service-account.json"),
+        creds=_valid_credentials(),
+    )
     calls: list[str] = []
 
     def original_auth() -> None:

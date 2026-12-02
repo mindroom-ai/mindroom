@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import html
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
+
+from mindroom.llm.messages import Message, MessageMeta
+
+from .types import EnrichmentItem
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-
-    from .types import EnrichmentItem
 
 _TRANSIENT_CONTEXT_OPEN = "<mindroom_transient_context>"
 _TRANSIENT_CONTEXT_CLOSE = "</mindroom_transient_context>"
@@ -88,6 +90,13 @@ def is_transient_context(text: object) -> bool:
         and text.startswith(f"{_TRANSIENT_CONTEXT_OPEN}\n")
         and text.endswith(f"\n{_TRANSIENT_CONTEXT_CLOSE}")
     )
+
+
+def runtime_enrichment_message(key: str, text: str, *, event: Literal["notice", "handoff"]) -> Message:
+    """Wrap one volatile enrichment item as a one-shot runtime context message."""
+    item = EnrichmentItem(key=key, text=text, cache_policy="volatile", persist=False)
+    content = render_transient_context((render_enrichment_block([item]),))
+    return Message(role="user", content=content, is_turn_context=True, meta=MessageMeta(runtime_event=event))
 
 
 def render_system_enrichment_block(items: Sequence[EnrichmentItem]) -> str:

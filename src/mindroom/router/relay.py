@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from mindroom.attachments.ids import merge_attachment_ids
@@ -15,13 +14,6 @@ from mindroom.constants import (
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
-    ROUTE_EVENT_TYPE,
-    ROUTE_PROMPT_STRUCTURED_KEY,
-    ROUTE_REVISION_KEY,
-    ROUTE_TOO_LARGE_KEY,
-    ROUTE_TOO_LARGE_NOTICE,
-    ROUTE_VOICE_TRANSCRIPTS_KEY,
-    ROUTE_VOICE_TRANSCRIPTS_LIMIT,
     SOURCE_KIND_KEY,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
 )
@@ -39,6 +31,7 @@ from mindroom.matrix.media import is_matrix_media_dispatch_event
 from mindroom.matrix.message_content import MXC_TEXT_MAX_BYTES
 from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
 from mindroom.mid_turn import MidTurnMode
+from mindroom.router.route_event import build_route_content
 from mindroom.routing import suggest_responder_for_message
 from mindroom.routing_judgment import ResponderSelection, judge_thread_responder
 from mindroom.teams.formation import TeamOutcome
@@ -347,16 +340,14 @@ async def _router_handoff_with_attachments(
     return True
 
 
-async def _voice_transcripts(deps: _RouterRelaySupport, event_ids: list[str]) -> dict[str, dict[str, str]]:
-    """Return route content holding each routed voice message's transcript, which the responder posts first."""
-    transcripts = {
+async def _voice_transcripts(deps: _RouterRelaySupport, event_ids: list[str]) -> dict[str, str]:
+    """Find the prepared transcripts for the responder to post before answering."""
+    return {
         event_id: voice.body
         for event_id in event_ids
         if (voice := await deps.turn_store.prepared_voice_for_source(event_id)) is not None
         and VOICE_RAW_AUDIO_FALLBACK_KEY not in voice.to_content()
     }
-    carried = transcripts and len(json.dumps(transcripts)) <= ROUTE_VOICE_TRANSCRIPTS_LIMIT
-    return {ROUTE_VOICE_TRANSCRIPTS_KEY: transcripts} if carried else {}
 
 
 async def execute_router_relay(  # noqa: PLR0911
@@ -457,24 +448,22 @@ async def execute_router_relay(  # noqa: PLR0911
     entity = entity_identity_registry(deps.runtime.config, deps.runtime_paths).current_id(suggested_entity).full_id
     # Every message of the routed batch, the one the answer replies to last.
     event_ids = [*(i for i in turn.source_event_ids if i != event.event_id), event.event_id]
-    thread = {} if thread_event_id is None else {"thread_id": thread_event_id}
-    route = {
-        "entity": entity,
-        "event_ids": event_ids,
-        "has_media": has_media,
-        **thread,
-    }
-    if action.form_team is not None:
-        route["entities"] = [member.full_id for member in action.form_team.eligible_members]
     transcripts = await _voice_transcripts(deps, event_ids)
-    content: dict[str, Any] = {**routed_extra_content, ROUTE_EVENT_TYPE: route, **transcripts}
-    # The route carries its steward's whole prompt or, past what a responder reads of its long-text file, a notice.
-    content |= {"body": message or event.body, ROUTE_PROMPT_STRUCTURED_KEY: prompt_is_structured}
-    # Which edit of a lone message that prompt is, when the message took one while it waited.
-    source_content = event.source.get("content", {})
-    content |= {key: source_content[key] for key in (ROUTE_REVISION_KEY,) if key in source_content}
-    readable = len(json.dumps(content, ensure_ascii=False, separators=(",", ":")).encode()) <= MXC_TEXT_MAX_BYTES
-    content |= {} if readable else {"body": ROUTE_TOO_LARGE_NOTICE, ROUTE_TOO_LARGE_KEY: True}
+    content = build_route_content(
+        entity=entity,
+        event_ids=event_ids,
+        thread_id=thread_event_id,
+        has_media=has_media,
+        team_members=[member.full_id for member in action.form_team.eligible_members]
+        if action.form_team is not None
+        else None,
+        body=message or event.body,
+        prompt_is_structured=prompt_is_structured,
+        extra_content=routed_extra_content,
+        source_content=event.source.get("content", {}),
+        voice_transcripts=transcripts,
+        max_bytes=MXC_TEXT_MAX_BYTES,
+    )
     event_id = await deps.delivery_gateway.send_route(room.room_id, content)
     with bound_log_context(**resolved_target.log_context):
         if event_id is None:

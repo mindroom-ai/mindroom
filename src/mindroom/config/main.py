@@ -34,6 +34,7 @@ from mindroom.agent_policy import (
 )
 from mindroom.config.access import OwnerPlaceholderUserIds, RoomDefaultsConfig
 from mindroom.config.agent import AgentConfig, RoomConfig, TeamConfig  # noqa: TC001
+from mindroom.config.ai_policy import AIPolicyConfig  # noqa: TC001 - Pydantic needs the runtime model
 from mindroom.config.approval import ToolApprovalConfig
 from mindroom.config.auth import AuthorizationConfig
 from mindroom.config.budgets import BudgetsConfig  # noqa: TC001
@@ -395,6 +396,7 @@ class Config(BaseModel):
         default_factory=dict,
         description="Knowledge base configurations keyed by base ID",
     )
+    ai_policy: AIPolicyConfig | None = Field(default=None, description="Allowed destinations for outbound AI requests")
     reranker: RerankerConfig | None = Field(
         default=None,
         description=(
@@ -1736,9 +1738,3 @@ def dashboard_config_schema() -> dict[str, Any]:
 def redact_authored_config(payload: dict[str, Any]) -> dict[str, Any]:
     """Redact one authored config payload for display, letting the config schema decide for typed fields."""
     return cast("dict[str, Any]", redact_config_for_display(payload, dashboard_config_schema()))
-
-
-def failed_config_source_fingerprint(exc: BaseException) -> str | None:
-    """Read optional source metadata attached by the config loader after parsing succeeds."""
-    fingerprint = getattr(exc, "config_source_fingerprint", None)
-    return fingerprint if isinstance(fingerprint, str) else None

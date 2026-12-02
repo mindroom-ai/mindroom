@@ -46,7 +46,7 @@ from mindroom.tool_jobs.consumption import (
     set_consumption_storage,
 )
 from mindroom.tool_jobs.control import pending_human_messages_context
-from mindroom.tool_jobs.conversation import ConversationKey
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.execution_authority import JobCall
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
@@ -69,6 +69,7 @@ from mindroom.tool_jobs.runtime import (
     BackgroundOutcome,
     JobAccessError,
     JobSpec,
+    ManagedJobToolkit,
     job_summary,
     register_background_runtime,
 )
@@ -1540,7 +1541,11 @@ async def test_reply_records_a_managed_call_before_its_job_starts(
 
 
 @pytest.mark.asyncio
-async def test_a_call_whose_access_resolves_during_its_wait_returns_its_handle(tmp_path: Path) -> None:
+@pytest.mark.parametrize("custom_handle", [False, True])
+async def test_a_call_whose_access_resolves_during_its_wait_returns_its_handle(
+    tmp_path: Path,
+    custom_handle: bool,
+) -> None:
     """A call that ran while its requester's access re-resolved returns its job handle, so the model never repeats it.
 
     The job stays held, so the reply waits for it and a wake delivers its result once the access resolves.
@@ -1562,19 +1567,43 @@ async def test_a_call_whose_access_resolves_during_its_wait_returns_its_handle(t
     )
     pin_background_tool_jobs(context.config, paths)
     register_background_runtime(paths, runtime)
+
+    def sentinel_handle(job: BackgroundJob) -> str:
+        assert job.result is None
+        return "custom pending handle"
+
+    class PayTools(Toolkit, ManagedJobToolkit):
+        async def managed_job(self, *_args: object, **_kwargs: object) -> JobSpec:
+            async def operation() -> BackgroundOutcome:
+                return BackgroundOutcome("completed", await pay())
+
+            return JobSpec(tool_name="pay", adapter={}, operation=operation, handle=sentinel_handle)
+
+    if custom_handle:
+        tools = toolkit_job_tools(PayTools(name="application", tools=[pay]), authored_name="application")
+        actor = job_actor(*tools.values())
+    else:
+        actor = job_actor(job_tool(pay))
     model = ScriptedModel([calls(tool_call("pay", "pay-call")), answer("done")])
     try:
         async with execution_resources():
             with tool_runtime_context(context):
-                record = await run_job_turn(job_actor(job_tool(pay)), model, "Pay")
+                record = await run_job_turn(actor, model, "Pay")
         [tool] = record.tools
         assert ran == ["paid"]
         assert not tool.is_error
-        handle = json.loads(str(tool.result))
-        assert handle["tool"] == "pay"
-        await wait_for_status(runtime, handle["job_id"], "completed")
+        tool_result = str(tool.result)
+        if custom_handle:
+            assert tool_result == "custom pending handle"
+        else:
+            handle = json.loads(tool_result)
+            assert (handle["tool"], handle["access"], handle["summary"]) == ("pay", "pending", None)
+            assert 'retrieve a saved result with job(action="wait")' in handle["note"]
+        assert "paid" not in tool_result
+        [job_id] = runtime._entries
+        await wait_for_status(runtime, job_id, "completed")
         # Its outcome stays unconsumed for the wake.
-        assert not runtime._entries[handle["job_id"]].job.consumed
+        assert not runtime._entries[job_id].job.consumed
     finally:
         await runtime.shutdown()
 

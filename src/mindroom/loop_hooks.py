@@ -44,10 +44,11 @@ from mindroom.llm.provider import DeferredTools
 from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.memory import stamp_entrypoint_snapshot
 from mindroom.participation_hook import participation_hook
+from mindroom.providers import registry as provider_registry
 from mindroom.skill_learning.capture import capture_final_request
 from mindroom.tool_jobs.consumption import acknowledge_saved_run
 from mindroom.tool_jobs.execution import agent_tool_middleware, job_definitions_hook
-from mindroom.tool_jobs.notices import job_notice_hook
+from mindroom.tool_jobs.notices import clear_turn_start_job_notes, job_notice_hook
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -79,6 +80,7 @@ if TYPE_CHECKING:
     from mindroom.teams.members import BuiltTeam
     from mindroom.tool_jobs.execution import JobActor
     from mindroom.tool_system.invocation import ToolMiddleware
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -88,9 +90,9 @@ class HookTurn:
     ``storage`` is where the run stores, and ``replay_plan`` is the plan the run's requests replay the scope's stored
     history under, so a fold lands in the scope when they replay some; a run without a scope or a plan compacts within
     itself. ``model_name`` is the configured name of the model the run resolved, and ``prompt_id`` the turn's prompt;
-    ``lifecycle`` and ``turn_recorder`` are the turn's compaction lifecycle and recorder, which a resume and a team
-    member lack. ``checkpoints`` is off for a run that saves no checkpoint: a voice call's, and an approved run's
-    resume, whose paused row is what settles it when it is cut short, unless a job runs it as its subagent.
+    ``lifecycle`` and ``turn_recorder`` are the turn's compaction lifecycle and recorder, when the caller owns one.
+    ``checkpoints`` is off for a run that saves no checkpoint: a voice call's, and an approved run's resume, whose
+    paused row is what settles it when it is cut short, unless a job runs it as its subagent.
     ``memory_copy`` is the file of the MEMORY.md copy this turn's system prompt holds
     (``memory._entrypoint_snapshots``), None for a turn that sends none and for a resume, which may send a copy the
     file no longer holds.
@@ -110,6 +112,7 @@ class HookTurn:
     on_usage_updated: TurnProgressHook | None = None
     allow_tool_output_pruning: bool = True
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION
+    execution_identity: ToolExecutionIdentity | None = None
 
 
 def offered_tool_output_version(spec: AgentSpec) -> int:
@@ -241,7 +244,20 @@ def _loop_hooks(
     if job_definitions is not None:
         before_request.append(job_definitions_hook(job_definitions))
     if participation is not None:
-        before_request.append(participation_hook(participation, model))
+
+        async def judgment_model() -> ModelProvider:
+            return await asyncio.to_thread(
+                provider_registry.build_model_provider,
+                turn.config,
+                turn.runtime_paths,
+                turn.model_name,
+                execution_identity=turn.execution_identity,
+                purpose="judgment",
+            )
+
+        before_request.append(
+            participation_hook(participation, model, judgment_model=judgment_model if turn.config.ai_policy else None),
+        )
     before_request.append(approval_receipt_hook)
     before_request.append(_prune_in_turn_tool_images_hook(model))
     before_request.extend(before_compaction)
@@ -261,6 +277,7 @@ def _loop_hooks(
             inputs=turn.history_inputs,
             allow_tool_output_pruning=turn.allow_tool_output_pruning,
             pruned_tool_output_version=turn.pruned_tool_output_version,
+            on_handoff_folded=clear_turn_start_job_notes,
         ),
     )
     checkpoint = checkpoint_hooks(turn.storage, on_saved=acknowledge_saved_run) if turn.checkpoints else None
@@ -293,7 +310,7 @@ def _loop_hooks(
         ),
         on_usage_updated=turn.on_usage_updated,
         on_loop_end=(
-            capture_final_request(skill_review_capture, model, model_name=turn.model_name)
+            capture_final_request(skill_review_capture, model, model_name=turn.model_name, config=turn.config)
             if skill_review_capture is not None
             else None
         ),

@@ -43,9 +43,9 @@ def is_scope_summary(message: Message) -> bool:
     return message.meta.compaction_summary == "scope"
 
 
-def mark_summary_follows(prompt: Message) -> None:
-    """Record that the scope's summary replays right after this prompt, where a mid-turn compaction placed it."""
-    prompt.meta = replace(prompt.meta, compaction_summary_follows=True)
+def mark_summary_follows(message: Message) -> None:
+    """Mark a member of the leading stem that the scope summary follows on replay."""
+    message.meta = replace(message.meta, compaction_summary_follows=True)
 
 
 def summary_follows(message: Message) -> bool:

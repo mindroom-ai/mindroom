@@ -11,7 +11,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
 import pytest
+from fastapi import FastAPI, HTTPException, Request
 
+from mindroom.api.app_state import ensure_app_state
 from mindroom.background_tasks import create_background_task, wait_for_background_tasks
 from mindroom.bot_runtime_view import RunPhase
 from mindroom.cancellation import SYNC_RESTART_CANCEL_MSG, current_task_is_process_shutdown
@@ -19,10 +21,15 @@ from mindroom.config.plugin import PluginEntryConfig
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.event_journal import EventClass, EventKind
 from mindroom.hooks import EVENT_AGENT_STARTED, HookRegistry, hook
+from mindroom.hooks.context import service_hook_bindings
+from mindroom.hooks.registry import HookRegistryState
+from mindroom.plugin_http import ClientUser, RoomMessenger
+from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN, SYNC_RESTART_SHUTDOWN, ShutdownBudget
 from mindroom.turn_record import TurnRecord
 from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.journal_helpers import admit_dispatch_event
+from tests.runtime_fakes import ReadyRuntime
 from tests.threading_helpers import (
     ThreadingBehaviorTestBase,
     _make_client_mock,
@@ -575,6 +582,80 @@ class TestBotRunPhase(ThreadingBehaviorTestBase):
         bot.mark_sync_loop_started()
         assert not await self._accepts_waiting_responses(bot)
         assert bot._runtime_view.phase is RunPhase.SHUTTING_DOWN
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stop", ["shutdown", "quiesce"])
+    async def test_open_gate_admits_draining_work_but_refuses_new_work(self, bot: AgentBot, stop: str) -> None:
+        """After either latch, only the replacement fence can use an open gate."""
+        gate = bot.orchestrator.response_admission_gate
+        async with bot.new_work_admission_fence():
+            assert gate.in_flight_response_count == 1
+        if stop == "shutdown":
+            bot.begin_process_shutdown()
+        else:
+            await bot.quiesce_matrix_ingestion()
+        assert not gate.closed
+        async with bot.admission_fence():
+            assert gate.in_flight_response_count == 1
+        with pytest.raises(ResponseAdmissionRefusedError):
+            async with bot.new_work_admission_fence():
+                pytest.fail("new work ran after admission closed")
+        assert gate.close_if_idle()
+        gate.reopen()
+
+    @pytest.mark.asyncio
+    async def test_drain_refuses_new_work_already_waiting_on_the_replacement_gate(self, bot: AgentBot) -> None:
+        """A waiter wakes on a drain without doing work or leaking a replacement slot."""
+        gate = bot.orchestrator.response_admission_gate
+        gate.close()
+        started = asyncio.Event()
+
+        async def start_work() -> None:
+            started.set()
+            async with bot.new_work_admission_fence():
+                pytest.fail("new work ran during a drain")
+
+        waiting = asyncio.create_task(start_work())
+        await asyncio.wait_for(started.wait(), timeout=1)
+        assert not waiting.done()
+        bot._sync_shutdown_budget = ShutdownBudget.start(0.01)
+        await asyncio.wait_for(bot.prepare_for_sync_shutdown(shutdown_intent=SYNC_RESTART_SHUTDOWN), timeout=2)
+        with pytest.raises(ResponseAdmissionRefusedError):
+            await asyncio.wait_for(waiting, timeout=1)
+        gate.reopen()
+        assert gate.close_if_idle()
+        gate.reopen()
+
+    @pytest.mark.asyncio
+    async def test_shutdown_keeps_steward_state_writes_but_refuses_a_new_plugin_post(self, bot: AgentBot) -> None:
+        """A draining hook can finish through the same generation that rejects a fresh HTTP send."""
+        assert isinstance(bot.orchestrator, ReadyRuntime)
+        bot.orchestrator.steward = bot.agent_name
+        bot.running = True
+        client = bot.client
+        assert isinstance(client, AsyncMock)
+        room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
+        client.rooms[room.room_id] = room
+        app = FastAPI()
+        ensure_app_state(app).room_bots = bot.orchestrator.agent_bots
+        messenger = RoomMessenger(
+            ClientUser("@user:localhost"),
+            Request({"type": "http", "app": app}),
+            room.room_id,
+            "sample",
+        )
+        bindings = service_hook_bindings(bot.orchestrator, HookRegistryState(HookRegistry.empty()))
+        assert bindings.room_state_putter is not None
+
+        bot.begin_process_shutdown()
+
+        tags = {"tags": {"done": True}}
+        assert await bindings.room_state_putter(room.room_id, "com.sample.tags", "$thread", tags)
+        client.room_put_state.assert_awaited_once_with(room.room_id, "com.sample.tags", tags, state_key="$thread")
+        with pytest.raises(HTTPException, match="The message could not be sent") as exc:
+            await messenger.notice("new work")
+        assert exc.value.status_code == 503
+        client.room_send.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_a_quiesced_generation_stays_closed_after_its_drain(self, bot: AgentBot) -> None:

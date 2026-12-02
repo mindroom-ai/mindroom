@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 
 from mindroom.api import sandbox_runner as sandbox_runner_module
 from mindroom.api.sandbox_runner_scripts import router as sandbox_runner_scripts_router
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig
 from mindroom.constants import RuntimePaths
@@ -560,18 +561,26 @@ async def test_a_launch_admitted_after_a_reload_binds_the_reloaded_authority(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("backend_name", ["kubernetes", "docker"])
-async def test_launch_sends_live_config_only_to_seeded_workers(tmp_path: Path, backend_name: str) -> None:
-    """Kubernetes script workers mount no config, so the launch carries the allowlisted live config fields."""
+@pytest.mark.parametrize("policy_on", [False, True], ids=["policy-off", "policy-on"])
+async def test_launch_sends_live_config_and_active_policy(tmp_path: Path, backend_name: str, policy_on: bool) -> None:
+    """Kubernetes script workers receive their agents; both backends receive active AI policy on launch."""
     manager, _backend, client = _manager(tmp_path, backend=backend_name, isolated_script_gateway=True)
     context = _context(tmp_path, backend=backend_name, isolated_script_gateway=True)
+    if policy_on:
+        context.config.ai_policy = AIPolicyConfig(default=[])
 
     run = await manager.run(context, source="print('ok')\n")
 
     assert run.state is ScriptRunState.RUNNING
-    expected = runner_config_snapshot(context.runtime_paths, context.config) if backend_name == "kubernetes" else None
+    expected = runner_config_snapshot(context.runtime_paths, context.config)
     assert client.launch_config_snapshots == [expected]
-    if expected is not None:
-        assert set(expected["agents"]) == {"watcher", "analyzer"}
+    policy = {"ai_policy": {"default": []}} if policy_on else {}
+    if backend_name == "docker":
+        assert expected == (policy or None)
+    else:
+        assert expected is not None
+        assert set(cast("dict[str, object]", expected["agents"])) == {"watcher", "analyzer"}
+        assert {key: value for key, value in expected.items() if key == "ai_policy"} == policy
 
 
 async def _wait_for_cancel_request(manager: ScriptRunManager, run_id: str) -> None:

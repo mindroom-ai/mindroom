@@ -7,6 +7,7 @@ import collections
 import typing
 from contextvars import Context
 from dataclasses import dataclass, field, replace
+from hashlib import sha256
 from time import monotonic
 from typing import TYPE_CHECKING, ClassVar, Literal, get_args
 from uuid import uuid4
@@ -81,12 +82,6 @@ def _parse_int(value: int | None, *, default: int, minimum: int) -> int:
     return max(minimum, value)
 
 
-def _parse_optional_int(value: int | None, *, minimum: int) -> int | None:
-    if value is None:
-        return None
-    return max(minimum, value)
-
-
 @dataclass
 class _ClaudeSessionState:
     """Runtime state for one persistent Claude coding session."""
@@ -95,6 +90,7 @@ class _ClaudeSessionState:
     namespace: str
     process: ClaudeProcess
     model: str | None
+    destination_fingerprint: str = field(repr=False)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     created_at: float = field(default_factory=monotonic)
     last_used_at: float = field(default_factory=monotonic)
@@ -142,25 +138,28 @@ class _ClaudeSessionManager:
         session_key: str,
         namespace: str,
         options: ClaudeAgentOptions,
+        fingerprint: str,
     ) -> tuple[_ClaudeSessionState, bool]:
-        """Get an existing session or create a new one for the given key."""
+        """Reuse a session for the same key and destination, or start a replacement."""
         closing = self._close_many([])
         try:
             async with self._lock:
                 existing = self._sessions.get(session_key)
-                if existing is not None:
+                if existing is not None and existing.destination_fingerprint == fingerprint:
                     existing.last_used_at = monotonic()
                     existing.ttl_seconds = self._namespace_ttl_seconds(namespace)
                     return existing, False
 
-                # Evicted sessions close while this one starts, so a shutdown meanwhile waits for their closes.
-                closing = self._close_many(self._evict_if_needed_locked(namespace))
+                # Removed sessions close while this one starts, so a shutdown meanwhile waits for their closes.
+                retired = [self._sessions.pop(session_key)] if existing is not None else []
+                closing = self._close_many(retired + self._evict_if_needed_locked(namespace))
 
                 session = _ClaudeSessionState(
                     key=session_key,
                     namespace=namespace,
                     process=await ClaudeProcess.open(options),
                     model=options.model,
+                    destination_fingerprint=fingerprint,
                     ttl_seconds=self._namespace_ttl_seconds(namespace),
                 )
                 self._sessions[session_key] = session
@@ -394,7 +393,7 @@ class ClaudeAgentTools(Toolkit):
         self.continue_conversation = continue_conversation
         self.allowed_tools = allowed_tools
         self.disallowed_tools = disallowed_tools
-        self.max_turns = _parse_optional_int(max_turns, minimum=1)
+        self.max_turns = max(1, max_turns) if max_turns is not None else None
         self.system_prompt = system_prompt
         self.cli_path = cli_path
         self.session_ttl_minutes = _parse_int(
@@ -542,19 +541,20 @@ class ClaudeAgentTools(Toolkit):
         session_key = self._session_key(session_label=session_label)
 
         stderr_lines: collections.deque[str] = collections.deque(maxlen=_MAX_STDERR_LINES)
-        stderr_callback = self._build_stderr_callback(stderr_lines)
 
         try:
-            session, created = await self._session_manager.get_or_create(
-                session_key,
-                namespace,
-                self._build_options(
-                    stderr_callback,
-                    model=resolved_model,
-                    resume=normalized_resume,
-                    fork_session=fork_session,
-                ),
+            options = self._build_options(
+                self._build_stderr_callback(stderr_lines),
+                model=resolved_model,
+                resume=normalized_resume,
+                fork_session=fork_session,
             )
+            policy = context.config.ai_policy if (context := get_tool_runtime_context()) is not None else None
+            tags = sorted(policy.tool_tags.get("claude_agent", ())) if policy is not None else []
+            # Under policy, only the configured model is part of the destination; the reply's model can change in place.
+            configured_model = (self.model or "").strip() if policy is not None else ""
+            fingerprint = sha256(repr((options.env, configured_model, tags)).encode()).hexdigest()
+            session, created = await self._session_manager.get_or_create(session_key, namespace, options, fingerprint)
             if created:
                 session.stderr_lines = stderr_lines
             elif normalized_resume or fork_session:

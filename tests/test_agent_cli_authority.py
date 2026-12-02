@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import nio
 import pytest
 from pydantic import ValidationError
 
@@ -20,6 +21,7 @@ from mindroom.agent_cli.session import (
     CONFIG_RELOAD_CALL,
     CliAuthenticationError,
     CliCatalogReloadedError,
+    CliOperationError,
     TurnToolBridge,
     cli_turn_owner,
 )
@@ -36,6 +38,13 @@ from mindroom.tool_system.agent_tool_calls import DeferredAgentToolkit, Prepared
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.toolkits import adapt_toolkit
+from tests.access_schema_support import (
+    OBSERVER_USER_ID,
+    joined_members_response,
+    member_event,
+    refresh_memberships,
+    with_responder_access,
+)
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     bind_runtime_paths,
@@ -54,12 +63,13 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_cli.lifetime import CliTurnLifetime
+    from mindroom.agent_cli.session import TurnToolRegistry
     from mindroom.agent_cli.turn import LiveTurnTools
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.toolkits import AdaptedToolkit
 
 
-def _runtime_context(tmp_path: Path) -> ToolRuntimeContext:
+def _runtime_context(tmp_path: Path, *, cli_registry: TurnToolRegistry | None = None) -> ToolRuntimeContext:
     paths = RuntimePaths(
         config_path=tmp_path / "config.yaml",
         config_dir=tmp_path,
@@ -75,6 +85,9 @@ def _runtime_context(tmp_path: Path) -> ToolRuntimeContext:
         ),
         paths,
     )
+    orchestrator = None
+    if cli_registry is not None:
+        orchestrator = SimpleNamespace(config=config, agent_cli_registry=cli_registry, budgets=None)
     return replace(
         make_test_tool_runtime_context(
             agent_name="helper",
@@ -91,6 +104,7 @@ def _runtime_context(tmp_path: Path) -> ToolRuntimeContext:
             runtime_paths=runtime_paths_for(config),
             relations=make_relation_lookup(),
             conversation_reader=make_conversation_reader_mock(),
+            orchestrator=orchestrator,
         ),
         correlation_id="correlation-1",
         membership_turn_id="$driving:example.test",
@@ -521,6 +535,52 @@ def test_protocol_allows_omitted_describe_function_and_still_requires_call_funct
         parse_operation(base_call)
     with pytest.raises(ValidationError):
         parse_operation({**base_call, "function": None})
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api", "enforce_turn_authorization")
+async def test_toolkit_typo_suggestions_follow_live_membership(tmp_path: Path) -> None:
+    runtime = _runtime_context(tmp_path)
+    config = with_responder_access(runtime.config, "helper", current_room_members=True)
+    runtime = replace(runtime, orchestrator=ready_runtime(config, runtime.runtime_paths))
+    memberships = runtime.require_agent_reply_memberships()
+    client = AsyncMock()
+    client.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[runtime.room_id])
+    client.joined_members.return_value = joined_members_response(runtime.room_id, runtime.requester_id)
+    await refresh_memberships(memberships, config, runtime.runtime_paths, client)
+    catalog = _catalog(runtime)
+
+    def check() -> None:
+        pytest.fail("a misspelled toolkit must never run a function")
+
+    await catalog.prepare([adapt_toolkit(Toolkit(name="mcp_ops", tools=[check]), key="mcp_ops")])
+    describe = ToolDescribeOperation(operation="tools.describe", toolkit="ops")
+    async with response_cli_lifetime() as lifetime:
+        owner = _bound_owner(catalog, lifetime, tmp_path)
+        async with owner._window("bash"):
+            for authorized in (True, False):
+                hint = "; did you mean 'mcp_ops'?" if authorized else ""
+                with pytest.raises(CliOperationError) as error:
+                    await owner.operation(window="bash", operation=describe)
+                assert str(error.value) == f"No toolkit 'ops'{hint}"
+                receipt = await owner.operation(
+                    window="bash",
+                    operation=ToolCallOperation(
+                        operation="tools.call",
+                        call_id=uuid4(),
+                        toolkit="mcp_osp",
+                        function="check",
+                    ),
+                )
+                receipt = await settled_receipt(owner, receipt["call_id"])
+                assert receipt["outcome"] == f"No toolkit 'mcp_osp'{hint}"
+                if authorized:
+                    assert memberships.apply_member_event(
+                        config,
+                        runtime.room_id,
+                        member_event(runtime.requester_id, "leave", previous="join"),
+                        control_user_id=OBSERVER_USER_ID,
+                    )
 
 
 @pytest.mark.asyncio

@@ -18,9 +18,18 @@ from yaml.scanner import Scanner
 
 from mindroom import file_watcher
 from mindroom.cli.main import app
+from mindroom.config.load_attempt import load_config_attempt
 from mindroom.config.main import iter_config_validation_messages
-from mindroom.config.runtime import load_config
-from mindroom.config.yaml_includes import ConfigIncludeError, load_yaml_config_source, partial_source_files
+from mindroom.config.runtime import load_config, load_config_or_user_error
+from mindroom.config.yaml_includes import (
+    ConfigIncludeError,
+    ConfigRootTypeError,
+    attach_partial_source_files,
+    load_yaml_config_source,
+    load_yaml_config_source_with_digests,
+    partial_source_files,
+    partial_source_uses_includes,
+)
 from mindroom.constants import resolve_runtime_paths
 from mindroom.orchestrator import _watch_config_task
 from tests.conftest import make_config_reload_lifecycle
@@ -207,9 +216,10 @@ class TestIncludeTags:
         assert data == {"scalar": None, "merged": {"key": "value"}}
         assert (tmp_path / "empty.yaml").resolve() in files
 
-    def test_empty_top_level_config_resolves_to_empty_dict(self, tmp_path: Path) -> None:
-        """An empty top-level config parses to an empty dict, matching yaml.safe_load or {}."""
-        _write(tmp_path / "config.yaml", "")
+    @pytest.mark.parametrize("source", ["", "null\n"])
+    def test_empty_top_level_config_resolves_to_empty_dict(self, tmp_path: Path, source: str) -> None:
+        """An empty or null top-level config parses to an empty dict."""
+        _write(tmp_path / "config.yaml", source)
 
         data, files = load_yaml_config_source(tmp_path / "config.yaml")
 
@@ -540,6 +550,56 @@ class TestIncludeErrors:
 class TestPartialSourceFiles:
     """Failed loads expose the files read before the failure."""
 
+    @pytest.mark.parametrize(
+        ("source", "root_type"),
+        [
+            ("false", "bool"),
+            ("0", "int"),
+            ("[]", "list"),
+            ('""', "str"),
+            ("- a", "list"),
+            ('"text"', "str"),
+            ("42", "int"),
+            ("!include child.yaml", "list"),
+        ],
+    )
+    def test_non_mapping_root_is_a_user_error_with_source_evidence(
+        self,
+        tmp_path: Path,
+        source: str,
+        root_type: str,
+    ) -> None:
+        """All config loaders reject non-mappings while retaining the exact observed topology."""
+        path = _write(tmp_path / "config.yaml", source)
+        files = {path.resolve()}
+        uses_includes = source.startswith("!include")
+        if uses_includes:
+            files.add(_write(tmp_path / "child.yaml", "- a").resolve())
+        runtime_paths = resolve_runtime_paths(config_path=path)
+        diagnostic = f"must be a YAML mapping, got {root_type}"
+
+        with pytest.raises(ConfigIncludeError, match=diagnostic) as exc_info:
+            load_yaml_config_source_with_digests(path)
+        exc = exc_info.value
+        assert isinstance(exc, ConfigRootTypeError)
+        assert exc.tree_fingerprint
+        assert partial_source_files(exc) == files
+        assert partial_source_uses_includes(exc) is uses_includes
+        attach_partial_source_files(exc, frozenset(files))
+        assert partial_source_uses_includes(exc) is uses_includes
+
+        config, error = load_config_or_user_error(runtime_paths)
+        assert config is None
+        assert error is not None
+        assert diagnostic in error
+        attempt = load_config_attempt(runtime_paths)
+        assert attempt.config is None
+        assert isinstance(attempt.error, ConfigIncludeError)
+        assert attempt.source_files == files
+        assert attempt.uses_includes is uses_includes
+        assert attempt.source_fingerprint == exc.tree_fingerprint
+        assert attempt.failure_receipt_fingerprint is None
+
     def test_parse_time_failure_carries_files_read_so_far(self, tmp_path: Path) -> None:
         """A syntax error mid-tree records every file read up to and including the broken one."""
         config_path = _write(tmp_path / "config.yaml", "a: !include good.yaml\nb: !include bad.yaml\n")
@@ -552,6 +612,8 @@ class TestPartialSourceFiles:
         assert partial_source_files(exc_info.value) == frozenset(
             {config_path.resolve(), good.resolve(), bad.resolve()},
         )
+        assert partial_source_uses_includes(exc_info.value) is True
+        assert not isinstance(exc_info.value, ConfigRootTypeError)
 
     def test_validation_time_failure_carries_the_full_file_set(self, tmp_path: Path) -> None:
         """A parsed-but-invalid config exposes the complete source set on the exception."""
@@ -566,6 +628,7 @@ class TestPartialSourceFiles:
         assert files is not None
         assert split_path.resolve() in files
         assert len(files) == 6
+        assert partial_source_uses_includes(exc_info.value) is True
 
 
 class TestRoundTripEquivalence:
@@ -937,17 +1000,17 @@ class TestFailedReloadWatchSet:
         assert lifecycle.watched_source_files == frozenset({config_path.resolve(), new_file.resolve()})
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("root_include", [False, True], ids=["malformed-include", "non-mapping-root"])
     async def test_watch_paths_picks_up_a_fix_to_a_failed_reloads_new_include(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
+        root_include: bool,
     ) -> None:
         """Through the dynamic watcher, fixing only the broken new include triggers the retry."""
         monkeypatch.setattr(file_watcher, "_WATCH_SCAN_INTERVAL_SECONDS", 0.01)
-        config_path = _write(
-            tmp_path / "config.yaml",
-            "models:\n  default:\n    provider: ollama\n    id: test-model\n",
-        )
+        models_source = "models:\n  default:\n    provider: ollama\n    id: test-model\n"
+        config_path = _write(tmp_path / "config.yaml", models_source)
         lifecycle = make_config_reload_lifecycle(resolve_runtime_paths(config_path=config_path))
         await lifecycle._apply_queued_config_reload()
         reloads = asyncio.Event()
@@ -966,21 +1029,27 @@ class TestFailedReloadWatchSet:
         await scans.wait_for_scan_of(config_path)
 
         future_time = time.time() + 5
-        new_file = _write(tmp_path / "agents" / "new.yaml", "code: [unclosed\n")
+        new_file = _write(tmp_path / "agents" / "new.yaml", "- a\n" if root_include else "code: [unclosed\n")
         _write(
             config_path,
-            "agents: !include agents/new.yaml\nmodels:\n  default:\n    provider: ollama\n    id: test-model\n",
+            "!include agents/new.yaml\n" if root_include else f"{models_source}agents: !include agents/new.yaml\n",
         )
         os.utime(new_file, (future_time, future_time))
         os.utime(config_path, (future_time, future_time))
         await asyncio.wait_for(reloads.wait(), timeout=2)
+        assert lifecycle.status.status == "failed"
         assert new_file.resolve() in lifecycle.watched_source_files
 
         # Let the watcher baseline the newly watched file, then fix ONLY it.
         await scans.wait_for_scan_of(new_file)
         reloads.clear()
         future_time += 5
-        _write(new_file, "code:\n  display_name: Code\n  role: Writes code\n")
+        fixed_source = (
+            f"{models_source}agents:\n  code:\n    display_name: Code\n    role: Writes code\n"
+            if root_include
+            else "code:\n  display_name: Code\n  role: Writes code\n"
+        )
+        _write(new_file, fixed_source)
         os.utime(new_file, (future_time, future_time))
         await asyncio.wait_for(reloads.wait(), timeout=2)
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -714,6 +714,7 @@ async def _admit_voice(
         delivery_gateway=cast("Any", SimpleNamespace()),
         readiness=cast("Any", readiness),
         turn_policy=cast("Any", SimpleNamespace(not_for_this_agent=lambda *_a: not may_be_for_me)),
+        room_send_guard=lambda _room_id: nullcontext(),
         active_runs=active_runs,
         **extra_deps,
     )

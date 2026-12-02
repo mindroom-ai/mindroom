@@ -79,6 +79,7 @@ class MessageMeta:
     queued_message_notice: bool | Literal["persisted"] = False
     queued_notice_turn_id: str | None = None
     parent_steering: bool = False
+    runtime_event: Literal["notice", "handoff", "wake"] | None = None
     prompt_update: bool = False
     native_compaction: dict[str, Any] | InvalidStamp | None | Unset = UNSET
     encrypted_replay_reset: str | None = None
@@ -107,6 +108,11 @@ class MessageMeta:
             compaction_summary: Literal["scope", "run"] | None = cast("Literal['scope', 'run']", raw_summary)
         else:
             compaction_summary = None
+        raw_event = pd.get("mindroom_runtime_event")
+        runtime_event = None
+        if raw_event in ("notice", "handoff", "wake"):
+            del pd["mindroom_runtime_event"]
+            runtime_event = cast("Literal['notice', 'handoff', 'wake']", raw_event)
         native: dict[str, Any] | InvalidStamp | None | Unset = UNSET
         if "mindroom_native_compaction" in pd:
             raw_native = pd.pop("mindroom_native_compaction")
@@ -121,6 +127,7 @@ class MessageMeta:
             queued_message_notice=queued_message_notice,
             queued_notice_turn_id=_pop_str(pd, "mindroom_queued_message_notice_response_turn_id"),
             parent_steering=_pop_true(pd, "mindroom_parent_steering"),
+            runtime_event=runtime_event,
             prompt_update=_pop_true(pd, "mindroom_prompt_update"),
             native_compaction=native,
             encrypted_replay_reset=_pop_str(pd, "mindroom_encrypted_replay_reset"),
@@ -150,6 +157,7 @@ class MessageMeta:
                 ("mindroom_queued_message_notice", notice if notice is True or notice == "persisted" else None),
                 ("mindroom_queued_message_notice_response_turn_id", self.queued_notice_turn_id),
                 ("mindroom_parent_steering", True if self.parent_steering else None),
+                ("mindroom_runtime_event", self.runtime_event),
                 ("mindroom_prompt_update", True if self.prompt_update else None),
                 ("mindroom_encrypted_replay_reset", self.encrypted_replay_reset),
                 ("mindroom_compaction_summary", self.compaction_summary),

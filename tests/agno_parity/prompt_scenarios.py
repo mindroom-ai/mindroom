@@ -330,6 +330,7 @@ def _tool_runtime(config: Config, runtime_paths: RuntimePaths, agent_name: str) 
         relations=make_relation_lookup(),
         conversation_reader=make_conversation_reader_mock(),
         orchestrator=SimpleNamespace(
+            config=config,
             agent_cli_registry=TurnToolRegistry(),
             budgets=BudgetMonitor(runtime_paths=runtime_paths, config_provider=lambda: config),
         ),

@@ -7,6 +7,7 @@ import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from mindroom.ai_policy import allowed_tags, require_embedder_allowed
 from mindroom.constants import runtime_env_path
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.sync import get_embedder_api_key, get_ollama_api_key, get_ollama_host, get_openai_base_url
@@ -110,6 +111,7 @@ def create_configured_embedder(
     later. The Vertex AI embedder keeps its retries for every caller: it sends one request per text, and a refresh
     retries a whole file. The Ollama and local embedders do not retry on their own.
     """
+    require_embedder_allowed(config)
     settings = resolve_embedder_settings(config, runtime_paths)
 
     # Provider SDK modules are imported at first construction so only the configured provider's SDK loads (#1436).
@@ -167,5 +169,11 @@ def create_configured_embedder(
 
 
 def embedder_client_signature(config: Config, runtime_paths: RuntimePaths) -> str:
-    """Return a non-secret fingerprint of the concrete runtime client."""
-    return resolve_embedder_settings(config, runtime_paths).client_signature
+    """Fingerprint the runtime client and its embedding permissions without exposing credentials."""
+    accepted = allowed_tags(config.ai_policy, "embedding")
+    payload = (
+        resolve_embedder_settings(config, runtime_paths).client_signature,
+        sorted(config.memory.embedder.tags),
+        None if accepted is None else sorted(accepted),
+    )
+    return hashlib.sha256(json.dumps(payload).encode()).hexdigest()

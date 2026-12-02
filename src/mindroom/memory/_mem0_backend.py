@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, ClassVar, cast
 
+from mindroom.ai_policy import AIPolicyError
 from mindroom.embeddings.errors import EmbedderRequestError, classified_embedder_error
 from mindroom.embeddings.health_state import (
     EmbedderHealthRecorder,
@@ -110,15 +111,6 @@ class _Mem0Store:
     user_ids: tuple[str, ...]
 
 
-@timed("system_prompt_assembly.memory_search.mem0.create_memory_instance")
-async def _create_mem0_memory_instance(
-    store_root: Path,
-    config: Config,
-    create_memory: _MemoryFactory,
-) -> ScopedMemoryCrud:
-    return await create_memory(store_root, config)
-
-
 @timed("system_prompt_assembly.memory_search.mem0.store_search")
 async def _search_mem0_store(
     store: _Mem0Store,
@@ -129,7 +121,7 @@ async def _search_mem0_store(
     results: list[MemoryResult],
 ) -> None:
     """Build one store and add each of its scopes' hits to ``results``; the store, and a local model it loaded, go after."""
-    memory = await _create_mem0_memory_instance(store.root, config, create_memory)
+    memory = await create_memory(store.root, config, needs_llm=False)
     for user_id in store.user_ids:
         payload = await memory.search(
             query,
@@ -181,21 +173,11 @@ class Mem0MemoryBackend:
     ) -> tuple[ScopedMemoryCrud, MemoryResult] | None:
         """Return the store holding one memory of a scope the agent reads, with that memory."""
         for store in self._visible_stores(agent_name, config, execution_identity):
-            if (found := await self._get_in(store, memory_id, config)) is not None:
-                return found
-        return None
-
-    async def _get_in(
-        self,
-        store: _Mem0Store,
-        memory_id: str,
-        config: Config,
-    ) -> tuple[ScopedMemoryCrud, MemoryResult] | None:
-        """Return a store with one memory of a scope the agent reads in it; a store without one goes when this returns."""
-        memory = await self.create_memory(store.root, config)
-        result = await memory.get(memory_id)
-        if isinstance(result, dict) and result.get("user_id") in store.user_ids:
-            return memory, cast("MemoryResult", result)
+            memory = await self.create_memory(store.root, config, needs_llm=False)
+            result = await memory.get(memory_id)
+            if isinstance(result, dict) and result.get("user_id") in store.user_ids:
+                return memory, cast("MemoryResult", result)
+            del memory  # Release this store's embedder before opening the next one.
         return None
 
     async def _record_extraction_usage(
@@ -268,7 +250,8 @@ class Mem0MemoryBackend:
         outcome itself. Mem0's search embeds the query without swallowing
         (verified against mem0ai 2.2.1), so a completed search proves the
         embedder round-tripped and a propagated provider error classifies
-        into a degraded outcome instead of raising. Every scope's search embeds
+        into a degraded outcome instead of raising. Policy denials also degrade
+        the result, without recording a provider health failure. Every scope's search embeds
         the query with the same embedder, so the first failure ends the search
         with the hits found so far. The two stores are searched one at a time,
         each released before the next is built, because each Mem0 instance builds
@@ -280,6 +263,9 @@ class Mem0MemoryBackend:
         for store in self._visible_stores(agent_name, config, execution_identity):
             try:
                 await _search_mem0_store(store, query, config, self.create_memory, limit, results)
+            except AIPolicyError as exc:
+                degraded_reason = str(exc)
+                break
             except Exception as exc:
                 if (degraded_reason := _record_classified_embedder_failure(exc, health_recorder)) is None:
                     raise
@@ -307,7 +293,7 @@ class Mem0MemoryBackend:
     ) -> list[MemoryResult]:
         """List mem0 memories stored for an agent."""
         scope = self._agent_scope(agent_name, config, execution_identity)
-        memory = await self.create_memory(scope.root, config)
+        memory = await self.create_memory(scope.root, config, needs_llm=False)
         return _mem0_results(await memory.get_all(filters={"user_id": scope.user_id}, top_k=limit))
 
     async def get(
@@ -397,6 +383,8 @@ class Mem0MemoryBackend:
         health_recorder = capture_embedder_health_recorder()
         try:
             memory = await self.create_memory(scope.root, config)
+        except AIPolicyError:
+            return
         except Exception as exc:
             if (detail := _record_classified_embedder_failure(exc, health_recorder)) is None:
                 raise

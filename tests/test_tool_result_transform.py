@@ -38,7 +38,6 @@ from mindroom.secret_requests import secret_holder, temporary_secrets
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.invocation import ToolCallContext, client_tool_result, execute_tool_call, run_tool_call
 from mindroom.tool_system.output_files import ToolOutputFilePolicy, ToolOutputFileRequest, finalize_tool_output_file
-from mindroom.tool_system.progress import structured_tool_result
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolFunction, ToolOutcome, ToolValue
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
@@ -212,12 +211,12 @@ async def test_result_transform_releases_only_the_payload_it_checked(scope: str)
         assert ctx.result == value.content
         return checked_text
 
-    with structured_tool_result():
-        outcome = await _model_reads(_registry(check), value)
-        assert client_tool_result(outcome) == {
-            "content": payload if scope == "other-room" else checked_text,
-            "attachments": [{"kind": "image", "mime_type": "image/png"}],
-        }
+    outcome = await _model_reads(_registry(check), value)
+
+    assert client_tool_result(outcome, structured=True) == {
+        "content": payload if scope == "other-room" else checked_text,
+        "attachments": [{"kind": "image", "mime_type": "image/png"}],
+    }
     assert outcome.content == checked_text
     assert outcome.images == (image,)
 

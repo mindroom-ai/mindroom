@@ -36,6 +36,7 @@ from mindroom.tool_system import agent_tool_calls
 from mindroom.tool_system.authoring import Toolkit, current_call, passthrough_tool
 from mindroom.tool_system.declarations import ApprovalAlias, ToolCategory, ToolFileAccess, ToolMetadata
 from mindroom.tool_system.invocation import ToolCall, current_tool_call
+from mindroom.tool_system.progress import structured_tool_result
 from mindroom.tool_system.registry import ToolRegistry
 from mindroom.tool_system.runtime_context import (
     call_progress_sink_scope,
@@ -294,8 +295,14 @@ async def test_sync_async_generators_media_and_generated_functions(tmp_path: Pat
         call.session_state["streamed"] = True
         yield "four"
 
+    picture = ToolValue(
+        content="picture",
+        structured_content={"width": 100},
+        images=(Image(url="https://example.org/image.png"),),
+    )
+
     def media() -> ToolValue:
-        return ToolValue(content="picture", images=(Image(url="https://example.org/image.png"),))
+        return picture
 
     async def search_knowledge_base(query: str) -> str:
         return f"Knowledge about {query}"
@@ -316,10 +323,16 @@ async def test_sync_async_generators_media_and_generated_functions(tmp_path: Pat
         events = await _events(catalog, "ordinary", name, args)
         assert events[-1].kind == "completed"
         assert events[-1].call.result == expected
-    started, media, completed = await _events(catalog, "ordinary", "media")
+    with structured_tool_result():
+        started, media_event, completed = await _events(catalog, "ordinary", "media")
+    assert isinstance(started, agent_tool_calls.AgentToolCallStep)
+    assert isinstance(completed, agent_tool_calls.AgentToolCallStep)
     assert (started.kind, completed.kind) == ("started", "completed")
-    assert isinstance(media, agent_tool_calls.AgentToolCallMedia)
-    assert media.media.images[0].url == "https://example.org/image.png"
+    assert isinstance(media_event, agent_tool_calls.AgentToolCallMedia)
+    assert media_event.media.images == picture.images
+    assert media_event.media.structured_content is None
+    assert completed.structured is not None
+    assert completed.structured.value == picture
     events = await _events(catalog, "agent", "search_knowledge_base", {"query": "binding"})
     assert events[-1].call.result == "Knowledge about binding"
     assert catalog.run.session_state["streamed"] is True
@@ -416,6 +429,19 @@ async def test_catalog_keeps_qualified_names_and_rejects_collisions(tmp_path: Pa
 
 async def _never_materialized() -> AdaptedToolkit:
     pytest.fail("a refused deferred toolkit is never materialized")
+
+
+@pytest.mark.asyncio
+async def test_unknown_toolkit_error_does_not_suggest_unchecked_toolkits(tmp_path: Path) -> None:
+    """Binding alone does not authorize discovery or build deferred suggestions."""
+    catalog = await _catalog(tmp_path, [])
+    catalog.add_deferred(agent_tool_calls.DeferredAgentToolkit("mcp_ops", "Operations", _never_materialized))
+
+    for key, name in (("ops", "ops"), (ToolKey("mcp_osp", "check"), "mcp_osp")):
+        with pytest.raises(agent_tool_calls.UnknownToolkitError) as error:
+            await catalog.bind(key)
+        assert error.value.toolkit == name
+        assert str(error.value) == f"No toolkit {name!r}"
 
 
 @pytest.mark.asyncio

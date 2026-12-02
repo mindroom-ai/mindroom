@@ -98,6 +98,7 @@ class MindRoomLLMClient(LLMClient):
             self._runtime_paths,
             model_name,
             execution_identity=identity,
+            purpose="memory",
         )
         system = "\n\n".join(message.content for message in messages if message.role == "system")
         response = await complete_prompt(

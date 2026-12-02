@@ -10,19 +10,19 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
-from urllib.parse import urlparse
 
 from mindroom.config.schema_hints import ENV_PLACEHOLDER_PATTERN
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.sync import get_api_key_for_provider
-from mindroom.model_defaults import OPENROUTER_BASE_URL_DEFAULT
 from mindroom.providers.credentials import (
     model_api_key,
     model_with_dashboard_key,
     own_api_key,
+    process_env_custom_headers,
     resolve_api_key_reference,
 )
 from mindroom.providers.identity import model_identity
+from mindroom.providers.key_checks import model_uses_probe_origin
 from mindroom.providers.names import ROUTE_PROVIDERS, provider_route
 from mindroom.usage.limit_store import normalize_codex_scope_key
 
@@ -42,8 +42,6 @@ _DISPLAY_OVERRIDES = {
     "zai": "Z.AI",
 }
 _CLI_KINDS: tuple[Literal["claude_code", "codex"], ...] = ("claude_code", "codex")
-_OPENROUTER_ENV_BASE_URLS = {"openai": "OPENAI_BASE_URL", "anthropic": "ANTHROPIC_BASE_URL"}
-_OFFICIAL_OPENROUTER_HOSTS = frozenset({"openrouter.ai", "www.openrouter.ai"})
 
 
 type _ProbeKind = Literal["codex", "claude_code", "openrouter", "payg", "unsupported"]
@@ -85,22 +83,6 @@ def _bearer_token(value: object) -> str | None:
     return _clean_secret(parts[1]) if len(parts) == 2 and parts[0].lower() == "bearer" else None
 
 
-def _is_official_openrouter_host(route: str, model_config: ModelConfig, runtime_paths: RuntimePaths) -> bool:
-    if route not in {"openrouter", "openai", "anthropic"}:
-        return False
-    authored = _client_params(model_config).get("base_url") or (model_config.extra_kwargs or {}).get("base_url")
-    if isinstance(authored, str) and authored.strip():
-        url: str | None = authored.strip()
-    elif route == "openrouter":
-        url = OPENROUTER_BASE_URL_DEFAULT
-    else:
-        url = get_secret_from_env(_OPENROUTER_ENV_BASE_URLS[route], runtime_paths=runtime_paths)
-    if not isinstance(url, str) or not url.strip():
-        return False
-    parsed = urlparse(url.strip())
-    return parsed.scheme == "https" and (parsed.hostname or "").lower() in _OFFICIAL_OPENROUTER_HOSTS
-
-
 def _find_header(layers: tuple[object, ...], header_name: str) -> object:
     target = header_name.lower()
     for layer in layers:
@@ -111,16 +93,6 @@ def _find_header(layers: tuple[object, ...], header_name: str) -> object:
     return _Sentinel.MISSING
 
 
-def _anthropic_env_headers(runtime_paths: RuntimePaths) -> list[tuple[str, str]] | Literal[_Sentinel.UNREADABLE]:
-    raw = runtime_paths.process_env.get("ANTHROPIC_CUSTOM_HEADERS")
-    if not isinstance(raw, str) or not (stripped := raw.strip()):
-        return []
-    if ENV_PLACEHOLDER_PATTERN.fullmatch(stripped):
-        return _Sentinel.UNREADABLE
-    pairs = [(parts[0].strip(), parts[1].strip()) for line in raw.split("\n") if len(parts := line.split(":", 1)) == 2]
-    return [(k, v) for k, v in pairs if k]
-
-
 def _auth_header_token(
     route: str,
     model_config: ModelConfig,
@@ -128,24 +100,23 @@ def _auth_header_token(
 ) -> str | None | Literal[_Sentinel.UNREADABLE]:
     extra, cp = model_config.extra_kwargs or {}, _client_params(model_config)
     req_params = extra.get("request_params")
-    req_headers = (
-        req_params["extra_headers"]
-        if isinstance(req_params, Mapping) and "extra_headers" in req_params
-        else extra.get("extra_headers")
-    )
-    if route == "anthropic":
-        default_headers = (
-            extra.get("default_headers") if extra.get("default_headers") is not None else cp.get("default_headers")
-        )
-        env_headers: list[tuple[str, str]] | Literal[_Sentinel.UNREADABLE] = _anthropic_env_headers(runtime_paths)
-    else:
-        default_headers = cp["default_headers"] if "default_headers" in cp else extra.get("default_headers")
-        env_headers = []
-    if env_headers is _Sentinel.UNREADABLE:
+    req_headers = extra.get("extra_headers")
+    if isinstance(req_params, Mapping):
+        req_headers = req_params.get("extra_headers", req_headers)
+    default_headers = extra.get("default_headers")
+    if route != "anthropic" or default_headers is None:
+        default_headers = cp.get("default_headers", default_headers)
+    _, env_headers = process_env_custom_headers(route, runtime_paths, cp)
+    if env_headers is None:
         return _Sentinel.UNREADABLE
     layers: tuple[object, ...] = (req_headers, default_headers, env_headers)
+    header_parsers = (
+        (("authorization", _bearer_token), ("x-api-key", _clean_secret))
+        if route == "anthropic"
+        else (("authorization", _bearer_token),)
+    )
     found: set[str] = set()
-    for name, parser in (("authorization", _bearer_token), ("x-api-key", _clean_secret)):
+    for name, parser in header_parsers:
         raw = _find_header(layers, name)
         if raw is _Sentinel.MISSING:
             continue
@@ -157,7 +128,7 @@ def _auth_header_token(
 
 def _anthropic_auth_token(candidate: ModelConfig, runtime_paths: RuntimePaths) -> str | _Sentinel:
     extra, cp = candidate.extra_kwargs or {}, _client_params(candidate)
-    raw = cp.get("auth_token") if "auth_token" in cp else extra.get("auth_token")
+    raw = cp.get("auth_token", extra.get("auth_token"))
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return _Sentinel.MISSING
     if isinstance(raw, str) and (match := ENV_PLACEHOLDER_PATTERN.fullmatch(raw.strip())):
@@ -198,16 +169,20 @@ def _resolve_openrouter_key(
     runtime_paths: RuntimePaths,
 ) -> str | None | Literal[_Sentinel.UNREADABLE]:
     """Resolve an OpenRouter-hosted model's exact API key, None if missing, or UNREADABLE if ambiguous."""
-    header_token = _auth_header_token(route, model_config, runtime_paths)
-    if header_token is _Sentinel.UNREADABLE:
-        return _Sentinel.UNREADABLE
     candidate = model_config
     with suppress(OSError, ValueError):
         candidate = model_with_dashboard_key(model_key, candidate, runtime_paths)
     candidate = resolve_api_key_reference(candidate, runtime_paths)
+    # Keyed SDK routes cannot send even an Authorization override until their client has a usable key.
+    resolved_key = None if route == "anthropic" else _clean_secret(model_api_key(candidate, runtime_paths))
+    if route != "anthropic" and resolved_key is None:
+        return None
+    header_token = _auth_header_token(route, model_config, runtime_paths)
+    if header_token is _Sentinel.UNREADABLE:
+        return _Sentinel.UNREADABLE
     if route == "anthropic":
         return _resolve_anthropic_openrouter_key(candidate, header_token, runtime_paths)
-    return header_token if header_token is not None else _clean_secret(model_api_key(candidate, runtime_paths))
+    return header_token if header_token is not None else resolved_key
 
 
 def _resolve_cli_scope(cli_path: str | None) -> tuple[str | None, str]:
@@ -253,7 +228,11 @@ def discover_accounts(config: Config, runtime_paths: RuntimePaths) -> list[Accou
             raw_cli = extra.get("cli_path") if isinstance(extra.get("cli_path"), str) else None
             target, scope = _resolve_cli_scope(raw_cli)
             _, keys, ukeys = grouped["claude_code"].setdefault(scope, (target, [], set()))
-        elif _is_official_openrouter_host(route, mc, runtime_paths):
+        elif route in {"openrouter", "openai", "anthropic"} and model_uses_probe_origin(
+            mc,
+            "openrouter",
+            runtime_paths=runtime_paths,
+        ):
             resolved = _resolve_openrouter_key(route, model_key, mc, runtime_paths)
             if resolved is _Sentinel.UNREADABLE:
                 keys, ukeys = unprobed.setdefault(("openrouter", "openrouter:custom"), ([], set()))

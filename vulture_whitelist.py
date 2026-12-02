@@ -1,5 +1,7 @@
 # ruff: noqa: D100, B018, F821
 # Names vulture would otherwise report as unused (tests/test_vulture_whitelist.py keeps every entry needed); each comment names where vulture reported it.
+_._canonical_tool_tags  # Pydantic field validator (src/mindroom/config/ai_policy.py)
+_._require_restrictions  # Pydantic model validator (src/mindroom/config/ai_policy.py)
 _.validate_personal_rooms  # Pydantic model validator (src/mindroom/config/main.py)
 _.validate_personal_agent_templates  # Pydantic model validator (src/mindroom/config/main.py)
 _.validate_budgets  # Pydantic model validator (src/mindroom/config/main.py)
@@ -57,6 +59,7 @@ shared_worker_opt_in  # Egress OAuth status field reported by the egress APIs (s
 read_only_supported  # Egress service row field reported by the egress APIs (src/mindroom/api/egress_credentials.py)
 acknowledge_approval_bypass  # Request body field that enabling account use requires (src/mindroom/api/egress_status.py)
 inactive_services  # JSON response field consumed by the personal egress page (src/mindroom/api/egress_credentials.py)
+reconnect_to_enable  # JSON response field of an OAuth connection's status (src/mindroom/api/oauth.py)
 scope_agents  # JSON response field consumed by the personal egress page (src/mindroom/api/egress_credentials.py)
 placeholder_names  # JSON response field consumed by the personal egress page (src/mindroom/api/egress_credentials.py)
 shared_agents  # JSON response field consumed by the dashboard Agent Keys panel (src/mindroom/api/egress_broker.py)
@@ -541,4 +544,6 @@ _.prompt_cache_idle_estimate  # Planner context read by plugins (src/mindroom/ho
 _.is_regeneration  # Planner context read by plugins (src/mindroom/hooks/context.py)
 _.is_rerun  # Planner context read by plugins (src/mindroom/hooks/context.py)
 _.request_rerun  # Reaction context method called by plugins (src/mindroom/hooks/context.py)
+config_ai_policy  # Typer command (src/mindroom/cli/config.py)
+_Mem0NoLLM  # Loaded by string path (src/mindroom/memory/config.py)
 _.code_mode  # Toolkit discovers @tool methods at construction (src/mindroom/custom_tools/code_mode.py)

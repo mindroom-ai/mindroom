@@ -36,7 +36,33 @@ final class DesktopBridgeProtocolTests: XCTestCase {
 
         XCTAssertEqual(status.config.fileRoots, [])
         XCTAssertFalse(status.config.shellEnabled)
+        XCTAssertNil(status.config.controllers)
         XCTAssertEqual(status.shell, DesktopShellStatus())
+    }
+
+    func testConfigDistinguishesExplicitControllersFromAnOlderHelper() throws {
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: Self.completeStatusData) as? [String: Any])
+        var config = try XCTUnwrap(object["config"] as? [String: Any])
+        let legacy = try JSONDecoder().decode(DesktopStatus.self, from: Self.completeStatusData)
+        XCTAssertNil(legacy.config.controllers)
+
+        func decodeWithControllers(_ controllers: [[String: Any]]) throws -> [DesktopControllerConfigStatus]? {
+            config["controllers"] = controllers
+            object["config"] = config
+            return try JSONDecoder().decode(DesktopStatus.self, from: JSONSerialization.data(withJSONObject: object)).config.controllers
+        }
+        XCTAssertEqual(try decodeWithControllers([]), [])
+        XCTAssertEqual(try decodeWithControllers([
+            ["controller_key": "first", "user_id": "@first:example.org", "device_id": "A", "ed25519": "one",
+             "allowed_requester_ids": ["@me:example.org"], "allowed_agent_names": ["assistant"]],
+            ["user_id": "@second:example.org", "device_id": "B", "ed25519": "two",
+             "allowed_requester_ids": ["@other:example.org"], "allowed_agent_names": ["researcher"]],
+        ]), [
+            DesktopControllerConfigStatus(controllerKey: "first", userID: "@first:example.org", deviceID: "A", ed25519: "one",
+                                          allowedRequesterIDs: ["@me:example.org"], allowedAgentNames: ["assistant"]),
+            DesktopControllerConfigStatus(controllerKey: nil, userID: "@second:example.org", deviceID: "B", ed25519: "two",
+                                          allowedRequesterIDs: ["@other:example.org"], allowedAgentNames: ["researcher"]),
+        ])
     }
 
     func testDecodesFolderRootsPendingShellCommandAndHandles() throws {
@@ -44,10 +70,15 @@ final class DesktopBridgeProtocolTests: XCTestCase {
         var config = try XCTUnwrap(object["config"] as? [String: Any])
         config["file_roots"] = ["/Users/test/Projects"]
         config["shell_enabled"] = true
+        config["controllers"] = [[
+            "controller_key": "controller-1", "user_id": "@controller:example.org", "device_id": "CLOUD",
+            "ed25519": "key", "allowed_requester_ids": ["@me:example.org"], "allowed_agent_names": ["assistant"],
+        ]]
         object["config"] = config
         object["shell"] = [
             "enabled": true,
             "pending": [
+                "approval_id": "approval:7", "controller_key": "controller-1",
                 "request_id": "shell-7", "requester_id": "@me:example.org", "agent_name": "assistant",
                 "command": "ls -la", "cwd": "/Users/test", "expires_at_ms": 1_900_000_000_000,
             ],
@@ -64,10 +95,16 @@ final class DesktopBridgeProtocolTests: XCTestCase {
 
         XCTAssertEqual(status.config.fileRoots, ["/Users/test/Projects"])
         XCTAssertTrue(status.config.shellEnabled)
+        XCTAssertEqual(status.config.controllers, [DesktopControllerConfigStatus(
+            controllerKey: "controller-1", userID: "@controller:example.org", deviceID: "CLOUD", ed25519: "key",
+            allowedRequesterIDs: ["@me:example.org"], allowedAgentNames: ["assistant"]
+        )])
         XCTAssertEqual(status.shell.pending, DesktopShellRequest(
-            requestID: "shell-7", requesterID: "@me:example.org", agentName: "assistant",
+            approvalID: "approval:7", requestID: "shell-7", controllerKey: "controller-1",
+            requesterID: "@me:example.org", agentName: "assistant",
             command: "ls -la", cwd: "/Users/test", expiresAtMilliseconds: 1_900_000_000_000
         ))
+        XCTAssertEqual(status.shell.pending?.id, "approval:7")
         XCTAssertEqual(status.shell.handles, [DesktopShellHandle(
             handle: "handle-1", requesterID: "@me:example.org", agentName: "assistant",
             commandPreview: "sleep 100", elapsedSeconds: 12.5, state: "running"
@@ -77,6 +114,20 @@ final class DesktopBridgeProtocolTests: XCTestCase {
         XCTAssertEqual(remaining, 251, "The bridge already rounds the lease up to whole seconds")
         let reencoded = try JSONDecoder().decode(DesktopStatus.self, from: JSONEncoder().encode(status))
         XCTAssertEqual(reencoded, status)
+    }
+
+    func testShellRequestRequiresNonblankApprovalIDButNotControllerKey() throws {
+        var payload: [String: Any] = [
+            "approval_id": "approval:1", "request_id": "shell-1", "requester_id": "@me:example.org",
+            "agent_name": "assistant", "command": "ls", "cwd": "/Users/test", "expires_at_ms": 1_900_000_000_000,
+        ]
+        let decoder = JSONDecoder()
+        let request = try decoder.decode(DesktopShellRequest.self, from: JSONSerialization.data(withJSONObject: payload))
+        XCTAssertEqual(request.controllerKey, "")
+        payload.removeValue(forKey: "approval_id")
+        XCTAssertThrowsError(try decoder.decode(DesktopShellRequest.self, from: JSONSerialization.data(withJSONObject: payload)))
+        payload["approval_id"] = " \t\n"
+        XCTAssertThrowsError(try decoder.decode(DesktopShellRequest.self, from: JSONSerialization.data(withJSONObject: payload)))
     }
 
     func testHydratesPersistedBrowserSettingsBeforeSaving() throws {

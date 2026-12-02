@@ -6,6 +6,7 @@ from typing import Annotated, Any, Literal, Self
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from mindroom.config.ai_policy import AITags  # noqa: TC001 - Pydantic needs the runtime type
 from mindroom.config.legacy_fields import (
     RETIRED_AUTO_FLUSH_FIELDS,
     RETIRED_MEMORY_FIELDS,
@@ -18,6 +19,9 @@ from mindroom.providers.names import normalized_provider_name
 
 MemoryBackend = Literal["mem0", "file", "none"]
 _MemorySearchMode = Literal["keyword", "semantic"]
+
+# Rerankers that passed the file-memory recall benchmark and are used when ``memory.search.rerank`` is unset.
+_RERANK_BY_DEFAULT_PROVIDERS = frozenset({"openai_decisions", "typesafe"})
 
 # The memory.embedder.config fields each provider other than openai, which reads them all, may set.
 _EMBEDDER_FIELDS_BY_PROVIDER = {
@@ -82,6 +86,12 @@ class MemorySearchConfig(BaseModel):
         ),
     )
 
+    def uses_reranker(self, provider: str) -> bool:
+        """Return whether semantic file-memory search uses the configured reranker."""
+        return self.mode == "semantic" and (
+            self.rerank if self.rerank is not None else provider in _RERANK_BY_DEFAULT_PROVIDERS
+        )
+
 
 class AgentMemorySearchConfig(BaseModel):
     """Optional per-agent override for file-backed memory search."""
@@ -106,6 +116,7 @@ class _MemoryEmbedderConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    tags: AITags = Field(default_factory=list, description="AI policy tags for this embedding backend")
     provider: str = Field(
         default="openai",
         description="Embedder provider (openai, ollama, huggingface, sentence_transformers, vertex_ai, etc)",
@@ -142,12 +153,18 @@ class _MemoryLLMConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    tags: AITags = Field(default_factory=list, description="AI policy tags for this memory extraction model")
     provider: str = Field(default="ollama", description="LLM provider (ollama, openai, openrouter, anthropic)")
     config: dict[str, Any] = Field(
         default_factory=dict,
         description="Provider-specific LLM config; may include credentials",
         json_schema_extra=dashboard_hint(secret=True),
     )
+
+    @property
+    def uses_shared_provider_key(self) -> bool:
+        """Whether MindRoom supplies the provider's shared credential to Mem0."""
+        return self.provider in {"openai", "openrouter", "anthropic"}
 
     @field_validator("provider")
     @classmethod
