@@ -74,6 +74,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.history.request_size import RequestSize, RequestSizer
     from mindroom.history.summary_call import SummaryUsageRecorder
+    from mindroom.history.tool_output_lookup import ToolOutputReader
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import (
         CompactionLifecycle,
@@ -334,6 +335,7 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
             replace(state.request(rewritten), native_compaction=None),
         ),
         hook_mode=hook_mode,
+        tool_output_reader=state.run.tool_output_reader,
     )
     if fold is None:
         compaction.stopped = True
@@ -476,6 +478,7 @@ async def _summarize(
     size_request: Callable[[list[Message]], int],
     *,
     hook_mode: CompactionMode = "auto",
+    tool_output_reader: ToolOutputReader | None = None,
 ) -> _Fold | None:
     """Fold the history and every exchange of the turn into a summary and rewrite the request.
 
@@ -542,6 +545,8 @@ async def _summarize(
                     compacted_run_count=compacted_run_count,
                 )
                 _apply_rewrite(messages, rewritten, layout, record, mark_stem=False)
+                if tool_output_reader is not None:
+                    tool_output_reader.remember_run_local_fold(layout.folded)
                 await emit_compaction_hook(
                     event_name=EVENT_COMPACTION_AFTER,
                     scope=compaction.scope,

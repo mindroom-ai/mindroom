@@ -134,7 +134,6 @@ def resolve_exact_team_members(
             knowledge=knowledge[agent_name],
             plugins=plugins,
             include_interactive_questions=False,
-            include_tool_output_lookup=False,
             outside_matrix=outside_matrix,
             refresh_scheduler=refresh_scheduler,
             supports_native_tool_approval=supports_native_tool_approval,

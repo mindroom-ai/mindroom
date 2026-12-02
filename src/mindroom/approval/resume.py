@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal import ApprovalCall
+    from mindroom.history.tool_output_lookup import ToolOutputReader
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import HistoryScope, ResolvedHistorySettings, ResolvedReplayPlan
     from mindroom.llm.events import RunEvent
@@ -97,6 +98,7 @@ def resume_inputs(
     model_name: str,
     history_scope: HistoryScope | None,
     compaction_requests: set[HistoryScope] | None = None,
+    tool_output_reader: ToolOutputReader | None = None,
 ) -> tuple[list[Message], Callable[[str], RunContext]]:
     """Return the resume request of ``paused`` where ``storage`` stores it, and the context of its resumed run.
 
@@ -116,7 +118,7 @@ def resume_inputs(
             history_scope=history_scope,
             model_name=model_name,
             compaction_requests=set() if compaction_requests is None else compaction_requests,
-            tool_output_reader=bind_tool_output_reader(storage),
+            tool_output_reader=tool_output_reader or bind_tool_output_reader(storage),
         ),
     )
 
@@ -135,6 +137,7 @@ def resume_from_session(
     request_template: ModelRequest,
     model_name: str,
     compaction_requests: set[HistoryScope] | None = None,
+    tool_output_reader: ToolOutputReader | None = None,
 ) -> AsyncIterator[RunEvent]:
     """Resume ``paused`` where ``storage`` stores it with ``decisions``: the history ``plan`` replays, then the request.
 
@@ -151,6 +154,7 @@ def resume_from_session(
         model_name=model_name,
         history_scope=None,
         compaction_requests=compaction_requests,
+        tool_output_reader=tool_output_reader,
     )
     return resume_agent(
         spec,

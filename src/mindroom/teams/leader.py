@@ -7,6 +7,7 @@ resume continues a paused one, so both run the leader the same way.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_loop.spec import RunContext
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import LoopHooks
     from mindroom.config.main import Config
     from mindroom.delegation.cost import SubagentCost
+    from mindroom.history.tool_output_lookup import ToolOutputReader
     from mindroom.history.types import HistoryScope, PreparedHistoryState, ResolvedReplayPlan
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest
@@ -50,6 +52,11 @@ class LeaderRun:
     model_name: str
     compaction_requests: set[HistoryScope] = field(default_factory=set)
     on_usage_updated: TeamUsageHook | None = None
+    include_folded_tool_outputs: bool = False
+
+    @cached_property
+    def _tool_output_reader(self) -> ToolOutputReader:
+        return bind_tool_output_reader(self.storage, include_folded=self.include_folded_tool_outputs)
 
     def start(
         self,
@@ -72,7 +79,7 @@ class LeaderRun:
                 history_scope=self.storage.scope,
                 model_name=self.model_name,
                 compaction_requests=self.compaction_requests,
-                tool_output_reader=bind_tool_output_reader(self.storage),
+                tool_output_reader=self._tool_output_reader,
             ),
             hooks=self.hooks,
             persist=persist_into(records, self.storage, on_saved=acknowledge_saved_run),
@@ -99,6 +106,7 @@ class LeaderRun:
             model_name=self.model_name,
             history_scope=self.storage.scope,
             compaction_requests=self.compaction_requests,
+            tool_output_reader=self._tool_output_reader,
         )
         return continue_team(
             self.built.spec,

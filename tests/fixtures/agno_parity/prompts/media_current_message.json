@@ -115,13 +115,13 @@
         },
         {
           "name": "read_tool_output",
-          "description": "Read pruned tool output from this conversation. Page by character offset or search for literal text.",
+          "description": "Read pruned or compacted tool output. Omit tool_call_id to search across outputs by query.",
           "parameters": {
             "type": "object",
             "properties": {
               "tool_call_id": {
                 "type": "string",
-                "description": "Tool call ID from the pruned output placeholder."
+                "description": "Tool call ID from a placeholder, summary, or search result."
               },
               "offset": {
                 "type": "integer",
@@ -137,12 +137,10 @@
               },
               "message_id": {
                 "type": "string",
-                "description": "Message ID from the placeholder, required if the call ID is ambiguous."
+                "description": "Message ID from the placeholder or search result, if the call ID is ambiguous."
               }
             },
-            "required": [
-              "tool_call_id"
-            ]
+            "required": []
           }
         }
       ],

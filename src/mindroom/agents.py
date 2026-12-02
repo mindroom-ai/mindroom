@@ -2046,7 +2046,7 @@ def team_background_jobs(
 
 
 def team_tool_output_toolkit() -> AdaptedToolkit:
-    """Return the lookup toolkit shared by an agent run and the team leader's own calls."""
+    """Return the runtime toolkit for recalling tool results from compaction or pruning."""
     return adapt_toolkit(ReadToolOutputTools(), key=READ_TOOL_OUTPUT_NAME, registered=READ_TOOL_OUTPUT_NAME)
 
 
@@ -2378,8 +2378,8 @@ def create_agent(
             attaches directly instead of through mindroom-agent.
         worker_sandbox: Kubernetes sandbox isolation config for sandboxed subagents; builds an
             allowlisted prompt and strips ambient context, memory, skills, and knowledge.
-        include_tool_output_lookup: Offer scoped lookup of pruned tool results beside other tools. Team members
-            and voice calls don't own the conversation replay, so those builds pass False.
+        include_tool_output_lookup: Offer tool output recall beside other tools. Team members can recall only their
+            own run-local folds, and voice calls disable the tool.
 
     Returns:
         The agent build the agent loop runs.

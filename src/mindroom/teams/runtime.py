@@ -30,6 +30,7 @@ from mindroom.agent_loop.run import (
 )
 from mindroom.agent_loop.tools import PreparedTools, sorted_specs, tool_result_content
 from mindroom.history.request_messages import build_resume_request
+from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
@@ -383,7 +384,12 @@ class _MemberRuns:
 
     def _member_context(self, run_id: str) -> RunContext:
         """Return a member run's context: the team run's, so its tools share the team's state, under its own run id."""
-        return replace(self.ctx, run_id=run_id, parent_run_id=self.record.run_id, tool_output_reader=None)
+        return replace(
+            self.ctx,
+            run_id=run_id,
+            parent_run_id=self.record.run_id,
+            tool_output_reader=bind_tool_output_reader(None),
+        )
 
     async def _persist(self, record: RunRecord) -> None:
         # The team keeps member runs in the order they first ended; a member resumed within the run ends twice, and

@@ -4726,7 +4726,13 @@ depends_on = [
 [[modules]]
 path = "mindroom.history.tool_output_lookup"
 depends_on = ["mindroom.history.tool_pruning", "mindroom.session_storage.types"]
-visibility = ["mindroom.agent_cli.cli_approval_recovery", "mindroom.ai", "mindroom.approval.resume", "mindroom.teams"]
+visibility = [
+    "mindroom.agent_cli.cli_approval_recovery",
+    "mindroom.ai",
+    "mindroom.approval.resume",
+    "mindroom.teams",
+    "mindroom.teams.runtime",
+]
 
 [[modules]]
 path = "mindroom.history.tool_pruning"
@@ -6104,6 +6110,7 @@ path = "mindroom.teams.runtime"
 depends_on = [
     "mindroom.agent_loop",
     "mindroom.history.request_messages",
+    "mindroom.history.tool_output_lookup",
     "mindroom.llm",
     "mindroom.teams.delegate_tools",
     "mindroom.tool_system.context_bound_streams",

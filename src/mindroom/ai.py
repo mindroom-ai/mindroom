@@ -148,6 +148,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import DelegationChild
     from mindroom.history.request_messages import TurnMessages
+    from mindroom.history.tool_output_lookup import ToolOutputReader
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import PreparedHistoryState, ScopeSummary
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
@@ -639,7 +640,7 @@ async def _start_agent_run(
         metadata=attempt.metadata,
         session=storage.session,
         model_name=prepared.runtime_model_name,
-        tool_output_reader=bind_tool_output_reader(storage),
+        tool_output_reader=bind_tool_output_reader(storage, include_folded=True),
     )
     spec = prepared.spec
     hooks = _agent_loop_hooks(run_context, storage, on_usage_updated=on_usage_updated)
@@ -684,6 +685,7 @@ async def _start_agent_run(
             storage=storage,
             terminal=terminal,
             compaction_requests=run.compaction_requests,
+            tool_output_reader=run.tool_output_reader,
         ),
         agent_name=run_context.agent_name,
         run_child=run_delegated_child_response,
@@ -715,6 +717,7 @@ class _TurnRunContinuation:
     storage: RunStorage
     terminal: TerminalRecord[RunRecord]
     compaction_requests: set[HistoryScope] | None = None
+    tool_output_reader: ToolOutputReader | None = None
 
     def events(self, paused: RunRecord, decisions: ResumeDecisions) -> AsyncIterator[RunEvent]:
         """Resume ``paused`` with ``decisions``; the stream ends as ``resume_from_session``'s does."""
@@ -732,6 +735,7 @@ class _TurnRunContinuation:
             persist=persist_into(self.terminal, self.storage),
             request_template=self.run_context.request_template,
             compaction_requests=self.compaction_requests,
+            tool_output_reader=self.tool_output_reader,
         )
 
 

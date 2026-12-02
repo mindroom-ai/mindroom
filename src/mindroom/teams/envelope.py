@@ -280,6 +280,7 @@ def _leader_run(
         ),
         model_name=prepared.runtime_model_name,
         on_usage_updated=on_usage_updated,
+        include_folded_tool_outputs=True,
     )
 
 

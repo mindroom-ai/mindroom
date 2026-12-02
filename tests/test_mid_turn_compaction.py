@@ -20,6 +20,7 @@ from mindroom.agent_loop.model_loop import LoopHooks, LoopState, SendRequest
 from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.agents import team_tool_output_toolkit
 from mindroom.ai import ai_response
 from mindroom.approval.receipt import approval_receipt_hook
 from mindroom.approval.receipt_readers import approval_receipt_context
@@ -49,6 +50,7 @@ from mindroom.history.storage import (
     with_force_compaction,
 )
 from mindroom.history.summary_message import is_compaction_summary, is_scope_summary, summary_follows
+from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import (
     CompactionLifecycleFailure,
@@ -302,6 +304,10 @@ async def _run(
             user_id=user_id,
             metadata=metadata,
             model_name="default",
+            tool_output_reader=bind_tool_output_reader(
+                RunStorage(store, session, TEST_AGENT_SCOPE),
+                include_folded=True,
+            ),
         ),
         hooks=LoopHooks(before_request=(*agent.before_request, compaction_hook)),
         persist=persist,
@@ -402,6 +408,83 @@ async def test_run_local_tool_loop_compacts_and_finishes(
     assert all(message.role != "assistant" for message in compacted.messages)
     stored_roles = [message.role for message in output.messages]
     assert stored_roles.count("tool") < 5
+
+
+@pytest.mark.asyncio
+async def test_run_local_fold_keeps_verbatim_tool_output_recallable(
+    tmp_path: Path,
+    summary_calls: SummaryCalls,
+) -> None:
+    config, paths = _config(tmp_path, context_window=48_000)
+    model = ScriptedModel(
+        [
+            calls(tool_call("_ping", "source")),
+            calls(tool_call("compact_context", "fold")),
+            calls(
+                tool_call("read_tool_output", "direct", tool_call_id="source"),
+                tool_call("read_tool_output", "search", query="PONG"),
+            ),
+            answer("Done"),
+        ],
+    )
+    runtime, _observed = _observed_compaction_hooks(config, paths)
+    with tool_runtime_context(runtime):
+        await _run(
+            _Agent(
+                model,
+                config,
+                paths,
+                tools=[_ping],
+                extra_toolkits=(
+                    _compact_context_toolkit(config, paths),
+                    team_tool_output_toolkit(),
+                ),
+            ),
+            "Compact and retrieve",
+        )
+    assert len(summary_calls.inputs) == 1
+    assert all(message.tool_call_id != "source" for message in model.requests[-1].messages)
+    results = {m.tool_call_id: m.get_content_string() for m in model.requests[-1].messages if m.role == "tool"}
+    assert "pong" in results["direct"]
+    assert "pong" in results["search"]
+    assert "tool_call_id=source" in results["search"]
+
+
+@pytest.mark.asyncio
+async def test_scoped_mid_turn_fold_is_recallable_after_the_run_becomes_visible(
+    tmp_path: Path,
+    summary_calls: SummaryCalls,
+) -> None:
+    config, paths = _config(tmp_path, context_window=48_000)
+    storage = seeded_storage(config, paths)
+    model = ScriptedModel(
+        [
+            calls(tool_call("_ping", "source")),
+            calls(tool_call("compact_context", "fold")),
+            answer("Folded"),
+        ],
+    )
+    runtime, _observed = _observed_compaction_hooks(config, paths)
+    with tool_runtime_context(runtime):
+        record = await _run(
+            _scoped_agent(
+                model,
+                config,
+                paths,
+                storage,
+                tools=[_ping],
+                extra_toolkits=(_compact_context_toolkit(config, paths),),
+            ),
+            "Please compact",
+        )
+    assert len(summary_calls.inputs) == 1
+    assert all(message.tool_call_id != "source" for message in record.messages)
+    followup = ScriptedModel([calls(tool_call("read_tool_output", "read", tool_call_id="source")), answer("Done")])
+    await _run(
+        _scoped_agent(followup, config, paths, storage, extra_toolkits=(team_tool_output_toolkit(),)),
+        "Recall it",
+    )
+    assert any(m.tool_call_id == "read" and "pong" in m.get_content_string() for m in followup.requests[-1].messages)
 
 
 @pytest.mark.asyncio
