@@ -247,7 +247,7 @@ def job_turn_restrictions(job: BackgroundJob) -> TurnRestrictions:
     """Read the denials a job passes on to its continuations."""
     adapter = job.adapter
     if JOB_TURN_RESTRICTIONS_KEY in adapter:
-        return parse_turn_restrictions(adapter[JOB_TURN_RESTRICTIONS_KEY]).derived()
+        return parse_turn_restrictions(adapter[JOB_TURN_RESTRICTIONS_KEY], allow_none=True).derived()
 
     # LEGACY_COMPAT: Jobs through v2026.12.83 record watch provenance in `watch_hook_source`
     # or `source_turn.hook_source`; union their denials only when the canonical policy is absent.
@@ -283,7 +283,7 @@ def job_visible_to_current_follow_up(job: BackgroundJob) -> bool:
         context is None
         or context.membership_turn_id is None
         or not context.membership_turn_id.startswith(FOLLOW_UP_ID_PREFIX)
-        or job_turn_restrictions(job).denied <= context.turn_restrictions.denied
+        or job_turn_restrictions(job).is_subsumed_by(context.turn_restrictions)
     )
 
 

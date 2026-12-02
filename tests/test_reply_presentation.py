@@ -39,7 +39,7 @@ from mindroom.streaming import (
 from mindroom.tool_system.events import ToolTraceEntry
 from mindroom.turn_restrictions import (
     AUTOMATION_WRITE_CAPABILITY,
-    SLACK_WRITE_CAPABILITY,
+    MALFORMED_TURN_RESTRICTIONS,
     UNRESTRICTED,
     GitHubPRScope,
     TurnRestrictions,
@@ -117,9 +117,7 @@ def test_codec_fails_closed_on_present_malformed_restrictions(invalid: object) -
     """A malformed stored restriction cannot be interpreted as no restrictions."""
     stored = json.loads(encode_presentation(Presentation()))
     stored["turn_restrictions"] = invalid
-    assert decode_presentation(json.dumps(stored)).turn_restrictions == TurnRestrictions(
-        frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),
-    )
+    assert decode_presentation(json.dumps(stored)).turn_restrictions == MALFORMED_TURN_RESTRICTIONS
 
 
 @pytest.mark.parametrize(

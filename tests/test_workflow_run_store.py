@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, MALFORMED_TURN_RESTRICTIONS, TurnRestrictions
 from mindroom.workflow_runs import store as store_module
 from mindroom.workflow_runs.graph import graph_rows
 from mindroom.workflow_runs.models import (
@@ -1240,9 +1240,7 @@ def test_migration_preserves_run_turn_restrictions(open_store: OpenStore, tmp_pa
             (_RUN_A,),
         ).fetchone() == (None,)
         connection.execute("UPDATE workflow_runs SET turn_restrictions_json = '{'")
-    assert migrated.get_run(_RUN_A).turn_restrictions == TurnRestrictions(
-        frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),
-    )
+    assert migrated.get_run(_RUN_A).turn_restrictions == MALFORMED_TURN_RESTRICTIONS
 
 
 def test_usage_summary_scopes_by_node_to_current_generations_while_keeping_totals(

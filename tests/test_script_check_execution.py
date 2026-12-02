@@ -244,12 +244,11 @@ class _FakeBot:
         )
         self.client = client
         self.tool_runtime_support = SimpleNamespace(
-            build_context=lambda target, **kw: replace(
+            context_for_identity=lambda identity, *, correlation_id: replace(
                 ctx,
-                target=target,
-                requester_id=kw.get("user_id") or ctx.requester_id,
-                agent_name=kw.get("agent_name") or ctx.agent_name,
-                correlation_id=kw.get("correlation_id"),
+                requester_id=identity.requester_id,
+                agent_name=identity.agent_name,
+                correlation_id=correlation_id,
                 client=self.client,
             ),
         )

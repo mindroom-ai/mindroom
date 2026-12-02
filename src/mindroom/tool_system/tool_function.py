@@ -266,7 +266,7 @@ def check_turn_restrictions(
     capability = required if isinstance(required, str) or required is None else required(arguments)
     if not isinstance(capability, str) or not restrictions.denies(capability):
         return None
-    if function.capability_verifier is not None and runtime_context is not None:
+    if not restrictions.denies_all and function.capability_verifier is not None and runtime_context is not None:
         return function.capability_verifier(runtime_context, arguments, restrictions)
     return default_capability_denial_message(capability)
 

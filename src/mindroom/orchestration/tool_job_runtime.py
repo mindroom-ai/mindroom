@@ -665,20 +665,9 @@ class ToolJobRuntimeCoordinator:
     def _conversation_context(self, bot: AgentBot, job: BackgroundJob) -> ToolRuntimeContext | None:
         """Rebuild a job's turn once its bot can provide a context."""
         owner = job.owner
-        if owner.room_id is None or owner.session_id is None:
+        if owner.room_id is None or owner.session_id is None or not owner.requester_id:
             return None
-        target = MessageTarget(
-            room_id=owner.room_id,
-            source_thread_id=owner.thread_id,
-            resolved_thread_id=owner.resolved_thread_id,
-            reply_to_event_id=None,
-            session_id=owner.session_id,
-        )
-        context = bot.tool_runtime_support.build_context(
-            target,
-            user_id=owner.requester_id,
-            agent_name=owner.agent_name,
-        )
+        context = bot.tool_runtime_support.context_for_identity(owner)
         if context is None:
             return None
         return restored_job_context(context, job)

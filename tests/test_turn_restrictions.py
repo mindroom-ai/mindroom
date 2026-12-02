@@ -20,7 +20,9 @@ from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkits import adapt_callable
 from mindroom.turn_restrictions import (
+    ALL_CAPABILITIES,
     AUTOMATION_WRITE_CAPABILITY,
+    MALFORMED_TURN_RESTRICTIONS,
     SLACK_WRITE_CAPABILITY,
     GitHubPRScope,
     TurnRestrictions,
@@ -69,16 +71,20 @@ def test_meet_and_bound_scope() -> None:
     assert TurnRestrictions.combine([policy, policy.derived()]) == TurnRestrictions(_AUTOMATION)
     assert TurnRestrictions.combine([policy, replace(policy, github_pr_scope=scope)]) == TurnRestrictions(_AUTOMATION)
     assert parse_turn_restrictions(json.loads(json.dumps(policy.to_dict()))) == policy
+    assert TurnRestrictions.combine([policy, MALFORMED_TURN_RESTRICTIONS]).github_pr_scope is None
+    malformed = replace(policy, denied=policy.denied | {ALL_CAPABILITIES})
+    assert TurnRestrictions.combine([malformed]).github_pr_scope is None
+    assert parse_turn_restrictions(malformed.to_dict()) == MALFORMED_TURN_RESTRICTIONS
     assert turn_restrictions_extra_content(policy, derived=True) == {TURN_RESTRICTIONS_KEY: policy.derived().to_dict()}
 
 
 @pytest.mark.parametrize(
     "value",
-    [[], {}, "invalid", {"denied": []}, {"denied": [3]}, {"denied": ["automation:write"], "github_pr_scope": {}}],
+    [None, [], {}, "invalid", {"denied": []}, {"denied": [3]}, {"denied": ["automation:write"], "github_pr_scope": {}}],
 )
 def test_bad_wire_metadata_fails_closed(value: object) -> None:
     """Malformed policies grant neither write capability."""
-    assert parse_turn_restrictions(value) == _CLOSED
+    assert parse_turn_restrictions(value) == MALFORMED_TURN_RESTRICTIONS
 
 
 def test_legacy_is_read_only_without_typed_metadata() -> None:

@@ -15,7 +15,6 @@ from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowe
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.logging_config import get_logger
 from mindroom.matrix.room_reconciliation import read_room_state
-from mindroom.message_target import MessageTarget
 from mindroom.reactive_triggers.models import ReactiveTriggerRecord, ScriptCheckCheckpoint, ScriptCheckSourceSpec
 from mindroom.reactive_triggers.monty_check import (
     MontyScriptCheckError,
@@ -279,19 +278,8 @@ class _ScriptCheckRunner:
         agent_bot: AgentBot,
         run_id: str,
     ) -> ToolRuntimeContext | ScriptCheckTickOutcome:
-        assert identity.room_id is not None
-        assert identity.session_id is not None
-        target = MessageTarget(
-            room_id=identity.room_id,
-            source_thread_id=identity.thread_id,
-            resolved_thread_id=identity.resolved_thread_id,
-            reply_to_event_id=None,
-            session_id=identity.session_id,
-        )
-        context = agent_bot.tool_runtime_support.build_context(
-            target,
-            user_id=identity.requester_id,
-            agent_name=identity.agent_name,
+        context = agent_bot.tool_runtime_support.context_for_identity(
+            identity,
             correlation_id=f"script-check:{rule.trigger_id}:{run_id}",
         )
         if context is None:

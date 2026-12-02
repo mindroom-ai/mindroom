@@ -72,7 +72,12 @@ from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import DispatchPlan, ResponseAction, TurnPolicy
 from mindroom.turn_record import TurnRecord
-from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SCRIPT_CHECK_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    TurnRestrictions,
+)
 from mindroom.turn_store import TurnClaim
 from tests.bot_helpers import unique_room_send_responses
 from tests.conftest import (
@@ -117,6 +122,7 @@ _AUTOMATION = TurnRestrictions(denied=frozenset({AUTOMATION_WRITE_CAPABILITY}))
 _SLACK = TurnRestrictions(denied=frozenset({SLACK_WRITE_CAPABILITY}))
 _BOTH = TurnRestrictions.combine((_AUTOMATION, _SLACK))
 _NONE = TurnRestrictions()
+_SCRIPT_CHECK = TurnRestrictions(frozenset({SCRIPT_CHECK_WRITE_CAPABILITY}))
 
 
 def _mock_scope() -> ScopeSessionContext:
@@ -859,7 +865,12 @@ async def test_a_follow_up_runs_a_model_turn_that_posts_its_reply(
             typing_indicator=_noop_typing,
         ):
             await runner._run_job_follow_up(event)
-        assert turns == [(bot.config.get_prompt("BACKGROUND_JOBS_FOLLOW_UP_PROMPT"), turn_policy)]
+        assert turns == [
+            (
+                bot.config.get_prompt("BACKGROUND_JOBS_FOLLOW_UP_PROMPT"),
+                TurnRestrictions.combine((turn_policy, _SCRIPT_CHECK)),
+            ),
+        ]
         reply = await principal.replies.for_sources((follow_up_id,))
         assert reply is not None
         assert reply.state is rl.ReplyState.COMPLETED
@@ -892,10 +903,10 @@ async def test_follow_up_inherits_provenance_from_unread_parent_update(
     async def check_before_ack(job_id: str, up_to_seq: int) -> None:
         tool_context = get_tool_runtime_context()
         assert tool_context is not None
-        assert tool_context.turn_restrictions == _BOTH
+        assert tool_context.turn_restrictions == TurnRestrictions.combine((_BOTH, _SCRIPT_CHECK))
         stored = await principal.load_event(follow_up_id)
         assert stored is not None
-        assert stored.source.get("turn_restrictions") == _BOTH.to_dict()
+        assert stored.source.get("turn_restrictions") == tool_context.turn_restrictions.to_dict()
         await acknowledge(job_id, up_to_seq)
 
     try:
@@ -1359,7 +1370,7 @@ async def test_a_follow_up_a_restart_cut_short_answers_again(tmp_path: Path, *, 
         )
         assert await runner._follow_up_due(request)
         restored = await runner._tighten_follow_up_request(request)
-        assert restored.response_envelope.origin.restrictions == _AUTOMATION
+        assert restored.response_envelope.origin.restrictions == TurnRestrictions.combine((_AUTOMATION, _SCRIPT_CHECK))
     finally:
         await runtime.shutdown()
 
@@ -1403,7 +1414,7 @@ async def test_follow_up_replay_keeps_tighter_restrictions_from_a_collected_late
             )
         request = runner._job_follow_up_request(key, source_id)
         tightened = await runner._tighten_follow_up_request(request)
-        assert tightened.response_envelope.origin.restrictions == _BOTH
+        assert tightened.response_envelope.origin.restrictions == TurnRestrictions.combine((_BOTH, _SCRIPT_CHECK))
         for job_id in ("late", "human"):
             collected = await runtime.wait(job_id, owner=owner, depth=0, timeout=0)
             await runtime.acknowledge_wait(job_id, collected.claim)
@@ -1422,10 +1433,13 @@ async def test_follow_up_replay_keeps_tighter_restrictions_from_a_collected_late
             assert await recovered_jobs.ended_jobs(key) == ()
             event = await restarted.journal_principal().load_event(source_id)
             assert event is not None
-            assert event.source == {"requester_id": key.requester_id, "turn_restrictions": _BOTH.to_dict()}
+            assert event.source == {
+                "requester_id": key.requester_id,
+                "turn_restrictions": TurnRestrictions.combine((_BOTH, _SCRIPT_CHECK)).to_dict(),
+            }
             assert await replay_runner._follow_up_due(request)
             replay = await replay_runner._tighten_follow_up_request(request)
-            assert replay.response_envelope.origin.restrictions == _BOTH
+            assert replay.response_envelope.origin.restrictions == TurnRestrictions.combine((_BOTH, _SCRIPT_CHECK))
         finally:
             await recovered_jobs.shutdown()
     finally:
@@ -1459,7 +1473,7 @@ async def test_running_follow_up_leaves_a_newly_stricter_job_unread(tmp_path: Pa
             with pytest.raises(JobUnavailableError):
                 await runtime.wait("late", owner=owner, depth=0, timeout=0)
         retry = await runner._tighten_follow_up_request(request)
-        assert retry.response_envelope.origin.restrictions == _BOTH
+        assert retry.response_envelope.origin.restrictions == TurnRestrictions.combine((_BOTH, _SCRIPT_CHECK))
         with tool_runtime_context(context.with_turn_restrictions(_BOTH)), job_notice_context(JobNotices()):
             assert await turn_start_job_context_messages()
     finally:

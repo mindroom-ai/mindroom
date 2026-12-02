@@ -49,7 +49,8 @@ from mindroom.journal_dispatch import _route_as_message
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import (
     AUTOMATION_WRITE_CAPABILITY,
-    SLACK_WRITE_CAPABILITY,
+    MALFORMED_TURN_RESTRICTIONS,
+    SCRIPT_CHECK_WRITE_CAPABILITY,
     GitHubPRScope,
     TurnRestrictions,
 )
@@ -242,7 +243,10 @@ def test_only_trusted_ingress_reads_policy_and_binds_a_per_fire_scope_once(tmp_p
     source = {"event_id": "$created", "content": content}
     assert not validator.classify_source("@user:localhost", source, room_id=room_id).origin.restrictions.is_restricted
     facts = validator.classify_source(sender, source, room_id=room_id)
-    bound = replace(restrictions, github_pr_scope=replace(scope, thread_id="$created"))
+    bound = TurnRestrictions(
+        restrictions.denied | {SCRIPT_CHECK_WRITE_CAPABILITY},
+        replace(scope, thread_id="$created"),
+    )
     assert facts.restrictions == facts.origin.restrictions == bound
 
     content[TURN_RESTRICTIONS_KEY] = bound.to_dict()
@@ -252,7 +256,7 @@ def test_only_trusted_ingress_reads_policy_and_binds_a_per_fire_scope_once(tmp_p
     # The same untrusted field is ignored, whereas a trusted corrupt value fails closed.
     assert not validator.classify_source("@user:localhost", source, room_id=room_id).restrictions.is_restricted
     assert validator.classify_source(sender, source, room_id=room_id).restrictions == TurnRestrictions(
-        frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),
+        MALFORMED_TURN_RESTRICTIONS.denied | {SCRIPT_CHECK_WRITE_CAPABILITY},
     )
 
 
@@ -519,6 +523,7 @@ _CONVERSATION = "conversation"
         ("hook", _CONVERSATION),
         ("hook_dispatch", _CONVERSATION),
         ("external_trigger", _CONVERSATION),
+        ("reactive_trigger", _CONVERSATION),
         ("trusted_internal_relay", _CONVERSATION),
         ("scheduled", _CONVERSATION),
         ("silent_scheduled", _CONVERSATION),
@@ -543,6 +548,7 @@ def test_command_rule_per_source_kind(tmp_path: Path, case: str, expected: str) 
         "hook": HOOK_SOURCE_KIND,
         "hook_dispatch": HOOK_DISPATCH_SOURCE_KIND,
         "external_trigger": EXTERNAL_TRIGGER_SOURCE_KIND,
+        "reactive_trigger": REACTIVE_TRIGGER_SOURCE_KIND,
         "trusted_internal_relay": TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
         "scheduled": SCHEDULED_SOURCE_KIND,
         "silent_scheduled": SILENT_SCHEDULE_SOURCE_KIND,
@@ -582,6 +588,9 @@ def test_command_rule_per_source_kind(tmp_path: Path, case: str, expected: str) 
     else:
         facts = validator.classify(_text(human, command_text), room_id="!room:localhost")
         source_count = 2 if case == "batch of two messages" else 1
+
+    unattended = case in automation_kinds and case != "trusted_internal_relay"
+    assert facts.restrictions.denied == (frozenset({SCRIPT_CHECK_WRITE_CAPABILITY}) if unattended else frozenset())
 
     command = command_for(facts, command_text, source_count)
 
