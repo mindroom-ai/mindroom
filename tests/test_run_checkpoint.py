@@ -23,6 +23,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import CONTINUED_RUNS_METADATA_KEY, MATRIX_RESPONSE_EVENT_ID_METADATA_KEY, resolve_runtime_paths
 from mindroom.dispatch_source import ScheduledHistoryBudget
+from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT
 from mindroom.history.conversation_text import utterances
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.run_checkpoint import (
@@ -38,11 +39,12 @@ from mindroom.history.run_checkpoint import (
 from mindroom.history.storage import new_scope_session, remove_history_of_redacted_events
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.enrichment import continuation_notice_message
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message, MessageMeta, ModelProvenance, is_continuation_notice
 from mindroom.llm.provider import TextDelta, ToolCallReady, TurnCompleted, UsageReported
 from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.llm.usage import RunMetrics
+from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.providers.anthropic.wire import format_claude_messages
 from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY
 from mindroom.reply_turn.enrichment import interrupted_attempt_model_prompt
@@ -102,6 +104,7 @@ async def _respond(
     model_prompt: str | None = None,
     scheduled_history_budget: ScheduledHistoryBudget | None = None,
     sinks: TurnSinks | None = None,
+    owner_run: OwnerRun | None = None,
 ) -> None:
     ctx = replace(
         make_turn_context(
@@ -112,6 +115,7 @@ async def _respond(
         ),
         prompt=prompt,
         model_prompt=model_prompt,
+        owner_run=owner_run,
     )
     await ai_response(ctx, runtime_paths_for(config), config, sinks=sinks)
 
@@ -142,16 +146,23 @@ def _crashing_turns(read_path: str = "a") -> list[Sequence[Any]]:
     ]
 
 
-async def _crash_mid_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, turns: list[Sequence[Any]]) -> ModelRequest:
-    """Run a turn until its shell call keeps running and copy its storage there, as a kill leaves it.
+async def _crash_mid_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    turns: list[Sequence[Any]],
+    *,
+    reached: asyncio.Event | None = None,
+    owner_run: OwnerRun | None = None,
+) -> ModelRequest:
+    """Copy storage while a tool call or provider request is in flight, as a kill leaves it.
 
     Returns the last request the turn sent; ``tmp_path / "crashed"`` holds the copy.
     """
     config = _config(tmp_path / "live")
     model = ScriptedModel(turns)
     install_model_providers(monkeypatch, {"default": model})
-    turn = asyncio.create_task(_respond(config))
-    await asyncio.wait_for(ProbeTools.running.wait(), 10)
+    turn = asyncio.create_task(_respond(config, owner_run=owner_run))
+    await asyncio.wait_for((reached or ProbeTools.running).wait(), 10)
     shutil.copytree(tmp_path / "live", tmp_path / "crashed")
     turn.cancel()
     with suppress(asyncio.CancelledError):
@@ -739,6 +750,38 @@ async def _stop(
     with suppress(asyncio.CancelledError):
         await turn
     return model.requests[-1]
+
+
+@pytest.mark.asyncio
+async def test_a_kill_during_a_goal_s_second_request_recovers_accepted_prose_and_usage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A running second request leaves its accepted first response durable, without any tool call."""
+    reached = asyncio.Event()
+    owner = OwnerRun(OwnerRunOption.GOAL, _EVENT)
+    request = await _crash_mid_call(
+        tmp_path,
+        monkeypatch,
+        [answer("First section verified.", usage(10, 5)), [_hanging(reached)]],
+        reached=reached,
+        owner_run=owner,
+    )
+    assert is_continuation_notice(request.messages[-1])
+    assert GOAL_CONTINUATION_NOTICE_TEXT in request.messages[-1].get_content_string()
+    crashed = _config(tmp_path / "crashed")
+    checkpoint = _only_run(crashed)
+    assert checkpoint.status is RunStatus.cancelled
+    assert not checkpoint.tools
+    assert _recover(crashed) == [checkpoint.run_id]
+
+    recovered = _only_run(crashed)
+    assert is_recovered_run(recovered)
+    assert restore_owner_run(recovered) == owner
+    assert recovered.messages[-2].content == "First section verified."
+    assert is_continuation_notice(recovered.messages[-1])
+    assert GOAL_CONTINUATION_NOTICE_TEXT in recovered.messages[-1].get_content_string()
+    assert _recorded_usage(tmp_path / "crashed") == [15]
 
 
 def _recorded_usage(storage: Path) -> list[int]:

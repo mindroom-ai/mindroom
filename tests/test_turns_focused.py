@@ -65,6 +65,7 @@ from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.desktop.credentials import load_desktop_credentials, save_desktop_credentials
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_handoff import PreparedIngress
+from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import (
     EDIT_SOURCE_KIND,
     EXTERNAL_TRIGGER_SOURCE_KIND,
@@ -9584,33 +9585,84 @@ async def test_a_route_exactly_at_the_read_limit_is_sent_whole(tmp_path: Path, m
 
 
 @pytest.mark.asyncio
-async def test_fixed_disposition_routes_to_an_authorized_responder_without_judgment(
+@pytest.mark.parametrize(
+    ("bodies", "expected"),
+    [
+        (("/goal inspect the report",), SourceDisposition.GOAL),
+        (("/goal",), SourceDisposition.GOAL_USAGE),
+        (("inspect the report", "!goal"), SourceDisposition.GOAL),
+    ],
+)
+async def test_goal_follows_an_authenticated_steward_handoff(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    bodies: tuple[str, ...],
+    expected: SourceDisposition,
 ) -> None:
-    """Only a real human handoff restores the steward's disposition; ordinary content is not proof."""
+    """Route real tasks normally, but choose a bare goal's responder without a routing model."""
     config = _two_agent_config(tmp_path)
     room = _room_with_members(config, ROUTER_AGENT_NAME, "general", "research")
     steward = _build_harness(config, tmp_path / "steward", agent_name=ROUTER_AGENT_NAME)
     responder = _build_harness(config, tmp_path / "responder")
-    select = AsyncMock()
+    select = AsyncMock(return_value=ResponderSelection("general"))
     monkeypatch.setattr("mindroom.router.relay.suggest_responder_for_message", select)
-    with patch("mindroom.turns.facts.recognize_source_disposition", return_value=SourceDisposition.GOAL_USAGE):
-        await steward.deliver(room, _text_event("usage"))
+    monkeypatch.setattr(steward.ingress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0))
+    events = [
+        _text_event(body, event_id=f"$goal-{i}:localhost", thread_id=_THREAD_ROOT, origin_server_ts=1_000_000 + i)
+        for i, body in enumerate(bodies)
+    ]
+    for event in events:
+        await steward.ingress.handle_text_event(room, event)
+    await steward.gate.drain_all()
+
     [route] = steward.gateway.routes
-    assert route[constants.ROUTE_DISPOSITION_KEY] == SourceDisposition.GOAL_USAGE.value
+    [batch] = steward.gate_batches
+    assert batch.handled_turn.source_event_prompts == {event.event_id: event.body for event in events}
+    assert route["body"] == batch.event.body
+    assert all(body in route["body"] for body in bodies)
+    assert route[constants.ROUTE_DISPOSITION_KEY] == expected.value
     assert route[constants.ROUTE_EVENT_TYPE]["entity"] == _entity_user_id(config, "general")
-    select.assert_not_called()
+    assert select.await_count == (0 if expected is SourceDisposition.GOAL_USAGE else 1)
     await responder.deliver(room, _route_as_delivered(config, route, steward=ROUTER_AGENT_NAME))
     [request] = responder.runner.requests
-    assert request.disposition is SourceDisposition.GOAL_USAGE
+    assert request.prompt == route["body"]
+    assert request.disposition is expected
+    assert request.reply_to_event_id == events[-1].event_id
 
-    plain = _text_event("an ordinary message", event_id="$spoof:localhost")
-    plain.source["content"][constants.ROUTE_DISPOSITION_KEY] = SourceDisposition.GOAL.value
-    plain.source["content"]["m.mentions"] = {"user_ids": [_entity_user_id(config, "general")]}
-    await responder.deliver(room, plain)
-    assert len(responder.runner.requests) == 2
-    assert responder.runner.requests[-1].disposition is None
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "spoofed", "expected"),
+    [
+        ("inspect the report", SourceDisposition.GOAL, None),
+        (" !goal inspect the report", SourceDisposition.GOAL_USAGE, SourceDisposition.GOAL),
+    ],
+)
+async def test_goal_replay_uses_authored_text_not_spoofed_route_marks(
+    tmp_path: Path,
+    body: str,
+    spoofed: SourceDisposition,
+    expected: SourceDisposition | None,
+) -> None:
+    """An ordinary Matrix event cannot carry the steward's disposition proof."""
+    config = _two_agent_config(tmp_path)
+    harness = _build_harness(config, tmp_path)
+    room = _room_with_members(config, "general")
+    event = _text_event(body)
+    event.source["content"].update(
+        {
+            constants.ROUTE_DISPOSITION_KEY: spoofed.value,
+            constants.SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+            constants.ORIGINAL_SENDER_KEY: _SENDER,
+        },
+    )
+    with turn_dispatch_recovery_scope(active=True):
+        await harness.deliver(room, event)
+
+    [request] = harness.runner.requests
+    assert request.disposition is expected
+    assert request.prompt == request.response_envelope.body == body
+    assert request.response_envelope.origin.intent is TurnIntent.USER_MESSAGE
 
 
 @pytest.mark.asyncio

@@ -283,6 +283,15 @@ def queued_notice_on_text_continuation(
             return decision
         if told_to_pause(state.messages):
             return StopText()
+        # Without a judge an owning reply yields at the accepted answer, rather than requesting another wrap-up.
+        if (
+            steering
+            and context.mid_turn_gate is None
+            and context.state is not None
+            and context.state.has_interrupting_messages()
+        ):
+            _end_for_follow_up(context)
+            return StopText()
         match await _waiting_decision(context, steering=steering):
             case "end":
                 return StopText()

@@ -5,22 +5,31 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from mindroom.commands.parsing import command_input, command_parser
+from mindroom.commands.parsing import command_input, command_parser, goal_has_task
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.dispatch_source import (
     EDIT_SOURCE_KIND,
+    IMAGE_SOURCE_KIND,
+    MEDIA_SOURCE_KIND,
     MESSAGE_SOURCE_KIND,
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     VOICE_SOURCE_KIND,
     is_visible_router_voice_echo_content,
 )
 from mindroom.turn_origin import TurnIntent, TurnOrigin, classify_turn_origin
+from mindroom.turn_record import SourceDisposition
 
 if TYPE_CHECKING:
     from mindroom.commands.parsing import Command
-    from mindroom.turn_record import SourceDisposition
 
 _USER_RELAY_SOURCE_KINDS: frozenset[str] = frozenset({TRUSTED_INTERNAL_RELAY_SOURCE_KIND, VOICE_SOURCE_KIND})
+_AUTHORED_SOURCE_KINDS = {
+    MESSAGE_SOURCE_KIND,
+    EDIT_SOURCE_KIND,
+    VOICE_SOURCE_KIND,
+    IMAGE_SOURCE_KIND,
+    MEDIA_SOURCE_KIND,
+}
 
 # Who a turn runs as, plus the sender that stays its speaker when it wrote for that requester.
 type RunIdentity = tuple[str, str | None]
@@ -185,9 +194,12 @@ def command_for(facts: IngressFacts, command_text: str, source_count: int = 1) -
     return command_parser.parse(command_text, facts.mention_names)
 
 
-def recognize_source_disposition(_text: str) -> SourceDisposition | None:
-    """Recognize a normalized modifier candidate; no authored syntax is enabled yet."""
-    return None
+def recognize_source_disposition(text: str) -> SourceDisposition | None:
+    """Recognize a normalized modifier candidate without rewriting the source prompt."""
+    has_task = goal_has_task(text)
+    if has_task is None:
+        return None
+    return SourceDisposition.GOAL if has_task else SourceDisposition.GOAL_USAGE
 
 
 def source_disposition_for(facts: IngressFacts, text: str) -> SourceDisposition | None:
@@ -197,7 +209,7 @@ def source_disposition_for(facts: IngressFacts, text: str) -> SourceDisposition 
         or facts.sender_is_managed
         or facts.acts_for_requester
         or facts.aimed_at_owner
-        or facts.source_kind not in {MESSAGE_SOURCE_KIND, EDIT_SOURCE_KIND, VOICE_SOURCE_KIND}
+        or facts.source_kind not in _AUTHORED_SOURCE_KINDS
         or facts.origin.intent is not TurnIntent.USER_MESSAGE
     ):
         return None

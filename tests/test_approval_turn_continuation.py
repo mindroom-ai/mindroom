@@ -41,6 +41,7 @@ from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.custom_tools.sleep import SleepTools
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost
 from mindroom.event_journal import ApprovalCall, ApprovalDecision, approval_arguments_digest
+from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME, GOAL_CONTINUATION_NOTICE_TEXT, GOAL_INSTRUCTIONS
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.mid_turn_compaction import without_run_usage
 from mindroom.history.run_checkpoint import STOPPED_BY_USER_NOTE, is_recovered_run
@@ -51,12 +52,13 @@ from mindroom.history.types import owner_scope
 from mindroom.hooks import EnrichmentItem
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolStarted
-from mindroom.llm.messages import EMPTY_META, Message, MessageMeta, system_text
+from mindroom.llm.messages import EMPTY_META, Message, MessageMeta, is_continuation_notice, system_text
 from mindroom.llm.provider import ToolCallReady
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution, provider_calls_from_dicts
 from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnMode
+from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.prompts import BACKGROUND_JOBS_FOLLOW_UP_PROMPT
 from mindroom.reply_presentation import Presentation, Segment, decode_presentation, encode_presentation
 from mindroom.response_runner import _paused_with_committed_presentation
@@ -179,6 +181,7 @@ async def _paused_turn(
     prompt_meta: MessageMeta = EMPTY_META,
     reply_to_event_id: str | None = None,
     sinks: TurnSinks | None = None,
+    owner_run: OwnerRun | None = None,
 ) -> PausedAttempt:
     """Run one reply of ``general`` as the response runner does and return the pause it suspended on, as it shows.
 
@@ -199,6 +202,7 @@ async def _paused_turn(
         execution_identity=identity,
         show_tool_calls=show_tool_calls,
         supports_native_tool_approval=True,
+        owner_run=owner_run,
     )
     with pytest.raises(ResponsePausedForApproval) as raised:
         await ai_response(ctx, paths, config, sinks=sinks)
@@ -1417,6 +1421,50 @@ async def test_a_fresh_attempt_after_an_approved_run_sends_its_resume_s_system_e
     assert result.response_text.endswith("Done.")
     *_, fresh = model.requests
     assert instruction.text in system_text(fresh.messages)
+
+
+@pytest.mark.asyncio
+async def test_cold_approval_rebuild_restores_the_goal_tool_and_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reload a paused run and finish its goal with the restored native completion tool."""
+    paths, config = _usage_config(tmp_path)
+    identity = _identity("goal-session")
+    owner = OwnerRun(OwnerRunOption.GOAL, "$goal")
+    prompt = "/goal Add two and three, then verify the result."
+    model = _CheckedModel(
+        [
+            _add("approved", 10, 1),
+            answer("Checked the result."),
+            answer("Verified the calculation."),
+            _call(COMPLETE_GOAL_TOOL_NAME, "goal-receipt"),
+            answer("Done."),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    paused = await _paused_turn(config, paths, identity, prompt, show_tool_calls=False, owner_run=owner)
+    store = create_session_storage("general", config, paths, execution_identity=identity)
+    saved = store.get_run(paused.run_id)
+    assert saved is not None
+    assert restore_owner_run(saved) == owner
+
+    result = await _approve_add(tmp_path, config, paths, identity, paused, "approved", request_body=prompt)
+
+    assert isinstance(result, CompletedApprovalRun)
+    assert result.response_text == "Checked the result.\n\nVerified the calculation.\n\nDone."
+    assert len(model.requests) == 5
+    assert all(COMPLETE_GOAL_TOOL_NAME in {tool.name for tool in request.tools} for request in model.requests[1:])
+    assert GOAL_INSTRUCTIONS in system_text(model.requests[1].messages)
+    for request in model.requests[2:4]:
+        notice = request.messages[-1]
+        assert is_continuation_notice(notice)
+        assert GOAL_CONTINUATION_NOTICE_TEXT in notice.get_content_string()
+    run = store.get_run(paused.run_id)
+    assert run is not None
+    assert restore_owner_run(run) == replace(owner, fulfilled=True)
+    receipt = next(message for message in run.messages if message.tool_call_id == "goal-receipt")
+    assert (receipt.role, receipt.tool_call_error) == ("tool", False)
 
 
 async def _suspend_follow_up(

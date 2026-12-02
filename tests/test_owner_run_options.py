@@ -7,20 +7,14 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom import owner_run_options
 from mindroom.agent_cli.cli_shell_window import cli_callable
-from mindroom.agent_cli.minimal_agent import presented_build
-from mindroom.agent_loop.model_loop import LoopHooks
-from mindroom.agent_loop.run import run_agent
-from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.config.models import ModelConfig
 from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY, OWNER_RUN_METADATA_KEY
 from mindroom.custom_tools.code_mode import code_mode_callable
+from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME, GOAL_INSTRUCTIONS
 from mindroom.history.run_checkpoint import recover_interrupted_turn
 from mindroom.history.types import HistoryScope
-from mindroom.llm.events import RunFinished
-from mindroom.llm.messages import Message, is_continuation_notice
-from mindroom.llm.provider import ModelRequest
+from mindroom.llm.messages import system_text
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.owner_run_options import (
     OwnerRun,
@@ -30,13 +24,14 @@ from mindroom.owner_run_options import (
     restore_owner_run,
 )
 from mindroom.session_storage.types import ConversationSession
-from mindroom.tool_system.owner_tools import OwnerToolOffer, tool_output_offer
+from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.owner_tools import tool_output_offer
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.tool_function import AdaptedToolkit, ToolGate
-from mindroom.tool_system.toolkits import adapt_callable
+from mindroom.tool_system.tool_function import ToolGate
 from tests.access_schema_support import with_current_room_member_access
 from tests.conftest import install_model_providers, seed_session
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.scripted_agent_helpers import registered_toolkit
 from tests.test_agent_turn_runtime import SESSION_ID, _reply, _stream
 from tests.test_tool_offer_boundaries import _build
 
@@ -49,50 +44,55 @@ if TYPE_CHECKING:
 _OWNER = OwnerRun(OwnerRunOption.GOAL, "$rerun")
 
 
-def _complete() -> str:
-    return "finished"
+def test_only_the_goal_owner_displaces_an_equally_named_native_plugin_function(tmp_path: Path) -> None:
+    """Reservation affects only the one function, and only on the run that owns the goal."""
+
+    class PluginGoal(Toolkit):
+        def __init__(self) -> None:
+            super().__init__(name="plugin_goal", tools=[self.complete_goal, self.plugin_goal_status])
+
+        def complete_goal(self) -> str:
+            return "ordinary plugin result"
+
+        def plugin_goal_status(self) -> str:
+            return "ordinary plugin status"
+
+    offers = resolve_owner_run(_OWNER).owner_tool_offers
+    [completion] = offers
+    [native] = completion.toolkit.functions
+    with registered_toolkit("plugin_goal", PluginGoal):
+        tools = {"tools": ["plugin_goal"]}
+        standard = _build(tmp_path, tools, owner_tool_offers=offers)
+        assert standard.spec.functions[COMPLETE_GOAL_TOOL_NAME].entrypoint is native.entrypoint
+        assert standard.spec.functions["plugin_goal_status"].registered_toolkit == "plugin_goal"
+        for scope in ({"owner_tool_offers": ()}, {"owns_run_tools": False}, {"delegation_depth": 1}):
+            build = _build(tmp_path, tools, **({"owner_tool_offers": offers} | scope))
+            assert build.spec.functions[COMPLETE_GOAL_TOOL_NAME].registered_toolkit == "plugin_goal"
+            assert build.spec.functions[COMPLETE_GOAL_TOOL_NAME].entrypoint() == "ordinary plugin result"
 
 
-@pytest.fixture
-def completion(monkeypatch: pytest.MonkeyPatch) -> OwnerToolOffer:
-    """Install a test-only completion binding without enabling any authored option."""
-    function = replace(adapt_callable(_complete), name="calculate")
-    offer = OwnerToolOffer(AdaptedToolkit("owner", (function,), None), minimal_wire_policy="always")
-    monkeypatch.setattr(
-        owner_run_options,
-        "_GOAL_COMPLETION",
-        owner_run_options._Completion(offer, "Finish the work.", "Keep going."),
-    )
-    return resolve_owner_run(_OWNER).owner_tool_offers[0]
-
-
-@pytest.mark.asyncio
-async def test_owner_offer_reserves_the_name_in_eager_and_deferred_catalogs(
-    tmp_path: Path,
-    completion: OwnerToolOffer,
-) -> None:
-    """An owner reserves the name before both native assembly and lazy CLI binding."""
-    tools = {"tools": ["shell", "calculator"]}
-    standard = _build(tmp_path, tools, owner_tool_offers=(completion,))
-    assert standard.spec.functions["calculate"].entrypoint is completion.toolkit.functions[0].entrypoint
-    minimal = _build(
-        tmp_path,
-        {"tools": ["shell", {"calculator": {"defer": True}}]},
-        owner_tool_offers=(completion,),
-        agent_mode="minimal",
-    )
-    [deferred] = [entry for entry in minimal.surface.deferred if entry.name == "calculator"]
-    assert not (await deferred.materialize()).functions
-    assert set(presented_build(minimal).spec.functions) == {"bash", "calculate"}
-    for scope in ({"owns_run_tools": False}, {"delegation_depth": 1}):
-        child = _build(tmp_path, tools, owner_tool_offers=(completion,), **scope)
-        assert child.spec.functions["calculate"].registered_toolkit == "calculator"
-
-
-def test_native_only_tools_are_excluded_from_both_nested_surfaces(completion: OwnerToolOffer) -> None:
-    """Keep scoped lookup nested-callable and retain Monty-specific exclusions."""
+def test_native_only_tools_are_excluded_from_both_nested_surfaces() -> None:
+    """The real completion is a direct function, unlike scoped lookup; Monty has extra exclusions."""
     tools = builtin_tool_registry()
+    effects = resolve_owner_run(_OWNER)
+    [completion] = effects.owner_tool_offers
     [direct] = completion.project().functions
+    assert direct.name == COMPLETE_GOAL_TOOL_NAME
+    assert direct.registered_toolkit is None
+    assert direct.direct_only
+    assert direct.owner_run_option == OwnerRunOption.GOAL
+    assert not direct.stop_after_call
+    assert not direct.offer_background_after
+    assert not direct.offer_output_path
+    assert not direct.allow_output_files
+    assert completion.minimal_wire_policy == "always"
+    assert direct.parameters == {"type": "object", "properties": {}, "required": [], "additionalProperties": False}
+    [instruction] = effects.enrichment
+    assert instruction.text == GOAL_INSTRUCTIONS
+    assert COMPLETE_GOAL_TOOL_NAME in instruction.text
+    assert instruction.minimal_required
+    assert instruction.cache_policy == "volatile"
+    assert not instruction.persist
     [lookup] = tool_output_offer().project().functions
     for function, nested in ((direct, False), (lookup, True), (replace(lookup, gate=ToolGate.POLICY), False)):
         assert cli_callable(function) is nested
@@ -103,52 +103,29 @@ def test_native_only_tools_are_excluded_from_both_nested_surfaces(completion: Ow
     assert not code_mode_callable(shell, tools=tools)
 
 
-@pytest.mark.asyncio
-async def test_only_a_successful_native_owner_call_discharges_the_obligation(completion: OwnerToolOffer) -> None:
-    """A same-named configured call, a failed call, or a member cannot count."""
-    [function] = completion.toolkit.functions
-    assert function.direct_only
+def test_only_a_successful_native_owner_call_discharges_the_obligation() -> None:
+    """Prose, a same-named configured call, a failed or unfinished call, and a member receipt cannot count."""
     metadata = owner_run_metadata({"other": 1}, _OWNER)
-    prose = Message(role="assistant", content="Already done.")
-    plain = ToolExecution(tool_call_id="same-name", tool_name=function.name, is_error=False)
-    failed = replace(plain, owner_run_option="goal", is_error=True)
-    receipt = replace(plain, owner_run_option="goal")
+    plain = ToolExecution(tool_call_id="same-name", tool_name=COMPLETE_GOAL_TOOL_NAME, is_error=False)
+    failed = replace(plain, tool_call_id="failed", owner_run_option="goal", is_error=True)
+    pending = replace(failed, tool_call_id="pending", is_error=None)
+    receipt = replace(plain, tool_call_id="native", owner_run_option="goal")
     member = RunRecord(run_id="member", parent_run_id="leader", metadata=metadata, tools=[receipt])
     record = TeamRunRecord(
         run_id="leader",
         team_id="team",
         metadata=metadata,
-        tools=[plain, failed],
+        content="Already done.",
+        tools=[plain, failed, pending],
         member_responses=[member],
     )
     assert restore_owner_run(member) is None
     assert restore_owner_run(record) == _OWNER
-    effects = resolve_owner_run(record=record)
-    assert effects.enrichment[0].minimal_required
-    assert effects.enrichment[0].cache_policy == "volatile"
-    model = ScriptedModel(
-        [answer(prose.get_content_string()), calls(tool_call(function.name, "native")), answer("Final.")],
-    )
-    spec = AgentSpec(id="owner", name="Owner", model=model, system_messages=(), toolkits=(completion.project(),))
-    events = [
-        event
-        async for event in run_agent(
-            spec,
-            [Message(role="user", content="Do the work.")],
-            ctx=RunContext(run_id="native", session=UnstoredSession("test")),
-            persist=None,
-            request_template=ModelRequest(messages=()),
-            hooks=LoopHooks(continue_after_text=effects.continue_after_text),
-            metadata=metadata,
-        )
-    ]
-    assert any(is_continuation_notice(item) for item in model.requests[1].messages)
-    [native] = [event.record for event in events if isinstance(event, RunFinished)]
-    assert native.tools
-    assert native.tools[0].owner_run_option == "goal"
-    record.tools = native.tools
+    assert resolve_owner_run(record=record).owner_tool_offers
+    record = replace(record, tools=[plain, failed, pending, receipt])
     restored = restore_owner_run(TeamRunRecord.from_dict(record.to_dict()))
-    assert restored == replace(_OWNER, fulfilled=True)
+    assert restored is not None
+    assert restored.fulfilled
     assert not resolve_owner_run(restored).owner_tool_offers
     assert owner_run_metadata(metadata, None) == {"other": 1}
     assert restore_owner_run(replace(record, metadata={OWNER_RUN_METADATA_KEY: {"option": "plugin"}})) is None
@@ -167,7 +144,12 @@ def test_restart_recovers_fulfillment_only_for_the_same_invocation(store: Conver
             status=RunStatus.completed,
             metadata=owner_run_metadata({MATRIX_EVENT_ID_METADATA_KEY: "$original"}, owner),
             tools=[
-                ToolExecution(tool_call_id="native", tool_name="calculate", is_error=False, owner_run_option="goal"),
+                ToolExecution(
+                    tool_call_id="native",
+                    tool_name=COMPLETE_GOAL_TOOL_NAME,
+                    is_error=False,
+                    owner_run_option="goal",
+                ),
             ],
         )
         for owner in (ordinary, _OWNER)
@@ -192,15 +174,13 @@ def test_restart_recovers_fulfillment_only_for_the_same_invocation(store: Conver
 async def test_model_switch_carries_fulfillment_to_a_fresh_attempt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    completion: OwnerToolOffer,
 ) -> None:
     """The fresh build drops the tool and instruction, while its record keeps the option fulfilled."""
-    [function] = completion.toolkit.functions
     switch = tool_call("thread_model", "switch", action="switch", model_name="large", when="after-toolcall")
     original = _reply(
         tmp_path,
         monkeypatch,
-        [calls(tool_call(function.name, "native"), switch)],
+        [calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "native"), switch)],
         tools=("thread_model",),
     )
     with_current_room_member_access(original.config)
@@ -211,14 +191,10 @@ async def test_model_switch_carries_fulfillment_to_a_fresh_attempt(
 
     [first] = original.model.requests
     [second] = next_model.requests
-    assert function.name in {tool.name for tool in first.tools}
-    assert function.name not in {tool.name for tool in second.tools}
-    assert any(
-        "Finish the work." in message.get_content_string() for message in first.messages if message.role == "system"
-    )
-    assert not any(
-        "Finish the work." in message.get_content_string() for message in second.messages if message.role == "system"
-    )
+    assert COMPLETE_GOAL_TOOL_NAME in {tool.name for tool in first.tools}
+    assert COMPLETE_GOAL_TOOL_NAME not in {tool.name for tool in second.tools}
+    assert GOAL_INSTRUCTIONS in system_text(first.messages)
+    assert GOAL_INSTRUCTIONS not in system_text(second.messages)
     records = original.storage.list_runs(SESSION_ID)
     assert len(records) == 2
     assert [restore_owner_run(record) for record in records] == [replace(_OWNER, fulfilled=True)] * 2

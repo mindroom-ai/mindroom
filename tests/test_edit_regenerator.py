@@ -33,7 +33,13 @@ from mindroom.teams.spec import TeamMode
 from mindroom.thread_utils import analyze_message_mentions
 from mindroom.timestamp_formatting import format_timestamp_ms
 from mindroom.turn_policy import ResponseAction
-from mindroom.turn_record import FixedReply, SourceEventMetadata, TurnRecord, canonicalize_turn_record
+from mindroom.turn_record import (
+    FixedReply,
+    SourceDisposition,
+    SourceEventMetadata,
+    TurnRecord,
+    canonicalize_turn_record,
+)
 from mindroom.turn_store import TurnStore
 from tests.conftest import make_ingress_facts, make_visible_message, request_envelope, unwrap_extracted_collaborator
 from tests.identity_helpers import entity_ids
@@ -412,6 +418,52 @@ async def test_simple_edit_regenerates_and_records_new_response(tmp_path: Path) 
     assert recorded.response_owner == AGENT_NAME
     assert recorded.history_scope == record.history_scope
     assert recorded.conversation_target == record.conversation_target
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("before", "prior", "after", "expected"),
+    [
+        ("inspect", None, "/goal inspect", SourceDisposition.GOAL),
+        ("/goal", SourceDisposition.GOAL_USAGE, "!goal inspect", SourceDisposition.GOAL),
+        ("/goal", SourceDisposition.GOAL_USAGE, "inspect", None),
+        ("/goal inspect", SourceDisposition.GOAL, "inspect normally", None),
+        ("inspect", None, "/goal", SourceDisposition.GOAL_USAGE),
+    ],
+)
+async def test_edit_of_a_lone_routed_source_replaces_its_disposition(
+    tmp_path: Path,
+    before: str,
+    prior: SourceDisposition | None,
+    after: str,
+    expected: SourceDisposition | None,
+) -> None:
+    """Regeneration uses the human's current revision, not the original routed disposition."""
+    route = "$route:example.org"
+    record = _turn_record(
+        source_event_ids=(route,),
+        discovery_event_ids=(ORIGINAL_EVENT_ID,),
+        source_event_prompts={route: before},
+        source_event_metadata={route: SourceEventMetadata(sender=USER_ID, discovery_event_id=ORIGINAL_EVENT_ID)},
+    )
+    record = replace(record, source_dispositions={route: prior} if prior is not None else None)
+    harness = _harness(tmp_path, turn_record=record)
+    event, event_info = _edit_event(new_body=after)
+    facts = replace(
+        make_ingress_facts(event.sender, source_kind=EDIT_SOURCE_KIND, requester_user_id=USER_ID),
+        physical_sender_is_human=True,
+    )
+
+    await harness.regenerator.handle_message_edit(harness.room, event, event_info, facts)
+    await asyncio.gather(*harness.regenerations)
+
+    call = harness.generate_response.await_args
+    assert call is not None
+    request = call.args[0]
+    assert request.disposition is expected
+    assert request.prompt == after
+    assert harness.turn_store.record_edit.call_args.kwargs["prompt"] == after
+    assert harness.turn_store.record_edit.call_args.kwargs["disposition"] is expected
 
 
 _ABSENT_RESEARCH_NOTE = "Research was mentioned but is not in this room and cannot see this message."

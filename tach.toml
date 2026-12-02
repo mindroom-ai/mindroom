@@ -9272,16 +9272,21 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.owner_run_options"
-depends_on = ["mindroom.agent_loop", "mindroom.constants", "mindroom.hooks", "mindroom.llm"]
+depends_on = ["mindroom.agent_loop", "mindroom.constants", "mindroom.goal_mode", "mindroom.hooks", "mindroom.hooks.enrichment"]
 visibility = [
     "mindroom.agent_cli.cli_approval_recovery", "mindroom.ai", "mindroom.approval.execution", "mindroom.history.run_checkpoint",
     "mindroom.reply_turn.request", "mindroom.response_turn", "mindroom.teams",
 ]
 
 [[modules]]
+path = "mindroom.goal_mode"
+depends_on = ["mindroom.tool_system.owner_tools", "mindroom.tool_system.tool_function", "mindroom.tool_system.tool_schema"]
+visibility = ["mindroom.owner_run_options"]
+
+[[modules]]
 path = "mindroom.tool_system.owner_tools"
 depends_on = ["mindroom.custom_tools.read_tool_output", "mindroom.tool_system.toolkits"]
-visibility = ["mindroom.agents", "mindroom.teams"]
+visibility = ["mindroom.agents", "mindroom.goal_mode", "mindroom.teams"]
 
 [[modules]]
 path = "mindroom.tool_system.nested_callability"
@@ -19479,7 +19484,7 @@ depends_on = ["mindroom.dispatch_source"]
 
 [[modules]]
 path = "mindroom.turns.facts"
-depends_on = ["mindroom.commands.parsing", "mindroom.constants", "mindroom.dispatch_source", "mindroom.turn_origin"]
+depends_on = ["mindroom.commands.parsing", "mindroom.constants", "mindroom.dispatch_source", "mindroom.turn_origin", "mindroom.turn_record"]
 
 [[modules]]
 path = "mindroom.usage.stats_storage"

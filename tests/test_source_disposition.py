@@ -44,29 +44,21 @@ def test_recognition_requires_the_physical_human_and_preserves_command_normaliza
     human = replace(human, mention_names=("Example Agent",))
     configured_bot = classify("@automaton:localhost", {}, room_id=room_id)
     managed = classify(bot.matrix_id.full_id, {}, room_id=room_id)
-    text = f"{VOICE_PREFIX}@Example Agent /example-modifier"
-
-    # This commit exposes the lexical seam but does not recognize any authored syntax yet.
-    assert source_disposition_for(human, text) is None
-    with patch("mindroom.turns.facts.recognize_source_disposition", return_value=SourceDisposition.GOAL) as recognize:
-        assert source_disposition_for(human, text) is SourceDisposition.GOAL
-        recognize.assert_called_once_with("/example-modifier")
-        recognize.reset_mock()
-        for refused in (
-            configured_bot,
-            managed,
-            replace(human, acting_requester_id="@other:localhost"),
-            replace(human, aimed_at_owner=True),
-            replace(human, source_kind=HOOK_DISPATCH_SOURCE_KIND),
-        ):
-            assert source_disposition_for(refused, text) is None
-        recognize.assert_not_called()
-        assert source_disposition_for(replace(human, source_kind=EDIT_SOURCE_KIND), "/example-modifier") is not None
+    assert source_disposition_for(human, f"{VOICE_PREFIX}@Example Agent /goal inspect") is SourceDisposition.GOAL
+    assert source_disposition_for(replace(human, source_kind=EDIT_SOURCE_KIND), "/goal") is SourceDisposition.GOAL_USAGE
+    for refused in (
+        configured_bot,
+        managed,
+        replace(human, acting_requester_id="@other:localhost"),
+        replace(human, aimed_at_owner=True),
+        replace(human, source_kind=HOOK_DISPATCH_SOURCE_KIND),
+    ):
+        assert source_disposition_for(refused, "/goal inspect") is None
 
 
 def test_only_surviving_classified_sources_enable_a_modifier() -> None:
     """A task sibling promotes usage only when the requesting revision survives."""
-    prompts = {"$bare": "/example-modifier", "$task": "Do something", "$blank": "  "}
+    prompts = {"$bare": "/goal", "$task": "Do something", "$blank": "  "}
     assert TurnRecord.create(tuple(prompts), source_event_prompts=prompts).disposition_for() is None
     record = TurnRecord.create(
         tuple(prompts),
@@ -80,32 +72,39 @@ def test_only_surviving_classified_sources_enable_a_modifier() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sender", ["@user:localhost", "@other:localhost"])
+@pytest.mark.parametrize(
+    ("edited", "expected"),
+    [
+        ("inspect normally", None),
+        ("/goal inspect the report", SourceDisposition.GOAL),
+        ("!goal", SourceDisposition.GOAL_USAGE),
+    ],
+)
 async def test_route_picks_prompt_and_disposition_from_the_same_authorized_revision(
     tmp_path: Path,
     sender: str,
+    edited: str,
+    expected: SourceDisposition | None,
 ) -> None:
     """A newer edit replaces both fields only when its sender owns the routed source."""
     bot = _bot(tmp_path)
     target = _target(thread_id="$thread")
     commit = AsyncMock(return_value={"test": "new revision"})
     preparation = replace(_preparation(target), human_route=True, commit_routed_edit=commit)
-    source = replace(_held("$first", "the corrected text", revision="$edit"), sender=sender)
+    source = replace(_held("$first", edited, revision="$edit"), sender=sender)
     request = replace(
         _request(target, preparation, thread_history=[source], prompt_source_event_ids=("$first",)),
-        disposition=SourceDisposition.GOAL_USAGE,
+        disposition=SourceDisposition.GOAL if expected is not SourceDisposition.GOAL else None,
     )
-    with patch("mindroom.turns.facts.recognize_source_disposition", new=Mock(return_value=None)) as recognize:
-        refreshed = await bot._request_payload_preparer.refresh_route(request)
+    refreshed = await bot._request_payload_preparer.refresh_route(request)
     if sender == "@user:localhost":
-        assert refreshed.prompt == "the corrected text"
-        assert refreshed.disposition is None
-        commit.assert_awaited_once_with(prompt="the corrected text", revision=(2000, "$edit"), disposition=None)
-        recognize.assert_called_once_with("the corrected text")
+        assert refreshed.prompt == edited
+        assert refreshed.disposition is expected
+        commit.assert_awaited_once_with(prompt=edited, revision=(2000, "$edit"), disposition=expected)
     else:
         assert refreshed.prompt == "raw prompt"
-        assert refreshed.disposition is SourceDisposition.GOAL_USAGE
+        assert refreshed.disposition is request.disposition
         commit.assert_not_awaited()
-        recognize.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -114,7 +113,7 @@ async def test_a_route_edited_to_fixed_branches_under_lock_before_any_model_setu
     bot = _bot(tmp_path)
     runner = unwrap_extracted_collaborator(bot._response_runner)
     target = _target(thread_id="$thread")
-    source = _held("$first", "usage request", revision="$edit")
+    source = _held("$first", "/goal", revision="$edit")
     title = Mock()
     preparation = replace(_preparation(target), human_route=True, on_model_response_selected=title)
     request = _request(target, preparation, thread_history=[source], prompt_source_event_ids=("$first",))
@@ -130,7 +129,6 @@ async def test_a_route_edited_to_fixed_branches_under_lock_before_any_model_setu
         patch.object(runner.locked, "refresh_model_history", side_effect=lambda request: request),
         patch.object(runner, "_settle_fixed_reply", side_effect=settle) as deliver,
         patch.object(bot._request_payload_preparer, "prepare") as prepare_model,
-        patch("mindroom.turns.facts.recognize_source_disposition", return_value=SourceDisposition.GOAL_USAGE),
     ):
         await runner.generate_response(request)
 

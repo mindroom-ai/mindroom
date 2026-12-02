@@ -9,8 +9,9 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_loop.model_loop import ContinueText, PassText
 from mindroom.constants import OWNER_RUN_METADATA_KEY
+from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, GOAL_INSTRUCTIONS, GOAL_TOOL_OFFER
 from mindroom.hooks import EnrichmentItem
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.hooks.enrichment import continuation_notice_message
 
 if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import ContinueAfterTextHook, LoopState, TextContinuation
@@ -93,8 +94,7 @@ class _Completion:
     notice: str
 
 
-# Reserved in the closed contract; the completion tool and its instructions ship with the authored feature.
-_GOAL_COMPLETION: _Completion | None = None
+_GOAL_COMPLETION = _Completion(GOAL_TOOL_OFFER, GOAL_INSTRUCTIONS, GOAL_CONTINUATION_NOTICE_TEXT)
 
 
 def resolve_owner_run(owner: OwnerRun | None = None, *, record: AnyRunRecord | None = None) -> OwnerRunEffects:
@@ -106,8 +106,6 @@ def resolve_owner_run(owner: OwnerRun | None = None, *, record: AnyRunRecord | N
     match owner.option:
         case OwnerRunOption.GOAL:
             completion = _GOAL_COMPLETION
-    if completion is None:
-        return NO_OWNER_EFFECTS
 
     async def continue_after_text(state: LoopState, turn: TurnCompleted) -> TextContinuation:
         if (
@@ -118,9 +116,7 @@ def resolve_owner_run(owner: OwnerRun | None = None, *, record: AnyRunRecord | N
             or owner.observe(state.record).fulfilled
         ):
             return PassText()
-        return ContinueText(
-            Message(role="user", content=completion.notice, meta=MessageMeta(runtime_event="continuation")),
-        )
+        return ContinueText(continuation_notice_message(completion.notice))
 
     toolkit = completion.offer.toolkit
     offer = replace(

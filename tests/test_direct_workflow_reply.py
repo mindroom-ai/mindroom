@@ -14,6 +14,7 @@ from mindroom.cancellation import request_task_cancel
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import ModelConfig, ModelPricing, ToolConfigEntry
 from mindroom.constants import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
+from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.request_messages import scope_history_messages
 from mindroom.history.run_visibility import replays_in_scope
@@ -34,12 +35,14 @@ from mindroom.hooks import (
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.matrix.visible_body import visible_content_from_content
+from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.reply_lifecycle import ReplyState, SpanKind
 from mindroom.script_runs import manager
 from mindroom.script_runs.reasons import RUNTIME_SHUTDOWN
 from mindroom.script_runs.store import ScriptRunStore
 from mindroom.tool_jobs.instances import tool_job_instance
+from mindroom.turn_record import SourceDisposition
 from mindroom.workflow_runs import start as workflow_start
 from mindroom.workflow_runs.answers import answer_question
 from mindroom.workflow_runs.models import WorkflowRunState
@@ -47,7 +50,7 @@ from mindroom.workflow_runs.saved import save_source
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 from mindroom.workflow_runs.view import RunViews
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, install_model_providers
-from tests.fakes.scripted_model import Await, ScriptedModel, answer, usage
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.providers.golden_support import pipeline_provider
 from tests.response_runner_helpers import _plain_request, _target
 from tests.test_reply_endings_characterization import _stop, _turn
@@ -300,6 +303,26 @@ async def test_selection_placeholder_only_advertises_model_without_planners(
     assert turn.runner.placeholder_ai_run_content(target, requester_id="@user:localhost")
     _planner(turn)
     assert turn.runner.placeholder_ai_run_content(target, requester_id="@user:localhost") == {}
+
+
+async def test_a_workflow_planner_cannot_replace_the_goal_turn(
+    direct: tuple[_Turn, WorkflowStack],  # noqa: F811 - pytest fixture
+) -> None:
+    """A saved workflow cannot replace a goal turn or its native completion tool."""
+    turn, stack = direct
+    plans, _ = _planner(turn)
+    model = turn.models["default"]
+    model.turns.extend([calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "finish")), answer("Goal done.")])
+    request = replace(_plain_request(_target()), prompt="/goal Check the report", disposition=SourceDisposition.GOAL)
+
+    await turn.runner.generate_response(request)
+
+    assert [plan.available_workflows for plan in plans] == [()]
+    assert stack.store.list_runs() == []
+    assert COMPLETE_GOAL_TOOL_NAME in {tool.name for tool in model.requests[0].tools}
+    [run] = turn.agent_runs()
+    assert restore_owner_run(run) == OwnerRun(OwnerRunOption.GOAL, request.sources.delivery_id, fulfilled=True)
+    assert any("Goal done." in body for body in turn.homeserver.bodies)
 
 
 async def test_waiting_question_stays_inside_the_cancellable_reply(

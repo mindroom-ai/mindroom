@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, patch
 
@@ -13,10 +14,13 @@ from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig
 from mindroom.config.models import ModelConfig
+from mindroom.constants import CONTINUED_RUNS_METADATA_KEY
 from mindroom.event_journal import ApprovalDecisionMetadata, EventClass, EventKind
+from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME
 from mindroom.hooks import EVENT_REACTION_RECEIVED, EVENT_TURN_RESOLVE_PLAN, TurnPlan, hook
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.reply_lifecycle import ReplyState, SpanOutcome
 from mindroom.turn_record import SourceDisposition, SourceEventMetadata, TurnRecord
 from tests.bot_helpers import dispatch_reaction_durably, make_test_agent_bot
@@ -25,7 +29,14 @@ from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
 from tests.journal_helpers import admit_dispatch_event
 from tests.response_runner_helpers import _plain_request, _target
-from tests.test_reply_endings_characterization import _ECHO_TOOL, _require_echo_approval, _turn, echo_tool  # noqa: F401
+from tests.scripted_agent_helpers import stored_runs
+from tests.test_reply_endings_characterization import (  # noqa: F401
+    _ECHO_TOOL,
+    _blocks,
+    _require_echo_approval,
+    _turn,
+    echo_tool,
+)
 from tests.test_turn_lifecycle_events import _publish_hooks
 
 if TYPE_CHECKING:
@@ -49,9 +60,16 @@ async def _original(
     echo: bool = False,
     routed: bool = False,
     legacy: bool = False,
-    disposition: SourceDisposition | None = None,
+    goal: str | None = None,
 ) -> str:
     request = _plain_request(_target(thread_id="$root"))
+    if goal is not None:
+        request = replace(
+            request,
+            prompt=goal,
+            response_envelope=replace(request.response_envelope, body=goal),
+            disposition=SourceDisposition.GOAL,
+        )
     store = turn.bot._turn_store
     record = await store.get_turn_record("$event")
     assert record is not None
@@ -62,7 +80,7 @@ async def _original(
                 has_media=None if legacy else False,
                 discovery_event_ids=["$visible"] if routed else [],
                 source_event_prompts={"$event": request.prompt},
-                source_dispositions={"$event": disposition} if disposition is not None else None,
+                source_dispositions={"$event": request.disposition} if request.disposition is not None else None,
                 source_event_metadata={"$event": SourceEventMetadata("@other:localhost" if mixed else request.user_id)},
                 visible_echoes={"$event": "$echo"} if echo else None,
                 requester_id=request.user_id,
@@ -124,7 +142,7 @@ async def test_rerun_creates_a_new_reply_and_durable_deduplication_survives_task
         streaming=False,
         scripts={"default": [answer("Original.")], "other": [answer("Rerun.")]},
     )
-    original = await _original(turn, disposition=SourceDisposition.GOAL)
+    original = await _original(turn)
     before = await turn.reply()
     turn.bot.config.models["other"] = ModelConfig(provider="openai", id="alternative")
     requests: list[TurnRerunResult] = []
@@ -153,7 +171,6 @@ async def test_rerun_creates_a_new_reply_and_durable_deduplication_survives_task
     actual_generate = turn.runner.generate_response
 
     async def blocked_generate(request: ResponseRequest) -> None:
-        assert request.disposition is SourceDisposition.GOAL
         rerun_ready.set()
         await release_rerun.wait()
         await actual_generate(request)
@@ -190,6 +207,74 @@ async def test_rerun_creates_a_new_reply_and_durable_deduplication_survives_task
     await _emit(turn.bot, rerun_reply.event_id, event_id="$another-reaction")
     assert [result.status for result in requests[-2:]] == ["unsupported_target", "unsupported_target"]
     assert len(turn.models["other"].requests) == 1
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["uninterrupted", "restart-after-completion"])
+async def test_reaction_rerun_has_its_own_goal_completion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    restart: bool,
+) -> None:
+    """Rerun the goal afresh but don't reopen it after its own native completion receipt was stored."""
+    task = "/goal Summarize the report"
+    writing_final = asyncio.Event()
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        scripts={
+            "default": [
+                calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "finish-original")),
+                answer("Original."),
+                calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "finish-rerun")),
+                *([[_blocks(writing_final)]] if restart else []),
+                answer("Rerun."),
+            ],
+        },
+    )
+    original = await _original(turn, goal=task)
+    results: list[TurnRerunResult] = []
+
+    @hook(EVENT_REACTION_RECEIVED)
+    async def rerun(ctx: ReactionReceivedContext) -> None:
+        results.append(await ctx.request_rerun())
+
+    _publish_hooks(turn.bot, [rerun])
+    await _emit(turn.bot, original)
+    inbox = turn.runner.inbox
+    principal = turn.bot.journal_principal()
+    rerun_id = "rerun:$reaction"
+    owner = OwnerRun(OwnerRunOption.GOAL, rerun_id, fulfilled=True)
+    session_id = _target(thread_id="$root").session_id
+    if restart:
+        await asyncio.wait_for(writing_final.wait(), SETTLE_TIMEOUT_SECONDS)
+        inbox.begin_process_shutdown()
+        assert await inbox.finish_process_shutdown_recovery(timeout_seconds=SETTLE_TIMEOUT_SECONDS)
+        assert await principal.is_pending(rerun_id)
+        _, interrupted = stored_runs(turn.bot.config, turn.bot.runtime_paths, session_id)
+        assert restore_owner_run(interrupted) == owner
+
+        turn.bot._reply_runtime.generation += "-replacement"
+        await turn.bot._reply_runtime.start()
+        event = await principal.load_event(rerun_id)
+        assert event is not None
+        await turn.runner.handoff_runtime_source(event)
+
+    await inbox.wait_for_source_owned_inbox_responses()
+    assert [result.status for result in results] == ["scheduled"]
+    assert not await principal.is_pending(rerun_id)
+    original_run, *rerun_runs = stored_runs(turn.bot.config, turn.bot.runtime_paths, session_id)
+    assert restore_owner_run(original_run) == OwnerRun(OwnerRunOption.GOAL, "$event", fulfilled=True)
+    assert len(rerun_runs) == (2 if restart else 1)
+    assert all(restore_owner_run(run) == owner for run in rerun_runs)
+    requests = turn.models["default"].requests
+    assert COMPLETE_GOAL_TOOL_NAME in {tool.name for tool in requests[2].tools}
+    assert task in requests[2].messages[-1].get_content_string()
+    if restart:
+        assert (rerun_runs[-1].metadata or {})[CONTINUED_RUNS_METADATA_KEY] == [rerun_runs[0].run_id]
+        assert COMPLETE_GOAL_TOOL_NAME not in {tool.name for tool in requests[-1].tools}
+    assert any("Rerun." in body for body in turn.homeserver.bodies)
 
 
 @pytest.mark.parametrize(
@@ -538,8 +623,12 @@ async def test_a_journaled_rerun_replays_if_it_cannot_start_immediately(
         response.close()
 
     _publish_hooks(turn.bot, [attempt])
-    with patch.object(turn.runner.inbox, "track_inbox_response", side_effect=lose_task):
+    with (
+        patch.object(turn.runner.inbox, "track_inbox_response", side_effect=lose_task),
+        patch.object(turn.bot.client, "_send", new_callable=AsyncMock) as matrix_request,
+    ):
         await _emit(turn.bot, original)
+    matrix_request.assert_not_awaited()
     principal = turn.bot.journal_principal()
     rerun_id = "rerun:$reaction"
     assert statuses == ["scheduled"]

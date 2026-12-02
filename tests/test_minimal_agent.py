@@ -37,11 +37,13 @@ from mindroom.constants import primary_records_dir, resolve_runtime_paths
 from mindroom.dispatch_source import HOOK_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import MinimalModeUnavailableError, describe_reply_error
+from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME
 from mindroom.hooks import EnrichmentItem
 from mindroom.hooks.enrichment import is_transient_context
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import Message, system_text
 from mindroom.memory.functions import MemoryPromptParts
+from mindroom.owner_run_options import OwnerRun, OwnerRunOption, resolve_owner_run
 from mindroom.reply_turn.enrichment import absent_mentioned_entities_items
 from mindroom.run_storage import RunStorage
 from mindroom.runtime_resolution import resolve_agent_storage
@@ -49,10 +51,11 @@ from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import ConversationStore, persist_to
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system import toolkit_builder
+from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.tool_system.tool_access import ToolKey
+from mindroom.tool_system.tool_access import ToolKey, UnknownToolError
 from tests.access_schema_support import membership_index, with_responder_access
 from tests.conftest import install_model_providers, prepare_agent_and_prompt_for_test, request_envelope
 from tests.identity_helpers import persist_entity_accounts
@@ -65,6 +68,7 @@ from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a py
     settled_receipt,
     shell_cli_owner,
 )
+from tests.scripted_agent_helpers import registered_toolkit
 from tests.test_agent_cli_authority import _runtime_context, _turn_context
 from tests.turn_model_helpers import turn_model
 
@@ -429,8 +433,8 @@ async def test_the_bash_facade_hands_its_own_provider_call_to_the_owner() -> Non
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-async def test_live_preparation_keeps_hidden_catalog_and_budget_pure(tmp_path: Path) -> None:
-
+@pytest.mark.parametrize("owner", [None, OwnerRun(OwnerRunOption.GOAL, "$goal")], ids=["ordinary", "goal"])
+async def test_live_preparation_keeps_hidden_catalog_and_budget_pure(tmp_path: Path, owner: OwnerRun | None) -> None:
     context = _runtime_context(tmp_path, cli_registry=TurnToolRegistry())
     context.config.agents["helper"] = AgentConfig(display_name="Helper", tools=["shell"], memory_backend="file")
     build = agents.create_agent(
@@ -442,29 +446,88 @@ async def test_live_preparation_keeps_hidden_catalog_and_budget_pure(tmp_path: P
         knowledge=None,
         model=turn_model(context.config, context.runtime_paths, "helper"),
         plugins=config_plugins(context.config, context.runtime_paths),
+        owner_tool_offers=resolve_owner_run(owner).owner_tool_offers,
     )
+    direct = ["bash"] if owner is None else ["bash", COMPLETE_GOAL_TOOL_NAME]
     with tool_runtime_context(context):
         async with response_cli_lifetime() as lifetime:
             spec, _hooks, _run = await _attempt(build, context, _session(context))
-            assert [function.name for toolkit in spec.toolkits for function in toolkit.functions] == ["bash"]
-            owner = lifetime.owner
-            assert owner is not None
-            shell_env = owner.shell_env
+            assert list(spec.functions) == direct
+            cli_owner = lifetime.owner
+            assert cli_owner is not None
+            shell_env = cli_owner.shell_env
             assert shell_env is not None
             # This agent's shell runs in MindRoom, so its commands call the local API.
             assert shell_env.api_url == "http://127.0.0.1:8765"
-            assert owner.authenticate(shell_env.token, now_ns=time.time_ns()) is owner.owner
+            assert cli_owner.authenticate(shell_env.token, now_ns=time.time_ns()) is cli_owner.owner
             assert lifetime.grant_expires_at_ns is not None
             assert 0 < lifetime.grant_expires_at_ns - time.time_ns() <= MAX_CLI_GRANT_LIFETIME_NS
-            assert any(item.get("function") == "run_shell_command" for item in owner.catalog.metadata())
-            catalog = owner.catalog
-            # Sizing a minimal request presents Bash alone and never touches the bound catalog or grant.
-            assert _function_names(presented_build(build)) == ["bash"]
-            assert owner.catalog is catalog
-            assert lifetime.owner is owner
-            assert owner.shell_env is shell_env
+            assert any(item.get("function") == "run_shell_command" for item in cli_owner.catalog.metadata())
+            assert all(item.get("function") != COMPLETE_GOAL_TOOL_NAME for item in cli_owner.catalog.metadata())
+            catalog = cli_owner.catalog
+            # Sizing presents the same tools without touching the bound catalog or grant.
+            assert _function_names(presented_build(build)) == direct
+            assert cli_owner.catalog is catalog
+            assert lifetime.owner is cli_owner
+            assert cli_owner.shell_env is shell_env
     with pytest.raises(CliAuthenticationError):
-        owner.authenticate(shell_env.token, now_ns=time.time_ns())
+        cli_owner.authenticate(shell_env.token, now_ns=time.time_ns())
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+@pytest.mark.parametrize("owner", [None, OwnerRun(OwnerRunOption.GOAL, "$goal")], ids=["ordinary", "goal"])
+@pytest.mark.parametrize("deferred", [False, True], ids=["eager", "deferred"])
+async def test_minimal_catalog_reserves_the_completion_name_only_for_the_goal_owner(
+    tmp_path: Path,
+    owner: OwnerRun | None,
+    *,
+    deferred: bool,
+) -> None:
+    """An equally named plugin works on ordinary turns and loses only its conflicting function on a goal."""
+
+    class PluginGoal(Toolkit):
+        def __init__(self) -> None:
+            super().__init__(name="plugin_goal", tools=[self.complete_goal, self.plugin_goal_status])
+
+        def complete_goal(self) -> str:
+            return "ordinary plugin result"
+
+        def plugin_goal_status(self) -> str:
+            return "ordinary plugin status"
+
+    runtime = _runtime_context(tmp_path, cli_registry=TurnToolRegistry())
+    with registered_toolkit("plugin_goal", PluginGoal):
+        runtime.config.agents["helper"] = AgentConfig(
+            display_name="Helper",
+            tools=["shell", {"plugin_goal": {"defer": deferred}}],
+        )
+        build = agents.create_agent(
+            "helper",
+            runtime.config,
+            runtime.runtime_paths,
+            runtime.execution_identity,
+            agent_mode="minimal",
+            knowledge=None,
+            model=turn_model(runtime.config, runtime.runtime_paths, "helper"),
+            plugins=config_plugins(runtime.config, runtime.runtime_paths),
+            owner_tool_offers=resolve_owner_run(owner).owner_tool_offers,
+        )
+        with tool_runtime_context(runtime):
+            async with response_cli_lifetime() as lifetime:
+                spec, _, _ = await _attempt(build, runtime, _session(runtime))
+                assert (COMPLETE_GOAL_TOOL_NAME in spec.functions) is (owner is not None)
+                assert lifetime.owner is not None
+                catalog = lifetime.owner.catalog
+                key = ToolKey("plugin_goal", COMPLETE_GOAL_TOOL_NAME)
+                if owner is None:
+                    plugin = await catalog.bind(key)
+                    assert plugin.function.entrypoint() == "ordinary plugin result"
+                else:
+                    with pytest.raises(UnknownToolError, match=f"has no function '{COMPLETE_GOAL_TOOL_NAME}'"):
+                        await catalog.bind(key)
+                status = await catalog.bind(ToolKey("plugin_goal", "plugin_goal_status"))
+                assert status.function.entrypoint() == "ordinary plugin status"
 
 
 @pytest.mark.asyncio
