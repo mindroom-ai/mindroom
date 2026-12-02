@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
 
 __all__ = [
+    "SCHEDULED_CALL_READERS",
     "LiveFunction",
     "bind_live_tools",
     "prepare_scheduled_call",
@@ -48,7 +49,7 @@ __all__ = [
 # The scheduler's own functions are never a scheduled call; its runner spends approvals itself.
 _SCHEDULER_TOOLKIT = "scheduler"
 # The scheduler's functions that read the run's live functions: one stores a call to one, one runs it.
-_LIVE_FUNCTION_READERS = frozenset({"schedule_tool_call", "run_scheduled_call"})
+SCHEDULED_CALL_READERS = frozenset({"schedule_tool_call", "run_scheduled_call"})
 
 _RUNTIME_NOT_READY = "the approval runtime is not ready"
 _REFUSALS: dict[ScheduledCallRefusal, str] = {
@@ -103,17 +104,17 @@ def bind_live_tools(
     functions: Mapping[str, ToolFunction],
     middleware: Sequence[ToolMiddleware],
     *,
-    readers: Mapping[str, ToolFunction] | None = None,
+    has_reader: bool = False,
 ) -> tuple[ToolMiddleware, ...]:
     """Return ``middleware`` behind a first step that shows each call the run's functions, for scheduled calls.
 
     ``functions`` are the permitted scheduling targets, by name; generated functions with no toolkit are not
-    schedulable. ``readers`` can also include nested-only scheduler functions without making nested-only targets
-    schedulable. A run with no scheduler reader gets ``middleware`` as it is. Stored calls run under that middleware
-    alone because the enclosing ``run_scheduled_call`` already bound the functions.
+    schedulable. Set ``has_reader`` when a scheduler reader is reachable outside ``functions``, including through a
+    lazy CLI toolkit. A run with no scheduler reader gets ``middleware`` as it is. Stored calls run under that
+    middleware alone because the enclosing ``run_scheduled_call`` already bound the functions.
     """
     rest = tuple(middleware)
-    if _LIVE_FUNCTION_READERS.isdisjoint(functions if readers is None else readers):
+    if not has_reader and SCHEDULED_CALL_READERS.isdisjoint(functions):
         return rest
     # The step binds the policy without itself: holding the policy that holds it would be a reference cycle, which
     # keeps all of the run's functions until the cyclic garbage collector runs.

@@ -331,9 +331,9 @@ async def test_the_turn_gets_the_note_only_when_the_setting_is_on(tmp_path: Path
         pytest.param("code_mode", ["code_mode"], False, None, False, id="code-mode"),
         pytest.param("code_mode", ["shell"], False, None, False, id="shell"),
         pytest.param("code_mode", ["code_mode", "shell"], False, None, False, id="both-nested-tools"),
-        pytest.param("code_mode", [], True, None, True, id="eager-override"),
-        pytest.param("code_mode", [], False, ("matrix_message",), True, id="explicit-toolkit"),
-        pytest.param("code_mode", [], False, ("matrix_room",), False, id="narrowed-away"),
+        pytest.param("code_mode", [], True, None, False, id="eager"),
+        pytest.param("code_mode", [], False, ("matrix_message",), False, id="explicit-toolkit"),
+        pytest.param(False, [], False, ("matrix_room",), False, id="narrowed-away"),
     ],
 )
 async def test_the_note_does_not_point_to_a_code_mode_only_tool(

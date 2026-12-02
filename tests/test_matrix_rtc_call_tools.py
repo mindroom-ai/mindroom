@@ -885,12 +885,13 @@ async def test_build_call_tools_returns_same_agent_prompt_and_tools(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The bridge materializes the chat agent's functions and system prompt for the call's requester."""
-    bound_filters: list[object] = []
     call_contexts: list[ToolCallContext] = []
 
     def add(a: int, b: int) -> int:
         runtime_context = get_tool_runtime_context()
-        bound_filters.append(runtime_context.tool_function_filter if runtime_context is not None else None)
+        assert runtime_context is not None
+        assert runtime_context.tool_function_filter is not None
+        assert runtime_context.tool_function_filter(native_only)
         return a + b
 
     async def record_call(call: ToolCall, call_next: ToolNext) -> object:
@@ -898,6 +899,7 @@ async def test_build_call_tools_returns_same_agent_prompt_and_tools(
         return await call_next(call.arguments)
 
     built = _build(_toolkit(_function(add)), policy=(record_call,))
+    native_only = replace(built.spec.model_functions["add"], bind_run=MagicMock())
     create_calls: list[tuple[object, ...]] = []
     create_kwargs: dict[str, object] = {}
     knowledge = object()
@@ -921,6 +923,9 @@ async def test_build_call_tools_returns_same_agent_prompt_and_tools(
         inspect.signature(create_agent).bind(*args, **kwargs)
         create_calls.append(args)
         create_kwargs.update(kwargs)
+        offered_filter = kwargs["tool_function_filter"]
+        assert callable(offered_filter)
+        assert not offered_filter(native_only)
         return built
 
     monkeypatch.setattr("mindroom.matrix_rtc.call_tools.create_agent", fake_create_agent)
@@ -978,16 +983,15 @@ async def test_build_call_tools_returns_same_agent_prompt_and_tools(
     assert built_context.plugins is not config_plugins(config, runtime_paths)
     assert create_kwargs["knowledge"] is knowledge
     assert create_kwargs["refresh_scheduler"] is refresh_scheduler
-    assert create_kwargs["tool_function_filter"] is not None
-    assert create_calls
     # The call runs for the identity its context derives from the call's target and requester.
-    assert create_calls[0][3] == execution_identity
-    assert knowledge_calls[0]["execution_identity"] == execution_identity
-    assert tooling.execution_identity == execution_identity
+    assert (create_calls[0][3], knowledge_calls[0]["execution_identity"], tooling.execution_identity) == (
+        execution_identity,
+        execution_identity,
+        execution_identity,
+    )
     [seen_target] = seen_targets
     assert seen_target.session_id == "!room:example.org"
     assert await tooling.tools[0]({"a": 2, "b": 3}) == "5"
-    assert bound_filters[0] is create_kwargs["tool_function_filter"]
     [call_context] = call_contexts
     assert (call_context.user_id, call_context.session_id) == (REQUESTER, "!room:example.org")
 
@@ -2418,12 +2422,24 @@ async def test_build_call_tools_hides_offered_functions_needing_text_chat(
 
 
 @pytest.mark.asyncio
-async def test_code_mode_stays_on_native_call_turns_but_not_direct_realtime_tools(tmp_path: Path) -> None:
-    """Only native call turns have the prepared run needed for Code Mode."""
+@pytest.mark.parametrize("code_mode_only", [False, True], ids=["tool-search", "code-mode-only"])
+async def test_code_mode_stays_on_native_call_turns_but_not_direct_realtime_tools(
+    tmp_path: Path,
+    *,
+    code_mode_only: bool,
+) -> None:
+    """Only native call turns can run Code Mode; neither advertises Code Mode-only tools directly."""
     runtime_paths = test_runtime_paths(tmp_path)
-    config = _ollama_config(runtime_paths, tools=["calculator", "code_mode"], include_default_tools=False)
+    config = _ollama_config(
+        runtime_paths,
+        tools=[{"calculator": {"defer": "code_mode" if code_mode_only else True}}, "code_mode"],
+        include_default_tools=False,
+    )
     context = _runtime_context(config=config, runtime_paths=runtime_paths, target=_room_target())
-    assert _functions(_cached_call_build(config, runtime_paths, context))["code_mode"].registered_toolkit == "code_mode"
+    spec = _cached_call_build(config, runtime_paths, context).spec
+    assert spec.model_functions["code_mode"].registered_toolkit == "code_mode"
+    assert "calculate" in spec.functions
+    assert ("calculate" in spec.model_functions) is not code_mode_only
 
     tooling = await build_call_tools(
         agent_name=AGENT,
@@ -2436,8 +2452,9 @@ async def test_code_mode_stays_on_native_call_turns_but_not_direct_realtime_tool
     )
 
     names = _tool_names(tooling.tools)
-    assert "calculate" in names
+    assert ("calculate" in names) is not code_mode_only
     assert "code_mode" not in names
+    assert "Discover and call these toolkits" not in tooling.instructions
 
 
 @pytest.mark.asyncio

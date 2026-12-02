@@ -323,7 +323,8 @@ Read one with matrix_message(action="read", thread_id="...") if it bears on this
 
 Each line has the thread's title (its current summary title, else the first line of its first message), who wrote there by display name, how many new messages and when the last one came, and whether the agent itself replied there.
 The note never quotes messages beyond the title, never lists the current thread or another room's threads, and lists only messages the agent's own Matrix account received in that room.
-The agent decides from the note whether to read a thread with `matrix_message`, so the note appears only for agents that have the `matrix_message` tool.
+The agent decides from the note whether to read a thread with `matrix_message`.
+The note appears only when the turn offers `matrix_message` directly or through tool search, not when it is configured with `defer: "code_mode"`.
 
 ```yaml
 defaults:
@@ -346,7 +347,6 @@ agents:
 
 `defaults.room_activity` applies to every agent, and `agents.<name>.room_activity` overrides it field by field, so the example above gives `helper` a 60-minute window.
 Only an agent's thread replies get the note: replies outside a thread, team replies, subagents, and agents in minimal mode do not.
-The note is also skipped when `matrix_message` is configured with `defer: "code_mode"`.
 A turn with nothing new in the room's other threads gets no note, so a quiet room costs nothing.
 Otherwise the note adds about 70 tokens per listed thread, most of them the thread ID the agent needs to read it, plus about 35 for its first and last lines, to that turn's requests.
 It goes after the current message, so it never changes the system prompt or the earlier part of a request, and prompt-cache hits stay as they were.

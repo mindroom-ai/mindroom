@@ -52,11 +52,12 @@ from tests.fakes.scripted_model import ScriptedModel
 from tests.identity_helpers import entity_ids
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
 from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
-from tests.test_agent_cli_standard_mode import _helper_runtime, _respond, _tool_outputs
+from tests.test_agent_cli_standard_mode import _call_and_wait, _helper_runtime, _respond, _tool_outputs
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
     from mindroom.agent_cli.session import TurnToolRegistry
+    from mindroom.config.models import ToolDeferMode
 
 
 def _bind_runtime_paths(config: Config) -> Config:
@@ -874,6 +875,47 @@ tool(schedule, tool_name='calculate', arguments_json='{"action": "add", "a": 2, 
 
     assert _tool_outputs(provider, request=len(provider.requests) - 1)[-1] == "5.0"
     store.record_scheduled_call_outcome.assert_awaited_once_with("task-1", "completed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("defer", [True, "code_mode"], ids=["deferred", "code-mode-only"])
+async def test_minimal_cli_schedules_a_live_target_through_a_deferred_scheduler(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+    defer: ToolDeferMode,
+) -> None:
+    """A scheduler materialized on demand sees the eager tools of its minimal turn."""
+    runtime = _helper_runtime(tmp_path, running_api)
+    runtime = replace(runtime, room=nio.MatrixRoom(runtime.room_id, runtime.requester_id))
+    config = runtime.config
+    config.agents["helper"].tools = ["shell", "calculator", {"scheduler": {"defer": defer}}]
+    config.tool_approval = ToolApprovalConfig(rules=[ApprovalRuleConfig(match="calculate", action="require_approval")])
+    arguments = {"action": "add", "a": 2, "b": 3}
+    command = _call_and_wait(
+        "00000000-0000-4000-8000-000000000001",
+        "scheduler",
+        "schedule_tool_call",
+        {
+            "tool_name": "calculate",
+            "arguments_json": json.dumps(arguments),
+            "execute_at": "2030-01-02T09:00:00+00:00",
+            "description": "Add two and three",
+        },
+    )
+    provider = ScriptedProvider(steps=[[("bash", {"command": command})], "scheduled"])
+    provider.install(monkeypatch)
+    with patch(
+        "mindroom.custom_tools.scheduler.schedule_approved_tool_call",
+        new=AsyncMock(return_value="Scheduled with approval"),
+    ) as backend:
+        assert "scheduled" in await _respond(runtime, agent_mode="minimal")
+
+    output = _tool_outputs(provider)[0]
+    assert "Scheduled with approval" in output, output
+    backend.assert_awaited_once()
+    assert backend.await_args.kwargs["call"].function.name == "calculate"
+    assert backend.await_args.kwargs["arguments"] == arguments
 
 
 def test_scheduled_call_helpers_included_when_agent_has_policy_gated_tool(monkeypatch: pytest.MonkeyPatch) -> None:

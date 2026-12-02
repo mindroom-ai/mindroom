@@ -78,7 +78,7 @@ from mindroom.runtime_resolution import (
     resolve_agent_runtime,
     resolve_agent_storage,
 )
-from mindroom.scheduling.scheduled_tool_calls import bind_live_tools, unschedulable_reason
+from mindroom.scheduling.scheduled_tool_calls import SCHEDULED_CALL_READERS, bind_live_tools, unschedulable_reason
 from mindroom.shared_directories.paths import describe_agent_pending_invitations, describe_agent_shared_directories
 from mindroom.system_prompt import render_session_context
 from mindroom.timing import timed, timed_block
@@ -1072,7 +1072,9 @@ def _is_workspace_writer(function: ToolFunction, tools: ToolRegistry) -> bool:
     return metadata.executes_code
 
 
-_SCHEDULED_CALL_FUNCTIONS = frozenset({"schedule_tool_call", "run_scheduled_call"})
+def _standard_cli_reaches(function: ToolFunction, *, cli_shell: bool) -> bool:
+    """Return whether the standard shell window can dispatch an assembled function."""
+    return cli_shell and cli_callable(function)
 
 
 def _is_schedulable_gated_function(function: ToolFunction) -> bool:
@@ -1131,7 +1133,7 @@ def _without_unneeded_scheduled_call_helpers(
         adapted,
         lambda function: (
             function.registered_toolkit != "scheduler"
-            or function.name not in _SCHEDULED_CALL_FUNCTIONS
+            or function.name not in SCHEDULED_CALL_READERS
             or function.name in explicit_includes
         ),
     )
@@ -1202,14 +1204,12 @@ def _prompt_tool_capabilities(
     # The shell toolkit exposes only command functions, which receive both kinds of secrets.
     has_shell = any(toolkit == "shell" for toolkit, _ in function_keys)
     # Secret-card requests can be reachable through the shell CLI without model-visible schemas.
-    secret_tool_keys = function_keys
-    if cli_shell:
-        secret_tool_keys = function_keys | {
-            (function.registered_toolkit, function.name)
-            for entry in offered
-            for function in entry.adapted.functions
-            if cli_callable(function)
-        }
+    secret_tool_keys = function_keys | {
+        (function.registered_toolkit, function.name)
+        for entry in offered
+        for function in entry.adapted.functions
+        if _standard_cli_reaches(function, cli_shell=cli_shell)
+    }
     return _PromptToolCapabilities(
         output_redirect=supports_output_redirect,
         skill_authoring=not has_skill_manage and has_workspace_skill_writer,
@@ -1267,7 +1267,6 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     # Only a top-level agent's own calls can become jobs: a nested subagent's run inside its parent's job, a minimal
     # agent's return to the CLI command that made them, and a voice call's finish inside the call's turn.
     sandboxed = worker_sandbox is not None
-    hide_code_mode_tools = not minimal_mode and not eager_deferred_tools
     calls_as_jobs = (
         background_tool_jobs_enabled(config, runtime_paths)
         and delegation_depth == 0
@@ -1436,9 +1435,8 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         tool_name = tool_entry.name
         deferral = None
         # initial deferred tools stay in the rendered prompt prefix as plain non-deferred tools.
-        if tool_entry.defer == "code_mode":
-            if hide_code_mode_tools:
-                adapted = replace(adapted, instructions=None, model_visible=False)
+        if tool_entry.defer == "code_mode" and not minimal_mode:
+            adapted = replace(adapted, instructions=None, model_visible=False)
         elif wire_deferred_tools and tool_entry.defer is True and not tool_entry.initial:
             deferral, adapted = defer_entry(authored_name, adapted)
         announcement = computer_announcement_middleware(
@@ -1573,6 +1571,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         require_built_persona_tools(persona_tools, persona_built, left_out)
     # Only a retained native shell command can open a standard CLI window, including in a managed subagent's run.
     windowed_toolkits = wrap_native_shell_window(tuple(entry.adapted for entry in offered)) if window_shell else None
+    cli_shell = windowed_toolkits is not None
     if windowed_toolkits is not None:
         offered = tuple(
             replace(entry, adapted=adapted) if adapted is not entry.adapted else entry
@@ -1607,7 +1606,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         for entry in offered:
             adapted = entry.adapted
             if not any(
-                function.registered_toolkit == "scheduler" and function.name in _SCHEDULED_CALL_FUNCTIONS
+                function.registered_toolkit == "scheduler" and function.name in SCHEDULED_CALL_READERS
                 for function in adapted.functions
             ):
                 pruned_offered.append(entry)
@@ -1618,11 +1617,9 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
                     explicit_includes=explicit_scheduler_includes,
                 )
             # Monty can schedule a call but cannot run it. A hidden scheduler needs its runner in the CLI window.
-            if not adapted.model_visible and not (
-                windowed_toolkits is not None
-                and any(
-                    function.name == "run_scheduled_call" and cli_callable(function) for function in adapted.functions
-                )
+            if not adapted.model_visible and not any(
+                function.name == "run_scheduled_call" and _standard_cli_reaches(function, cli_shell=cli_shell)
+                for function in adapted.functions
             ):
                 adapted = _without_unneeded_scheduled_call_helpers(adapted, explicit_includes=frozenset())
             if adapted.functions:
@@ -1695,14 +1692,14 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             portable_deferred_tools=portable_deferred_tools,
             narrowed_tools=narrowed_tools,
             supports_native_tool_approval=supports_native_tool_approval,
-            cli_shell=windowed_toolkits is not None,
+            cli_shell=cli_shell,
         )
     )
     assembly = _AgentToolAssembly(
         entries=offered,
         instructions=toolkit_instructions(entry.adapted for entry in offered),
         cli_deferred=tuple(cli_deferred),
-        cli_shell=windowed_toolkits is not None,
+        cli_shell=cli_shell,
         named_workers=False
         if sandboxed
         else (
@@ -2158,7 +2155,11 @@ def _create_sandbox_agent(
         persona=persona_prompt,
         role=_render_sandbox_system_role(
             worker_sandbox,
-            worker_routed_tool_names=tool_assembly.worker_routed_tool_names,
+            worker_routed_tool_names=tuple(
+                name
+                for name in tool_assembly.worker_routed_tool_names
+                if name not in tool_assembly.code_mode_only_functions
+            ),
             has_persona=persona_prompt is not None,
         ),
         instructions=tuple(filter(None, (_subagent_context(config, agent_name, delegation_depth, ()),))),
@@ -2243,7 +2244,7 @@ def _append_tool_access_instructions(
     unreachable = []
     for toolkit, functions in code_mode_only_functions.items():
         monty_reachable = has_code_mode and any(code_mode_callable(function, tools=tools) for function in functions)
-        cli_reachable = cli_shell and any(cli_callable(function) for function in functions)
+        cli_reachable = any(_standard_cli_reaches(function, cli_shell=cli_shell) for function in functions)
         if monty_reachable and cli_reachable:
             route = f"{monty_route} or `mindroom-agent python` in the shell"
         elif monty_reachable:
@@ -2322,8 +2323,8 @@ def create_agent(
             passed through to delegated child agents.
         supports_native_tool_approval: Whether the caller can persist and resume
             confirmation pauses. Gated functions are hidden when false.
-        eager_deferred_tools: Whether to expose portable-search and Code Mode-only toolkits as ordinary tools from
-            the start, for runtimes such as voice calls. Models with native tool search keep `defer: true` deferral.
+        eager_deferred_tools: Whether to load `defer: true` toolkits up front, for runtimes such as voice calls.
+            Models with native tool search keep `defer: true` deferral; Code Mode-only tools stay hidden in standard mode.
         agent_mode: Operating mode frozen by the response owner; standard by default.
         agent_cli_in_shell: Offer `mindroom-agent` inside standard shell commands when the shell can
             reach MindRoom; only callers that bind the response turn to the agent pass True.
@@ -2387,8 +2388,8 @@ def create_agent(
         provider = _build_agent_model_provider(config, runtime_paths, model.model_name, execution_identity)
     # An authored persona's prompt replaces the agent's identity; it gets only the caller skills and knowledge bases
     # its persona keeps, and a narrowed build none.
-    # An explicit tool list is small and must be present from the first request, so every toolkit it names loads
-    # up front; it also hides generated functions without an owning toolkit, other than kept skills and knowledge.
+    # An explicit tool list loads its toolkits up front and hides generated functions without an owning toolkit,
+    # other than kept skills and knowledge. It does not expose Code Mode-only tools to the model.
     persona_prompt = persona.system_prompt if persona is not None else None
     narrowed_tools = persona.tools if persona is not None else tool_names
     kept_skills = persona.kept_skills if persona is not None else (None if tool_names is None else ())
@@ -2629,8 +2630,12 @@ def create_agent(
         if background_tool_jobs_enabled(config, runtime_paths)
         else None
     )
-    runner = spec.functions.get("run_scheduled_call")
-    cli_scheduler = tool_assembly.cli_shell and runner is not None and cli_callable(runner)
+    # A minimal CLI scheduler may not be materialized yet. Neither CLI route adds scheduling targets.
+    cli_scheduler = any(entry.name == "scheduler" for entry in tool_assembly.cli_deferred) or any(
+        _standard_cli_reaches(function, cli_shell=tool_assembly.cli_shell)
+        for name in SCHEDULED_CALL_READERS
+        if (function := spec.functions.get(name)) is not None
+    )
     return AgentBuild(
         model_name=model.model_name,
         spec=spec,
@@ -2647,7 +2652,7 @@ def create_agent(
         tool_policy=bind_live_tools(
             spec.model_functions,
             tool_assembly.tool_middleware,
-            readers=spec.functions if cli_scheduler else None,
+            has_reader=cli_scheduler,
         ),
         tool_jobs=tool_jobs,
         surface=surface,

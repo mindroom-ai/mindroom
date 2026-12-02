@@ -3917,7 +3917,8 @@ Read one with matrix_message(action="read", thread_id="...") if it bears on this
 
 Each line has the thread's title (its current summary title, else the first line of its first message), who wrote there by display name, how many new messages and when the last one came, and whether the agent itself replied there.
 The note never quotes messages beyond the title, never lists the current thread or another room's threads, and lists only messages the agent's own Matrix account received in that room.
-The agent decides from the note whether to read a thread with `matrix_message`, so the note appears only for agents that have the `matrix_message` tool.
+The agent decides from the note whether to read a thread with `matrix_message`.
+The note appears only when the turn offers `matrix_message` directly or through tool search, not when it is configured with `defer: "code_mode"`.
 
 ```yaml
 defaults:
@@ -3940,7 +3941,6 @@ agents:
 
 `defaults.room_activity` applies to every agent, and `agents.<name>.room_activity` overrides it field by field, so the example above gives `helper` a 60-minute window.
 Only an agent's thread replies get the note: replies outside a thread, team replies, subagents, and agents in minimal mode do not.
-The note is also skipped when `matrix_message` is configured with `defer: "code_mode"`.
 A turn with nothing new in the room's other threads gets no note, so a quiet room costs nothing.
 Otherwise the note adds about 70 tokens per listed thread, most of them the thread ID the agent needs to read it, plus about 35 for its first and last lines, to that turn's requests.
 It goes after the current message, so it never changes the system prompt or the earlier part of a request, and prompt-cache hits stay as they were.
@@ -9979,7 +9979,7 @@ Deferred tools keep their toolkit and function instructions.
 ## MindRoom Tool Search
 
 On every other model, an agent with a tool deferred to search (`defer: true`) gets the `dynamic_tools` toolkit, with `tool_search(query, max_results)` and `call_tool(name, arguments)`.
-Voice calls and subagent personas with their own tool list can offer otherwise deferred tools as ordinary tools instead.
+Voice calls and turns with an explicit tool list can load `defer: true` toolkits up front instead; `defer: "code_mode"` toolkits stay out of direct calls.
 The system prompt lists the deferred toolkits with their descriptions.
 `tool_search` ranks function names, toolkit names, descriptions, and parameter names with BM25, and returns the full definitions of up to `max_results` functions (default 5, at most 20) with the instructions they and their toolkit would otherwise add to the system prompt.
 Within a single model run, repeat keyword searches return compact `already_returned: true` stubs for functions already shown earlier in that run and omit duplicate toolkit instructions; searching by a function's exact bare or `toolkit.function` name always re-fetches its full definition and instructions.
@@ -10185,9 +10185,8 @@ Nested calls leave summaries in history, not their arguments or raw results.
 Set [`defer: "code_mode"`](https://docs.mindroom.chat/tools/dynamic-tools/#configuration) on a toolkit to keep it out of standard-mode requests and both kinds of tool search, including `call_tool`.
 For example, `tools: [code_mode, {calculator: {defer: "code_mode"}}]` lets the agent discover and call `calculator` inside a Code Mode snippet without a top-level `calculate` tool.
 With an eligible standard-mode shell or in CLI-enabled minimal mode, `mindroom-agent` can also discover and call these toolkits.
-Both routes still apply their own eligibility and approval rules; a toolkit neither can reach stays hidden in ordinary standard-mode turns.
-
-Voice calls and standard sandboxed subagents load eligible Code Mode-only tools as ordinary tools, as do turns with their own explicit tool list, such as contact turns, narrowed subagent personas, and silent listening turns with `listen.tools`.
+Both routes apply their own eligibility and approval rules; if neither route can reach the toolkit, the agent cannot use it in that turn.
+Voice calls, sandboxed subagents, and turns with an explicit tool list do not expose these toolkits directly.
 Use this setting to reduce request size, not to restrict access.
 
 # Minimal Agent Mode

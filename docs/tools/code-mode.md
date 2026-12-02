@@ -193,7 +193,6 @@ Nested calls leave summaries in history, not their arguments or raw results.
 Set [`defer: "code_mode"`](dynamic-tools.md#configuration) on a toolkit to keep it out of standard-mode requests and both kinds of tool search, including `call_tool`.
 For example, `tools: [code_mode, {calculator: {defer: "code_mode"}}]` lets the agent discover and call `calculator` inside a Code Mode snippet without a top-level `calculate` tool.
 With an eligible standard-mode shell or in CLI-enabled minimal mode, `mindroom-agent` can also discover and call these toolkits.
-Both routes still apply their own eligibility and approval rules; a toolkit neither can reach stays hidden in ordinary standard-mode turns.
-
-Voice calls and standard sandboxed subagents load eligible Code Mode-only tools as ordinary tools, as do turns with their own explicit tool list, such as contact turns, narrowed subagent personas, and silent listening turns with `listen.tools`.
+Both routes apply their own eligibility and approval rules; if neither route can reach the toolkit, the agent cannot use it in that turn.
+Voice calls, sandboxed subagents, and turns with an explicit tool list do not expose these toolkits directly.
 Use this setting to reduce request size, not to restrict access.

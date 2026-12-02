@@ -642,11 +642,8 @@ async def build_call_tools(
         TurnBudget(monitor=context.budget_monitor, requester_id=requester_id),
     )
     active_model_name = turn_model.model_name
-    context = replace(
-        context,
-        active_model_name=active_model_name,
-        tool_function_filter=functools.partial(_function_available_during_call, config=config, agent_name=agent_name),
-    )
+    call_function_filter = functools.partial(_function_available_during_call, config=config, agent_name=agent_name)
+    context = replace(context, active_model_name=active_model_name, tool_function_filter=call_function_filter)
     execution_identity = context.execution_identity
     resolved_instructions_room_id = instructions_room_id or room_id
     speaking_rate_toolkit = _speaking_rate_toolkit(
@@ -740,7 +737,7 @@ async def build_call_tools(
                 knowledge=knowledge_resolution.knowledge,
                 plugins=context.plugins,
                 include_interactive_questions=False,
-                tool_function_filter=context.tool_function_filter,
+                tool_function_filter=lambda fn: not fn.requires_native_run and call_function_filter(fn),
                 refresh_scheduler=refresh_scheduler,
                 eager_deferred_tools=True,
                 inline_tools=True,
@@ -770,8 +767,8 @@ async def build_call_tools(
     connections = _CallConnections()
     middleware = agent_tool_middleware(build)
     tools: list[RawFunctionTool] = []
-    for toolkit in build.spec.toolkits:
-        # Realtime provider tools dispatch directly, outside the native agent run.
+    # Realtime provider tools dispatch directly, outside the native agent run.
+    for toolkit in (toolkit for toolkit in build.spec.toolkits if toolkit.model_visible):
         for function in (fn for fn in toolkit.functions if not fn.requires_native_run):
             # The build applied the call's function filter to the functions it built, not to ones added beside them.
             if _function_requires_text_chat(function, config, agent_name=agent_name):

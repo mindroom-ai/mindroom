@@ -250,16 +250,20 @@ async def _script_result(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("narrowed", [False, True], ids=["full-turn", "narrowed-turn"])
 async def test_code_mode_only_calculator_is_discoverable_and_callable_only_in_monty(
     authority: DetachedRequesterContext,
+    *,
+    narrowed: bool,
 ) -> None:
     """A real standard build admits the calculator in Monty, but never through a provider call or tool search."""
     config = authority.config
     config.agents["code"].tools = [
         "code_mode",
         {"calculator": {"defer": "code_mode"}},
-        {"sleep": {"defer": True}},
     ]
+    if not narrowed:
+        config.agents["code"].tools.append(ToolConfigEntry(name="sleep", defer=True))
     args = {"action": "add", "a": 40, "b": 2}
     model = ScriptedModel(
         [
@@ -293,7 +297,9 @@ tool('calculator.calculate', action='add', a=40, b=2)
         model=turn_model(config, paths, "code"),
         provider=model,
         plugins=config_plugins(config, paths),
+        tool_names=("code_mode", "calculator") if narrowed else None,
     )
+    assert "calculate" not in build.spec.model_functions
     run = replace(
         context(),
         user_id=authority.requester_id,
@@ -313,11 +319,16 @@ tool('calculator.calculate', action='add', a=40, b=2)
 
     assert record.status is RunStatus.completed
     assert "only through `code_mode` (use `search_tools()` and `describe_tool()`): calculator." in system_text(system)
-    assert build.request_template.deferred_tools.names == frozenset({"sleep", "read_tool_output"})
     assert all("calculate" not in {tool.name for tool in request.tools} for request in model.requests)
     assert _result(record, 0, error=True) == MISSING_TOOL_ERROR_TEXT
-    assert json.loads(_result(record, 1))["matches"] == []
-    assert "'calculator.calculate' was not called" in _result(record, 2)
+    if narrowed:
+        assert not build.request_template.deferred_tools.names
+        assert {"tool_search", "call_tool"}.isdisjoint(build.spec.model_functions)
+        assert _result(record, 1, error=True) == _result(record, 2, error=True) == MISSING_TOOL_ERROR_TEXT
+    else:
+        assert build.request_template.deferred_tools.names == frozenset({"sleep", "read_tool_output"})
+        assert json.loads(_result(record, 1))["matches"] == []
+        assert "'calculator.calculate' was not called" in _result(record, 2)
     assert '"result": 42.0' in _result(record, 3)
     assert record.nested_tool_calls == 1
 

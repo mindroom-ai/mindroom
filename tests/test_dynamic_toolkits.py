@@ -53,6 +53,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
+    from mindroom.config.models import ToolDeferMode
     from mindroom.tool_system.tool_function import AdaptedToolkit
 
 
@@ -846,15 +847,15 @@ def test_scope_incompatible_deferred_tools_reject_at_config_and_runtime(tmp_path
     assert "homeassistant" not in {entry.name for entry in candidates}
 
 
-@pytest.mark.parametrize("defer", [False, True])
-def test_matrix_metadata_injection_follows_configured_matrix_message(tmp_path: Path, *, defer: bool) -> None:
-    """Matrix prompt metadata appears whenever matrix_message is configured, deferred or not."""
+@pytest.mark.parametrize("defer", [False, True, "code_mode"])
+def test_matrix_metadata_injection_follows_configured_matrix_message(tmp_path: Path, defer: ToolDeferMode) -> None:
+    """Matrix prompt metadata needs a model-visible matrix_message toolkit."""
     raw = _base_config_data()
     assert not room_turn_offers(_validated_config(tmp_path, raw), "code", "matrix_message")
 
     raw["agents"]["code"]["tools"] = [{"matrix_message": {"defer": defer}}]  # type: ignore[index]
 
-    assert room_turn_offers(_validated_config(tmp_path, raw), "code", "matrix_message")
+    assert room_turn_offers(_validated_config(tmp_path, raw), "code", "matrix_message") is (defer != "code_mode")
 
 
 def test_openclaw_compat_implies_matrix_messaging_tool(tmp_path: Path) -> None:
@@ -891,7 +892,8 @@ def test_native_tool_search_attaches_deferred_toolkits_and_skips_portable_tool_s
     assert not any(block.startswith("## Deferred Tools\n") for block in agent.prompt.instructions)
 
     eager = _code_agent(config, tmp_path, eager_deferred_tools=True)
-    assert "website_read_url" in eager.spec.model_functions
+    assert "website_read_url" in eager.spec.functions
+    assert "website_read_url" not in eager.spec.model_functions
     assert "website_read_url" not in _native_deferred_names(eager)
 
 
