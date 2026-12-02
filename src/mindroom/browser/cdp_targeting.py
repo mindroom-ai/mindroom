@@ -14,6 +14,7 @@ from mindroom.browser.cdp_session import (
     is_session_detach_error,
     release_remote_object,
 )
+from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, dispatch_browser_input
 from mindroom.browser.page_forms import (
     DOM_POINTER_HELPERS_JS,
     BrowserActionNotSentError,
@@ -264,14 +265,25 @@ def _raise_probe_error(target: ResolvedRef, probe: Mapping[str, Any]) -> NoRetur
     raise_pointer_probe_error(target.display_target or target.ref or "target", probe)
 
 
+_MUTATING_CDP_METHODS = frozenset(
+    {"DOM.focus", "DOM.scrollIntoViewIfNeeded", "DOM.setFileInputFiles", "Runtime.callFunctionOn"},
+)
+
+
+def _cdp_mutates(method: str) -> bool:
+    return method.startswith("Input.") or method in _MUTATING_CDP_METHODS
+
+
 async def _cdp_send(
     cdp: CDPSession,
     method: str,
     params: dict[str, Any] | None = None,
     *,
     timeout_s: float = CDP_ACTION_TIMEOUT_SECONDS,
+    cleanup: bool = False,
 ) -> dict[str, Any]:
-    call = cdp.send(method, params) if params is not None else cdp.send(method)
+    args = (method,) if params is None else (method, params)
+    call = dispatch_browser_input(cdp.send, *args) if not cleanup and _cdp_mutates(method) else cdp.send(*args)
     return await asyncio.wait_for(call, timeout=timeout_s)
 
 
@@ -283,7 +295,7 @@ async def _cdp_try(
     try:
         return await _cdp_send(cdp, method, params)
     except Exception as exc:
-        if is_session_detach_error(exc):
+        if is_session_detach_error(exc) or (BROWSER_INPUT_GUARD.get() is not None and _cdp_mutates(method)):
             raise
         return None
 
@@ -422,7 +434,14 @@ async def _run_with_main_cdp[T](
     retry_on_detach: bool = True,
 ) -> T:
     if warm_cdp is not None:
-        return await warm_cdp.run(operation, timeout_s=CDP_ACTION_TIMEOUT_SECONDS, retry_on_detach=retry_on_detach)
+        guard = BROWSER_INPUT_GUARD.get()
+        before = guard.dispatches if guard is not None else 0
+        return await warm_cdp.run(
+            operation,
+            timeout_s=CDP_ACTION_TIMEOUT_SECONDS,
+            retry_on_detach=retry_on_detach,
+            can_retry=lambda: guard is None or guard.dispatches == before,
+        )
     async with _open_cdp_session(page, page, label="main page") as cdp:
         return await operation(cdp)
 
@@ -847,7 +866,7 @@ async def _dispatch_cdp_mouse_click(
             )
         else:
             await _cdp_send(cdp, "Input.dispatchMouseEvent", press_params)
-        await _cdp_send(cdp, "Input.dispatchMouseEvent", {"type": "mouseReleased", "buttons": 0, **base})
+        await _cdp_send(cdp, "Input.dispatchMouseEvent", {"type": "mouseReleased", "buttons": 0, **base}, cleanup=True)
 
 
 async def _dispatch_cdp_mouse_hover(cdp: CDPSession, x: float, y: float) -> None:
@@ -1072,7 +1091,8 @@ async def cdp_screenshot(
 ) -> bytes:
     """Capture an element screenshot via viewport clipping for a CDP-addressed target."""
     _, _, x, y, width, height = await _cdp_scroll_and_box(page, target, warm_cdp=warm_cdp)
-    return await page.screenshot(
+    return await dispatch_browser_input(
+        page.screenshot,
         type=image_type,
         clip={"x": max(0.0, x), "y": max(0.0, y), "width": max(1.0, width), "height": max(1.0, height)},
     )
@@ -1149,9 +1169,13 @@ async def dispatch_type(
     """Type or fill into a resolved target using Playwright locators or CDP targeting."""
     if not target.needs_cdp_targeting:
         locator = page.locator(_require_selector(target)).first
-        await (locator.type(text, delay=75) if slowly else locator.fill(text))
+        await (
+            dispatch_browser_input(locator.type, text, delay=75)
+            if slowly
+            else dispatch_browser_input(locator.fill, text)
+        )
         if submit:
-            await locator.press("Enter")
+            await dispatch_browser_input(locator.press, "Enter")
         return
     assert target.backend_dom_node_id is not None
     backend_node_id = target.backend_dom_node_id
@@ -1169,11 +1193,11 @@ async def dispatch_type(
                     )
 
         await _run_with_target_cdp(page, target, warm_cdp, _focus_node, retry_on_detach=True)
-        await page.keyboard.type(text, delay=75)
+        await dispatch_browser_input(page.keyboard.type, text, delay=75)
     else:
         await _cdp_fill(page, target, text, warm_cdp=warm_cdp)
     if submit:
-        await page.keyboard.press("Enter")
+        await dispatch_browser_input(page.keyboard.press, "Enter")
 
 
 async def dispatch_hover(
@@ -1205,7 +1229,7 @@ async def dispatch_hover(
             await _run_with_target_cdp(page, target, warm_cdp, _run_oopif_hover, retry_on_detach=False)
             return
         cx, cy, _, _, _, _ = await _cdp_scroll_and_box(page, target, warm_cdp=warm_cdp)
-        await page.mouse.move(cx, cy)
+        await dispatch_browser_input(page.mouse.move, cx, cy)
         return
     await resilient_hover(page, _require_selector(target))
 
@@ -1225,10 +1249,10 @@ async def dispatch_drag(
     ex, ey = await _target_center(page, end, warm_cdp=warm_cdp)
     pressed = False
     try:
-        await page.mouse.move(sx, sy)
-        await page.mouse.down()
+        await dispatch_browser_input(page.mouse.move, sx, sy)
+        await dispatch_browser_input(page.mouse.down)
         pressed = True
-        await page.mouse.move(ex, ey, steps=5)
+        await dispatch_browser_input(page.mouse.move, ex, ey, steps=5)
         await page.mouse.up()
         pressed = False
     finally:
@@ -1246,7 +1270,7 @@ async def dispatch_select(
 ) -> None:
     """Select options on a resolved target using Playwright select_option or CDP targeting."""
     if not target.needs_cdp_targeting:
-        await page.select_option(_require_selector(target), values)
+        await dispatch_browser_input(page.select_option, _require_selector(target), values)
         return
     matched = await _call_target_js(
         page,
@@ -1272,7 +1296,7 @@ async def dispatch_fill(
     if target.needs_cdp_targeting:
         await _cdp_fill(page, target, value, warm_cdp=warm_cdp)
         return
-    await page.locator(_require_selector(target)).first.fill(value)
+    await dispatch_browser_input(page.locator(_require_selector(target)).first.fill, value)
 
 
 async def dispatch_scroll(
@@ -1286,7 +1310,7 @@ async def dispatch_scroll(
     """Scroll the viewport or a resolved container instantly by ``0.85 * size * pages``."""
     scroll_opts = {"direction": direction, "pages": pages}
     if target is None:
-        raw = await page.evaluate(f"(opts) => ({_SCROLL_JS}).call(null, opts)", scroll_opts)
+        raw = await dispatch_browser_input(page.evaluate, f"(opts) => ({_SCROLL_JS}).call(null, opts)", scroll_opts)
     elif target.has_cdp_target:
         raw = await _call_target_js(
             page,
@@ -1298,7 +1322,11 @@ async def dispatch_scroll(
         )
     else:
         locator = page.locator(_require_selector(target)).first
-        raw = await locator.evaluate(f"(el, opts) => ({_SCROLL_JS}).call(el, opts)", scroll_opts)
+        raw = await dispatch_browser_input(
+            locator.evaluate,
+            f"(el, opts) => ({_SCROLL_JS}).call(el, opts)",
+            scroll_opts,
+        )
     if not isinstance(raw, dict):
         msg = "Scroll action did not return scroll metrics"
         raise RuntimeError(msg)  # noqa: TRY004

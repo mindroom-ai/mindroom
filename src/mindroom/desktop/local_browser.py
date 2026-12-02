@@ -16,10 +16,15 @@ from mindroom.browser.destination_proxy import (
     BrowserDestinationProxy,
 )
 from mindroom.browser.fetch_guard import continue_or_abort_browser_fetch
+from mindroom.browser.input_authority import (
+    BROWSER_INPUT_GUARD,
+    BrowserInputDeniedError,
+    check_browser_input,
+    dispatch_browser_input,
+)
 from mindroom.browser.profile_locks import clear_stale_singleton_locks
 from mindroom.desktop.browser_contract import (
     ALL_BROWSER_ACTIONS,
-    BROWSER_INPUT_GUARD,
     MAX_RESULT_CHARS,
     PARALLEL_EXPLICIT_TARGETS,
     STABLE_BROWSER_CONTROL_ACTIONS,
@@ -28,7 +33,6 @@ from mindroom.desktop.browser_contract import (
     PlaywrightActionOutcomeUnknownError,
     PlaywrightBrowserError,
     browser_action_requires_control,
-    check_browser_input,
     reject_unexpected_browser_params,
     truncate_result_text,
 )
@@ -72,6 +76,8 @@ class LocalPlaywrightDesktopBrowser:
     and verifies liveness immediately before dispatch. Closed or unknown targets always fail
     closed without falling back to neighbor tabs.
     """
+
+    guarded_dispatch = True
 
     def __init__(
         self,
@@ -250,20 +256,23 @@ class LocalPlaywrightDesktopBrowser:
         requires_control = browser_action_requires_control(action)
         try:
             return await pc.within_seconds(self._call_timeout_seconds, call)
-        except PlaywrightBrowserError:
+        except (PlaywrightBrowserError, BrowserInputDeniedError):
             raise
-        except TimeoutError as exc:
+        except Exception as exc:
+            guard = BROWSER_INPUT_GUARD.get()
+            err_cls = (
+                PlaywrightActionOutcomeUnknownError
+                if requires_control and (guard is None or guard.dispatches)
+                else PlaywrightBrowserError
+            )
             detail = (
                 f"Local desktop browser action {action} did not finish within {self._call_timeout_seconds:g} seconds."
+                if isinstance(exc, TimeoutError)
+                else truncate_result_text(
+                    f"Local desktop browser action {action} failed: {exc}",
+                    max_chars=MAX_RESULT_CHARS,
+                )
             )
-            err_cls = PlaywrightActionOutcomeUnknownError if requires_control else PlaywrightBrowserError
-            raise err_cls(detail) from exc
-        except Exception as exc:
-            detail = truncate_result_text(
-                f"Local desktop browser action {action} failed: {exc}",
-                max_chars=MAX_RESULT_CHARS,
-            )
-            err_cls = PlaywrightActionOutcomeUnknownError if requires_control else PlaywrightBrowserError
             raise err_cls(detail) from exc
 
     async def _ensure_started(self) -> None:
@@ -307,7 +316,7 @@ class LocalPlaywrightDesktopBrowser:
                 await self._connect_cdp_locked(playwright, resolved_cdp_ws)
         except BaseException as exc:
             await self._discard_session()
-            if isinstance(exc, asyncio.CancelledError | PlaywrightBrowserError):
+            if isinstance(exc, asyncio.CancelledError | PlaywrightBrowserError | BrowserInputDeniedError):
                 raise
             friendly = (
                 pc.friendly_playwright_browser_error_message(cast("Exception", exc), include_desktop_sandbox_hint=True)
@@ -345,14 +354,12 @@ class LocalPlaywrightDesktopBrowser:
         if (executable := resolve_profile_chromium_executable(playwright, self._executable_path)) is not None:
             launch_kwargs["executable_path"] = str(executable)
         pc.give_chromium_a_short_tmpdir(launch_kwargs)
-        check_browser_input()
-        context = await playwright.chromium.launch_persistent_context(**launch_kwargs)
+        context = await dispatch_browser_input(playwright.chromium.launch_persistent_context, **launch_kwargs)
         self._context = context
         context.on("close", lambda _ctx=None: self._on_external_disconnect(expected=context, current=self._context))
         await self._attach_profile_context(context)
         if not self.registry.tabs:
-            check_browser_input()
-            page = await context.new_page()
+            page = await dispatch_browser_input(context.new_page)
             self.registry.active_target_id = self.registry.register(page, attach_dialog_handler=True)
         elif self.registry.active_target_id is None:
             self.registry.active_target_id = next(iter(self.registry.tabs))
@@ -364,13 +371,18 @@ class LocalPlaywrightDesktopBrowser:
             no_defaults=True,
         )
         self._browser = browser
+        if self._extension is not None and not self._extension.is_relay_for_active_peer():
+            msg = "Browser extension disconnected during browser setup."
+            raise PlaywrightBrowserError(msg)
         if callable(on_disconnect := getattr(browser, "on", None)):
             on_disconnect(
                 "disconnected",
                 lambda _b=None: self._on_external_disconnect(expected=browser, current=self._browser),
             )
         self._context = (
-            browser.contexts[0] if browser.contexts else (await browser.new_context() if self._mode == "cdp" else None)
+            browser.contexts[0]
+            if browser.contexts
+            else (await dispatch_browser_input(browser.new_context) if self._mode == "cdp" else None)
         )
         await self.sync_contexts()
 
@@ -557,12 +569,13 @@ class LocalPlaywrightDesktopBrowser:
         if self._extension is not None:
             await self._extension.activate_tab(target_id, page)
         else:
-            await page.bring_to_front()
+            await dispatch_browser_input(page.bring_to_front)
 
     async def close_unattached_tab(self, target_id: str | None) -> str | None:
         """Close an unattached extension tab directly without attaching the Chrome debugger."""
         if target_id is not None and self.running and self._extension is not None:
-            return target_id if await self._extension.close_unattached_tab(target_id) else None
+            closed = await self.run_dispatched("close", self._extension.close_unattached_tab(target_id))
+            return target_id if closed else None
         return None
 
     @staticmethod
@@ -578,14 +591,15 @@ class LocalPlaywrightDesktopBrowser:
         existing_page = next((p for p in context.pages if not p.is_closed()), None)
         expect_event = getattr(context, "expect_event", None)
         if self._mode not in {"profile", "cdp"} or existing_page is None or not callable(expect_event):
-            return await context.new_page()
+            return await dispatch_browser_input(context.new_page)
         browser = getattr(context, "browser", None) or self._browser
         new_browser_cdp = getattr(browser, "new_browser_cdp_session", None)
         new_page_cdp = getattr(context, "new_cdp_session", None)
         if not callable(new_browser_cdp) and not callable(new_page_cdp):
-            return await context.new_page()
+            return await dispatch_browser_input(context.new_page)
         cdp: Any = None
         created_target_id: str | None = None
+        attempted = False
         try:
             bcid: str | None = None
             if callable(new_browser_cdp):
@@ -606,17 +620,17 @@ class LocalPlaywrightDesktopBrowser:
                 params["browserContextId"] = bcid
             async with expect_event("page", timeout=5_000) as page_info:
                 check_browser_input()
-                created = await cdp.send("Target.createTarget", params)
-                raw_tid = created.get("targetId") if isinstance(created, dict) else None
-                if isinstance(raw_tid, str) and raw_tid:
-                    created_target_id = raw_tid
+                attempted = True
+                created = await dispatch_browser_input(cdp.send, "Target.createTarget", params)
+                created_target_id = pc.clean_str(created.get("targetId"))
             return cast("Page", await page_info.value)
         except Exception:
             if cdp is not None and created_target_id is not None:
                 with suppress(Exception):
                     await cdp.send("Target.closeTarget", {"targetId": created_target_id})
-            check_browser_input()
-            return await context.new_page()
+            if attempted:
+                raise  # The target may have been created. Do not silently open a second tab.
+            return await dispatch_browser_input(context.new_page)
         finally:
             if cdp is not None:
                 await detach_cdp_session(cdp, fast=True)
@@ -625,12 +639,10 @@ class LocalPlaywrightDesktopBrowser:
         """Create a blank tab, install its guards, then make it available for input."""
         async with self._lifecycle_lock:
             await self._ensure_started_locked()
-            check_browser_input()
             try:
                 context = await self.primary_context()
-                check_browser_input()
                 relay = self._extension.relay if self._extension is not None else None
-                page = await (context.new_page() if focus else self.open_background_page(context))
+                page = await (dispatch_browser_input(context.new_page) if focus else self.open_background_page(context))
                 if self._mode in {"cdp", "extension"}:
                     await self.install_page_route(page)
                 if self._extension is not None:
@@ -642,12 +654,14 @@ class LocalPlaywrightDesktopBrowser:
                     target_id = self.registry.register(page)
                 self.owned_pages.add(page)
                 self.registry.active_target_id = target_id
-                return self.registry.tabs[target_id]
+                tab = self.registry.tabs[target_id]
             except BaseException:
                 # The browser may have created the blank page without returning its handle.
                 # Retire the session rather than letting an incompletely initialized page take input.
                 await self._discard_session()
                 raise
+            self._pin_extension_input(tab)
+            return tab
 
     async def primary_context(self) -> BrowserContext:
         """Return the primary context for opening a new bridge-owned tab."""
@@ -655,7 +669,7 @@ class LocalPlaywrightDesktopBrowser:
         if contexts:
             return contexts[0]
         if self._mode == "cdp" and self._browser is not None:
-            context = await self._browser.new_context()
+            context = await dispatch_browser_input(self._browser.new_context)
             self._context = context
             await self._attach_cdp_context(context)
             return context
@@ -689,6 +703,7 @@ class LocalPlaywrightDesktopBrowser:
         except ValueError:
             tab = None
         if tab is not None and (self._extension is None or self._extension.is_bound(tab.target_id, tab.page)):
+            self._pin_extension_input(tab)
             return tab.target_id, tab
         resolved_id = target_id or self.registry.active_target_id
         if resolved_id is not None:
@@ -704,6 +719,10 @@ class LocalPlaywrightDesktopBrowser:
                 "focus a tab, or open a new tab first."
             )
         raise PlaywrightBrowserError(msg)
+
+    def _pin_extension_input(self, tab: pc.BrowserTabState) -> None:
+        if (guard := BROWSER_INPUT_GUARD.get()) is not None and (extension := self._extension) is not None:
+            guard.target_is_current = lambda: extension.is_bound(tab.target_id, tab.page)
 
     async def validate_url(self, raw_url: str) -> str:
         """Validate one target URL against the desktop browser's private-network, loopback, and scheme policy."""

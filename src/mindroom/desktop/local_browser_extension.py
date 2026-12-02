@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from mindroom.browser.cdp_session import detach_cdp_session
-from mindroom.desktop.browser_contract import PlaywrightActionOutcomeUnknownError, PlaywrightBrowserError
+from mindroom.browser.input_authority import check_browser_input, mark_browser_dispatch
+from mindroom.desktop.browser_contract import PlaywrightBrowserError
 from mindroom.desktop.browser_extension_hub import BrowserExtensionHub, ExtensionRPCError
 from mindroom.desktop.extension_cdp_relay import ExtensionCDPRelay
 
@@ -139,7 +140,7 @@ class ExtensionBrowserController:
         if (binding := self._page_bindings.get(page)) is not None:
             return binding[0] if self.is_bound(binding[0], page) else None
         try:
-            async with asyncio.timeout(_EXTENSION_ATTACH_PAGE_TIMEOUT_SECONDS):
+            async with asyncio.timeout(min(self._call_timeout_seconds, _EXTENSION_ATTACH_PAGE_TIMEOUT_SECONDS)):
                 cdp = await page.context.new_cdp_session(page)
                 try:
                     info = await cdp.send("Target.getTargetInfo")
@@ -188,7 +189,7 @@ class ExtensionBrowserController:
                 else:
                     ready = self._page_ready[chrome_tab_id] = asyncio.Event()
                     try:
-                        await relay.attach_tab(chrome_tab_id)
+                        await relay.attach_tab(chrome_tab_id, before_send=check_browser_input)
                         await ready.wait()
                     finally:
                         if self._page_ready.get(chrome_tab_id) is ready:
@@ -207,18 +208,18 @@ class ExtensionBrowserController:
     async def activate_tab(self, target_id: str, page: Page) -> None:
         """Activate the verified Chrome tab and its window."""
         relay = self.relay
-        assert relay is not None
+        chrome_tab_id = self._target_id_to_chrome_tab.get(target_id)
+        if relay is None or chrome_tab_id is None:
+            msg = f"Browser extension tab {target_id!r} is no longer attached."
+            raise PlaywrightBrowserError(msg)
 
-        def require_bound() -> None:
+        def before_send() -> None:
             if self.relay is not relay or not self.is_bound(target_id, page):
                 msg = f"Browser extension tab {target_id!r} is no longer attached."
                 raise PlaywrightBrowserError(msg)
+            mark_browser_dispatch()
 
-        require_bound()
-        try:
-            await relay.activate_tab(self._target_id_to_chrome_tab[target_id], before_send=require_bound)
-        except ExtensionRPCError as exc:
-            raise PlaywrightBrowserError(str(exc)) from exc
+        await relay.activate_tab(chrome_tab_id, before_send=before_send)
 
     async def close_unattached_tab(self, target_id: str) -> bool:
         """Close an unattached tab directly without attaching the Chrome debugger."""
@@ -231,11 +232,9 @@ class ExtensionBrowserController:
             if self.relay is not relay or self.unattached_tab_ids.get(target_id) != chrome_tab_id:
                 msg = f"Browser extension tab {target_id!r} is no longer unattached. Refresh tabs before closing it."
                 raise PlaywrightBrowserError(msg)
+            mark_browser_dispatch()
 
-        try:
-            await relay.remove_tab(chrome_tab_id, before_send=require_unattached)
-        except ExtensionRPCError as exc:
-            raise PlaywrightActionOutcomeUnknownError(str(exc)) from exc
+        await relay.remove_tab(chrome_tab_id, before_send=require_unattached)
         self._drop_tab(relay, chrome_tab_id)
         return True
 

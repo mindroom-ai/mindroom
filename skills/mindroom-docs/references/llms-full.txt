@@ -11928,9 +11928,10 @@ Localhost and loopback destinations (`localhost`, `*.localhost`, `127.0.0.1`, `[
 For app-level control of the browser window, or for Safari and other browsers, allowlist the browser as an application.
 
 For independent browser calls in a parallel tool batch, list tabs first with `browser_read(action="tabs", target="desktop")`, then pass a different explicit `targetId` to each call.
+In extension mode, tabs attach lazily. A tab keeps its listed `targetId` when Playwright confirms its Chrome identity; a page that cannot be verified in the current connection cannot receive input.
 A compatible helper queues explicit reads of the same tab in arrival order; for example, you can submit a snapshot and screenshot together, but the helper runs them one at a time.
 Wait for each reply before sending input on that tab, including actions that use snapshot refs. Run tab or browser lifecycle commands, resize, evaluate, and native desktop actions separately.
-On a helper that does not advertise `parallel_explicit_targets: true`, send browser calls one at a time or update the helper.
+If the provider does not advertise `parallel_explicit_targets: true`, send browser calls one at a time or update the helper.
 Sequential `navigate` and `act` calls select the tab they use as the default, but overlapping calls have no guaranteed completion order; after a parallel batch, keep passing `targetId` or `focus` the tab before sending a call without a target.
 If physical `Esc` interrupts a browser action, wait for the interrupted calls to return and take a fresh browser snapshot before resuming (or list tabs if no tab is open); a browser-side effect may already have happened, so do not retry it automatically.
 Esc also blocks further input during browser startup or tab setup, but lets the helper settle that setup within its existing browser timeout.
@@ -12129,8 +12130,9 @@ Adding a rule matching `run_desktop_shell` adds a chat confirmation before a she
   Use the native helper's `upsert_controller` and `remove_controller` actions (used by MindRoom Chat) to add or remove controllers while keeping existing saved access intact. Run `mindroom desktop setup` (or the legacy macOS menu bar app) to re-pair or rotate an existing controller in place, or to replace a single-controller setup; when multiple controllers are configured, adding another agent requires `upsert_controller` or MindRoom Chat.
 - **Identity mismatch**: A device ID or Ed25519 mismatch is a hard failure; treat it as a rotation or possible substitution and do not bypass it.
 - **Stop**: `Ctrl+C` in the terminal or **Stop Access** in the macOS app stops the bridge and its shell commands.
-  **Stop Access** blocks new browser input immediately, including actions paused at a JavaScript dialog. If browser startup or tab setup is already in progress, the helper lets it finish or reach its existing browser timeout, then cleans up before reporting that access has stopped.
-  An app action or browser input already sent can still take effect. Observe local state before retrying it.
+  **Stop Access** blocks fresh browser input at the driver handoff, including follow-up input in an action paused at a JavaScript dialog. **Revoke** also blocks new input under the revoked grant; re-granting control does not resume that action.
+  If browser startup or tab setup is already in progress, the helper lets it finish or reach its existing browser timeout, then cleans up before reporting that access has stopped.
+  An app action or browser input already handed off can still take effect. If the outcome is unknown, observe local state before deciding what to do next; do not retry automatically.
 - **Stronger isolation**: Run the bridge in a dedicated operating-system account and expose only a non-sensitive desktop session.
 
 ### `!desktop`

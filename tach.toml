@@ -7277,6 +7277,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.desktop.local_browser_extension"
 depends_on = [
+    "mindroom.browser.input_authority",
     "mindroom.browser.cdp_session",
     "mindroom.desktop.browser_contract",
     "mindroom.desktop.browser_extension_hub",
@@ -7311,6 +7312,7 @@ visibility = [
 [[modules]]
 path = "mindroom.desktop.local_browser_actions"
 depends_on = [
+    "mindroom.browser.input_authority",
     "mindroom.background_tasks",
     "mindroom.browser.page_controller",
     "mindroom.desktop.filesystem",
@@ -7324,6 +7326,7 @@ visibility = [
 [[modules]]
 path = "mindroom.desktop.local_browser"
 depends_on = [
+    "mindroom.browser.input_authority",
     "mindroom.browser.cdp_session",
     "mindroom.browser.destination_proxy",
     "mindroom.browser.fetch_guard",
@@ -7421,7 +7424,7 @@ visibility = ["mindroom.desktop.bridge"]
 [[modules]]
 path = "mindroom.desktop.bridge"
 depends_on = [
-    "mindroom.browser.page_controller",
+    "mindroom.browser.input_authority",
     "mindroom.desktop.observations",
     "mindroom.desktop.os_safety",
     "mindroom.desktop.accessibility",
@@ -18789,8 +18792,14 @@ visibility = [
 ]
 
 [[modules]]
-path = "mindroom.browser.page_forms"
+path = "mindroom.browser.input_authority"
 depends_on = []
+
+[[modules]]
+path = "mindroom.browser.page_forms"
+depends_on = [
+    "mindroom.browser.input_authority",
+]
 visibility = [
     "mindroom.browser.cdp_targeting",
     "mindroom.browser.page_act",
@@ -18821,6 +18830,7 @@ visibility = [
     "mindroom.browser.cdp_targeting",
     "mindroom.browser.page_snapshot",
     "mindroom.desktop.local_browser",
+    "mindroom.desktop.local_browser_extension",
 ]
 
 [[modules]]
@@ -18844,6 +18854,7 @@ visibility = [
 [[modules]]
 path = "mindroom.browser.cdp_targeting"
 depends_on = [
+    "mindroom.browser.input_authority",
     "mindroom.browser.cdp_session",
     "mindroom.browser.page_forms",
 ]
@@ -18855,6 +18866,7 @@ visibility = [
 [[modules]]
 path = "mindroom.browser.page_snapshot"
 depends_on = [
+    "mindroom.browser.input_authority",
     "mindroom.browser.browser_ax_snapshot",
     "mindroom.browser.browser_dom_snapshot",
     "mindroom.browser.browser_snapshot_models",
@@ -18882,6 +18894,7 @@ visibility = [
 [[modules]]
 path = "mindroom.browser.page_act"
 depends_on = [
+    "mindroom.browser.input_authority",
     "mindroom.browser.browser_settle",
     "mindroom.browser.cdp_targeting",
     "mindroom.browser.page_act_schema",
@@ -18895,6 +18908,7 @@ visibility = [
 [[modules]]
 path = "mindroom.browser.page_controller"
 depends_on = [
+    "mindroom.browser.input_authority",
     "mindroom.browser.page_act",
     "mindroom.browser.page_act_schema",
     "mindroom.browser.page_snapshot",

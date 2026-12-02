@@ -133,31 +133,40 @@ async def test_extension_e2e_lazy_attach_chunked_screenshot_pdf_upload_and_close
             filesystem=filesystem,
         ) as (_hub, sim, provider):
             await sim.create_unattached_tab(f"http://127.0.0.1:{http_port}/second")
+            await sim.create_unattached_tab(f"http://127.0.0.1:{http_port}/second?unused")
 
             # 1. status & tabs auto-connect relay with ZERO debugger sessions attached.
             status = await provider.execute("status", {})
             assert status.payload["running"] is True
             assert status.payload["stable_targeting"] is True
+            assert status.payload["parallel_explicit_targets"] is True
             assert sim.attach_calls == 0
             assert sim.attached_tab_ids == set()
 
             tabs = (await provider.execute("tabs", {})).payload["tabs"]
             assert isinstance(tabs, list)
             fixture_tab = next(t for t in tabs if "/fixture" in t["url"])
-            second_tab = next(t for t in tabs if "/second" in t["url"])
+            second_tab = next(t for t in tabs if t["url"].endswith("/second"))
+            unused_id = next(str(t["targetId"]) for t in tabs if t["url"].endswith("?unused"))
             assert fixture_tab["attached"] is False
             assert second_tab["attached"] is False
             pre_id, second_id = str(fixture_tab["targetId"]), str(second_tab["targetId"])
             assert re.fullmatch(r"[0-9a-f]{12}", pre_id)
 
             # 2. Closing an unattached tab calls tabs.remove directly without attaching a debugger.
-            assert (await provider.execute("close", {"targetId": second_id})).payload["targetId"] == second_id
+            assert (await provider.execute("close", {"targetId": unused_id})).payload["targetId"] == unused_id
             assert sim.attach_calls == 0
-            assert second_id in provider.registry.retired_target_ids
+            assert unused_id in provider.registry.retired_target_ids
 
             # 3. Lazy attach via snapshot/focus/act preserves the EXACT same targetId.
-            assert (await provider.execute("snapshot", {"targetId": pre_id})).payload["status"] == "ok"
-            assert sim.attach_calls == 1
+            fixture, second = await asyncio.gather(
+                provider.execute("snapshot", {"targetId": pre_id}),
+                provider.execute("snapshot", {"targetId": second_id}),
+            )
+            assert fixture.payload["title"] == "MindRoom Extension Fixture"
+            assert second.payload["title"] == "Second Tab"
+            assert sim.attach_calls == 2
+            assert provider.registry.active_target_id is None
             tabs_after = (await provider.execute("tabs", {})).payload["tabs"]
             assert next(t for t in tabs_after if t["targetId"] == pre_id)["attached"] is True
 

@@ -48,7 +48,6 @@ from mindroom.desktop.browser_contract import (
     BrowserImage,
     BrowserProviderResult,
     PlaywrightActionOutcomeUnknownError,
-    check_browser_input,
 )
 from mindroom.desktop.command_journal import (
     DesktopCommandJournalError,
@@ -1922,7 +1921,6 @@ async def test_esc_stops_both_browser_batches_and_gates_each_controller_until_re
                 on_close=lambda: None,
                 observation="none",
                 settle_ms=0,
-                before_step=check_browser_input,
             )
             return BrowserProviderResult(result)
 
@@ -2300,10 +2298,10 @@ async def test_stop_access_fences_input_while_bounded_browser_setup_drains(  # n
         relay.stop.assert_awaited_once_with(close_agent_tabs=True)
         transport.assert_awaited_once()
         response = _response(transport)
-        assert response.result["action_outcome"] == "unknown"
+        assert response.result.get("action_outcome") == ("unknown" if phase == "guards" else None)
         assert "interrupted_by_user" not in response.result
         if expire:
-            assert "did not finish within 1 seconds" in str(response.result["warning"])
+            assert "did not finish within 1 seconds" in str(response.result.get("warning", response.error))
     finally:
         release.set()
         await session.close()
@@ -2348,7 +2346,9 @@ async def test_stop_access_does_not_launch_profile_after_proxy_setup(
             release.set()
             await stop
             await active
-        assert _response(transport).result["action_outcome"] == "unknown"
+        response = _response(transport)
+        assert not response.ok
+        assert "action_outcome" not in response.result
         assert manager.launch_calls == []
         assert manager.stopped == 1
         proxy.close.assert_awaited_once()
@@ -2358,6 +2358,81 @@ async def test_stop_access_does_not_launch_profile_after_proxy_setup(
         await (bridge.stop() if stop is None else stop)
         await browser.close()
         bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_replaced_browser_grant_denies_deferred_click_but_not_other_bridge(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A read-only locator probe can finish, but the actual dispatch needs the original live grant."""
+    probing, release = asyncio.Event(), asyncio.Event()
+    pages = [_FakePage(), _FakePage()]
+    managers = iter(_FakePlaywrightManager(cdp_browser=_FakeBrowser([_FakeContext([page])])) for page in pages)
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: next(managers))
+    locator = SimpleNamespace(click=AsyncMock(), evaluate=AsyncMock(return_value={"documentHidden": False}))
+    locator.first = locator
+
+    async def count() -> int:
+        probing.set()
+        await release.wait()
+        return 1
+
+    locator.count = count
+    monkeypatch.setattr(pages[0], "locator", lambda _selector: locator)
+    browsers = [
+        LocalPlaywrightDesktopBrowser(mode="cdp", output_dir=tmp_path / str(i), cdp_url="ws://127.0.0.1:9222")
+        for i in range(2)
+    ]
+    bridges = [
+        DesktopBridge(
+            object(),
+            FakeProvider(),
+            _policy(allow_control=True, browser_enabled=True),
+            browser,
+            clock=lambda: NOW_SECONDS,
+        )
+        for browser in browsers
+    ]
+    active = None
+    try:
+        async with asyncio.timeout(4):
+            first, second = [
+                str((await browser.execute("start", {})).payload["tabs"][0]["targetId"]) for browser in browsers
+            ]
+            active = asyncio.create_task(
+                _handle(bridges[0], _event(_browser_command("act", 1, first, steps=[{"kind": "click", "ref": "#ok"}]))),
+            )
+            await probing.wait()
+            bridges[0].revoke_local_control()
+            bridges[0].grant_local_control(60)
+            await _handle(
+                bridges[1],
+                _event(_browser_command("act", 1, second, steps=[{"kind": "click", "ref": "#ok"}])),
+            )
+            assert _response(transport).ok
+            assert any(event[:2] == ("click", "#ok") for event in pages[1].actions)
+            release.set()
+            await active
+            denied = _response(transport)
+            assert not denied.ok
+            assert "action_outcome" not in denied.result
+            locator.click.assert_not_awaited()
+            await _handle(
+                bridges[0],
+                _event(_browser_command("act", 2, first, steps=[{"kind": "click", "ref": "#ok"}])),
+            )
+            assert _response(transport).ok
+            locator.click.assert_awaited_once()
+    finally:
+        release.set()
+        if active is not None:
+            await asyncio.gather(active, return_exceptions=True)
+        for bridge, browser in zip(bridges, browsers, strict=True):
+            await bridge.stop()
+            await browser.close()
+            bridge.close()
 
 
 @pytest.mark.asyncio
@@ -8552,7 +8627,10 @@ async def test_status_advertises_stable_browser_capabilities_and_chromium_hint(t
     await _handle(bridge, _event(_command("status", request_id="s1", sequence=1)))
     status_bridge = _response(transport).result["bridge"]
     assert status_bridge["version"] == __version__
-    assert status_bridge["browser"]["stable_targeting"] is True
+    assert (
+        status_bridge["browser"]["stable_targeting"],
+        status_bridge["browser"].get("parallel_explicit_targets"),
+    ) == (True, None)
     assert status_bridge["browser"]["mode"] == "profile"
     assert "act" in status_bridge["browser"]["supported_control_actions"]
     assert "browser_read/browser_control(target='desktop')" in str(status_bridge["browser"]["hint"])

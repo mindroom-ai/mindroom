@@ -16,6 +16,7 @@ from mindroom.browser.cdp_targeting import (
     dispatch_select,
     dispatch_type,
 )
+from mindroom.browser.input_authority import BrowserInputDeniedError, check_browser_input, dispatch_browser_input
 from mindroom.browser.page_act_schema import (
     BrowserRefError,
     best_effort_snapshot,
@@ -69,7 +70,9 @@ async def evaluate_script(
         raise _BrowserEvaluateSyntaxError(msg)
     if target is not None and target.needs_cdp_targeting:
         return await cdp_evaluate(tab.page, target, fn, warm_cdp=tab.cdp_session)
-    return await tab.page.evaluate(fn) if selector is None else await tab.page.eval_on_selector(selector, fn)
+    if selector is None:
+        return await dispatch_browser_input(tab.page.evaluate, fn)
+    return await dispatch_browser_input(tab.page.eval_on_selector, selector, fn)
 
 
 _DIALOG_ACCEPT_KEYS = frozenset({"enter", "return", "numpadenter"})
@@ -128,6 +131,7 @@ async def _dispatch_dialog_fill(
         )
         updated.append({"selector": target.display_target, "value": str(item.get("value", ""))})
     if updated:
+        check_browser_input()
         active.staged_prompt_text = updated[-1]["value"]
     return {"fields": updated}
 
@@ -196,10 +200,7 @@ async def _execute_single_act(
     *,
     on_close: Callable[[], None],
     snapshot_max_chars: int | None = None,
-    before_step: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    if before_step is not None:
-        before_step()
     if kind == "close":
         await close_tab_page(tab)
         on_close()
@@ -244,7 +245,7 @@ async def _dispatch_type_act(tab: BrowserTabState, request: Mapping[str, Any]) -
     assert target.selector is not None
     await resilient_fill(tab.page, target.selector, text, slowly=slowly)
     if submit:
-        await tab.page.locator(target.selector).first.press("Enter")
+        await dispatch_browser_input(tab.page.locator(target.selector).first.press, "Enter")
     return {"text": text}
 
 
@@ -308,7 +309,7 @@ async def _dispatch_single_act(  # noqa: C901, PLR0911
     if kind == "press":
         key = clean_str(request.get("key"))
         assert key is not None
-        await tab.page.keyboard.press(key)
+        await dispatch_browser_input(tab.page.keyboard.press, key)
         return {"key": key}
     if kind == "hover":
         target = resolve_ref(tab, clean_str(request.get("ref")))
@@ -340,7 +341,7 @@ async def _dispatch_single_act(  # noqa: C901, PLR0911
         return await _dispatch_scroll_act(tab, request)
     if kind == "resize":
         width, height = request["width"], request["height"]
-        await tab.page.set_viewport_size({"height": height, "width": width})
+        await dispatch_browser_input(tab.page.set_viewport_size, {"height": height, "width": width})
         return {"width": width, "height": height}
     if kind == "wait":
         return await _dispatch_wait_act(tab, request)
@@ -358,7 +359,6 @@ async def _execute_batch(
     on_close: Callable[[], None],
     settle_ms: int,
     snapshot_max_chars: int | None,
-    before_step: Callable[[], None] | None,
 ) -> tuple[bool, dict[str, Any]]:
     has_mutating = any(clean_str(step.get("kind")) in _SETTLING_ACT_KINDS for step in steps)
     completed: list[dict[str, Any]] = []
@@ -379,8 +379,9 @@ async def _execute_batch(
                     step,
                     on_close=on_close,
                     snapshot_max_chars=snapshot_max_chars,
-                    before_step=before_step,
                 )
+            except BrowserInputDeniedError:
+                raise
             except Exception as exc:
                 failed = (index, step_kind, exc)
                 break
@@ -424,7 +425,6 @@ async def execute_act(
     observation: str | None = None,
     settle_ms: int | None = None,
     snapshot_max_chars: int | None = None,
-    before_step: Callable[[], None] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Validate and execute one ``act`` request (including ``batch``) with settle and optional snapshot."""
     kind = validate_act_request(tab, request)
@@ -442,7 +442,6 @@ async def execute_act(
             on_close=on_close,
             settle_ms=resolved_settle,
             snapshot_max_chars=snapshot_max_chars,
-            before_step=before_step,
         )
         if not ok:
             return kind, extra
@@ -458,7 +457,6 @@ async def execute_act(
                 request,
                 on_close=on_close,
                 snapshot_max_chars=snapshot_max_chars,
-                before_step=before_step,
             )
 
     if tab.active_dialog is not prior_dialog:

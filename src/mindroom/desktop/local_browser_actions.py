@@ -9,14 +9,13 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.browser import page_controller as pc
+from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, check_browser_input
 from mindroom.desktop.browser_contract import (
-    BROWSER_INPUT_GUARD,
     MAX_RESULT_CHARS,
     BrowserProviderResult,
     PlaywrightActionOutcomeUnknownError,
     PlaywrightBrowserError,
     browser_act_target,
-    check_browser_input,
     optional_browser_bool,
     optional_browser_nonnegative_int,
     optional_browser_positive_int,
@@ -143,33 +142,24 @@ async def _run_open(host: LocalBrowserActionHost, parameters: dict[str, object])
     settle_ms = _optional_settle_ms(parameters)
     resolved_settle = pc.DEFAULT_SETTLE_MAX_WAIT_MS if settle_ms is None else settle_ms
     target_url = required_browser_str(parameters, "targetUrl")
-    started_setup = False
 
     async def do_open() -> tuple[str, str, str, dict[str, Any]]:
-        nonlocal started_setup
         validated_url = await host.validate_url(target_url)
-        check_browser_input()
-        started_setup = True
         tab = await host.open_tab(focus=focus)
-        check_browser_input()
         if focus:
             with suppress(Exception):
                 await host.activate_tab(tab.target_id, tab.page)
 
-        async def navigate() -> None:
-            check_browser_input()
-            await pc.goto_page(tab.page, validated_url, timeout_ms=pc.DEFAULT_TIMEOUT_MS)
-
-        title, url = await pc.load_tab_interruptible(tab, navigate(), settle_ms=resolved_settle)
+        title, url = await pc.navigate_tab(
+            tab,
+            validated_url,
+            timeout_ms=pc.DEFAULT_TIMEOUT_MS,
+            settle_ms=resolved_settle,
+        )
         obs = await pc.capture_post_action_observation(tab, observation=observation, max_chars=MAX_RESULT_CHARS)
         return tab.target_id, title, url, obs
 
-    try:
-        target_id, title, url, obs = await host.run_dispatched("open", do_open())
-    except PlaywrightActionOutcomeUnknownError as exc:
-        if started_setup:
-            raise
-        raise PlaywrightBrowserError(str(exc)) from exc
+    target_id, title, url, obs = await host.run_dispatched("open", do_open())
     payload: dict[str, object] = {
         **host.base_payload("open", running=True),
         "targetId": target_id,
@@ -414,6 +404,7 @@ async def _run_dialog(host: LocalBrowserActionHost, parameters: dict[str, object
         payload.update(armed=False, dialogType=resolved.dialog_type, resolved=True)
         _apply_observation_payload(payload, obs)
         return BrowserProviderResult(payload)
+    check_browser_input()
     guard = BROWSER_INPUT_GUARD.get()
     pc.arm_dialog(tab, accept=accept, prompt_text=prompt_text, may_answer=guard.may_answer_dialog if guard else None)
     return BrowserProviderResult(payload)
@@ -569,7 +560,6 @@ async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) 
             observation=observation,
             settle_ms=settle_ms,
             snapshot_max_chars=MAX_RESULT_CHARS,
-            before_step=check_browser_input,
         )
 
     try:

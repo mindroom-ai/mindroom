@@ -13,6 +13,7 @@ from mindroom.browser.browser_settle import (
     normalize_settle_ms,
     wait_for_browser_settle,
 )
+from mindroom.browser.input_authority import dispatch_browser_input
 from mindroom.browser.page_act import BrowserActionNotSentError, evaluate_script, execute_act
 from mindroom.browser.page_act_schema import (
     ACT_REQUEST_KINDS,
@@ -30,7 +31,6 @@ from mindroom.browser.page_snapshot import (
     DEFAULT_SCREENSHOT_MAX_WIDTH,
     DEFAULT_TIMEOUT_MS,
     MAX_STAGED_UPLOAD_BYTES,
-    PARKED_INPUT_STOPPING,
     VIEWPORT_HEIGHT,
     VIEWPORT_WIDTH,
     ActiveDialog,
@@ -39,7 +39,6 @@ from mindroom.browser.page_snapshot import (
     ResolvedRef,
     attach_staged_upload,
     cached_tab_title,
-    cancel_stopped_parked_input,
     capture_pdf,
     capture_screenshot,
     capture_snapshot,
@@ -195,7 +194,7 @@ async def tab_title(page: Page, *, timeout_seconds: float = TAB_TITLE_TIMEOUT_SE
 async def goto_page(page: Page, target_url: str, *, timeout_ms: int = DEFAULT_TIMEOUT_MS) -> None:
     """Load one URL, saying when the relay or egress proxy may have refused its destination."""
     try:
-        await page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
+        await dispatch_browser_input(page.goto, target_url, wait_until="domcontentloaded", timeout=timeout_ms)
     except Exception as exc:
         if not is_playwright_error(exc):
             raise
@@ -416,7 +415,6 @@ __all__ = [
     "DEFAULT_TIMEOUT_MS",
     "MAX_BATCH_STEPS",
     "MAX_STAGED_UPLOAD_BYTES",
-    "PARKED_INPUT_STOPPING",
     "TAB_TITLE_TIMEOUT_SECONDS",
     "VIEWPORT_HEIGHT",
     "VIEWPORT_WIDTH",
@@ -431,7 +429,6 @@ __all__ = [
     "arm_dialog",
     "attach_staged_upload",
     "cached_tab_title",
-    "cancel_stopped_parked_input",
     "capture_observation_snapshot",
     "capture_pdf",
     "capture_post_action_observation",

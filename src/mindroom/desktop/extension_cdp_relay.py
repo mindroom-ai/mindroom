@@ -197,6 +197,7 @@ class ExtensionCDPRelay:
         params: dict[str, Any],
         *,
         before_send: Callable[[], None] | None = None,
+        on_response: Callable[[Any, ExtensionRPCError | None], None] | None = None,
     ) -> Any:  # noqa: ANN401
         def require_route() -> None:
             self._require_current()
@@ -208,6 +209,7 @@ class ExtensionCDPRelay:
             params,
             timeout_seconds=self._rpc_timeout_seconds,
             before_send=require_route,
+            on_response=on_response,
         )
 
     async def list_tabs(self) -> list[dict[str, Any]]:
@@ -215,19 +217,40 @@ class ExtensionCDPRelay:
         raw = await self._rpc("tabs.list", {})
         return [entry for entry in raw if isinstance(entry, dict)] if isinstance(raw, list) else []
 
-    async def attach_tab(self, chrome_tab_id: int) -> dict[str, Any]:
+    async def _attach_via_rpc(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        before_send: Callable[[], None] | None = None,
+    ) -> _TabSession:
+        attached: _TabSession | None = None
+
+        def register(result: object, error: ExtensionRPCError | None) -> None:
+            nonlocal attached
+            if (
+                error is None
+                and isinstance(result, dict)
+                and (method != "tabs.attach" or result.get("tabId") == params["tabId"])
+            ):
+                attached = self._attach_from_payload(result, announce=method == "tabs.create")
+
+        # Install the route in wire order, before a subsequent detach can be read from the socket.
+        await self._rpc(method, params, before_send=before_send, on_response=register)
+        self._require_current()
+        if attached is None or self._tab_sessions.get(attached.chrome_tab_id) is not attached:
+            msg = "Browser extension tab attachment has no current CDP target."
+            raise ExtensionRPCError(msg)
+        return attached
+
+    async def attach_tab(self, chrome_tab_id: int, *, before_send: Callable[[], None]) -> None:
         """Serialize debugger attachment for ``chrome_tab_id`` and announce it to Playwright."""
         async with self._attach_gate:
-            if (existing := self._tab_sessions.get(chrome_tab_id)) is not None:
-                if self._auto_attach and not existing.announced:
-                    self._emit_attached(existing)
-                return dict(existing.target_info)
-            response = await self._rpc("tabs.attach", {"tabId": chrome_tab_id})
-            raw_info = response.get("targetInfo") if isinstance(response, dict) else {}
-            session = self._register_tab_session(chrome_tab_id, raw_info if isinstance(raw_info, dict) else {})
-            if self._auto_attach:
-                self._emit_attached(session)
-            return dict(session.target_info)
+            self._require_current()
+            if (existing := self._tab_sessions.get(chrome_tab_id)) is None:
+                await self._attach_via_rpc("tabs.attach", {"tabId": chrome_tab_id}, before_send=before_send)
+            elif self._auto_attach:
+                self._emit_attached(existing)
 
     async def activate_tab(self, chrome_tab_id: int, *, before_send: Callable[[], None]) -> None:
         """Bring ``chrome_tab_id`` and its browser window to the foreground."""
@@ -282,6 +305,7 @@ class ExtensionCDPRelay:
                 self._ws, self._auto_attach = None, False
                 self._browser_sessions.clear()
                 self._virtual_sessions.clear()
+                self._invalidate(close_ws=False)
         return ws
 
     def _emit_attached(self, session: _TabSession) -> None:
@@ -300,8 +324,10 @@ class ExtensionCDPRelay:
     ) -> _TabSession:
         if (existing := self._tab_sessions.get(chrome_tab_id)) is not None:
             return existing
-        raw_tid = raw_info.get("targetId")
-        target_id = raw_tid if isinstance(raw_tid, str) and raw_tid else f"tab-{uuid4().hex[:12]}"
+        target_id = raw_info.get("targetId")
+        if not isinstance(target_id, str) or not target_id:
+            msg = "Browser extension did not report a CDP target ID."
+            raise ExtensionRPCError(msg)
         while target_id in self._target_to_tab:
             target_id = f"tab-{uuid4().hex}"
         raw_ctx = raw_info.get("browserContextId")
@@ -435,7 +461,14 @@ class ExtensionCDPRelay:
         """Resolve a page proof against the current primary attachment, not a reused Chrome target ID."""
         tab_id = self._tab_id_for_target(target_id)
         session = self._tab_sessions.get(tab_id) if tab_id is not None else None
-        if not self._stopped and not self._invalidated and self._peer.connected and session and session.announced:
+        if (
+            not self._stopped
+            and not self._invalidated
+            and self._peer.connected
+            and session
+            and session.announced
+            and session.target_info["type"] == "page"
+        ):
             return tab_id
         return None
 
@@ -485,10 +518,7 @@ class ExtensionCDPRelay:
                 "url": params.get("url") or "about:blank",
                 "active": params.get("background") is False,
             }
-            created = await self._rpc("tabs.create", rpc_params)
-            raw_info = created.get("targetInfo") if isinstance(created, dict) else {}
-            session = self._register_tab_session(int(created["tabId"]), raw_info if isinstance(raw_info, dict) else {})
-            self._emit_attached(session)
+            session = await self._attach_via_rpc("tabs.create", rpc_params)
             return {"targetId": session.target_id}
 
     async def _cdp_detach_target(
@@ -645,7 +675,7 @@ class ExtensionCDPRelay:
         return result if isinstance(result, dict) else {}
 
     def _on_peer_event(self, peer: ExtensionPeer, method: str, params: list[Any]) -> None:
-        if peer.peer_id != self._peer.peer_id or self._stopped:
+        if peer.peer_id != self._peer.peer_id or self._stopped or self._invalidated:
             return
         first = params[0] if params else None
         if method == "chrome.debugger.onEvent" and len(params) >= 2:
@@ -670,7 +700,7 @@ class ExtensionCDPRelay:
                 with suppress(Exception):
                     self._on_tab_removed(first)
         elif method in {"chrome.tabs.onPopupAttached", "extension.userAttachTab"} and isinstance(first, dict):
-            self._spawn(self._attach_from_event(first))
+            self._attach_from_payload(first)
 
     def _handle_debugger_event(self, source: dict[str, Any], cdp_method: str, cdp_params: dict[str, Any]) -> None:
         tab_id = source.get("tabId")
@@ -690,17 +720,17 @@ class ExtensionCDPRelay:
             self._cleanup_child_session(child_sid)
         self._enqueue_ws_event({"method": cdp_method, "params": cdp_params, "sessionId": outbound_sid})
 
-    async def _attach_from_event(self, payload: dict[str, Any]) -> None:
-        if not isinstance(tab_id := payload.get("tabId"), int):
-            return
-        raw_info = payload["targetInfo"] if isinstance(payload.get("targetInfo"), dict) else {}
+    def _attach_from_payload(self, payload: dict[str, Any], *, announce: bool = False) -> _TabSession | None:
+        tab_id, raw_info = payload.get("tabId"), payload.get("targetInfo")
+        if type(tab_id) is not int or not isinstance(raw_info, dict):
+            return None
+        self._require_current()
         opener_id = payload.get("openerTabId")
-        async with self._attach_gate:
-            opener = self._tab_sessions.get(opener_id) if isinstance(opener_id, int) else None
-            opener_tid = opener.target_id if opener else None
-            session = self._register_tab_session(tab_id, raw_info, opener_target_id=opener_tid)
-            if self._auto_attach:
-                self._emit_attached(session)
+        opener = self._tab_sessions.get(opener_id) if isinstance(opener_id, int) else None
+        session = self._register_tab_session(tab_id, raw_info, opener_target_id=opener.target_id if opener else None)
+        if announce or self._auto_attach:
+            self._emit_attached(session)
+        return session
 
     def _invalidate(self, *, close_ws: bool) -> None:
         if self._stopped or self._invalidated:

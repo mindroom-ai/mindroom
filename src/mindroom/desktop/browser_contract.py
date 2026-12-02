@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, cast
 
@@ -15,7 +14,7 @@ from mindroom.desktop.command_parameters import (
 from mindroom.desktop.protocol import DesktopProtocolError
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Mapping
 
     from mindroom.desktop.protocol import DesktopCommand
 
@@ -51,24 +50,6 @@ _PARALLEL_BROWSER_ACTIONS = {
 _PARALLEL_BATCH_STEPS = frozenset({"click", "fill", "type", "press", "select", "scroll", "wait", "hover"})
 _PARALLEL_ACT_KINDS = _PARALLEL_BATCH_STEPS | {"drag", "batch"}
 PARALLEL_EXPLICIT_TARGETS = "parallel_explicit_targets"
-
-
-@dataclass(frozen=True, slots=True)
-class BrowserInputGuard:
-    """The bridge's input fence and shutdown intent for a browser command."""
-
-    check: Callable[[], None]
-    stopping: Callable[[], bool]
-    may_answer_dialog: Callable[[], bool] | None = None
-
-
-BROWSER_INPUT_GUARD: ContextVar[BrowserInputGuard | None] = ContextVar("desktop_browser_input_guard", default=None)
-
-
-def check_browser_input() -> None:
-    """Refuse the next browser input while allowing the lifecycle owner to clean up."""
-    if (guard := BROWSER_INPUT_GUARD.get()) is not None:
-        guard.check()
 
 
 def browser_command_parameters(parameters: dict[str, object]) -> tuple[str, dict[str, object]]:
@@ -291,7 +272,6 @@ def json_string_size(value: str) -> int:
 
 __all__ = [
     "ALL_BROWSER_ACTIONS",
-    "BROWSER_INPUT_GUARD",
     "MAX_IMAGE_BYTES",
     "MAX_RESULT_CHARS",
     "MAX_RESULT_JSON_BYTES",
@@ -299,7 +279,6 @@ __all__ = [
     "STABLE_BROWSER_CONTROL_ACTIONS",
     "SUPPORTED_BROWSER_ACTIONS",
     "BrowserImage",
-    "BrowserInputGuard",
     "BrowserProvider",
     "BrowserProviderResult",
     "PlaywrightActionOutcomeUnknownError",
@@ -308,7 +287,6 @@ __all__ = [
     "browser_action_requires_control",
     "browser_command_parameters",
     "browser_provider_capabilities",
-    "check_browser_input",
     "json_string_size",
     "optional_browser_bool",
     "optional_browser_nonnegative_int",
