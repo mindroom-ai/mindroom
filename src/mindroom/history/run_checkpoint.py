@@ -1,11 +1,11 @@
 """Checkpoints of a running run, and the recovery of a run that ended without finishing.
 
-A run stores its terminal record once, when it ends. Its hooks also save it at every tool-batch boundary as a
-cancelled row, which history never replays, so a process that dies keeps the run's work through the last boundary.
+A run stores its terminal record once, when it ends. Its hooks also save its progress before follow-up requests
+and tool dispatch as a cancelled row, which history never replays until recovery.
 Recovery turns such a row, or the cancelled row a stop or an orderly shutdown left, into a finished turn that holds the
 stored messages as the run sent them. Later requests replay them unchanged, so they extend the interrupted run's
-requests and a provider's prompt cache still matches them. A run a restart cut short is recovered once it called a
-tool, since its replay sends the prompt again; a run its user stopped, once a response of it had begun.
+requests and a provider's prompt cache still matches them. A run a restart cut short is recovered once it produced
+prose or called a tool; a run its user stopped, once a response of it had begun.
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ _CRASH_LOOP_ERROR = "Left out of history: the turn kept being interrupted while 
 
 
 class CheckpointHooks(NamedTuple):
-    """The two loop hooks that checkpoint a run: after each tool batch's results, and before each batch runs."""
+    """Checkpoint the accepted work before a request and the tool calls before dispatch."""
 
     before_request: BeforeRequestHook
     before_dispatch: BeforeDispatchHook
@@ -84,8 +84,8 @@ def checkpoint_hooks(
     """Return the hooks that checkpoint a run stored in ``storage``, or None for a run that stores no turn.
 
     The hooks save the run before a tool batch runs, so its row ends in the calls about to take effect, and before
-    each request of a run that has called a tool, so it holds the batch's results, a subagent's answer the run paused
-    for included. A checkpoint a reply can do without: a failed save is logged. ``on_saved``, when given, runs after
+    each further request, so it holds accepted prose or the batch's results, including a subagent's answer the run
+    paused for. A checkpoint a reply can do without: a failed save is logged. ``on_saved``, when given, runs after
     each checkpoint whose row is written.
     """
     if storage is None or storage.store is None or storage.usage_kind is not None:
@@ -104,8 +104,7 @@ def checkpoint_hooks(
             await on_saved(run)
 
     async def before_request(state: LoopState) -> RequestDecision:
-        # A run that has called no tool holds only its prompt, which a replayed turn sends again.
-        if state.record.tools:
+        if state.record.tools or (state.record.content or "").strip():
             await checkpoint(state)
         return SendRequest()
 
@@ -133,9 +132,8 @@ def recover_interrupted_run(
     own requests sent. Only what no request could follow changes: the usage a cut-off response left on a message
     without content goes (the run keeps its request's usage), and each call of the last batch that has no result
     message gets one, the result its execution recorded when a sibling finished before the stop, the denial of a call
-    its approval denied, else ``INTERRUPTED_CALL_RESULT``. A run that called no tool, not even one a mid-turn fold
-    took into the scope's summary, holds no work to keep and stays as it is. The run's usage is recorded, which a
-    checkpoint never is.
+    its approval denied, else ``INTERRUPTED_CALL_RESULT``. A run that produced no prose and called no tool, not even
+    one a mid-turn fold took into the scope's summary, holds no work to keep. Recovery records the run's usage.
 
     ``stopped`` says the run's user stopped it, so no replay continues it: its turn then ends with one more assistant
     message, the text of the response the stop cut off (``meta.cut_off_text``), which the reply showed, and
@@ -152,6 +150,7 @@ def recover_interrupted_run(
     calling = max((index for index, message in enumerate(messages) if message.tool_calls), default=None)
     if (
         calling is None
+        and not (run.content or "").strip()
         and not (stopped and cut_off)
         and not folded_tool_call_ids(store, session_id=session.session_id, run_id=run.run_id)
     ):

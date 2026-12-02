@@ -29,7 +29,7 @@ from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.session import CONFIG_RELOAD_CALL, RELOAD_STOPPED, CliAuthenticationError, TurnToolRegistry
 from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
 from mindroom.agent_loop.spec import RunContext
-from mindroom.agent_loop.tools import PlannedCall
+from mindroom.agent_loop.tools import PlannedCall, dispatch_tool_calls
 from mindroom.ai_run_metadata import with_prior_usage
 from mindroom.approval import execution as approval_execution
 from mindroom.approval import tool_owners as approval_tools
@@ -1352,6 +1352,54 @@ async def _checkpointed_batch(
     assert isinstance(persisted, RunRecord)
     assert saved_session is not None
     return persisted, saved_session
+
+
+@pytest.mark.asyncio
+async def test_bash_approval_checkpoint_keeps_finished_direct_sibling_and_its_result(tmp_path: Path) -> None:
+    """A direct call's exact result is already recoverable while its Bash sibling waits."""
+    runtime = _helper_runtime(tmp_path)
+    store = create_agent_state_storage("helper", tmp_path)
+    session = ConversationSession(session_id=runtime.session_id, kind="agent", owner_id="helper")
+    catalog = PreparedAgentToolCatalog(
+        run=RunContext(run_id="siblings", user_id=runtime.requester_id, session=session),
+        authority=runtime,
+        store=store,
+        middleware=(),
+        max_tool_calls_per_turn=None,
+    )
+    checkpoint = BatchCheckpoint(catalog)
+    image = Image(id="image", content=b"sibling media", mime_type="image/png")
+
+    def lookup() -> ToolValue:
+        """Return one direct result with media."""
+        return ToolValue(content="finished direct result", images=(image,))
+
+    [bash] = minimal_bash_toolkit().functions
+    direct = PlannedCall(
+        function=adapt_callable(lookup),
+        execution=ToolExecution(tool_call_id="direct", tool_name="lookup"),
+    )
+    waiting = PlannedCall(function=bash, execution=ToolExecution(tool_call_id="shell", tool_name="bash"))
+    record = RunRecord(
+        run_id="siblings",
+        session_id=session.session_id,
+        agent_id="helper",
+        tools=[direct.execution, waiting.execution],
+    )
+    assistant = Message(role="assistant", tool_calls=[tool_call("lookup", "direct"), tool_call("bash", "shell")])
+    await checkpoint.capture(checkpoint_loop_state([assistant], catalog.run, record), [direct, waiting])
+    [(_, result)] = [item async for item in dispatch_tool_calls([direct], run=catalog.run, middleware=())]
+    await checkpoint.persist_approval("shell")
+
+    saved = store.get_run(record.run_id)
+    assert isinstance(saved, RunRecord)
+    assert [(tool.tool_call_id, tool.result, tool.is_error) for tool in saved.tools or ()] == [
+        ("direct", "finished direct result", False),
+        ("shell", None, None),
+    ]
+    assert isinstance(result, Message)
+    assert saved.messages[-1].to_dict() == result.to_dict()
+    assert saved.messages[-1].images == [image]
 
 
 @pytest.mark.asyncio

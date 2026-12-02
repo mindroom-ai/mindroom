@@ -15,6 +15,7 @@ import pytest
 
 from mindroom import loop_hooks
 from mindroom import reply_lifecycle as rl
+from mindroom.agent_loop.model_loop import ContinueText, LoopHooks, SendRequest, StopText
 from mindroom.ai import ai_response
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig
@@ -27,6 +28,7 @@ from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.run_checkpoint import (
     INTERRUPTED_CALL_RESULT,
     STOPPED_BY_USER_NOTE,
+    checkpoint_hooks,
     is_recovered_run,
     link_response_event,
     recover_interrupted_run,
@@ -35,6 +37,7 @@ from mindroom.history.run_checkpoint import (
 )
 from mindroom.history.storage import new_scope_session, remove_history_of_redacted_events
 from mindroom.history.types import HistoryScope
+from mindroom.hooks.enrichment import continuation_notice_message
 from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
 from mindroom.llm.provider import TextDelta, ToolCallReady, TurnCompleted, UsageReported
 from mindroom.llm.request_identity import request_prefixes
@@ -44,12 +47,14 @@ from mindroom.providers.anthropic.wire import format_claude_messages
 from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY
 from mindroom.reply_turn.enrichment import interrupted_attempt_model_prompt
 from mindroom.response_turn import TurnSinks, build_matrix_run_metadata
+from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.summary_rows import Fold, append_summary
 from mindroom.tool_system.events import ToolTraceEntry
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.usage.storage import run_usage_snapshot
 from tests.access_schema_support import with_responder_access
+from tests.agent_loop.helpers import run_loop, spec
 from tests.conftest import bind_runtime_paths, install_model_providers, make_turn_context, runtime_paths_for
 from tests.delegation_helpers import ScriptedAgents, _runtime_paths, native_delegation_config, respond
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
@@ -61,6 +66,7 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Iterator, Sequence
     from pathlib import Path
 
+    from mindroom.agent_loop.model_loop import LoopState, TextContinuation
     from mindroom.llm.provider import ModelRequest
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.store import ConversationStore
@@ -618,6 +624,63 @@ async def test_redacting_a_reply_removes_an_attempt_whose_calls_a_mid_turn_fold_
     after = store.load_session(_SESSION)
     assert after is not None
     assert after.summary is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("folded", [False, True])
+async def test_prose_is_checkpointed_before_a_follow_up_and_recoverable_after_a_fold(
+    tmp_path: Path,
+    *,
+    folded: bool,
+) -> None:
+    """A restart keeps the first answer even when a fold has already taken its original message."""
+    store = _store(_config(tmp_path))
+    session = new_scope_session(session_id=_SESSION, scope=_SCOPE)
+    checkpoint = checkpoint_hooks(RunStorage(store, session, _SCOPE))
+    assert checkpoint is not None
+    notice = continuation_notice_message("Continue")
+
+    async def continue_once(state: LoopState, turn: TurnCompleted) -> TextContinuation:
+        assert not state.has_tool_budget
+        assert turn.stop_reason == "end"
+        assert state.can_request == (state.request_index == 1)
+        return ContinueText(notice) if state.can_request else StopText()
+
+    async def unexpected(_state: LoopState, _turn: TurnCompleted) -> TextContinuation:
+        pytest.fail("StopText must not consult later hooks")
+
+    async def fold(state: LoopState) -> SendRequest:
+        if folded and state.request_index == 1:
+            del state.messages[1]
+        return SendRequest()
+
+    saved: list[RunRecord] = []
+
+    async def read_checkpoint() -> None:
+        record = store.get_run("run-1")
+        assert isinstance(record, RunRecord)
+        assert record.status is RunStatus.cancelled
+        assert not record.tools
+        saved.append(record)
+
+    model = ScriptedModel([answer("First answer."), [Await(read_checkpoint), *answer("Second answer.")]])
+    events, _ = await run_loop(
+        spec(model, max_tool_calls_per_turn=0),
+        [Message(role="user", content="Start")],
+        record=RunRecord(run_id="run-1", session_id=_SESSION, agent_id="general", metrics=RunMetrics()),
+        hooks=LoopHooks(
+            before_request=(fold, checkpoint.before_request),
+            continue_after_text=(continue_once, unexpected),
+        ),
+    )
+    assert [delta.text for delta in events if isinstance(delta, TextDelta) and delta.separate] == ["Seco"]
+    [record] = saved
+    assert record.content == "First answer."
+    assert [message.role for message in record.messages] == (
+        ["user", "user"] if folded else ["user", "assistant", "user"]
+    )
+    assert recover_interrupted_run(store, session, record)
+    assert store.get_run(record.run_id).status is RunStatus.completed
 
 
 def test_a_recovered_run_keeps_the_usage_of_a_cut_off_response(tmp_path: Path) -> None:

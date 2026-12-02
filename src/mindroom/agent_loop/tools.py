@@ -168,7 +168,7 @@ def toolkit_instructions(toolkits: Iterable[AdaptedToolkit]) -> tuple[str, ...]:
     return tuple(toolkit.instructions for toolkit in toolkits if toolkit.functions and toolkit.instructions is not None)
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, kw_only=True)
 class PlannedCall:
     """One tool call the loop admitted: it runs now unless its ``execution`` is paused for a decision.
 
@@ -178,6 +178,7 @@ class PlannedCall:
 
     function: ToolFunction
     execution: ToolExecution
+    answer: Message | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -473,7 +474,8 @@ async def _run_call(
     execution.is_error = outcome.is_error
     execution.counts_as_tool_failure = outcome.counts_as_tool_failure
     execution.stop_after_call = outcome.stop_after_call
-    emit((call, tool_result_message(execution, media=outcome)))
+    call.answer = tool_result_message(execution, media=outcome)
+    emit((call, call.answer))
 
 
 def tool_result_content(result: str | None, *, is_error: bool | None) -> str | None:

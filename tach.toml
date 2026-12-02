@@ -1443,6 +1443,7 @@ visibility = [
 [[modules]]
 path = "mindroom.ai_runtime"
 depends_on = [
+    "mindroom.agent_loop",
     "mindroom.llm",
     "mindroom.mid_turn",
     "mindroom.logging_config",

@@ -124,7 +124,7 @@ async def _collect_agent_continuation(
             if finished.collect(event):
                 continue
             if isinstance(event, TextDelta):
-                presentation.append_text(event.text)
+                presentation.append_text(event.text, separate=event.separate)
                 saw_content_delta = saw_content_delta or bool(event.text)
                 await presentation.publish(progress)
             elif isinstance(event, ToolStarted):

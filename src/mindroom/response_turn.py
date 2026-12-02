@@ -653,7 +653,7 @@ def _apply_collected_chunk(presentation: CollectedStreamPresentation, chunk: Str
     if isinstance(chunk, str):
         presentation.show_text(chunk)
     elif isinstance(chunk, TextDelta):
-        presentation.append_text(chunk.text)
+        presentation.append_text(chunk.text, separate=chunk.separate)
     elif isinstance(chunk, FailedReply):
         presentation.show_text(chunk.text)
     elif isinstance(chunk, StructuredStreamChunk):

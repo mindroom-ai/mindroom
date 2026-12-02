@@ -9,12 +9,18 @@ import pytest
 
 from mindroom import loop_hooks
 from mindroom.agent_loop.build import AgentBuild, AgentSurface
+from mindroom.agent_loop.model_loop import ContinueText, LoopHooks, PassText, StopText
 from mindroom.agent_loop.prompt import PromptSpec
 from mindroom.agent_loop.spec import AgentSpec
-from mindroom.ai_runtime import queued_message_signal_context
+from mindroom.ai_runtime import (
+    queued_message_signal_context,
+    queued_notice_on_text_continuation,
+    reply_ended_for_follow_up,
+)
 from mindroom.config.main import Config
 from mindroom.history.types import HistoryScope
-from mindroom.llm.messages import Message
+from mindroom.hooks.enrichment import continuation_notice_message
+from mindroom.llm.messages import Message, is_continuation_notice, is_queued_notice_message
 from mindroom.llm.provider import DeferredTools, ModelRequest
 from mindroom.llm.runs import RunRecord
 from mindroom.llm.tool_search import resolve_call_tool_calls
@@ -27,8 +33,9 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.skill_learning.capture import SkillReviewCapture
 from mindroom.teams.members import BuiltTeam
 from mindroom.tool_jobs.execution import JobActor
+from tests.agent_loop.helpers import run_loop, spec
 from tests.conftest import bind_runtime_paths, test_runtime_paths
-from tests.fakes.scripted_model import ScriptedModel
+from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.history_helpers import replay_settings
 from tests.teams.squad import team_spec
 
@@ -36,8 +43,9 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
-    from mindroom.agent_loop.model_loop import BeforeRequestHook
+    from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState, TextContinuation
     from mindroom.judgment.state import JudgmentRequest
+    from mindroom.llm.provider import TurnCompleted
     from mindroom.tool_system.invocation import ToolCall, ToolNext
 
 
@@ -128,7 +136,7 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
         "_prune_in_turn_tool_images_hook",
         "mid_turn_compaction_hook",
     ]
-    assert _stages(agent.continue_after_text) == ["child_steering_continue_hook"]
+    assert _stages(agent.continue_after_text) == ["queued_notice_on_text_continuation"]
     assert leader.continue_after_text == ()
     assert agent.answer_tool_calls is not None
     assert leader.answer_tool_calls is not None
@@ -324,3 +332,60 @@ async def test_a_childs_pause_notice_leaves_the_owner_its_cannot_wait(tmp_path: 
     ]
     assert len(judged) == 1
     assert QueuedHumanNoticeReservation(queue, "$stop").stopped_reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scenario", "mode", "judgment", "ended"),
+    [
+        ("final", MidTurnMode.AUTO, False, False),
+        ("steer", MidTurnMode.STEER, False, True),
+        ("end", MidTurnMode.AUTO, False, True),
+        ("queue", MidTurnMode.QUEUE, False, False),
+        ("pause", MidTurnMode.AUTO, None, False),
+    ],
+)
+async def test_waiting_messages_intercept_only_proposed_prose_continuations(
+    scenario: str,
+    mode: MidTurnMode,
+    judgment: bool | None,
+    *,
+    ended: bool,
+) -> None:
+    """An owner yields to Steer or cannot-wait; a wrap-up gets one pause notice instead of a continuation."""
+    queue = _Conversation()
+    queue.bind_active_requester("@alice:localhost")
+    judged: list[JudgmentRequest] = []
+
+    async def evaluate(request: JudgmentRequest) -> bool | None:
+        judged.append(request)
+        return judgment
+
+    gate = MidTurnGate(active_text="Work on the draft", evaluate=evaluate, requester_id="@alice:localhost")
+    queue.mid_turn_gate = gate
+    queue.add_waiting_human_message(
+        "$follow-up",
+        text="Use the newer draft",
+        requester_id="@alice:localhost",
+        mode=mode,
+    )
+    model = ScriptedModel([answer("Draft progress."), answer("Wrap-up.")])
+
+    async def propose(state: LoopState, turn: TurnCompleted) -> TextContinuation:
+        assert turn.stop_reason == "end"
+        if scenario == "final":
+            return PassText()
+        if state.request_index > 1 and scenario != "pause":
+            return StopText()
+        return ContinueText(continuation_notice_message("Keep working"))
+
+    hooks = LoopHooks(continue_after_text=(queued_notice_on_text_continuation(propose, "Wrap up now", steering=True),))
+    messages = [Message(role="user", content="Work on the draft")]
+    with queued_message_signal_context(queue, mid_turn_gate=gate):
+        await run_loop(spec(model), messages, hooks=hooks)
+        assert reply_ended_for_follow_up() is ended
+    assert len(judged) == (1 if scenario in {"end", "pause"} else 0)
+    assert [message.event_id for message in queue.pending_message_snapshot()] == ["$follow-up"]
+    assert len(model.requests) == (2 if scenario in {"queue", "pause"} else 1)
+    assert sum(is_continuation_notice(message) for message in messages) == (scenario == "queue")
+    assert sum(is_queued_notice_message(message) for message in messages) == (scenario == "pause")

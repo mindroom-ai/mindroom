@@ -290,6 +290,7 @@ _render_system_enrichment_context = timed("system_prompt_assembly.system_enrichm
 @dataclass
 class _StreamingAttemptState:
     assistant_text: str = ""
+    separate_next_text: bool = False
     observed_tool_calls: int = 0
     tool_tracker: StreamingToolTracker = field(default_factory=StreamingToolTracker)
     terminal: TerminalRecord[RunRecord] = field(default_factory=partial(TerminalRecord, RunRecord))
@@ -1436,7 +1437,14 @@ async def _process_stream_events(  # noqa: C901, PLR0912
                     state.first_token_logged = True
                     if pipeline_timing is not None:
                         pipeline_timing.mark("model_first_token")
-                state.assistant_text += event.text
+                state.separate_next_text |= event.separate
+                state.assistant_text = append_stream_text(
+                    state.assistant_text,
+                    event.text,
+                    separate=state.separate_next_text,
+                )
+                if event.text.strip("\r\n"):
+                    state.separate_next_text = False
                 yield event
                 continue
 
