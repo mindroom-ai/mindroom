@@ -28,6 +28,7 @@ _CODE_RUNNING_JOBS = (
     ("platform-backend-tests.yml", "backend"),
     ("platform-backend-tests.yml", "frontend"),
     ("plugin-ci.yml", "check"),
+    ("pre-commit.yml", "pre-commit"),
     ("pytest.yml", "test"),
     ("release.yml", "build"),
     ("release.yml", "build_macos_helper"),
@@ -103,18 +104,38 @@ def test_self_hosted_runner_routing_checks_the_pull_request_repository(workflow_
     pr_guard = re.escape(
         "(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)",
     )
+    guards = rf"{repo_guard} && {pr_guard}"
+    hosted_runner = r"(?:ubuntu|macos|windows)-(?:latest|\d+(?:\.\d+)?(?:-arm)?)"
     matrix_gate = r"(?:matrix\.[\w-]+ == '[\w.-]+' && )?"
-    labels = r"""(?:'[\w.-]+'|fromJSON\('\[[\w.", -]+\]'\))"""
+    label_array = r"""fromJSON\('\[[\w.", -]+\]'\)"""
+    labels = rf"(?:'[\w.-]+'|{label_array})"
 
     for job_name, job in _load_workflow(workflow_path.name)["jobs"].items():
         runs_on = job.get("runs-on")
-        pytest_job = (workflow_path.name, job_name) == ("pytest.yml", "test")
-        if not pytest_job and "self-hosted" not in str(runs_on).lower():
+        job_key = (workflow_path.name, job_name)
+        if job_key == ("pytest.yml", "test"):
+            pools = rf"\(matrix\.python-version == '3\.13' && {label_array} \|\| {label_array}\)"
+            route = rf"{guards} && {pools} \|\| 'ubuntu-latest'"
+        elif job_key == ("build-mindroom.yml", "build"):
+            route = rf"matrix\.platform_suffix == 'amd64' && {guards} && {label_array} \|\| matrix\.runner"
+            # Literal include entries must be the only source of matrix.runner.
+            matrix = job["strategy"]["matrix"]
+            assert isinstance(matrix, dict), (job_name, matrix)
+            assert all(key == "include" or key.casefold() not in {"include", "runner"} for key in matrix), matrix
+            include = matrix.get("include")
+            assert isinstance(include, list), (job_name, matrix)
+            assert include, (job_name, matrix)
+            for entry in include:
+                assert [key for key in entry if key.casefold() == "runner"] == ["runner"], (job_name, entry)
+                runner = entry["runner"]
+                assert isinstance(runner, str), (job_name, entry)
+                assert re.fullmatch(hosted_runner, runner), (job_name, entry)
+        elif "self-hosted" in str(runs_on).lower():
+            route = rf"{matrix_gate}{guards} && {labels} \|\| '{hosted_runner}'"
+        else:
             continue
-        fallback = "ubuntu-latest" if pytest_job else r"(?:ubuntu|macos|windows)-(?:latest|\d+(?:\.\d+)?)"
         assert isinstance(runs_on, str), (job_name, runs_on)
-        selector = rf"\$\{{\{{ {matrix_gate}{repo_guard} && {pr_guard} && {labels} \|\| '{fallback}' \}}\}}"
-        assert re.fullmatch(selector, " ".join(runs_on.split())), (job_name, runs_on)
+        assert re.fullmatch(rf"\$\{{\{{ {route} \}}\}}", " ".join(runs_on.split())), (job_name, runs_on)
 
 
 @pytest.mark.parametrize(("workflow_name", "job"), _CODE_RUNNING_JOBS)
