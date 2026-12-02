@@ -4777,7 +4777,8 @@ def test_docker_backend_shutdown_keeps_network_when_container_removal_fails(
 
 
 def test_docker_backend_shutdown_reports_network_removal_failure(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """An unexpected daemon error removing the owned bridge surfaces after worker cleanup."""
     backend, client, _ = _backend(monkeypatch, tmp_path)
