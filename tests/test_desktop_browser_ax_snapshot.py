@@ -2574,7 +2574,12 @@ def test_extract_ax_elements_interleaves_child_frames_and_extracts_dom_frame_own
         },
     ]
     child_el = SnapshotElement(ref="", role="button", name="Inside Iframe", is_main_frame=False, backend_dom_node_id=99)
-    consumed: set[int] = set()
+    resolvers = {
+        20: lambda cap: [child_el][:cap],
+        21: lambda cap: [SnapshotElement(ref="", role="button", name="Hidden Iframe")][:cap],
+        22: lambda cap: [SnapshotElement(ref="", role="button", name="Ignored Iframe")][:cap],
+        23: lambda cap: [SnapshotElement(ref="", role="button", name="OutOfSelector Iframe")][:cap],
+    }
     ctx = FrameAXContext(
         frame_id="main-fid",
         frame_url="https://example.test/",
@@ -2589,36 +2594,21 @@ def test_extract_ax_elements_interleaves_child_frames_and_extracts_dom_frame_own
         interactive_only=True,
         max_depth=12,
         remaining_limit=2,
-        child_frame_resolvers={
-            20: lambda cap: [child_el][:cap],
-            21: lambda cap: [SnapshotElement(ref="", role="button", name="Hidden Iframe")][:cap],
-            22: lambda cap: [SnapshotElement(ref="", role="button", name="Ignored Iframe")][:cap],
-            23: lambda cap: [SnapshotElement(ref="", role="button", name="OutOfSelector Iframe")][:cap],
-        },
-        consumed_owners=consumed,
+        child_frame_resolvers=resolvers,
     )
     # Limit=2 stops right after the interleaved iframe element (before "After"), never starving the iframe!
     assert [el.name for el in elements] == ["Before", "Inside Iframe"]
-    assert consumed == {20}
 
-    # With full limit, hidden/ignored/out-of-selector frames are all marked consumed and skipped.
-    consumed_all: set[int] = set()
+    # With full limit, hidden/ignored/out-of-selector frames are all skipped.
     elements_all = extract_ax_elements(
         ax_nodes,
         ctx,
         interactive_only=True,
         max_depth=12,
         remaining_limit=10,
-        child_frame_resolvers={
-            20: lambda cap: [child_el][:cap],
-            21: lambda cap: [SnapshotElement(ref="", role="button", name="Hidden Iframe")][:cap],
-            22: lambda cap: [SnapshotElement(ref="", role="button", name="Ignored Iframe")][:cap],
-            23: lambda cap: [SnapshotElement(ref="", role="button", name="OutOfSelector Iframe")][:cap],
-        },
-        consumed_owners=consumed_all,
+        child_frame_resolvers=resolvers,
     )
     assert [el.name for el in elements_all] == ["Before", "Inside Iframe", "After"]
-    assert consumed_all == {20, 21, 22, 23}
 
 
 @pytest.mark.asyncio
@@ -2886,3 +2876,198 @@ async def test_chromium_shadow_root_same_origin_and_cross_origin_oopif_iframes(t
     finally:
         server_a.close()
         server_b.close()
+
+
+@pytest.mark.asyncio
+async def test_chromium_transparent_checkbox_in_same_process_child_of_oopif_blocked_by_static_modal(
+    tmp_path: Path,
+) -> None:
+    """Transparent checkbox in a same-process child of an OOPIF keeps session/doc frames separate and honors static modals."""
+    server_b = _LocalHtmlServer(
+        {
+            "/inner": """<!doctype html><html><body style="margin:0">
+              <input id="inner-op0-cb" type="checkbox" aria-label="Child OOPIF Toggle"
+                style="position:absolute;left:10px;top:10px;width:40px;height:40px;opacity:0;margin:0" />
+            </body></html>""",
+            "/outer": """<!doctype html><html><body style="margin:0">
+              <iframe id="inner-frame" src="/inner"
+                style="position:absolute;left:160px;top:160px;width:220px;height:140px;border:4px solid #333;padding:6px"></iframe>
+              <div id="outer-cover"
+                style="position:absolute;left:150px;top:150px;width:260px;height:180px;background:rgba(0,0,0,0.3);display:none"></div>
+            </body></html>""",
+        },
+    )
+    server_a = _LocalHtmlServer(
+        {
+            "/": f"""<!doctype html><html><head><title>Child In OOPIF Modal</title></head><body style="margin:0">
+              <iframe id="outer-frame" src="http://localhost:{server_b.port}/outer"
+                style="position:absolute;left:20px;top:20px;width:440px;height:360px;border:0"></iframe>
+              <div id="static-modal"
+                style="position:fixed;left:150px;top:150px;width:320px;height:240px;z-index:9999;background:rgba(0,0,0,0.4)">
+                Static Modal Over Child Only
+              </div>
+            </body></html>""",
+        },
+    )
+    try:
+        async with _launch_headless_chromium(tmp_path) as (_, _, page):
+            await page.goto(f"http://127.0.0.1:{server_a.port}/", wait_until="networkidle")
+            tab = BrowserTabState(target_id="tab-child-in-oopif", page=page)
+            snap = await capture_snapshot(tab, snapshot_format="ai")
+            text = str(snap["snapshot"])
+
+            cb_ref = next(ref for ref in tab.ref_targets if f"[{ref}] checkbox: Child OOPIF Toggle" in text)
+            target = tab.ref_targets[cb_ref]
+            outer_frame = next(f for f in page.frames if "/outer" in f.url)
+            inner_frame = next(f for f in page.frames if "/inner" in f.url)
+            assert target.is_oopif is True
+            assert target.oopif_frame is not None
+            assert target.oopif_frame() is outer_frame
+            assert target.document_frame is not None
+            assert target.document_frame() is inner_frame
+
+            # 1. Static modal covering only inner's offset (leaving outer's top-left uncovered) must block the click.
+            with pytest.raises(RuntimeError, match=r"<div#static-modal>.*intercepts pointer events"):
+                await pc.execute_act(tab, {"kind": "click", "ref": cb_ref}, observation="none", on_close=lambda: None)
+            assert await inner_frame.evaluate("() => document.getElementById('inner-op0-cb').checked") is False
+
+            # 2. Removing the main modal and enabling an intra-OOPIF overlay over inner must also block the click.
+            await page.evaluate("() => { document.getElementById('static-modal').style.display = 'none'; }")
+            await outer_frame.evaluate("() => { document.getElementById('outer-cover').style.display = 'block'; }")
+            with pytest.raises(RuntimeError, match=r"<div#outer-cover>.*intercepts pointer events"):
+                await pc.execute_act(tab, {"kind": "click", "ref": cb_ref}, observation="none", on_close=lambda: None)
+            assert await inner_frame.evaluate("() => document.getElementById('inner-op0-cb').checked") is False
+
+            # 3. Clearing both overlays lets the transparent checkbox in inner toggle cleanly.
+            await outer_frame.evaluate("() => { document.getElementById('outer-cover').style.display = 'none'; }")
+            await pc.execute_act(tab, {"kind": "click", "ref": cb_ref}, observation="none", on_close=lambda: None)
+            assert await inner_frame.evaluate("() => document.getElementById('inner-op0-cb').checked") is True
+    finally:
+        server_a.close()
+        server_b.close()
+
+
+@pytest.mark.asyncio
+async def test_chromium_hidden_nested_cross_site_iframe_excluded_in_full_and_scoped_snapshots(
+    tmp_path: Path,
+) -> None:
+    """Nested cross-site OOPIFs resolve ownership in their parent renderer so opacity:0/aria-hidden stay excluded and order holds."""
+    routes_a: dict[str, str] = {}
+    server_a = _LocalHtmlServer(routes_a)
+    server_b = _LocalHtmlServer(
+        {
+            "/outer": f"""<!doctype html><html><body>
+              <button id="ob">Outer Before</button>
+              <div style="opacity:0">
+                <iframe src="http://127.0.0.1:{server_a.port}/nested-hidden" width="200" height="60"></iframe>
+              </div>
+              <iframe aria-hidden="true" src="http://127.0.0.1:{server_a.port}/nested-aria-hidden" width="200" height="60"></iframe>
+              <iframe src="http://127.0.0.1:{server_a.port}/nested-visible" width="200" height="60"></iframe>
+              <button id="oa">Outer After</button>
+            </body></html>""",
+        },
+    )
+    routes_a["/nested-hidden"] = "<!doctype html><html><body><button>Hidden Nested OOPIF</button></body></html>"
+    routes_a["/nested-aria-hidden"] = (
+        "<!doctype html><html><body><button>Aria Hidden Nested OOPIF</button></body></html>"
+    )
+    routes_a["/nested-visible"] = (
+        "<!doctype html><html><body>"
+        '<button id="nv" onclick="window.__nvClicks=(window.__nvClicks||0)+1">Visible Nested OOPIF</button>'
+        "</body></html>"
+    )
+    routes_a["/"] = f"""<!doctype html><html><head><title>Nested Cross-Site</title></head><body>
+      <button id="out-btn">Outside Main</button>
+      <div id="scope">
+        <iframe src="http://localhost:{server_b.port}/outer" width="420" height="300"></iframe>
+      </div>
+    </body></html>"""
+    try:
+        async with _launch_headless_chromium(tmp_path) as (_, _, page):
+            await page.goto(f"http://127.0.0.1:{server_a.port}/", wait_until="networkidle")
+            tab = BrowserTabState(target_id="tab-nested-oopif", page=page)
+
+            for selector in (None, "#scope"):
+                snap = await capture_snapshot(tab, snapshot_format="ai", selector=selector)
+                text = str(snap["snapshot"])
+                assert "Hidden Nested OOPIF" not in text
+                assert "Aria Hidden Nested OOPIF" not in text
+                assert "Outer Before [iframe]" in text
+                assert "Visible Nested OOPIF [iframe]" in text
+                assert "Outer After [iframe]" in text
+                assert text.index("Outer Before") < text.index("Visible Nested OOPIF") < text.index("Outer After")
+                if selector is not None:
+                    assert "Outside Main" not in text
+
+            nv_ref = next(
+                ref
+                for ref, target in tab.ref_targets.items()
+                if target.is_oopif and f"[{ref}] button: Visible Nested OOPIF" in text
+            )
+            await pc.execute_act(tab, {"kind": "click", "ref": nv_ref}, observation="none", on_close=lambda: None)
+            nv_frame = next(f for f in page.frames if "/nested-visible" in f.url)
+            assert await nv_frame.evaluate("() => window.__nvClicks") == 1
+    finally:
+        server_a.close()
+        server_b.close()
+
+
+def test_scoped_assembly_never_appends_unresolved_child_frames() -> None:
+    """When selector scoping is active, unresolved child frames (owner_bid=None) are never appended."""
+    cfg = bas._CollectConfig(
+        deadline=time.monotonic() + 5.0,
+        main_frame_timeout_s=1.5,
+        per_frame_timeout_s=0.5,
+        interactive_only=True,
+        max_depth=12,
+        selector="#scope",
+    )
+    state = bas._CollectState(
+        cfg=cfg,
+        new_cdp_session=None,
+        pw_children={},
+        main_fid="main",
+        allowed_main_bids={1},
+        frames={
+            "main": bas._FrameRecord(
+                frame_id="main",
+                frame_url="https://example.test/",
+                is_main_frame=True,
+                is_oopif=False,
+                parent_frame_id=None,
+                owner_bid=None,
+                ax_nodes=[
+                    {"nodeId": "r", "role": {"value": "RootWebArea"}, "childIds": ["b1"]},
+                    {
+                        "nodeId": "b1",
+                        "parentId": "r",
+                        "role": {"value": "button"},
+                        "name": {"value": "Scoped Button"},
+                        "backendDOMNodeId": 1,
+                    },
+                ],
+                dom_nodes={1: bds.DomNodeInfo(1, "button", "", "", None, True, (0, 0, 80, 30), False)},
+            ),
+            "unresolved": bas._FrameRecord(
+                frame_id="unresolved",
+                frame_url="https://nested.example/",
+                is_main_frame=False,
+                is_oopif=True,
+                parent_frame_id="main",
+                owner_bid=None,
+                ax_nodes=[
+                    {"nodeId": "r2", "role": {"value": "RootWebArea"}, "childIds": ["b2"]},
+                    {
+                        "nodeId": "b2",
+                        "parentId": "r2",
+                        "role": {"value": "button"},
+                        "name": {"value": "Unresolved Leak"},
+                        "backendDOMNodeId": 2,
+                    },
+                ],
+                dom_nodes={2: bds.DomNodeInfo(2, "button", "", "", None, True, (0, 0, 80, 30), False)},
+            ),
+        },
+    )
+    elements = bas._assemble_elements(state, limit=50)
+    assert [el.name for el in elements] == ["Scoped Button"]

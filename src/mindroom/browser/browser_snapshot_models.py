@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -148,6 +148,7 @@ class CapturedAXSnapshot:
     title: str
     elements: tuple[SnapshotElement, ...]
     frame_refs: dict[str, weakref.ref[Frame]]
+    document_frame_refs: dict[str, weakref.ref[Frame]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -505,7 +506,6 @@ def extract_ax_elements(
     max_depth: int,
     remaining_limit: int,
     child_frame_resolvers: Mapping[int, Callable[[int], Sequence[SnapshotElement]]] | None = None,
-    consumed_owners: set[int] | None = None,
 ) -> list[SnapshotElement]:
     """Extract filtered, redacted ``SnapshotElement`` records from one frame's AX tree."""
     if remaining_limit <= 0 or not ax_nodes:
@@ -515,17 +515,15 @@ def extract_ax_elements(
     for node, depth in _iter_ax_nodes_preorder(ax_nodes, by_id, children_by_id, root_ids):
         if len(results) >= remaining_limit:
             break
-        raw_bid = node.get("backendDOMNodeId")
-        bid = raw_bid if isinstance(raw_bid, int) else None
-        resolver = child_frame_resolvers.get(bid) if (bid is not None and child_frame_resolvers is not None) else None
         if node.get("ignored") or depth > max_depth:
-            if resolver is not None and consumed_owners is not None and bid is not None:
-                consumed_owners.add(bid)
             continue
-        if resolver is not None and bid is not None:
-            if consumed_owners is not None:
-                consumed_owners.add(bid)
-            if _should_pierce_frame_owner(ctx, bid):
+        raw_bid = node.get("backendDOMNodeId")
+        if (
+            isinstance(raw_bid, int)
+            and child_frame_resolvers is not None
+            and (resolver := child_frame_resolvers.get(raw_bid)) is not None
+        ):
+            if _should_pierce_frame_owner(ctx, raw_bid):
                 results.extend(resolver(remaining_limit - len(results)))
             continue
         element = _build_snapshot_element(node, ctx, by_id, children_by_id, interactive_only=interactive_only)

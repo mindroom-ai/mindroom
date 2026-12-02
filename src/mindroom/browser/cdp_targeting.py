@@ -210,6 +210,7 @@ class ResolvedRef:
     is_main_frame: bool = True
     is_oopif: bool = False
     oopif_frame: weakref.ref[Frame] | None = None
+    document_frame: weakref.ref[Frame] | None = None
     dialog_action: Literal["prompt_input", "accept", "dismiss"] | None = None
 
     @property
@@ -237,7 +238,13 @@ class ResolvedRef:
         return self.selector or (f"ref:{self.ref}" if self.ref else "")
 
     @classmethod
-    def from_element(cls, element: SnapshotElement, *, oopif_frame: weakref.ref[Frame] | None = None) -> ResolvedRef:
+    def from_element(
+        cls,
+        element: SnapshotElement,
+        *,
+        oopif_frame: weakref.ref[Frame] | None = None,
+        document_frame: weakref.ref[Frame] | None = None,
+    ) -> ResolvedRef:
         """Build a ``ResolvedRef`` from one ``SnapshotElement``."""
         return cls(
             ref=element.ref,
@@ -249,6 +256,7 @@ class ResolvedRef:
             is_main_frame=element.is_main_frame,
             is_oopif=element.is_oopif,
             oopif_frame=oopif_frame,
+            document_frame=document_frame,
         )
 
 
@@ -326,7 +334,15 @@ async def _call_cdp_function(
     return (response.get("result") or {}).get("value")
 
 
+def _find_live_document_frame(target: ResolvedRef) -> Frame | None:
+    if target.document_frame is not None and (live := target.document_frame()) is not None and not live.is_detached():
+        return live
+    return None
+
+
 def _find_live_oopif_frame(page: Page, target: ResolvedRef) -> Frame | None:
+    if target.document_frame is not None and (doc := target.document_frame()) is not None and doc.is_detached():
+        return None
     if target.oopif_frame is not None and (live := target.oopif_frame()) is not None and not live.is_detached():
         return live
     if target.frame_url:
@@ -693,6 +709,7 @@ async def _verify_subframe_click_on_main(
     oopif_frame: Frame | None = None,
     oopif_vp: tuple[float, float] | None = None,
     offset: tuple[float, float] = (0.0, 0.0),
+    inner_clip_box: tuple[float, float, float, float] | None = None,
     frame_id_hints: Sequence[str] = (),
     backend_node_id: int | None = None,
     obj_id: str | None = None,
@@ -731,6 +748,17 @@ async def _verify_subframe_click_on_main(
         clip_box = (
             ((-ox, -oy, metrics[2] - ox, metrics[3] - oy) if metrics is not None else None) if is_oopif else owner_box
         )
+        if inner_clip_box is not None:
+            clip_box = (
+                inner_clip_box
+                if clip_box is None
+                else (
+                    max(clip_box[0], inner_clip_box[0]),
+                    max(clip_box[1], inner_clip_box[1]),
+                    min(clip_box[2], inner_clip_box[2]),
+                    min(clip_box[3], inner_clip_box[3]),
+                )
+            )
         try:
             vp_x, vp_y, _, _, _, _ = _select_element_box(
                 quads,
@@ -768,7 +796,7 @@ async def _cdp_scroll_and_box(
     backend_node_id = target.backend_dom_node_id
 
     async def _run(cdp: CDPSession, oopif_frame: Frame | None) -> tuple[float, float, float, float, float, float]:
-        await _scroll_node_into_view(cdp, backend_node_id, oopif_frame)
+        await _scroll_node_into_view(cdp, backend_node_id, _find_live_document_frame(target) or oopif_frame)
         if oopif_frame is not None:
             await _sync_oopif_paint(page)
             offset = await _oopif_offset(oopif_frame)
@@ -796,7 +824,7 @@ async def _call_target_js(
 
     async def _run(cdp: CDPSession, oopif_frame: Frame | None) -> Any:  # noqa: ANN401
         if scroll_first:
-            await _scroll_node_into_view(cdp, backend_node_id, oopif_frame)
+            await _scroll_node_into_view(cdp, backend_node_id, _find_live_document_frame(target) or oopif_frame)
         async with _resolved_object_id(cdp, backend_node_id) as obj_id:
             return await _call_cdp_function(
                 cdp,
@@ -864,6 +892,58 @@ async def _dispatch_cdp_mouse_hover(cdp: CDPSession, x: float, y: float) -> None
     )
 
 
+async def _verify_child_in_oopif(
+    oopif_cdp: CDPSession,
+    target: ResolvedRef,
+    *,
+    quads: Sequence[tuple[float, float, float, float]],
+    hidden_local: tuple[float, float] | None,
+    backend_node_id: int,
+    obj_id: str,
+) -> tuple[tuple[float, float] | None, tuple[float, float, float, float]]:
+    """Map a same-process child frame target into OOPIF-root viewport coords and verify intra-OOPIF hit testing."""
+    assert target.frame_id is not None
+    metrics = await _get_layout_metrics(oopif_cdp)
+    owner_bid, owner_box = await _get_frame_owner(oopif_cdp, target.frame_id, with_box=True)
+    if owner_bid is None or owner_box is None:
+        _raise_probe_error(target, {"status": "outside_viewport"})
+    if hidden_local is not None:
+        vp_x, vp_y = owner_box[0] + hidden_local[0], owner_box[1] + hidden_local[1]
+        if metrics is not None and not (0.0 <= vp_x < metrics[2] and 0.0 <= vp_y < metrics[3]):
+            with suppress(Exception):
+                await _cdp_send(oopif_cdp, "DOM.scrollIntoViewIfNeeded", {"backendNodeId": owner_bid})
+            owner_bid, owner_box = await _get_frame_owner(oopif_cdp, target.frame_id, with_box=True)
+            metrics = await _get_layout_metrics(oopif_cdp)
+            if owner_bid is None or owner_box is None:
+                _raise_probe_error(target, {"status": "outside_viewport"})
+            vp_x, vp_y = owner_box[0] + hidden_local[0], owner_box[1] + hidden_local[1]
+        resolved_hidden: tuple[float, float] | None = (vp_x, vp_y)
+    else:
+        try:
+            vp_x, vp_y, _, _, _, _ = _select_element_box(
+                quads,
+                viewport_size=(metrics[2], metrics[3]) if metrics is not None else None,
+                clip_box=owner_box,
+                require_in_viewport=True,
+            )
+        except _OutsideViewportError:
+            _raise_probe_error(target, {"status": "outside_viewport"})
+        resolved_hidden = None
+    await _assert_main_frame_hit(
+        oopif_cdp,
+        target,
+        vp_x=vp_x,
+        vp_y=vp_y,
+        metrics=metrics,
+        owner_bid=owner_bid,
+        is_oopif=False,
+        allow_same_frame=hidden_local is not None,
+        backend_node_id=backend_node_id,
+        obj_id=obj_id,
+    )
+    return resolved_hidden, owner_box
+
+
 async def _probe_click_target(
     page: Page,
     cdp: CDPSession,
@@ -875,7 +955,10 @@ async def _probe_click_target(
     require_enabled: bool = True,
     warm_cdp: WarmCDPSession | None = None,
 ) -> tuple[float, float] | None:
-    await _scroll_node_into_view(cdp, backend_node_id, oopif_frame)
+    doc_frame = _find_live_document_frame(target)
+    await _scroll_node_into_view(cdp, backend_node_id, doc_frame or oopif_frame)
+    root_ids: tuple[str, ...] = ()
+    inner_clip_box: tuple[float, float, float, float] | None = None
     async with _resolved_object_id(cdp, backend_node_id) as obj_id:
         probe = await _call_cdp_function(
             cdp,
@@ -901,10 +984,19 @@ async def _probe_click_target(
                 backend_node_id=backend_node_id,
                 obj_id=obj_id,
             )
+        if oopif_frame is not None:
+            root_ids = await _get_frame_tree_ids(cdp)
+            if target.frame_id and root_ids and target.frame_id != root_ids[0]:
+                hidden_local, inner_clip_box = await _verify_child_in_oopif(
+                    cdp,
+                    target,
+                    quads=quads,
+                    hidden_local=hidden_local,
+                    backend_node_id=backend_node_id,
+                    obj_id=obj_id,
+                )
     if oopif_frame is not None:
-        hints = [target.frame_id] if target.frame_id else []
-        if not hints or len(_oopif_frame_chain(oopif_frame)) > 1:
-            hints.extend(await _get_frame_tree_ids(cdp))
+        hints = [*([] if not target.frame_id else [target.frame_id]), *root_ids]
         oopif_metrics = await _get_layout_metrics(cdp) if hidden_local is None else None
         offset = await _oopif_offset(oopif_frame)
         coords = await _run_with_main_cdp(
@@ -919,6 +1011,7 @@ async def _probe_click_target(
                 oopif_frame=oopif_frame,
                 oopif_vp=(oopif_metrics[2], oopif_metrics[3]) if oopif_metrics is not None else None,
                 offset=offset,
+                inner_clip_box=inner_clip_box,
                 frame_id_hints=tuple(hints),
             ),
             retry_on_detach=True,
@@ -1158,7 +1251,7 @@ async def dispatch_type(
     if slowly:
 
         async def _focus_node(cdp: CDPSession, oopif_frame: Frame | None) -> None:
-            await _scroll_node_into_view(cdp, backend_node_id, oopif_frame)
+            await _scroll_node_into_view(cdp, backend_node_id, _find_live_document_frame(target) or oopif_frame)
             if await _cdp_try(cdp, "DOM.focus", {"backendNodeId": backend_node_id}) is None:
                 async with _resolved_object_id(cdp, backend_node_id) as obj_id:
                     await _call_cdp_function(
