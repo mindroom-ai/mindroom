@@ -31,6 +31,7 @@ from mindroom.desktop.accessibility import (
 )
 from mindroom.desktop.browser_contract import (
     BROWSER_OUTCOME_UNKNOWN_WARNING,
+    BROWSER_STOP_ACTION,
     PARALLEL_EXPLICIT_TARGETS,
     BrowserImage,
     BrowserProvider,
@@ -416,14 +417,14 @@ class DesktopBridge:
     def _latch_admitted_controls(self) -> None:
         """Under the control lock, sample the journal on its owning thread, not the event tap."""
         if self._escape_pending:
-            self._interrupted_controllers.update(self._journal.pending_control_owners())
+            self._interrupted_controllers.update(self._journal.pending_input_owners())
             self._escape_pending = False
 
     def _clear_interruption(self, controller_key: str) -> bool:
         """Under the control lock, never release a gate while earlier input can still run."""
         self._latch_admitted_controls()
         if controller_key in self._interrupted_controllers and (
-            controller_key in self._active_controls.values() or controller_key in self._journal.pending_control_owners()
+            controller_key in self._active_controls.values() or controller_key in self._journal.pending_input_owners()
         ):
             return False
         self._interrupted_controllers.discard(controller_key)
@@ -1647,11 +1648,11 @@ class DesktopBridge:
             error = None
         return error
 
-    def _control_policy_error(self, controller_key: str | None = None) -> str | None:
+    def _control_policy_error(self, controller_key: str | None = None, *, esc_interruptible: bool = True) -> str | None:
         key = self._primary_controller_key() if controller_key is None else controller_key
         with self._control_lock:
             self._latch_admitted_controls()
-            if key in self._interrupted_controllers:
+            if esc_interruptible and key in self._interrupted_controllers:
                 return USER_INTERRUPTED_ERROR
             grant = self._control_grants.get(key)
         if grant is None:
@@ -1680,7 +1681,7 @@ class DesktopBridge:
             return "Desktop browser command used the wrong observe/control classification."
         if not requires_control:
             return None
-        return self._control_policy_error(controller_key)
+        return self._control_policy_error(controller_key, esc_interruptible=browser_action != BROWSER_STOP_ACTION)
 
     async def _execute(self, prepared: _PreparedCommand, controller_key: str) -> _Execution | DesktopResponse:
         command = prepared.command
@@ -1709,7 +1710,7 @@ class DesktopBridge:
                     return self._user_interrupted_response(command)
         result = (
             await browser.execute(action, parameters)
-            if action == "stop"
+            if action == BROWSER_STOP_ACTION
             else await self._run_browser_action(browser, command, controller_key, action, parameters)
         )
         if isinstance(result, DesktopResponse):

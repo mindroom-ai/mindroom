@@ -23,9 +23,10 @@ MAX_RESULT_JSON_BYTES = 24_000
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 _TRUNCATION_SUFFIX = "\n…"
 _OBSERVE_ACTIONS = frozenset({"status", "profiles", "tabs", "snapshot", "screenshot", "console"})
+BROWSER_STOP_ACTION = "stop"  # Exclusive teardown still requires control, but Esc does not interrupt it.
 STABLE_BROWSER_CONTROL_ACTIONS = (
     "start",
-    "stop",
+    BROWSER_STOP_ACTION,
     "open",
     "focus",
     "close",
@@ -36,7 +37,7 @@ STABLE_BROWSER_CONTROL_ACTIONS = (
     "act",
 )
 _CONTROL_ACTIONS = frozenset(STABLE_BROWSER_CONTROL_ACTIONS)
-_LEGACY_UNBOUND_CONTROL_ACTIONS = ("start", "stop", "open")
+_LEGACY_UNBOUND_CONTROL_ACTIONS = ("start", BROWSER_STOP_ACTION, "open")
 ALL_BROWSER_ACTIONS = _OBSERVE_ACTIONS | _CONTROL_ACTIONS
 # Legacy capability fallback set for older bridges that do not advertise stable_targeting=True.
 SUPPORTED_BROWSER_ACTIONS = _OBSERVE_ACTIONS | frozenset(_LEGACY_UNBOUND_CONTROL_ACTIONS)
@@ -277,6 +278,7 @@ def json_string_size(value: str) -> int:
 __all__ = [
     "ALL_BROWSER_ACTIONS",
     "BROWSER_OUTCOME_UNKNOWN_WARNING",
+    "BROWSER_STOP_ACTION",
     "MAX_IMAGE_BYTES",
     "MAX_RESULT_CHARS",
     "MAX_RESULT_JSON_BYTES",

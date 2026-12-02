@@ -1867,11 +1867,14 @@ async def test_browser_executor_admits_staggered_tabs_but_never_crosses_a_global
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("revoke", [False, True], ids=["live-lease", "revoked-lease"])
 async def test_esc_stops_both_browser_batches_and_gates_each_controller_until_reobservation(  # noqa: PLR0915
     transport: AsyncMock,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    revoke: bool,
 ) -> None:
-    """A physical Esc cancels browser provider work, not the executor or the other caller's recovery."""
+    """Esc stops pending input but not authorized cleanup or an idle caller's next action."""
     second = PinnedMatrixDevice("@second:example.org", "SECOND", "second-fingerprint")
     third = PinnedMatrixDevice("@third:example.org", "THIRD", "third-fingerprint")
     idle = PinnedMatrixDevice("@idle:example.org", "IDLE", "idle-fingerprint")
@@ -1943,6 +1946,12 @@ async def test_esc_stops_both_browser_batches_and_gates_each_controller_until_re
         escape_monitor_factory=Monitor,
     )
     worker = asyncio.create_task(bridge.run())
+    stop = _command(
+        "browser_control",
+        request_id="idle-stop",
+        sequence=5,
+        parameters={"browser_action": "stop", "browser_parameters": {}},
+    )
 
     def batch(sequence: int, target: str) -> DesktopCommand:
         return _browser_command(
@@ -1963,6 +1972,7 @@ async def test_esc_stops_both_browser_batches_and_gates_each_controller_until_re
             await bridge.on_to_device_event(
                 _event(batch(4, "a"), third),
             )  # An observation ahead of this queued control must not restart it.
+            await bridge.on_to_device_event(_event(stop, idle))  # Cleanup alone is not pending input.
             await asyncio.gather(*(event.wait() for event in entered.values()))
             assert armed == ["start"]
             await asyncio.to_thread(bridge._on_physical_escape)
@@ -1977,6 +1987,9 @@ async def test_esc_stops_both_browser_batches_and_gates_each_controller_until_re
             with pytest.raises(ValueError, match="Wait for interrupted"):
                 bridge.grant_local_control(60, controller_key=key_c)
             assert "interrupted_by_user" not in bridge.local_status()["controllers"][key_idle]
+            await bridge.on_to_device_event(_event(replace(stop, request_id="interrupted-stop"), second))
+            if revoke:
+                bridge.revoke_local_control(key_b)  # Cleanup still needs a live lease when it reaches the provider.
             await bridge.on_to_device_event(_event(_browser_command("snapshot", 5, "a")))
             await bridge.on_to_device_event(
                 _event(
@@ -1986,7 +1999,7 @@ async def test_esc_stops_both_browser_batches_and_gates_each_controller_until_re
             assert (await replies.get()).result["state"] == "running"
             assert len(browser.calls) == 2  # Snapshot cannot clear the gate while interrupted work is pending.
             release.set()
-            a, early_snapshot, queued, snapshot = [await replies.get() for _ in range(4)]
+            a, early_snapshot, queued, idle_stop, interrupted_stop, snapshot = [await replies.get() for _ in range(6)]
             assert (a.request_id, a.result["action_outcome"], a.result["requires_requery"]) == (
                 "request-1",
                 "unknown",
@@ -1994,6 +2007,12 @@ async def test_esc_stops_both_browser_batches_and_gates_each_controller_until_re
             )
             assert (early_snapshot.request_id, early_snapshot.result["requires_requery"]) == ("request-3", True)
             assert (queued.request_id, queued.result["interrupted_by_user"]) == ("request-4", True)
+            assert (idle_stop.request_id, idle_stop.ok) == ("idle-stop", True)
+            assert (interrupted_stop.request_id, interrupted_stop.ok) == ("interrupted-stop", not revoke)
+            assert interrupted_stop.error == (
+                "Desktop control is disabled; this bridge is observe-only." if revoke else None
+            )
+            assert browser.calls.count(("stop", {})) == (1 if revoke else 2)
             assert (snapshot.request_id, snapshot.ok) == ("request-5", True)
             assert sorted(steps) == [("a", "first"), ("b", "first")]
             assert not bridge._is_controller_interrupted(key_a)
@@ -2310,6 +2329,16 @@ async def test_stop_access_fences_input_while_bounded_browser_setup_drains(  # n
             )
             await entered.wait()
             await bridge.on_to_device_event(_event(_browser_command("act", 2, "queued", kind="wait")))
+            await bridge.on_to_device_event(
+                _event(
+                    _command(
+                        "browser_control",
+                        request_id="queued-stop",
+                        sequence=3,
+                        parameters={"browser_action": "stop", "browser_parameters": {}},
+                    ),
+                ),
+            )
             stop = asyncio.create_task(session.close())
             await asyncio.sleep(0)
             assert bridge.local_status()["gui_mode"] == "stopped"
@@ -8862,6 +8891,7 @@ async def test_status_advertises_stable_browser_capabilities_and_chromium_hint(t
 @pytest.mark.parametrize(
     ("browser_action", "browser_parameters"),
     [
+        ("stop", {}),
         ("focus", {"targetId": "tab-1"}),
         ("close", {"targetId": "tab-1"}),
         ("navigate", {"targetId": "tab-1", "targetUrl": "https://example.org"}),
