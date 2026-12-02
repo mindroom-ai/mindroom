@@ -76,6 +76,7 @@
 - [Automation & Platforms](https://docs.mindroom.chat/tools/automation-and-platforms/)
 - [Location, Commerce & Home](https://docs.mindroom.chat/tools/location-commerce-and-home/)
 - [Access Control](https://docs.mindroom.chat/authorization/)
+- [AI Policy & Trust Zones](https://docs.mindroom.chat/ai-policy/)
 - [Tool Approval](https://docs.mindroom.chat/tool-approval/)
 - [Email Invites](https://docs.mindroom.chat/email-invites/)
 - [Credentials & OAuth](https://docs.mindroom.chat/oauth-framework/)

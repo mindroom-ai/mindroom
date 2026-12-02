@@ -51,6 +51,7 @@ Set `threshold` at the use site, not in a registry entry.
 | --- | --- | --- | --- |
 | `provider` | All | Required | `typesafe` for System One, `openai_decisions` for the OpenAI Decisions API, or `llm` for a configured model alias |
 | `model` | `llm` | Required | Existing alias under `models`, which can be cheaper than the reply model |
+| `tags` | `typesafe`, `openai_decisions` | `[]` | List of [AI policy tags](../ai-policy.md#tagging-destinations); `llm` uses the referenced model's tags instead |
 | `credentials_service` | `openai_decisions` | `null` | Credential service holding the OpenAI API key instead of the OpenAI model credential |
 | `timeout_seconds` | All | `5` for `llm`, otherwise `1.5` | Positive deadline of at most `30` seconds; for participation, it starts after `debounce_seconds` |
 

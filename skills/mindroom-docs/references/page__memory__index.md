@@ -23,6 +23,7 @@ With [`rerank`](#searching-file-memory), on by default with an `openai_decisions
 
 Set the global backend with `memory.backend` (`mem0`, `file`, or `none`; default `mem0`), and override it for one agent with `agents.<name>.memory_backend`.
 `memory: none` is shorthand for `memory: {backend: none}`.
+Use `memory.embedder.tags` and `memory.llm.tags` to label the embedding and Mem0 extraction destinations for [AI Policy & Trust Zones](https://docs.mindroom.chat/ai-policy/#tagging-destinations).
 
 ```yaml
 memory:

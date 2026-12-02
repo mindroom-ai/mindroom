@@ -61,6 +61,7 @@ Configuration loading fails with one of these errors when references are wrong:
 | Field | Required | Description |
 |-------|----------|-------------|
 | `backend` | yes | `realtime` |
+| `tags` | no | List of [AI policy tags](https://docs.mindroom.chat/ai-policy/#tagging-destinations) for the speech transport; defaults to `[]`. |
 | `model` | yes | OpenAI realtime speech-to-speech model ID. |
 | `credentials_service` | yes | Named credential service holding the OpenAI API key. |
 | `voice` | yes | Realtime voice preset. |
@@ -71,6 +72,7 @@ Configuration loading fails with one of these errors when references are wrong:
 | Field | Required | Description |
 |-------|----------|-------------|
 | `backend` | yes | `live` |
+| `tags` | no | List of [AI policy tags](https://docs.mindroom.chat/ai-policy/#tagging-destinations) for the speech transport; defaults to `[]`. |
 | `model` | yes | OpenAI Live speech model ID, independent of `agent_model`. |
 | `credentials_service` | yes | Named credential service holding the OpenAI API key; Live needs no separate STT or TTS credentials. |
 | `voice` | yes | Live voice preset name, or a custom prompt-to-voice reference (`{id: "voice_..."}`). |
@@ -93,6 +95,7 @@ Each speech service (`stt` and `tts`) has these fields:
 |-------|---------|-------------|
 | `provider` | `openai` | `openai` or `openai_compatible`. |
 | `model` | required | Speech model name. |
+| `tags` | `[]` | List of [AI policy tags](https://docs.mindroom.chat/ai-policy/#tagging-destinations) for this speech service. |
 | `credentials_service` | none | Named credential service holding the API key. |
 | `api_key` | none | Inline API key. |
 | `host` | none | Service root or its `/v1` base URL; must be an HTTP(S) URL. |

@@ -56,6 +56,7 @@ Without `api_key` or `credentials_service`, MindRoom sends a non-secret placehol
 | `voice.visible_router_echo` | `true` | Post the transcript of a voice message before the reply ("Voice Transcript" in the dashboard); see [Voice Message Processing](#voice-message-processing). |
 | `voice.stt.provider` | `openai` | `openai` or `openai_compatible`. |
 | `voice.stt.model` | `gpt-transcribe` | STT model name. |
+| `voice.stt.tags` | `[]` | List of [AI policy tags](https://docs.mindroom.chat/ai-policy/#tagging-destinations) for this speech service. |
 | `voice.stt.host` | none | Service root or `/v1` base URL; must be an HTTP(S) URL. Required for `openai_compatible`. |
 | `voice.stt.api_key` | none | Inline API key. |
 | `voice.stt.credentials_service` | `openai` for `provider: openai`, otherwise none | Named credential service holding the API key. |
@@ -96,7 +97,7 @@ The `voice.intelligence.model` cleans up each raw transcript before dispatch:
 - Spoken text is never rewritten into `!command` syntax.
 - Light speech-recognition errors are corrected.
 
-If cleanup fails or times out, MindRoom uses the raw transcript.
+If cleanup fails, times out, or is blocked by [AI policy or the room's responder trust zones](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags), MindRoom uses the raw transcript.
 Choose a faster or stronger model in `voice.intelligence.model` to trade cleanup speed against accuracy.
 
 ## Voice Fallback (No STT Available)
@@ -105,8 +106,8 @@ When voice is disabled, STT is unavailable, or transcription fails, the voice me
 The audio is registered as an attachment, so responders with audio-capable models receive it directly and tool-using responders can fetch it with the `attachments` tool.
 Attachment IDs follow the context-scoping rules in [File & Video Attachments](https://docs.mindroom.chat/attachments/).
 If the audio cannot be downloaded from Matrix, the fallback text is dispatched without an attachment.
-When voice is enabled but AI policy blocks `voice.stt`, MindRoom leaves the message unprocessed rather than falling back to raw audio.
-It posts a Matrix notice explaining that AI policy blocked transcription.
+When voice is enabled but [AI policy or the room's responder trust zones](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags) block `voice.stt` for the sender, MindRoom does not download the audio or use the raw-audio fallback.
+It posts a Matrix notice where it can reply.
 
 Without a transcript, routing has little text to work with, so use explicit `@mentions` or reply in an existing thread in rooms with several responders.
 
@@ -114,6 +115,7 @@ Without a transcript, routing has little text to work with, so use explicit `@me
 
 Clients with a Matrix client session can dictate directly into the message composer using the same `voice.stt` backend.
 Dictation is configured when `voice.dictation` is `true`, or when `voice.dictation` is unset and `voice.enabled` is `true`.
+Unlike inbound voice messages, dictation uses only the [instance-wide AI policy](https://docs.mindroom.chat/ai-policy/#instance-policy-ai_policy), not the room's responder trust zones.
 
 - `GET /api/dictation/v1/status` (optional `?room_id=...`): returns `{"enabled": true, "maxSegmentSeconds": 30, "maxSegmentBytes": 1000000}` for authorized users when STT is available.
   If AI policy blocks `voice.stt`, it returns the same limits with `"enabled": false`.
