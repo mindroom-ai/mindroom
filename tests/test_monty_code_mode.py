@@ -323,7 +323,11 @@ tool('calculator.calculate', action='add', a=40, b=2)
     )
 
     assert record.status is RunStatus.completed
-    assert "only through `code_mode` (use `search_tools()` and `describe_tool()`): calculator." in system_text(system)
+    description = builtin_tool_registry().entries["calculator"].description
+    assert (
+        "Discover and call these toolkits only through `code_mode` (use `search_tools()` and `describe_tool()`):\n"
+        f"- calculator - {description}"
+    ) in system_text(system)
     assert all("calculate" not in {tool.name for tool in request.tools} for request in model.requests)
     assert _result(record, 0, error=True) == MISSING_TOOL_ERROR_TEXT
     if narrowed:
