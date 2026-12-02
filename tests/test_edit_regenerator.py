@@ -414,6 +414,43 @@ async def test_simple_edit_regenerates_and_records_new_response(tmp_path: Path) 
     assert recorded.conversation_target == record.conversation_target
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("before", "after", "expected"),
+    [
+        ("inspect", "/goal inspect", "inspect"),
+        ("/goal inspect", "inspect normally", None),
+        ("inspect", "/goal", None),
+    ],
+)
+async def test_edit_of_a_lone_routed_source_replaces_its_goal_mode(
+    tmp_path: Path,
+    before: str,
+    after: str,
+    expected: str | None,
+) -> None:
+    """Regeneration parses the human's edit, not its stored route or previous invocation."""
+    route = "$route:example.org"
+    record = _turn_record(
+        source_event_ids=(route,),
+        discovery_event_ids=(ORIGINAL_EVENT_ID,),
+        source_event_prompts={route: before},
+        source_event_metadata={route: SourceEventMetadata(sender=USER_ID, discovery_event_id=ORIGINAL_EVENT_ID)},
+    )
+    harness = _harness(tmp_path, turn_record=record)
+    event, event_info = _edit_event(new_body=after)
+
+    await _handle_edit(harness, event, event_info)
+
+    call = harness.generate_response.await_args
+    assert call is not None
+    request = call.args[0]
+    assert request.goal_mode is (expected is not None)
+    assert request.prompt == (expected if expected is not None else after)
+    assert (request.rejection_message is not None) is (after == "/goal")
+    assert harness.turn_store.record_edit.call_args.kwargs["prompt"] == after
+
+
 _ABSENT_RESEARCH_NOTE = "Research was mentioned but is not in this room and cannot see this message."
 
 

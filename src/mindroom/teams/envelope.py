@@ -29,6 +29,7 @@ from mindroom.execution_preparation import (
     render_prepared_messages_text,
     transient_turn_messages,
 )
+from mindroom.goal_mode import is_goal_completed, is_goal_mode_metadata, with_goal_mode_metadata
 from mindroom.history.interrupted_replay import TurnInput
 from mindroom.history.mid_turn_compaction import without_run_usage
 from mindroom.history.native import with_native_history
@@ -223,7 +224,10 @@ async def prepare_materialized_team_execution(
         thread_id=ctx.thread_id,
         requester_id=ctx.requester_id,
         correlation_id=ctx.correlation_id,
-        extra_metadata=deep_merge_metadata(without_run_usage(ctx.matrix_run_metadata), run_extra_content),
+        extra_metadata=with_goal_mode_metadata(
+            deep_merge_metadata(without_run_usage(ctx.matrix_run_metadata), run_extra_content),
+            goal_mode=ctx.goal_mode,
+        ),
     )
     return PreparedTeamExecution(
         turn=prepared_execution.turn,
@@ -269,6 +273,7 @@ def _leader_run(
                 prompt_id=prepared.turn.prompt.id,
                 lifecycle=compaction_lifecycle,
                 turn_recorder=turn_recorder,
+                goal_mode=is_goal_mode_metadata(prepared.run_metadata),
                 history_inputs=history.resolved_inputs,
                 allow_tool_output_pruning=history.allow_tool_output_pruning,
                 pruned_tool_output_version=history.pruned_tool_output_version,
@@ -454,6 +459,11 @@ class _TeamTurn:
         # Heard before the team is built, so a failure from here on names this model.
         if on_model_resolved is not None:
             on_model_resolved(runtime_model.model_name)
+        ctx = replace(
+            self.ctx,
+            prompt_meta=EMPTY_META if run.record.prompt_folded else self.ctx.prompt_meta,
+            goal_mode=self.ctx.goal_mode and not continuation_state.goal_completed,
+        )
         built = build_team_spec(
             members=members,
             mode=self.spec.mode,
@@ -464,10 +474,11 @@ class _TeamTurn:
             model_name=runtime_model.model_name,
             configured_team_name=self.configured_team_name,
             timezone=self.timezone,
-            system_enrichment=render_system_enrichment_block(self.ctx.system_enrichment_items),
+            system_enrichment=render_system_enrichment_block(ctx.system_enrichment_items),
+            goal_mode=ctx.goal_mode,
         )
         prepared = await prepare_materialized_team_execution(
-            replace(self.ctx, prompt_meta=EMPTY_META) if run.record.prompt_folded else self.ctx,
+            ctx,
             scope_context=run.scope,
             built=built,
             message=continuation_state.active_prompt,
@@ -742,6 +753,7 @@ class _TeamTurn:
             attempt_run_id=attempt.run_id,
             usage=team_usage(record),
             tool_executions=tuple(tool_executions),
+            goal_completed=is_goal_mode_metadata(record.metadata) and is_goal_completed(record),
             completed_tools=tuple(attempt.presentation.tool_tracker.completed_tools),
             build_run_metadata=self.run_metadata_builder(attempt, record.status, prior_usage),
         )

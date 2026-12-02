@@ -23,6 +23,7 @@ from mindroom.llm.messages import (
     Message,
     MessageMeta,
     is_consumable_runtime_event,
+    is_goal_continuation_notice,
     is_media_follow_up,
     is_queued_notice_message,
 )
@@ -140,7 +141,7 @@ def utterances(run: AnyRunRecord, *, agent_work: bool = False) -> list[Utterance
     said: list[Utterance] = []
     # The agent's own thread message, which its input carried as a tagged message, is a reply of the agent.
     for message in map(spoken_message, run.messages):
-        if message.is_turn_context:
+        if message.is_turn_context or is_goal_continuation_notice(message):
             continue
         content = message.content if isinstance(message.content, str) else ""
         if message is stop_ending:

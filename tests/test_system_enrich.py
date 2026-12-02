@@ -16,6 +16,7 @@ from mindroom.config.models import ModelConfig
 from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome, StreamTransportOutcome
+from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME, goal_mode_enrichment_item
 from mindroom.hooks import (
     BUILTIN_EVENT_NAMES,
     EVENT_SYSTEM_ENRICH,
@@ -367,7 +368,13 @@ def _team_members(config: Config, monkeypatch: pytest.MonkeyPatch) -> ResolvedEx
     )
 
 
-def _built_team(config: Config, members: ResolvedExactTeamMembers, *, system_enrichment: str = "") -> BuiltTeam:
+def _built_team(
+    config: Config,
+    members: ResolvedExactTeamMembers,
+    *,
+    system_enrichment: str = "",
+    goal_mode: bool = False,
+) -> BuiltTeam:
     return build_team_spec(
         members=members,
         mode=TeamMode.COORDINATE,
@@ -379,7 +386,27 @@ def _built_team(config: Config, members: ResolvedExactTeamMembers, *, system_enr
         configured_team_name=None,
         timezone="UTC",
         system_enrichment=system_enrichment,
+        goal_mode=goal_mode,
     )
+
+
+@pytest.mark.parametrize("goal_mode", [False, True])
+def test_only_the_team_leader_owns_the_goal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    goal_mode: bool,
+) -> None:
+    """Team members never receive the leader's goal instructions or completion tool."""
+    config = _config(tmp_path)
+    spec = _built_team(config, _team_members(config, monkeypatch), goal_mode=goal_mode).spec
+    instructions = goal_mode_enrichment_item().text
+    assert (COMPLETE_GOAL_TOOL_NAME in spec.leader.functions) is goal_mode
+    assert (instructions in system_text(spec.leader.system_messages)) is goal_mode
+    for member in spec.members:
+        built = member.build().spec
+        assert COMPLETE_GOAL_TOOL_NAME not in built.functions
+        assert instructions not in system_text(built.system_messages)
 
 
 @pytest.mark.asyncio

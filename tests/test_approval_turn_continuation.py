@@ -41,6 +41,7 @@ from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.custom_tools.sleep import SleepTools
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost
 from mindroom.event_journal import ApprovalCall, ApprovalDecision, approval_arguments_digest
+from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME, is_goal_completed
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.mid_turn_compaction import without_run_usage
 from mindroom.history.run_checkpoint import STOPPED_BY_USER_NOTE, is_recovered_run
@@ -179,6 +180,7 @@ async def _paused_turn(
     prompt_meta: MessageMeta = EMPTY_META,
     reply_to_event_id: str | None = None,
     sinks: TurnSinks | None = None,
+    goal_mode: bool = False,
 ) -> PausedAttempt:
     """Run one reply of ``general`` as the response runner does and return the pause it suspended on, as it shows.
 
@@ -199,6 +201,7 @@ async def _paused_turn(
         execution_identity=identity,
         show_tool_calls=show_tool_calls,
         supports_native_tool_approval=True,
+        goal_mode=goal_mode,
     )
     with pytest.raises(ResponsePausedForApproval) as raised:
         await ai_response(ctx, paths, config, sinks=sinks)
@@ -1417,6 +1420,40 @@ async def test_a_fresh_attempt_after_an_approved_run_sends_its_resume_s_system_e
     assert result.response_text.endswith("Done.")
     *_, fresh = model.requests
     assert instruction.text in system_text(fresh.messages)
+
+
+@pytest.mark.asyncio
+async def test_cold_approval_rebuild_restores_goal_tool_and_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reload a paused run and finish its goal with the restored built-in tool."""
+    paths, config = _usage_config(tmp_path)
+    identity = _identity("goal-session")
+    model = _CheckedModel(
+        [
+            _add("approved", 10, 1),
+            answer("Checked the result."),
+            answer("Verified the calculation."),
+            _call(COMPLETE_GOAL_TOOL_NAME, "goal-receipt"),
+            answer("Done."),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    paused = await _paused_turn(config, paths, identity, "Add them.", show_tool_calls=False, goal_mode=True)
+
+    result = await _approve_add(tmp_path, config, paths, identity, paused, "approved")
+
+    assert isinstance(result, CompletedApprovalRun)
+    assert result.response_text == "Checked the result.\n\nVerified the calculation.\n\nDone."
+    assert all(COMPLETE_GOAL_TOOL_NAME in {tool.name for tool in request.tools} for request in model.requests[1:])
+    store = create_session_storage("general", config, paths, execution_identity=identity)
+    run = store.get_run(paused.run_id)
+    assert run is not None
+    assert is_goal_completed(run)
+    receipt = next(message for message in run.messages if message.tool_call_id == "goal-receipt")
+    assert receipt.role == "tool"
+    assert receipt.tool_call_error is False
 
 
 async def _suspend_follow_up(

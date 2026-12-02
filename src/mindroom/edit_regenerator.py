@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.coalescing.batch import coalesced_prompt, tagged_coalesced_prompt
+from mindroom.constants import GOAL_USAGE_NOTICE
+from mindroom.dispatch_source import EDIT_SOURCE_KIND
 from mindroom.entity_resolution import persisted_bot_user_ids
 from mindroom.hooks import hook_ingress_policy
 from mindroom.logging_config import get_logger
@@ -24,21 +26,23 @@ from mindroom.turn_policy import ResponseAction
 from mindroom.turn_record import RevisionSnapshotChangedError, canonicalize_turn_record
 from mindroom.turn_store import SourcePreparation
 from mindroom.turns.dispatch import run_response_action
+from mindroom.turns.facts import goal_invocation_for
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     import nio
 
     from mindroom.coalescing.batch import TimestampFormatter
+    from mindroom.commands.parsing import GoalInvocation
     from mindroom.constants import RuntimePaths
     from mindroom.conversation_resolver import ConversationResolver, MessageContext
     from mindroom.event_journal import PrincipalStore
     from mindroom.hooks import MessageEnvelope
     from mindroom.hooks.ingress import IngressHookRunner
+    from mindroom.ingress_validation import IngressValidator
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.event_info import EventInfo
-    from mindroom.matrix.identity import MatrixID
     from mindroom.reply_lifecycle import Reply
     from mindroom.response_runner import ResponseRunner
     from mindroom.response_sources import SourceFate
@@ -72,6 +76,7 @@ class EditRegeneratorDeps:
     timestamp_formatter: TimestampFormatter
     # The reply records and the stored conversation an edit is checked against.
     store: PrincipalStore
+    ingress: IngressValidator | None = None
 
 
 @dataclass(frozen=True)
@@ -237,7 +242,7 @@ class EditRegenerator:
             source_event_revisions={**(registered.source_event_revisions or {}), prompt_source: revision},
         )
         live_sources = tuple(source for source in record.source_event_ids if source not in deleted)
-        prompt, structured = self._prompt(room, record, live_sources, edited_content)
+        prompt, structured = self.reconstruct_prompt(room, record, live_sources, single_source_text=edited_content)
         if prompt is None:
             # A sibling's text is no longer known: nothing regenerates from a partial turn.
             return None
@@ -253,19 +258,10 @@ class EditRegenerator:
             _EditedSource(original_event_id, revision, reply.event_id, edited_content, live_sources),
             prompt,
             structured=structured,
+            goal=goal_invocation_for(facts, edited_content),
         )
         self._regenerate(request)
         return True
-
-    def _prompt(
-        self,
-        room: nio.MatrixRoom,
-        record: TurnRecord,
-        live_sources: tuple[str, ...],
-        edited_content: str,
-    ) -> tuple[str | None, bool]:
-        """Reconstruct an edit with its current text for the single-source case."""
-        return self.reconstruct_prompt(room, record, live_sources, single_source_text=edited_content)
 
     def reconstruct_prompt(
         self,
@@ -274,9 +270,10 @@ class EditRegenerator:
         live_sources: tuple[str, ...],
         *,
         single_source_text: str | None = None,
+        prompt_overrides: Mapping[str, str] | None = None,
     ) -> tuple[str | None, bool]:
         """Rebuild a turn from all selected source bodies, and say whether it is structured."""
-        prompt_map = dict(record.source_event_prompts or {})
+        prompt_map = {**(record.source_event_prompts or {}), **(prompt_overrides or {})}
         if not record.is_coalesced:
             if single_source_text is not None:
                 return single_source_text, False
@@ -296,25 +293,29 @@ class EditRegenerator:
                 return tagged, True
         return coalesced_prompt([part for part in parts if part is not None]), False
 
-    async def _unjoined_mentions(
+    def _sibling_goals(
         self,
         room: nio.MatrixRoom,
         record: TurnRecord,
-        context: MessageContext,
-        edited: _EditedSource,
-    ) -> list[MatrixID]:
-        if not record.is_coalesced:
-            return context.unjoined_mentioned_agents
-        edited_id = record.prompt_source_event_id(edited.source_event_id)
-        siblings = [source_id for source_id in edited.live_source_event_ids if source_id != edited_id]
-        sources = await latest_visible_sources(self._client(), room.room_id, siblings, context.thread_history)
-        mentions = unjoined_mentions_in_sources(
-            sources.values(),
-            room,
-            self.deps.runtime.config,
-            self.deps.runtime_paths,
-        )
-        return list(dict.fromkeys((*context.unjoined_mentioned_agents, *mentions)))
+        sources: Mapping[str, ResolvedVisibleMessage],
+    ) -> dict[str, GoalInvocation]:
+        """Re-parse known human siblings, not the wrapped prompt or a relay's text."""
+        goals: dict[str, GoalInvocation] = {}
+        ingress = self.deps.ingress
+        if ingress is None:
+            return goals
+        for event_id, source in sources.items():
+            if (prompt := (record.source_event_prompts or {}).get(event_id)) is None:
+                continue
+            facts = ingress.classify_source(
+                source.sender,
+                {"content": source.content},
+                source_kind=EDIT_SOURCE_KIND,
+                room_id=room.room_id,
+            )
+            if (goal := goal_invocation_for(facts, prompt)) is not None:
+                goals[event_id] = goal
+        return goals
 
     async def _request(
         self,
@@ -326,9 +327,36 @@ class EditRegenerator:
         prompt: str,
         *,
         structured: bool,
+        goal: GoalInvocation | None,
     ) -> ResponseRequest:
         requester_id = envelope.requester_id
         revision = edited.revision
+        edited_id = record.prompt_source_event_id(edited.source_event_id)
+        siblings = tuple(event_id for event_id in edited.live_source_event_ids if event_id != edited_id)
+        sources = (
+            await latest_visible_sources(self._client(), room.room_id, siblings, context.thread_history)
+            if siblings
+            else {}
+        )
+        unjoined = unjoined_mentions_in_sources(
+            sources.values(),
+            room,
+            self.deps.runtime.config,
+            self.deps.runtime_paths,
+        )
+        goals = self._sibling_goals(room, record, sources)
+        if goal is not None:
+            goals[edited_id] = goal
+        goal_mode = any(not invocation.is_bare for invocation in goals.values())
+        if goal_mode:
+            goal_prompt, structured = self.reconstruct_prompt(
+                room,
+                record,
+                edited.live_source_event_ids,
+                prompt_overrides={event_id: invocation.prompt for event_id, invocation in goals.items()},
+            )
+            assert goal_prompt is not None  # All source bodies were checked before the old reply stopped.
+            prompt = goal_prompt
 
         async def prepare_snapshot(history: Sequence[ResolvedVisibleMessage]) -> SourcePreparation:
             stale = await self.deps.turn_store.prepare_edit_snapshot(
@@ -352,7 +380,7 @@ class EditRegenerator:
 
         return ResponseRequest(
             transient_enrichment_items=absent_mentioned_entities_items(
-                await self._unjoined_mentions(room, record, context, edited),
+                list(dict.fromkeys((*context.unjoined_mentioned_agents, *unjoined))),
                 envelope=envelope,
                 config=self.deps.runtime.config,
                 runtime_paths=self.deps.runtime_paths,
@@ -376,6 +404,8 @@ class EditRegenerator:
             prepare_source_turn=prepare_snapshot,
             on_reply_claimed=commit_edit,
             edit_regeneration=True,
+            goal_mode=goal_mode,
+            rejection_message=GOAL_USAGE_NOTICE if goals and not goal_mode else None,
             visible_event_ids=(edited.source_event_id,),
         )
 
@@ -447,6 +477,6 @@ class EditRegenerator:
                 request,
                 member_names=[member.name for member in action.form_team.member_statuses],
                 team_mode=self.deps.runtime.config.teams[self.deps.agent_name].mode,
-                rejection_message=action.rejection_message,
+                rejection_message=request.rejection_message or action.rejection_message,
             )
         return await run_response_action(runner, request, action)

@@ -25,6 +25,7 @@ from mindroom.constants import is_silent_schedule_no_report_response, without_no
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.execution import drive_delegation_stream, resume_from_approval
 from mindroom.delegation.state import member_call_id, member_delegation_card, pending_call_slot
+from mindroom.goal_mode import is_goal_mode_metadata
 from mindroom.helper_usage import helper_usage_context
 from mindroom.history.native import restore_native_history, with_native_history
 from mindroom.history.replay import configured_replay_plan
@@ -471,6 +472,7 @@ async def continue_paused_team_run(
             configured_team_name=team_name,
             timezone=entity_timezone(config, configured_team_name),
             system_enrichment=render_system_enrichment_block(system_enrichment_items),
+            goal_mode=is_goal_mode_metadata(persisted.metadata),
         )
         await _build_paused_members(built.spec, persisted)
         native = restore_native_history(built.spec.leader.model, persisted_run=persisted, session=scope.session)
@@ -508,6 +510,7 @@ async def continue_paused_team_run(
                     replay_plan=plan,
                     prompt_id=None,
                     checkpoints=False,
+                    goal_mode=is_goal_mode_metadata(persisted.metadata),
                 ),
             ),
             request_template=with_native_history(

@@ -14,6 +14,7 @@ from mindroom.constants import (
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
+    ROUTE_BARE_GOAL_KEY,
     SOURCE_KIND_KEY,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
 )
@@ -110,11 +111,17 @@ async def _select_responder(
     thread_id: str | None,
     message: str | None,
     requester_user_id: str,
+    *,
+    goal_is_bare: bool,
 ) -> ResponderSelection:
     """Return the solo responder or thread team selected to answer one turn."""
     if not responder_candidates:
         deps.logger.debug("No responders to route to in this room for sender", sender=requester_user_id)
         return ResponderSelection()
+    if goal_is_bare:
+        # No task means no routing judgment: one eligible responder can explain usage.
+        candidate = min(responder_candidates, key=lambda candidate: candidate.full_id)
+        return ResponderSelection(deps.ingress.managed_entity_name_for_sender(candidate.full_id))
     with bound_log_context(room_id=room.room_id, thread_id=thread_id):
         config, paths = deps.runtime.config, deps.runtime_paths
         if thread_id is not None and not has_multiple_non_agent_users_in_thread(
@@ -363,6 +370,7 @@ async def execute_router_relay(  # noqa: PLR0911
     media_events: list[MediaDispatchEvent] | None = None,
     handled_turn: TurnRecord | None = None,
     prompt_is_structured: bool = False,
+    goal_prompt: str | None = None,
     mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
 ) -> ResponseAction | None:
     """Route as the room's steward, returning a response action only when the steward answers locally."""
@@ -387,6 +395,7 @@ async def execute_router_relay(  # noqa: PLR0911
         thread_id,
         message,
         requester_user_id,
+        goal_is_bare=extra_content is not None and extra_content.get(ROUTE_BARE_GOAL_KEY) is True,
     )
     selected_team = _selected_team(deps, selection.team_members, responder_pool) if selection.team_members else None
     if selected_team is not None:
@@ -457,7 +466,7 @@ async def execute_router_relay(  # noqa: PLR0911
         team_members=[member.full_id for member in action.form_team.eligible_members]
         if action.form_team is not None
         else None,
-        body=message or event.body,
+        body=goal_prompt if goal_prompt is not None else message or event.body,
         prompt_is_structured=prompt_is_structured,
         extra_content=routed_extra_content,
         source_content=event.source.get("content", {}),

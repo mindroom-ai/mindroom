@@ -20,6 +20,8 @@ from mindroom.ai import run_delegated_child_response
 from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.state import DelegationExecutor
+from mindroom.goal_mode import goal_mode_enrichment_item, with_goal_toolkit
+from mindroom.hooks import render_system_enrichment_block
 from mindroom.knowledge.utils import resolve_agent_knowledge_access
 from mindroom.logging_config import get_logger
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks
@@ -373,6 +375,7 @@ def build_team_spec(
     timezone: str,
     system_enrichment: str = "",
     outside_matrix: bool = False,
+    goal_mode: bool = False,
 ) -> BuiltTeam:
     """Build the team the leader loop runs: its model, prompt, job controls, call budget, and members.
 
@@ -397,15 +400,18 @@ def build_team_spec(
         for agent_name in members.requested_agent_names
     )
     lookup = team_tool_output_toolkit()
+    toolkits = (lookup,) if jobs is None else (jobs.controls, lookup)
     leader = AgentSpec(
         id=scope_context.scope.scope_id,
         name=label,
         model=model,
         system_messages=(),
-        toolkits=(lookup,) if jobs is None else (jobs.controls, lookup),
+        toolkits=with_goal_toolkit(toolkits) if goal_mode else toolkits,
         max_tool_calls_per_turn=team_scope.max_tool_calls_per_turn,
     )
     turn_context = appended_context(render_session_context(config, timezone), system_enrichment)
+    if goal_mode:
+        turn_context = appended_context(turn_context, render_system_enrichment_block((goal_mode_enrichment_item(),)))
     team_config = config.teams.get(configured_team_name) if configured_team_name is not None else None
     system_messages = render_leader_system_messages(
         team_members,

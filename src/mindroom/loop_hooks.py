@@ -35,6 +35,7 @@ from mindroom.delegation.lifecycle import (
     child_steering_continue_hook,
     child_usage_hook,
 )
+from mindroom.goal_mode import goal_continuation_hook
 from mindroom.history.message_content import has_in_turn_fallback, prune_in_turn_tool_images
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
@@ -114,6 +115,7 @@ class HookTurn:
     allow_tool_output_pruning: bool = True
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION
     execution_identity: ToolExecutionIdentity | None = None
+    goal_mode: bool = False
 
 
 def offered_tool_output_version(spec: AgentSpec) -> int:
@@ -294,6 +296,17 @@ def _loop_hooks(
     notice_text = turn.config.get_prompt("QUEUED_MESSAGE_NOTICE_TEXT")
     return LoopHooks(
         before_request=tuple(before_request),
+        after_text_turn=(
+            (
+                goal_continuation_hook(
+                    turn.config.get_prompt("GOAL_CONTINUATION_NOTICE_TEXT"),
+                    notice_text,
+                    steering=steering,
+                ),
+            )
+            if turn.goal_mode
+            else ()
+        ),
         continue_after_text=continue_after_text,
         after_turn=(
             native_compaction_after_turn_hook(

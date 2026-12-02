@@ -939,6 +939,7 @@ depends_on = [
     "mindroom.redaction",
     "mindroom.timing",
     "mindroom.history.tool_output_lookup",
+    "mindroom.goal_mode",
 ]
 
 [[modules]]
@@ -1158,6 +1159,7 @@ depends_on = [
     "mindroom.workers.named",
     "mindroom.workspaces",
     "mindroom.custom_tools.read_tool_output",
+    "mindroom.goal_mode",
 ]
 
 [[modules]]
@@ -1439,6 +1441,43 @@ visibility = [
 ]
 
 [[modules]]
+path = "mindroom.goal_mode"
+depends_on = [
+    "mindroom.agent_loop",
+    "mindroom.ai_runtime",
+    "mindroom.hooks",
+    "mindroom.llm",
+    "mindroom.tool_system.tool_function",
+    "mindroom.tool_system.tool_schema",
+]
+visibility = [
+    "mindroom.agent_cli.cli_approval_recovery",
+    "mindroom.agent_cli.minimal_agent",
+    "mindroom.agents",
+    "mindroom.ai",
+    "mindroom.approval.execution",
+    "mindroom.history.summary_input",
+    "mindroom.loop_hooks",
+    "mindroom.response_runner",
+    "mindroom.teams",
+]
+
+[[interfaces]]
+from = ["mindroom.goal_mode"]
+expose = [
+    "COMPLETE_GOAL_TOOL_NAME",
+    "GOAL_MODE_METADATA_KEY",
+    "complete_goal",
+    "goal_toolkit",
+    "with_goal_toolkit",
+    "goal_mode_enrichment_item",
+    "is_goal_mode_metadata",
+    "with_goal_mode_metadata",
+    "is_goal_completed",
+    "goal_continuation_hook",
+]
+
+[[modules]]
 path = "mindroom.ai_runtime"
 depends_on = [
     "mindroom.llm",
@@ -1455,6 +1494,7 @@ visibility = [
     "mindroom.reply_turn.locked_turn",
     "mindroom.teams",
     "mindroom.approval.execution",
+    "mindroom.goal_mode",
 ]
 
 [[modules]]
@@ -1640,6 +1680,7 @@ depends_on = [
     "mindroom.session_storage.lanes",
     "mindroom.delegation.cost",
     "mindroom.error_handling",
+    "mindroom.goal_mode",
 ]
 visibility = ["mindroom.approval.continuation_runner"]
 
@@ -1685,6 +1726,7 @@ depends_on = [
     "mindroom.tool_jobs.notices",
     "mindroom.custom_tools.read_tool_output",
     "mindroom.history.tool_pruning",
+    "mindroom.goal_mode",
 ]
 visibility = ["mindroom.ai", "mindroom.approval.resume", "mindroom.teams"]
 
@@ -4650,6 +4692,9 @@ depends_on = [
     "mindroom.coalescing.batch",
     "mindroom.authorization",
     "mindroom.logging_config",
+    "mindroom.constants",
+    "mindroom.dispatch_source",
+    "mindroom.turns.facts",
 ]
 
 [[modules]]
@@ -5842,6 +5887,7 @@ depends_on = [
     "mindroom.turn_plan",
     "mindroom.reply_turn.workflow",
     "mindroom.llm",
+    "mindroom.goal_mode",
 ]
 
 [[modules]]
@@ -6011,6 +6057,7 @@ depends_on = [
     "mindroom.system_prompt",
     "mindroom.timing",
     "mindroom.history.tool_output_lookup",
+    "mindroom.goal_mode",
 ]
 visibility = [
     "mindroom.api.openai_compat",
@@ -9841,6 +9888,9 @@ depends_on = [
     "mindroom.room_settings",
     "mindroom.attachments.ids",
     "mindroom.timing",
+    "mindroom.constants",
+    "mindroom.dispatch_source",
+    "mindroom.turns.facts",
 ]
 visibility = [
     "mindroom.bot",
@@ -12814,6 +12864,7 @@ depends_on = [
     "mindroom.usage.storage",
     "mindroom.history.request_messages",
     "mindroom.timing",
+    "mindroom.goal_mode",
 ]
 visibility = ["mindroom.history.summarizer"]
 
@@ -14342,6 +14393,7 @@ depends_on = [
     "mindroom.history.types",
     "mindroom.media_inputs",
     "mindroom.history.tool_output_lookup",
+    "mindroom.goal_mode",
 ]
 visibility = [
     "mindroom.approval.execution",
@@ -14398,6 +14450,7 @@ depends_on = [
     "mindroom.failure_text",
     "mindroom.error_handling",
     "mindroom.custom_tools.read_tool_output",
+    "mindroom.goal_mode",
 ]
 visibility = [
     "mindroom.ai",

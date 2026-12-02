@@ -55,6 +55,7 @@ from mindroom.egress_broker.env import egress_broker_serves_workers
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_failure_message
 from mindroom.failure_text import failure_text
+from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME, with_goal_toolkit
 from mindroom.hooks import HookBindings
 from mindroom.knowledge.search import KNOWLEDGE_SEARCH_TOOL_NAME
 from mindroom.llm.provider import (
@@ -2161,6 +2162,13 @@ def _create_sandbox_agent(
     )
 
 
+def _goal_turn_tool_filter(
+    keep: Callable[[ToolFunction], bool] | None,
+) -> Callable[[ToolFunction], bool]:
+    """Reserve the completion name before assembling ordinary tools or their job definitions."""
+    return lambda function: function.name != COMPLETE_GOAL_TOOL_NAME and (keep is None or keep(function))
+
+
 @with_agent_ai_policy_scope
 @timed("system_prompt_assembly.agent_create")
 def create_agent(
@@ -2190,6 +2198,7 @@ def create_agent(
     worker_sandbox: WorkerSandboxConfig | None = None,
     delegation_executor: DelegationExecutor | None = None,
     include_tool_output_lookup: bool = True,
+    goal_mode: bool = False,
 ) -> AgentBuild:
     """Build an agent from configuration: its model, tools, prompt, request settings, and surface.
 
@@ -2240,6 +2249,7 @@ def create_agent(
             allowlisted prompt and strips ambient context, memory, skills, and knowledge.
         include_tool_output_lookup: Offer scoped lookup of pruned tool results beside other tools. Team members
             and voice calls don't own the conversation replay, so those builds pass False.
+        goal_mode: Offer the built-in goal completion tool on a top-level goal turn.
 
     Returns:
         The agent build the agent loop runs.
@@ -2305,7 +2315,7 @@ def create_agent(
     tool_function_filter, disabled_tool_names = persona_tool_policy(
         narrowed_tools,
         lambda: caller_toolkit_names(agent_name, config, plugins.tools, delegation_depth=delegation_depth),
-        tool_function_filter,
+        _goal_turn_tool_filter(tool_function_filter) if goal_mode else tool_function_filter,
     )
     workspace = agent_runtime.workspace
     output_file_policy = ToolOutputFilePolicy.for_current_tools(
@@ -2450,7 +2460,11 @@ def create_agent(
         name=agent_config.display_name,
         model=provider,
         system_messages=(),
-        toolkits=tool_assembly.toolkits if windowed_toolkits is None else windowed_toolkits,
+        toolkits=(
+            with_goal_toolkit(windowed_toolkits or tool_assembly.toolkits)
+            if goal_mode
+            else windowed_toolkits or tool_assembly.toolkits
+        ),
         max_tool_calls_per_turn=agent.max_tool_calls_per_turn,
     )
     prompt = PromptSpec(

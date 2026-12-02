@@ -3163,6 +3163,7 @@ def _sync_request_payload_preparer(bot: RuntimeBot) -> None:
     """
     runner = unwrap_extracted_collaborator(bot._response_runner)
     preparer = ResponsePayloadPreparer(
+        ingress=bot._ingress_validator,
         normalizer=bot._inbound_turn_normalizer,
         ingress_hook_runner=bot._ingress_hook_runner,
         agent_name=runner.deps.agent_name,

@@ -1159,6 +1159,9 @@ ROUTE_EVENT_TYPE = "io.mindroom.route"
 ROUTE_HAS_MEDIA_KEY = "io.mindroom.route_has_media"
 # Journal-only field outside the normalized message content: which bot may execute a team route.
 ROUTE_TEAM_OWNER_KEY = "io.mindroom.route_team_owner"
+GOAL_MODE_KEY = "com.mindroom.goal_mode"
+ROUTE_BARE_GOAL_KEY = "io.mindroom.route_bare_goal"
+GOAL_USAGE_NOTICE = "Usage: /goal <task> — run a task and keep working until the agent calls `complete_goal`."
 # In a route's content: whether its `body`, the steward's prompt for the turn, holds the steward's own message tags.
 ROUTE_PROMPT_STRUCTURED_KEY = "io.mindroom.route_prompt_structured"
 # In a route handed to its responder: the long-text file of a route whose prompt is too long for one event.

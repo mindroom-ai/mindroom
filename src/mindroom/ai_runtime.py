@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 from uuid import uuid4
 
 from mindroom.llm.messages import Message, MessageMeta, is_queued_notice_message
@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 __all__ = [
     "EMPTY_RESPONSE_NOTICE",
     "bind_mid_turn_conversation_context",
+    "check_waiting_before_continuation",
     "queued_message_signal_context",
     "queued_notice_after_tool_batch",
     "queued_notice_on_resume_entry",
@@ -31,6 +32,7 @@ __all__ = [
 
 logger = get_logger(__name__)
 
+type _ContinuationDecision = Literal["continue", "pause", "end"]
 
 EMPTY_RESPONSE_NOTICE = "The model returned an empty response — please try again."
 
@@ -53,7 +55,7 @@ class _QueuedMessageNoticeContext:
     mid_turn_gate: MidTurnGate | None = None
     response_turn_id: str = field(default_factory=lambda: str(uuid4()))
     notice_fired: bool = False
-    # Set when an owning run ended at its batch so a waiting message carries on its work as its own reply.
+    # Set when an owning run ended so a waiting message carries on its work as its own reply.
     ended_for_follow_up: bool = False
 
 
@@ -97,10 +99,11 @@ def _append_queued_notice_if_needed(
     messages: list[Message],
     notice_text: str,
     judged: bool = False,
-) -> None:
+) -> bool:
+    """Put the pause notice last if a newer message waits and a notice is allowed."""
     notice_context = _queued_message_notice_context.get()
     if notice_context is None or (notice_context.mid_turn_gate is not None and not judged):
-        return
+        return False
     response_turn_id = notice_context.response_turn_id
     waiting = notice_context.state is not None and notice_context.state.has_interrupting_messages()
     stored = next(
@@ -118,10 +121,10 @@ def _append_queued_notice_if_needed(
         # history, so it is stored once.
         if waiting:
             messages.append(messages.pop(stored))
-        return
+        return waiting
     messages[:] = [message for message in messages if not _is_response_notice(message, response_turn_id)]
     if not waiting:
-        return
+        return False
     messages.append(
         Message(
             role="user",
@@ -132,6 +135,7 @@ def _append_queued_notice_if_needed(
     if not notice_context.notice_fired:
         notice_context.notice_fired = True
         logger.info("queued_message_notice_injected", response_turn_id=response_turn_id)
+    return True
 
 
 def told_to_pause(messages: Sequence[Message]) -> bool:
@@ -182,20 +186,19 @@ def _requester_steers(context: _QueuedMessageNoticeContext) -> bool:
     return context.state is not None and bool(context.state.requester_steer_snapshot())
 
 
-def _end_for_follow_up(context: _QueuedMessageNoticeContext) -> bool:
-    """Note that this reply ends at its batch for a waiting message, and return True so its run ends there."""
+def _end_for_follow_up(context: _QueuedMessageNoticeContext) -> None:
+    """Note that this reply ends for a waiting message."""
     context.ended_for_follow_up = True
-    return True
 
 
 def reply_ended_for_follow_up() -> bool:
-    """Return whether the current reply's run ended at a batch so a waiting message carries on its work."""
+    """Return whether the current reply's run ended so a waiting message carries on its work."""
     context = _queued_message_notice_context.get()
     return context is not None and context.ended_for_follow_up
 
 
-async def _judge_queued_notice(messages: list[Message], *, notice_text: str, steering: bool) -> bool | None:
-    """Judge the waiting messages after a completed batch; return True when the run ends at that batch.
+async def _judge_queued_notice(messages: list[Message], *, notice_text: str, steering: bool) -> _ContinuationDecision:
+    """Judge the waiting messages before a run continues, appending a pause notice when it must wrap up.
 
     A ``steering`` run owns its reply: the requester's Steer ends it unannounced and unjudged, and so does the judge's
     "cannot wait" on the queue as it still waits, so the message runs next as its own turn. Any other wrap-up gets the
@@ -204,13 +207,13 @@ async def _judge_queued_notice(messages: list[Message], *, notice_text: str, ste
     """
     context = _queued_message_notice_context.get()
     if context is None or context.mid_turn_gate is None or context.state is None:
-        return None
+        return "continue"
     state, gate = context.state, context.mid_turn_gate
     for message in state.queued_snapshot():
         await gate.acknowledge_queued(message)
     pending = state.interrupting_snapshot()
     if not pending:
-        return None
+        return "continue"
     if steering:
         # The requester's Steer needs no verdict, and a verdict that still stands, such as one a delegated child was
         # told to pause for, is not asked again. An owner is judged even after a notice, which told only that child.
@@ -220,13 +223,14 @@ async def _judge_queued_notice(messages: list[Message], *, notice_text: str, ste
             # A Steer or an edit can arrive during the judgment, so both are read again after it.
             steers = _requester_steers(context)
             if outcome is MidTurnOutcome.WAIT and not steers:
-                return None
+                return "continue"
             ends = steers or gate.cannot_wait_stands(state.interrupting_snapshot())
         # The reply wraps up here, for a "cannot wait" and a pause alike, also when a newer message arrived during the
         # judgment, so a later verdict on a reply that kept waiting cannot leave a mark behind.
         gate.report_stop()
         if ends:
-            return _end_for_follow_up(context)
+            _end_for_follow_up(context)
+            return "end"
     elif not context.notice_fired:
         # A run told to pause is not judged again.
         outcome = await gate.decide(
@@ -234,10 +238,33 @@ async def _judge_queued_notice(messages: list[Message], *, notice_text: str, ste
             current=lambda: not context.notice_fired and pending == state.interrupting_snapshot(),
         )
         if outcome is MidTurnOutcome.WAIT:
-            return None
+            return "continue"
         gate.report_stop()
-    _append_queued_notice_if_needed(messages=messages, notice_text=notice_text, judged=True)
-    return None
+    return (
+        "pause"
+        if _append_queued_notice_if_needed(messages=messages, notice_text=notice_text, judged=True)
+        else "continue"
+    )
+
+
+async def check_waiting_before_continuation(
+    messages: list[Message],
+    *,
+    notice_text: str,
+    steering: bool,
+) -> _ContinuationDecision:
+    """Check whether a prose answer can continue, needs a wrap-up request, or must end for a newer message."""
+    context = _queued_message_notice_context.get()
+    if context is None or context.state is None:
+        return "continue"
+    if told_to_pause(messages):
+        return "end"
+    if context.mid_turn_gate is not None:
+        return await _judge_queued_notice(messages, notice_text=notice_text, steering=steering)
+    if steering and (_requester_steers(context) or context.state.has_interrupting_messages()):
+        _end_for_follow_up(context)
+        return "end"
+    return "continue"
 
 
 async def _notice_at_batch(messages: list[Message], *, notice_text: str, steering: bool, resumed: bool) -> bool | None:
@@ -247,9 +274,11 @@ async def _notice_at_batch(messages: list[Message], *, notice_text: str, steerin
         return None
     completed = _ends_with_completed_tool_batch(messages, context.response_turn_id, after_tool_batch=not resumed)
     if completed and context.mid_turn_gate is not None:
-        return await _judge_queued_notice(messages, notice_text=notice_text, steering=steering)
+        decision = await _judge_queued_notice(messages, notice_text=notice_text, steering=steering)
+        return True if decision == "end" else None
     if completed and steering and _requester_steers(context):
-        return _end_for_follow_up(context)
+        _end_for_follow_up(context)
+        return True
     # Unjudged, the notice follows every batch, but a resumed run gets it only at a completed one a message waits on.
     if not resumed or (completed and context.state is not None and context.state.has_interrupting_messages()):
         _append_queued_notice_if_needed(messages=messages, notice_text=notice_text)

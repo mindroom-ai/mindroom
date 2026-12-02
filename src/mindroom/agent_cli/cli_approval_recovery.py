@@ -17,6 +17,7 @@ from mindroom.agent_loop.build import tool_owners_by_agent
 from mindroom.agent_loop.spec import RunContext
 from mindroom.approval.tool_owners import validate_approval_tool_owners
 from mindroom.delegation.state import DelegationState
+from mindroom.goal_mode import is_goal_completed, is_goal_mode_metadata
 from mindroom.history.interrupted_replay import (
     build_interrupted_replay_snapshot,
     persist_interrupted_replay_snapshot,
@@ -149,6 +150,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         requester_id=continuation.requester_id,
         matrix_run_metadata=deepcopy(persisted.metadata),
         agent_mode="minimal",
+        goal_mode=is_goal_mode_metadata(persisted.metadata) and not is_goal_completed(persisted),
     )
     resources = AsyncExitStack()
     catalog: PreparedAgentToolCatalog | None = None

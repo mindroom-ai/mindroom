@@ -252,11 +252,15 @@ class TeamStreamPresentation:
         """
         self._append_text(member_id, content, separate=separate)
 
-    def append_member_run(self, member_id: str, run_id: str, content: str) -> None:
+    def append_member_run(self, member_id: str, run_id: str, content: str, *, separate: bool = False) -> None:
         """Append a delta of member run ``run_id``; text from another run than the slot's last text starts a paragraph."""
         if not content:
             return
-        self.append_member(member_id, content, separate=self._last_text_run.get(member_id, run_id) != run_id)
+        self.append_member(
+            member_id,
+            content,
+            separate=separate or self._last_text_run.get(member_id, run_id) != run_id,
+        )
         self._last_text_run[member_id] = run_id
 
     def append_consensus(self, content: object | None, *, separate: bool = False) -> None:
@@ -369,13 +373,13 @@ def apply_team_event(presentation: TeamStreamPresentation, event: TeamRunEvent) 
         member_id = presentation.resolve_member_id(event.member_id, event.member_name)
         inner = event.event
         if isinstance(inner, TextDelta):
-            presentation.append_member_run(member_id, event.run_id, inner.text)
+            presentation.append_member_run(member_id, event.run_id, inner.text, separate=inner.separate)
         elif isinstance(inner, ToolStarted):
             presentation.start_tool(inner.call, member_id=member_id)
         elif isinstance(inner, ToolCompleted):
             presentation.complete_tool(inner.call, member_id=member_id)
     elif isinstance(event, TextDelta):
-        presentation.append_consensus(event.text)
+        presentation.append_consensus(event.text, separate=event.separate)
     elif isinstance(event, ToolStarted):
         presentation.start_tool(event.call)
     elif isinstance(event, ToolCompleted):

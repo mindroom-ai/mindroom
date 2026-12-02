@@ -17,6 +17,7 @@ import pytest
 from mindroom.ai import _compose_current_turn_prompt
 from mindroom.constants import (
     ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY,
+    GOAL_USAGE_NOTICE,
     UNREADABLE_EDIT_NOTICE,
     UNREADABLE_SIDECAR_NOTICE,
 )
@@ -268,6 +269,45 @@ async def test_a_lone_routed_message_is_answered_as_edited_only_past_the_edit_it
         )
 
     assert build.await_args.args[0].prompt == answered
+
+
+@pytest.mark.parametrize(
+    ("initial_mode", "edited", "goal_mode", "model_text"),
+    [
+        (False, "/goal inspect the report", True, "inspect the report"),
+        (True, "inspect normally", False, "inspect normally"),
+        (True, "!goal", False, None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_the_newer_edit_of_a_lone_routed_human_source_controls_goal_mode(
+    tmp_path: Path,
+    initial_mode: bool,
+    edited: str,
+    goal_mode: bool,
+    model_text: str | None,
+) -> None:
+    """The responder uses the latest human-authored task, or rejects it without building a model payload."""
+    bot = _bot(tmp_path)
+    target = _target(thread_id="$thread")
+    preparation = replace(_preparation(target), routed_human="@user:localhost")
+    request = _request(
+        target,
+        preparation,
+        thread_history=[_held("$first", edited, revision="$edit")],
+        prompt_source_event_ids=("$first",),
+    )
+    build = AsyncMock(side_effect=lambda request: DispatchPayload(prompt=request.prompt))
+    with patch.object(bot._inbound_turn_normalizer, "build_dispatch_payload_with_attachments", new=build):
+        result = await bot._request_payload_preparer.prepare(replace(request, goal_mode=initial_mode))
+
+    assert result.goal_mode is goal_mode
+    if model_text is None:
+        build.assert_not_awaited()
+        assert result.rejection_message == GOAL_USAGE_NOTICE
+    else:
+        assert result.rejection_message is None
+        assert result.prompt == model_text
 
 
 @pytest.mark.asyncio

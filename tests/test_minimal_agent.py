@@ -37,6 +37,7 @@ from mindroom.constants import primary_records_dir, resolve_runtime_paths
 from mindroom.dispatch_source import HOOK_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import MinimalModeUnavailableError, describe_reply_error
+from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME
 from mindroom.hooks import EnrichmentItem
 from mindroom.hooks.enrichment import is_transient_context
 from mindroom.llm.events import RunFinished
@@ -429,8 +430,8 @@ async def test_the_bash_facade_hands_its_own_provider_call_to_the_owner() -> Non
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-async def test_live_preparation_keeps_hidden_catalog_and_budget_pure(tmp_path: Path) -> None:
-
+@pytest.mark.parametrize("goal_mode", [False, True])
+async def test_live_preparation_keeps_hidden_catalog_and_budget_pure(tmp_path: Path, *, goal_mode: bool) -> None:
     context = _runtime_context(tmp_path, cli_registry=TurnToolRegistry())
     context.config.agents["helper"] = AgentConfig(display_name="Helper", tools=["shell"], memory_backend="file")
     build = agents.create_agent(
@@ -442,11 +443,13 @@ async def test_live_preparation_keeps_hidden_catalog_and_budget_pure(tmp_path: P
         knowledge=None,
         model=turn_model(context.config, context.runtime_paths, "helper"),
         plugins=config_plugins(context.config, context.runtime_paths),
+        goal_mode=goal_mode,
     )
+    direct = ["bash", *([COMPLETE_GOAL_TOOL_NAME] if goal_mode else [])]
     with tool_runtime_context(context):
         async with response_cli_lifetime() as lifetime:
             spec, _hooks, _run = await _attempt(build, context, _session(context))
-            assert [function.name for toolkit in spec.toolkits for function in toolkit.functions] == ["bash"]
+            assert list(spec.functions) == direct
             owner = lifetime.owner
             assert owner is not None
             shell_env = owner.shell_env
@@ -458,8 +461,9 @@ async def test_live_preparation_keeps_hidden_catalog_and_budget_pure(tmp_path: P
             assert 0 < lifetime.grant_expires_at_ns - time.time_ns() <= MAX_CLI_GRANT_LIFETIME_NS
             assert any(item.get("function") == "run_shell_command" for item in owner.catalog.metadata())
             catalog = owner.catalog
-            # Sizing a minimal request presents Bash alone and never touches the bound catalog or grant.
-            assert _function_names(presented_build(build)) == ["bash"]
+            assert all(item.get("function") != COMPLETE_GOAL_TOOL_NAME for item in catalog.metadata())
+            # Sizing a minimal request presents the same tools and never touches the bound catalog or grant.
+            assert _function_names(presented_build(build)) == direct
             assert owner.catalog is catalog
             assert lifetime.owner is owner
             assert owner.shell_env is shell_env

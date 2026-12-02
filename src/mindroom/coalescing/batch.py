@@ -30,7 +30,7 @@ from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY, parse_thread_mode
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.timestamp_formatting import normalize_timestamp_ms
 from mindroom.turn_record import SourceEventMetadata, TurnRecord
-from mindroom.turns.facts import command_for
+from mindroom.turns.facts import command_for, goal_invocation_for
 
 if TYPE_CHECKING:
     import nio
@@ -159,6 +159,10 @@ class PreparedTurn:
     detach_notices: Callable[[], None] = field(default=lambda: None, compare=False)
     # Combined composer mid-turn mode of the batch for lock-race notice registration.
     mid_turn_mode: MidTurnMode = MidTurnMode.AUTO
+    goal_mode: bool = False
+    goal_is_bare: bool = False
+    # Keep the event body and source record raw for routing, hooks and replay.
+    goal_prompt: str | None = None
 
 
 _COALESCED_MESSAGES_INTRO = (
@@ -487,13 +491,33 @@ def build_prepared_turn(
             primary_pending_event,
         )
     active_follow_up = any(pending_event.event.active_follow_up for pending_event in ordered_pending_events)
+    source_event_prompts = _batch_source_event_prompts(ordered_pending_events)
+    goals = {
+        pending.event.event_id: goal
+        for pending in ordered_pending_events
+        if (goal := goal_invocation_for(pending.facts, source_event_prompts[pending.event.event_id])) is not None
+    }
+    goal_mode = any(not goal.is_bare for goal in goals.values())
     prompt_rendering = _render_coalesced_prompt(
         ordered_pending_events,
         active_follow_up=active_follow_up,
         timestamp_formatter=timestamp_formatter,
     )
-    source_event_ids = tuple(pending_event.event.event_id for pending_event in ordered_pending_events)
-    source_event_prompts = _batch_source_event_prompts(ordered_pending_events)
+    goal_prompt = (
+        _render_coalesced_prompt(
+            [
+                replace(pending, event=replace(pending.event, body=goal.prompt))
+                if (goal := goals.get(pending.event.event_id)) is not None
+                else pending
+                for pending in ordered_pending_events
+            ],
+            active_follow_up=active_follow_up,
+            timestamp_formatter=timestamp_formatter,
+        ).prompt
+        if goal_mode
+        else None
+    )
+    source_event_ids = tuple(source_event_prompts)
     source_event_metadata = _batch_source_event_metadata(ordered_pending_events)
     routed_aliases = tuple(
         alias for pending_event in ordered_pending_events for alias in pending_event.facts.discovery_event_ids
@@ -537,6 +561,9 @@ def build_prepared_turn(
         selection=next((event.selection for event in ordered_pending_events if event.selection is not None), None),
         queued_follow_up_notices=queued_follow_up_notices,
         queues_other_run=queues_other_run,
+        goal_mode=goal_mode,
+        goal_is_bare=bool(goals) and not goal_mode,
+        goal_prompt=goal_prompt,
         detach_notices=detach_notices,
         mid_turn_mode=coalesced_mid_turn_mode(
             tuple(mid_turn_mode(pending_event.event.source.get("content")) for pending_event in ordered_pending_events),

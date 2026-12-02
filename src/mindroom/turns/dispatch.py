@@ -16,7 +16,10 @@ from mindroom.background_tasks import create_background_task
 from mindroom.bot_runtime_view import RunPhase
 from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
+    GOAL_MODE_KEY,
+    GOAL_USAGE_NOTICE,
     ORIGINAL_SENDER_KEY,
+    ROUTE_BARE_GOAL_KEY,
     ROUTE_EVENT_TYPE,
     ROUTE_HAS_MEDIA_KEY,
     ROUTE_PROMPT_FILE_KEY,
@@ -307,6 +310,10 @@ def _attachment_parts(prepared: _PreparedTextDispatch) -> tuple[list[str], list[
         extra_content[SCHEDULED_HISTORY_LIMIT_KEY] = prepared.dispatch.scheduled_history_budget.limit
     if prepared.dispatch.scheduled_model is not None:
         extra_content[SCHEDULED_MODEL_KEY] = prepared.dispatch.scheduled_model
+    if prepared.dispatch.goal_mode:
+        extra_content[GOAL_MODE_KEY] = True
+    if prepared.dispatch.goal_is_bare:
+        extra_content[ROUTE_BARE_GOAL_KEY] = True
     return message_attachment_ids, trusted_attachment_ids, extra_content
 
 
@@ -514,7 +521,11 @@ class TurnDispatcher:
         """Start a new thread's title once selected to respond, before execution can block."""
         turn = prepared.turn
         thread_id = prepared.dispatch.target.resolved_thread_id
-        if thread_id is None or not first_reply_reaches_first_threshold(self.deps.runtime.config):
+        if (
+            prepared.dispatch.goal_is_bare
+            or thread_id is None
+            or not first_reply_reaches_first_threshold(self.deps.runtime.config)
+        ):
             return
         prompt: str | None
         prompt_event_ids = turn.handled_turn.source_event_ids
@@ -575,6 +586,7 @@ class TurnDispatcher:
             not config.defaults.thread_summary_passive
             or not policy.is_room_steward(room_id)
             or turn.command is not None
+            or dispatch.goal_is_bare
             or turn.facts.sender_is_managed
             or turn.facts.routed_event_ids
             or dispatch.context.mentioned_agents
@@ -789,8 +801,12 @@ class TurnDispatcher:
             if local_action is None:
                 await self._maybe_queue_passive_thread_summary(prepared, after_route=True)
                 return
-            response_action = local_action
-            self._queue_prompt_summary(prepared, local_action)
+            response_action = (
+                ResponseAction(kind="reject", rejection_message=GOAL_USAGE_NOTICE)
+                if prepared.dispatch.goal_is_bare
+                else local_action
+            )
+            self._queue_prompt_summary(prepared, response_action)
         else:
             assert plan.response_action is not None
             response_action = plan.response_action
@@ -846,7 +862,9 @@ class TurnDispatcher:
         response_task = self.deps.response_runner.inbox.track_inbox_response(
             self._execute_response_action(
                 room,
-                prepared.turn.event,
+                replace(prepared.turn.event, body=prepared.turn.goal_prompt)
+                if prepared.turn.goal_prompt is not None
+                else prepared.turn.event,
                 prepared.dispatch,
                 response_action,
                 payload_inputs,
@@ -941,6 +959,7 @@ class TurnDispatcher:
                     if ids in ((), (turn.event.event_id,), (route_event.event_id,))
                     else prepared.handled_turn,
                     prompt_is_structured=turn.current_prompt_is_structured,
+                    goal_prompt=turn.goal_prompt,
                     mid_turn_mode=prepared.dispatch.mid_turn_mode,
                 )
 
@@ -1209,6 +1228,14 @@ class TurnDispatcher:
             await self.deps.visible_responses.settle_source_events_ignored(handled_turn)
             return None
 
+        goal_mode, goal_is_bare = turn.goal_mode, turn.goal_is_bare
+        routed_human = None
+        if facts.router_relay and facts.original_sender_is_human and origin.intent is TurnIntent.ROUTER_HANDOFF:
+            routed_human = requester_user_id
+            content = event.source["content"]
+            goal_mode = content.get(GOAL_MODE_KEY) is True
+            goal_is_bare = content.get(ROUTE_BARE_GOAL_KEY) is True
+
         return PreparedDispatch(
             requester_user_id=requester_user_id,
             context=context,
@@ -1222,6 +1249,9 @@ class TurnDispatcher:
             source_thread_id=EventInfo.from_event(event.source).thread_id,
             scheduled_history_budget=_scheduled_history_budget_for_dispatch(event, origin.intent),
             scheduled_model=_scheduled_model_for_dispatch(event, origin.intent),
+            goal_mode=goal_mode,
+            goal_is_bare=goal_is_bare,
+            routed_human=routed_human,
         )
 
     async def _execute_response_action(
@@ -1324,6 +1354,7 @@ class TurnDispatcher:
                 dispatch_started_at=dispatch_started_at,
                 context_ready_monotonic=context_ready_monotonic,
                 routed_revision=event.source.get("content", {}).get(ROUTE_REVISION_KEY),
+                routed_human=dispatch.routed_human,
             )
 
             response_request = ResponseRequest(
@@ -1347,6 +1378,7 @@ class TurnDispatcher:
                 requires_model_history_refresh=dispatch.context.requires_model_history_refresh,
                 scheduled_history_budget=dispatch.scheduled_history_budget,
                 scheduled_model=dispatch.scheduled_model,
+                goal_mode=dispatch.goal_mode,
                 participation=action.participation,
                 on_participation_approved=on_participation_approved,
                 payload_preparation=payload_preparation,

@@ -61,6 +61,7 @@ from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.desktop.credentials import load_desktop_credentials, save_desktop_credentials
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_handoff import PreparedIngress
+from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import (
     EDIT_SOURCE_KIND,
     EXTERNAL_TRIGGER_SOURCE_KIND,
@@ -9086,6 +9087,74 @@ def _two_agent_config(tmp_path: Path) -> Config:
         ),
         test_runtime_paths(tmp_path / "runtime"),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bare", [False, True], ids=["task", "bare"])
+async def test_goal_follows_a_steward_handoff_without_becoming_a_command(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    bare: bool,
+) -> None:
+    """A steward routes a task normally, but picks a usage responder without a routing model for bare goals."""
+    config = _two_agent_config(tmp_path)
+    room = _room_with_members(config, ROUTER_AGENT_NAME, "general", "research")
+    steward = _build_harness(config, tmp_path / "steward", agent_name=ROUTER_AGENT_NAME)
+    responder = _build_harness(config, tmp_path / "responder")
+    choose = AsyncMock(return_value=ResponderSelection("general"))
+    monkeypatch.setattr("mindroom.router.relay.suggest_responder_for_message", choose)
+    event = _text_event("/goal" if bare else "/goal inspect the report")
+
+    await steward.deliver(room, event)
+
+    [route] = steward.gateway.routes
+    assert steward.gate_batches[0].handled_turn.source_event_prompts == {event.event_id: event.body}
+    if bare:
+        choose.assert_not_awaited()
+        assert constants.GOAL_MODE_KEY not in route
+    else:
+        choose.assert_awaited_once()
+        assert route[constants.GOAL_MODE_KEY] is True
+        assert route["body"] == "inspect the report"
+
+    await responder.deliver(room, _route_as_delivered(config, route, steward=ROUTER_AGENT_NAME))
+
+    if bare:
+        assert responder.runner.requests == []
+        [notice] = responder.gateway.sent
+        assert notice.response_text == constants.GOAL_USAGE_NOTICE
+    else:
+        [request] = responder.runner.requests
+        assert request.goal_mode
+        assert request.prompt == "inspect the report"
+        assert request.reply_to_event_id == event.event_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("goal_mode", [False, True], ids=["spoofed-marker", "human-invocation"])
+async def test_goal_dispatch_replays_authored_text_not_fake_route_metadata(tmp_path: Path, *, goal_mode: bool) -> None:
+    """A replay rebuilds the model prompt and mode from the authored message, not its bogus flags."""
+    config = _two_agent_config(tmp_path)
+    harness = _build_harness(config, tmp_path)
+    room = _room_with_members(config, "general")
+    event = _text_event("!goal inspect the report" if goal_mode else "inspect the report")
+    event.source["content"].update(
+        {
+            constants.GOAL_MODE_KEY: not goal_mode,
+            constants.SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+            constants.ORIGINAL_SENDER_KEY: _SENDER,
+        },
+    )
+
+    with turn_dispatch_recovery_scope(active=True):
+        await harness.deliver(room, event)
+
+    [request] = harness.runner.requests
+    assert request.goal_mode is goal_mode
+    assert request.prompt == "inspect the report"
+    assert request.response_envelope.body == event.body
+    assert request.response_envelope.origin.intent is TurnIntent.USER_MESSAGE
 
 
 @pytest.mark.asyncio

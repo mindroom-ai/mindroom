@@ -250,9 +250,10 @@ class ModelRequest:
 
 @dataclass(frozen=True, slots=True)
 class TextDelta:
-    """A piece of the assistant's visible text."""
+    """A piece of the assistant's visible text; ``separate`` starts a new prose segment."""
 
     text: str
+    separate: bool = False
 
 
 @dataclass(frozen=True, slots=True)

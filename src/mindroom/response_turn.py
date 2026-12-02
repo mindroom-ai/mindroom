@@ -281,6 +281,7 @@ class TurnContinuationRunState:
     continuation_model_prompt_tail: str
     # The model a switch for the current response moved the turn to, which its team's members run on too.
     active_model_name: str | None
+    goal_completed: bool = False
 
     @classmethod
     def initial(
@@ -432,6 +433,7 @@ class ResponseTurnContext:
     supports_native_tool_approval: bool = False
     # A caller-owned agent build reused across sequential turns, as a voice call does.
     reusable_build: AgentBuild | None = None
+    goal_mode: bool = False
 
     @property
     def outside_matrix(self) -> bool:
@@ -597,6 +599,7 @@ class CompletedAttempt:
     usage: RunMetrics | None = None
     # The run's own calls, read from its record, and the control calls its hidden CLI calls made.
     tool_executions: tuple[ToolExecution, ...] = ()
+    goal_completed: bool = False
     control_calls: tuple[ReportedCall, ...] = ()
     completed_tools: tuple[ToolTraceEntry, ...] = ()
     # Builds the run metadata the reply publishes when the attempt ends the turn: its usage adds the turn's spent
@@ -653,7 +656,7 @@ def _apply_collected_chunk(presentation: CollectedStreamPresentation, chunk: Str
     if isinstance(chunk, str):
         presentation.show_text(chunk)
     elif isinstance(chunk, TextDelta):
-        presentation.append_text(chunk.text)
+        presentation.append_text(chunk.text, separate=chunk.separate)
     elif isinstance(chunk, FailedReply):
         presentation.show_text(chunk.text)
     elif isinstance(chunk, StructuredStreamChunk):
@@ -1147,6 +1150,8 @@ def _settle_completed_attempt(
     continuation_count: int,
 ) -> _CompletionSettle:
     """Settle one completed attempt into a record/deliver plan or a continuation."""
+    if resolution.goal_completed:
+        continuation = replace(continuation, goal_completed=True)
     if resolution.is_empty and ctx.allow_no_report_response:
         return _CompletionSettle(keep_going=False, continuation=continuation)
     if resolution.is_empty:

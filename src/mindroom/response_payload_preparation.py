@@ -19,6 +19,8 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from mindroom.attachments.ids import merge_attachment_ids
+from mindroom.constants import GOAL_USAGE_NOTICE
+from mindroom.dispatch_source import EDIT_SOURCE_KIND
 from mindroom.inbound_turn_normalizer import (
     BatchMediaAttachmentRequest,
     DispatchPayloadWithAttachmentsRequest,
@@ -30,6 +32,7 @@ from mindroom.reply_turn.request import correlation_id_for_request
 from mindroom.room_settings import room_instructions_item
 from mindroom.thread_utils import unjoined_mentions_in_sources
 from mindroom.timing import elapsed_ms_between, emit_elapsed_timing
+from mindroom.turns.facts import goal_invocation_for
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -40,6 +43,7 @@ if TYPE_CHECKING:
     from mindroom.dispatch_handoff import MediaDispatchEvent
     from mindroom.hooks.ingress import IngressHookRunner
     from mindroom.inbound_turn_normalizer import DispatchPayload, InboundTurnNormalizer
+    from mindroom.ingress_validation import IngressValidator
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.turn_policy import PreparedDispatch
@@ -105,6 +109,7 @@ class ResponsePayloadPreparation:
     context_ready_monotonic: float
     # A route's ``ROUTE_REVISION_KEY`` as it arrived: which edit of its lone message its prompt is.
     routed_revision: Any = None
+    routed_human: str | None = None
 
 
 @dataclass
@@ -115,6 +120,7 @@ class ResponsePayloadPreparer:
     ingress_hook_runner: IngressHookRunner
     agent_name: str
     logger: structlog.stdlib.BoundLogger
+    ingress: IngressValidator | None = None
 
     async def prepare(self, request: ResponseRequest) -> ResponseRequest:
         """Return ``request`` with its payload built from refreshed history.
@@ -147,7 +153,9 @@ class ResponsePayloadPreparer:
                 if revision < read:
                     sources.clear()  # Never describe stale mentions beside the newer text the steward supplied.
                 elif source.edited_timestamp and revision > read and source.content.get("msgtype") == "m.text":
-                    preparation = replace(preparation, prompt=source.body)
+                    request, preparation = self._with_routed_edit(request, preparation, source)
+                    if request.rejection_message is not None:
+                        return replace(request, payload_preparation=None)
             unjoined = unjoined_mentions_in_sources(
                 sources.values(),
                 preparation.room,
@@ -199,6 +207,32 @@ class ResponsePayloadPreparer:
             requires_model_history_refresh=False,
             payload_preparation=None,
         )
+
+    def _with_routed_edit(
+        self,
+        request: ResponseRequest,
+        preparation: ResponsePayloadPreparation,
+        source: ResolvedVisibleMessage,
+    ) -> tuple[ResponseRequest, ResponsePayloadPreparation]:
+        """Change goal mode only from the actual human source of a trusted route."""
+        if self.ingress is None or preparation.routed_human is None:
+            return request, replace(preparation, prompt=source.body)
+        facts = self.ingress.classify_source(
+            source.sender,
+            {"content": source.content},
+            source_kind=EDIT_SOURCE_KIND,
+            room_id=preparation.room.room_id,
+        )
+        if facts.lane_requester_id != preparation.routed_human:
+            return request, preparation
+        goal = goal_invocation_for(facts, source.body)
+        bare = goal is not None and goal.is_bare
+        request = replace(
+            request,
+            goal_mode=goal is not None and not bare,
+            rejection_message=GOAL_USAGE_NOTICE if bare else None,
+        )
+        return request, replace(preparation, prompt=goal.prompt if goal is not None and not bare else source.body)
 
     async def with_system_enrichment(
         self,

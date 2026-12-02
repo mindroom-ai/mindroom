@@ -342,6 +342,27 @@ def test_prepared_turn_keeps_physical_event_and_carries_logical_batch() -> None:
     assert turn.current_prompt_is_structured is True
 
 
+def test_goal_in_voice_and_media_batch_keeps_raw_source_prompts() -> None:
+    """Read the transcript's modifier before the batch wraps it with the upload."""
+    upload = _image_pending("$image", 1_000)
+    voice = _voice_pending("$voice", "🎤 /goal inspect this", 2_000)
+    turn = build_prepared_turn(
+        requester_coalescing_key(upload.room.room_id, "$thread", upload.facts.run_requester_id),
+        [upload, voice],
+        queues_other_run=nothing_else_queued,
+        timestamp_formatter=lambda _timestamp: None,
+    )
+
+    assert turn.goal_mode
+    assert not turn.goal_is_bare
+    assert turn.goal_prompt is not None
+    assert "<![CDATA[inspect this]]>" in turn.goal_prompt
+    assert "<![CDATA[🎤 /goal inspect this]]>" in turn.event.body
+    assert turn.handled_turn.source_event_prompts is not None
+    assert turn.handled_turn.source_event_prompts["$voice"] == "🎤 /goal inspect this"
+    assert turn.media_events == (upload.event.raw_event,)
+
+
 def test_active_follow_up_prompt_renders_timestamp_attributes() -> None:
     """Queued message tags should carry per-message local timestamps."""
     key = active_follow_up_coalescing_key("!room:localhost", "$thread:localhost")

@@ -125,6 +125,8 @@ class ResponseRequest:
     # The person's messages a route names, which the prompt holds: the thread's copy of each is no history beside it.
     prompt_source_event_ids: tuple[str, ...] = ()
     scheduled_model: str | None = None
+    goal_mode: bool = False
+    rejection_message: str | None = None
     payload_preparation: ResponsePayloadPreparation | None = None
     current_timestamp_ms: float | None = None
     current_prompt_is_structured: bool = False

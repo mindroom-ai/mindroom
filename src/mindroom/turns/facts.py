@@ -1,24 +1,31 @@
-"""Where one inbound event came from, classified once at admission, and the one command rule."""
+"""Where one inbound event came from, classified once at admission, and its command and goal rules."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from mindroom.commands.parsing import command_parser
+from mindroom.commands.parsing import command_parser, parse_goal_invocation
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.dispatch_source import (
+    EDIT_SOURCE_KIND,
+    IMAGE_SOURCE_KIND,
+    MEDIA_SOURCE_KIND,
     MESSAGE_SOURCE_KIND,
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     VOICE_SOURCE_KIND,
     is_visible_router_voice_echo_content,
 )
-from mindroom.turn_origin import TurnOrigin, classify_turn_origin
+from mindroom.turn_origin import TurnIntent, TurnOrigin, classify_turn_origin
 
 if TYPE_CHECKING:
-    from mindroom.commands.parsing import Command
+    from mindroom.commands.parsing import Command, GoalInvocation
 
 _USER_RELAY_SOURCE_KINDS: frozenset[str] = frozenset({TRUSTED_INTERNAL_RELAY_SOURCE_KIND, VOICE_SOURCE_KIND})
+
+_GOAL_SOURCE_KINDS = frozenset(
+    {MESSAGE_SOURCE_KIND, EDIT_SOURCE_KIND, IMAGE_SOURCE_KIND, MEDIA_SOURCE_KIND, VOICE_SOURCE_KIND},
+)
 
 # Who a turn runs as, plus the sender that stays its speaker when it wrote for that requester.
 type RunIdentity = tuple[str, str | None]
@@ -62,6 +69,7 @@ class IngressFacts:
     # Whether this is a contact room of the responder that refuses the sender: only the counterparty and the
     # responder's owner start an active contact's turns, and a removed contact's room starts none.
     contact_refused: bool = False
+    sender_is_human: bool = True
 
     @property
     def routed_event_id(self) -> str | None:
@@ -169,3 +177,17 @@ def command_for(facts: IngressFacts, command_text: str, source_count: int = 1) -
     if source_count != 1 or facts.source_kind != MESSAGE_SOURCE_KIND or facts.aimed_at_owner:
         return None
     return command_parser.parse(command_text, facts.mention_names)
+
+
+def goal_invocation_for(facts: IngressFacts, text: str) -> GoalInvocation | None:
+    """Run a goal only on a person's own conversational source, never on their behalf."""
+    if (
+        not facts.sender_is_human
+        or facts.sender_is_managed
+        or facts.acts_for_requester
+        or facts.aimed_at_owner
+        or facts.source_kind not in _GOAL_SOURCE_KINDS
+        or facts.origin.intent is not TurnIntent.USER_MESSAGE
+    ):
+        return None
+    return parse_goal_invocation(text, facts.mention_names)

@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+GOAL_CONTINUATION_NOTICE_MARKER_KEY = "mindroom_goal_continuation_notice"
+
 
 def stable_serialize(value: object) -> str:
     """Serialize arbitrary values into a stable JSON-ish string."""
@@ -72,6 +74,11 @@ def is_queued_notice_message(message: Message) -> bool:
     return marker is True or marker == "persisted"
 
 
+def is_goal_continuation_notice(message: Message) -> bool:
+    """Return whether MindRoom wrote this reminder for a goal turn's next request."""
+    return message.role == "user" and (message.provider_data or {}).get(GOAL_CONTINUATION_NOTICE_MARKER_KEY) is True
+
+
 def is_consumable_runtime_event(message: Message) -> bool:
     """Return whether the runtime sent a one-shot event, rather than standing context or live queue state."""
     return message.meta.runtime_event is not None or is_parent_steering_message(message)
@@ -91,7 +98,10 @@ def included_in_summary_input(message: Message) -> bool:
     """Return whether portable compaction should read this message."""
     event = message.meta.runtime_event
     return event in ("handoff", "wake") or (
-        not message.is_turn_context and event != "notice" and not is_queued_notice_message(message)
+        not message.is_turn_context
+        and event != "notice"
+        and not is_queued_notice_message(message)
+        and not is_goal_continuation_notice(message)
     )
 
 
@@ -410,6 +420,7 @@ def stored_tool_call(call_id: str, name: str | None, arguments: str) -> dict[str
 
 __all__ = [
     "EMPTY_META",
+    "GOAL_CONTINUATION_NOTICE_MARKER_KEY",
     "MEDIA_FOLLOW_UP_TEXT",
     "PRUNED_MEDIA_FOLLOW_UP_TEXT",
     "UNSET",
@@ -421,6 +432,7 @@ __all__ = [
     "Unset",
     "included_in_summary_input",
     "is_consumable_runtime_event",
+    "is_goal_continuation_notice",
     "is_media_follow_up",
     "is_own_model_message",
     "is_parent_steering_message",

@@ -3,7 +3,7 @@
 Chat commands are messages starting with `/` that you type in any Matrix room where MindRoom agents or teams are present.
 Every command also works with `!` instead of `/` (`!help`, `!list_schedules`, etc.), everywhere, including clients such as Element that intercept unknown `/` commands before they are sent.
 Use them to get help, manage schedules, switch models or modes, manage room encryption, and, when enabled, change configuration from chat.
-This page lists every command and fully covers `/help`, `/hi`, and `/config`; the other commands are documented on the linked pages.
+This page lists every command and covers `/help`, `/hi`, `/config`, and the `/goal` turn modifier; the other commands are documented on the linked pages.
 
 ## Command List
 
@@ -30,7 +30,7 @@ This page lists every command and fully covers `/help`, `/hi`, and `/config`; th
 | `/reload-plugins` | Force-reload all configured plugins (platform administrators only) | [Plugins](https://docs.mindroom.chat/plugins/#reload-plugins) |
 
 Command names are case-insensitive.
-Any other message starting with `!` gets ``❌ Unknown command. Try `/help` (or `!help`) for available commands.``
+Other messages starting with `!` (apart from `!goal`) get ``❌ Unknown command. Try `/help` (or `!help`) for available commands.``
 A message starting with `/` that is not a command, such as a file path like `/home/me/notes.txt`, is an ordinary message.
 
 ## Command Handling
@@ -63,9 +63,24 @@ Any other command sent by an agent for you is refused with `❌ Agents cannot ru
 /help config
 ```
 
-**Topics:** `schedule`, `list_schedules`, `inspect_schedules`, `cancel`, `cancel_schedule`, `config`, `mode`, `model`, `room_model`, `room-model`, `roommodel`, `thread_mode`, `thread-mode`, `threadmode`, `reply_mode`, `reply-mode`, `replymode`, `auto_approve`, `auto-approve`, `autoapprove`, `reload-plugins`, `reload_plugins`, `encrypt`, `e2ee`, `encryption`
+**Topics:** `goal`, `schedule`, `list_schedules`, `inspect_schedules`, `cancel`, `cancel_schedule`, `config`, `mode`, `model`, `room_model`, `room-model`, `roommodel`, `thread_mode`, `thread-mode`, `threadmode`, `reply_mode`, `reply-mode`, `replymode`, `auto_approve`, `auto-approve`, `autoapprove`, `reload-plugins`, `reload_plugins`, `encrypt`, `e2ee`, `encryption`
 
 Any other topic shows the general command list.
+
+## `/goal`
+
+Start a goal with `/goal <task>` or `!goal <task>`:
+
+```text
+/goal Review the release notes and draft a summary of changes that affect administrators.
+```
+
+The agent continues working until it calls `complete_goal` or reaches a run limit. You can still stop the reply, and normal tool approvals apply.
+Set a clear task and say what counts as done.
+
+`/goal` modifies an ordinary turn; it does not use the command handling rules above.
+Use normal mentions and routing, and enter the task in the same message as `/goal`. You can use it in a message, a media caption, or a transcribed voice message.
+Only your own messages can start a goal; messages from automations or agents do not activate it.
 
 ## `/hi`
 

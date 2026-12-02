@@ -207,6 +207,7 @@ class IngressValidator:
             mention_names=self._mention_names(content),
             aimed_at_owner=mentions_owner_alone(content, self.deps.runtime.config, self.deps.runtime_paths),
             contact_refused=contact is not None and contact.requester_id is None,
+            sender_is_human=is_human_requester_id(sender, self.deps.runtime.config, self.deps.runtime_paths),
         )
 
     def _mention_names(self, content: Mapping[str, object]) -> tuple[str, ...]:

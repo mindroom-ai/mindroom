@@ -31,6 +31,7 @@ __all__ = [
     "EXPLORATION_PROMPT_TEMPLATE",
     "FILE_MEMORY_ENTRYPOINT_HEADER_TEMPLATE",
     "FILE_MEMORY_ENTRYPOINT_KEPT_COPY_NOTICE",
+    "GOAL_CONTINUATION_NOTICE_TEXT",
     "HEADLESS_AGENT_IDENTITY_CONTEXT_TEMPLATE",
     "HIDDEN_TOOL_CALLS_PROMPT",
     "INLINE_MEDIA_FALLBACK_PROMPT",
@@ -227,6 +228,9 @@ IN_PROGRESS_PARTIAL_REPLY_HEADER = (
     "Messages since your last response:\n"
     "Your previous response is still being delivered. Do NOT repeat or redo that work. "
     "The partial content is shown below for context only."
+)
+GOAL_CONTINUATION_NOTICE_TEXT = (
+    "[Goal mode, this turn only] Keep working on the goal. Call `complete_goal` before your final response."
 )
 QUEUED_MESSAGE_NOTICE_TEXT = (
     "[SYSTEM NOTICE — PAUSE FOR A NEWER USER MESSAGE] A newer user message arrived in this thread "

@@ -72,7 +72,7 @@ from mindroom.streaming import (
     send_streaming_response,
 )
 from mindroom.streaming import _consume_streaming_chunks as _consume_streaming_chunks_impl
-from mindroom.teams.presentation import TeamStreamPresentation
+from mindroom.teams.presentation import TeamStreamPresentation, apply_team_event
 from mindroom.thread_utils import RoomMentionAnalysis
 from mindroom.timing import DispatchPipelineTiming
 from mindroom.tool_system.events import (
@@ -5055,6 +5055,33 @@ async def test_marker_shaped_prose_joins_as_plain_text_however_its_deltas_split(
         team.append_consensus(delta)
 
     assert streaming.accumulated_text == collected == team.per_member["alpha"] == team.consensus == "".join(deltas)
+
+
+@pytest.mark.asyncio
+async def test_text_continuation_starts_a_new_paragraph_on_all_reply_surfaces(tmp_path: Path) -> None:
+    """A provider paragraph boundary renders alike in live, collected, and team replies."""
+    config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
+    streaming = StreamingResponse(
+        target=MessageTarget.resolve("!room:localhost", None, "$src"),
+        config=config,
+        runtime_paths=runtime_paths_for(config),
+        **reply_hooks(),
+    )
+    deltas = (TextDelta("First."), TextDelta("\r\n", separate=True), TextDelta("Second.", separate=True))
+
+    async def stream() -> AsyncIterator[TextDelta]:
+        for delta in deltas:
+            yield delta
+
+    await _consume_streaming_chunks_for_test(_sending_client_mock(), stream(), streaming)
+    collected, _ = await collect_streamed_response_content(
+        stream(),
+        presentation=CollectedStreamPresentation(show_tool_calls=False),
+    )
+    team = TeamStreamPresentation.new(["alpha"], ["Alpha"], show_tool_calls=True)
+    for delta in deltas:
+        apply_team_event(team, delta)
+    assert streaming.accumulated_text == collected == team.consensus == "First.\n\nSecond."
 
 
 @pytest.mark.asyncio

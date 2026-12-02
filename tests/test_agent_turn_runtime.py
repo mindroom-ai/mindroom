@@ -32,6 +32,7 @@ from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND, ScheduledHistoryBudget
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.final_delivery import AwaitingApproval, Cancelled, Completed, FinalDeliveryOutcome
+from mindroom.goal_mode import COMPLETE_GOAL_TOOL_NAME, is_goal_completed, is_goal_mode_metadata
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.storage import new_scope_session, read_scope_state
 from mindroom.history.turn_recorder import TurnRecorder
@@ -1317,6 +1318,33 @@ async def test_a_later_attempt_of_a_turn_on_a_new_scope_replays_the_run_an_earli
     *_, last = reply.model.requests
     assert last.messages[-1].role == "user"
     assert [message.tool_call_id for message in last.messages if message.role == "tool"] == ["call_1", "call_2"]
+
+
+@pytest.mark.asyncio
+async def test_a_completed_goal_does_not_restart_after_model_switch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A model switch after completion starts a reporting attempt, not another goal."""
+    reply = _reply(
+        tmp_path,
+        monkeypatch,
+        [calls(tool_call(COMPLETE_GOAL_TOOL_NAME, "done"), _switch_now("switch")), answer("Done.")],
+        tools=("thread_model",),
+    )
+    with_current_room_member_access(reply.config)
+
+    await _stream(reply, goal_mode=True)
+
+    first, next_attempt = reply.model.requests
+    assert COMPLETE_GOAL_TOOL_NAME in {tool.name for tool in first.tools}
+    assert COMPLETE_GOAL_TOOL_NAME not in {tool.name for tool in next_attempt.tools}
+    original = _stored(reply)
+    assert is_goal_mode_metadata(original.metadata)
+    assert is_goal_completed(original)
+    session = reply.storage.load_session(SESSION_ID)
+    assert session is not None
+    assert not is_goal_mode_metadata(session.runs[-1].metadata)
 
 
 @pytest.mark.asyncio

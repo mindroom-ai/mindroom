@@ -130,6 +130,10 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
     ]
     assert _stages(agent.continue_after_text) == ["child_steering_continue_hook"]
     assert leader.continue_after_text == ()
+    assert agent.after_text_turn == leader.after_text_turn == ()
+    assert _stages(agent_loop_hooks(build, replace(turn, goal_mode=True)).after_text_turn) == [
+        "goal_continuation_hook",
+    ]
     assert agent.answer_tool_calls is not None
     assert leader.answer_tool_calls is not None
     assert agent.rewrite_tool_calls is resolve_call_tool_calls

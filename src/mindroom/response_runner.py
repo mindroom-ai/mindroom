@@ -58,6 +58,7 @@ from mindroom.final_delivery import (
     Suppression,
     TurnProgress,
 )
+from mindroom.goal_mode import GOAL_MODE_METADATA_KEY
 from mindroom.history.manual import resolve_manual_compaction_plan
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
 from mindroom.history.runtime import compact_scope_now
@@ -273,6 +274,8 @@ def _turn_run_metadata(request: ResponseRequest) -> dict[str, Any]:
     """
     envelope = request.response_envelope
     recorded = {**(request.matrix_run_metadata or {}), TURN_INTENT_RUN_METADATA_KEY: envelope.origin.intent.value}
+    if request.goal_mode:
+        recorded[GOAL_MODE_METADATA_KEY] = True
     if envelope.hook_source is not None:
         recorded[HOOK_SOURCE_RUN_METADATA_KEY] = envelope.hook_source
     return recorded
@@ -1235,6 +1238,7 @@ class ResponseRunner:
             thread_id=target.resolved_thread_id,
             requester_id=requester_id,
             matrix_run_metadata=_turn_run_metadata(request),
+            goal_mode=request.goal_mode,
             current_sender_id=request.response_envelope.origin.speaker_id,
             history_boundary_event_id=request.history_boundary_event_id,
             prompt_source_event_ids=request.prompt_source_event_ids,
@@ -1981,7 +1985,7 @@ class ResponseRunner:
                     history_scope=history_scope,
                     execution_identity=execution_identity,
                 )
-                if not isinstance(prepared, ResponseRequest):
+                if not isinstance(prepared, ResponseRequest) or prepared.rejection_message is not None:
                     return prepared
                 prepared = await self.deps.request_preparer.with_system_enrichment(
                     prepared,
@@ -2014,17 +2018,17 @@ class ResponseRunner:
             coroutine=prepare_turn(),
         )
         if isinstance(prepared_turn, ResponseRequest):
-            assert team is not None
-            assert team.rejection_message is not None
+            reason = prepared_turn.rejection_message or (None if team is None else team.rejection_message)
+            assert reason is not None
             # A rejection is the turn's settlement, not its preparation: its failure is no dispatch failure.
-            await self._settle_team_rejection(prepared_turn, team.rejection_message)
+            await self._settle_rejection(prepared_turn, reason, response_kind=response_kind)
             return Owned()
         return prepared_turn
 
-    async def _settle_team_rejection(self, request: ResponseRequest, reason: str) -> None:
-        """Answer a team turn with why it cannot run, as one final delivery."""
+    async def _settle_rejection(self, request: ResponseRequest, reason: str, *, response_kind: str) -> None:
+        """Answer a claimed turn with why it cannot run, as one final delivery."""
         target = request.response_envelope.target
-        lifecycle = self.locked.build_lifecycle(request, response_kind="team")
+        lifecycle = self.locked.build_lifecycle(request, response_kind=response_kind)
         progress = TurnProgress()
 
         async def deliver_rejection(message_id: str | None) -> FinalDeliveryOutcome:

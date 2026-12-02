@@ -291,12 +291,12 @@ class CollectedStreamPresentation:
         self.separate_next_text = at_marker or (self.separate_next_text and unchanged)
         self.response_text = content
 
-    def append_text(self, content: object | None) -> None:
+    def append_text(self, content: object | None, *, separate: bool = False) -> None:
         """Append one provider content delta when it is non-empty."""
         self.response_text = append_stream_text(
             self.response_text,
             content,
-            separate=self.separate_next_text,
+            separate=separate or self.separate_next_text,
         )
         if str(content or "").strip("\r\n"):
             self.separate_next_text = False

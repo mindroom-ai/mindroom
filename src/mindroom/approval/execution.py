@@ -33,6 +33,7 @@ from mindroom.delegation.execution import (
 )
 from mindroom.delegation.state import DelegationExecutor
 from mindroom.error_handling import StructuredReplyError
+from mindroom.goal_mode import is_goal_completed, is_goal_mode_metadata
 from mindroom.helper_usage import helper_usage_context
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.session_context import ScopeSessionContext
@@ -124,7 +125,7 @@ async def _collect_agent_continuation(
             if finished.collect(event):
                 continue
             if isinstance(event, TextDelta):
-                presentation.append_text(event.text)
+                presentation.append_text(event.text, separate=event.separate)
                 saw_content_delta = saw_content_delta or bool(event.text)
                 await presentation.publish(progress)
             elif isinstance(event, ToolStarted):
@@ -236,6 +237,7 @@ async def _continue_persisted_agent(
             )
 
         on_usage_updated = _note_resumed_usage
+    goal_mode = is_goal_mode_metadata(persisted.metadata)
     runner = ResumeRunner(
         build=build,
         config=config,
@@ -246,6 +248,7 @@ async def _continue_persisted_agent(
         steering=True,
         turn_recorder=turn_recorder,
         on_usage_updated=on_usage_updated,
+        goal_mode=goal_mode,
     )
     native_events, driver_calls = resume_from_approval(persisted, continuation.calls, runner)
     events = drive_delegation_stream(
@@ -299,6 +302,7 @@ async def _continue_persisted_agent(
         usage=response.metrics,
         status=response.status,
         tool_executions=collected.tool_executions,
+        goal_completed=goal_mode and is_goal_completed(response),
         completed_tools=tuple(presentation.tool_trace),
         build_run_metadata=partial(
             agent_run_metadata_content,
@@ -330,7 +334,13 @@ async def _continue_persisted_agent(
     prompt = "" if prompt_folded else continuation.request_body
     runtime_event = persisted_input.prompt_runtime_event or response_input.prompt_runtime_event
     meta = MessageMeta(runtime_event=runtime_event) if prompt and runtime_event is not None else EMPTY_META
-    ctx = _continuation_turn_context(continuation, model_name=model_name, metadata=response.metadata, prompt_meta=meta)
+    ctx = _continuation_turn_context(
+        continuation,
+        model_name=model_name,
+        metadata=response.metadata,
+        prompt_meta=meta,
+        goal_mode=goal_mode and not attempt.goal_completed,
+    )
     return await _stream_continuation_turn(
         ctx,
         presentation,
@@ -356,6 +366,7 @@ def _continuation_turn_context(
     model_name: str | None,
     metadata: dict[str, Any] | None,
     prompt_meta: MessageMeta = EMPTY_META,
+    goal_mode: bool = False,
 ) -> ResponseTurnContext:
     """Identify the resumed standard turn by the original response's sources."""
     return ResponseTurnContext(
@@ -371,6 +382,7 @@ def _continuation_turn_context(
         active_model_name=model_name,
         active_event_ids=frozenset(continuation.source_event_ids),
         prompt_meta=prompt_meta,
+        goal_mode=goal_mode,
     )
 
 
@@ -575,6 +587,8 @@ class AgentApprovalExecution:
         if telemetry is not None:
             telemetry.model_name = model.model_name
             await telemetry.observe_approval_resume(persisted, store)
+        # A CLI recovery reports the saved result in a fresh attempt; an exact resume retains its completion receipt.
+        goal_mode = is_goal_mode_metadata(persisted.metadata) and (cli_call is None or not is_goal_completed(persisted))
         build = await asyncio.to_thread(
             create_agent,
             continuation.entity_name,
@@ -593,6 +607,7 @@ class AgentApprovalExecution:
                 if cli_call is not None or (persisted.metadata or {}).get("agent_mode") == "minimal"
                 else "standard"
             ),
+            goal_mode=goal_mode,
             delegation_depth=cli_call.delegation_depth if cli_call is not None else 0,
             delegation_executor=DelegationExecutor(
                 run_child=run_delegated_child_response,

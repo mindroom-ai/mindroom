@@ -2069,6 +2069,8 @@ async def _consume_streaming_chunks(  # noqa: C901, PLR0912, PLR0915
             elif isinstance(chunk, TextDelta):
                 if chunk.text:
                     text_chunk = chunk.text
+                    if chunk.separate:
+                        streaming._separate_next_text = True
                 else:
                     _queue_delivery_request(delivery_queue, progress_hint=True)
                     continue

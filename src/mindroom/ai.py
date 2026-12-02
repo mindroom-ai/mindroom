@@ -51,6 +51,7 @@ from mindroom.execution_preparation import (
     transient_turn_messages,
 )
 from mindroom.failure_text import failure_text
+from mindroom.goal_mode import goal_mode_enrichment_item, is_goal_completed, with_goal_mode_metadata
 from mindroom.history.interrupted_replay import TurnInput, stored_turn_input
 from mindroom.history.mid_turn_compaction import without_run_usage
 from mindroom.history.native import with_native_history
@@ -608,6 +609,7 @@ def _agent_loop_hooks(
             pruned_tool_output_version=prepared.prepared_history.pruned_tool_output_version,
             on_usage_updated=on_usage_updated,
             execution_identity=ctx.execution_identity,
+            goal_mode=ctx.goal_mode,
         ),
         participation=ctx.participation,
         skill_review_capture=ctx.skill_review_capture,
@@ -917,7 +919,11 @@ async def _turn_model_and_provider(
     # A mismatch falls back to generic create_agent. Voice turns have no thread ID and pass the same
     # explicit model to the cache and the turn.
     reusable_build = ctx.reusable_build
-    if reusable_build is not None and reusable_build.model_name in (None, runtime_model.model_name):
+    if (
+        not ctx.goal_mode
+        and reusable_build is not None
+        and reusable_build.model_name in (None, runtime_model.model_name)
+    ):
         return runtime_model, reusable_build.spec.model, reusable_build
     provider = await asyncio.to_thread(
         provider_registry.build_model_provider,
@@ -983,6 +989,7 @@ async def _prepare_agent_and_prompt(
                 tool_names=ctx.tool_names,
                 worker_sandbox=ctx.worker_sandbox,
                 include_tool_output_lookup=owns_scoped_replay,
+                goal_mode=ctx.goal_mode,
                 delegation_executor=DelegationExecutor(
                     run_child=run_delegated_child_response,
                     run_direct_child=run_delegated_child_response,
@@ -1157,7 +1164,10 @@ async def _prepare_agent_run_context(
         current_prompt_is_structured=continuation.active_current_prompt_is_structured,
         active_model_name=model_name,
         reusable_build=ctx.reusable_build if model_name == ctx.active_model_name else None,
+        goal_mode=ctx.goal_mode and not continuation.goal_completed,
     )
+    if ctx.goal_mode:
+        ctx = replace(ctx, system_enrichment_items=(*ctx.system_enrichment_items, goal_mode_enrichment_item()))
     pipeline_timing = ctx.pipeline_timing
     if pipeline_timing is not None:
         pipeline_timing.mark("ai_prepare_start", overwrite=True)
@@ -1190,7 +1200,10 @@ async def _prepare_agent_run_context(
         thread_id=ctx.thread_id,
         requester_id=ctx.requester_id,
         correlation_id=ctx.correlation_id,
-        extra_metadata=deep_merge_metadata(without_run_usage(ctx.matrix_run_metadata), run_extra_content),
+        extra_metadata=with_goal_mode_metadata(
+            deep_merge_metadata(without_run_usage(ctx.matrix_run_metadata), run_extra_content),
+            goal_mode=ctx.goal_mode,
+        ),
     )
     if ctx.agent_mode == "minimal":
         metadata = dict(metadata or {}) | {"agent_mode": "minimal"}
@@ -1436,7 +1449,7 @@ async def _process_stream_events(  # noqa: C901, PLR0912
                     state.first_token_logged = True
                     if pipeline_timing is not None:
                         pipeline_timing.mark("model_first_token")
-                state.assistant_text += event.text
+                state.assistant_text = append_stream_text(state.assistant_text, event.text, separate=event.separate)
                 yield event
                 continue
 
@@ -1746,6 +1759,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 attempt_run_id=attempt.run_id,
                 usage=record.metrics,
                 tool_executions=tuple(record.tools or ()),
+                goal_completed=run_context.turn.goal_mode and is_goal_completed(record),
                 # The reload's stop ends the turn, also when a model switch in the same batch asked for another attempt.
                 control_calls=() if stopped else control_calls,
                 completed_tools=tuple(state.completed_tools),

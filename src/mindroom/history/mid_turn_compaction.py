@@ -54,6 +54,7 @@ from mindroom.history.types import owner_scope
 from mindroom.hooks import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
 from mindroom.llm.messages import (
     is_consumable_runtime_event,
+    is_goal_continuation_notice,
     is_media_follow_up,
     is_queued_notice_message,
     is_standing_turn_context,
@@ -777,7 +778,7 @@ def _layout(messages: list[Message], prompt_id: str | None, *, scoped: bool) -> 
             history.extend(exchange)
         elif is_queued_notice_message(head):
             after_summary.extend(exchange)
-        elif is_consumable_runtime_event(head):
+        elif is_consumable_runtime_event(head) or is_goal_continuation_notice(head):
             (after_summary if index > last_answer else folded).extend(exchange)
         elif head is prompt or is_standing_turn_context(head):
             before_summary.extend(exchange)
@@ -820,7 +821,14 @@ def _exchanges(messages: Sequence[Message]) -> list[list[Message]]:
 def _current_prompt(messages: Sequence[Message], prompt_id: str | None) -> Message | None:
     """Return the turn's current user message: the one bound by id, else the first stored user message of the turn."""
     if prompt_id is not None:
-        return next((message for message in reversed(messages) if message.id == prompt_id), None)
+        return next(
+            (
+                message
+                for message in reversed(messages)
+                if message.id == prompt_id and not is_goal_continuation_notice(message)
+            ),
+            None,
+        )
     return next(
         (
             message
@@ -830,6 +838,7 @@ def _current_prompt(messages: Sequence[Message], prompt_id: str | None) -> Messa
             and not message.is_turn_context
             and not is_compaction_summary(message)
             and not is_queued_notice_message(message)
+            and not is_goal_continuation_notice(message)
             and (not is_consumable_runtime_event(message) or message.meta.runtime_event == "wake")
             and not is_own_thread_message(message)
             and not is_media_follow_up(message)

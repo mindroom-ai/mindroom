@@ -83,6 +83,8 @@ _COMMAND_DOCS = {
     CommandType.E2EE: ("/e2ee", "Show encryption diagnostics for this room"),
     CommandType.HI: ("/hi", "Show welcome message"),
 }
+_TURN_MODIFIER_DOCS = {"goal": ("/goal <task>", "Keep working on a task until the agent calls `complete_goal`")}
+_GOAL_PATTERN = re.compile(r"^[/!]goal(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 _WELCOME_COMMAND_TYPES = (CommandType.HI, CommandType.LIST_SCHEDULES, CommandType.HELP)
 _MAX_LEADING_MENTIONS = 16
 _COMPACT_COMMAND_DOC_OVERRIDES = {
@@ -157,16 +159,36 @@ class Command:
     raw_text: str
 
 
-def _without_leading_mentions(text: str, names: tuple[str, ...]) -> str:
+def _without_leading_mentions(text: str, names: tuple[str, ...], *, require_at_sign: bool = False) -> str:
     """Return a command without the mentions before it, which aim it: `@Research Expert !model`."""
     rest = text
     for _ in range(_MAX_LEADING_MENTIONS):
+        if require_at_sign and not rest.startswith("@"):
+            break
         body = rest.removeprefix("@")
         spans = [len(n) for n in names if body[: len(n)].lower() == n.lower() and body[len(n) :][:1].isspace()]
         if not spans:
             break
         rest = body[max(spans) :].lstrip()
     return rest if rest.startswith(("!", "/")) else text
+
+
+@dataclass(frozen=True, slots=True)
+class GoalInvocation:
+    """Model-facing task text and whether the user omitted the task."""
+
+    prompt: str
+    is_bare: bool
+
+
+def parse_goal_invocation(message: str, mention_names: tuple[str, ...] = ()) -> GoalInvocation | None:
+    """Remove the goal token while keeping any addressing mentions and the task's text."""
+    text = message.removeprefix(VOICE_PREFIX)
+    rest = _without_leading_mentions(text, mention_names, require_at_sign=True)
+    if (match := _GOAL_PATTERN.fullmatch(rest)) is None:
+        return None
+    body = match.group(1) or ""
+    return GoalInvocation(text.removesuffix(rest) + body, is_bare=not body.strip())
 
 
 class _CommandParser:
@@ -217,6 +239,8 @@ class _CommandParser:
             Parsed command or None if no command found
 
         """
+        if parse_goal_invocation(message, mention_names) is not None:
+            return None  # A turn modifier, not a command.
         raw_text = _without_leading_mentions(message.strip().removeprefix(VOICE_PREFIX), mention_names)
         # `/cmd` parses like `!cmd`, but only a known command: other `/` text (paths, `/s`) is conversation.
         is_slash = raw_text.startswith("/")
@@ -295,7 +319,7 @@ class _CommandParser:
         )
 
 
-def get_command_help(topic: str | None = None) -> str:  # noqa: C901, PLR0911
+def get_command_help(topic: str | None = None) -> str:  # noqa: C901, PLR0911, PLR0912
     """Get help text for commands.
 
     Args:
@@ -510,8 +534,17 @@ How it works:
 - Other people in the thread still approve their own calls
 - `/auto_approve off` does not stop auto-approval started from an approval card; stop that on the card"""
 
-    # General help - dynamically generated from COMMAND_DOCS
-    commands_text = "\n".join(_get_command_entries(format_code=True))
+    if topic is not None and topic.lower() == "goal":
+        return """**Goal Mode**
+
+Usage: `/goal <task>` or `!goal <task>`
+
+The agent keeps working until it calls `complete_goal` or reaches a run limit.
+Use a mention to choose an agent as you would for any other message. Normal tool approvals still apply."""
+
+    command_entries = _get_command_entries(format_code=True)
+    command_entries.extend(_format_command_entry(*entry, format_code=True) for entry in _TURN_MODIFIER_DOCS.values())
+    commands_text = "\n".join(command_entries)
 
     return f"""**Available Commands**
 

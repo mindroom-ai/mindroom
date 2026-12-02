@@ -16,7 +16,7 @@ from mindroom.authorization import (
 from mindroom.commands.desktop_commands import desktop_room_agent
 from mindroom.commands.parsing import CommandType
 from mindroom.config.judgment_resolution import participation as agent_participation
-from mindroom.constants import ROUTER_AGENT_NAME, RuntimePaths
+from mindroom.constants import GOAL_USAGE_NOTICE, ROUTER_AGENT_NAME, RuntimePaths
 from mindroom.contacts.turns import contact_room, unmentioned_message_answerer
 from mindroom.dispatch_source import ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND, ScheduledHistoryBudget
 from mindroom.entity_resolution import entity_identity_registry
@@ -99,6 +99,9 @@ class PreparedDispatch:
     source_thread_id: str | None = None
     scheduled_history_budget: ScheduledHistoryBudget | None = None
     scheduled_model: str | None = None
+    goal_mode: bool = False
+    goal_is_bare: bool = False
+    routed_human: str | None = None
 
     def __post_init__(self) -> None:
         """Require the prepared envelope and dispatch target to describe the same delivery."""
@@ -777,6 +780,8 @@ class TurnPolicy:
                 has_active_response_for_target=has_active_response_for_target,
             )
             if action.kind != "skip":
+                if dispatch.goal_is_bare:
+                    action = ResponseAction(kind="reject", rejection_message=GOAL_USAGE_NOTICE)
                 return DispatchPlan(kind="respond", response_action=action)
         return await self._plan_routing(room, dispatch, has_explicit_team_request=explicit_members is not None)
 

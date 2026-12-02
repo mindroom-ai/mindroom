@@ -237,6 +237,8 @@ class ResumeRunner:
     turn_recorder: TurnRecorder | None = None
     steering: bool = False
     """Whether the resumed run owns its reply, as a top-level approval's does; a delegated child's does not."""
+    goal_mode: bool = False
+    """Whether the resumed reply was explicitly a goal turn."""
     checkpoints: bool = False
     """Whether the resume saves checkpoints: a paused reply's approval settles from the paused row, so its does not."""
     on_usage_updated: Callable[[AnyRunRecord, Sequence[Message]], None] | None = None
@@ -271,6 +273,7 @@ class ResumeRunner:
                 checkpoints=self.checkpoints,
                 on_usage_updated=_note_usage if on_usage is not None else None,
                 pruned_tool_output_version=offered_tool_output_version(self.build.spec),
+                goal_mode=self.goal_mode,
             ),
             steering=self.steering,
         )
