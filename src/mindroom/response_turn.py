@@ -520,6 +520,8 @@ class TurnResume:
     attempt: CompletedAttempt | None = None
     continuation_count: int = 0
     prior_usage: Mapping[str, RunMetrics] = field(default_factory=dict)
+    # Approval continuations must not read disk folds before pending redactions are applied.
+    include_folded_tool_outputs: bool = True
 
 
 @dataclass(frozen=True)

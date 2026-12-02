@@ -25,6 +25,7 @@ from mindroom.history.compaction import (
     projected_messages_transcript,
     scope_usage_recorder,
 )
+from mindroom.history.context_gauge import context_gauge
 from mindroom.history.conversation_text import is_own_thread_message
 from mindroom.history.message_content import has_in_turn_fallback
 from mindroom.history.policy import resolve_history_preparation_inputs
@@ -124,9 +125,30 @@ class _MidTurnCompaction:
     allow_tool_output_pruning: bool
     pruned_tool_output_version: int
     on_handoff_folded: Callable[[], None] | None = None
+    compact_context_available: bool = False
     # Set when compaction failed or cannot bring the request under the limit; this run is not compacted again. An
     # approval resume builds a new hook, so it may try once more.
     stopped: bool = False
+
+    def maybe_emit_gauge(self, state: LoopState, size: RequestSize, policy: _Policy, *, trigger: int) -> None:
+        # A member's compact_context call compacts the team leader's request, not its own.
+        if not self.compact_context_available or state.run.history_scope not in (None, self.scope):
+            return
+        request = state.request()
+        warning = policy.inputs.execution_plan.trigger_tokens
+        if (native := request.native_compaction) is not None and native.threshold is not None:
+            warning = native.threshold
+        notice = context_gauge(
+            request,
+            size,
+            self.model,
+            warn_trigger=min(trigger, warning) if warning is not None else trigger,
+            fold_trigger=trigger,
+            limit=policy.limit,
+            session=scope_fold[1] if (scope_fold := self.scope_fold) is not None else None,
+        )
+        if notice is not None:
+            state.messages.append(notice)
 
     @property
     def scope_fold(self) -> tuple[ConversationStore, ConversationSession] | None:
@@ -186,6 +208,7 @@ def mid_turn_compaction_hook(
     allow_tool_output_pruning: bool = True,
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION,
     on_handoff_folded: Callable[[], None] | None = None,
+    compact_context_available: bool = False,
 ) -> BeforeRequestHook:
     """Return the pre-request hook that compacts one run's long turn before a request that would exceed its window.
 
@@ -223,6 +246,7 @@ def mid_turn_compaction_hook(
         allow_tool_output_pruning=allow_tool_output_pruning,
         pruned_tool_output_version=pruned_tool_output_version,
         on_handoff_folded=on_handoff_folded,
+        compact_context_available=compact_context_available,
     )
 
     async def hook(state: LoopState) -> RequestDecision:
@@ -289,7 +313,7 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
     if scope_fold is not None:
         store, session = scope_fold
         remember_fork_frame(warm_frame_key(store.path, owner_scope(session), session.session_id), live_request)
-    requested = _consume_request(state.run.compaction_requests, compaction.scope)
+    requested, focus = _consume_request(state.run.compaction_requests, compaction.scope)
     if (compaction.stopped and not requested) or (policy := compaction.policy) is None:
         return
     if not requested and (not policy.inputs.execution_plan.automatic_compaction or policy.limit is None):
@@ -297,24 +321,26 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
     # Sizing can tokenize the whole request, so it stays off the event loop that serves every room.
     request_size = await asyncio.to_thread(policy.sizer.size, live_request)
     trigger = _mid_turn_trigger(policy, live_request)
-    if not requested and (
-        trigger is None
-        or request_size.tokens <= trigger
-        or (
-            scope_fold is not None
-            and await _prune_before_fold(
-                policy,
-                state,
-                scope_fold,
-                live_request,
-                request_size,
-                trigger=trigger,
-                allowed=compaction.allow_tool_output_pruning,
-                pruned_tool_output_version=compaction.pruned_tool_output_version,
+    if not requested:
+        if trigger is None:
+            return
+        if request_size.tokens > trigger and scope_fold is not None:
+            request_size = (
+                await _prune_before_fold(
+                    policy,
+                    state,
+                    scope_fold,
+                    live_request,
+                    request_size,
+                    trigger=trigger,
+                    allowed=compaction.allow_tool_output_pruning,
+                    pruned_tool_output_version=compaction.pruned_tool_output_version,
+                )
+                or request_size
             )
-        )
-    ):
-        return
+        if request_size.tokens <= trigger:
+            compaction.maybe_emit_gauge(state, request_size, policy, trigger=trigger)
+            return
     layout = _layout(messages, compaction.prompt_id, scoped=scope_fold is not None)
     if not layout.folded and all(is_compaction_summary(message) for message in layout.history):
         # Nothing but an earlier summary would fold, so compacting again cannot shrink the request.
@@ -334,13 +360,29 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
             replace(state.request(rewritten), native_compaction=None),
         ),
         hook_mode=hook_mode,
+        focus=focus,
     )
     if fold is None:
         compaction.stopped = True
         return
+    await _finish_fold(compaction, state, policy, fold, folded_messages=layout.folded, requested=requested)
+
+
+async def _finish_fold(
+    compaction: _MidTurnCompaction,
+    state: LoopState,
+    policy: _Policy,
+    fold: _Fold,
+    *,
+    folded_messages: Sequence[Message],
+    requested: bool,
+) -> None:
     _require_fit(policy, fold.rewritten_tokens, fold.summary_message)
     if fold.commit is not None:
         await fold.commit()
+    if state.run.tool_output_reader is not None:
+        # The scoped checkpoint is still cancelled on disk, so only this run can recall its new folds yet.
+        state.run.tool_output_reader.remember_folded(folded_messages)
     _disable_native_compaction(
         state,
         requested=requested,
@@ -366,7 +408,7 @@ async def _prune_before_fold(
     trigger: int,
     allowed: bool,
     pruned_tool_output_version: int,
-) -> bool:
+) -> RequestSize | None:
     store, session = scope_fold
     if has_in_turn_fallback(state.messages) or not can_prune_tool_outputs(
         policy.sizer.model,
@@ -374,15 +416,15 @@ async def _prune_before_fold(
         session.runs,
         allowed=allowed,
     ):
-        return False
+        return None
     pruned = read_scope_state(session).pruned_tool_output_map()
     if not (candidates := select_mid_turn_tier1_prune_ids(state.messages, already_pruned=pruned)):
-        return False
+        return None
     visible_runs = scope_visible_runs(session)
     # Replay can strip media that made a stored result ineligible for sticky pruning.
     eligible = {msg.id for run in visible_runs for msg in run.messages if is_prunable_tool_output(msg)}
     if not (ids := tuple(result_id for result_id in candidates if result_id in eligible)):
-        return False
+        return None
     messages = apply_pruned_tool_outputs(state.messages, dict.fromkeys(ids, pruned_tool_output_version))
     trial_request = replace(state.request(messages), native_compaction=None)
     trial = await asyncio.to_thread(policy.sizer.size_after_pruning, live_request, before, trial_request)
@@ -393,7 +435,7 @@ async def _prune_before_fold(
         limit_tokens=None,
         allows_prefix_mutation=before.cache.allows_prefix_mutation,
     ):
-        return False
+        return None
     live_ids = live_tool_output_ids(visible_runs)
     update = partial(
         update_pruned_tool_outputs,
@@ -406,7 +448,7 @@ async def _prune_before_fold(
         await run_session_storage_operation(lambda: store, update)
     except Exception:
         logger.warning("Could not persist mid-turn tool output pruning", run_id=state.record.run_id, exc_info=True)
-        return False
+        return None
     state.messages[:] = messages
     state.request_template = replace(state.request_template, native_compaction=None)
     scope = owner_scope(session)
@@ -419,14 +461,16 @@ async def _prune_before_fold(
         trial.tokens,
         before.cache,
     )
-    return True
+    return trial
 
 
-def _consume_request(requests: set[HistoryScope] | None, scope: HistoryScope) -> bool:
+def _consume_request(
+    requests: dict[HistoryScope, str | None] | None,
+    scope: HistoryScope,
+) -> tuple[bool, str | None]:
     if requests is None or scope not in requests:
-        return False
-    requests.discard(scope)
-    return True
+        return False, None
+    return True, requests.pop(scope)
 
 
 def _disable_native_compaction(state: LoopState, *, requested: bool, client_triggered: bool) -> None:
@@ -476,6 +520,7 @@ async def _summarize(
     size_request: Callable[[list[Message]], int],
     *,
     hook_mode: CompactionMode = "auto",
+    focus: str | None = None,
 ) -> _Fold | None:
     """Fold the history and every exchange of the turn into a summary and rewrite the request.
 
@@ -506,6 +551,7 @@ async def _summarize(
                     session_id=record.session_id or "",
                     scope=compaction.scope,
                     on_usage=_summary_usage_recorder(compaction, record),
+                    focus=focus,
                 ),
                 layout.previous_run_local_summary,
                 snapshots,
@@ -581,6 +627,7 @@ async def _summarize(
             session=session,
             max_summary_tokens=None if policy.limit is None else policy.limit - kept_tokens,
             hook_mode=hook_mode,
+            focus=focus,
         )
     except Exception:
         logger.exception("Mid-turn compaction failed; continuing without it", run_id=record.run_id)
@@ -602,6 +649,7 @@ async def _compact_scope(
     session: ConversationSession,
     max_summary_tokens: int | None,
     hook_mode: CompactionMode = "auto",
+    focus: str | None = None,
 ) -> _Fold | None:
     """Append one summary row to ``session``'s scope, covering its runs after the latest row and this run's exchanges.
 
@@ -676,6 +724,7 @@ async def _compact_scope(
                 runtime_paths=compaction.runtime_paths,
                 session_id=session.session_id,
                 scope=scope,
+                focus=focus,
                 # A first turn's fold records its summary usage before any run of the conversation is stored.
                 on_usage=scope_usage_recorder(
                     store,

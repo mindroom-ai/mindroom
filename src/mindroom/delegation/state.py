@@ -468,10 +468,12 @@ class ChildResponseRunner(Protocol):
         runtime_paths: RuntimePaths,
         refresh_scheduler: KnowledgeRefreshScheduler | None,
         prior_usage: Mapping[str, RunMetrics] | None = None,
+        include_folded_tool_outputs: bool = True,
     ) -> str:
         """Execute a child response in its retained scope, reporting exact run IDs.
 
         ``prior_usage`` is the usage of the child's turn before this response, by run id, which its runs' records carry.
+        ``include_folded_tool_outputs`` stays false for replacement attempts in an approval continuation.
         """
         ...
 

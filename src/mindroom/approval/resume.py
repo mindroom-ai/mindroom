@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal import ApprovalCall
+    from mindroom.history.tool_output_lookup import ToolOutputReader
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import HistoryScope, ResolvedHistorySettings, ResolvedReplayPlan
     from mindroom.llm.events import RunEvent
@@ -96,7 +97,8 @@ def resume_inputs(
     user_id: str | None,
     model_name: str,
     history_scope: HistoryScope | None,
-    compaction_requests: set[HistoryScope] | None = None,
+    compaction_requests: dict[HistoryScope, str | None] | None = None,
+    tool_output_reader: ToolOutputReader | None = None,
 ) -> tuple[list[Message], Callable[[str], RunContext]]:
     """Return the resume request of ``paused`` where ``storage`` stores it, and the context of its resumed run.
 
@@ -115,8 +117,8 @@ def resume_inputs(
             session=session,
             history_scope=history_scope,
             model_name=model_name,
-            compaction_requests=set() if compaction_requests is None else compaction_requests,
-            tool_output_reader=bind_tool_output_reader(storage),
+            compaction_requests={} if compaction_requests is None else compaction_requests,
+            tool_output_reader=tool_output_reader or bind_tool_output_reader(storage, replay_plan=plan),
         ),
     )
 
@@ -134,7 +136,8 @@ def resume_from_session(
     persist: Persist[RunRecord],
     request_template: ModelRequest,
     model_name: str,
-    compaction_requests: set[HistoryScope] | None = None,
+    compaction_requests: dict[HistoryScope, str | None] | None = None,
+    tool_output_reader: ToolOutputReader | None = None,
 ) -> AsyncIterator[RunEvent]:
     """Resume ``paused`` where ``storage`` stores it with ``decisions``: the history ``plan`` replays, then the request.
 
@@ -151,6 +154,7 @@ def resume_from_session(
         model_name=model_name,
         history_scope=None,
         compaction_requests=compaction_requests,
+        tool_output_reader=tool_output_reader,
     )
     return resume_agent(
         spec,
@@ -235,6 +239,7 @@ class ResumeRunner:
     storage: RunStorage
     user_id: str | None
     turn_recorder: TurnRecorder | None = None
+    replay_stored_history: bool = True
     steering: bool = False
     """Whether the resumed run owns its reply, as a top-level approval's does; a delegated child's does not."""
     continue_after_text: tuple[ContinueAfterTextHook, ...] = ()
@@ -245,11 +250,20 @@ class ResumeRunner:
 
     @cached_property
     def _replay_plan(self) -> ResolvedReplayPlan:
-        return configured_replay_plan(history_settings=self.build.history_settings, estimated_tokens=0)
+        return configured_replay_plan(
+            history_settings=self.build.history_settings,
+            estimated_tokens=0,
+            add_history_to_context=self.replay_stored_history,
+        )
 
     @cached_property
-    def _compaction_requests(self) -> set[HistoryScope]:
-        return set()
+    def _compaction_requests(self) -> dict[HistoryScope, str | None]:
+        return {}
+
+    @cached_property
+    def _tool_output_reader(self) -> ToolOutputReader:
+        # Live delegations keep this run's new folds, but approval entry must not expose earlier disk folds.
+        return bind_tool_output_reader(self.storage, replay_plan=self._replay_plan)
 
     @cached_property
     def _hooks(self) -> LoopHooks:
@@ -303,6 +317,7 @@ class ResumeRunner:
             request_template=template,
             model_name=self.model_name,
             compaction_requests=self._compaction_requests,
+            tool_output_reader=self._tool_output_reader,
         )
         return with_resumed_turn_log_context(events)
 

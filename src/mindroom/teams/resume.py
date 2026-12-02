@@ -29,6 +29,7 @@ from mindroom.helper_usage import helper_usage_context
 from mindroom.history.native import restore_native_history, with_native_history
 from mindroom.history.replay import configured_replay_plan
 from mindroom.history.session_context import load_scope_session, resolve_bound_team_scope
+from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.hooks import render_system_enrichment_block
 from mindroom.llm.provider import ModelRequest, RequestOverrides
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
@@ -377,6 +378,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
     quiet: bool,
     live_ai_run: ReplyAiRunProgress | None = None,
     telemetry: TurnTelemetry | None = None,
+    replay_stored_history: bool = True,
 ) -> CompletedApprovalRun | PausedAttempt:
     """Rebuild a team and continue its exact persisted paused run.
 
@@ -495,7 +497,11 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             runtime_model_name=model_name,
             prepared_history=None,
         )
-        plan = configured_replay_plan(history_settings=built.history_settings, estimated_tokens=0)
+        plan = configured_replay_plan(
+            history_settings=built.history_settings,
+            estimated_tokens=0,
+            add_history_to_context=replay_stored_history,
+        )
         # The resumed turn goes on from what its subagents had cost before the pause, and its reply reports it.
         subagent_cost = SubagentCost.from_metadata(persisted.metadata)
         leader = LeaderRun(
@@ -524,6 +530,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
                 native,
             ),
             model_name=model_name,
+            tool_output_reader=bind_tool_output_reader(storage, replay_plan=plan),
             on_usage_updated=seed_team_resume_ai_run(
                 live_ai_run,
                 config=config,

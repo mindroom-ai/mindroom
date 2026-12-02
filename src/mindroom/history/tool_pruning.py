@@ -43,7 +43,7 @@ PRUNED_TOOL_OUTPUT_VERSION = 2
 SUPPORTED_PRUNED_TOOL_OUTPUT_VERSIONS = frozenset({1, 2})
 TOOL_OUTPUT_PRUNE_MIN_BYTES = 2_048
 _SAVED_OUTPUT_KEY = "mindroom_tool_output"
-_PROTECTED_TOOL_NAMES = frozenset({"tool_search"})
+_PROTECTED_TOOL_NAMES = frozenset({"tool_search", "read_tool_output"})
 _PLACEHOLDER = "[Earlier tool output omitted from replay ("
 _SHELL_RESULT_HEADER = r"(?:\[worker: [^\n]*\]\n)?(?:(?:Exit code -?[0-9]+|Stopped after [0-9.e+-]+s\.)\n)?"
 # LEGACY_COMPAT: Plain-text shell spill receipts (introduced in v2026.11.716).
@@ -96,7 +96,7 @@ def _looks_like_saved_output(text: str) -> bool:
     )
 
 
-def _prunable_text(message: Message) -> str | None:
+def _prunable_text(message: Message, *, min_bytes: int = TOOL_OUTPUT_PRUNE_MIN_BYTES) -> str | None:
     text = message.content
     if (
         message.role == "tool"
@@ -105,7 +105,7 @@ def _prunable_text(message: Message) -> str | None:
         and isinstance(text, str)
         and message.tool_name not in _PROTECTED_TOOL_NAMES
         and not (message.images or message.audio or message.videos or message.files)
-        and _byte_size(text) >= TOOL_OUTPUT_PRUNE_MIN_BYTES
+        and (not min_bytes or _byte_size(text) >= min_bytes)
         and _RENDERED.match(text) is None
     ):
         return text
@@ -123,9 +123,9 @@ def is_prunable_tool_output(message: Message) -> bool:
     )
 
 
-def is_inline_prunable_tool_output(message: Message) -> bool:
-    """Return whether pruning can replace this inline text with a reference to the logged result."""
-    text = _prunable_text(message)
+def is_inline_prunable_tool_output(message: Message, *, folded: bool = False) -> bool:
+    """Return whether this is recallable inline text; folded results need not meet the pruning size floor."""
+    text = _prunable_text(message, min_bytes=0 if folded else TOOL_OUTPUT_PRUNE_MIN_BYTES)
     return text is not None and _tool_output_source(text) == "inline"
 
 

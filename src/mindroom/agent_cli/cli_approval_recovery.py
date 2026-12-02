@@ -137,7 +137,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         metadata=deepcopy(persisted.metadata),
         model_name=active_model_name,
         compaction_requests=None,
-        tool_output_reader=bind_tool_output_reader(storage),
+        tool_output_reader=bind_tool_output_reader(None if continuation.history_replay_disabled else storage),
     )
     turn = ResponseTurnContext(
         entity_label=continuation.entity_name,
@@ -151,6 +151,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         matrix_run_metadata=deepcopy(persisted.metadata),
         owner_run=restore_owner_run(persisted) if payload.delegation_depth == 0 else None,
         agent_mode="minimal",
+        scheduled_history_budget=continuation.scheduled_history_budget,
     )
     resources = AsyncExitStack()
     catalog: PreparedAgentToolCatalog | None = None

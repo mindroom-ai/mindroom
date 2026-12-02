@@ -629,6 +629,40 @@ def seed_pending_idle_compaction(storage: ConversationStore, session: Conversati
     return pending
 
 
+def seed_folded_tool_output(
+    storage: ConversationStore,
+    session_id: str,
+    scope: HistoryScope,
+    output: Message,
+    *,
+    metadata: dict[str, Any] | None = None,
+) -> ConversationSession:
+    """Seed one completed run and cover it with a summary, leaving only disk recall for its tool output."""
+    run_id = "previous-turn"
+    run = (
+        _completed_run(run_id, agent_id=scope.scope_id, messages=[output])
+        if scope.kind == "agent"
+        else _completed_team_run(run_id, team_id=scope.scope_id, messages=[output])
+    )
+    run.session_id = session_id
+    run.metadata = metadata
+    session = new_scope_session(session_id=session_id, scope=scope)
+    storage.save_run(session, run, record_usage=False)
+    assert (
+        summary_rows.append_summary(
+            storage,
+            session_id=session_id,
+            scope_key=scope.key,
+            based_on=None,
+            covered=summary_rows.covered_runs(storage, session_id=session_id, run_ids=[run_id]),
+            summary="Earlier work was summarized.",
+            session=session,
+        )
+        is not None
+    )
+    return session
+
+
 def store_fold(
     storage: ConversationStore,
     session_id: str,
@@ -775,6 +809,7 @@ class SummaryCalls:
     """
 
     inputs: list[str] = field(default_factory=list)
+    prompts: list[str] = field(default_factory=list)
     fail: bool = False
     cancel: bool = False
     summary: str | None = None
@@ -784,13 +819,14 @@ class SummaryCalls:
         *,
         model: ModelProvider,
         summary_input: str,
-        summary_prompt: str,  # noqa: ARG002
+        summary_prompt: str,
         timeout_seconds: float,  # noqa: ARG002
         on_usage: SummaryUsageRecorder | None = None,
         keep_thinking_setting: bool = False,  # noqa: ARG002
         allow_transient_fallback: bool = False,  # noqa: ARG002
     ) -> str:
         self.inputs.append(summary_input)
+        self.prompts.append(summary_prompt)
         if on_usage is not None:
             await on_usage(model.identity, MessageMetrics(tokens=TokenCounts(input_tokens=7, output_tokens=3)))
         if self.cancel:

@@ -626,7 +626,7 @@ async def _clear_manual_compaction_request(
 ) -> None:
     """Clear the manual compaction request this run read in ``state``, if it read one.
 
-    The request is one flag, so a request written after this run read it clears with it.
+    The flag and its focus clear together, including any request written after this run read them.
     """
     if state.force_compact_before_next_run:
         await run_session_storage_operation(
@@ -904,6 +904,7 @@ async def _compact_stored_scope(
                     session_id=session.session_id,
                     scope=owner_scope(session),
                     on_usage=scope_usage_recorder(storage, session.session_id),
+                    focus=state.compaction_focus,
                 ),
                 available_history_budget=history_budget,
                 max_summary_tokens=max_summary_tokens,
@@ -1071,7 +1072,7 @@ def _prepare_scope_state_for_run(
     state = read_scope_state(session)
     if state.force_compact_before_next_run and not execution_plan.text_compaction_available:
         set_force_compaction(storage, session=session, forced=False)
-        state = replace(state, force_compact_before_next_run=False)
+        state = replace(state, force_compact_before_next_run=False, compaction_focus=None)
         logger.warning(
             "Forced compaction skipped because text compaction is unavailable",
             session_id=session.session_id,

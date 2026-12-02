@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any
 from mindroom.agent_loop.spec import RunContext
 from mindroom.ai_run_metadata import prior_usage_by_run
 from mindroom.approval.resume import resume_inputs
-from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.llm.usage import team_run_usage
 from mindroom.run_storage import persist_into
 from mindroom.teams.runtime import continue_team, run_team
@@ -24,6 +23,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import LoopHooks
     from mindroom.config.main import Config
     from mindroom.delegation.cost import SubagentCost
+    from mindroom.history.tool_output_lookup import ToolOutputReader
     from mindroom.history.types import HistoryScope, PreparedHistoryState, ResolvedReplayPlan
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest
@@ -48,8 +48,11 @@ class LeaderRun:
     hooks: LoopHooks
     request_template: ModelRequest
     model_name: str
-    compaction_requests: set[HistoryScope] = field(default_factory=set)
+    tool_output_reader: ToolOutputReader
+    compaction_requests: dict[HistoryScope, str | None] = field(default_factory=dict)
     on_usage_updated: TeamUsageHook | None = None
+    # Shared by start and same-turn resumes only; approval recovery constructs a new LeaderRun.
+    _member_tool_output_readers: dict[str, ToolOutputReader] = field(default_factory=dict, init=False, repr=False)
 
     def start(
         self,
@@ -72,12 +75,13 @@ class LeaderRun:
                 history_scope=self.storage.scope,
                 model_name=self.model_name,
                 compaction_requests=self.compaction_requests,
-                tool_output_reader=bind_tool_output_reader(self.storage),
+                tool_output_reader=self.tool_output_reader,
             ),
             hooks=self.hooks,
             persist=persist_into(records, self.storage, on_saved=acknowledge_saved_run),
             request_template=self.request_template,
             on_usage_updated=self.on_usage_updated,
+            member_tool_output_readers=self._member_tool_output_readers,
         )
 
     def resume(
@@ -99,6 +103,7 @@ class LeaderRun:
             model_name=self.model_name,
             history_scope=self.storage.scope,
             compaction_requests=self.compaction_requests,
+            tool_output_reader=self.tool_output_reader,
         )
         return continue_team(
             self.built.spec,
@@ -110,6 +115,7 @@ class LeaderRun:
             persist=persist_into(records, self.storage, on_saved=acknowledge_saved_run),
             request_template=self.request_template,
             on_usage_updated=self.on_usage_updated,
+            member_tool_output_readers=self._member_tool_output_readers,
         )
 
 

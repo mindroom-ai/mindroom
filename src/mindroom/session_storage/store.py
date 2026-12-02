@@ -23,6 +23,7 @@ from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import astuple, dataclass, fields, replace
 from datetime import UTC, datetime
+from itertools import islice
 from time import time
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 from urllib.parse import quote
@@ -167,47 +168,66 @@ class ConversationStore:
         with self.transaction(write=False) as connection:
             return _read_session_metadata(connection, self.names, session_id)
 
-    def find_pruned_tool_output(
+    def recall_tool_outputs(
         self,
         session_id: str,
         scope: HistoryScope,
-        tool_call_id: str,
+        tool_call_id: str | None,
         *,
-        message_id: str | None = None,
+        message_id: str | None,
         supported_versions: Collection[int],
-    ) -> tuple[Literal["ok", "not_found", "ambiguous"], Message | None]:
-        """Look up a marked tool result that still replays in this session and scope, without loading its runs."""
+        include_folded: bool,
+        accepts: Callable[[Message, bool], bool],
+        limit: int,
+    ) -> list[Message]:
+        """Read eligible tool results newest first in one owner-checked, barrier-bounded snapshot."""
         connection = _connect_read_only_by_name(self.path)
         if connection is None:
-            return "not_found", None
+            return []
         names = self.names
         with closing(connection), begun(connection, write=False):
             if database_owner(connection, names) != scope:
-                return "not_found", None
+                return []
             metadata = _read_session_metadata(connection, names, session_id)
             pruned = history_scope_state_from_metadata(metadata).pruned_tool_output_map()
             marked = [id_ for id_, version in pruned.items() if version in supported_versions]
-            if not marked:
-                return "not_found", None
+            if not (marked or include_folded):
+                return []
+            summaries = quote_identifier(names.log_summaries)
+            folded = (
+                "(run.folded_by IS NOT NULL OR msg.folded_by IS NOT NULL "
+                f"OR NOT ({_after_latest_summary_sql('run', summaries)}))"
+            )
             rows = connection.execute(
-                f"SELECT msg.data FROM {quote_identifier(names.log_messages)} AS msg "  # noqa: S608
+                f"SELECT msg.data, {folded} FROM {quote_identifier(names.log_messages)} AS msg "  # noqa: S608
                 f"JOIN {quote_identifier(names.log_runs)} AS run ON run.run_id = msg.run_id "
                 "WHERE run.session_id = ? AND run.scope_key = ? AND run.kind = ? "
                 f"AND run.parent_run_id IS NULL AND run.status NOT IN ({NON_VISIBLE_RUN_STATUS_SQL}) "
-                "AND run.folded_by IS NULL AND msg.folded_by IS NULL "
-                f"AND {_after_latest_summary_sql('run', quote_identifier(names.log_summaries))} "
-                "AND msg.message_id IN (SELECT value FROM json_each(?)) "
+                f"AND {_after_latest_summary_sql('run', summaries, barrier_only=True)} "
+                f"AND CASE WHEN {folded} THEN ? ELSE msg.message_id IN (SELECT value FROM json_each(?)) END "
                 "AND (? IS NULL OR msg.message_id = ?) "
                 "AND json_extract(msg.data, '$.role') = 'tool' "
-                "AND json_extract(msg.data, '$.tool_call_id') = ? "
-                "AND json_type(msg.data, '$.content') = 'text' LIMIT 2",
-                (session_id, scope.key, scope.kind, json.dumps(marked), message_id, message_id, tool_call_id),
-            ).fetchall()
-        if not rows:
-            return "not_found", None
-        if len(rows) > 1:
-            return "ambiguous", None
-        return "ok", Message.from_dict(cast("dict[str, Any]", decode_json(rows[0][0])))
+                "AND (? IS NULL OR json_extract(msg.data, '$.tool_call_id') = ?) "
+                "AND json_type(msg.data, '$.content') = 'text' "
+                "ORDER BY run.seq DESC, COALESCE(msg.folded_by, run.folded_by) DESC NULLS FIRST, msg.ord DESC",
+                (
+                    session_id,
+                    scope.key,
+                    scope.kind,
+                    include_folded,
+                    json.dumps(marked),
+                    message_id,
+                    message_id,
+                    tool_call_id,
+                    tool_call_id,
+                ),
+            )
+            matches = (
+                message
+                for data, is_folded in rows
+                if accepts(message := Message.from_dict(cast("dict[str, Any]", decode_json(data))), bool(is_folded))
+            )
+            return list(islice(matches, limit))
 
     def has_session(self, session_id: str) -> bool:
         """Return whether session ``session_id`` has a stored row, without reading its state or runs."""
@@ -1284,12 +1304,13 @@ def _loads_sql(alias: str, summaries: str) -> str:
     )
 
 
-def _after_latest_summary_sql(alias: str, summaries: str) -> str:
-    """Match runs past the latest summary row, even when the row is a barrier with no summary text."""
+def _after_latest_summary_sql(alias: str, summaries: str, *, barrier_only: bool = False) -> str:
+    """Match runs past the latest summary row, or just past the latest barrier when recalling folded results."""
+    barrier = " AND row.summary IS NULL" if barrier_only else ""
     return (
         f"{alias}.seq > COALESCE("  # noqa: S608
         f"(SELECT row.through FROM {summaries} AS row WHERE row.session_id = {alias}.session_id "
-        f"AND row.scope_key = {alias}.scope_key ORDER BY row.id DESC LIMIT 1), 0)"
+        f"AND row.scope_key = {alias}.scope_key{barrier} ORDER BY row.id DESC LIMIT 1), 0)"
     )
 
 

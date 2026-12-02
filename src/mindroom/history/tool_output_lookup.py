@@ -1,18 +1,26 @@
-"""Bind lookup of pruned inline tool output to one stored conversation."""
+"""Bind recall of pruned and compacted inline tool output to one running turn."""
 
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from itertools import islice
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.history.tool_pruning import SUPPORTED_PRUNED_TOOL_OUTPUT_VERSIONS, is_inline_prunable_tool_output
 from mindroom.session_storage.types import ConversationSession
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    import re
+    from collections.abc import Callable, Iterable
 
+    from mindroom.history.types import HistoryScope, ResolvedReplayPlan
+    from mindroom.llm.messages import Message
     from mindroom.run_storage import RunStorage
+    from mindroom.session_storage.store import ConversationStore
+
+
+type ToolOutputMatch = tuple[Message, tuple[int, int]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,38 +33,121 @@ class PrunedToolOutputLookupResult:
     tool_call_error: bool = False
 
 
-type ToolOutputReader = Callable[[str, str | None], Awaitable[PrunedToolOutputLookupResult]]
+@dataclass(slots=True)
+class ToolOutputReader:
+    """Read one scope's disk history and this run's own in-memory folds, never another run's buffer."""
 
+    stored: tuple[ConversationStore, str, HistoryScope] | None
+    include_folded: bool
+    _run_local: list[Message] = field(default_factory=list, repr=False, compare=False)
 
-def bind_tool_output_reader(storage: RunStorage | None) -> ToolOutputReader | None:
-    """Capture the run's storage identity without creating a session row or retaining its replay."""
-    if storage is None or storage.store is None or storage.scope is None:
-        return None
-    if not isinstance(storage.session, ConversationSession):
-        return None
-    store, session_id, scope = storage.store, storage.session.session_id, storage.scope
+    def disable_disk_fold_recall(self) -> None:
+        """Fence disk folds at an approval boundary without discarding this run's own folds."""
+        self.include_folded = False
 
-    async def read(tool_call_id: str, message_id: str | None) -> PrunedToolOutputLookupResult:
-        status, message = await asyncio.to_thread(
-            store.find_pruned_tool_output,
-            session_id,
-            scope,
-            tool_call_id,
-            message_id=message_id,
-            supported_versions=SUPPORTED_PRUNED_TOOL_OUTPUT_VERSIONS,
-        )
-        if message is None:
-            return PrunedToolOutputLookupResult(status)
-        if not is_inline_prunable_tool_output(message):
+    def clear_run_local(self) -> None:
+        """Drop the private buffer when the attempt ends, even if its CLI catalog stays alive."""
+        self._run_local.clear()
+
+    def remember_folded(self, messages: Iterable[Message]) -> None:
+        """Keep just the original inline tool text from a committed fold of this run."""
+        self._run_local.extend(message for message in messages if is_inline_prunable_tool_output(message, folded=True))
+
+    async def __call__(self, tool_call_id: str, message_id: str | None) -> PrunedToolOutputLookupResult:
+        """Resolve an exact reference, rejecting ambiguous call IDs."""
+        messages = await asyncio.to_thread(self._matches, tool_call_id, message_id, lambda _: True, 2)
+        if not messages:
             return PrunedToolOutputLookupResult("not_found")
+        if len(messages) > 1:
+            return PrunedToolOutputLookupResult("ambiguous")
+        message = messages[0]
         return PrunedToolOutputLookupResult(
             "ok",
-            content=message.get_content_string(),
-            tool_name=message.tool_name,
-            tool_call_error=bool(message.tool_call_error),
+            message.get_content_string(),
+            message.tool_name,
+            bool(message.tool_call_error),
         )
 
-    return read
+    async def search(
+        self,
+        pattern: re.Pattern[str],
+        offset: int,
+        message_id: str | None,
+        limit: int,
+    ) -> list[ToolOutputMatch]:
+        """Return at most ``limit`` newest matching outputs with their first match spans, scanned off-loop."""
+        spans: dict[str, tuple[int, int]] = {}
+
+        def matches(message: Message) -> bool:
+            match = pattern.search(message.get_content_string(), offset)
+            if match is None:
+                return False
+            spans[message.id] = match.span()
+            return True
+
+        messages = await asyncio.to_thread(self._matches, None, message_id, matches, limit)
+        return [(message, spans[message.id]) for message in messages]
+
+    def _matches(
+        self,
+        tool_call_id: str | None,
+        message_id: str | None,
+        matches: Callable[[Message], bool],
+        limit: int,
+    ) -> list[Message]:
+        seen: set[str] = set()
+
+        def accepts(message: Message, folded: bool) -> bool:
+            if message.id in seen or not is_inline_prunable_tool_output(message, folded=folded) or not matches(message):
+                return False
+            seen.add(message.id)
+            return True
+
+        found = list(
+            islice(
+                (
+                    message
+                    for message in reversed(self._run_local)
+                    if (tool_call_id is None or message.tool_call_id == tool_call_id)
+                    and (message_id is None or message.id == message_id)
+                    and accepts(message, folded=True)
+                ),
+                limit,
+            ),
+        )
+        if self.stored is not None and len(found) < limit:
+            store, session_id, scope = self.stored
+            found.extend(
+                store.recall_tool_outputs(
+                    session_id,
+                    scope,
+                    tool_call_id,
+                    message_id=message_id,
+                    supported_versions=SUPPORTED_PRUNED_TOOL_OUTPUT_VERSIONS,
+                    include_folded=self.include_folded,
+                    accepts=accepts,
+                    limit=limit - len(found),
+                ),
+            )
+        return found
 
 
-__all__ = ["PrunedToolOutputLookupResult", "ToolOutputReader", "bind_tool_output_reader"]
+def bind_tool_output_reader(
+    storage: RunStorage | None,
+    *,
+    include_folded: bool = False,
+    replay_plan: ResolvedReplayPlan | None = None,
+) -> ToolOutputReader:
+    """Bind disk recall unless the replay plan forbids it; approval resumes opt out of disk folds."""
+    if (
+        (replay_plan is not None and not replay_plan.add_history_to_context)
+        or storage is None
+        or storage.store is None
+        or storage.scope is None
+        or not isinstance(storage.session, ConversationSession)
+    ):
+        return ToolOutputReader(None, include_folded=False)
+    return ToolOutputReader((storage.store, storage.session.session_id, storage.scope), include_folded)
+
+
+__all__ = ["PrunedToolOutputLookupResult", "ToolOutputMatch", "ToolOutputReader", "bind_tool_output_reader"]

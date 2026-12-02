@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 logger = get_logger(__name__)
+_MAX_FOCUS_CHARS = 1_000
 
 
 class CompactContextTools(Toolkit):
@@ -37,8 +38,18 @@ class CompactContextTools(Toolkit):
         self._execution_identity = execution_identity
         super().__init__(name="compact_context", tools=[self.compact_context])
 
-    async def compact_context(self) -> str:
-        """Compact conversation context now before the next model request."""
+    async def compact_context(self, focus: str | None = None) -> str:
+        """Compact context before the next model request.
+
+        Args:
+            focus: What to preserve or omit in the summary (up to 1,000 characters).
+
+        """
+        if focus is not None:
+            if not isinstance(focus, str) or len(focus.strip()) > _MAX_FOCUS_CHARS:
+                msg = f"focus must be a string of at most {_MAX_FOCUS_CHARS:,} characters."
+                raise ValueError(msg)
+            focus = focus.strip() or None
         runtime_context = get_tool_runtime_context()
         # The scope the running entity stores to: a team member's is its team's, an agent's own is its own.
         call = current_tool_call()
@@ -72,10 +83,11 @@ class CompactContextTools(Toolkit):
                 thread_id,
                 None,
                 active_model_name,
+                focus=focus,
             )
             if isinstance(plan, str):
                 return f"Error: Compaction is unavailable for this scope because {plan}."
-            compaction_requests.add(scope)
+            compaction_requests[scope] = focus
             logger.info("Mid-turn compaction requested", agent=self._agent_name, scope=scope.key)
             return "Compaction will run now before the next model request in this scope."
 
@@ -89,6 +101,7 @@ class CompactContextTools(Toolkit):
             active_model_name=active_model_name,
             room_id=room_id,
             thread_id=thread_id,
+            focus=focus,
         )
         if unavailable is not None:
             return f"Error: Compaction is unavailable for this scope because {unavailable}."

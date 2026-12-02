@@ -104,17 +104,17 @@
         },
         {
           "name": "read_tool_output",
-          "description": "Read pruned tool output from this conversation. Page by character offset or search for literal text.",
+          "description": "Read pruned or compacted tool output. Omit tool_call_id to search across outputs by query.",
           "parameters": {
             "type": "object",
             "properties": {
               "tool_call_id": {
                 "type": "string",
-                "description": "Tool call ID from the pruned output placeholder."
+                "description": "Tool call ID from a placeholder, summary, or search result."
               },
               "offset": {
                 "type": "integer",
-                "description": "Start at this zero-based character offset."
+                "description": "Start at this zero-based character offset (per output if tool_call_id is omitted)."
               },
               "limit": {
                 "type": "integer",
@@ -126,12 +126,10 @@
               },
               "message_id": {
                 "type": "string",
-                "description": "Message ID from the placeholder, required if the call ID is ambiguous."
+                "description": "Message ID from the placeholder or search result, if the call ID is ambiguous."
               }
             },
-            "required": [
-              "tool_call_id"
-            ]
+            "required": []
           }
         }
       ],
@@ -236,17 +234,17 @@
         },
         {
           "name": "read_tool_output",
-          "description": "Read pruned tool output from this conversation. Page by character offset or search for literal text.",
+          "description": "Read pruned or compacted tool output. Omit tool_call_id to search across outputs by query.",
           "parameters": {
             "type": "object",
             "properties": {
               "tool_call_id": {
                 "type": "string",
-                "description": "Tool call ID from the pruned output placeholder."
+                "description": "Tool call ID from a placeholder, summary, or search result."
               },
               "offset": {
                 "type": "integer",
-                "description": "Start at this zero-based character offset."
+                "description": "Start at this zero-based character offset (per output if tool_call_id is omitted)."
               },
               "limit": {
                 "type": "integer",
@@ -258,12 +256,10 @@
               },
               "message_id": {
                 "type": "string",
-                "description": "Message ID from the placeholder, required if the call ID is ambiguous."
+                "description": "Message ID from the placeholder or search result, if the call ID is ambiguous."
               }
             },
-            "required": [
-              "tool_call_id"
-            ]
+            "required": []
           }
         }
       ],
@@ -321,6 +317,36 @@
               "action",
               "a"
             ]
+          }
+        },
+        {
+          "name": "read_tool_output",
+          "description": "Read pruned or compacted tool output. Omit tool_call_id to search across outputs by query.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "tool_call_id": {
+                "type": "string",
+                "description": "Tool call ID from a placeholder, summary, or search result."
+              },
+              "offset": {
+                "type": "integer",
+                "description": "Start at this zero-based character offset (per output if tool_call_id is omitted)."
+              },
+              "limit": {
+                "type": "integer",
+                "description": "Maximum output text characters, excluding labels (default 8000, max 16000)."
+              },
+              "query": {
+                "type": "string",
+                "description": "Optional case-insensitive literal text to find and show with context."
+              },
+              "message_id": {
+                "type": "string",
+                "description": "Message ID from the placeholder or search result, if the call ID is ambiguous."
+              }
+            },
+            "required": []
           }
         },
         {
@@ -428,6 +454,36 @@
         }
       ],
       "tools": [
+        {
+          "name": "read_tool_output",
+          "description": "Read pruned or compacted tool output. Omit tool_call_id to search across outputs by query.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "tool_call_id": {
+                "type": "string",
+                "description": "Tool call ID from a placeholder, summary, or search result."
+              },
+              "offset": {
+                "type": "integer",
+                "description": "Start at this zero-based character offset (per output if tool_call_id is omitted)."
+              },
+              "limit": {
+                "type": "integer",
+                "description": "Maximum output text characters, excluding labels (default 8000, max 16000)."
+              },
+              "query": {
+                "type": "string",
+                "description": "Optional case-insensitive literal text to find and show with context."
+              },
+              "message_id": {
+                "type": "string",
+                "description": "Message ID from the placeholder or search result, if the call ID is ambiguous."
+              }
+            },
+            "required": []
+          }
+        },
         {
           "name": "scheduler",
           "description": "Create, edit, list, or cancel one-time or recurring cron tasks in this room/thread.\n- `create`: needs `message`, `new_thread`, and one timing field (`execute_at`/`delay_seconds`/`cron`). Supports `@agent`/`@team`, fresh threads, silent monitors (`NO_REPLY`), and per-run `model`.\n- `edit`: patch by `task_id` (omitted unchanged; no one-time <-> cron switch; <=1 timing field; `new_thread` immutable; empty `model` resets; `clear_history_limit=True` restores unlimited history).\n- `list` / `cancel`: list pending tasks or cancel by `task_id` (no other params).",

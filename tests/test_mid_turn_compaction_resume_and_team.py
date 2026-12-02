@@ -862,6 +862,45 @@ async def test_team_member_loop_compacts_run_locally(
     assert member.status is RunStatus.completed
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("squad_probe")
+async def test_member_recalls_its_folded_output_after_its_own_delegation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+) -> None:
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=[_delegation("call-team", "writer", "Research it"), answer("All done.")],
+        writer=[
+            calls(tool_call("touch", "original", label="unique marker")),
+            *(calls(tool_call("dig", f"dig-{i}")) for i in range(4)),
+            calls(tool_call("run_subagent", "call-sub", agent_name="helper", task="Double-check")),
+            calls(
+                tool_call("read_tool_output", "exact", tool_call_id="original"),
+                tool_call("read_tool_output", "search", query="unique marker"),
+            ),
+            answer("Verified."),
+        ],
+        helper=[answer("Confirmed.")],
+        context_window=4000,
+    )
+
+    chunks = await team.stream()
+
+    assert chunks[-1].content.endswith("All done.")
+    assert any("touched unique marker" in summary for summary in summary_calls.inputs)
+    model = team.models["writer-model"]
+    before_delegation = model.requests[5]
+    assert _summaries(before_delegation.messages)
+    assert not any(m.tool_call_id == "original" for m in before_delegation.messages)
+    results = {m.tool_call_id: m.get_content_string() for m in model.requests[-1].messages if m.role == "tool"}
+    assert "touched unique marker" in results["exact"]
+    assert "touched unique marker" in results["search"]
+    assert results["search"].count("tool_call_id=original") == 1
+
+
 @dataclass(frozen=True)
 class _Hold:
     """Hold ``task``'s run before it answers its ``request``-th request, until ``release`` is set."""

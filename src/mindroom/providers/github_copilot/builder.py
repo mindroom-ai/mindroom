@@ -64,6 +64,7 @@ def build_provider(
             structured_output="json_mode",
             omitted_media=frozenset({"audio", "video", "file"}),
             provider_default_sampling=True,
+            strict_tool_continuation=True,
             prompt_cache=None,
         ),
         settings=replace(settings, api_key=api_key),
