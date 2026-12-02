@@ -11,6 +11,7 @@ import shutil
 import signal
 import statistics
 import sys
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -20,7 +21,7 @@ from .runners import ARMS, MINDROOM_ARMS, ROOT, SCRATCH_PREFIX, RunResult, RunSp
 from .tasks import TASKS_BY_ID
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Collection, Iterator, Sequence
 
 
 def _selection(raw: str, name: str, parser: argparse.ArgumentParser, choices: Collection[str] = ()) -> list[str]:
@@ -135,7 +136,38 @@ def render_markdown(results: list[RunResult], models: list[str], arms: list[str]
     return "\n".join(lines)
 
 
-async def _run_all(specs: list[RunSpec], concurrency: int) -> list[RunResult]:
+@contextmanager
+def _cancel_on_sigterm(*, enabled: bool) -> Iterator[None]:
+    if not enabled:
+        yield
+        return
+    loop = asyncio.get_running_loop()
+    coordinator = asyncio.current_task()
+    assert coordinator is not None
+    previous = signal.getsignal(signal.SIGTERM)
+    terminated = False
+
+    def terminate() -> None:
+        nonlocal terminated
+        # Repeated signals must not interrupt the cleanup started by the first one.
+        if not terminated:
+            terminated = True
+            coordinator.cancel()
+
+    loop.add_signal_handler(signal.SIGTERM, terminate)
+    try:
+        yield
+    except asyncio.CancelledError:
+        if terminated:
+            raise SystemExit(128 + signal.SIGTERM) from None
+        raise
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
+
+
+async def _run_all(specs: list[RunSpec], concurrency: int, *, handle_sigterm: bool = False) -> list[RunResult]:
     semaphore = asyncio.Semaphore(concurrency)
 
     async def run(index: int, spec: RunSpec) -> tuple[int, RunResult]:
@@ -143,7 +175,10 @@ async def _run_all(specs: list[RunSpec], concurrency: int) -> list[RunResult]:
             return index, await run_arm(spec, pi_cwd=pi_cwd)
 
     results: dict[int, RunResult] = {}
-    with pi_working_directory(enabled=any(spec.arm == "pi_codemode" for spec in specs)) as pi_cwd:
+    with (
+        _cancel_on_sigterm(enabled=handle_sigterm),
+        pi_working_directory(enabled=any(spec.arm == "pi_codemode" for spec in specs)) as pi_cwd,
+    ):
         async with asyncio.TaskGroup() as group:
             pending = [group.create_task(run(i, spec)) for i, spec in enumerate(specs)]
             for future in asyncio.as_completed(pending):
@@ -256,7 +291,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         for task in tasks
         for arm in arms
     ]
-    results = asyncio.run(_run_all(specs, args.concurrency))
+    results = asyncio.run(_run_all(specs, args.concurrency, handle_sigterm=True))
     markdown = render_markdown(results, models, arms, tasks)
     print(markdown)
     if args.md_out is not None:

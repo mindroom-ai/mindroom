@@ -8,7 +8,7 @@ import asyncio
 import json
 import os
 import re
-import shlex
+import shutil
 import signal
 import socket
 import sys
@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.spec import RunContext
     from mindroom.agent_loop.tools import NestedToolHost, PreparedTools
     from mindroom.ai import TurnResult
+    from mindroom.constants import RuntimePaths
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.llm.runs import AnyRunRecord, RunRequirement, ToolExecution
@@ -58,6 +59,7 @@ SHARED_PROMPT = (
 # Pi 1.7.0's published OpenRouter catalog, base rates in USD/M tokens. Unknown models have no estimate.
 _DEFAULT_PRICE = {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 2.5}
 PRICES = dict.fromkeys(("anthropic/claude-sonnet-5.5", "openai/gpt-6.2-sol"), _DEFAULT_PRICE)
+_CLI_SHELL_CALL_ID = "MINDROOM_EVAL_SHELL_CALL_ID"
 
 
 @dataclass(frozen=True)
@@ -296,46 +298,77 @@ async def _cli_server(enabled: bool) -> AsyncIterator[TurnToolRegistry | None]:
             await serving
 
 
-def _shell_command_text(command: str | list[str]) -> str:
-    if isinstance(command, str):
-        return command
-    if len(command) == 1:
-        return command[0]
-    if len(command) >= 3 and command[0].rsplit("/", 1)[-1] in {"bash", "sh", "zsh"} and command[1] in {"-c", "-lc"}:
-        return command[2]
-    return shlex.join(command)
+def _install_cli_recorder(directory: Path, path: str) -> Path:
+    real_cli = shutil.which("mindroom-agent", path=path)
+    if real_cli is None:
+        msg = "mindroom-agent executable not found on PATH"
+        raise FileNotFoundError(msg)
+    cli_log = directory / "cli_calls.jsonl"
+    shim = directory / "bin" / "mindroom-agent"
+    shim.parent.mkdir(mode=0o700)
+    shim.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        f"real_cli = {str(Path(real_cli).absolute())!r}\n"
+        f"entry = dict(argv=sys.argv[1:], call_id=os.environ.get({_CLI_SHELL_CALL_ID!r}))\n"
+        f"with open({str(cli_log.absolute())!r}, 'ab', buffering=0) as log:\n"
+        "    log.write((json.dumps(entry) + '\\n').encode())\n"
+        "os.execv(real_cli, [real_cli, *sys.argv[1:]])\n",
+        encoding="utf-8",
+    )
+    shim.chmod(0o700)
+    return cli_log
 
 
-def _cli_python_calls(command: str | list[str]) -> tuple[int, int]:
-    """Classify explicit CLI python invocations in shell commands, not flags inside Python source."""
-    executions = help_calls = 0
-    boundaries = frozenset(";&|()\n")
-    lexer = shlex.shlex(_shell_command_text(command), posix=True, punctuation_chars=";&|()<>\n")
-    lexer.whitespace = " \t\r"
-    lexer.whitespace_split = True
-    try:
-        tokens = list(lexer)
-    except ValueError:  # Bash will report the broken command.
-        return 0, 0
-    for i, token in enumerate(tokens):
-        if i and not boundaries.issuperset(tokens[i - 1]):
+@contextmanager
+def _record_cli_shell_calls(cli_log: Path | None) -> Iterator[None]:
+    if cli_log is None:
+        yield
+        return
+
+    from mindroom.tool_system.context_scope import current_call
+    from mindroom.tool_system.tool_environment import ToolEnvironment
+    from mindroom.tools import shell
+
+    original = shell.current_tool_environment
+
+    def recorded_environment() -> ToolEnvironment:
+        call = current_call()
+        # The CLI grant prepends MindRoom's own launcher to PATH. Put the recorder ahead of that launcher, too.
+        return original().then(
+            ToolEnvironment(
+                path_prepend=(str(cli_log.parent / "bin"),),
+                values={_CLI_SHELL_CALL_ID: call.call_id if call is not None else None},
+            ),
+        )
+
+    with patch.object(shell, "current_tool_environment", recorded_environment):
+        yield
+
+
+def _cli_metrics(result: RunResult, cli_log: Path | None) -> set[str]:
+    script_calls: set[str] = set()
+    if cli_log is None or not cli_log.exists():
+        return script_calls
+    # Read only complete records in case cancellation snapshots telemetry during a concurrent append.
+    for line in cli_log.read_bytes().rpartition(b"\n")[0].splitlines():
+        entry = json.loads(line)
+        argv = entry["argv"]
+        if argv[:1] != ["python"]:
             continue
-        args = tokens[i:]
-        if token in ("command", "exec"):
-            args = args[1:]
-        if len(args) < 2 or args[0].rsplit("/", 1)[-1] != "mindroom-agent" or args[1] != "python":
-            continue
-        args = args[2:]
-        if args and args[0] == "--max-output":
+        _, *args = argv
+        # Only the CLI's mode can request help; flags after -c, stdin or a filename are script arguments.
+        if args[:1] == ["--max-output"]:
             args = args[2:]
         elif args and args[0].startswith("--max-output="):
             args = args[1:]
-        mode = args[0] if args else "-"
-        if mode in ("--help", "-h"):
-            help_calls += 1
-        elif mode in ("-c", "-") or not mode.startswith("-"):
-            executions += 1
-    return executions, help_calls
+        if args and args[0] in ("--help", "-h"):
+            result.help_calls += 1
+        else:
+            result.code_mode_calls += 1
+            if entry["call_id"] is not None:
+                script_calls.add(entry["call_id"])
+    return script_calls
 
 
 def _mindroom_metrics(
@@ -343,6 +376,7 @@ def _mindroom_metrics(
     turn: TurnResult | None,
     records: list[AnyRunRecord],
     metadata: JSONObject,
+    cli_log: Path | None = None,
 ) -> None:
     from mindroom.llm.usage import TokenCounts
 
@@ -374,7 +408,7 @@ def _mindroom_metrics(
     # Replace the loop snapshot (which may have been captured during cancellation) before appending the server audit.
     result.code_mode_calls = result.help_calls = result.top_level_tool_calls = result.script_errors = 0
     result.call_trace.clear()
-    _mindroom_tool_metrics(result, tools)
+    _mindroom_tool_metrics(result, tools, _cli_metrics(result, cli_log))
     if result.arm in CLI_ARMS and completed:
         # Shell CLI dispatch is recorded in the reply trace, not as an extra model tool message.
         nested = [call for call in completed.completed_tools if call.parent_bash_call_id]
@@ -393,15 +427,9 @@ def _mindroom_metrics(
         )
 
 
-def _mindroom_tool_metrics(result: RunResult, tools: list[ToolExecution]) -> None:
+def _mindroom_tool_metrics(result: RunResult, tools: list[ToolExecution], cli_script_calls: set[str]) -> None:
     for tool in tools:
-        script = tool.tool_name == "code_mode"
-        if tool.tool_name in ("run_shell_command", "bash"):
-            args = tool.tool_args or {}
-            executions, help_calls = _cli_python_calls(args.get("command") or args.get("args") or "")
-            result.code_mode_calls += executions
-            result.help_calls += help_calls
-            script = bool(executions)
+        script = tool.tool_name == "code_mode" or tool.tool_call_id in cli_script_calls
         result.top_level_tool_calls += 1
         nested_errors: Counter[str] = Counter()
         if tool.tool_name == "code_mode":
@@ -429,7 +457,7 @@ def _mindroom_tool_metrics(result: RunResult, tools: list[ToolExecution]) -> Non
 
 
 @contextmanager
-def _measure_mindroom_loop(result: RunResult) -> Iterator[None]:
+def _measure_mindroom_loop(result: RunResult, cli_log: Path | None) -> Iterator[None]:
     """Worker-local patch at the native loop boundary, after toolkits and nested binders are set up."""
     from mindroom.agent_loop import run as loop_driver
     from mindroom.llm.provider import DeferredTools
@@ -482,7 +510,7 @@ def _measure_mindroom_loop(result: RunResult) -> Iterator[None]:
                     yield event
         except (asyncio.CancelledError, GeneratorExit):
             # Read the live record before turn cancellation exits without final usage metadata.
-            _mindroom_metrics(result, None, [replace(record, messages=messages)], {})
+            _mindroom_metrics(result, None, [replace(record, messages=messages)], {}, cli_log)
             raise
         finally:
             result.loop_elapsed_s = (result.loop_elapsed_s or 0.0) + (time.monotonic() - started)
@@ -491,11 +519,35 @@ def _measure_mindroom_loop(result: RunResult) -> Iterator[None]:
         yield
 
 
+def _mindroom_paths(directory: Path, *, cli: bool) -> tuple[RuntimePaths, Path | None]:
+    from mindroom.constants import resolve_runtime_paths
+
+    runtime_vars = {
+        key: os.environ[key] for key in ("OPENROUTER_API_KEY", "PATH", "HOME", "TMPDIR") if key in os.environ
+    }
+    cli_log = None
+    if cli:
+        path = runtime_vars.get("PATH", os.defpath)
+        cli_log = _install_cli_recorder(directory, path)
+        runtime_vars["PATH"] = os.pathsep.join((str(directory / "bin"), path))
+    runtime_vars.update(
+        MATRIX_HOMESERVER="https://example.test",
+        MATRIX_SERVER_NAME="example.test",
+        MINDROOM_NO_AUTO_INSTALL_TOOLS="1",
+    )
+    paths = resolve_runtime_paths(
+        config_path=directory / "config.yaml",
+        storage_path=directory / "storage",
+        process_env=runtime_vars,
+    )
+    return paths, cli_log
+
+
 async def _mindroom_turn(spec: RunSpec, state_file: Path, result: RunResult) -> str:
     from mindroom import ai
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.config.runtime import validate_config_with_runtime
-    from mindroom.constants import AI_RUN_METADATA_KEY, resolve_runtime_paths
+    from mindroom.constants import AI_RUN_METADATA_KEY
     from mindroom.entity_resolution import persist_offline_entity_accounts
     from mindroom.logging_config import use_library_logging
     from mindroom.mcp.manager import MCPServerManager
@@ -507,21 +559,8 @@ async def _mindroom_turn(spec: RunSpec, state_file: Path, result: RunResult) -> 
     from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 
     use_library_logging()
-    directory = state_file.parent
-    runtime_vars = {
-        key: os.environ[key] for key in ("OPENROUTER_API_KEY", "PATH", "HOME", "TMPDIR") if key in os.environ
-    }
-    runtime_vars.update(
-        MATRIX_HOMESERVER="https://example.test",
-        MATRIX_SERVER_NAME="example.test",
-        MINDROOM_NO_AUTO_INSTALL_TOOLS="1",
-    )
-    paths = resolve_runtime_paths(
-        config_path=directory / "config.yaml",
-        storage_path=directory / "storage",
-        process_env=runtime_vars,
-    )
     cli = spec.arm in CLI_ARMS
+    paths, cli_log = _mindroom_paths(state_file.parent, cli=cli)
     minimal = spec.arm == "mindroom_minimal"
     deferred = {"mcp_ops": {"defer": True}}
     # For Monty-only, build MCP eagerly so no search instructions are injected. The worker narrows it only
@@ -610,7 +649,12 @@ async def _mindroom_turn(spec: RunSpec, state_file: Path, result: RunResult) -> 
                 inline_tools=True,
                 agent_mode="minimal" if minimal else "standard",
             )
-            with mcp_server_manager_scope(manager), tool_runtime_context(runtime), _measure_mindroom_loop(result):
+            with (
+                mcp_server_manager_scope(manager),
+                tool_runtime_context(runtime),
+                _record_cli_shell_calls(cli_log),
+                _measure_mindroom_loop(result, cli_log),
+            ):
                 turn = await ai.ai_response(ctx, paths, config)
             metadata = turn.run_metadata.get(AI_RUN_METADATA_KEY, {})
             # This is a brand-new session for each cell; use its stored runs for turns and nested tool counts.
@@ -620,7 +664,7 @@ async def _mindroom_turn(spec: RunSpec, state_file: Path, result: RunResult) -> 
                 paths,
                 execution_identity=ctx.execution_identity,
             ).list_runs(target.session_id)
-            _mindroom_metrics(result, turn, records, metadata)
+            _mindroom_metrics(result, turn, records, metadata, cli_log)
             if metadata.get("status") != "completed":
                 result.error = f"MindRoom {metadata.get('status', 'did not complete')}: {turn.text[:600]}"
             # Like Pi, grade the terminal assistant message, not the concatenated display text.

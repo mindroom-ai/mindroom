@@ -7,8 +7,9 @@ import hashlib
 import json
 import os
 import re
+import signal
 import sys
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -41,7 +42,6 @@ from evals.code_mode.runners import (
     RunResult,
     RunSpec,
     _audit,
-    _cli_python_calls,
     run_arm,
     run_single_mindroom,
 )
@@ -342,7 +342,9 @@ def test_fenced_answer_allows_trailing_whitespace_but_not_retraction() -> None:
     reply = f"```json\n{_CATALOG_REPLY}\n```"
     assert task.verify(f"{reply}\n \t\n", state, []).passed
     retracted = f"{reply}\nCorrection: that was wrong. I retract that answer."
-    assert not task.verify(retracted, state, []).answer_passed
+    verification = task.verify(retracted, state, [])
+    assert not verification.answer_passed
+    assert verification.answer_notes == "Invalid final JSON: Trailing text after final JSON fence"
 
 
 @pytest.mark.parametrize("offset", [-0.01, 0.01])
@@ -530,22 +532,6 @@ def test_pi_jsonl_uses_completed_events_once() -> None:
     assert result.loop_elapsed_s == 2.5
 
 
-@pytest.mark.parametrize(
-    ("command", "counts"),
-    [
-        ("mindroom-agent python --help | head -40", (0, 1)),
-        ("mindroom-agent python --max-output=500 -h; mindroom-agent python -c 'print(1)'", (1, 1)),
-        ("mindroom-agent python -c 'print(\"--help\")' --help", (1, 0)),
-        ("echo 'mindroom-agent python --help'\nmindroom-agent python - <<'PY'\nprint(1)\nPY", (1, 0)),
-        (["mindroom-agent", "python", "-c", "print(1)"], (1, 0)),
-        ("echo mindroom-agent python -h", (0, 0)),
-    ],
-)
-def test_cli_counts_python_and_help(command: str | list[str], counts: tuple[int, int]) -> None:
-    """Count actual CLI Python invocations without treating embedded source as shell commands."""
-    assert _cli_python_calls(command) == counts
-
-
 def test_cli_requires_openrouter_key(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """A normal CLI invocation without the key must not even start cells."""
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
@@ -571,7 +557,7 @@ def test_cli_defaults_seeds_and_reports(
 ) -> None:
     """Default to five MindRoom arms and write Markdown and JSON only when requested."""
 
-    async def fake_run_all(specs: list[RunSpec], concurrency: int) -> list[RunResult]:
+    async def fake_run_all(specs: list[RunSpec], concurrency: int, **_kwargs: object) -> list[RunResult]:
         assert concurrency == 4
         assert [(spec.seed, spec.arm) for spec in specs] == [(seed, arm) for seed in (1, 2) for arm in MINDROOM_ARMS]
         return [
@@ -640,6 +626,61 @@ async def test_worker_executes_module_from_real_scratch_directory(monkeypatch: p
     assert (result.model, result.seed, result.error) == ("offline", 3, "OPENROUTER_API_KEY is required")
     assert result.elapsed_s > 0
     assert not result.passed
+
+
+@pytest.mark.asyncio
+async def test_sigterm_to_coordinator_reaps_workers_and_removes_scratch(tmp_path: Path) -> None:
+    """Run the real coordinator with two offline worker processes in their own sessions."""
+    worker = tmp_path / "offline-worker"
+    worker.write_text(
+        f"#!{sys.executable}\n"
+        "import os, signal\n"
+        "from pathlib import Path\n"
+        f"ready = Path({str(tmp_path)!r}) / str(os.getpid())\n"
+        "pending = ready.with_suffix('.tmp')\n"
+        "pending.write_text(os.getcwd())\n"
+        "pending.replace(ready.with_suffix('.ready'))\n"
+        "while True:\n"
+        "    signal.pause()\n",
+    )
+    worker.chmod(0o700)
+    parent = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-B",
+        "-m",
+        "evals.code_mode.run",
+        "--models=offline",
+        "--arms=mindroom_direct",
+        "--tasks=catalog_discovery",
+        "--seeds=2",
+        "--concurrency=2",
+        f"--python-bin={worker}",
+        cwd=ROOT,
+        env={**os.environ, "TMPDIR": str(tmp_path), "OPENROUTER_API_KEY": "offline"},
+    )
+    try:
+        async with asyncio.timeout(15):
+            while len(ready_files := list(tmp_path.glob("*.ready"))) < 2:
+                assert parent.returncode is None
+                await asyncio.sleep(0.01)
+            for ready in ready_files:
+                pid = int(ready.stem)
+                assert os.getsid(pid) == pid
+                assert Path(ready.read_text()).is_dir()
+            parent.send_signal(signal.SIGTERM)
+            assert await parent.wait() == 128 + signal.SIGTERM
+        for ready in ready_files:
+            with pytest.raises(ProcessLookupError):
+                os.kill(int(ready.stem), 0)
+        assert not list(tmp_path.glob(f"{SCRATCH_PREFIX}*"))
+    finally:
+        # Clean up even if the coordinator regresses and leaves a worker behind.
+        with suppress(ProcessLookupError):
+            parent.kill()
+        await parent.wait()
+        for ready in tmp_path.glob("*.ready"):
+            with suppress(ProcessLookupError):
+                os.killpg(int(ready.stem), signal.SIGKILL)
 
 
 @pytest.mark.asyncio
@@ -743,6 +784,7 @@ class _WireProvider(PlainRequestSizing):
     cancel_second_request: bool = False
     provisional_text: str | None = None
     final_text: str = _CATALOG_REPLY
+    tool_response_fragment: str = "node-01"
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Call one real tool and assert the response from the synthetic MCP server."""
@@ -772,7 +814,7 @@ class _WireProvider(PlainRequestSizing):
         else:
             assert self.calls == 2
             tool_text = "\n".join(m.get_content_string() for m in request.messages if m.role == "tool")
-            assert "node-01" in tool_text
+            assert self.tool_response_fragment in tool_text
             if self.cancel_second_request:
                 raise asyncio.CancelledError
             yield TurnCompleted(
@@ -781,23 +823,52 @@ class _WireProvider(PlainRequestSizing):
             )
 
 
+@pytest.fixture
+def offline_cli_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use the installed CLI and no live credentials; keep shell output in test scratch."""
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent), prepend=os.pathsep)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("arm", "tool", "arguments"),
+    ("arm", "tool", "arguments", "help_calls"),
     [
-        ("mindroom_monty", "code_mode", {"code": _MONTY_CODE}),
-        ("mindroom_monty_only", "code_mode", {"code": _MONTY_CODE}),
-        ("mindroom_direct", "ops_list_nodes", {}),
-        ("mindroom_minimal", "bash", {"command": _CLI_COMMAND}),
-        ("mindroom_cli", "run_shell_command", {"args": _CLI_COMMAND}),
-        pytest.param("mindroom_cli", "run_shell_command", {"args": [_CLI_COMMAND]}, id="cli-single-item-list"),
-        pytest.param("mindroom_cli", "run_shell_command", {"args": ["bash", "-c", _CLI_COMMAND]}, id="cli-bash-c"),
+        ("mindroom_monty", "code_mode", {"code": _MONTY_CODE}, 0),
+        ("mindroom_monty_only", "code_mode", {"code": _MONTY_CODE}, 0),
+        ("mindroom_direct", "ops_list_nodes", {}, 0),
+        ("mindroom_minimal", "bash", {"command": _CLI_COMMAND}, 0),
+        pytest.param("mindroom_cli", "run_shell_command", {"args": _CLI_COMMAND}, 0, id="cli-string"),
+        pytest.param("mindroom_cli", "run_shell_command", {"args": [_CLI_COMMAND]}, 0, id="cli-single-item-list"),
+        pytest.param("mindroom_cli", "run_shell_command", {"args": ["bash", "-c", _CLI_COMMAND]}, 0, id="cli-bash-c"),
+        pytest.param(
+            "mindroom_cli",
+            "run_shell_command",
+            {"args": ["mindroom-agent", "python", "-c", _MONTY_CODE, "--help"]},
+            0,
+            id="cli-argv",
+        ),
+        pytest.param(
+            "mindroom_cli",
+            "run_shell_command",
+            {
+                "args": 'printf "%s\\n" "mindroom-agent python -c not-executed"; '
+                "mindroom-agent python --help; mindroom-agent python --max-output=500 -h; "
+                f"cli=mindroom-agent; \"$cli\" python -c '{_MONTY_CODE}'",
+            },
+            2,
+            id="cli-actual-launches",
+        ),
     ],
 )
+@pytest.mark.usefixtures("offline_cli_environment")
 async def test_mindroom_wire(
     arm: str,
     tool: str,
     arguments: JSONObject,
+    help_calls: int,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -806,18 +877,45 @@ async def test_mindroom_wire(
         pytest.importorskip("pydantic_monty")
     provider = _WireProvider(arm, tool, arguments)
     monkeypatch.setattr(ai.provider_registry, "build_model_provider", lambda *_args, **_kwargs: provider)
-    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("TMPDIR", str(tmp_path))
-    monkeypatch.setenv("PATH", f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}")
     result = await run_single_mindroom(RunSpec("catalog_discovery", arm, "offline", timeout_s=15), tmp_path)
     assert result.passed, result.error or result.answer_notes
     assert (provider.calls, result.turns, result.first_turn_input_tokens) == (2, 2, 111)
     assert result.loop_elapsed_s is not None
     assert result.loop_elapsed_s > 0
     assert result.code_mode_calls == result.nested_tool_calls == (0 if arm == "mindroom_direct" else 1)
+    assert result.help_calls == help_calls
+    (agent_call,) = [e for e in result.call_trace if e["source"] == "agent"]
+    assert agent_call["is_script"] == (arm != "mindroom_direct")
     assert result.unexpected_tool_errors == 0
     assert [e["tool"] for e in result.call_trace if e["source"] == "mcp_server"] == ["list_nodes"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("offline_cli_environment")
+async def test_mindroom_grades_answer_after_malformed_shell_arguments(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The model can recover from a rejected shell call without breaking eval telemetry."""
+    arm = "mindroom_cli"
+    arguments = {"args": {"command": "pwd"}}
+    provider = _WireProvider(arm, "run_shell_command", arguments, tool_response_fragment="validation errors")
+    monkeypatch.setattr(ai.provider_registry, "build_model_provider", lambda *_args, **_kwargs: provider)
+    result = await run_single_mindroom(RunSpec("catalog_discovery", arm, "offline", timeout_s=15), tmp_path)
+    assert result.passed, result.error or result.answer_notes
+    assert result.turns == provider.calls == 2
+    assert (result.code_mode_calls, result.help_calls, result.script_errors, result.unexpected_tool_errors) == (
+        0,
+        0,
+        0,
+        1,
+    )
+    (error,) = result.call_trace
+    assert error["tool"] == "run_shell_command"
+    assert error["arguments"] == arguments
+    assert error["is_error"]
+    assert not error["is_script"]
+    assert "validation errors" in error["result_preview"]
 
 
 @pytest.mark.asyncio
@@ -885,7 +983,8 @@ async def test_mindroom_worker_cancellation_persists_completed_turn_metrics(
     assert result.mcp_server_calls == result.top_level_tool_calls == 1
 
 
-def test_mindroom_metrics_replaces_prior_snapshot() -> None:
+@pytest.mark.parametrize("tool_args", [None, 3, ["pwd"], {"command": "pwd"}])
+def test_mindroom_metrics_replaces_prior_snapshot(tmp_path: Path, tool_args: object) -> None:
     """Repeated snapshots neither duplicate the tool trace nor retain superseded metrics."""
     result = RunResult("catalog_discovery", "mindroom_cli", "offline")
     record = RunRecord(
@@ -895,18 +994,27 @@ def test_mindroom_metrics_replaces_prior_snapshot() -> None:
             ToolExecution(
                 tool_call_id="sample",
                 tool_name="bash",
-                tool_args={"command": f"{_CLI_COMMAND}; mindroom-agent python --help"},
+                tool_args=tool_args,
                 is_error=True,
             ),
         ],
         nested_tool_calls=2,
     )
     metadata = {"usage": {"input_tokens": 111}, "cost": {"usd": 0.01}}
-    runners._mindroom_metrics(result, None, [record], metadata)
+    cli_log = tmp_path / "cli_calls.jsonl"
+    cli_log.write_text(
+        "".join(
+            json.dumps({"argv": argv, "call_id": "sample"}) + "\n"
+            for argv in (["tools", "list"], ["python", "--max-output", "500", "--help"], ["python", "-c", _MONTY_CODE])
+        ),
+    )
+    runners._mindroom_metrics(result, None, [record], metadata, cli_log)
     saved = asdict(result)
     assert (result.code_mode_calls, result.help_calls) == (1, 1)
     assert (result.top_level_tool_calls, result.script_errors) == (1, 1)
-    runners._mindroom_metrics(result, None, [record], metadata)
+    assert result.call_trace[0]["arguments"] == tool_args
+    assert result.call_trace[0]["is_error"]
+    runners._mindroom_metrics(result, None, [record], metadata, cli_log)
     assert asdict(result) == saved
     runners._mindroom_metrics(result, None, [], {})
     assert (result.turns, result.total_tokens, result.nested_tool_calls) == (0, 0, 0)

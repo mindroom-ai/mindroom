@@ -70,7 +70,10 @@ def extract_answer(final_text: str) -> JSONObject:
     """Parse a terminal JSON fence, or a reply consisting entirely of a JSON object."""
     blocks = list(_FENCES.finditer(final_text))
     match = blocks[-1] if blocks else None
-    payload = match[1] if match is not None and not final_text[match.end() :].strip() else final_text.strip()
+    if match is not None and final_text[match.end() :].strip():
+        msg = "Trailing text after final JSON fence"
+        raise ValueError(msg)
+    payload = final_text.strip() if match is None else match[1]
     answer = json.loads(payload, object_pairs_hook=_unique_keys)
     if not isinstance(answer, dict):
         msg = "answer must be a JSON object"
