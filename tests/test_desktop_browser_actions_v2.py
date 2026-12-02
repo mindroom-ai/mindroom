@@ -111,7 +111,7 @@ def _set_tab_timeout(provider: LocalPlaywrightDesktopBrowser, target_id: str, ti
 
 
 @pytest.mark.asyncio
-async def test_batch_form_with_observation_snapshot_and_partial_failure_recovery(tmp_path: Path) -> None:
+async def test_batch_form_with_observation_snapshot_and_partial_failure_recovery(tmp_path: Path) -> None:  # noqa: PLR0915
     """act(kind='batch', observation='snapshot') finishes multi-step forms in 1 call and recovers on failure."""
     html = """<!doctype html><html><head><title>Batch Form</title></head><body>
     <form id="f">
@@ -121,6 +121,10 @@ async def test_batch_form_with_observation_snapshot_and_partial_failure_recovery
     </form>
     <div id="result"></div>
     <button id="vanish" type="button">Vanish Soon</button>
+    <div style="position:relative;width:max-content">
+      <button type="button">Covered Action</button>
+      <div id="cover" style="position:absolute;inset:0"></div>
+    </div>
     <script>
       document.getElementById("submit").addEventListener("click", () => {
         const val = document.getElementById("name").value;
@@ -216,7 +220,16 @@ async def test_batch_form_with_observation_snapshot_and_partial_failure_recovery
 
         # A partial batch must send the recovery snapshot it used to update the diff baseline.
         refreshed = await provider.execute("snapshot", {"targetId": target_id})
-        vanish_ref = _ref_for_name(str(refreshed.payload["snapshot"]), "Vanish Soon")
+        snap_text = str(refreshed.payload["snapshot"])
+        vanish_ref = _ref_for_name(snap_text, "Vanish Soon")
+        blocked = {"kind": "click", "ref": _ref_for_name(snap_text, "Covered Action")}
+        clean = await provider.execute(
+            "act",
+            {"targetId": target_id, "request": {"kind": "batch", "steps": [blocked]}},
+        )
+        assert (clean.payload["status"], clean.payload["completedSteps"]) == ("error", 0)
+        assert "action_outcome" not in clean.payload
+
         partial = await provider.execute(
             "act",
             {
@@ -225,7 +238,7 @@ async def test_batch_form_with_observation_snapshot_and_partial_failure_recovery
                     "kind": "batch",
                     "steps": [
                         {"kind": "click", "ref": vanish_ref},
-                        {"kind": "click", "ref": vanish_ref},
+                        blocked,
                         {"kind": "press", "key": "Escape"},
                     ],
                 },
@@ -237,28 +250,33 @@ async def test_batch_form_with_observation_snapshot_and_partial_failure_recovery
         failed_step = partial.payload["failedStep"]
         assert isinstance(failed_step, dict)
         assert (failed_step["index"], failed_step["kind"]) == (1, "click")
+        assert "obscured by <div#cover>" in failed_step["error"]
         assert "Replacement Action" in str(partial.payload["snapshot"])
         delta = await provider.execute("snapshot", {"targetId": target_id, "diff": True})
         assert delta.payload["diff"] is True
         assert "no changes" in str(delta.payload["snapshot"])
 
-        # A single fill step can change its first field before failing on its second.
+        # An earlier completed click doesn't resolve uncertainty about a failed multi-field fill.
         fields = [
             {"selector": "#name", "value": "Grace Hopper"},
             {"selector": "#locked", "value": "cannot fill"},
         ]
-        failed_first = await provider.execute(
+        unknown = await provider.execute(
             "act",
             {
                 "targetId": target_id,
-                "request": {"kind": "batch", "steps": [{"kind": "fill", "fields": fields}]},
+                "request": {
+                    "kind": "batch",
+                    "steps": [{"kind": "click", "ref": "#replacement"}, {"kind": "fill", "fields": fields}],
+                },
             },
         )
-        assert failed_first.payload["completedSteps"] == 0
-        assert failed_first.payload["action_outcome"] == "unknown"
-        failed_step = failed_first.payload["failedStep"]
+        assert (unknown.payload["completedSteps"], unknown.payload["action_outcome"]) == (1, "unknown")
+        assert unknown.payload["steps"] == [{"index": 0, "kind": "click"}]
+        assert "Replacement Action" in str(unknown.payload["snapshot"])
+        failed_step = unknown.payload["failedStep"]
         assert isinstance(failed_step, dict)
-        assert (failed_step["index"], failed_step["kind"]) == (0, "fill")
+        assert (failed_step["index"], failed_step["kind"]) == (1, "fill")
         assert await provider.registry.tabs[target_id].page.locator("#name").input_value() == "Grace Hopper"
         assert await provider.registry.tabs[target_id].page.locator("#locked").input_value() == ""
 
