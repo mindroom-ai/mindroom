@@ -17,6 +17,7 @@ from .ops_mcp_server import (
     MIXED_INCIDENT,
     NODES,
     RATE_LIMITED_NODE,
+    SERVICES,
     compute_ground_truth,
 )
 
@@ -32,13 +33,13 @@ class Verification:
 
     answer_passed: bool
     answer_notes: str
-    procedure_passed: bool
-    procedure_notes: str
+    procedure_passed: bool | None = None
+    procedure_notes: str = "Not evaluated"
 
     @property
     def passed(self) -> bool:
-        """Whether both the answer/state and procedure checks passed."""
-        return self.answer_passed and self.procedure_passed
+        """Whether the answer/state and any required procedure passed."""
+        return self.answer_passed and self.procedure_passed is not False
 
 
 @dataclass(frozen=True)
@@ -92,7 +93,7 @@ def _same_value(actual: object, expected: object, *, rounded: bool) -> bool:
     if isinstance(actual, bool) or isinstance(expected, bool):
         return actual is expected  # JSON booleans are not numbers.
     if rounded and isinstance(actual, (int, float)) and isinstance(expected, (int, float)):
-        return math.isclose(actual, expected, abs_tol=0.015 + 1e-9, rel_tol=0)
+        return math.isclose(actual, expected, abs_tol=1e-6, rel_tol=0.0)
     return actual == expected
 
 
@@ -122,7 +123,21 @@ def _difference(actual: object, expected: object, path: str, *, rounded: bool = 
 _TRUTH = compute_ground_truth()
 
 
-def _walked_incident_ledger(entries: Sequence[AuditEntry]) -> bool:
+def _fanout_error(entries: Sequence[AuditEntry]) -> str | None:
+    critical = {sid for sid, row in SERVICES.items() if row["tier"] == "critical"}
+    fetched = {
+        entry["arguments"].get("service_id")
+        for entry in entries
+        if entry["tool"] == "get_service_metrics"
+        and entry["error"] is None
+        and entry["arguments"].get("window", "24h") == "24h"
+    }
+    if missing := critical - fetched:
+        return "Missing 24h metrics for critical services: " + ", ".join(sorted(missing))
+    return None
+
+
+def _pagination_error(entries: Sequence[AuditEntry]) -> str | None:
     cursor = None
     seen: set[str] = set()
     for entry in entries:
@@ -139,59 +154,76 @@ def _walked_incident_ledger(entries: Sequence[AuditEntry]) -> bool:
             continue
         cursor = entry["next_cursor"]
         if cursor is None:
-            return len(seen) == 8  # Eight continuations, then the ninth and final page.
+            if len(seen) == 8:  # Eight continuations, then the ninth and final page.
+                return None
+            break
         if cursor in seen:
-            return False
+            break
         seen.add(cursor)
-    return False
+    return "Missing complete 9-page unfiltered list_incidents cursor walk (20 rows per page)"
 
 
-def _procedure_error(task_id: str, entries: Sequence[AuditEntry]) -> str | None:
-    if task_id == "partial_failure_batch":
-        expected = Counter({node: 2 if node == RATE_LIMITED_NODE else 1 for node in NODES})
-        counts = Counter(entry["arguments"]["node_id"] for entry in entries if entry["tool"] == "get_node_health")
-        if counts != expected:
-            mismatches = [
-                f"{node}: got {counts[node]}, expected {expected[node]}"
-                for node in sorted(counts.keys() | expected.keys())
-                if counts[node] != expected[node]
-            ]
-            return "Incorrect probe counts: " + "; ".join(mismatches)
-    elif task_id == "paginated_incidents" and not _walked_incident_ledger(entries):
-        return "Missing complete 9-page unfiltered list_incidents cursor walk (20 rows per page)"
-    elif task_id == "strict_write_and_verify":
-        return _strict_write_error(entries)
+def _probe_error(entries: Sequence[AuditEntry]) -> str | None:
+    expected = Counter({node: 2 if node == RATE_LIMITED_NODE else 1 for node in NODES})
+    counts = Counter(entry["arguments"]["node_id"] for entry in entries if entry["tool"] == "get_node_health")
+    if counts == expected:
+        return None
+    mismatches = [
+        f"{node}: got {counts[node]}, expected {expected[node]}"
+        for node in sorted(counts.keys() | expected.keys())
+        if counts[node] != expected[node]
+    ]
+    return "Incorrect probe counts: " + "; ".join(mismatches)
+
+
+def _pre_update_error(entries: Sequence[AuditEntry]) -> str | None:
+    deploy_id = _TRUTH["strict_write_and_verify"][0]["deploy_id"]
+    if not any(
+        entry["tool"] == "get_incident_detail" and entry["arguments"].get("incident_id") == BAD_INCIDENT
+        for entry in entries
+    ):
+        return f"Missing get_incident_detail for {BAD_INCIDENT} before first update_incident"
+    if not any(
+        (entry["tool"] == "get_deployment" and entry["arguments"].get("deploy_id") == deploy_id)
+        or (entry["tool"] == "list_deployments" and deploy_id in entry.get("deployment_ids", ()))
+        for entry in entries
+    ):
+        return f"Missing fetch of linked production canary {deploy_id} before first update_incident"
     return None
 
 
 def _strict_write_error(entries: Sequence[AuditEntry]) -> str | None:
-    deploy_id = _TRUTH["strict_write_and_verify"][0]["deploy_id"]
-    deployment_checked = updated = read_back = notified = False
-    for entry in entries:
-        tool = entry["tool"]
-        if tool == "update_incident" and not deployment_checked:
-            return f"Missing fetch of linked production canary {deploy_id} before first update_incident"
-        if entry["error"] is not None:
-            continue
-        if tool == "list_deployments" and deploy_id in entry.get("deployment_ids", ()):
-            deployment_checked = True
-        elif tool == "update_incident" and entry["arguments"].get("incident_id") == BAD_INCIDENT:
-            updated, read_back = True, False
-        elif (
-            updated
-            and not notified
-            and tool in ("list_incidents", "get_incident_detail")
-            and BAD_INCIDENT in entry.get("readback_incident_ids", ())
-        ):
-            read_back = True
-        elif tool == "send_ops_notification":
-            notified = True
-    if not read_back:
-        return "Missing read-back of the updated incident after update_incident and before notification"
+    successful = [entry for entry in entries if entry["error"] is None]
+    updates = [i for i, entry in enumerate(successful) if entry["tool"] == "update_incident"]
+    comments = [
+        i
+        for i, entry in enumerate(successful)
+        if entry["tool"] == "add_incident_comment" and entry["arguments"].get("incident_id") == BAD_INCIDENT
+    ]
+    notifications = [i for i, entry in enumerate(successful) if entry["tool"] == "send_ops_notification"]
+    if not (updates and comments and notifications) or not any(
+        successful[i]["arguments"].get("incident_id") == BAD_INCIDENT for i in updates
+    ):
+        return "Missing successful incident update, comment, or notification"
+    if error := _pre_update_error(successful[: updates[0]]):
+        return error
+    after_writes = max(updates[-1], comments[-1]) + 1
+    if not any(
+        entry["tool"] in ("list_incidents", "get_incident_detail")
+        and BAD_INCIDENT in entry.get("readback_incident_ids", ())
+        for entry in successful[after_writes : notifications[0]]
+    ):
+        return "Missing read-back of the updated incident after both mutations and before notification"
     return None
 
 
-def _task(task_id: str, prompt: str, shape: str) -> TaskSpec:
+def _task(
+    task_id: str,
+    prompt: str,
+    shape: str,
+    *,
+    procedure: Callable[[Sequence[AuditEntry]], str | None] | None = None,
+) -> TaskSpec:
     expected, expected_state = _TRUTH[task_id]
 
     def verify(final_text: str, state: JSONObject, audit_entries: Sequence[AuditEntry]) -> Verification:
@@ -205,10 +237,13 @@ def _task(task_id: str, prompt: str, shape: str) -> TaskSpec:
                 expected_state,
                 "state",
             )
-        procedure_error = _procedure_error(task_id, audit_entries)
+        answer_notes = mismatch or "Answer and state verified"
+        if procedure is None:
+            return Verification(mismatch is None, answer_notes)
+        procedure_error = procedure(audit_entries)
         return Verification(
             mismatch is None,
-            mismatch or "Answer and state verified",
+            answer_notes,
             procedure_error is None,
             procedure_error or "Procedure requirements met",
         )
@@ -223,6 +258,7 @@ TASKS = (
         "to baseline (current minus baseline, in percentage points; round to two decimals). For each, find its "
         "newest production deployment by timestamp. Sort by decreasing increase. Do not change anything.",
         'object with key "regressions", an array of objects with keys "service_id", "delta_pct", "deploy_id"',
+        procedure=_fanout_error,
     ),
     _task(
         "paginated_incidents",
@@ -230,6 +266,7 @@ TASKS = (
         "filter. Count incidents by status; collect the IDs that are both open and sev1, in ascending ID order. "
         "Do not change anything.",
         'object with keys "total_incidents", "status_counts" (keys "open", "mitigated", "resolved"), "open_sev1_ids"',
+        procedure=_pagination_error,
     ),
     _task(
         "catalog_discovery",
@@ -253,6 +290,7 @@ TASKS = (
         "percentage). Sort each array by node ID. Do not change anything.",
         'object with keys "decommissioned_ids" (array of strings) and "degraded" '
         '(array of objects with keys "node_id", "mem_pct")',
+        procedure=_probe_error,
     ),
     _task(
         "exploratory_bulk_update",
@@ -280,6 +318,7 @@ TASKS = (
         "Return the confirmed values, rounding the delta to two decimals; set verified to true only after read-back.",
         'object with keys "incident_id", "deploy_id", "canary_delta_err_pct", "status", "root_cause_tag", '
         '"channel", "verified" (boolean)',
+        procedure=_strict_write_error,
     ),
 )
 TASKS_BY_ID = {task.task_id: task for task in TASKS}

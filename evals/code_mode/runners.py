@@ -84,9 +84,9 @@ class RunResult:
     seed: int = 1
     passed: bool = False
     answer_passed: bool = False
-    procedure_passed: bool = False
+    procedure_passed: bool | None = None
     answer_notes: str = "Not verified"
-    procedure_notes: str = "Not verified"
+    procedure_notes: str = "Not evaluated"
     turns: int = 0
     code_mode_calls: int = 0
     help_calls: int = 0
@@ -351,17 +351,19 @@ def _mindroom_metrics(
     result.input_tokens = max(0, usage.get("input_tokens", 0) - result.cache_read_tokens - result.cache_write_tokens)
     result.output_tokens = usage.get("output_tokens", 0)
     result.set_total()
-    if (cost := metadata.get("cost", {}).get("usd")) is not None:
-        result.cost_usd = float(cost)
+    cost = metadata.get("cost", {}).get("usd")
+    result.cost_usd = float(cost) if cost is not None else None
 
     assistants = [m for record in records for m in record.messages if m.role == "assistant"]
     result.turns = len(assistants)
-    if assistants:
-        result.first_turn_input_tokens = assistants[0].metrics.tokens.input_tokens or None
+    result.first_turn_input_tokens = (assistants[0].metrics.tokens.input_tokens or None) if assistants else None
     result.nested_tool_calls = sum(record.nested_tool_calls for record in records)
     tools = [tool for record in records for tool in (record.tools or ())]
     if not records and completed:
         tools = list(completed.tool_executions)
+    # Replace the loop snapshot (which may have been captured during cancellation) before appending the server audit.
+    result.code_mode_calls = result.help_calls = result.top_level_tool_calls = result.script_errors = 0
+    result.call_trace.clear()
     _mindroom_tool_metrics(result, tools)
     if result.arm in CLI_ARMS and completed:
         # Shell CLI dispatch is recorded in the reply trace, not as an extra model tool message.
@@ -611,9 +613,10 @@ async def _mindroom_turn(spec: RunSpec, state_file: Path, result: RunResult) -> 
             await manager.shutdown()
 
 
-async def run_single_mindroom(spec: RunSpec, directory: Path) -> RunResult:
+async def run_single_mindroom(spec: RunSpec, directory: Path, *, result: RunResult | None = None) -> RunResult:
     """Worker-only entry point. The parent gives each worker its own process group and wall-clock deadline."""
-    result = RunResult(spec.task_id, spec.arm, spec.model, seed=spec.seed)
+    if result is None:
+        result = RunResult(spec.task_id, spec.arm, spec.model, seed=spec.seed)
     state_file = directory / "ops-state.json"
     final_text = ""
     try:
@@ -622,7 +625,8 @@ async def run_single_mindroom(spec: RunSpec, directory: Path) -> RunResult:
         result.error = f"Timed out after {spec.timeout_s:g}s"
     except Exception as exc:
         result.error = f"{type(exc).__name__}: {exc}"
-    _outcome(result, final_text, state_file, _audit(result, state_file))
+    finally:
+        _outcome(result, final_text, state_file, _audit(result, state_file))
     return result
 
 

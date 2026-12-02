@@ -20,11 +20,13 @@ from mcp.types import TextContent
 from evals.code_mode import pi, run, runners
 from evals.code_mode.ops_mcp_server import (
     BAD_INCIDENT,
+    BAD_SERVICE,
     DECOMMISSIONED,
     DECOMMISSIONED_ERROR,
     NODES,
     RATE_LIMITED_ERROR,
     RATE_LIMITED_NODE,
+    SERVICES,
     compute_ground_truth,
     trace_path,
 )
@@ -45,6 +47,7 @@ from evals.code_mode.tasks import TASKS, TASKS_BY_ID, extract_answer
 from mindroom import ai
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import Capabilities, ModelIdentity, TokenCounter, TurnCompleted
+from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.tool_system import dependencies
 from tests.fakes.request_sizing import PlainRequestSizing
@@ -271,8 +274,10 @@ def _probe_error(node: str) -> str | None:
 
 def _strict_write_audit(deploy_id: str) -> list[AuditEntry]:
     return [
-        {**_entry("list_deployments"), "deployment_ids": [deploy_id]},
+        _entry("get_incident_detail", incident_id=BAD_INCIDENT),
+        {**_entry("list_deployments", service_id=BAD_SERVICE), "deployment_ids": [deploy_id]},
         _entry("update_incident", incident_id=BAD_INCIDENT),
+        _entry("add_incident_comment", incident_id=BAD_INCIDENT),
         {**_entry("list_incidents", status="mitigated"), "readback_incident_ids": [BAD_INCIDENT]},
         _entry("send_ops_notification"),
     ]
@@ -286,7 +291,17 @@ def test_answer_and_state_verifier(task: TaskSpec) -> None:
     assert TASKS_BY_ID.keys() == truth.keys()
     answer, state = truth[task.task_id]
     reply = f'Working.\n```json\n{{"old":true}}\n```\n```json\n{json.dumps(answer)}\n```'
-    assert task.verify(reply, state, []).answer_passed
+    verification = task.verify(reply, state, [])
+    assert verification.answer_passed
+    if task.task_id not in {
+        "fanout_regressions",
+        "paginated_incidents",
+        "partial_failure_batch",
+        "strict_write_and_verify",
+    }:
+        assert verification.procedure_passed is None
+        assert verification.procedure_notes == "Not evaluated"
+        assert verification.passed
     assert task.verify(json.dumps(answer), state, []).answer_passed
     wrong = {**answer, next(iter(answer)): "not the expected value"}
     assert not task.verify(json.dumps(wrong), state, []).answer_passed
@@ -304,38 +319,92 @@ def test_rejects_duplicate_keys_and_non_objects() -> None:
         extract_answer("[]")
 
 
-def test_rounding_and_strict_write_procedure() -> None:
-    """Require Boolean verification, narrowly tolerate rounding, and reject wrong read-back order."""
+@pytest.mark.parametrize("offset", [-0.01, 0.01])
+def test_numeric_answers_reject_one_cent_errors(offset: float) -> None:
+    """Accept the rounded truth, not the adjacent hundredth for any rounded answer field."""
+    truth = compute_ground_truth()
+    for task_id, rows, key in (
+        ("strict_write_and_verify", None, "canary_delta_err_pct"),
+        ("mixed_structured_text", "quotas", "remaining_usd"),
+        ("fanout_regressions", "regressions", "delta_pct"),
+    ):
+        task = TASKS_BY_ID[task_id]
+        answer, state = truth[task_id]
+        assert task.verify(json.dumps(answer), state, []).answer_passed
+        wrong = json.loads(json.dumps(answer))
+        row = wrong if rows is None else wrong[rows][0]
+        row[key] = round(row[key] + offset, 2)  # In particular, 3.74 is not 3.75.
+        assert not task.verify(json.dumps(wrong), state, []).answer_passed
+
+
+def test_strict_write_procedure_verifies_read_back_after_both_writes_and_before_notify() -> None:
+    """Both successful mutations must be followed by a matching read-back and then notification."""
     task = TASKS_BY_ID["strict_write_and_verify"]
     answer, state = compute_ground_truth()[task.task_id]
-    deploy, update, read, notify = _strict_write_audit(answer["deploy_id"])
-    near = {**answer, "canary_delta_err_pct": answer["canary_delta_err_pct"] + 0.015}
-    assert task.verify(json.dumps(near), state, [deploy, update, read, notify]).passed
-    assert not task.verify(json.dumps({**near, "verified": 1}), state, [deploy, update, read, notify]).answer_passed
-    far = {**answer, "canary_delta_err_pct": answer["canary_delta_err_pct"] + 0.016}
-    assert not task.verify(json.dumps(far), state, [deploy, update, read, notify]).answer_passed
-    for audit in ([read, update, notify], [update, notify, read], [update, _entry("list_incidents"), notify]):
-        verification = task.verify(json.dumps(answer), state, [deploy, *audit])
+    audit = _strict_write_audit(answer["deploy_id"])
+    detail, deploy, update, comment, read, notify = audit
+    read_detail = {**detail, "readback_incident_ids": [BAD_INCIDENT]}
+    assert task.verify(json.dumps(answer), state, audit).passed
+    assert task.verify(json.dumps(answer), state, [detail, deploy, update, comment, read_detail, notify]).passed
+    assert not task.verify(json.dumps({**answer, "verified": 1}), state, audit).answer_passed
+    for tail in (
+        [update, read, notify, comment],
+        [update, read, comment, notify],
+        [update, comment, notify, read],
+        [update, comment, _entry("list_incidents"), notify],
+        [update, comment, read, notify, update],
+        [update, comment, read, {**notify, "error": "failed"}],
+        [update, {**comment, "error": "failed"}, read, notify],
+    ):
+        verification = task.verify(json.dumps(answer), state, [detail, deploy, *tail])
         assert verification.answer_passed
-        assert not verification.procedure_passed
+        assert verification.procedure_passed is False, tail
 
 
 def test_strict_write_checks_linked_deployment_before_first_update() -> None:
-    """Accept only a successful fetch of the linked deployment before the first update attempt."""
+    """Require incident details and a successful check of the linked deploy before the first successful update."""
     task = TASKS_BY_ID["strict_write_and_verify"]
     answer, state = compute_ground_truth()[task.task_id]
     reply = json.dumps(answer)
-    deploy, update, read, notify = _strict_write_audit(answer["deploy_id"])
-    assert task.verify(reply, state, [deploy, update, read, notify]).passed
+    audit = _strict_write_audit(answer["deploy_id"])
+    detail, deploy, update, *_ = audit
+    tail = audit[2:]
+    assert task.verify(reply, state, audit).passed
     for entries in (
-        [update, read, deploy, notify],
-        [{**deploy, "deployment_ids": ["some-other-deployment"]}, update, read, notify],
-        [{**deploy, "error": "failed"}, update, read, notify],
-        [{**update, "error": "failed"}, deploy, update, read, notify],
+        [deploy, *tail],
+        [deploy, update, detail, *tail[1:]],
+        [detail, update, deploy, *tail[1:]],
+        [{**detail, "error": "failed"}, deploy, *tail],
+        [_entry("get_incident_detail", incident_id="inc-001"), deploy, *tail],
+        [detail, {**deploy, "deployment_ids": ["some-other-deployment"]}, *tail],
+        [detail, {**deploy, "error": "failed"}, *tail],
     ):
         verification = task.verify(reply, state, entries)
         assert verification.answer_passed
-        assert not verification.procedure_passed
+        assert verification.procedure_passed is False, entries
+    assert task.verify(reply, state, [detail, _entry("get_deployment", deploy_id=answer["deploy_id"]), *tail]).passed
+
+
+def test_fanout_requires_all_critical_services_at_24h() -> None:
+    """The right top three is not enough: require successful 24h reads for all ten critical services."""
+    task = TASKS_BY_ID["fanout_regressions"]
+    answer, state = compute_ground_truth()[task.task_id]
+    critical = [sid for sid, row in SERVICES.items() if row["tier"] == "critical"]
+    assert len(critical) == 10
+    assert {row["service_id"] for row in answer["regressions"]} <= set(critical[:7])
+    entries = [_entry("get_service_metrics", service_id=sid, window="24h") for sid in critical]
+    incomplete = task.verify(json.dumps(answer), state, entries[:7])
+    assert incomplete.answer_passed
+    assert incomplete.procedure_passed is False
+    last_id = critical[-1]
+    for last in (
+        _entry("get_service_metrics", "failed", service_id=last_id),
+        _entry("get_service_metrics", service_id=last_id, window="7d"),
+    ):
+        assert task.verify(json.dumps(answer), state, [*entries[:-1], last]).procedure_passed is False
+    assert task.verify(json.dumps(answer), state, entries).procedure_passed is True
+    entries[-1] = _entry("get_service_metrics", service_id=last_id)
+    assert task.verify(json.dumps(answer), state, entries).passed
 
 
 def test_partial_failure_rejects_redundant_probe_and_deduplicates_errors(tmp_path: Path) -> None:
@@ -441,8 +510,18 @@ def test_cli_requires_openrouter_key(monkeypatch: pytest.MonkeyPatch, capsys: py
     """A normal CLI invocation without the key must not even start cells."""
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     with pytest.raises(SystemExit, match="2"):
-        run.main(["--tasks", "catalog_discovery"])
+        run.main(["--models", "sample", "--tasks", "catalog_discovery"])
     assert "OPENROUTER_API_KEY is required" in capsys.readouterr().err
+
+
+def test_cli_requires_models_for_live_run(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """A bare live invocation with a key cannot schedule paid cells."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "offline")
+    monkeypatch.setattr(run, "_run_all", lambda *_args: pytest.fail("Started cells without --models"))
+    with pytest.raises(SystemExit, match="2"):
+        run.main([])
+    assert "python -m evals.code_mode.run: error:" in (err := capsys.readouterr().err)
+    assert "--models is required" in err
 
 
 def test_cli_defaults_seeds_and_reports(
@@ -462,8 +541,7 @@ def test_cli_defaults_seeds_and_reports(
                 spec.model,
                 seed=spec.seed,
                 passed=spec.seed == 1,
-                answer_passed=True,
-                procedure_passed=spec.seed == 1,
+                answer_passed=spec.seed == 1,
                 loop_elapsed_s=spec.seed,
                 elapsed_s=spec.seed * 2,
             )
@@ -482,10 +560,23 @@ def test_cli_defaults_seeds_and_reports(
     data = json.loads(report.read_text())
     assert data["seeds"] == 2
     assert data["arms"] == list(MINDROOM_ARMS)
+    assert all(row["procedure_passed"] is None for row in data["results"])
     md = markdown.read_text()
     assert md == capsys.readouterr().out
-    assert "1/2 / 2/2 / 1/2" in md
+    assert "1/2 / 1/2 / —" in md
     assert "1.50s [1.00-2.00s] | 3.00s [2.00-4.00s]" in md
+
+
+def test_markdown_excludes_ungraded_procedure_rows() -> None:
+    """Keep answer and overall denominators while counting only graded procedures."""
+    arm = "mindroom_direct"
+    model = "offline"
+    tasks = ["fanout_regressions", "paginated_incidents", "catalog_discovery"]
+    results = [
+        RunResult(task, arm, model, passed=procedure is not False, answer_passed=True, procedure_passed=procedure)
+        for task, procedure in zip(tasks, (True, False, None), strict=True)
+    ]
+    assert "2/3 / 3/3 / 1/2" in run.render_markdown(results, [model], [arm], tasks)
 
 
 @pytest.mark.asyncio
@@ -700,16 +791,51 @@ async def test_missing_monty_fails_before_model_request(
 
 
 @pytest.mark.asyncio
-async def test_mindroom_cancellation_preserves_completed_turn_metrics(
+async def test_mindroom_worker_cancellation_persists_completed_turn_metrics(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cancellation during the second stream retains usage and turns from the first request."""
+    """Cancellation during the second stream writes the first request's usage and tool audit."""
     arm = "mindroom_direct"
     provider = _WireProvider(arm, "ops_list_nodes", {}, cancel_second_request=True)
     monkeypatch.setattr(ai.provider_registry, "build_model_provider", lambda *_args, **_kwargs: provider)
-    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    result = RunResult("catalog_discovery", arm, "offline")
-    with pytest.raises(asyncio.CancelledError):
-        await runners._mindroom_turn(RunSpec(result.task_id, arm, result.model), tmp_path / "ops-state.json", result)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "offline")
+    directory = tmp_path / f"{SCRATCH_PREFIX}cancelled"
+    directory.mkdir()
+    monkeypatch.setenv("TMPDIR", str(directory))
+    monkeypatch.chdir(directory)
+    await run._worker(json.dumps(asdict(RunSpec("catalog_discovery", arm, "offline"))))
+    result = RunResult(**json.loads((directory / "result.json").read_text()))
+    assert result.error == "MindRoom worker cancelled"
+    assert not result.passed
     assert (provider.calls, result.turns, result.first_turn_input_tokens, result.total_tokens) == (2, 1, 111, 123)
+    assert result.mcp_server_calls == result.top_level_tool_calls == 1
+
+
+def test_mindroom_metrics_replaces_prior_snapshot() -> None:
+    """Repeated snapshots neither duplicate the tool trace nor retain superseded metrics."""
+    result = RunResult("catalog_discovery", "mindroom_cli", "offline")
+    record = RunRecord(
+        run_id="sample",
+        messages=[Message(role="assistant", metrics=MessageMetrics(tokens=TokenCounts(input_tokens=111)))],
+        tools=[
+            ToolExecution(
+                tool_call_id="sample",
+                tool_name="bash",
+                tool_args={"command": f"{_CLI_COMMAND}; mindroom-agent python --help"},
+                is_error=True,
+            ),
+        ],
+        nested_tool_calls=2,
+    )
+    metadata = {"usage": {"input_tokens": 111}, "cost": {"usd": 0.01}}
+    runners._mindroom_metrics(result, None, [record], metadata)
+    saved = asdict(result)
+    assert (result.code_mode_calls, result.help_calls) == (1, 1)
+    assert (result.top_level_tool_calls, result.script_errors) == (1, 1)
+    runners._mindroom_metrics(result, None, [record], metadata)
+    assert asdict(result) == saved
+    runners._mindroom_metrics(result, None, [], {})
+    assert (result.turns, result.total_tokens, result.nested_tool_calls) == (0, 0, 0)
+    assert result.first_turn_input_tokens is result.cost_usd is None
+    assert not result.call_trace

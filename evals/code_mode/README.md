@@ -2,7 +2,7 @@
 
 Compare tool-use strategies against the same deterministic 22-tool stdio MCP server.
 Eight synthetic ops tasks cover fan-out, cursor pagination, discovery, mixed structured/text responses, partial failure and retry, bulk updates, large logs, and a write/read-back/notify flow.
-Every task checks the answer and exact final state; the pagination, retry, and write/read-back tasks also verify procedure from the server audit log.
+Every task checks the answer and exact final state; the fan-out, pagination, retry, and write/read-back tasks also verify procedure from the server audit log.
 
 The default is all five MindRoom arms:
 
@@ -15,6 +15,8 @@ The default is all five MindRoom arms:
 **Security note:** the CLI arms run model-selected shell commands and local Python in temporary directories. The process environment is reduced, but a temporary directory is not a filesystem or network sandbox. Run live comparisons only on a machine or VM suitable for untrusted commands.
 
 ## Usage
+
+Live comparisons require an explicit `--models` list to avoid starting paid runs by default.
 
 ```bash
 # Offline, with real stdio MCP and scripted providers (Monty arms need the extra):
@@ -29,7 +31,7 @@ OPENROUTER_API_KEY=... uv run --extra code_mode python -m evals.code_mode.run \
 
 # Optional comparison with the Pi 1.7.0 (earendil-works) binary; otherwise Pi is not used.
 OPENROUTER_API_KEY=... uv run --extra code_mode python -m evals.code_mode.run \
-  --arms pi_codemode,mindroom_monty --pi-bin /path/to/pi
+  --models anthropic/claude-sonnet-5.5 --arms pi_codemode,mindroom_monty --pi-bin /path/to/pi
 ```
 
 Markdown is printed to stdout and progress goes to stderr. Files are written only when `--json-out` or `--md-out` is passed. Keep raw JSON reports and call traces out of git. The MCP server can also be run directly with `python -B -m evals.code_mode.ops_mcp_server --state-file /tmp/ops-state.json`.

@@ -22,8 +22,6 @@ from .tasks import TASKS_BY_ID
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
 
-DEFAULT_MODELS = "anthropic/claude-sonnet-5.5,openai/gpt-6.2-sol"
-
 
 def _selection(raw: str, name: str, parser: argparse.ArgumentParser, choices: Collection[str] = ()) -> list[str]:
     values = list(dict.fromkeys(value.strip() for value in raw.split(",") if value.strip()))
@@ -60,7 +58,7 @@ def render_markdown(results: list[RunResult], models: list[str], arms: list[str]
     lines = [
         "## Results",
         "",
-        "| Model | Arm | Passes (both / answer / procedure) | Avg turns | Avg code / help / top / nested / MCP | Script errors / expected faults / unexpected tool errors | Total tokens | First input | Cost (USD) | Loop wall | Total wall |",
+        "| Model | Arm | Passes (overall / answer / procedure) | Avg turns | Avg code / help / top / nested / MCP | Script errors / expected faults / unexpected tool errors | Total tokens | First input | Cost (USD) | Loop wall | Total wall |",
         "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     indexed: dict[tuple[str, str, str], list[RunResult]] = {}
@@ -73,10 +71,9 @@ def render_markdown(results: list[RunResult], models: list[str], arms: list[str]
             cost = f"${sum(costs):.5f}" if costs else "—"
             if costs and len(costs) != len(rows):
                 cost += f" ({len(costs)}/{len(rows)} priced)"
-            passes = " / ".join(
-                f"{sum(getattr(r, attr) for r in rows)}/{len(rows)}"
-                for attr in ("passed", "answer_passed", "procedure_passed")
-            )
+            graded = [r for r in rows if r.procedure_passed is not None]
+            procedure = f"{sum(r.procedure_passed is True for r in graded)}/{len(graded)}" if graded else "—"
+            passes = f"{sum(r.passed for r in rows)}/{len(rows)} / {sum(r.answer_passed for r in rows)}/{len(rows)} / {procedure}"
             first_inputs = [r.first_turn_input_tokens for r in rows if r.first_turn_input_tokens is not None]
             loop_times = [r.loop_elapsed_s for r in rows if r.loop_elapsed_s is not None]
             lines.append(
@@ -176,17 +173,21 @@ async def _worker(payload: str) -> None:
     ):
         msg = "Internal MindRoom worker must run from an isolated benchmark scratch directory"
         raise ValueError(msg)
+    result = RunResult(spec.task_id, spec.arm, spec.model, seed=spec.seed)
     if os.environ.get("OPENROUTER_API_KEY"):
         loop = asyncio.get_running_loop()
         worker = asyncio.current_task()
         assert worker is not None
         loop.add_signal_handler(signal.SIGTERM, worker.cancel)
         try:
-            result = await run_single_mindroom(spec, directory)
+            await run_single_mindroom(spec, directory, result=result)
+        except asyncio.CancelledError:
+            result.passed = False
+            result.error = "MindRoom worker cancelled"
         finally:
             loop.remove_signal_handler(signal.SIGTERM)
     else:
-        result = RunResult(spec.task_id, spec.arm, spec.model, seed=spec.seed, error="OPENROUTER_API_KEY is required")
+        result.error = "OPENROUTER_API_KEY is required"
     pending = directory / "result.tmp"
     pending.write_text(json.dumps(asdict(result), ensure_ascii=False, allow_nan=False), encoding="utf-8")
     pending.replace(directory / "result.json")
@@ -194,8 +195,8 @@ async def _worker(payload: str) -> None:
 
 def main(argv: Sequence[str] | None = None) -> None:
     """Run the selected comparison cells or dispatch an isolated MindRoom worker."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--models", default=DEFAULT_MODELS, help="Comma-separated OpenRouter model IDs")
+    parser = argparse.ArgumentParser(prog="python -m evals.code_mode.run", description=__doc__)
+    parser.add_argument("--models", help="Required for live runs: comma-separated OpenRouter model IDs")
     parser.add_argument(
         "--arms",
         default=",".join(MINDROOM_ARMS),
@@ -225,9 +226,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--md-out", type=Path, help="Write the Markdown summary")
     parser.add_argument("--internal-mindroom-run", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    if args.internal_mindroom_run:
+    if args.internal_mindroom_run is not None:
         asyncio.run(_worker(args.internal_mindroom_run))
         return
+    if args.models is None:
+        parser.error("--models is required for live runs")
     if args.concurrency < 1 or args.seeds < 1 or not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--concurrency, --seeds and --timeout must be positive; timeout must be finite")
     models = _selection(args.models, "models", parser)
