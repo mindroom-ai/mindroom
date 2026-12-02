@@ -58,7 +58,7 @@ from mindroom.script_runs.broker import ScriptCheckTickSlot, ScriptRuntimeWorker
 from mindroom.script_runs.manager import ScriptRunManager, ScriptRunManagerError
 from mindroom.script_runs.models import ScriptRunRecord, ScriptRunState, ScriptToolGrant, utc_timestamp
 from mindroom.script_runs.policy import resolve_current_script_tool
-from mindroom.script_runs.reasons import PROCESS_EXIT_OBSERVED
+from mindroom.script_runs.reasons import PROCESS_EXIT_OBSERVED, SUPERVISOR_UNAVAILABLE
 from mindroom.script_runs.store import ScriptRunStore, ScriptRunStoreError, mint_script_capability
 from mindroom.script_runs.worker_client import ScriptWorkerClient
 from mindroom.shell.supervisor import _ShellSupervisorManager
@@ -515,15 +515,22 @@ def check():
         assert (checkpoint.last_error_code, checkpoint.state) == (None, {"exit_code": 3})
 
 
+@pytest.mark.parametrize("distinct_error", [None, SUPERVISOR_UNAVAILABLE], ids=["mirrored-output", "supervisor-error"])
 @pytest.mark.parametrize(
     ("submitted", "code", "output"),
     [
         (False, "process_exited_without_result", "Earlier output\nAuthorization: Bearer\nfixtureValue0123\n\n"),
         (True, "nonzero_exit", "Earlier output\n-----BEGIN PRIVATE KEY-----\nfixtureKeyBody0123\n"),
     ],
+    ids=["no-result-bearer", "nonzero-pem"],
 )
-def test_worker_output_fallback_redacts_before_taking_last_line(submitted: bool, code: str, output: str) -> None:
-    """Credential context on earlier lines is still available to the output redactor."""
+def test_worker_exit_prefers_distinct_error_or_redacted_output_tail(
+    submitted: bool,
+    code: str,
+    output: str,
+    distinct_error: str | None,
+) -> None:
+    """Keep supervisor diagnostics but treat an error identical to output as output."""
     final = ScriptRunRecord(
         run_id="script-tick",
         agent_name="coder",
@@ -534,11 +541,12 @@ def test_worker_output_fallback_redacts_before_taking_last_line(submitted: bool,
         token_hash=mint_script_capability()[1],
         state=ScriptRunState.EXITED,
         exit_code=1,
+        error=distinct_error or output,
         output=output,
     )
     slot = ScriptCheckTickSlot(source=_SRC, source_digest=_DIGEST, initial_state={}, submitted=submitted)
     outcome = sc_mod._evaluate_outcome(final.run_id, slot, final, timed_out=False)
-    assert (outcome.error_code, outcome.error_message) == (code, REDACTED)
+    assert (outcome.error_code, outcome.error_message) == (code, distinct_error or REDACTED)
 
 
 @_LINUX_ONLY
@@ -599,9 +607,13 @@ async def test_live_subprocess_ticks_state_ergonomics_triage_dispatch_and_guards
                 ),
                 (
                     "g_no_result",
-                    "def check():\n    print('earlier line')\n    print('Stopped early\\n')\n    raise SystemExit(0)\n",
+                    "def check():\n"
+                    f"    print('x' * {MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS + 100})\n"
+                    "    print('Authorization: Bearer')\n"
+                    "    print('fixtureValue0123 Invalid feed signature\\n')\n"
+                    "    raise SystemExit(1)\n",
                     "process_exited_without_result",
-                    "Stopped early",
+                    f"{REDACTED} Invalid feed signature",
                 ),
                 (
                     "g_confirm",
@@ -615,9 +627,10 @@ async def test_live_subprocess_ticks_state_ergonomics_triage_dispatch_and_guards
                 cp = h.trig_store.get_script_check_checkpoint(tid)
                 assert cp is not None
                 assert (cp.last_error_code, cp.state) == (expected_err, {})
-                assert message in (cp.last_error_message or "")
                 if tid == "g_no_result":
-                    assert cp.last_error_message == "Stopped early"
+                    assert cp.last_error_message == message
+                else:
+                    assert message in (cp.last_error_message or "")
                 h.trig_store.delete_trigger(tid)
             assert h.resolver.approval_requests == 0
 

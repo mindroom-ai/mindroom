@@ -160,7 +160,9 @@ def _evaluate_outcome(
         elif error_code == "timeout":
             raw_error = raw_error or "Script check exceeded its time limit."
         elif error_code in {"process_exited_without_result", "nonzero_exit"} and final is not None:
-            raw_error = raw_error or final.error or sanitize_script_check_output_excerpt(final.output)
+            # Nonzero exits may record an exact copy of the worker output as the error.
+            distinct_error = final.error if final.error and final.error != final.output else None
+            raw_error = raw_error or distinct_error or sanitize_script_check_output_excerpt(final.output)
         return _failed_tick(error_code, raw_error, run_id=run_id)
     return ScriptCheckTickOutcome(
         status="ok",
