@@ -23658,7 +23658,7 @@ Users normally describe what they want in plain language in chat and let the age
 
 - **Entry point:** Provide exactly one of `source` or `path` (`<= 64 KiB` UTF-8). The module must parse cleanly and define a top-level synchronous `def check():` taking no required or positional arguments (`async def check()` is rejected).
 - **Pre-bound globals:**
-  - `tool(toolkit_name, function_name, **arguments)` invokes an owner-scoped MindRoom tool through the normal tool policy.
+  - `tool(toolkit_name, function_name, **arguments)` or `tool("toolkit.function", **arguments)` invokes an owner-scoped MindRoom tool through the normal tool policy.
     Calls during module import/load outside `check()` are rejected.
   - `state` persists a strict finite-JSON object (`<= 32 KiB` UTF-8, string keys) across ticks via `state.get(key, default=None)`, `state.set(key, value)`, `state.delete(key)`, `state.pop(key, default=...)`, `state.clear()`, and `state.keys()`. Mutations during module load outside `check()` are rejected.
   - `agent(...)` is blocked and raises `RuntimeError`; return a `dict` from `check()` to wake the target agent (or attach optional cheap triage).
@@ -23675,6 +23675,7 @@ Users normally describe what they want in plain language in chat and let the age
 - **Private checkpoint storage and redaction:** Snapshotted source (`source_utf8`), captured execution identity (`identity_json`), and persisted `state_json` are stored only in the primary-only `script_check_checkpoints` table inside `<control_state>/reactive_triggers.db` and never returned by `triggers_read(action="list")`, `/api/rooms/{room_id}/triggers`, or `GET /api/client/triggers`. `action="update"` is metadata-only for `script_check` triggers (updating `poll_interval_seconds` bumps the checkpoint revision atomically so in-flight ticks cannot overwrite the new schedule; delete and re-create with `watch_script` to replace script code). Disabling and re-enabling preserves `state`, resets error counters, bumps the revision, and rechecks policy, capability, placement, and quota.
 - **Worker requirements:** CPython on Docker needs `MINDROOM_SCRIPT_GATEWAY_URL` or `MINDROOM_PUBLIC_URL`; Kubernetes needs an isolated gateway (`MINDROOM_SCRIPT_GATEWAY_ISOLATED=true` plus `MINDROOM_SCRIPT_GATEWAY_URL`).
   CPython on workers does not support the shared `static_runner` backend or `private.per: user` agents.
+- **Tick health:** Only the owner can see the last run time, consecutive errors, `last_error_code`, and the bounded, redacted `last_error_message` (when available) in `triggers_read` (`list` or `test`) and the room/client trigger listings.
 
 ### Cheap tool-less triage
 

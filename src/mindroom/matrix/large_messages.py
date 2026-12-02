@@ -46,7 +46,6 @@ from mindroom.constants import (
     VOICE_SOURCE_EVENT_ID_KEY,
     VOICE_TRANSCRIPT_KEY,
 )
-from mindroom.live_frames.frames import utf16_length
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_session import single_attempt_transport
 from mindroom.matrix.encrypted_event_metadata import encryption_visible_metadata
@@ -60,6 +59,7 @@ from mindroom.matrix.media import (
     upload_media_bytes,
 )
 from mindroom.matrix.message_builder import markdown_to_html
+from mindroom.matrix.utf16 import utf16_length
 from mindroom.matrix_identifiers import has_agent_username
 from mindroom.tool_system.events import has_placeholder_body, html_block_spans, tool_markers_out_of_text
 

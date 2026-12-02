@@ -389,7 +389,7 @@ def test_target_and_record_origin_validations() -> None:
 
 
 def test_store_requires_control_state_and_initializes_delete_schema(tmp_path: Path) -> None:
-    """The store requires control state and initializes a DELETE-mode database at schema version 4."""
+    """The store requires control state and initializes a DELETE-mode database at schema version 5."""
     paths = _runtime_paths(tmp_path)
     no_control = replace(paths, control_state_root=None)
     with pytest.raises(ReactiveTriggerStoreError):
@@ -406,7 +406,7 @@ def test_store_requires_control_state_and_initializes_delete_schema(tmp_path: Pa
         journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
         assert journal_mode == "delete"
         version = conn.execute("SELECT version FROM schema_version").fetchone()[0]
-        assert version == 4
+        assert version == 5
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert {"github_pr_checkpoints", "script_check_checkpoints", "applied_migrations"} <= tables
 
@@ -420,7 +420,7 @@ def test_store_migrates_uncheckpointed_wal(tmp_path: Path, monkeypatch: pytest.M
         assert legacy.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
         legacy.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
         legacy.execute("BEGIN")
-        assert legacy.execute("SELECT version FROM schema_version").fetchone() == (4,)
+        assert legacy.execute("SELECT version FROM schema_version").fetchone() == (5,)
         database_before_write = store.db_path.read_bytes()
         record = store.create_trigger(_make_record(trigger_id="uncheckpointed"))
         assert store.db_path.read_bytes() == database_before_write
@@ -1250,7 +1250,7 @@ def test_schema_v1_migrates_to_v2_preserving_rows_and_rejects_unknown_version(tm
 
     store = ReactiveTriggerStore(paths)
     with closing(sqlite3.connect(db_path)) as conn:
-        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 4
+        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 5
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert {"github_pr_checkpoints", "script_check_checkpoints", "applied_migrations"} <= tables
 

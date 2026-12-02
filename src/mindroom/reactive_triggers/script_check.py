@@ -13,6 +13,7 @@ from mindroom.reactive_triggers.models import (
     ScriptCheckCheckpoint,
     TriggerEvent,
 )
+from mindroom.redaction import redact_sensitive_text
 from mindroom.requester_identity import equivalent_requester_ids, is_human_requester_id
 from mindroom.script_runs.manager import (
     unsupported_private_script_worker_scope_message,
@@ -30,6 +31,8 @@ if TYPE_CHECKING:
 _MAX_SCRIPT_CHECK_SOURCE_BYTES = 64 * 1024
 MAX_SCRIPT_CHECK_STATE_BYTES = 32 * 1024
 MAX_SCRIPT_CHECK_RESULT_BYTES = 64 * 1024
+_MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS = 500
+_SCRIPT_CHECK_TOOL_SIGNATURE_ERROR = "Use tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs)."
 _SCRIPT_CHECK_EVENT_KIND = "script_check.match"
 
 _ENVELOPE_STR_LIMITS = {"title": 500, "summary": 2000, "text": 8000, "actor": 256, "dedupe_key": 256}
@@ -38,6 +41,47 @@ _ENVELOPE_KEYS = frozenset(_ENVELOPE_STR_LIMITS) | {"data"}
 
 def _reject(msg: str) -> NoReturn:
     raise ValueError(msg)
+
+
+def parse_script_check_tool_target(args: tuple[object, ...]) -> tuple[str, str]:
+    """Resolve the positional target of a script_check tool call."""
+    match args:
+        case (str(target),):
+            toolkit, _, function = target.rpartition(".")
+        case (str(toolkit), str(function)):
+            pass
+        case _:
+            _reject(_SCRIPT_CHECK_TOOL_SIGNATURE_ERROR)
+    if not toolkit.strip() or not function.strip():
+        _reject(_SCRIPT_CHECK_TOOL_SIGNATURE_ERROR)
+    return toolkit, function
+
+
+def sanitize_script_check_error_message(message: str | None) -> str | None:
+    """Redact and bound a private tick diagnostic before it is stored or logged."""
+    if message is None or not (text := message.strip()):
+        return None
+    return redact_sensitive_text(text, max_length=_MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS)
+
+
+def sanitize_script_check_output_excerpt(output: str) -> str | None:
+    """Redact full worker output, then select a diagnostic for the poller to bound."""
+    lines = redact_sensitive_text(output).splitlines()
+    headers = ("Stderr:", "Output:")
+    if len(lines) < 2 or not lines[0].startswith("Status: ") or lines[1] not in headers:
+        return next((line for line in reversed(lines) if line.strip()), None)
+
+    # The supervisor puts stderr first on failure, but stdout first on success.
+    stderr_first = lines[1] == "Stderr:"
+    delimiter = "Output:" if stderr_first else "Stderr:"
+    body = lines[2:]
+    split_at = next((index for index, line in enumerate(body) if line == delimiter), len(body))
+    first, second = body[:split_at], body[split_at + 1 :]
+    sections = (first, second) if stderr_first else (second, first)
+    return next(
+        (line for section in sections for line in reversed(section) if line.strip() and line not in headers),
+        lines[0],
+    )
 
 
 def validate_script_check_source(source_bytes: bytes) -> tuple[str, str]:
@@ -58,6 +102,7 @@ def validate_script_check_source(source_bytes: bytes) -> tuple[str, str]:
         msg = f"Invalid Python syntax in script_check source: {exc}"
         raise ValueError(msg) from exc
     _validate_check_function(tree)
+    _validate_tool_calls(tree)
     return source_text, hashlib.sha256(source_bytes).hexdigest()
 
 
@@ -74,6 +119,56 @@ def _validate_check_function(tree: ast.Module) -> None:
         case ast.FunctionDef(args=args):
             if args.posonlyargs or args.args or any(d is None for d in args.kw_defaults):
                 _reject("script_check check() must take no required or positional arguments; use global tool()/state")
+
+
+def _validate_tool_calls(tree: ast.Module) -> None:
+    # If the script can replace the injected helper, leave call validation to runtime.
+    for node in ast.walk(tree):
+        match node:
+            case (
+                ast.FunctionDef(name="tool")
+                | ast.AsyncFunctionDef(name="tool")
+                | ast.ClassDef(name="tool")
+                | ast.arg(arg="tool")
+                | ast.Name(id="tool", ctx=ast.Store() | ast.Del())
+                | ast.ExceptHandler(name="tool")
+                | ast.MatchAs(name="tool")
+                | ast.MatchStar(name="tool")
+                | ast.MatchMapping(rest="tool")
+            ):
+                return
+            case ast.alias(name=name, asname=alias) if name == "*" or (alias or name.partition(".")[0]) == "tool":
+                return
+    for node in ast.walk(tree):
+        match node:
+            case ast.Call(func=ast.Name(id="tool")) if not any(isinstance(arg, ast.Starred) for arg in node.args):
+                _validate_tool_call_signature(node)
+
+
+def _validate_tool_call_signature(call: ast.Call) -> None:
+    message = f"Line {call.lineno}: {_SCRIPT_CHECK_TOOL_SIGNATURE_ERROR}"
+    if any(isinstance(arg, ast.Dict | ast.List | ast.Tuple | ast.Set) for arg in call.args):
+        _reject(message)
+    match call.args:
+        case [ast.Constant(value=value)]:
+            try:
+                parse_script_check_tool_target((value,))
+            except ValueError as exc:
+                msg = (
+                    f"{message} Single-function action tools repeat the name: "
+                    "tool('thread_tags', 'thread_tags', ...) or tool('thread_tags.thread_tags', ...)."
+                )
+                raise ValueError(msg) from exc
+        case [_]:
+            pass  # A dynamic target is validated at runtime.
+        case [_, _]:
+            if any(
+                isinstance(arg, ast.Constant) and not (isinstance(arg.value, str) and arg.value.strip())
+                for arg in call.args
+            ):
+                _reject(message)
+        case _:
+            _reject(message)
 
 
 def _ensure_json_str_keys(value: object, *, label: str) -> None:
@@ -185,6 +280,7 @@ def script_check_health_summary(checkpoint: ScriptCheckCheckpoint | None) -> dic
     return {
         "consecutive_errors": checkpoint.consecutive_errors,
         "last_error_code": checkpoint.last_error_code,
+        "last_error_message": checkpoint.last_error_message,
         "last_run_at": checkpoint.last_run_at,
     }
 
@@ -409,6 +505,7 @@ from mindroom.script_runs.transport import ScriptGatewayTransport
 from mindroom.script_sdk import MindRoomTools
 
 _MODULE_LOAD_TOOL_ERROR = {SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR!r}
+_TOOL_SIGNATURE_ERROR = {_SCRIPT_CHECK_TOOL_SIGNATURE_ERROR!r}
 _AGENT_ERROR = {SCRIPT_CHECK_AGENT_ERROR!r}
 """
     + """\
@@ -427,8 +524,15 @@ def _main():
     in_check, tools = False, MindRoomTools(http_timeout_seconds=10.0, poll_interval_seconds=0.1)
     state = _CheckState(initial_state)
 
-    def tool(toolkit_name, function_name, /, **arguments):
+    def tool(*args, **arguments):
         if not in_check: raise RuntimeError(_MODULE_LOAD_TOOL_ERROR)
+        if len(args) == 1 and isinstance(args[0], str):
+            toolkit_name, _, function_name = args[0].rpartition(".")
+        elif len(args) == 2 and all(isinstance(arg, str) for arg in args):
+            toolkit_name, function_name = args
+        else:
+            raise RuntimeError(_TOOL_SIGNATURE_ERROR)
+        if not toolkit_name.strip() or not function_name.strip(): raise RuntimeError(_TOOL_SIGNATURE_ERROR)
         return tools.call(toolkit_name, function_name, **arguments)
 
     def agent(*_args, **_kwargs):

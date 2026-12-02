@@ -379,17 +379,26 @@ class LocalPlaywrightDesktopBrowser:
         if not self._stopping and (expected is None or current is expected):
             self._reset_after_external_exit()
 
-    @staticmethod
     async def _close_resources(
+        self,
         *,
         playwright: Playwright | None,
         relay: ExtensionCDPRelay | None,
         proxy: BrowserDestinationProxy | None,
+        close_agent_tabs: bool = False,
     ) -> None:
-        for resource, method in ((relay, "stop"), (playwright, "stop"), (proxy, "close")):
-            if resource is not None:
+        if relay is not None:
+            if self._extension is not None:
+                await self._extension.stop(close_agent_tabs=close_agent_tabs, relay=relay)
+            else:
                 with suppress(Exception):
-                    await getattr(resource, method)()
+                    await relay.stop(close_agent_tabs=close_agent_tabs)
+        if playwright is not None:
+            with suppress(Exception):
+                await playwright.stop()
+        if proxy is not None:
+            with suppress(Exception):
+                await proxy.close()
 
     def _clear_live_handles(self) -> tuple[Any, ...]:
         handles = (
@@ -411,13 +420,13 @@ class LocalPlaywrightDesktopBrowser:
             if permanent:
                 self._closed = True
             try:
-                await self._teardown_handles()
+                await self._teardown_handles(close_agent_tabs=True)
                 if permanent and self._extension is not None:
                     await self._extension.stop_owned_hub()
             finally:
                 self._stopping = False
 
-    async def _teardown_handles(self) -> None:
+    async def _teardown_handles(self, *, close_agent_tabs: bool = False) -> None:
         await pc.close_tabs_for_teardown(self.registry.tabs.values())
         context, browser, playwright, proxy, relay = self._clear_live_handles()
         target = context if self._mode == "profile" else browser
@@ -426,7 +435,12 @@ class LocalPlaywrightDesktopBrowser:
                 with suppress(Exception):
                     await target.close()
         finally:
-            await self._close_resources(playwright=playwright, relay=relay, proxy=proxy)
+            await self._close_resources(
+                playwright=playwright,
+                relay=relay,
+                proxy=proxy,
+                close_agent_tabs=close_agent_tabs,
+            )
 
     def _contexts(self) -> tuple[BrowserContext, ...]:
         if self._mode in {"cdp", "extension"} and self._browser is not None and self._browser.contexts:

@@ -786,3 +786,584 @@ vm.runInNewContext(src + "\n;globalThis.__handleRpc = handleRpc;", sandbox);
             assert len(activated_tabs) == 2
     finally:
         await runner.cleanup()
+
+
+_BG_CREATE_ENV_JS = r"""
+const fs = require("fs"), vm = require("vm");
+
+function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}, groupFailModes = [], sharedTabs, sharedGroups, sessionStore, onWindowsGet } = {}) {
+  const tabs = sharedTabs || new Map([[1, { id: 1, windowId: 1, active: true, url: "https://user.example", title: "User Tab" }]]);
+  let nextTabId = Math.max(9, ...tabs.keys()) + 1;
+  const groups = sharedGroups || new Map(existingGroups.map((g) => [g.id, { ...g }]));
+  let nextGroupId = Math.max(99, ...groups.keys()) + 1;
+  const listeners = { created: [], updated: [], removed: [], groupRemoved: [], msg: [], portMsg: [], portDisc: [] };
+  const calls = { group: [], ungroup: [], groupUpdate: [], groupQuery: [], remove: [], detach: [], storageGet: [], storageSet: [] };
+  const makeEv = (bucket) => ({ addListener: (fn) => bucket.push(fn) });
+  const noop = () => {};
+  const port = { onMessage: makeEv(listeners.portMsg), onDisconnect: makeEv(listeners.portDisc), postMessage: noop };
+
+  const chrome = {
+    action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+    alarms: { create: async () => {}, onAlarm: { addListener: noop } },
+    debugger: {
+      attach: async () => {},
+      detach: async (d) => { calls.detach.push(d.tabId); },
+      sendCommand: async (d, m) => (m === "Target.getTargetInfo" ? { targetInfo: { targetId: "t-" + d.tabId, type: "page" } } : {}),
+      onEvent: { addListener: noop }, onDetach: { addListener: noop },
+    },
+    tabs: {
+      create: async (opts) => {
+        const id = nextTabId++;
+        const tab = { id, windowId: opts.windowId ?? 1, active: Boolean(opts.active), url: opts.url, title: opts.url, groupId: -1 };
+        tabs.set(id, tab);
+        return tab;
+      },
+      get: async (id) => { if (!tabs.has(id)) throw new Error("No tab " + id); return tabs.get(id); },
+      query: async (q = {}) => Array.from(tabs.values()).filter((t) => (!q.active || t.active)),
+      update: async (id, opts) => ({ ...(tabs.get(id) || { id, windowId: 1 }), ...opts }),
+      remove: async (id) => { calls.remove.push(id); tabs.delete(id); listeners.removed.forEach((fn) => fn(id)); },
+      onCreated: makeEv(listeners.created), onUpdated: makeEv(listeners.updated), onRemoved: makeEv(listeners.removed),
+    },
+    windows: { get: async (id) => { if (onWindowsGet) await onWindowsGet(id); return { id, type: windowTypes[id] || "normal" }; }, update: async () => {} },
+    runtime: {
+      getManifest: () => ({ version: "1.1.0" }),
+      connectNative: () => port,
+      onMessage: makeEv(listeners.msg), onStartup: { addListener: noop }, onInstalled: { addListener: noop },
+    },
+  };
+  if (sessionStore) {
+    chrome.storage = {
+      session: {
+        get: async (key) => {
+          calls.storageGet.push(key);
+          return typeof key === "string" && sessionStore.has(key) ? { [key]: JSON.parse(sessionStore.get(key)) } : {};
+        },
+        set: async (items) => {
+          calls.storageSet.push(items);
+          for (const [k, v] of Object.entries(items)) sessionStore.set(k, JSON.stringify(v));
+        },
+      },
+    };
+  }
+  if (withTabGroups) {
+    chrome.tabs.group = async (opts) => {
+      calls.group.push(opts);
+      const mode = groupFailModes.shift();
+      if (mode) throw new Error(mode);
+      let gid = opts.groupId;
+      if (typeof gid !== "number") {
+        gid = nextGroupId++;
+        const tab = tabs.get(opts.tabIds[0]);
+        groups.set(gid, { id: gid, windowId: tab ? tab.windowId : 1, title: "", color: "grey" });
+      } else if (!groups.has(gid)) {
+        throw new Error("No group with id: " + gid);
+      }
+      for (const id of opts.tabIds) if (tabs.has(id)) tabs.get(id).groupId = gid;
+      return gid;
+    };
+    chrome.tabs.ungroup = async (id) => { calls.ungroup.push(id); if (tabs.has(id)) tabs.get(id).groupId = -1; };
+    chrome.tabGroups = {
+      TAB_GROUP_ID_NONE: -1,
+      query: async (q = {}) => {
+        calls.groupQuery.push(q);
+        return Array.from(groups.values()).filter((g) => (q.windowId === undefined || g.windowId === q.windowId) && (q.title === undefined || g.title === q.title));
+      },
+      update: async (gid, props) => {
+        calls.groupUpdate.push({ gid, props });
+        const g = { ...(groups.get(gid) || { id: gid }), ...props };
+        groups.set(gid, g);
+        return g;
+      },
+      onRemoved: makeEv(listeners.groupRemoved),
+    };
+  }
+  const sandbox = {
+    TextEncoder, TextDecoder, URL, crypto, btoa, atob, clearTimeout,
+    setTimeout: (fn) => { fn(); return 0; },
+    setInterval: () => 0, clearInterval: noop, navigator: { userAgent: "Chrome/135" }, chrome,
+  };
+  const src = fs.readFileSync(process.argv[1], "utf8");
+  vm.runInNewContext(
+    src + "\n;globalThis.__api = { handleRpc, handleIncomingMessage, agentCreatedTabs, userKeptTabs, agentTabGroupIds, windowGroupIds };",
+    sandbox,
+  );
+  const popupMsg = (msg) => new Promise((resolve) => listeners.msg[0](msg, {}, resolve));
+  return { api: sandbox.__api, tabs, groups, listeners, calls, popupMsg };
+}
+"""
+
+_BG_TAB_GROUPS_HARNESS = (
+    _BG_CREATE_ENV_JS
+    + r"""
+(async () => {
+  const e1 = createEnv({
+    windowTypes: { 1: "normal", 2: "popup" },
+    groupFailModes: ["Tabs cannot be edited right now (user may be dragging a tab)."],
+  });
+  await e1.api.handleRpc("tabs.attach", { tabId: 1 });
+  await e1.popupMsg({ action: "detachTab", tabId: 1 });
+  await e1.popupMsg({ action: "attachActiveTab" });
+  const userAttachedGroupCalls = e1.calls.group.length;
+
+  const t1 = await e1.api.handleRpc("tabs.create", { url: "https://a.example" });
+  const t2 = await e1.api.handleRpc("tabs.create", { url: "https://b.example" });
+  const t3 = await e1.api.handleRpc("tabs.create", { url: "https://c.example" });
+  const listBefore = await e1.api.handleRpc("tabs.list", {});
+
+  const popupNormal = { id: 30, windowId: 1, openerTabId: t1.tabId, url: "https://pop1.example", title: "Pop 1", groupId: -1 };
+  const popupWin = { id: 31, windowId: 2, openerTabId: t1.tabId, url: "https://pop2.example", title: "Pop 2", groupId: -1 };
+  e1.tabs.set(30, popupNormal);
+  e1.tabs.set(31, popupWin);
+  e1.listeners.created.forEach((fn) => { fn(popupNormal); fn(popupWin); });
+  await new Promise((r) => setImmediate(r));
+
+  e1.listeners.updated.forEach((fn) => fn(31, { groupId: -1 }, popupWin));
+  const popupWinStillAgent = e1.api.agentCreatedTabs.has(31);
+  e1.listeners.updated.forEach((fn) => fn(t2.tabId, { groupId: -1 }, e1.tabs.get(t2.tabId)));
+  const draggedKept = !e1.api.agentCreatedTabs.has(t2.tabId) && e1.api.userKeptTabs.has(t2.tabId);
+
+  const statusAfterKeep = await e1.popupMsg({ action: "keepTab", tabId: t3.tabId });
+
+  await e1.api.handleRpc("tabs.detachAll", { closeAgentTabs: false });
+  await e1.popupMsg({ action: "detachAll" });
+  await e1.popupMsg({ action: "togglePause" });
+  await e1.popupMsg({ action: "togglePause" });
+  await e1.api.handleIncomingMessage({ t: "relay_status", connected: false });
+  e1.listeners.portDisc.forEach((fn) => fn());
+  const removedOnDetachOnly = [...e1.calls.remove];
+
+  await e1.api.handleRpc("tabs.attach", { tabId: 1 });
+  await e1.api.handleRpc("tabs.detachAll", { closeAgentTabs: true });
+  const survivingAfterClose = Array.from(e1.tabs.keys()).sort((a, b) => a - b);
+
+  const gidBeforePrune = e1.api.windowGroupIds.get(1);
+  e1.groups.delete(gidBeforePrune);
+  e1.listeners.groupRemoved.forEach((fn) => fn({ id: gidBeforePrune, windowId: 1 }));
+  const t4 = await e1.api.handleRpc("tabs.create", { url: "https://d.example" });
+  const gidAfterPrune = e1.api.windowGroupIds.get(1);
+  const statusAfterCloseAgent = await e1.popupMsg({ action: "closeAgentTabs" });
+
+  const e2 = createEnv({ existingGroups: [{ id: 77, windowId: 1, title: "MindRoom", color: "blue" }] });
+  await e2.api.handleRpc("tabs.create", { url: "https://reused.example" });
+
+  const e3 = createEnv({ withTabGroups: false });
+  const arcTab = await e3.api.handleRpc("tabs.create", { url: "https://arc.example" });
+  await e3.api.handleRpc("tabs.keep", { tabId: arcTab.tabId });
+  await e3.api.handleRpc("tabs.detachAll", { closeAgentTabs: true });
+
+  const makeEl = (tag = "div") => {
+    const classes = new Set();
+    const el = {
+      tag, textContent: "", title: "", type: "", disabled: false, children: [], listeners: {},
+      classList: {
+        add: (c) => classes.add(c), remove: (c) => classes.delete(c),
+        toggle: (c, force) => (force ? classes.add(c) : classes.delete(c)),
+        contains: (c) => classes.has(c),
+      },
+      set className(v) { classes.clear(); String(v).split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); },
+      get className() { return Array.from(classes).join(" "); },
+      append: (...nodes) => el.children.push(...nodes),
+      replaceChildren: (...nodes) => { el.children = [...nodes]; },
+      addEventListener: (ev, fn) => { (el.listeners[ev] ||= []).push(fn); },
+    };
+    return el;
+  };
+  const domIds = {};
+  for (const id of ["status-pill", "browser-label", "version-label", "error-banner", "attach-btn", "pause-btn", "activate-btn", "attached-count", "close-agent-tabs-btn", "detach-all-btn", "attached-list", "empty-tabs"]) {
+    domIds[id] = makeEl();
+  }
+  const popupSent = [];
+  const popupSandbox = {
+    document: { getElementById: (id) => domIds[id], createElement: (tag) => makeEl(tag) },
+    chrome: {
+      runtime: {
+        sendMessage: async (msg) => {
+          popupSent.push(msg);
+          return {
+            ok: true,
+            status: {
+              connected: true, relayConnected: true, paused: false, browserName: "Chrome", extensionVersion: "1.1.0",
+              agentCreatedCount: msg.action === "closeAgentTabs" ? 0 : 1,
+              attachedTabs: [
+                { tabId: 1, title: "User", url: "https://u.test", agentCreated: false, attachable: true, attached: true },
+                { tabId: 2, title: "Agent", url: "https://a.test", agentCreated: true, attachable: true, attached: true },
+              ],
+              activeTab: null,
+            },
+          };
+        },
+      },
+    },
+  };
+  vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), popupSandbox);
+  await new Promise((r) => setImmediate(r));
+  const renderedItems = domIds["attached-list"].children.map((li) => ({
+    texts: li.children.flatMap((c) => c.children.map((n) => n.textContent)),
+    buttons: li.children[1].children.map((b) => b.textContent),
+  }));
+  domIds["attached-list"].children[1].children[1].children[0].listeners.click[0]();
+  domIds["close-agent-tabs-btn"].listeners.click[0]();
+  await new Promise((r) => setImmediate(r));
+
+  console.log(JSON.stringify({
+    userAttachedGroupCalls,
+    groupUpdates: e1.calls.groupUpdate,
+    ungroupCalls: e1.calls.ungroup,
+    listBefore: listBefore.map((t) => ({ id: t.tabId, agentCreated: t.agentCreated })),
+    popupNormalGroupId: popupNormal.groupId,
+    popupWinGroupId: popupWin.groupId,
+    popupWinStillAgent,
+    draggedKept,
+    statusAfterKeepAgentCount: statusAfterKeep.status.agentCreatedCount,
+    removedOnDetachOnly,
+    survivingAfterClose,
+    gidBeforePrune,
+    gidAfterPrune,
+    t4ClosedByPopup: !e1.tabs.has(t4.tabId) && statusAfterCloseAgent.status.agentCreatedCount === 0,
+    reusedGroupId: e2.api.windowGroupIds.get(1),
+    reusedQuery: e2.calls.groupQuery,
+    reusedUpdates: e2.calls.groupUpdate,
+    arcTabStillOpen: e3.tabs.has(arcTab.tabId) && e3.api.userKeptTabs.has(arcTab.tabId),
+    renderedItems,
+    closeAgentHiddenAfterClick: domIds["close-agent-tabs-btn"].classList.contains("hidden"),
+    popupSent,
+  }));
+})();
+"""
+)
+
+_BG_CROSS_WINDOW_AND_DETACH_HARNESS = (
+    _BG_CREATE_ENV_JS
+    + r"""
+(async () => {
+  const e = createEnv({ windowTypes: { 1: "normal", 2: "normal" } });
+  const tDragUngrouped = await e.api.handleRpc("tabs.create", { url: "https://drag-ungrouped.example" });
+  const tDragOtherGroup = await e.api.handleRpc("tabs.create", { url: "https://drag-other-group.example" });
+  const tPopupDetach = await e.api.handleRpc("tabs.create", { url: "https://popup-detach.example" });
+  const tRpcDetach = await e.api.handleRpc("tabs.create", { url: "https://rpc-detach.example" });
+  const tRemainAgent = await e.api.handleRpc("tabs.create", { url: "https://remain-agent.example" });
+  const initialGroupIds = [
+    tDragUngrouped.tabId, tDragOtherGroup.tabId, tPopupDetach.tabId, tRpcDetach.tabId, tRemainAgent.tabId,
+  ].map((id) => e.api.agentTabGroupIds.get(id));
+
+  const ungroupedTab = e.tabs.get(tDragUngrouped.tabId);
+  ungroupedTab.windowId = 2;
+  ungroupedTab.groupId = -1;
+  e.listeners.updated.forEach((fn) => fn(tDragUngrouped.tabId, { groupId: -1 }, ungroupedTab));
+  const dragUngroupedPromoted =
+    !e.api.agentCreatedTabs.has(tDragUngrouped.tabId) &&
+    e.api.userKeptTabs.has(tDragUngrouped.tabId) &&
+    !e.api.agentTabGroupIds.has(tDragUngrouped.tabId);
+
+  const otherGroupTab = e.tabs.get(tDragOtherGroup.tabId);
+  otherGroupTab.windowId = 2;
+  otherGroupTab.groupId = 99;
+  e.listeners.updated.forEach((fn) => fn(tDragOtherGroup.tabId, { groupId: 99 }, otherGroupTab));
+  const dragOtherGroupPromoted =
+    !e.api.agentCreatedTabs.has(tDragOtherGroup.tabId) &&
+    e.api.userKeptTabs.has(tDragOtherGroup.tabId) &&
+    !e.api.agentTabGroupIds.has(tDragOtherGroup.tabId);
+
+  await e.api.handleRpc("tabs.attach", { tabId: 1 });
+  await e.popupMsg({ action: "detachTab", tabId: 1 });
+  const userTabUntouched = !e.api.userKeptTabs.has(1);
+  const popupDetachStatus = await e.popupMsg({ action: "detachTab", tabId: tPopupDetach.tabId });
+  const popupDetachPromoted =
+    !e.api.agentCreatedTabs.has(tPopupDetach.tabId) &&
+    e.api.userKeptTabs.has(tPopupDetach.tabId) &&
+    !e.api.agentTabGroupIds.has(tPopupDetach.tabId);
+  await e.api.handleRpc("tabs.detach", { tabId: tRpcDetach.tabId });
+  const rpcDetachStillAgent =
+    e.api.agentCreatedTabs.has(tRpcDetach.tabId) &&
+    !e.api.userKeptTabs.has(tRpcDetach.tabId) &&
+    e.api.agentTabGroupIds.get(tRpcDetach.tabId) === 100;
+
+  await e.api.handleRpc("tabs.detachAll", { closeAgentTabs: true });
+  const survivingAfterClose = Array.from(e.tabs.keys()).sort((a, b) => a - b);
+  const agentTabGroupIdsEmptyAfterClose = e.api.agentTabGroupIds.size === 0;
+
+  const tGroupRemoved = await e.api.handleRpc("tabs.create", { url: "https://group-removed.example" });
+  const groupRemovedId = e.api.agentTabGroupIds.get(tGroupRemoved.tabId);
+  e.groups.delete(groupRemovedId);
+  e.listeners.groupRemoved.forEach((fn) => fn({ id: groupRemovedId, windowId: 1 }));
+  const clearedOnGroupRemoved = !e.api.agentTabGroupIds.has(tGroupRemoved.tabId) && !e.api.windowGroupIds.has(1);
+
+  const tRemoved = await e.api.handleRpc("tabs.create", { url: "https://removed.example" });
+  const trackedBeforeRemove = typeof e.api.agentTabGroupIds.get(tRemoved.tabId) === "number";
+  await e.api.handleRpc("tabs.remove", { tabId: tRemoved.tabId });
+  const clearedOnTabRemove = trackedBeforeRemove && !e.api.agentTabGroupIds.has(tRemoved.tabId);
+
+  console.log(JSON.stringify({
+    initialGroupIds,
+    dragUngroupedPromoted,
+    dragOtherGroupPromoted,
+    userTabUntouched,
+    popupDetachPromoted,
+    popupDetachAgentCount: popupDetachStatus.status.agentCreatedCount,
+    popupDetachAttachedIds: popupDetachStatus.status.attachedTabs.map((t) => t.tabId).sort((a, b) => a - b),
+    rpcDetachStillAgent,
+    survivingAfterClose,
+    expectedSurvivors: [1, tDragUngrouped.tabId, tDragOtherGroup.tabId, tPopupDetach.tabId].sort((a, b) => a - b),
+    agentTabGroupIdsEmptyAfterClose,
+    clearedOnGroupRemoved,
+    clearedOnTabRemove,
+  }));
+})();
+"""
+)
+
+
+_BG_SW_RESTART_HARNESS = (
+    _BG_CREATE_ENV_JS
+    + r"""
+(async () => {
+  const sharedTabs = new Map([[1, { id: 1, windowId: 1, active: true, url: "https://user.example", title: "User Tab", groupId: -1 }]]);
+  const sharedGroups = new Map();
+  const sessionStore = new Map();
+
+  const sw1 = createEnv({ sharedTabs, sharedGroups, sessionStore });
+  const tAgent = await sw1.api.handleRpc("tabs.create", { url: "https://agent.example" });
+  const tKept = await sw1.api.handleRpc("tabs.create", { url: "https://kept.example" });
+  const tStale = await sw1.api.handleRpc("tabs.create", { url: "https://stale.example" });
+  await sw1.popupMsg({ action: "keepTab", tabId: tKept.tabId });
+  sharedTabs.delete(tStale.tabId);
+
+  const sw2 = createEnv({ sharedTabs, sharedGroups, sessionStore });
+  const [listAfterRestart, statusAfterRestart] = await Promise.all([
+    sw2.api.handleRpc("tabs.list", {}),
+    sw2.popupMsg({ action: "getStatus" }),
+  ]);
+  const groupRestored = sw2.api.agentTabGroupIds.get(tAgent.tabId);
+  const keptRestored = sw2.api.userKeptTabs.has(tKept.tabId);
+  const persistedAfterPrune = JSON.parse(sessionStore.get("mindroomTabOwnership"));
+
+  await sw2.api.handleRpc("tabs.detachAll", { closeAgentTabs: true });
+  const survivingAfterClose = Array.from(sharedTabs.keys()).sort((a, b) => a - b);
+  const persistedAfterClose = JSON.parse(sessionStore.get("mindroomTabOwnership"));
+
+  const tDrag = await sw2.api.handleRpc("tabs.create", { url: "https://drag-after-restart.example" });
+  const sw3 = createEnv({ sharedTabs, sharedGroups, sessionStore });
+  sharedTabs.get(tDrag.tabId).groupId = -1;
+  await Promise.all(sw3.listeners.updated.map((fn) => fn(tDrag.tabId, { groupId: -1 }, sharedTabs.get(tDrag.tabId))));
+  const dragAfterRestartPromoted = !sw3.api.agentCreatedTabs.has(tDrag.tabId) && sw3.api.userKeptTabs.has(tDrag.tabId);
+  await sw3.api.handleRpc("tabs.detachAll", { closeAgentTabs: true });
+  const dragTabSurvivedClose = sharedTabs.has(tDrag.tabId);
+
+  let raceEnv;
+  raceEnv = createEnv({
+    onWindowsGet: async () => {
+      await raceEnv.popupMsg({ action: "keepTab", tabId: 10 });
+    },
+  });
+  await raceEnv.api.handleRpc("tabs.create", { url: "https://race-keep.example" });
+
+  console.log(JSON.stringify({
+    storageGetCountOnWake: sw2.calls.storageGet.length,
+    listAfterRestart: listAfterRestart.map((t) => ({ id: t.tabId, agentCreated: t.agentCreated })),
+    agentCreatedCountAfterRestart: statusAfterRestart.status.agentCreatedCount,
+    groupRestored,
+    keptRestored,
+    persistedAfterPrune,
+    survivingAfterClose,
+    persistedAfterClose,
+    dragAfterRestartPromoted,
+    dragTabSurvivedClose,
+    concurrentKeepGroupCalls: raceEnv.calls.group.length,
+    concurrentKeepPromoted: !raceEnv.api.agentCreatedTabs.has(10) && raceEnv.api.userKeptTabs.has(10),
+  }));
+})();
+"""
+)
+
+
+async def _run_extension_js_harness(script: str) -> dict[str, Any]:
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("node binary required to execute extension JS harness")
+    ext_dir = Path(__file__).resolve().parents[1] / "src/mindroom/desktop/browser_extension"
+    proc = await asyncio.to_thread(
+        subprocess.run,
+        [node_bin, "-e", script, str(ext_dir / "background.js"), str(ext_dir / "popup.js")],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    result: dict[str, Any] = json.loads(proc.stdout)
+    return result
+
+
+@pytest.mark.asyncio
+async def test_extension_background_and_popup_tab_groups_ownership_and_cleanup() -> None:
+    """Real background.js & popup.js handle MindRoom tab groups, retry, Arc/Vivaldi fallback, drag-out keep, and teardown cleanup."""
+    out = await _run_extension_js_harness(_BG_TAB_GROUPS_HARNESS)
+
+    assert out["userAttachedGroupCalls"] == 0
+    assert out["groupUpdates"] == [
+        {"gid": 100, "props": {"title": "MindRoom", "color": "blue"}},
+        {"gid": 101, "props": {"title": "MindRoom", "color": "blue"}},
+    ]
+    assert out["listBefore"] == [
+        {"id": 1, "agentCreated": False},
+        {"id": 10, "agentCreated": True},
+        {"id": 11, "agentCreated": True},
+        {"id": 12, "agentCreated": True},
+    ]
+    assert out["popupNormalGroupId"] == 100
+    assert out["popupWinGroupId"] == -1
+    assert out["popupWinStillAgent"] is True
+    assert out["draggedKept"] is True
+    assert out["ungroupCalls"] == [12]
+    assert out["statusAfterKeepAgentCount"] == 3
+    assert out["removedOnDetachOnly"] == []
+    assert out["survivingAfterClose"] == [1, 11, 12]
+    assert out["gidBeforePrune"] == 100
+    assert out["gidAfterPrune"] == 101
+    assert out["t4ClosedByPopup"] is True
+    assert out["reusedGroupId"] == 77
+    assert out["reusedQuery"] == [{"windowId": 1, "title": "MindRoom"}]
+    assert out["reusedUpdates"] == []
+    assert out["arcTabStillOpen"] is True
+    assert out["renderedItems"] == [
+        {"texts": ["User", "Detach"], "buttons": ["Detach"]},
+        {"texts": ["Agent", "Agent", "Keep", "Detach"], "buttons": ["Keep", "Detach"]},
+    ]
+    assert out["closeAgentHiddenAfterClick"] is True
+    assert out["popupSent"] == [
+        {"action": "getStatus"},
+        {"action": "keepTab", "tabId": 2},
+        {"action": "closeAgentTabs"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_extension_cross_window_drag_and_popup_detach_promote_agent_tabs() -> None:
+    """Cross-window drag-out (ungrouped or other group) and popup single-tab detach promote agent tabs to userKeptTabs."""
+    out = await _run_extension_js_harness(_BG_CROSS_WINDOW_AND_DETACH_HARNESS)
+
+    assert out["initialGroupIds"] == [100, 100, 100, 100, 100]
+    assert out["dragUngroupedPromoted"] is True
+    assert out["dragOtherGroupPromoted"] is True
+    assert out["userTabUntouched"] is True
+    assert out["popupDetachPromoted"] is True
+    assert out["popupDetachAgentCount"] == 2
+    assert 12 not in out["popupDetachAttachedIds"]
+    assert out["rpcDetachStillAgent"] is True
+    assert out["survivingAfterClose"] == out["expectedSurvivors"]
+    assert out["agentTabGroupIdsEmptyAfterClose"] is True
+    assert out["clearedOnGroupRemoved"] is True
+    assert out["clearedOnTabRemove"] is True
+
+
+@pytest.mark.asyncio
+async def test_extension_service_worker_restart_preserves_tab_ownership() -> None:
+    """Persisted chrome.storage.session ownership survives MV3 service-worker restarts, prunes stale tabs, and respects Keep."""
+    out = await _run_extension_js_harness(_BG_SW_RESTART_HARNESS)
+
+    assert out["storageGetCountOnWake"] == 1
+    assert out["listAfterRestart"] == [
+        {"id": 1, "agentCreated": False},
+        {"id": 10, "agentCreated": True},
+        {"id": 11, "agentCreated": False},
+    ]
+    assert out["agentCreatedCountAfterRestart"] == 1
+    assert out["groupRestored"] == 100
+    assert out["keptRestored"] is True
+    assert out["persistedAfterPrune"] == {
+        "agentCreatedTabs": [10],
+        "userKeptTabs": [11],
+        "agentTabGroupIds": [[10, 100]],
+    }
+    assert out["survivingAfterClose"] == [1, 11]
+    assert out["persistedAfterClose"] == {
+        "agentCreatedTabs": [],
+        "userKeptTabs": [11],
+        "agentTabGroupIds": [],
+    }
+    assert out["dragAfterRestartPromoted"] is True
+    assert out["dragTabSurvivedClose"] is True
+    assert out["concurrentKeepGroupCalls"] == 0
+    assert out["concurrentKeepPromoted"] is True
+
+
+@pytest.mark.asyncio
+async def test_extension_relay_stop_and_controller_close_agent_tabs_flag() -> None:
+    """ExtensionCDPRelay.stop defaults closeAgentTabs=False and passes closeAgentTabs=True when requested via controller.stop."""
+    from mindroom.browser import page_controller as pc  # noqa: PLC0415
+    from mindroom.desktop.local_browser_extension import ExtensionBrowserController  # noqa: PLC0415
+
+    relay_default, _peer1, _session1, calls_default = _make_fake_relay_with_announced_tab()
+    await relay_default.stop()
+    assert calls_default == [("tabs.detachAll", {"closeAgentTabs": False})]
+
+    relay_close, _peer2, _session2, calls_close = _make_fake_relay_with_announced_tab()
+    controller = ExtensionBrowserController(
+        pc.BrowserTabRegistry(fallback_active_on_close=False, fallback_to_any_tab=False),
+    )
+    controller.relay = relay_close
+    await controller.stop(close_agent_tabs=True)
+    assert controller.relay is None
+    assert calls_close == [("tabs.detachAll", {"closeAgentTabs": True})]
+
+
+@pytest.mark.asyncio
+async def test_extension_e2e_tab_groups_owned_flag_and_teardown_cleanup(tmp_path: Path) -> None:
+    """E2E extension mode surfaces owned tabs, groups agent tabs, preserves user/kept tabs on disconnect, and cleans up on stop/close."""
+    pages = {
+        "/user": "<html><title>User</title><body>User</body></html>",
+        "/agent-temp": "<html><title>Agent Temp</title><body>Temp</body></html>",
+        "/agent-kept": "<html><title>Agent Kept</title><body>Kept</body></html>",
+        "/agent-teardown": "<html><title>Agent Teardown</title><body>Teardown</body></html>",
+    }
+    runner, port = await start_fixture_http_server(pages)
+    base = f"http://127.0.0.1:{port}"
+    try:
+        async with extension_e2e_harness(tmp_path, initial_url=f"{base}/user") as (hub, sim, provider):
+            user_tab = next(t for t in (await provider.execute("tabs", {})).payload["tabs"] if "/user" in t["url"])
+            user_id = str(user_tab["targetId"])
+            temp_id = str((await provider.execute("open", {"targetUrl": f"{base}/agent-temp"})).payload["targetId"])
+            kept_id = str((await provider.execute("open", {"targetUrl": f"{base}/agent-kept"})).payload["targetId"])
+            assert provider._extension is not None
+            tid_map = provider._extension._target_id_to_chrome_tab
+            user_cid, temp_cid, kept_cid = tid_map[user_id], tid_map[temp_id], tid_map[kept_id]
+
+            by_id = {str(t["targetId"]): t for t in (await provider.execute("tabs", {})).payload["tabs"]}
+            assert (by_id[user_id]["owned"], by_id[temp_id]["owned"], by_id[kept_id]["owned"]) == (False, True, True)
+            assert sim.tab_group_id(user_cid) == -1
+            assert sim.tab_group_id(temp_cid) == sim.tab_group_id(kept_cid) != -1
+            assert (
+                sim.tab_groups[sim.tab_group_id(temp_cid)]["title"],
+                sim.tab_groups[sim.tab_group_id(temp_cid)]["color"],
+            ) == ("MindRoom", "blue")
+
+            sim.simulate_tab_updated(kept_cid, group_id=-1)
+            by_id = {str(t["targetId"]): t for t in (await provider.execute("tabs", {})).payload["tabs"]}
+            assert kept_cid in sim.user_kept_tab_ids
+            assert (by_id[kept_id]["owned"], by_id[temp_id]["owned"]) == (False, True)
+
+            await sim.disconnect_uds()
+            await wait_for_condition(lambda: not provider.running)
+            await sim.connect_uds()
+            await wait_for_condition(lambda: hub.active_peer is not None)
+            assert any("/agent-temp" in str(t["url"]) for t in (await provider.execute("tabs", {})).payload["tabs"])
+
+            await provider.execute("stop", {})
+            assert sim.detach_all_close_flags[-1] is True
+            await wait_for_condition(
+                lambda: not any("/agent-temp" in str(i.get("url")) for i in sim._target_infos.values()),
+            )
+            await provider.execute("start", {})
+            stop_paths = {urlsplit(str(t["url"])).path for t in (await provider.execute("tabs", {})).payload["tabs"]}
+            assert {"/user", "/agent-kept"} <= stop_paths
+            assert "/agent-temp" not in stop_paths
+
+            await provider.execute("open", {"targetUrl": f"{base}/agent-teardown"})
+            await provider.close()
+            assert sim.detach_all_close_flags[-1] is True
+            await wait_for_condition(
+                lambda: not any("/agent-teardown" in str(i.get("url")) for i in sim._target_infos.values()),
+            )
+            remaining_paths = {urlsplit(str(i.get("url"))).path for i in sim._target_infos.values()}
+            assert {"/user", "/agent-kept"} <= remaining_paths
+    finally:
+        await runner.cleanup()

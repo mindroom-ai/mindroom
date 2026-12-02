@@ -120,14 +120,85 @@ class SimulatedChromeExtension:
         self._tab_to_cdp_sid: dict[int, str] = {}
         self._cdp_sid_to_tab: dict[str, int] = {}
         self._child_sid_to_tab: dict[str, int] = {}
+        self._agent_created_tabs: set[int] = set()
+        self._user_kept_tabs: set[int] = set()
+        self._window_group_ids: dict[int, int] = {}
+        self._tab_groups: dict[int, dict[str, Any]] = {}
+        self._tab_group_of: dict[int, int] = {}
+        self._next_group_id = 100
 
         self.attach_calls = self.detach_all_calls = self.chunked_frames_sent = self.child_commands_routed = 0
+        self.detach_all_close_flags: list[bool] = []
         self.child_sessions_seen: set[str] = set()
 
     @property
     def attached_tab_ids(self) -> set[int]:
         """Return currently debugger-attached tab IDs."""
         return set(self._tab_to_cdp_sid)
+
+    @property
+    def user_kept_tab_ids(self) -> set[int]:
+        """Return tab IDs promoted to user-kept ownership."""
+        return set(self._user_kept_tabs)
+
+    @property
+    def tab_groups(self) -> dict[int, dict[str, Any]]:
+        """Return simulated Chrome tab groups keyed by groupId."""
+        return {gid: dict(info) for gid, info in self._tab_groups.items()}
+
+    def tab_group_id(self, tab_id: int) -> int:
+        """Return the simulated groupId for ``tab_id`` or ``-1`` if ungrouped."""
+        return self._tab_group_of.get(tab_id, -1)
+
+    def _chrome_tab_groups_query(self, *, window_id: int, title: str) -> list[dict[str, Any]]:
+        return [dict(g) for g in self._tab_groups.values() if g["windowId"] == window_id and g["title"] == title]
+
+    def _chrome_tab_groups_update(self, group_id: int, *, title: str, color: str) -> None:
+        self._tab_groups[group_id].update({"title": title, "color": color})
+
+    def _chrome_tabs_group(self, tab_ids: list[int], *, group_id: int | None = None, window_id: int = 1) -> int:
+        if group_id is None:
+            group_id = self._next_group_id
+            self._next_group_id += 1
+            self._tab_groups[group_id] = {"id": group_id, "windowId": window_id, "title": "", "color": "grey"}
+        elif group_id not in self._tab_groups:
+            msg = f"No group with id: {group_id}"
+            raise RuntimeError(msg)
+        for tab_id in tab_ids:
+            self._tab_group_of[tab_id] = group_id
+        return group_id
+
+    def _chrome_tabs_ungroup(self, tab_id: int) -> None:
+        old_group = self._tab_group_of.pop(tab_id, None)
+        if old_group is not None and old_group not in self._tab_group_of.values():
+            self._on_tab_group_removed(old_group)
+
+    def _on_tab_group_removed(self, group_id: int) -> None:
+        self._tab_groups.pop(group_id, None)
+        for tid, gid in list(self._tab_group_of.items()):
+            if gid == group_id:
+                self._tab_group_of.pop(tid, None)
+        for win_id, gid in list(self._window_group_ids.items()):
+            if gid == group_id:
+                self._window_group_ids.pop(win_id, None)
+
+    def simulate_tab_updated(self, tab_id: int, *, group_id: int, window_id: int = 1) -> None:
+        """Simulate ``chrome.tabs.onUpdated`` with ``changeInfo.groupId`` (e.g. dragging a tab out of a group)."""
+        known_group = self._window_group_ids.get(window_id)
+        if group_id == -1:
+            self._chrome_tabs_ungroup(tab_id)
+        else:
+            self._tab_group_of[tab_id] = group_id
+        if tab_id in self._agent_created_tabs and known_group not in {None, -1, group_id}:
+            self._agent_created_tabs.discard(tab_id)
+            self._user_kept_tabs.add(tab_id)
+
+    def _keep_tab(self, tab_id: int) -> None:
+        was_agent = tab_id in self._agent_created_tabs
+        self._agent_created_tabs.discard(tab_id)
+        self._user_kept_tabs.add(tab_id)
+        if was_agent:
+            self._chrome_tabs_ungroup(tab_id)
 
     async def start(self) -> None:
         """Connect to real Chromium CDP and our Native Messaging UDS hub."""
@@ -158,7 +229,7 @@ class SimulatedChromeExtension:
                 "t": "hello",
                 "browserName": self._browser_name,
                 "userAgent": self._user_agent,
-                "extensionVersion": "1.0.0",
+                "extensionVersion": "1.1.0",
                 "instanceId": self._instance_id,
                 "paused": False,
             },
@@ -259,6 +330,9 @@ class SimulatedChromeExtension:
             self._target_infos.pop(tid, None)
             if tab_id is not None:
                 self._tab_to_target.pop(tab_id, None)
+                self._agent_created_tabs.discard(tab_id)
+                self._user_kept_tabs.discard(tab_id)
+                self._chrome_tabs_ungroup(tab_id)
                 if (cdp_sid := self._tab_to_cdp_sid.pop(tab_id, None)) is not None:
                     self._cdp_sid_to_tab.pop(cdp_sid, None)
                 self._enqueue_uds({"t": "event", "method": "chrome.tabs.onRemoved", "params": [tab_id]})
@@ -399,15 +473,35 @@ class SimulatedChromeExtension:
                     "title": str(info.get("title") or ""),
                     "attachable": url == "about:blank" or url.startswith(("http://", "https://", "file://")),
                     "attached": tab_id in self._tab_to_cdp_sid,
+                    "agentCreated": tab_id in self._agent_created_tabs,
                 },
             )
         return out
+
+    def _group_agent_tab(self, tab_id: int, window_id: int = 1) -> None:
+        group_id = self._window_group_ids.get(window_id)
+        if group_id is None and (matches := self._chrome_tab_groups_query(window_id=window_id, title="MindRoom")):
+            group_id = int(matches[0]["id"])
+            self._window_group_ids[window_id] = group_id
+        if group_id is not None:
+            try:
+                self._chrome_tabs_group([tab_id], group_id=group_id, window_id=window_id)
+            except RuntimeError:
+                self._window_group_ids.pop(window_id, None)
+            else:
+                return
+        created_gid = self._chrome_tabs_group([tab_id], window_id=window_id)
+        self._window_group_ids[window_id] = created_gid
+        self._chrome_tab_groups_update(created_gid, title="MindRoom", color="blue")
 
     async def _rpc_tabs_create(self, params: dict[str, Any]) -> dict[str, Any]:
         url = params.get("url") or "about:blank"
         created = await self._cdp_send("Target.createTarget", {"url": url})
         tab_id = self._record_target({"targetId": str(created["targetId"]), "type": "page", "url": url})
         assert tab_id is not None
+        self._agent_created_tabs.add(tab_id)
+        self._user_kept_tabs.discard(tab_id)
+        self._group_agent_tab(tab_id, window_id=1)
         return {"tabId": tab_id, "windowId": 1, "targetInfo": await self._attach_tab_cdp(tab_id)}
 
     async def _rpc_detach_tab(self, tab_id: int) -> None:
@@ -416,10 +510,19 @@ class SimulatedChromeExtension:
             with suppress(Exception):
                 await self._cdp_send("Target.detachFromTarget", {"sessionId": cdp_sid})
 
-    async def _rpc_detach_all(self, _params: dict[str, Any]) -> dict[str, Any]:
+    async def _rpc_detach_all(self, params: dict[str, Any]) -> dict[str, Any]:
+        close_agent_tabs = params.get("closeAgentTabs") is True
         self.detach_all_calls += 1
+        self.detach_all_close_flags.append(close_agent_tabs)
         for tab_id in list(self._tab_to_cdp_sid):
             await self._rpc_detach_tab(tab_id)
+        if close_agent_tabs:
+            for tab_id in [tid for tid in list(self._agent_created_tabs) if tid not in self._user_kept_tabs]:
+                self._agent_created_tabs.discard(tab_id)
+                self._chrome_tabs_ungroup(tab_id)
+                if (target_id := self._tab_to_target.get(tab_id)) is not None:
+                    with suppress(Exception):
+                        await self._cdp_send("Target.closeTarget", {"targetId": target_id})
         return {}
 
     async def _dispatch_rpc(self, method: str, params: dict[str, Any]) -> Any:  # noqa: ANN401
@@ -436,6 +539,9 @@ class SimulatedChromeExtension:
             return {"tabId": tab_id, "targetInfo": await self._attach_tab_cdp(tab_id)}
         if method == "tabs.detach":
             await self._rpc_detach_tab(tab_id)
+            return {}
+        if method == "tabs.keep":
+            self._keep_tab(tab_id)
             return {}
         target_id = self._tab_to_target.get(tab_id)
         if method in {"tabs.remove", "tabs.activate"}:
