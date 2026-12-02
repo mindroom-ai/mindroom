@@ -229,6 +229,7 @@ _.drop_retired_auto_flush_fields  # unused method (src/mindroom/config/memory.py
 _.validate_include_patterns  # unused method (src/mindroom/config/knowledge.py)
 _._check_history_config  # unused method (src/mindroom/config/models.py, src/mindroom/config/agent.py)
 _._normalize_icon  # Pydantic field validator (src/mindroom/config/models.py)
+_.reject_retired_workflow_exclusion  # Pydantic field validator (src/mindroom/config/models.py)
 _._validate_api_provider  # Pydantic model validator (src/mindroom/config/models.py)
 _._validate_provider  # Pydantic field validator (src/mindroom/config/models.py)
 _._validate_client_settings  # Pydantic field validator (src/mindroom/config/models.py)

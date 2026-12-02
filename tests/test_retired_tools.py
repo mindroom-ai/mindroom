@@ -3,8 +3,9 @@
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
-from mindroom.config.main import ConfigRuntimeValidationError
+from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager
@@ -75,6 +76,21 @@ def test_retired_dynamic_workflow_is_not_skipped(tmp_path: Path, scope: str) -> 
 
     with pytest.raises(ConfigRuntimeValidationError, match=rf"{location}.*Tool 'dynamic_workflow' was removed"):
         validate_config_with_runtime(data, paths)
+
+
+def test_retired_dynamic_workflow_exclusion_requires_explicit_migration() -> None:
+    """The retired alias cannot silently drop an exclusion for an explicitly enabled workflow toolkit."""
+    with pytest.raises(
+        ValidationError,
+        match=r"(?s)background_tool_jobs\.exclude_toolkits.*use 'workflow' to preserve the exclusion",
+    ):
+        Config.model_validate(
+            {
+                "models": {"default": {"provider": "openai", "id": "fake-model"}},
+                "agents": {"helper": {"display_name": "Helper", "tools": ["workflow"]}},
+                "background_tool_jobs": {"exclude_toolkits": ["dynamic_workflow"]},
+            },
+        )
 
 
 def test_stored_dynamic_workflow_settings_cannot_select_or_configure_workflow(tmp_path: Path) -> None:

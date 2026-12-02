@@ -197,6 +197,15 @@ class BackgroundToolJobsConfig(BaseModel):
         ),
     )
 
+    @field_validator("exclude_toolkits")
+    @classmethod
+    def reject_retired_workflow_exclusion(cls, names: list[str]) -> list[str]:
+        """Reject the retired alias rather than silently dropping its exclusion."""
+        if "dynamic_workflow" in names:
+            msg = "'dynamic_workflow' was removed; use 'workflow' to preserve the exclusion or remove the entry."
+            raise ValueError(msg)
+        return names
+
 
 _DEBUG_POLICY_GENERATIONS = itertools.count(1)
 
