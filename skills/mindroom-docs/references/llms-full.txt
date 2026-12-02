@@ -27480,7 +27480,9 @@ MINDROOM_TRUSTED_UPSTREAM_JWT_MATRIX_USER_ID_CLAIM=matrix_user_id
 | `MINDROOM_TRUSTED_UPSTREAM_EMAIL_TO_MATRIX_USER_ID_TEMPLATE` | Optional; derives the Matrix ID from the email localpart and must contain exactly one `{localpart}` placeholder |
 | `MINDROOM_TRUSTED_UPSTREAM_EMAIL_DOMAIN` | The single email domain allowed for template derivation; required with the template |
 
-MindRoom verifies the signature, expiry, issuer, audience, and every configured claim, and picks up gateway key rotation without a restart.
+MindRoom verifies the signature, expiry, issuer, audience, and every configured claim.
+It caches JWKS signing keys for 60 seconds and picks up gateway key rotation without a restart.
+A token with a new key ID (`kid`) can trigger a refresh once the 30-second cooldown after the last fetch attempt has elapsed.
 
 ## Matrix Identity
 

@@ -53,6 +53,8 @@ from mindroom.tool_system.dependencies import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from jwt import PyJWK
+
     from mindroom.api.connections_session_cookie import ConnectionsSession
     from mindroom.constants import EnvValueSource, RuntimePaths
 
@@ -95,6 +97,7 @@ _CONNECTIONS_USER_HEADER = "X-MindRoom-Connections-User"
 CONNECTIONS_SIGN_IN_REQUIRED = "Connections sign-in required"
 _TRUSTED_UPSTREAM_JWKS_CACHE_SECONDS = 60
 _TRUSTED_UPSTREAM_JWKS_TIMEOUT_SECONDS = 5
+_TRUSTED_UPSTREAM_JWKS_REFRESH_COOLDOWN_SECONDS = 30
 _JWT_MAX_BYTES = 16 * 1024
 _SUPABASE_TOKEN_SHAPE = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 # Each Supabase token check is a blocking network call in a worker thread; cap how many run at once.
@@ -126,6 +129,78 @@ class _SupabaseAuthProtocol(Protocol):
 
 class _SupabaseClientProtocol(Protocol):
     auth: _SupabaseAuthProtocol
+
+
+class _TrustedUpstreamJwksCache:
+    """Keep fresh key hits on the event loop and share a single JWKS fetch on misses."""
+
+    def __init__(self, jwks_url: str) -> None:
+        self._client = PyJWKClient(jwks_url, cache_jwk_set=False, timeout=_TRUSTED_UPSTREAM_JWKS_TIMEOUT_SECONDS)
+        self._cache_seconds = _TRUSTED_UPSTREAM_JWKS_CACHE_SECONDS
+        self._cooldown_seconds = _TRUSTED_UPSTREAM_JWKS_REFRESH_COOLDOWN_SECONDS
+        self._keys: dict[str, PyJWK] = {}
+        self._cache_expires_at = 0.0
+        self._last_fetch_attempt_at: float | None = None
+        self._refresh_task: asyncio.Task[PyJWTError | None] | None = None
+
+    async def get_signing_key(self, kid: str) -> PyJWK:
+        """Return a fresh signing key, refreshing at most once per cooldown."""
+        now = time.monotonic()
+        if now < self._cache_expires_at and (key := self._keys.get(kid)) is not None:
+            return key
+        last_attempt = self._last_fetch_attempt_at
+        if last_attempt is not None and now - last_attempt < self._cooldown_seconds:
+            msg = "No fresh signing key matched and JWKS refresh is on cooldown"
+            raise jwt.PyJWKClientError(msg)
+
+        task = self._refresh_task
+        if task is None:
+            task = self._refresh_task = asyncio.create_task(self._run_refresh())
+        # A cancelled request must not let a later request start another worker while this one is running.
+        error = await asyncio.shield(task)
+        if time.monotonic() < self._cache_expires_at and (key := self._keys.get(kid)) is not None:
+            return key
+        if error is not None:
+            raise error
+        msg = "No signing key matched the JWT key ID"
+        raise jwt.PyJWKClientError(msg)
+
+    def _fetch_keys(self) -> dict[str, PyJWK]:
+        payload = self._client.fetch_data()
+        if not isinstance(payload, dict) or not isinstance(payload.get("keys"), list):
+            msg = "The JWKS endpoint did not return a valid JWK Set"
+            raise jwt.PyJWKClientError(msg)
+        # PyJWT may not parse encryption algorithms, but an encryption-only set still withdraws signing keys.
+        signing_entries = [
+            entry
+            for entry in payload["keys"]
+            if not (isinstance(entry, dict) and isinstance(use := entry.get("use"), str) and use != "sig")
+        ]
+        if not signing_entries:
+            return {}
+
+        jwk_set = jwt.PyJWKSet.from_dict({"keys": signing_entries})
+        keys: dict[str, PyJWK] = {}
+        for key in jwk_set.keys:
+            kid = key.key_id
+            if key.public_key_use in ("sig", None) and isinstance(kid, str) and kid:
+                keys.setdefault(kid, key)
+        return keys
+
+    async def _run_refresh(self) -> PyJWTError | None:
+        try:
+            keys = await asyncio.to_thread(self._fetch_keys)
+            self._keys = keys
+            self._cache_expires_at = time.monotonic() + self._cache_seconds
+        except PyJWTError as exc:
+            return exc
+        except (TypeError, ValueError):
+            # PyJWT can expose parser errors directly, e.g. when a gateway serves an HTML error page.
+            return jwt.PyJWKClientError("Invalid JWKS response")
+        finally:
+            self._last_fetch_attempt_at = time.monotonic()
+            self._refresh_task = None
+        return None
 
 
 @dataclass(frozen=True)
@@ -167,7 +242,7 @@ class ApiAuthState:
     runtime_paths: RuntimePaths
     settings: _ApiAuthSettings
     supabase_auth: _SupabaseClientProtocol | None
-    trusted_upstream_jwt_client: PyJWKClient | None = None
+    trusted_upstream_jwt_client: _TrustedUpstreamJwksCache | None = None
 
 
 def _build_auth_settings(runtime_paths: RuntimePaths) -> _ApiAuthSettings:
@@ -255,19 +330,11 @@ def _build_trusted_upstream_auth_settings(runtime_paths: RuntimePaths) -> _Trust
     )
 
 
-def _build_trusted_upstream_jwt_client(settings: _TrustedUpstreamAuthSettings) -> PyJWKClient | None:
+def _build_trusted_upstream_jwt_client(settings: _TrustedUpstreamAuthSettings) -> _TrustedUpstreamJwksCache | None:
     """Return a short-lived JWKS cache for trusted-upstream auth."""
     if not settings.enabled or settings.jwks_url is None:
         return None
-    return PyJWKClient(
-        settings.jwks_url,
-        cache_keys=False,
-        cache_jwk_set=True,
-        lifespan=_TRUSTED_UPSTREAM_JWKS_CACHE_SECONDS,
-        timeout=_TRUSTED_UPSTREAM_JWKS_TIMEOUT_SECONDS,
-        # PyJWT 2.14 waits 30 seconds after a fetch before refetching for an unknown `kid`; rotated keys work at once.
-        cooldown_duration=0,
-    )
+    return _TrustedUpstreamJwksCache(settings.jwks_url)
 
 
 def _app_auth_state(api_app: FastAPI, runtime_paths: RuntimePaths) -> ApiAuthState:
@@ -362,7 +429,7 @@ def _trusted_upstream_required_jwt_setting(value: str | None, env_name: str) -> 
 
 async def _verified_trusted_upstream_jwt_claims(
     request: Request,
-    jwt_client: PyJWKClient,
+    jwt_client: _TrustedUpstreamJwksCache,
     *,
     header: str,
     audience: str,
@@ -380,7 +447,13 @@ async def _verified_trusted_upstream_jwt_claims(
         raise HTTPException(status_code=401, detail=invalid_detail)
 
     try:
-        signing_key = await asyncio.to_thread(jwt_client.get_signing_key_from_jwt, token)
+        unverified_header = jwt.get_unverified_header(token)
+        kid = unverified_header.get("kid")
+        if not isinstance(kid, str) or not kid:
+            raise jwt.InvalidTokenError
+        if algorithms is not None and unverified_header.get("alg") not in algorithms:
+            raise jwt.InvalidAlgorithmError
+        signing_key = await jwt_client.get_signing_key(kid)
         accepted_algorithms = algorithms
         if accepted_algorithms is None:
             algorithm = signing_key.algorithm_name
@@ -419,7 +492,7 @@ async def _verified_trusted_upstream_jwt_claims(
 async def _trusted_upstream_auth_user(
     request: Request,
     settings: _TrustedUpstreamAuthSettings,
-    jwt_client: PyJWKClient | None,
+    jwt_client: _TrustedUpstreamJwksCache | None,
 ) -> AuthUser | None:
     """Return the browser user the gateway's signed assertion names, when trusted upstream auth is on."""
     if not settings.enabled:
