@@ -86,7 +86,9 @@ _MATRIX_CONVERSATION_GUIDE = (
     "Your own prior replies are normal assistant messages. "
     "Grouped `<messages>` or `<queued_messages>` are one turn — reply once."
 )
-_MATRIX_MENTION_GUIDE = "Mention users by full Matrix ID (e.g. `@alice:example.org`), never just the localpart."
+_MATRIX_MENTION_GUIDE = (
+    "Mention users by full Matrix ID unbackticked (e.g. @alice:example.org), never just the localpart."
+)
 
 # The agent's identity in a Matrix chatroom.
 AGENT_IDENTITY_CONTEXT_TEMPLATE = f"""## Your Identity
@@ -134,7 +136,7 @@ You are {display_name}, the MindRoom team exposed through the OpenAI-compatible 
 {team_purpose}{openai_compat_history_guidance}"""
 
 
-INTERACTIVE_QUESTION_PROMPT = """For user choices, emit one Markdown block in your reply (not a tool; max 5 options, distinct emojis, no preamble — MindRoom renders buttons):
+INTERACTIVE_QUESTION_PROMPT = """For user choices, emit only an interactive fenced block in your reply with no preamble or trailing text (not a tool; max 5 options, distinct emojis — MindRoom renders buttons):
 ```interactive
 {"question": "How to proceed?", "options": [
   {"emoji": "🚀", "label": "Fast and automated", "value": "fast"},

@@ -25,6 +25,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.llm.messages import Message, system_text
+from mindroom.prompts import AGENT_IDENTITY_CONTEXT_TEMPLATE
 from mindroom.tool_system.plugins import config_plugins
 from tests.agno_parity.golden_files import render
 from tests.agno_parity.prompt_scenarios import (
@@ -127,6 +128,25 @@ def test_empty_sections_and_parts_add_nothing() -> None:
     assert turn.content == "Today."
 
 
+def test_matrix_prompt_examples_are_unbackticked() -> None:
+    """Show links, math, and mentions the way models should emit them, not as inline code."""
+    examples = (
+        "<https://matrix.to/#/!room_id>",
+        "[label](https://matrix.to/#/!room_id/$event_id)",
+        "<https://matrix.to/#/!room_id/$event_id>",
+        "[label](url)",
+        "<url>",
+        "$inline$",
+        "$$display$$",
+    )
+    for example in examples:
+        assert example in MATRIX_MARKDOWN_OUTPUT_FORMAT
+        assert f"`{example}`" not in MATRIX_MARKDOWN_OUTPUT_FORMAT
+
+    assert "@alice:example.org" in AGENT_IDENTITY_CONTEXT_TEMPLATE
+    assert "`@alice:example.org`" not in AGENT_IDENTITY_CONTEXT_TEMPLATE
+
+
 def test_agent_markdown_format_uses_matrix_rules_only_inside_matrix(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -198,14 +218,17 @@ def test_agent_markdown_format_uses_matrix_rules_only_inside_matrix(
     assert "add a language tag to fenced code blocks" in matrix_text
     assert "GFM tables" in matrix_text
     assert "Mermaid fences (```mermaid)" in matrix_text
-    assert "GitHub callouts (`> [!NOTE]`, `TIP`, `IMPORTANT`, `WARNING`, `CAUTION`)" in matrix_text
+    assert "GitHub callouts (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`)" in matrix_text
     assert "footnotes (`[^1]` / `[^1]: ...`)" in matrix_text
-    assert "External image URLs (`![](https://...)`) are not rendered; link to external URLs instead." in matrix_text
+    assert (
+        "External image URLs (`![](https://...)`) are not rendered; link to them with [label](url) or <url> instead."
+        in matrix_text
+    )
     assert "blank lines around inner Markdown" in matrix_text
     assert "<span data-mx-spoiler>...</span>" in matrix_text
     assert "<https://matrix.to/#/!room_id>" in matrix_text
     assert "<https://matrix.to/#/!room_id/$event_id>" in matrix_text
-    assert "unbackticked" in matrix_text
+    assert r"(not `\(...\)`/`\[...\]`)." in matrix_text
     # Tool-less Matrix agents omit the tool-folding rule.
     assert MATRIX_TOOL_FOLDING_FORMAT not in matrix_text
     assert MARKDOWN_OUTPUT_FORMAT in outside_text
