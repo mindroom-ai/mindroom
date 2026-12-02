@@ -120,7 +120,7 @@ DOM_POINTER_HELPERS_JS = """
     if (res.status !== "hidden_toggle") { scrollInstant(probeTarget); res = test(); }
     return res;
   };
-  const probePointerTarget = (allowInteractiveAncestor = false) => {
+  const probePointerTarget = (allowInteractiveOwner = false) => {
     const style = win.getComputedStyle(el);
     if (style.visibility === "hidden" || style.visibility === "collapse" || hasDisplayNone(el)) {
       return { status: "hidden" };
@@ -132,9 +132,8 @@ DOM_POINTER_HELPERS_JS = """
       if (!center) return { status: rect ? "outside_viewport" : "hidden" };
       const topHit = pierceTopHit(center[0], center[1], el);
       const slotted = Boolean(el.assignedSlot && topHit && isIn(topHit, el.assignedSlot));
-      const interactiveAncestor = allowInteractiveAncestor && topHit?.contains(el)
-        && topHit.matches('button,a,label,[role="button"],[role="link"]');
-      if (!topHit || (!isIn(topHit, el) && !isLabelFor(topHit) && !slotted && !interactiveAncestor)) {
+      const owner = allowInteractiveOwner ? el.closest('button, a, [role="button"], [role="link"]') : null;
+      if (!topHit || (!isIn(topHit, el) && !isLabelFor(topHit) && !slotted && !owner?.contains(topHit))) {
         return { status: "obscured", blocker: desc(topHit) };
       }
       return { status: "ok", cx: center[0], cy: center[1] };

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast
 
@@ -439,7 +439,12 @@ async def _run_with_target_cdp[T](
         if (frame := _find_live_oopif_frame(page, target)) is None:
             msg = f"Target iframe for ref {target.ref!r} is no longer attached"
             raise BrowserActionNotSentError(msg)
-        async with _open_cdp_session(page, frame, label=f"ref {target.ref!r}") as cdp:
+        async with AsyncExitStack() as stack:
+            try:
+                cdp = await stack.enter_async_context(_open_cdp_session(page, frame, label=f"ref {target.ref!r}"))
+            except Exception as exc:
+                msg = f"Target iframe for ref {target.ref!r} could not be attached: {exc}"
+                raise BrowserActionNotSentError(msg) from exc
             return await operation(cdp, frame)
     return await _run_with_main_cdp(page, warm_cdp, lambda cdp: operation(cdp, None), retry_on_detach=retry_on_detach)
 

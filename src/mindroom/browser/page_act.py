@@ -60,7 +60,8 @@ async def evaluate_script(
 ) -> Any:  # noqa: ANN401 - JS value
     """Evaluate a JS expression or arrow function on the page or one selected element."""
     # A nested eval can raise the same syntax error after the supplied script has already run.
-    if re.match(r"^\s*return(?=\s|[;([{/'\"`!~+-]|$)", fn):
+    source = re.sub(r"^(?:[\s\ufeff]|//[^\r\n\u2028\u2029]*|/\*[\s\S]*?\*/)+", "", fn)
+    if re.match(r"^return(?=[\s\ufeff]|[;([{/'\"`!~+-]|$)", source):
         msg = (
             "evaluate fn must be a JS expression (e.g. 'document.title') or arrow function "
             "(e.g. '() => { return ... }'), not a bare return statement."

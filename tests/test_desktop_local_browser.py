@@ -1079,9 +1079,10 @@ async def test_post_dispatch_control_failure_reports_unknown_outcome(
         await provider.execute("act", {"targetId": target_id, "request": {"kind": "wait", "text": "Missing"}})
     assert type(caught.value) is PlaywrightBrowserError
 
-    with pytest.raises(PlaywrightBrowserError, match="not a bare return statement") as caught:
-        await provider.execute("act", {"targetId": target_id, "request": {"kind": "evaluate", "fn": "return 1"}})
-    assert type(caught.value) is PlaywrightBrowserError
+    for fn in ("return 1", "// Read title\nreturn 1", "/* Read title */return 1"):
+        with pytest.raises(PlaywrightBrowserError, match="not a bare return statement") as caught:
+            await provider.execute("act", {"targetId": target_id, "request": {"kind": "evaluate", "fn": fn}})
+        assert type(caught.value) is PlaywrightBrowserError
 
     for fn, error in (
         ("run()", "TypeError: not a function"),

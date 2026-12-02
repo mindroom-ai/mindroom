@@ -32,6 +32,7 @@ from mindroom.browser.browser_settle import (
 from mindroom.browser.cdp_targeting import dispatch_click
 from mindroom.browser.page_act import execute_act
 from mindroom.browser.page_act_schema import is_stale_ref_error
+from mindroom.browser.page_forms import BrowserActionNotSentError
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.custom_tools.browser import BrowserTools
 from mindroom.desktop.browser_contract import PlaywrightActionOutcomeUnknownError, PlaywrightBrowserError
@@ -601,11 +602,13 @@ async def test_foreground_css_click_respects_overlay_on_aria_hidden_button(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_foreground_css_click_on_aria_hidden_icon_hits_button(tmp_path: Path) -> None:
+@pytest.mark.parametrize("nested", [False, True], ids=["direct", "nested"])
+async def test_foreground_css_click_on_aria_hidden_icon_hits_button(tmp_path: Path, nested: bool) -> None:
     """A pointer-transparent icon may delegate a foreground click to its containing button."""
-    html = """<!doctype html><button id="save" onclick="this.dataset.clicked = event.isTrusted">
-      <span id="icon" aria-hidden="true" style="pointer-events:none">Save</span>
-    </button>"""
+    icon = '<span id="icon" aria-hidden="true" style="pointer-events:none">Save</span>'
+    if nested:
+        icon = f'<span class="wrap">{icon}</span>'
+    html = f'<!doctype html><button id="save" onclick="this.dataset.clicked = event.isTrusted">{icon}</button>'
     async with _loopback_app({"/": html}) as base_url, _local_browser(tmp_path) as provider:
         opened = await provider.execute("open", {"targetUrl": base_url, "focus": True, "observation": "none"})
         target_id = str(opened.payload["targetId"])
@@ -1708,6 +1711,26 @@ async def test_hidden_tab_drag_missing_end_ref_triggers_stale_ref_recovery_and_t
 
 
 @pytest.mark.asyncio
+async def test_cdp_click_oopif_attach_failure_is_not_sent() -> None:
+    """A frame can still look attached to Playwright after its CDP target has gone."""
+    frame = SimpleNamespace(url="https://frame.example.org", is_detached=lambda: False)
+    attach = AsyncMock(side_effect=PlaywrightError("No target with given id found"))
+    page = SimpleNamespace(frames=[frame], context=SimpleNamespace(new_cdp_session=attach))
+    target = pc.ResolvedRef(
+        ref="e1",
+        selector=None,
+        backend_dom_node_id=1,
+        frame_url=frame.url,
+        is_main_frame=False,
+        is_oopif=True,
+    )
+
+    with pytest.raises(BrowserActionNotSentError, match="No target with given id found"):
+        await dispatch_click(page, target, {})
+    attach.assert_awaited_once_with(frame)
+
+
+@pytest.mark.asyncio
 async def test_cdp_click_probe_timeout_invalidates_warm_session() -> None:
     """A timeout before mouse dispatch still detaches the hung session and permits a fresh one."""
     stalled = SimpleNamespace(send=AsyncMock(side_effect=[{}, TimeoutError("probe stalled")]), detach=AsyncMock())
@@ -2305,7 +2328,7 @@ async def test_cdp_click_oopif_regular_and_hidden_toggle_parent_modal_obstructio
 
             # The original ref is still in the snapshot, but its frame is gone before any click can run.
             await tab.page.locator("#oopif-frame").evaluate("el => el.remove()")
-            with pytest.raises(PlaywrightBrowserError, match=r"Target iframe.*no longer attached") as caught:
+            with pytest.raises(PlaywrightBrowserError, match="Target iframe for ref") as caught:
                 await provider.execute("act", {"targetId": target_id, "request": {"kind": "click", "ref": btn_ref}})
             assert type(caught.value) is PlaywrightBrowserError
             assert "Fresh page snapshot" in str(caught.value)
