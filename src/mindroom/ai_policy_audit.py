@@ -29,7 +29,7 @@ from mindroom.tool_system.declarations import SetupType, ToolCategory, ToolFileA
 from mindroom.tool_system.registry import builtin_tool_registry
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Collection, Iterator, Sequence
     from pathlib import Path
     from typing import Any
 
@@ -236,6 +236,20 @@ def _participation_sites(
     yield from _inherited_reply_models(config, agent, reply, context="participation", cheap_model=cheap)
 
 
+def _entity_thread_summary_sites(
+    config: Config,
+    site_prefix: str,
+    owner: str,
+    rooms: Collection[str],
+) -> Iterator[_Site]:
+    for room, ref in config.room_thread_summary_models.items():
+        if any(authored_rooms_match(room, assigned) for assigned in rooms):
+            yield _Site(f"{site_prefix}.room_thread_summary_models.{room}", "summary", ref, owner=owner)
+
+    summary_model = config.room_thread_summary_models.get(owner) or config.defaults.thread_summary_model or "default"
+    yield _Site(f"{site_prefix}.thread_summary", "summary", summary_model, owner=owner)
+
+
 def _agent_sites(config: Config) -> Iterator[_Site | _Warning | tuple[str, str]]:
     tools = builtin_tool_registry()
     tool_tags = config.ai_policy.tool_tags if config.ai_policy else {}
@@ -248,10 +262,7 @@ def _agent_sites(config: Config) -> Iterator[_Site | _Warning | tuple[str, str]]
         yield _Site(site, "chat", agent.model, owner=name)
         yield _compaction(site, resolved.history_settings.compaction_config, agent.model, owner=name)
         if _has_zone(config, name):
-            summary_model = (
-                config.room_thread_summary_models.get(name) or config.defaults.thread_summary_model or "default"
-            )
-            yield _Site(f"{site}.thread_summary", "summary", summary_model, owner=name)
+            yield from _entity_thread_summary_sites(config, site, name, agent.rooms)
         yield _Site(f"{site}.listen.model", "chat", agent.listen.model if agent.listen else None, owner=name)
         for automation in resolved.automations:
             yield _Site(f"{site}.automations.{automation.name}.model", "chat", automation.model, owner=name)
@@ -302,10 +313,7 @@ def _team_sites(config: Config) -> Iterator[_Site]:
             owner=name,
         )
         if _has_zone(config, name):
-            summary_model = (
-                config.room_thread_summary_models.get(name) or config.defaults.thread_summary_model or "default"
-            )
-            yield _Site(f"teams.{name}.thread_summary", "summary", summary_model, owner=name)
+            yield from _entity_thread_summary_sites(config, f"teams.{name}", name, team.rooms)
             for member in team.agents:
                 if (agent := config.agents.get(member)) is not None:
                     yield _Site(f"teams.{name}.agents.{member}", "chat", agent.model, owner=name)

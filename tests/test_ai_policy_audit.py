@@ -1493,6 +1493,31 @@ def test_strict_audits_zoned_thread_summaries(tmp_path: Path, collection: str, n
     assert (allowed["verdict"], allowed["destination"]) == ("ALLOW", "models.default")
 
 
+@pytest.mark.parametrize(("collection", "name"), [("agents", "local"), ("teams", "pair")])
+def test_strict_audits_zoned_room_thread_summaries(tmp_path: Path, collection: str, name: str) -> None:
+    """A globally allowed room override may violate the responding entity's trust zone."""
+    source: dict[str, Any] = {
+        "ai_policy": {"default": ["local", "cloud"]},
+        "models": {
+            "default": {"provider": "ollama", "id": "local", "tags": ["local"]},
+            "cloud": {"provider": "openai", "id": "cloud", "tags": ["cloud"]},
+        },
+        "agents": {"local": {"display_name": "Local", "allow_ai_tags": ["local"]}},
+        "rooms": {"ops": {}, "lobby": {}},
+        "defaults": {"thread_summary_model": "default"},
+        "room_thread_summary_models": {"ops": "cloud", "lobby": "cloud"},
+        "memory": "none",
+    }
+    if collection == "teams":
+        source["teams"] = {"pair": {"display_name": "Pair", "role": "Help", "agents": ["local"]}}
+    source[collection][name]["rooms"] = ["ops"]
+
+    blocked = _primary_by_site(_strict_report(_write_config(tmp_path, source), exit_code=1, blocked_only=True))
+    site = f"{collection}.{name}.room_thread_summary_models.ops"
+    assert set(blocked) == {site}
+    assert (blocked[site]["purpose"], blocked[site]["destination"]) == ("summary", "models.cloud")
+
+
 @pytest.mark.parametrize("global_policy", [None, {"default": ["local", "remote"]}])
 def test_strict_audits_configured_team_member_chat_under_team_meet(
     tmp_path: Path,
