@@ -610,7 +610,15 @@ class AccessibilityBackend(Protocol):
         """Focus one exact nonsecure element and return a background keyboard target and guard."""
         ...
 
-    def paste_selected_text(self, app_id: str, state_id: str, text: str, *, target: KeyboardTarget) -> bool:
+    def paste_selected_text(
+        self,
+        app_id: str,
+        state_id: str,
+        text: str,
+        *,
+        target: KeyboardTarget,
+        is_interrupted: Callable[[], bool] | None,
+    ) -> bool:
         """Insert plain text into a guarded AX target, or report that native insertion is unavailable."""
         ...
 
@@ -1649,7 +1657,15 @@ class MacAccessibilityBackend:
             timeout_seconds=_ELEMENT_FOCUS_CONFIRM_TIMEOUT_SECONDS,
         )
 
-    def paste_selected_text(self, app_id: str, state_id: str, text: str, *, target: KeyboardTarget) -> bool:
+    def paste_selected_text(
+        self,
+        app_id: str,
+        state_id: str,
+        text: str,
+        *,
+        target: KeyboardTarget,
+        is_interrupted: Callable[[], bool] | None,
+    ) -> bool:
         """Replace the selection (or insert at the caret) without using the clipboard or activating."""
         stored = self._stored_state(app_id, state_id)
         if target.process_id is None or stored.window_reference is None or target.allow_xpc_panel:
@@ -1658,12 +1674,10 @@ class MacAccessibilityBackend:
         focused_attr = self._services.kAXFocusedUIElementAttribute
         focused_window_attr = self._services.kAXFocusedWindowAttribute
         reference = target.element_reference
-        if reference is None:
-            if self._copy_attribute(app_reference, focused_window_attr) != stored.window_reference:
-                return False
+        if reference is None and self._copy_attribute(app_reference, focused_window_attr) == stored.window_reference:
             reference = self._copy_attribute(app_reference, focused_attr)
-            if reference is None:
-                return False
+        if reference is None:
+            return False
         role = self._copy_attribute(reference, self._services.kAXRoleAttribute)
         subrole = self._copy_attribute(reference, self._services.kAXSubroleAttribute)
         if "AXSecureTextField" in (role, subrole):
@@ -1682,6 +1696,8 @@ class MacAccessibilityBackend:
         ):
             msg = "The focused accessibility target changed before paste; nothing was pasted."
             raise AccessibilityError(msg)
+        if is_interrupted is not None and is_interrupted():
+            raise os_safety.UserInterruptedError(input_sent=False)
         error = self._services.AXUIElementSetAttributeValue(reference, selected_text_attr, text)
         if error != self._services.kAXErrorSuccess:
             msg = f"macOS accessibility paste returned error {error}; the outcome is unknown."
@@ -3192,9 +3208,17 @@ class ScreenshotOnlyAccessibilityBackend:
         msg = "Element-targeted keypress requires macOS accessibility."
         raise AccessibilityError(msg)
 
-    def paste_selected_text(self, app_id: str, state_id: str, text: str, *, target: KeyboardTarget) -> bool:
+    def paste_selected_text(
+        self,
+        app_id: str,
+        state_id: str,
+        text: str,
+        *,
+        target: KeyboardTarget,
+        is_interrupted: Callable[[], bool] | None,
+    ) -> bool:
         """Report no native selected-text insertion on screenshot-only backends."""
-        del app_id, state_id, text, target
+        del app_id, state_id, text, target, is_interrupted
         return False
 
     def perform_menu_shortcut(

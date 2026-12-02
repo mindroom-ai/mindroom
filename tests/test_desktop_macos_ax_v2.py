@@ -1410,6 +1410,45 @@ def test_plain_paste_edits_native_selection_in_background_without_clipboard(
     assert workspace.applications[0].activation_options == []
 
 
+def test_plain_paste_stops_if_escape_arrives_during_final_ax_focus_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An Escape during native paste revalidation must not write the selection or fall back to the clipboard."""
+    backend, services, _ = _batched_backend()
+    services.attributes["button"].update(role="AXTextArea", settable=True)
+    services.settable_attributes["button"] = {"value", "focused", "AXSelectedText"}
+    services.focused_element = "button"
+    state = backend.get_app_state(APP_ID)
+    checked_selected_text = False
+    interrupted = False
+    is_settable = services.AXUIElementIsAttributeSettable
+    copy_attribute = services.AXUIElementCopyAttributeValue
+
+    def record_settable(reference: object, attribute: str, unused: object) -> tuple[int, bool]:
+        nonlocal checked_selected_text
+        if attribute == "AXSelectedText":
+            checked_selected_text = True
+        return is_settable(reference, attribute, unused)
+
+    def copy_attribute_with_escape(reference: object, attribute: str, unused: object) -> tuple[int, object | None]:
+        nonlocal interrupted
+        result = copy_attribute(reference, attribute, unused)
+        if checked_selected_text and attribute == services.kAXFocusedUIElementAttribute:
+            interrupted = True
+        return result
+
+    monkeypatch.setattr(services, "AXUIElementIsAttributeSettable", record_settable)
+    monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", copy_attribute_with_escape)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace())
+    monkeypatch.setattr(macos_paste, "paste_with_clipboard", lambda **_kwargs: pytest.fail("No clipboard access"))
+    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+
+    with pytest.raises(UserInterruptedError) as error:
+        provider.paste(app_id=APP_ID, state_id=state.state_id, text="do not insert", is_interrupted=lambda: interrupted)
+    assert interrupted
+    assert not error.value.input_sent
+    assert not any(attribute == "AXSelectedText" for _, attribute, _ in services.set_attribute_calls)
+
+
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_clipboard_paste_restores_focus_and_clipboard_around_activation(
     monkeypatch: pytest.MonkeyPatch,

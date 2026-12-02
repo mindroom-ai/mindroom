@@ -338,9 +338,17 @@ class FakeAccessibilityBackend:
             allow_xpc_panel=self.allow_xpc_panel,
         )
 
-    def paste_selected_text(self, app_id: str, state_id: str, text: str, *, target: KeyboardTarget) -> bool:
+    def paste_selected_text(
+        self,
+        app_id: str,
+        state_id: str,
+        text: str,
+        *,
+        target: KeyboardTarget,
+        is_interrupted: Callable[[], bool] | None,
+    ) -> bool:
         """Report that the test backend must use clipboard paste."""
-        del app_id, state_id, text, target
+        del app_id, state_id, text, target, is_interrupted
         return False
 
     def perform_menu_shortcut(

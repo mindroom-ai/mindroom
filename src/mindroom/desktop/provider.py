@@ -974,6 +974,7 @@ class PyAutoGuiDesktopProvider:
                 state_id,
                 text,
                 target=target,
+                is_interrupted=is_interrupted,
             )
         ):
             return
