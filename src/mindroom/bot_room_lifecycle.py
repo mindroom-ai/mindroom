@@ -62,6 +62,8 @@ if TYPE_CHECKING:
 # the newest entries and inviters cannot grow the ledger without bound.
 _MAX_PENDING_ROOM_INVITES = 1000
 
+_MAX_WELCOME_HISTORY_SCAN_PAGES = 10
+
 
 class _SendRoomResponse(Protocol):
     """Send one room-lifecycle message to an explicit target."""
@@ -559,7 +561,7 @@ class BotRoomLifecycle:
         return list(leaving)
 
     async def send_welcome_message_if_empty(self, room_id: str) -> bool:
-        """Send the owner account's welcome in a configured room that has no other history."""
+        """Send the owner account's welcome only after confirming a configured room has no message history."""
         if room_id not in self.deps.get_configured_rooms():
             return True
         async with self._lock_for_room(self._welcome_locks, room_id):
@@ -568,30 +570,34 @@ class BotRoomLifecycle:
                 return True
 
             client = self._client()
-            response = await client.room_messages(
-                room_id,
-                limit=2,
-                message_filter={"types": ["m.room.message"]},
-            )
-            if not isinstance(response, nio.RoomMessagesResponse):
-                self._logger().error("Failed to check room messages", room_id=room_id, error=str(response))
-                return False
-
-            if not response.chunk:
-                return await self._deliver_welcome(room_id)
-
-            if len(response.chunk) != 1:
-                return True
-
-            message = response.chunk[0]
-            if (
-                isinstance(message, nio.RoomMessageText)
-                and message.sender == self.deps.agent_user.user_id
-                and "Welcome to MindRoom" in message.body
-            ):
-                self._welcomed_room_ids.add(room_id)
-                self._logger().debug("Welcome message already sent", room_id=room_id)
-            return True
+            start: str | None = None
+            for _ in range(_MAX_WELCOME_HISTORY_SCAN_PAGES):
+                response = await client.room_messages(
+                    room_id,
+                    start=start,
+                    limit=1,
+                    message_filter={"types": ["m.room.message", "m.room.encrypted"]},
+                )
+                if not isinstance(response, nio.RoomMessagesResponse):
+                    self._logger().error("Failed to check room messages", room_id=room_id, error=str(response))
+                    return False
+                if response.chunk:
+                    self._welcomed_room_ids.add(room_id)
+                    return True
+                # An empty filtered page can still have older history.
+                if response.end is None:
+                    return await self._deliver_welcome(room_id)
+                if response.end == start:
+                    self._logger().warning("Welcome history scan repeated a pagination token", room_id=room_id)
+                    break
+                start = response.end
+            else:
+                self._logger().warning(
+                    "Welcome history scan reached its page limit",
+                    room_id=room_id,
+                    max_pages=_MAX_WELCOME_HISTORY_SCAN_PAGES,
+                )
+            return False
 
     async def _deliver_welcome(self, room_id: str) -> bool:
         """Generate and deliver one welcome after its caller owns the send boundary."""
