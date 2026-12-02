@@ -67,7 +67,8 @@ You can run all of it yourself: the chat app, the server, and the AI backend.
 
     You choose the model for each agent.
     A private agent can run on a local model through Ollama or llama.cpp, so you can share your most personal data with it, while an agent that writes code uses a frontier model from Anthropic, OpenAI, or Google ([Models](https://docs.mindroom.chat/configuration/models/)).
-    Pair a local model with local memory and your own server, and nothing that agent sees leaves your home ([Memory](https://docs.mindroom.chat/memory/), [Deployment](https://docs.mindroom.chat/deployment/)).
+    Pair a local model with local memory and your own server to run chat and memory processing locally ([Memory](https://docs.mindroom.chat/memory/), [Deployment](https://docs.mindroom.chat/deployment/)).
+    Use [AI Policy & Trust Zones](https://docs.mindroom.chat/ai-policy/) to restrict which AI services MindRoom can call for each agent.
     Each agent keeps its own memory, tools, and access, so what you tell a private agent stays out of shared ones, and rooms can be end-to-end encrypted ([End-to-End Encryption](https://docs.mindroom.chat/matrix/#end-to-end-encryption)).
 
 -   ### :lucide-brain:{ .lg } They remember, and keep improving

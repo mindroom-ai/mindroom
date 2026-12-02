@@ -42,6 +42,7 @@ The [macOS app's local model setup](../installation/macos-app.md#local-ai-models
 |-------|----------|---------|-------------|
 | `provider` | Yes | - | The AI provider (see supported providers above) |
 | `id` | Yes | - | Model ID specific to the provider; for Azure OpenAI, the deployment name |
+| `tags` | No | `[]` | List of [AI policy tags](../ai-policy.md#tagging-destinations) for this destination |
 | `display_name` | No | `null` | Friendly model name shown in clients |
 | `icon` | No | `null` | Image path relative to the config file's directory, or a Matrix `mxc://` URI |
 | `api` | No | `null` | `responses` or `chat_completions` for `openai` and `openrouter`; unset selects automatically for `openai` and uses Chat Completions for `openrouter` (see [OpenAI API Models](#openai-api-models)) |

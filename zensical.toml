@@ -100,6 +100,7 @@ nav = [
   ] },
   { "Security & Access" = [
     { "Access Control" = "authorization.md" },
+    { "AI Policy & Trust Zones" = "ai-policy.md" },
     { "Tool Approval" = "tool-approval.md" },
     { "Email Invites" = "email-invites.md" },
     { "Credentials & OAuth" = "oauth-framework.md" },
