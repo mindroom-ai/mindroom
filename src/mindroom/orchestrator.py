@@ -1852,7 +1852,10 @@ async def _run_api_server(  # noqa: PLR0915
                     log_level=log_level,
                 ),
             ):
-                await server.serve(sockets=borrowed.sockets if borrowed is not None else None)
+                if borrowed is not None:
+                    await server.serve(sockets=borrowed.sockets)
+                else:
+                    await server.serve()
         except SystemExit as exc:
             _raise_embedded_api_server_exit(api_server, reason="server.serve() raised SystemExit", cause=exc)
     finally:

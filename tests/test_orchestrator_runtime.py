@@ -1070,8 +1070,7 @@ class TestAgentBot(AgentBotTestBase):
             ) -> None:
                 del on_started
 
-            async def serve(self, *, sockets: list[socket.socket] | None) -> None:
-                assert sockets is None
+            async def serve(self) -> None:
                 set_api_server_address("127.0.0.1", 8765)
 
         with (
@@ -1123,8 +1122,7 @@ class TestAgentBot(AgentBotTestBase):
             ) -> None:
                 del on_started
 
-            async def serve(self, *, sockets: list[socket.socket] | None) -> None:
-                assert sockets is None
+            async def serve(self) -> None:
                 lent = app_state.runtime
                 assert lent.knowledge_refresh_scheduler is runtime.knowledge_refresh_scheduler
                 assert lent.agent_reply_memberships is runtime.agent_reply_memberships
@@ -1186,8 +1184,7 @@ class TestAgentBot(AgentBotTestBase):
             ) -> None:
                 del on_started
 
-            async def serve(self, *, sockets: list[socket.socket] | None) -> None:
-                assert sockets is None
+            async def serve(self) -> None:
                 [provider] = providers
                 committed = api_config_lifecycle.read_app_committed_runtime_config(api_main.app)[0]
                 read_while_serving.append((provider(), committed))
@@ -1237,8 +1234,7 @@ class TestAgentBot(AgentBotTestBase):
             ) -> None:
                 del on_started
 
-            async def serve(self, *, sockets: list[socket.socket] | None) -> None:
-                assert sockets is None
+            async def serve(self) -> None:
                 # The listener's socket listens before the API serves, so the request waits for it rather than fail.
                 async with httpx.AsyncClient() as client:
                     answers.append(await client.get(f"http://127.0.0.1:{port}/", headers={"host": "x.demo.localhost"}))
@@ -1303,8 +1299,7 @@ class TestAgentBot(AgentBotTestBase):
             ) -> None:
                 del on_started
 
-            async def serve(self, *, sockets: list[socket.socket] | None) -> None:
-                assert sockets is None
+            async def serve(self) -> None:
                 assert api_config_lifecycle.app_state(api_main.app).tailnet_ssh_status == GatewayStatus()
                 async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
                     for headers in ({}, {"Authorization": "Bearer tok"}):
@@ -1339,8 +1334,7 @@ class TestAgentBot(AgentBotTestBase):
             ) -> None:
                 self.on_started = on_started
 
-            async def serve(self, *, sockets: list[socket.socket] | None) -> None:
-                assert sockets is None
+            async def serve(self) -> None:
                 set_api_server_address("127.0.0.1", 8765)
                 app_state = api_config_lifecycle.app_state(api_main.app)
                 assert api_main.app.state.script_tool_broker is script_runtime.broker
@@ -1401,8 +1395,7 @@ class TestAgentBot(AgentBotTestBase):
             ) -> None:
                 self.on_started = on_started
 
-            async def serve(self, *, sockets: list[socket.socket] | None) -> None:
-                assert sockets is None
+            async def serve(self) -> None:
                 assert callable(self.on_started)
                 await self.on_started("127.0.0.1", 43210)
 
@@ -1462,8 +1455,7 @@ class TestAgentBot(AgentBotTestBase):
             ) -> None:
                 self.on_started = on_started
 
-            async def serve(self, *, sockets: list[socket.socket] | None) -> None:
-                assert sockets is None
+            async def serve(self) -> None:
                 assert callable(self.on_started)
                 await self.on_started("127.0.0.1", 43210)
 
@@ -1524,8 +1516,7 @@ class TestAgentBot(AgentBotTestBase):
             ) -> None:
                 self.on_started = on_started
 
-            async def serve(self, *, sockets: list[socket.socket] | None) -> None:
-                assert sockets is None
+            async def serve(self) -> None:
                 assert callable(self.on_started)
                 await self.on_started("127.0.0.1", 43210)
 
@@ -1584,8 +1575,7 @@ class TestAgentBot(AgentBotTestBase):
             ) -> None:
                 del on_started
 
-            async def serve(self, *, sockets: list[socket.socket] | None) -> None:
-                assert sockets is None
+            async def serve(self) -> None:
                 set_api_server_address("127.0.0.1", 8765)
 
         shutdown_requested = asyncio.Event()
@@ -1624,8 +1614,7 @@ class TestAgentBot(AgentBotTestBase):
             ) -> None:
                 del on_started
 
-            async def serve(self, *, sockets: list[socket.socket] | None) -> None:
-                assert sockets is None
+            async def serve(self) -> None:
                 raise SystemExit(1)
 
         with (

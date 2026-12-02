@@ -175,7 +175,7 @@ spec:
           startupProbe:
             exec: { command: ["/app/.venv/bin/python", "-P", "-s", "-m", "mindroom.api.api_socket_holder", "--probe", "/run/mindroom-api/holder.sock"] }
             periodSeconds: 1
-            timeoutSeconds: 2
+            timeoutSeconds: 5
             failureThreshold: 30
           {{- with .Values.securityContext }}
           securityContext:

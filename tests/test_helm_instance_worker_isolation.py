@@ -3515,7 +3515,7 @@ def test_static_runner_api_socket_is_private_to_runtime_and_native_sidecar(chart
             ],
         },
         "periodSeconds": 1,
-        "timeoutSeconds": 2,
+        "timeoutSeconds": 5,
         "failureThreshold": 30,
     }
     assert holder["command"] == [
