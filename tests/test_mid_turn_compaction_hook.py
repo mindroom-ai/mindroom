@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -12,18 +13,19 @@ from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.history import mid_turn_compaction
 from mindroom.history.conversation_text import own_thread_message
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
+from mindroom.history.request_size import RequestSize, RequestSizer
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay
+from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay, TurnCompleted
 from mindroom.prompt_message_tags import render_msg_tag
-from mindroom.providers.openai.responses_wire import ResponsesWire, responses_request_kwargs
+from mindroom.providers.openai.responses_wire import ResponsesWire, responses_replay, responses_request_kwargs
 from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from tests.agent_loop.helpers import collect, context, spec, toolkit
 from tests.conftest import install_model_providers
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.fakes.summary_model import summary_model
-from tests.history_helpers import BIG_TOOL, TEST_AGENT_SCOPE, _make_config
+from tests.history_helpers import BIG_TOOL, TEST_AGENT_SCOPE, _make_config, record_native_checkpoint
 from tests.providers.openai_family_support import responses_adapter
 
 if TYPE_CHECKING:
@@ -189,7 +191,13 @@ def _small_window_config(tmp_path: Path) -> tuple[Config, RuntimePaths]:
     )
 
 
-def _run_local_hook(config: Config, runtime_paths: RuntimePaths, model: ModelProvider) -> BeforeRequestHook:
+def _run_local_hook(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    model: ModelProvider,
+    *,
+    compact_context_available: bool = False,
+) -> BeforeRequestHook:
     return mid_turn_compaction_hook(
         config=config,
         runtime_paths=runtime_paths,
@@ -202,7 +210,64 @@ def _run_local_hook(config: Config, runtime_paths: RuntimePaths, model: ModelPro
         prompt_id=None,
         lifecycle=None,
         turn_recorder=None,
+        compact_context_available=compact_context_available,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("checkpoint", ["active", "foreign", "stripped"])
+async def test_gauge_rearms_only_when_a_responses_checkpoint_replaces_the_old_notice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    checkpoint: str,
+) -> None:
+    """The new notice extends canonical history, but only it reaches the model after an active checkpoint."""
+    config, paths = _make_config(
+        tmp_path,
+        context_window=48_000,
+        defaults_compaction=CompactionConfig(threshold_tokens=20_000, reserve_tokens=500),
+    )
+    native = replace(_NATIVE, threshold=20_000)
+    settings = replace(native, route="foreign") if checkpoint == "foreign" else native
+    first_turn = calls(tool_call("probe", "call-1"))
+    completed = first_turn[-1]
+    assert isinstance(completed, TurnCompleted)
+    record_native_checkpoint(completed.message, [{"type": "compaction", "encrypted_content": "checkpoint"}], settings)
+    model = ScriptedModel([first_turn, answer("done")])
+
+    def size(_self: RequestSizer, _request: ModelRequest, **_kwargs: object) -> RequestSize:
+        return RequestSize(24_000, reported=False)
+
+    monkeypatch.setattr(RequestSizer, "size", size)
+    _, record = await collect(
+        run_agent(
+            spec(model, toolkit(probe)),
+            [Message(role="user", content="Do the task")],
+            ctx=context(),
+            hooks=LoopHooks(before_request=(_run_local_hook(config, paths, model, compact_context_available=True),)),
+            request_template=ModelRequest(
+                messages=(),
+                native_compaction=native,
+                strip_encrypted_replay=checkpoint == "stripped",
+            ),
+            persist=None,
+        ),
+    )
+
+    assert record.content == "done"
+    first, second = model.requests
+    old = first.messages[-1]
+    assert 'key="context_budget"' in old.get_content_string()
+    assert second.messages[: len(first.messages)] == first.messages
+    replay = responses_replay(
+        second.messages,
+        store=False,
+        portable_replay=True,
+        native_compaction=second.native_compaction,
+        strip_encrypted=second.strip_encrypted_replay,
+    )
+    [active] = [message for message in replay.history if 'key="context_budget"' in message.get_content_string()]
+    assert (active.id != old.id) == (checkpoint == "active")
 
 
 def spaced() -> str:

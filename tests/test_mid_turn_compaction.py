@@ -2980,7 +2980,7 @@ async def test_context_gauge_is_append_only_and_rearms_after_a_fold(
         after_tool = any(m.role == "tool" and not m.from_history for m in request.messages)
         if after_tool:
             sizes_after_tools.append(request)
-        return RequestSize(23_750 if after_tool else 23_749, reported=False, cache=cache)
+        return RequestSize(12_000 if after_tool else 9_999, reported=False, cache=cache)
 
     monkeypatch.setattr(RequestSizer, "size", size)
     runtime, _observed = _observed_compaction_hooks(config, paths)
@@ -2999,7 +2999,7 @@ async def test_context_gauge_is_append_only_and_rearms_after_a_fold(
         assert seen[1][0] == seen[2][0]
         assert seen[1][0].id != seen[4][0].id
         for notice in (seen[1][0], seen[4][0]):
-            assert "~23,750 / 47,500 tokens, 50%; limit 47,500" in str(notice.content)
+            assert "half of the auto-compaction trigger (~12,000 / 20,000 tokens; limit 47,500" in str(notice.content)
             assert f"prompt cache was {cache_label}" in str(notice.content)
             assert "compact_context(focus=...)" in str(notice.content)
         [summary] = summary_calls.inputs
@@ -3012,6 +3012,8 @@ async def test_strict_continuation_gauge_waits_for_user_boundary_and_replays_onc
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config, paths = _config(tmp_path, context_window=48_000)
+    assert config.defaults.compaction is not None
+    config.defaults.compaction.threshold_tokens = 20_000
     config.memory.backend = "none"
     config.agents["test_agent"].tools = ["calculator", "compact_context"]
     model = ScriptedModel(
@@ -3049,6 +3051,7 @@ async def test_strict_continuation_gauge_waits_for_user_boundary_and_replays_onc
     assert plan_continuation(answer_of(None, tail[0].tool_calls or ()), tail) is not None
     [notice] = [m for m in second_turn.messages if m.meta.runtime_event == "notice"]
     assert second_turn.messages[-1] is notice
+    assert "reached the auto-compaction trigger (~24,000 / 20,000 tokens; limit 47,500" in str(notice.content)
     [replayed] = [m for m in third_turn.messages if m.meta.runtime_event == "notice"]
     assert replayed.id == notice.id
     assert replayed.content == notice.content

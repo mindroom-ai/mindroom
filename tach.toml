@@ -4928,6 +4928,7 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.history.context_gauge",
     "mindroom.history.native_checkpoint",
     "mindroom.history.summary_fork",
     "mindroom.history.summary_call",
@@ -15559,6 +15560,7 @@ visibility = ["mindroom.automations.builtins"]
 [[modules]]
 path = "mindroom.history.context_gauge"
 depends_on = [
+    "mindroom.native_compaction",
     "mindroom.history.summary_message",
     "mindroom.hooks.enrichment",
     "mindroom.llm",

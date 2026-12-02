@@ -255,6 +255,11 @@ class ResumeRunner:
         return {}
 
     @cached_property
+    def _tool_output_reader(self) -> ToolOutputReader:
+        # Live delegations keep this run's new folds, but approval entry must not expose earlier disk folds.
+        return bind_tool_output_reader(self.storage, include_folded=False)
+
+    @cached_property
     def _hooks(self) -> LoopHooks:
         on_usage = self.on_usage_updated
 
@@ -305,6 +310,7 @@ class ResumeRunner:
             request_template=template,
             model_name=self.model_name,
             compaction_requests=self._compaction_requests,
+            tool_output_reader=self._tool_output_reader,
         )
         return with_resumed_turn_log_context(events)
 

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.messages import is_media_follow_up
+from mindroom.native_compaction import native_replay
 from mindroom.token_counting.counts import count
 
 if TYPE_CHECKING:
@@ -15,41 +16,53 @@ if TYPE_CHECKING:
     from mindroom.history.request_size import RequestSize
     from mindroom.llm.messages import Message
     from mindroom.llm.prompt_cache import PromptCacheState
-    from mindroom.llm.provider import ModelProvider
+    from mindroom.llm.provider import ModelProvider, ModelRequest
 
 
 _GAUGE_KEY = "context_budget"
 
 
-def append_context_gauge(
-    messages: list[Message],
+def context_gauge(
+    request: ModelRequest,
     request_size: RequestSize,
     model: ModelProvider,
     *,
-    trigger: int,
+    warn_trigger: int,
+    fold_trigger: int,
     limit: int | None,
-) -> None:
-    """Append without rewriting the sent prefix, if the request has crossed halfway and the notice fits."""
-    if limit is None or trigger <= 0 or request_size.tokens * 2 < trigger:
-        return
+) -> Message | None:
+    """Return an append-only notice once the effective replay crosses halfway, if the notice fits."""
+    tokens = request_size.tokens
+    if limit is None or warn_trigger <= 0 or tokens * 2 < warn_trigger:
+        return None
+    messages = request.messages
     # An image follow-up can be part of the result batch, not the start of a user turn.
     if (
         model.capabilities.strict_tool_continuation
         and messages
         and (messages[-1].role == "tool" or is_media_follow_up(messages[-1]))
     ):
-        return
+        return None
+    if (native := request.native_compaction) is not None:
+        messages = native_replay(
+            messages,
+            native.route,
+            reset_scope=model.capabilities.replay_reset_scope,
+            stripped=request.strip_encrypted_replay,
+        ).messages
     if _has_context_gauge_since_summary(messages):
-        return
+        return None
+    level = "the" if tokens >= warn_trigger else "half of the"
     text = (
-        f"Context passed half of the auto-compaction trigger (~{request_size.tokens:,} / {trigger:,} tokens, "
-        f"{request_size.tokens / trigger:.0%}; limit {limit:,}; prompt cache was {_cache_label(request_size.cache)} here). "
+        f"Context reached {level} auto-compaction trigger (~{tokens:,} / {warn_trigger:,} tokens; "
+        f"limit {limit:,}; prompt cache was {_cache_label(request_size.cache)} here). "
         "Call compact_context(focus=...) at a natural subtask boundary or before a long wait "
         "if older detail is no longer needed."
     )
     notice = runtime_enrichment_message(key=_GAUGE_KEY, text=text, event="notice")
-    if request_size.tokens + count(model.token_counter, notice.get_content_string(), upper_bound=True) <= trigger:
-        messages.append(notice)
+    if tokens + count(model.token_counter, notice.get_content_string(), upper_bound=True) > fold_trigger:
+        return None
+    return notice
 
 
 def _has_context_gauge_since_summary(messages: Sequence[Message]) -> bool:

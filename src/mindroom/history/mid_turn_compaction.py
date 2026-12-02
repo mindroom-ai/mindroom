@@ -25,7 +25,7 @@ from mindroom.history.compaction import (
     projected_messages_transcript,
     scope_usage_recorder,
 )
-from mindroom.history.context_gauge import append_context_gauge
+from mindroom.history.context_gauge import context_gauge
 from mindroom.history.conversation_text import is_own_thread_message
 from mindroom.history.message_content import has_in_turn_fallback
 from mindroom.history.policy import resolve_history_preparation_inputs
@@ -130,10 +130,24 @@ class _MidTurnCompaction:
     # approval resume builds a new hook, so it may try once more.
     stopped: bool = False
 
-    def maybe_emit_gauge(self, state: LoopState, size: RequestSize, *, trigger: int, limit: int | None) -> None:
+    def maybe_emit_gauge(self, state: LoopState, size: RequestSize, policy: _Policy, *, trigger: int) -> None:
         # A member's compact_context call compacts the team leader's request, not its own.
-        if self.compact_context_available and state.run.history_scope in (None, self.scope):
-            append_context_gauge(state.messages, size, self.model, trigger=trigger, limit=limit)
+        if not self.compact_context_available or state.run.history_scope not in (None, self.scope):
+            return
+        request = state.request()
+        warning = policy.inputs.execution_plan.trigger_tokens
+        if (native := request.native_compaction) is not None and native.threshold is not None:
+            warning = native.threshold
+        notice = context_gauge(
+            request,
+            size,
+            self.model,
+            warn_trigger=min(trigger, warning) if warning is not None else trigger,
+            fold_trigger=trigger,
+            limit=policy.limit,
+        )
+        if notice is not None:
+            state.messages.append(notice)
 
     @property
     def scope_fold(self) -> tuple[ConversationStore, ConversationSession] | None:
@@ -324,7 +338,7 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
                 or request_size
             )
         if request_size.tokens <= trigger:
-            compaction.maybe_emit_gauge(state, request_size, trigger=trigger, limit=policy.limit)
+            compaction.maybe_emit_gauge(state, request_size, policy, trigger=trigger)
             return
     layout = _layout(messages, compaction.prompt_id, scoped=scope_fold is not None)
     if not layout.folded and all(is_compaction_summary(message) for message in layout.history):

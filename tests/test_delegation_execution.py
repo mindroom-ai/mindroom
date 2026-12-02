@@ -29,7 +29,7 @@ from mindroom.approval.tool_approval import evaluate_tool_approval
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
-from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig, ModelConfig
+from mindroom.config.models import BackgroundToolJobsConfig, CompactionConfig, DefaultsConfig, ModelConfig
 from mindroom.constants import SUBAGENT_COST_RUN_METADATA_KEY
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation import activity, execution, lifecycle
@@ -54,6 +54,7 @@ from mindroom.session_storage.agent_storage import create_session_storage, creat
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.schema import TableNames, quote_identifier
 from mindroom.session_storage.store import ConversationStore, persist_to
+from mindroom.session_storage.summary_rows import append_summary, covered_runs
 from mindroom.tool_system.progress import tool_progress_reporter
 from mindroom.tool_system.runtime_context import (
     append_tool_runtime_attachment_id,
@@ -88,6 +89,7 @@ from tests.delegation_helpers import (
     resume,
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
+from tests.fakes.summary_model import summary_model
 from tests.identity_helpers import entity_ids
 from tests.providers.golden_support import pipeline_provider
 from tests.test_delegation_direct_audit import _identity
@@ -102,6 +104,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.activity import SubagentSnapshot
     from mindroom.delegation.state import DelegationChild
+    from mindroom.llm.provider import ModelRequest
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.store import SaveOutcome
     from mindroom.session_storage.types import ConversationSession
@@ -2367,12 +2370,100 @@ async def _approve_the_child_s_pending_call(
     )
 
 
+def _seed_folded_lookup(store: ConversationStore, session_id: str) -> None:
+    """Place one completed, summary-covered tool result outside the approved run's in-memory folds."""
+    scope = HistoryScope(kind="agent", scope_id="code")
+    run = RunRecord(
+        run_id="previous-turn",
+        session_id=session_id,
+        agent_id="code",
+        status=RunStatus.completed,
+        messages=[Message(role="tool", tool_name="probe", tool_call_id="on-disk", content="Earlier raw output")],
+    )
+    store.save_run(new_scope_session(session_id=session_id, scope=scope), run, record_usage=False)
+    assert (
+        append_summary(
+            store,
+            session_id=session_id,
+            scope_key=scope.key,
+            based_on=None,
+            covered=covered_runs(store, session_id=session_id, run_ids=[run.run_id]),
+            summary="Earlier work summarized.",
+        )
+        is not None
+    )
+
+
+def _lookup_result(request: ModelRequest, call_id: str) -> str:
+    [result] = [message.get_content_string() for message in request.messages if message.tool_call_id == call_id]
+    return result
+
+
+@pytest.mark.asyncio
+async def test_an_approval_resume_can_recall_its_live_fold_across_delegation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only this approved run's own in-memory folds stay recallable during delegation."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths, child_tools=("report", "calculator", "compact_context"))
+    config.models["default"].context_window = 48_000
+    config.models["summary"] = ModelConfig(provider="openai", id="summary-model", context_window=48_000)
+    config.defaults.compaction = CompactionConfig(enabled=False, model="summary", reserve_tokens=500)
+    identity = replace(_leader_identity(), agent_name="code")
+    store = create_session_storage("code", config, paths, identity)
+    _seed_folded_lookup(store, "parent")
+    summary = summary_model("Recent work summarized.")
+    code = ScriptedModel(
+        [
+            calls(tool_call("write_report", "write-call")),
+            calls(tool_call("calculate", "local", action="add", a=40, b=2)),
+            calls(tool_call("compact_context", "fold")),
+            calls(
+                tool_call("read_tool_output", "local-before", tool_call_id="local"),
+                tool_call("read_tool_output", "disk-before", tool_call_id="on-disk"),
+            ),
+            calls(tool_call("run_subagent", "delegate", agent_name="code", task="Check work")),
+            answer("Checked."),  # The delegated child has its own session.
+            calls(
+                tool_call("read_tool_output", "local-after", tool_call_id="local"),
+                tool_call("read_tool_output", "disk-after", tool_call_id="on-disk"),
+            ),
+            answer("Done."),
+        ],
+    )
+    ScriptedAgents({"code": code, "summary": summary}).install(monkeypatch)
+
+    with registered_report_tool():
+        paused = await respond("code", "Write", config=config, runtime_paths=paths, identity=identity, run_id="run")
+        assert isinstance(paused, PausedAttempt)
+        result = await resume(
+            approval_executor(config, paths),
+            paused,
+            approval_calls_for(paused, default_agent="code", toolkit_names={"write_report": "report"}),
+            agent_name="code",
+            identity=identity,
+            config=config,
+            runtime_paths=paths,
+            decisions={"write-call": True},
+        )
+
+    assert isinstance(result, CompletedApprovalRun)
+    assert result.response_text.endswith("Done.")
+    assert len(summary.requests) == 1
+    for request, phase in ((code.requests[4], "before"), (code.requests[-1], "after")):
+        local = _lookup_result(request, f"local-{phase}")
+        assert local.startswith("[tool_output tool_call_id=local")
+        assert "42" in local
+        assert _lookup_result(request, f"disk-{phase}").startswith("No retained tool output")
+
+
 @pytest.mark.asyncio
 async def test_an_approved_child_s_switch_for_the_current_response_continues_it_on_the_new_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The resumed run stops after the switch, and the child's continuation runs on the model the switch names."""
+    """The replacement child attempt uses the new model without reopening folded disk output."""
     paths = _runtime_paths(tmp_path)
     config = _config(paths, child_tools=("report", "thread_model"))
     config.models["alternate"] = ModelConfig(provider="openai", id="alternate-model")
@@ -2386,7 +2477,15 @@ async def test_an_approved_child_s_switch_for_the_current_response_continues_it_
         model_name="alternate",
         when="after-toolcall",
     )
-    code = ScriptedModel([calls(tool_call("write_report", "same-call")), calls(switch), answer("child result")])
+    code = ScriptedModel(
+        [
+            calls(tool_call("write_report", "same-call")),
+            calls(tool_call("read_tool_output", "read-before", tool_call_id="on-disk")),
+            calls(switch),
+            calls(tool_call("read_tool_output", "read-after", tool_call_id="on-disk")),
+            answer("child result"),
+        ],
+    )
     agents = ScriptedAgents({"leader": leader, "code": code})
     agents.install(monkeypatch)
 
@@ -2400,11 +2499,17 @@ async def test_an_approved_child_s_switch_for_the_current_response_continues_it_
             run_id="parent-run",
         )
         assert isinstance(paused, PausedAttempt)
+        parent = _parent_record(config, paths, _leader_identity(), "parent-run")
+        [child] = DelegationState.from_metadata(parent.metadata).children
+        store = create_session_storage("code", config, paths, _child_identity(child))
+        _seed_folded_lookup(store, child.session_id)
         result = await _approve_the_child_s_pending_call(config, paths, paused, "card-0")
 
     assert isinstance(result, CompletedApprovalRun)
-    assert len(code.requests) == 3
+    assert len(code.requests) == 5
     assert agents.built_models[-1] == "alternate"
+    assert _lookup_result(code.requests[2], "read-before").startswith("No retained tool output")
+    assert _lookup_result(code.requests[-1], "read-after").startswith("No retained tool output")
 
 
 @pytest.mark.asyncio
