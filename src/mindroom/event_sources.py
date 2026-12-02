@@ -27,8 +27,8 @@ logger = get_logger(__name__)
 _RESERVED_BUILTIN_SOURCE_IDS: frozenset[str] = frozenset({"slack"})
 
 _EVENT_SOURCE_HOOK_PREFIX = "event_source:"
-GITHUB_EVENT_SOURCE_HOOK_PREFIX = "event_source:github:"
-GITHUB_PR_WATCH_HOOK_PREFIX = "github_pr:"
+_GITHUB_EVENT_SOURCE_HOOK_PREFIX = "event_source:github:"
+_GITHUB_PR_WATCH_HOOK_PREFIX = "github_pr:"
 # LEGACY_COMPAT: Turns emitted by legacy slack/watches.py carried `slack-watch/<watch_id>` hook sources.
 # Legacy format: `hook_source` starting with `"slack-watch/"` on queued or resumed runs across upgrade.
 # Last legacy release: v2026.11.651; replacement: `event_source:slack` on reactive trigger dispatches.
@@ -48,25 +48,25 @@ def event_source_hook_source(source_id: str) -> str:
 
 def github_pr_hook_source(webhook_source_id: str | None) -> str:
     """Return the provenance for a PR watch firing, including poll-only watches."""
-    return f"{GITHUB_PR_WATCH_HOOK_PREFIX}{webhook_source_id or 'poll'}"
+    return f"{_GITHUB_PR_WATCH_HOOK_PREFIX}{webhook_source_id or 'poll'}"
 
 
 def github_event_source_hook_source(source_id: str) -> str:
     """Stamp a YAML GitHub event source's kind and ID at delivery."""
-    return f"{GITHUB_EVENT_SOURCE_HOOK_PREFIX}{source_id}"
+    return f"{_GITHUB_EVENT_SOURCE_HOOK_PREFIX}{source_id}"
 
 
 def github_event_source_id_from_hook_source(hook_source: str | None) -> str | None:
     """Extract the source ID only when delivery established GitHub provenance."""
-    if hook_source and hook_source.startswith(GITHUB_EVENT_SOURCE_HOOK_PREFIX):
-        return hook_source.removeprefix(GITHUB_EVENT_SOURCE_HOOK_PREFIX).strip() or None
+    if hook_source and hook_source.startswith(_GITHUB_EVENT_SOURCE_HOOK_PREFIX):
+        return hook_source.removeprefix(_GITHUB_EVENT_SOURCE_HOOK_PREFIX).strip() or None
     return None
 
 
 def is_event_source_watch_turn(hook_source: str | None) -> bool:
     """Return whether ``hook_source`` marks an external event-source, Slack, or GitHub PR watch turn."""
     return hook_source is not None and hook_source.startswith(
-        (_EVENT_SOURCE_HOOK_PREFIX, LEGACY_SLACK_WATCH_HOOK_PREFIX, GITHUB_PR_WATCH_HOOK_PREFIX),
+        (_EVENT_SOURCE_HOOK_PREFIX, LEGACY_SLACK_WATCH_HOOK_PREFIX, _GITHUB_PR_WATCH_HOOK_PREFIX),
     )
 
 
