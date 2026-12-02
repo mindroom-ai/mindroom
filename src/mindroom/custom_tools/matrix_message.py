@@ -71,7 +71,8 @@ def _contact_target_error(
         else (_CONTACT_ROOM_TITLE_ERROR if title is not None else None)
     )
     if blocked_error is not None and (
-        contact_room(config, paths, room_id, context.agent_name) is not None or is_contact_room(paths, room_id)
+        contact_room(config, paths, room_id, context.agent_name) is not None
+        or is_contact_room(paths, room_id, include_unaccepted_inbound=False)
     ):
         return blocked_error
     contact = contact_room(config, paths, context.room_id, context.agent_name)

@@ -100,7 +100,8 @@ def contact_admission(
     try:
         found = contact_room(config, runtime_paths, room_id, agent_name)
         if found is None:
-            return _ContactAdmission(None) if is_contact_room(runtime_paths, room_id) else None
+            recorded = is_contact_room(runtime_paths, room_id, include_unaccepted_inbound=False)
+            return _ContactAdmission(None) if recorded else None
     except (OSError, ValueError):
         # Do not treat managed traffic as ordinary ingress if the room could be a contact room.
         # Unrelated agents can still handle ordinary requests while the store is unreadable.

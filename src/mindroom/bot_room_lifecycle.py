@@ -274,7 +274,9 @@ class BotRoomLifecycle:
             return invited
         invited -= contact_room_ids(config, paths, name, any_status=True)
         try:
-            return frozenset(room_id for room_id in invited if not is_contact_room(paths, room_id))
+            return frozenset(
+                room_id for room_id in invited if not is_contact_room(paths, room_id, include_unaccepted_inbound=False)
+            )
         except (OSError, ValueError):
             self._logger().warning("invited_contact_room_filter_failed", exc_info=True)
             return invited
@@ -752,7 +754,7 @@ class BotRoomLifecycle:
         try:
             if room_id in await asyncio.to_thread(contact_room_ids, config, paths, name, any_status=True):
                 return True
-            return await asyncio.to_thread(is_contact_room, paths, room_id)
+            return await asyncio.to_thread(is_contact_room, paths, room_id, include_unaccepted_inbound=False)
         except (OSError, ValueError):
             self._logger().warning("contact_room_invite_check_failed", room_id=room_id, exc_info=True)
             return True

@@ -203,14 +203,14 @@ def agent_contacts(
     ]
 
 
-def is_contact_room(runtime_paths: RuntimePaths, room_id: str) -> bool:
-    """Return whether the room is a contact room for everyone, not just the agent who received an invite.
+def is_contact_room(runtime_paths: RuntimePaths, room_id: str, *, include_unaccepted_inbound: bool = True) -> bool:
+    """Return whether a recorded contact uses the room, in any status by default.
 
-    An inbound invite may name an ordinary shared room, so only an active inbound contact restricts non-parties.
-    A locally created contact room stays restricted in any status.
+    Non-party guards exclude inactive inbound contacts because a remote invite may name an ordinary shared room.
     """
     return any(
-        record.room_id == room_id and (record.requester.kind != "remote_agent" or record.status == "active")
+        record.room_id == room_id
+        and (include_unaccepted_inbound or record.requester.kind != "remote_agent" or record.status == "active")
         for record in read_contacts(runtime_paths).contacts
     )
 

@@ -43,7 +43,11 @@ async def available_room_agents(context: ToolRuntimeContext, room_id: str) -> li
     config, paths, name = context.config, context.runtime_paths, context.agent_name
     registry = entity_identity_registry(config, paths)
     try:
-        is_contact = contact_room(config, paths, room_id, name) is not None or is_contact_room(paths, room_id)
+        is_contact = contact_room(config, paths, room_id, name) is not None or is_contact_room(
+            paths,
+            room_id,
+            include_unaccepted_inbound=False,
+        )
         counterparty = (
             contact_counterparty_agent(config, paths, room_id=room_id, agent_name=name) if is_contact else None
         )

@@ -1502,7 +1502,7 @@ class ApprovalContinuationRunner:
                 paths,
                 room_id=owned.room_id,
                 agent_name=self.deps.agent_name,
-                sender_ids=(owned.requester_id,),
+                sender_ids=filter(None, (owned.requester_id, request.response_envelope.origin.transport_sender_id)),
             )
             contact_refused = admission is not None and admission.requester_id is None
             if contact_refused or not is_sender_allowed_for_entity_replies_in_room(
