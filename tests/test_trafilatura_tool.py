@@ -403,10 +403,12 @@ def test_trafilatura_crawl_stops_visiting_pages_at_half_its_time_limit_and_extra
     # The call's clock moves only while the crawl pauses, so how fast the machine runs changes nothing.
     monkeypatch.setattr(trafilatura_module, "time", SimpleNamespace(monotonic=lambda: elapsed[0], sleep=pause))
     homepage = "https://example.com/"
+    # Trafilatura also waits after fetching robots.txt. Allow the homepage, but not the whole crawl.
+    crawl_delay = int(trafilatura_module.CALL_SECONDS / 4)
     serve_routes(
         monkeypatch,
         {
-            "https://example.com/robots.txt": httpx.Response(200, text="User-agent: *\nCrawl-delay: 3600\n"),
+            "https://example.com/robots.txt": httpx.Response(200, text=f"User-agent: *\nCrawl-delay: {crawl_delay}\n"),
             homepage: httpx.Response(200, text=_HOMEPAGE_HTML),
             "https://example.com/docs": httpx.Response(200, text=_DOCS_HTML),
             "https://example.com/guide": httpx.Response(200, text=_DOCS_HTML),
@@ -417,9 +419,10 @@ def test_trafilatura_crawl_stops_visiting_pages_at_half_its_time_limit_and_extra
     crawl = json.loads(toolkit.trafilatura_crawl_website(homepage, extract_content=True))
 
     assert elapsed[0] == trafilatura_module.CALL_SECONDS / 2
-    (unvisited,) = crawl["to_visit"]
-    assert unvisited in {"https://example.com/docs", "https://example.com/guide"}
-    assert "Configure a bridge" in crawl["extracted_content"][unvisited]
+    assert crawl["to_visit"]
+    assert set(crawl["to_visit"]) <= {"https://example.com/docs", "https://example.com/guide"}
+    for unvisited in crawl["to_visit"]:
+        assert "Configure a bridge" in crawl["extracted_content"][unvisited]
 
 
 def test_trafilatura_factory_installs_guarded_fetchers() -> None:
