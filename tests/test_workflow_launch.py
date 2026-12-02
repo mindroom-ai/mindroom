@@ -20,7 +20,6 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
-from mindroom.config.triggers import GitHubEventSourceConfig
 from mindroom.orchestration.script_runtime import _LiveScriptRuntimeResolver
 from mindroom.script_runs import launch_contract
 from mindroom.script_runs import policy as policy_module
@@ -33,6 +32,12 @@ from mindroom.script_runs.manager import (
 from mindroom.script_runs.models import ScriptCallState, ScriptToolGrant
 from mindroom.script_runs.policy import resolve_current_script_tool, resolve_script_launch_grants
 from mindroom.script_runs.store import ScriptRunStore
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    GitHubPRScope,
+    TurnRestrictions,
+    default_capability_denial_message,
+)
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
 from tests.conftest import bound_worker_launch_config
 from tests.test_script_run_manager import _config, _context, _fake_local_supervisor, _manager, _runtime_paths, _started
@@ -461,11 +466,11 @@ async def test_plain_scripts_at_their_limit_do_not_refuse_a_workflow_attempt(tmp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("hook_source", [None, "event_source:github:gh"], ids=["human", "watch"])
+@pytest.mark.parametrize("restricted", [False, True], ids=["human", "watch"])
 async def test_plain_script_broker_restores_watch_policy_without_removing_grants(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    hook_source: str | None,
+    restricted: bool,
 ) -> None:
     """A launched script keeps valid allowlist grants; its durable origin determines which actions may run."""
     manager, _, worker = _manager(tmp_path)
@@ -478,22 +483,32 @@ async def test_plain_script_broker_restores_watch_policy_without_removing_grants
         worker_tools=[],
         tools=["script", *tools],
     )
-    context.config.triggers.event_sources["gh"] = GitHubEventSourceConfig(
-        secret_env="TEST_GITHUB_WEBHOOK",  # noqa: S106 - variable name, not a credential
-        allowed_repos=["org/repo"],
-        subscribers=[context.requester_id],
-    )
     context.config.tool_approval = ToolApprovalConfig(
         rules=[ApprovalRuleConfig(match="scheduler", action="auto_approve")],
     )
-    allowed = tuple(tools if hook_source is not None else tools[:2])
+    restrictions = (
+        TurnRestrictions(
+            denied=frozenset({AUTOMATION_WRITE_CAPABILITY}),
+            github_pr_scope=GitHubPRScope(
+                source_id="gh",
+                requester_id=context.requester_id,
+                agent_name=context.agent_name,
+                room_id=context.room_id,
+                thread_id=context.resolved_thread_id,
+                allowed_repos_digest="0" * 64,
+            ),
+        )
+        if restricted
+        else TurnRestrictions()
+    )
+    allowed = tuple(tools if restricted else tools[:2])
     run = await manager.run(
-        replace(context, hook_source=hook_source),
+        replace(context, turn_restrictions=restrictions),
         source="print('ok')\n",
         limits=ScriptRunLimits(allowed_tools=allowed),
     )
     store = ScriptRunStore(context.runtime_paths)
-    assert store.get_run(run.run_id).hook_source == hook_source
+    assert run.turn_restrictions == store.get_run(run.run_id).turn_restrictions == restrictions.derived()
     assert ScriptToolGrant("scheduler", "scheduler") in run.grants
 
     bot = SimpleNamespace(
@@ -514,7 +529,7 @@ async def test_plain_script_broker_restores_watch_policy_without_removing_grants
     monkeypatch.setattr("mindroom.custom_tools.scheduler.list_scheduled_tasks", AsyncMock(return_value="Schedules"))
     listed = await call("scheduler", "scheduler", "list", action="list")
     assert (listed.state, listed.result) == (ScriptCallState.COMPLETED, "Schedules"), listed.error
-    if hook_source is not None:
+    if restricted:
         writes = (
             ("triggers", "triggers_write", {"action": "watch_pr", "repo": "org/repo", "number": 1}),
             (
@@ -526,4 +541,9 @@ async def test_plain_script_broker_restores_watch_policy_without_removing_grants
         )
         for kit, function, arguments in writes:
             refused = await call(kit, function, kit, **arguments)
-            assert "Ask me in a new message" in str(refused.error or refused.result)
+            expected = (
+                "Ask me in a new message to change your triggers."
+                if kit == "triggers"
+                else default_capability_denial_message(AUTOMATION_WRITE_CAPABILITY)
+            )
+            assert expected in str(refused.error or refused.result)

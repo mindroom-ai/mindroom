@@ -22,6 +22,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.router.relay import execute_router_relay
 from mindroom.routing_judgment import ResponderSelection
 from mindroom.turn_record import TurnRecord
+from mindroom.turn_restrictions import TurnRestrictions
 from tests.bot_helpers import make_test_agent_bot
 from tests.conftest import (
     TEST_PASSWORD,
@@ -304,6 +305,7 @@ class TestResponseTrackingRegression:
             message_event,
             [],
             requester_user_id="@user:localhost",
+            restrictions=TurnRestrictions(),
             handled_turn=TurnRecord.create(
                 source_event_ids,
                 source_event_prompts=source_event_prompts,
@@ -334,6 +336,7 @@ class TestResponseTrackingRegression:
             message_event,
             [],
             requester_user_id="@user:localhost",
+            restrictions=TurnRestrictions(),
             handled_turn=TurnRecord.create(
                 source_event_ids,
                 source_event_prompts=source_event_prompts,

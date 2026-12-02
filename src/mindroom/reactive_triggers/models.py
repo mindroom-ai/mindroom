@@ -379,6 +379,8 @@ class TriggerEvent(BaseModel):
     data: dict[str, Any] = Field(default_factory=dict)
     # Server-owned proof of the YAML verifier used before the event was queued, not a payload field.
     verified_source_kind: Literal["github", "hmac", "ed25519"] | None = None
+    # Only denials cross the queue, never a GitHub scope from an observed message.
+    denied_capabilities: tuple[str, ...] = ()
 
     @field_validator("thread_key")
     @classmethod

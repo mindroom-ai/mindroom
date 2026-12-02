@@ -15,6 +15,11 @@ from mindroom.durable_write import create_directory_durable, write_json_file_dur
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
 from mindroom.script_runs.models import utc_timestamp
 from mindroom.sqlite_utils import enter_wal
+from mindroom.turn_restrictions import (
+    TurnRestrictions,
+    decode_stored_turn_restrictions,
+    encode_stored_turn_restrictions,
+)
 from mindroom.workflow_runs.models import (
     LIVE_NODE_STATES,
     LIVE_RUN_STATES,
@@ -43,7 +48,7 @@ _MAX_PREVIEW_JSON_BYTES = 16 * 1024
 _PREVIEW_CHARS = 200
 # The longest report a run keeps for the call it was taken from; a longer one is not kept.
 _MAX_KEPT_REPORT_CHARS = 64 * 1024
-_RUN_JSON_FIELDS = frozenset({"execution_identity", "persona", "args", "result", "claims"})
+_RUN_JSON_FIELDS = frozenset({"execution_identity", "persona", "args", "result", "claims", "turn_restrictions"})
 _NODE_JSON_FIELDS = frozenset({"request", "handle", "members", "result", "error", "links"})
 # A run keeps the owner and the origin key it was reserved with; a redelivered start is checked against both.
 _OWNER_COLUMNS = ("agent_name", "owner_user_id", "room_id", "thread_root_event_id")
@@ -52,6 +57,7 @@ _RUN_UPDATE_FIELDS = frozenset(field.name for field in fields(WorkflowRun)) - {
     "origin_job_id",
     "epoch",
     "depth",
+    "turn_restrictions",
     *_OWNER_COLUMNS,
 }
 _ENDED_NODE_STATES = frozenset(WorkflowNodeState) - LIVE_NODE_STATES
@@ -155,7 +161,8 @@ class WorkflowRunStore:
         that would store it, so racing starts never exceed the limit and a refused one leaves no row.
         """
         validated_workflow_run_id(run.run_id)
-        values = {**_row_values(asdict(run), _RUN_JSON_FIELDS), "reservation_digest": _reservation_digest(run)}
+        run = replace(run, turn_restrictions=run.turn_restrictions.derived())
+        values = _run_values(run)
         with self.write_transaction() as connection:
             row = None
             if run.origin_job_id is not None:
@@ -205,6 +212,7 @@ class WorkflowRunStore:
         when: Collection[WorkflowRunState] = LIVE_RUN_STATES,
         rerun: Iterable[str] = (),
         max_active: int | None = None,
+        turn_restrictions: TurnRestrictions | None = None,
         **changes: object,
     ) -> WorkflowRun:
         """Write the named fields of one run for the holder of *epoch*, and return the stored run.
@@ -215,6 +223,7 @@ class WorkflowRunStore:
         write that takes an ended run counts its owner's live runs against *max_active* first, and only when it
         lands are the calls at the keys *rerun* marked. It names the new owner, which the run then remembers
         (`claims`): an invocation takes a run once, so a call delivered again never takes it a second time.
+        Supplied *turn_restrictions* can only tighten the persisted denials.
         """
         unknown = changes.keys() - _RUN_UPDATE_FIELDS
         if unknown:
@@ -223,6 +232,10 @@ class WorkflowRunStore:
         with self.write_transaction(run_id) as connection:
             run = _select_run(connection, run_id)
             _check_fence(run_id, epoch, run.epoch, run.state, when)
+            if turn_restrictions is not None:
+                restrictions = TurnRestrictions.combine((run.turn_restrictions, turn_restrictions)).derived()
+                if restrictions != run.turn_restrictions:
+                    changes["turn_restrictions"] = restrictions
             if (taker := changes.get("owner")) is not None:
                 if taker in run.claims:
                     msg = f"Run {run_id} was taken by this invocation before."
@@ -732,7 +745,8 @@ class WorkflowRunStore:
             # picks up newly added tables without migration numbering, then run any later migrations in order.
             _create_schema(connection)
             for migration in _MIGRATIONS[max(version, 1) :]:
-                migration(connection)
+                if migration is not None:
+                    migration(connection)
             if version < len(_MIGRATIONS):
                 connection.execute("DELETE FROM workflow_schema")
                 connection.execute("INSERT INTO workflow_schema (version) VALUES (?)", (len(_MIGRATIONS),))
@@ -795,14 +809,24 @@ def _column(field_name: str, json_fields: frozenset[str]) -> str:
     return f"{field_name}_json" if field_name in json_fields else field_name
 
 
+def _json_value(value: object) -> str | None:
+    if isinstance(value, TurnRestrictions):
+        return encode_stored_turn_restrictions(value)
+    return _dumps(asdict(value) if isinstance(value, DispatchHandle) else value)
+
+
 def _row_values(values: Mapping[str, object], json_fields: frozenset[str]) -> dict[str, object]:
     """Return column values for *values*; fields in *json_fields* are stored as JSON text."""
     return {
-        _column(name, json_fields): _dumps(asdict(value) if isinstance(value, DispatchHandle) else value)
-        if name in json_fields
-        else value
+        _column(name, json_fields): _json_value(value) if name in json_fields else value
         for name, value in values.items()
     }
+
+
+def _run_values(run: WorkflowRun) -> dict[str, object]:
+    values = _row_values({**asdict(run), "turn_restrictions": run.turn_restrictions}, _RUN_JSON_FIELDS)
+    values["reservation_digest"] = _reservation_digest(run)
+    return values
 
 
 def _insert(connection: sqlite3.Connection, insert_into: str, values: dict[str, object]) -> None:
@@ -812,17 +836,21 @@ def _insert(connection: sqlite3.Connection, insert_into: str, values: dict[str, 
     )
 
 
-def _record_fields(row: sqlite3.Row) -> dict[str, Any]:
+def _record_fields(row: sqlite3.Row, *, skip: Collection[str] = ()) -> dict[str, Any]:
     return {
         column.removesuffix("_json"): json.loads(row[column]) if column.endswith("_json") else row[column]
         for column in row.keys()  # noqa: SIM118
+        if column not in skip
     }
 
 
 def _run_from_row(row: sqlite3.Row) -> WorkflowRun:
-    values = _record_fields(row)
-    del values["reservation_digest"]
-    values.update(state=WorkflowRunState(values["state"]), large=bool(values["large"]))
+    values = _record_fields(row, skip={"reservation_digest", "hook_source", "turn_restrictions_json"})
+    values.update(
+        state=WorkflowRunState(values["state"]),
+        large=bool(values["large"]),
+        turn_restrictions=decode_stored_turn_restrictions(row),
+    )
     return WorkflowRun(**values)
 
 
@@ -971,7 +999,7 @@ _SCHEMA_STATEMENTS = (
         max_concurrent INTEGER NOT NULL, max_cost_usd REAL, large INTEGER NOT NULL, resource_profile TEXT,
         runtime_seconds_left REAL, state TEXT NOT NULL, attempt INTEGER NOT NULL, idle_resumes INTEGER NOT NULL,
         script_run_id TEXT, job_id TEXT, card_event_id TEXT, card_epoch INTEGER, result_json TEXT NOT NULL, error TEXT,
-        created_at TEXT NOT NULL, finished_at TEXT, hook_source TEXT
+        created_at TEXT NOT NULL, finished_at TEXT, turn_restrictions_json TEXT
     )
     """,
     "CREATE INDEX IF NOT EXISTS workflow_runs_script_run_idx ON workflow_runs(script_run_id)",
@@ -1156,17 +1184,22 @@ def _add_log_attempt(connection: sqlite3.Connection) -> None:
     connection.execute("CREATE INDEX IF NOT EXISTS workflow_log_run_attempt_idx ON workflow_log(run_id, attempt, id)")
 
 
-# LEGACY_COMPAT: Workflow-run rows without a watch provenance column.
-# Legacy format: Workflow schema v2 and earlier lacked hook_source.
-# Last legacy release: v2026.12.70 at this base; schema v3 stores verified watch provenance.
-# Handling: Add a nullable column; do not guess the origin of old rows.
-# Coverage: tests/test_workflow_run_store.py::test_v2_migration_preserves_runs_and_adds_hook_source.
-def _add_run_hook_source(connection: sqlite3.Connection) -> None:
+# LEGACY_COMPAT: Workflow schema v3 and earlier before durable turn restrictions.
+# Legacy format: No turn_restrictions_json; v3 watch runs may carry a hook_source string.
+# Last legacy release: v2026.12.83; unreleased schema v4 writes turn_restrictions_json.
+# Handling: Add a nullable column in place; when null, recover legacy denials without granting a scope.
+# Coverage: tests/test_workflow_run_store.py::test_migration_preserves_run_turn_restrictions.
+def _add_run_turn_restrictions(connection: sqlite3.Connection) -> None:
     columns = {row[1] for row in connection.execute("PRAGMA table_info(workflow_runs)")}
-    if "hook_source" not in columns:
-        connection.execute("ALTER TABLE workflow_runs ADD COLUMN hook_source TEXT")
+    if "turn_restrictions_json" not in columns:
+        connection.execute("ALTER TABLE workflow_runs ADD COLUMN turn_restrictions_json TEXT")
 
 
 # Each entry upgrades the database by one schema version; the stored version is how many have run.
-_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (_create_schema, _add_log_attempt, _add_run_hook_source)
+_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None] | None, ...] = (
+    _create_schema,
+    _add_log_attempt,
+    None,  # v3 added hook_source; v4 can read it when already present but no longer creates it.
+    _add_run_turn_restrictions,
+)
 SCHEMA_VERSION = len(_MIGRATIONS)

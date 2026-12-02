@@ -92,6 +92,12 @@ from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
 from mindroom.response_sources import ResponseSources
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_record import TurnRecord
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    GitHubPRScope,
+    TurnRestrictions,
+)
 from tests.approval_card_helpers import card_is_terminal, pending_card, resolve_card_event, terminal_edit
 from tests.approval_continuation_helpers import advance_continuation, approval_continuation, claim_continuation
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, postgres_journal_schema_url
@@ -6940,9 +6946,15 @@ class TestApprovalContinuations:
         """A missing budget fences legacy scheduled rows; an explicit null still means unlimited."""
         await self.admit_sources(alice)
         continuation = self.continuation()
+        restrictions = TurnRestrictions(denied=frozenset({AUTOMATION_WRITE_CAPABILITY}))
         continuation = replace(
             continuation,
-            origin=replace(continuation.origin, intent=intent, automation_origin=automation_origin),
+            origin=replace(
+                continuation.origin,
+                intent=intent,
+                automation_origin=automation_origin,
+                restrictions=restrictions,
+            ),
         )
         await paused_for_approval(alice, continuation)
         assert await alice.approvals.approval_continuation("approval-1") == continuation
@@ -6952,10 +6964,54 @@ class TestApprovalContinuations:
         await self.store_context(alice, stored)
         restored = await alice.approvals.approval_continuation("approval-1")
         assert restored is not None
+        assert restored.origin.restrictions == restrictions
         assert restored.history_replay_disabled is local_only
         assert restored.scheduled_history_budget == (
             ScheduledHistoryBudget(limit=0, source_event_id="$source-2") if local_only else None
         )
+
+    @pytest.mark.parametrize("codec", ["bound", "legacy", "invalid", "explicit-unrestricted"])
+    async def test_continuation_restores_turn_restrictions(
+        self,
+        journal_database: Callable[[], EventJournalStore],
+        codec: str,
+    ) -> None:
+        """A real approval keeps its original scope; only a legacy outer hook recovers solely the denials."""
+        first = journal_database().principal("agent@alice")
+        await self.admit_sources(first)
+        ordinary = TurnRestrictions(denied=frozenset({AUTOMATION_WRITE_CAPABILITY}))
+        bound = replace(
+            ordinary,
+            github_pr_scope=GitHubPRScope(
+                source_id="gh",
+                requester_id=ALICE,
+                agent_name="agent",
+                room_id=ROOM,
+                thread_id="$thread",
+                allowed_repos_digest="1" * 64,
+            ),
+        )
+        original = self.continuation()
+        expected = TurnRestrictions() if codec == "explicit-unrestricted" else bound
+        continuation = replace(
+            original,
+            origin=replace(original.origin, restrictions=expected),
+            hook_source="event_source:github:gh",
+        )
+        await paused_for_approval(first, continuation)
+        if codec in {"legacy", "invalid"}:
+            stored = await self.stored_context(first)
+            if codec == "legacy":
+                del stored["origin"]["restrictions"]
+                expected = ordinary
+            else:
+                stored["origin"]["restrictions"] = []
+                expected = TurnRestrictions(denied=frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}))
+            await self.store_context(first, stored)
+        reopened = journal_database().principal("agent@alice")
+        restored = await reopened.approvals.approval_continuation("approval-1")
+        assert restored is not None
+        assert restored.origin.restrictions == expected
 
     async def test_continuation_without_a_turn_id_loads_with_its_approval_id(self, alice: PrincipalStore) -> None:
         """A continuation keeps its paused turn's ID; one stored before continuations kept it reads its approval's ID."""

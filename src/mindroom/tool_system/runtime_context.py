@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import uuid4
 
 from mindroom.attachments.ids import unique_attachment_ids
-from mindroom.event_sources import is_event_source_watch_turn
 from mindroom.hooks import (
     CustomEventContext,
     HookBindings,
@@ -38,6 +37,7 @@ from mindroom.tool_system.worker_routing import (
     build_tool_execution_identity,
     detached_execution_identity,
 )
+from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.workers.placements import placement_for_session
 
 if TYPE_CHECKING:
@@ -83,6 +83,7 @@ class DetachedRequesterContext:
     agent_reply_memberships: AgentReplyMembershipIndex
     config_provider: Callable[[], Config | None]
     budget_monitor: BudgetMonitor | None
+    turn_restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
 
 
 @dataclass(frozen=True)
@@ -122,6 +123,7 @@ class ToolRuntimeContext:
     cli_approval_handler: Callable[[PausedAttempt], Awaitable[tuple[RunRequirement, ...]]] | None = None
     # What posted this turn's message when a hook did; a resumed approval turn restores it.
     hook_source: str | None = None
+    turn_restrictions: TurnRestrictions = field(default_factory=TurnRestrictions, kw_only=True)
     # Whether a call may name a workspace file for its result (``mindroom_output_path``); a silent listening turn's may
     # not, as the room text driving it would pick the file.
     tool_output_paths: bool = True
@@ -149,18 +151,10 @@ class ToolRuntimeContext:
         """Whether this turn is a delegated child for requester authorization."""
         return self._delegated_child if self._delegated_child is not None else self.parent_turn_id is not None
 
-    def with_run_watch_provenance(self, run_id: str, hook_source: str | None) -> ToolRuntimeContext:
-        """Restore a durable run's watch marker without giving it a direct-turn exception."""
-        if not is_event_source_watch_turn(hook_source):
-            return self
-        turn = f"run:{run_id}"
-        return replace(
-            self,
-            hook_source=hook_source,
-            turn_id=self.turn_id or turn,
-            parent_turn_id=self.parent_turn_id or turn,
-            _delegated_child=self.is_delegated_child,
-        )
+    def with_turn_restrictions(self, restrictions: TurnRestrictions) -> ToolRuntimeContext:
+        """Add restrictions without relaxing any retained limits."""
+        combined = TurnRestrictions.combine((self.turn_restrictions, restrictions))
+        return self if combined == self.turn_restrictions else replace(self, turn_restrictions=combined)
 
     def judgment_observation(
         self,
@@ -367,6 +361,11 @@ class DetachedToolRuntime:
         """Return the authenticated requester."""
         return self.authority.requester_id
 
+    @property
+    def turn_restrictions(self) -> TurnRestrictions:
+        """Return the durable invocation's restrictions."""
+        return self.authority.turn_restrictions
+
     def agent_workspace_root(self, *, create: bool = False) -> Path:
         """Return the actual owner workspace, not the tool workdir override."""
         return _agent_workspace_root(self, create=create)
@@ -384,6 +383,19 @@ class DetachedToolRuntime:
 
 
 type ToolExecutionContext = ToolRuntimeContext | DetachedToolRuntime
+
+
+def with_derived_turn_restrictions[ContextT: ToolExecutionContext](
+    context: ContextT,
+    extra: TurnRestrictions | None,
+) -> ContextT:
+    """Keep both sets of denials across a turn boundary, without carrying any same-turn exception."""
+    restrictions = TurnRestrictions.combine((context.turn_restrictions, extra)).derived()
+    if restrictions == context.turn_restrictions:
+        return context
+    if isinstance(context, DetachedToolRuntime):
+        return replace(context, authority=replace(context.authority, turn_restrictions=restrictions))
+    return replace(context, turn_restrictions=restrictions)
 
 
 def tool_execution_scope(context: ToolExecutionContext) -> AbstractContextManager[None]:
@@ -495,6 +507,7 @@ class ToolRuntimeSupport:
                 source_envelope.origin.effective_automation_origin if source_envelope is not None else None
             ),
             hook_source=source_envelope.hook_source if source_envelope is not None else None,
+            turn_restrictions=source_envelope.origin.restrictions if source_envelope else TurnRestrictions(),
             agent_reply_memberships=self.runtime.agent_reply_memberships,
             config_provider=lambda: self.runtime.config,
         )
@@ -511,8 +524,12 @@ class ToolRuntimeSupport:
         correlation_id: str | None = None,
         source_envelope: MessageEnvelope | None = None,
         turn_id: str,
+        turn_restrictions: TurnRestrictions | None = None,
     ) -> ToolRuntimeContext:
-        """Build the tool context of turn ``turn_id`` this bot runs now; a bot without a Matrix client is restarting."""
+        """Build this bot's turn context, adding any restrictions to those of the source envelope.
+
+        A bot without a Matrix client is restarting.
+        """
         context = self.build_context(
             target,
             user_id=user_id,
@@ -527,7 +544,7 @@ class ToolRuntimeSupport:
         if context is None:
             msg = f"Agent runtime '{self.agent_name}' is restarting."
             raise RuntimeError(msg)
-        return context
+        return context if turn_restrictions is None else context.with_turn_restrictions(turn_restrictions)
 
     def build_execution_identity(
         self,

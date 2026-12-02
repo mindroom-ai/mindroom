@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any
 from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
     AUTOMATION_ORIGIN_KEY,
-    HOOK_SOURCE_KEY,
     MID_TURN_MODE_KEY,
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
@@ -27,12 +26,13 @@ from mindroom.constants import (
     SCHEDULED_HISTORY_LIMIT_KEY,
     SCHEDULED_MODEL_KEY,
     SOURCE_KIND_KEY,
+    TURN_RESTRICTIONS_KEY,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
     VOICE_TRANSCRIPT_KEY,
 )
-from mindroom.event_sources import is_event_source_watch_turn
 from mindroom.matrix.identity import try_parse_historical_matrix_user_id
 from mindroom.turn_record import SourceDisposition
+from mindroom.turn_restrictions import turn_restrictions_extra_content, turn_restrictions_from_trusted_content
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -54,18 +54,24 @@ _ROUTE_CONTEXT_KEYS = (
     ROUTE_REVISION_KEY,
     ROUTE_TOO_LARGE_KEY,
     MID_TURN_MODE_KEY,
+    TURN_RESTRICTIONS_KEY,
 )
 ROUTE_SOURCE_MARKS = (ROUTE_EVENT_TYPE, ROUTE_TEAM_OWNER_KEY, ROUTE_HAS_MEDIA_KEY)
 ROUTE_CONTENT_FORBIDDEN_KEYS = (ROUTE_EVENT_TYPE, ROUTE_TEAM_OWNER_KEY, ROUTE_DISPOSITION_KEY)
 
 
 def route_context_extra_content(content: Mapping[str, Any]) -> dict[str, Any]:
-    """Retain relay context and watch restrictions, but do not give the message to an arbitrary hook."""
+    """Retain context from a trusted steward's route, without forwarding a hook invocation."""
     extra = {key: content[key] for key in _ROUTE_CONTEXT_KEYS if key in content}
     if (disposition := SourceDisposition.from_value(content.get(ROUTE_DISPOSITION_KEY))) is not None:
         extra[ROUTE_DISPOSITION_KEY] = disposition.value
-    if isinstance(hook := content.get(HOOK_SOURCE_KEY), str) and is_event_source_watch_turn(hook):
-        extra[HOOK_SOURCE_KEY] = hook
+    if TURN_RESTRICTIONS_KEY not in extra:
+        # LEGACY_COMPAT: Hidden watch routes with no structured policy.
+        # Legacy format: HOOK_SOURCE_KEY on a trusted hidden route with no TURN_RESTRICTIONS_KEY.
+        # Last legacy release: v2026.12.80; new routes write TURN_RESTRICTIONS_KEY.
+        # Handling: Decode conservative denials before dropping the hook field.
+        # Coverage: tests/test_route_event.py::test_legacy_hidden_watch_route_converts_to_denials_without_a_scope
+        extra.update(turn_restrictions_extra_content(turn_restrictions_from_trusted_content(content)))
     return extra
 
 

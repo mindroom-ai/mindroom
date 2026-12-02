@@ -11,7 +11,6 @@ import httpx
 from mindroom.config.slack import has_personal_slack
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.event_sources import (
-    LEGACY_SLACK_WATCH_HOOK_PREFIX,
     EventSource,
     EventSourceAccessDenial,
     EventSourceContext,
@@ -20,7 +19,6 @@ from mindroom.event_sources import (
     ExternalBindingValue,
     ExternalMatchValue,
     ValidatedSubscription,
-    event_source_hook_source,
 )
 from mindroom.logging_config import get_logger
 from mindroom.oauth.credential_lifecycle import (
@@ -41,6 +39,7 @@ from mindroom.slack.oauth import slack_oauth_provider
 from mindroom.slack.render import json_objects, next_cursor, slack_plain_text
 from mindroom.slack.turns import conversation_label, event_author, failure_reason
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
+from mindroom.turn_restrictions import SLACK_WRITE_CAPABILITY
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping
@@ -51,24 +50,16 @@ if TYPE_CHECKING:
     from mindroom.matrix.room_reconciliation import RoomStateSnapshot
     from mindroom.reactive_triggers.store import ReactiveTriggerStore
     from mindroom.slack.turns import DeliveryResult, SlackAttempt
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 logger = get_logger(__name__)
 
 SLACK_EVENT_SOURCE_ID = "slack"
-_SLACK_TRIGGER_HOOK_SOURCE = event_source_hook_source(SLACK_EVENT_SOURCE_ID)
 _ALLOWED_KINDS = ("message", "mention", "direct_message")
 _PRIVATE_HISTORY_VISIBILITY = frozenset({"invited", "joined"})
 _NEEDS_APP_TOKEN = "The MindRoom Slack app needs an app-level token for watches"  # noqa: S105
 _AGENT_NO_PERSONAL_SLACK = "the watch's agent no longer has personal Slack"
 _SLACK_NOT_CONNECTED = "Slack is not connected"
 _ACCOUNT_CHANGED = "Slack account changed; recreate this subscription"
-
-
-def started_by_slack_trigger(context: ToolRuntimeContext | None) -> bool:
-    """Return whether a Slack reactive trigger or legacy Slack watch started this turn."""
-    hook = context.hook_source if context is not None else None
-    return bool(hook and (hook == _SLACK_TRIGGER_HOOK_SOURCE or hook.startswith(LEGACY_SLACK_WATCH_HOOK_PREFIX)))
 
 
 def _watch_room_problem_from_state(
@@ -198,6 +189,7 @@ class SlackEventSource(EventSource):
     """Built-in EventSource for personal Slack mentions, bound thread replies, and direct messages."""
 
     source_id: str = SLACK_EVENT_SOURCE_ID
+    denied_capabilities: frozenset[str] = frozenset({SLACK_WRITE_CAPABILITY})
     description: str = (
         "Personal Slack mentions, bound thread replies, and direct messages for your connected Slack account "
         "(private rooms only)."

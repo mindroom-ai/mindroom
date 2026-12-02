@@ -47,7 +47,7 @@ from mindroom.timing import emit_timing_event
 from mindroom.tool_system.events import tool_markers_out_of_text
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 
@@ -1050,8 +1050,9 @@ async def send_audio_message(
     waveform: Sequence[int] | None = None,
     thread_id: str | None = None,
     latest_thread_event_id: str | None = None,
+    extra_content: Mapping[str, Any] | None = None,
 ) -> str | None:
-    """Upload an in-memory audio payload and send it as a Matrix voice message."""
+    """Upload and send a Matrix voice message, preserving generated voice metadata over extra content."""
     mxc_uri, upload_payload = await upload_media_bytes_as_mxc(
         client,
         room_id,
@@ -1063,10 +1064,10 @@ async def send_audio_message(
         return None
 
     audio_details = _voice_audio_details(duration_ms, waveform)
-    voice_content: dict[str, Any] | None = None
+    voice_content = dict(extra_content or {})
     if audio_details is not None:
         upload_payload["info"]["duration"] = audio_details["duration"]
-        voice_content = {"org.matrix.msc3245.voice": {}, "org.matrix.msc1767.audio": audio_details}
+        voice_content.update({"org.matrix.msc3245.voice": {}, "org.matrix.msc1767.audio": audio_details})
     outcome = await _send_uploaded_media(
         client,
         room_id,

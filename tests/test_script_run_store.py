@@ -29,6 +29,7 @@ from mindroom.script_runs.store import (
     ScriptRunStore,
     ScriptRunStoreError,
 )
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -98,18 +99,32 @@ def test_run_store_claims_one_logical_call_once(runtime_paths: RuntimePaths) -> 
     assert len(store.pending_calls(run.run_id)) == 1
 
 
-def test_run_store_migrates_watch_provenance(runtime_paths: RuntimePaths) -> None:
-    """Old runs get no invented provenance; a newly launched watch script keeps its marker on reopen."""
+@pytest.mark.parametrize("legacy_hook", [None, "event_source:github:gh"], ids=["before-watch", "github-watch"])
+def test_run_store_migrates_turn_restrictions(runtime_paths: RuntimePaths, legacy_hook: str | None) -> None:
+    """Legacy watch rows recover without a scope, and new policies round-trip through the upgraded database."""
     legacy = ScriptRunStore(runtime_paths)
     legacy.create_run(_new_run())
     with closing(sqlite3.connect(legacy.database_path)) as connection, connection:
-        connection.execute("ALTER TABLE script_runs DROP COLUMN hook_source")
+        connection.execute("ALTER TABLE script_runs DROP COLUMN turn_restrictions_json")
+        if legacy_hook is not None:
+            connection.execute("ALTER TABLE script_runs ADD COLUMN hook_source TEXT")
+            connection.execute("UPDATE script_runs SET hook_source = ?", (legacy_hook,))
 
     migrated = ScriptRunStore(runtime_paths)
-    assert migrated.get_run("run-1").hook_source is None
-    watch = replace(_new_run(), run_id="watch", hook_source="github_pr:poll")
+    watch_denials = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
+    assert migrated.get_run("run-1").turn_restrictions == (watch_denials if legacy_hook else TurnRestrictions())
+    watch = replace(_new_run(), run_id="watch", turn_restrictions=watch_denials)
     migrated.create_run(watch)
-    assert ScriptRunStore(runtime_paths).get_run(watch.run_id).hook_source == "github_pr:poll"
+    assert ScriptRunStore(runtime_paths).get_run(watch.run_id).turn_restrictions == watch_denials
+
+    with closing(sqlite3.connect(legacy.database_path)) as connection, connection:
+        assert connection.execute(
+            "SELECT turn_restrictions_json FROM script_runs WHERE run_id = 'run-1'",
+        ).fetchone() == (None,)
+        connection.execute("UPDATE script_runs SET turn_restrictions_json = 'null' WHERE run_id = 'run-1'")
+    assert migrated.get_run("run-1").turn_restrictions == TurnRestrictions(
+        frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),
+    )
 
 
 def test_run_store_migrates_existing_table_for_resource_snapshots(runtime_paths: RuntimePaths) -> None:

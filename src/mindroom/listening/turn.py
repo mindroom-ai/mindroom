@@ -11,7 +11,7 @@ since nobody asked for it. What it learns lasts only through its tools, such as 
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -27,6 +27,7 @@ from mindroom.timestamp_formatting import format_timestamp_ms
 from mindroom.token_counting.counts import count
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_model import ModelScope, resolve_turn_model
+from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -42,6 +43,14 @@ if TYPE_CHECKING:
 # What the heard messages may take of the turn model's context window; the rest holds the agent's instructions, its
 # memory, its tools, and the turn's own requests and answer.
 _HEARD_WINDOW_SHARE = 0.5
+
+
+@dataclass(frozen=True, slots=True)
+class HeardMessage:
+    """One attributed message and the restrictions authenticated before attributing its speaker."""
+
+    message: ResolvedVisibleMessage
+    restrictions: TurnRestrictions
 
 
 def _listed(tools: tuple[str, ...], function: ToolFunction) -> bool:
@@ -60,9 +69,9 @@ def _heard_tag(message: ResolvedVisibleMessage, timezone: str) -> str:
     )
 
 
-def _prompt(room_id: str, heard: Sequence[ResolvedVisibleMessage], timezone: str) -> str:
+def _prompt(room_id: str, heard: Sequence[HeardMessage], timezone: str) -> str:
     """Return what the turn is told: that it only listens, its text is never posted, and what it heard is data."""
-    messages = (_heard_tag(message, timezone) for message in heard)
+    messages = (_heard_tag(item.message, timezone) for item in heard)
     return "\n".join(
         (
             f"You are listening in room {room_id}. Nobody asked you anything.",
@@ -80,15 +89,15 @@ def _prompt(room_id: str, heard: Sequence[ResolvedVisibleMessage], timezone: str
 
 def _oldest_that_fit(
     room_id: str,
-    heard: Sequence[ResolvedVisibleMessage],
+    heard: Sequence[HeardMessage],
     timezone: str,
     counter: TokenCounter,
     budget: int,
-) -> Sequence[ResolvedVisibleMessage]:
+) -> Sequence[HeardMessage]:
     budget -= count(counter, _prompt(room_id, (), timezone))
     kept = 0
-    for message in heard:
-        budget -= count(counter, _heard_tag(message, timezone))
+    for item in heard:
+        budget -= count(counter, _heard_tag(item.message, timezone))
         # The oldest message is always kept, so a turn always hears something; one too large for the model fails its
         # turns until the service skips it.
         if budget < 0 and kept:
@@ -101,11 +110,11 @@ async def heard_within_window(
     *,
     agent_name: str,
     room_id: str,
-    heard: Sequence[ResolvedVisibleMessage],
+    heard: Sequence[HeardMessage],
     listen: ListenConfig,
     config: Config,
     runtime_paths: RuntimePaths,
-) -> Sequence[ResolvedVisibleMessage]:
+) -> Sequence[HeardMessage]:
     """Return the oldest of ``heard`` whose prompt fits the turn model's context window, at least one.
 
     The rest wait for a later turn. A model with no configured window gets them all, as any other turn would.
@@ -131,7 +140,7 @@ async def run_silent_turn(
     bot: AgentBot,
     agent_name: str,
     room_id: str,
-    heard: Sequence[ResolvedVisibleMessage],
+    heard: Sequence[HeardMessage],
     listen: ListenConfig,
     config: Config,
     runtime_paths: RuntimePaths,
@@ -154,6 +163,7 @@ async def run_silent_turn(
             user_id=None,
             active_model_name=listen.model,
             turn_id=uuid4().hex,
+            turn_restrictions=TurnRestrictions.combine(item.restrictions for item in heard),
         ),
         tool_function_filter=partial(_listed, tuple(listen.tools)),
         tool_output_paths=False,

@@ -12,7 +12,14 @@ from mindroom.reply_scope import current_span
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.legacy_source_turn import legacy_source_turn
-from mindroom.tool_jobs.runtime import SOURCE_TURN_FIELDS, SOURCE_TURN_KEY, get_background_runtime, validate_source_turn
+from mindroom.tool_jobs.runtime import (
+    SOURCE_TURN_FIELDS,
+    SOURCE_TURN_KEY,
+    get_background_runtime,
+    job_turn_restrictions,
+    job_visible_to_current_follow_up,
+    validate_source_turn,
+)
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
 
 if TYPE_CHECKING:
@@ -22,7 +29,7 @@ if TYPE_CHECKING:
 
 
 def current_source_turn() -> dict[str, Any] | None:
-    """Snapshot the bound turn's provenance for job continuations and watch follow-ups."""
+    """Snapshot the bound turn's provenance for job continuations and follow-ups."""
     context = get_tool_runtime_context()
     return None if context is None else {name: getattr(context, name) for name in SOURCE_TURN_FIELDS}
 
@@ -37,7 +44,13 @@ def restored_job_context(context: ToolRuntimeContext, job: BackgroundJob) -> Too
         if SOURCE_TURN_KEY in job.adapter
         else validate_source_turn(legacy_source_turn(job), allow_missing=True)
     )
-    return replace(context, membership_turn_id=job.source_event_id, source_kind=job.source_kind, **fields)
+    return replace(
+        context,
+        membership_turn_id=job.source_event_id,
+        source_kind=job.source_kind,
+        turn_restrictions=context.turn_restrictions.derived(),
+        **fields,
+    ).with_turn_restrictions(job_turn_restrictions(job))
 
 
 def current_approval_wait_timeout() -> float | None:
@@ -101,7 +114,7 @@ async def current_ended_jobs() -> tuple[BackgroundJob, ...]:
     current = current_conversation()
     if context is None or current is None:
         return ()
-    jobs = await current[0].ended_jobs(current[1])
+    jobs = tuple(job for job in await current[0].ended_jobs(current[1]) if job_visible_to_current_follow_up(job))
     span = current_span()
     if span is not None:
         return await unheld_jobs(jobs, span.runtime.store.replies, current_reply_id=span.reply_id)

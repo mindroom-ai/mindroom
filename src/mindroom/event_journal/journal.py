@@ -27,6 +27,7 @@ from mindroom.event_journal.history_recovery import (
 )
 from mindroom.logging_config import get_logger
 from mindroom.matrix_identifiers import storable_matrix_id
+from mindroom.turn_restrictions import TurnRestrictions, from_legacy_hook_source, parse_turn_restrictions
 
 from . import (
     approval_cards,
@@ -1431,14 +1432,44 @@ def revise_pending(transaction: Transaction, principal_id: str, event_id: str, c
         )
 
 
-def record_follow_up_hook_source(transaction: Transaction, principal_id: str, event_id: str, hook_source: str) -> None:
-    """Persist tightened watch provenance without replacing the rest of a pending follow-up's source."""
-    stored = load(transaction, principal_id, event_id)
-    if stored is not None and stored.kind is EventKind.JOB_FOLLOW_UP:
+def record_follow_up_turn_restrictions(
+    transaction: Transaction,
+    principal_id: str,
+    event_id: str,
+    restrictions: TurnRestrictions,
+) -> TurnRestrictions:
+    """Meet with the durable policy inside the write transaction before a pending follow-up can expose jobs."""
+    # Lock the pending row for the read/meet/update on both backends, including concurrent Postgres writers.
+    row = transaction.fetchone(
+        """
+        UPDATE journal_events SET state = state
+        WHERE principal_id = ? AND event_id = ? AND kind = ? AND state = 'pending'
+        RETURNING source_json
+        """,
+        (principal_id, event_id, EventKind.JOB_FOLLOW_UP.value),
+    )
+    if row is None:
+        return restrictions.derived()
+    source = json.loads(row["source_json"])
+    raw = source.get("turn_restrictions")
+    # LEGACY_COMPAT: Pending job follow-ups with string watch provenance.
+    # Legacy format: journal source `hook_source` without a typed `turn_restrictions` field.
+    # Last legacy release: v2026.12.80 is the newest native writer at implementation; replacement: unreleased.
+    # Handling: recover denials, never scope; preserve them in the transactional meet on replay.
+    # Coverage: tests/test_tool_job_follow_ups.py::test_a_follow_up_a_restart_cut_short_answers_again.
+    legacy = source.get("hook_source")
+    previous = (
+        parse_turn_restrictions(raw)
+        if "turn_restrictions" in source
+        else from_legacy_hook_source(legacy if isinstance(legacy, str) else None)
+    )
+    combined = TurnRestrictions.combine((previous, restrictions)).derived()
+    if (payload := combined.to_dict()) != raw:
         transaction.execute(
-            "UPDATE journal_events SET source_json = ? WHERE principal_id = ? AND event_id = ? AND state = 'pending'",
-            (json.dumps({**stored.source, "hook_source": hook_source}), principal_id, event_id),
+            "UPDATE journal_events SET source_json = ? WHERE principal_id = ? AND event_id = ?",
+            (json.dumps({**source, "turn_restrictions": payload}), principal_id, event_id),
         )
+    return combined
 
 
 def is_pending(transaction: Transaction, principal_id: str, event_id: str) -> bool:

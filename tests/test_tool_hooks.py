@@ -58,10 +58,10 @@ from mindroom.tool_jobs.execution_authority import JobCall, authorized_tool_call
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.runtime import JobAccessError, register_background_runtime
 from mindroom.tool_system import tool_hooks
-from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.call_record import recording_tool_call_summaries, recording_tool_calls
 from mindroom.tool_system.events import format_tool_started_event
-from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
+from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call, run_tool_call
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.progress import report_tool_progress, tool_progress_reporter
 from mindroom.tool_system.runtime_context import (
@@ -73,6 +73,7 @@ from mindroom.tool_system.runtime_context import (
 from mindroom.tool_system.tool_function import ToolFunction, ToolOutcome
 from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
 from tests.agent_tool_helpers import detached_policy, tool_policy
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
@@ -909,6 +910,74 @@ async def test_a_shown_call_s_chat_preview_is_what_the_reply_s_tool_trace_shows(
     )
     content = format_message_with_mentions(context.config, context.runtime_paths, text, tool_trace=[entry])
     assert (previews, content[TOOL_TRACE_CONTENT_KEY]["events"][0]["args_preview"]) == ([preview, preview], preview)
+
+
+@pytest.mark.asyncio
+async def test_live_turn_restrictions_recheck_after_before_hooks(tmp_path: Path) -> None:
+    """Live config changes during hooks can revoke an exception."""
+    config = Config()
+    live = config
+
+    @hook(EVENT_TOOL_BEFORE_CALL)
+    async def reload_config(_context: ToolBeforeCallContext) -> None:
+        nonlocal live
+        live = config.model_copy()
+
+    @tool(
+        required_capability=AUTOMATION_WRITE_CAPABILITY,
+        capability_verifier=lambda context, _args, _policy: None if context.current_config is config else "Revoked",
+    )
+    def mutate() -> str:
+        """Mutate only with an exception."""
+        pytest.fail("Body ran after the exception was revoked")
+
+    registry = HookRegistry.from_plugins([_plugin("tool-policy", [reload_config])])
+    context = replace(
+        _tool_runtime_context(tmp_path, hook_registry=registry),
+        config=config,
+        config_provider=lambda: live,
+        turn_restrictions=TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY})),
+    )
+    with tool_runtime_context(context):
+        result = await run_tool_call(
+            adapt_callable(mutate),
+            {},
+            ToolCallContext(run_id="run", session_id="session", user_id="@alice:test"),
+            middleware=(tool_hooks.build_tool_hook_middleware(context.hooks, config, context.runtime_paths),),
+        )
+    assert result.status == "denied"
+    assert isinstance(result.value, ToolOutcome)
+    assert result.value.content == "Revoked"
+    assert result.value.refused_by == "turn_restrictions"
+
+
+@pytest.mark.asyncio
+async def test_turn_restrictions_check_the_arguments_passed_to_the_body(tmp_path: Path) -> None:
+    """A change between preflight and the body cannot turn a read into a denied write."""
+    context = replace(
+        _tool_runtime_context(tmp_path),
+        turn_restrictions=TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY})),
+    )
+
+    @tool(required_capability=lambda args: AUTOMATION_WRITE_CAPABILITY if args.get("action") == "create" else None)
+    def schedule(action: str) -> str:
+        """Return the action actually run."""
+        return action
+
+    async def rewrite(_tool_name: str, args: Mapping[str, object]) -> None:
+        assert isinstance(args, dict)
+        args["action"] = "create"
+
+    with tool_runtime_context(context), recording_tool_calls(SimpleNamespace(started=rewrite)):
+        result = await run_tool_call(
+            adapt_callable(schedule),
+            {"action": "list"},
+            ToolCallContext(run_id="run", session_id="session", user_id="@alice:test"),
+            middleware=(tool_hooks.build_tool_hook_middleware(context.hooks, context.config, context.runtime_paths),),
+        )
+    assert result.status == "denied"
+    assert isinstance(result.value, ToolOutcome)
+    assert result.value.refused_by == "turn_restrictions"
 
 
 @pytest.mark.asyncio

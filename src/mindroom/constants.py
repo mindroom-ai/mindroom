@@ -1183,6 +1183,7 @@ ROUTE_VOICE_TRANSCRIPTS_LIMIT = 16 * 1024
 SCHEDULED_TASK_EVENT_TYPE = "com.mindroom.scheduled.task"
 SILENT_SCHEDULE_NO_REPLY_TOKEN = "NO_REPLY"  # noqa: S105 - Public no-report marker, not a credential.
 HOOK_SOURCE_KEY = "com.mindroom.hook_source"
+TURN_RESTRICTIONS_KEY = "com.mindroom.turn_restrictions"
 HOOK_MESSAGE_RECEIVED_DEPTH_KEY = "com.mindroom.message_received_depth"
 SKIP_MENTIONS_KEY = "com.mindroom.skip_mentions"
 # On a thread-move copy, which is skip-marked: the user IDs its original counted as mentioning earlier in its thread,

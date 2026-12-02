@@ -33,7 +33,10 @@ from mindroom.constants import (
     ROUTE_EVENT_TYPE,
     SILENT_SCHEDULE_EVENT_TYPE,
     SILENT_SCHEDULE_NO_REPLY_TOKEN,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_KEY,
     TOOL_TRACE_CONTENT_KEY,
+    TURN_RESTRICTIONS_KEY,
 )
 from mindroom.delivery_gateway import (
     DeliveryGateway,
@@ -88,6 +91,7 @@ from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
 from mindroom.streaming import ProgressPermission
 from mindroom.tool_system.events import ToolTraceEntry, tool_markers_out_of_text
 from mindroom.turn_record import TurnRecord
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from tests.conftest import (
     SETTLE_TIMEOUT_SECONDS,
     FakeOutbox,
@@ -164,6 +168,13 @@ def _identity(
         turn_id="turn-1",
         sources=ResponseSources((envelope.source_event_id,), (envelope.source_event_id,)),
     )
+
+
+def _restrict_reply(identity: ResponseIdentity) -> ResponseIdentity:
+    envelope = identity.response_envelope
+    scope = GitHubPRScope("github", envelope.requester_id, envelope.agent_name, _ROOM_ID, "$root", "1" * 64)
+    origin = replace(envelope.origin, restrictions=TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope))
+    return replace(identity, response_envelope=replace(envelope, origin=origin))
 
 
 def _delivered_event_response(
@@ -1093,15 +1104,25 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert outcome.event_id == "$sent"
         assert send.await_args.args[2]["body"] == "Finding from hook"
 
-    async def test_final_reply_names_its_human_requester(self, tmp_path: Path, alice: PrincipalStore) -> None:
-        """Entities the reply mentions act for the human the reply was written for."""
+    @pytest.mark.parametrize("response_kind", ["agent", "team"])
+    async def test_final_reply_names_its_human_requester(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+        response_kind: str,
+    ) -> None:
+        """Agent and team replies preserve the requester and denials but never the PR exception."""
         gateway = _gateway(tmp_path, alice)
         send = AsyncMock(return_value=DeliveredMatrixEvent("$sent", {"body": "answer"}))
+        request = self._final_request("answer")
+        identity = _restrict_reply(replace(request.identity, response_kind=response_kind))
 
         with patch("mindroom.delivery_gateway.send_message_outcome", send):
-            await final_in_span(gateway, alice, self._final_request("answer"))
+            await final_in_span(gateway, alice, replace(request, identity=identity))
 
-        assert send.await_args.args[2][ACTING_REQUESTER_KEY] == "@user:localhost"
+        content = send.await_args.args[2]
+        assert content[ACTING_REQUESTER_KEY] == "@user:localhost"
+        assert content[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
 
     async def test_final_reply_names_its_bot_account_requester(self, tmp_path: Path, alice: PrincipalStore) -> None:
         """Entities the reply mentions apply their access to a configured bot account, as they would to a human."""
@@ -3109,6 +3130,59 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             ACTING_REQUESTER_KEY: "@user:localhost",
         }
         assert ACTING_REQUESTER_KEY not in run_metadata
+
+    async def test_streamed_final_edit_stamps_denials_in_both_content_layers(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+    ) -> None:
+        """The durable final edit preserves denials even without an acting requester."""
+        gateway = _gateway(tmp_path, alice)
+        gateway.deps.response_hooks.apply_final_response_transform = AsyncMock(
+            side_effect=lambda *, response_text, **_kwargs: SimpleNamespace(response_text=response_text),
+        )
+        agent_id = entity_identity_registry(gateway.deps.runtime.config, gateway.deps.runtime_paths).current_id("agent")
+        envelope = request_envelope(
+            room_id=_ROOM_ID,
+            reply_to_event_id="$cause",
+            agent_name="agent",
+            user_id=agent_id.full_id,
+        )
+
+        async def stream() -> AsyncIterator[str]:
+            yield "The streamed answer"
+
+        request = StreamingDeliveryRequest(
+            target=MessageTarget.resolve(_ROOM_ID, None, None, room_mode=True),
+            identity=_restrict_reply(replace(_identity(), response_envelope=envelope)),
+            response_stream=stream(),
+            existing_event_id="$placeholder",
+            adopt_existing_placeholder=True,
+        )
+        with patch(
+            "mindroom.delivery_gateway.send_message_outcome",
+            AsyncMock(side_effect=delivered_matrix_side_effect("$edit")),
+        ):
+            async with reply_span(
+                alice,
+                source_event_id="$cause",
+                room_id=_ROOM_ID,
+                placeholder_event_id="$placeholder",
+            ):
+                outcome = await gateway.deliver_stream(request)
+
+        assert not outcome.failed
+        final = await _turn_row(alice, DeliveryStage.FINAL)
+        assert final.edits_event_id == "$placeholder"
+        assert final.payload[STREAM_STATUS_KEY] == STREAM_STATUS_COMPLETED
+        assert (
+            final.payload[TURN_RESTRICTIONS_KEY]
+            == final.payload["m.new_content"][TURN_RESTRICTIONS_KEY]
+            == {
+                "denied": [AUTOMATION_WRITE_CAPABILITY],
+            }
+        )
+        assert ACTING_REQUESTER_KEY not in final.payload
 
     async def test_recovery_replays_a_final_edit_as_an_edit(
         self,

@@ -48,7 +48,6 @@ from mindroom.event_journal import (
     job_delegation_id_from_payload,
     tool_job_updated_at_us,
 )
-from mindroom.event_sources import is_event_source_watch_turn
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
 from mindroom.shell.background_scope import bind_shell_background_scope
@@ -64,7 +63,9 @@ from mindroom.tool_jobs.instances import get_background_runtime, tool_job_instan
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.progress import cap_progress, tool_progress_reporter
+from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, parse_tool_execution_identity_payload
+from mindroom.turn_restrictions import TurnRestrictions, from_legacy_hook_source, parse_turn_restrictions
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Sequence
@@ -94,7 +95,11 @@ _JOB_PREFIX_PATTERN = re.compile(r"[a-f0-9]{8,63}")
 _JOB_SUMMARY_MAX_CHARS = 500
 PRE_EXECUTION_APPROVAL_KEY = "pre_execution_approval"
 SOURCE_TURN_KEY = "source_turn"
-WATCH_HOOK_SOURCE_KEY = "watch_hook_source"
+# A distinct key makes the hook_source in a normalized source_turn provenance only.
+JOB_TURN_RESTRICTIONS_KEY = "job_turn_restrictions"
+FOLLOW_UP_ID_PREFIX = "job-follow-up:"
+_LEGACY_WATCH_HOOK_SOURCE_KEY = "watch_hook_source"
+_JOB_POLICY_KEYS = {JOB_TURN_RESTRICTIONS_KEY, _LEGACY_WATCH_HOOK_SOURCE_KEY}
 _SOURCE_TURN_TEXT = ("automation_origin", "hook_source", "correlation_id", "turn_id")
 SOURCE_TURN_FIELDS = (*_SOURCE_TURN_TEXT, "message_received_depth")
 # Ended jobs, read or not, are deleted this long after their last change, once their originating turn has finished.
@@ -238,9 +243,53 @@ class BackgroundJob:
     progress: str | None = None
 
 
+def job_turn_restrictions(job: BackgroundJob) -> TurnRestrictions:
+    """Read the denials a job passes on to its continuations."""
+    adapter = job.adapter
+    if JOB_TURN_RESTRICTIONS_KEY in adapter:
+        return parse_turn_restrictions(adapter[JOB_TURN_RESTRICTIONS_KEY]).derived()
+
+    # LEGACY_COMPAT: Jobs through v2026.12.83 record watch provenance in `watch_hook_source`
+    # or `source_turn.hook_source`; union their denials only when the canonical policy is absent.
+    # Coverage: tests/test_tool_job_source_turn.py::test_job_restrictions_restore_from_each_adapter_format.
+    denied = from_legacy_hook_source(adapter.get(_LEGACY_WATCH_HOOK_SOURCE_KEY)).denied
+    if isinstance(source := adapter.get(SOURCE_TURN_KEY), Mapping):
+        denied |= from_legacy_hook_source(source.get("hook_source")).denied
+    return TurnRestrictions(denied)
+
+
+def _canonical_job_adapter(
+    job: BackgroundJob,
+    source: object,
+    inherited: TurnRestrictions | None,
+) -> dict[str, Any] | None:
+    """Prepare the one durable policy field without mutating the live adapter before its save."""
+    adapter = job.adapter
+    restrictions = TurnRestrictions.combine((job_turn_restrictions(job), inherited)).derived()
+    if source is None and not restrictions.is_restricted and _JOB_POLICY_KEYS.isdisjoint(adapter):
+        return None
+    normalized = {key: value for key, value in adapter.items() if key not in _JOB_POLICY_KEYS}
+    if source is not None:
+        normalized[SOURCE_TURN_KEY] = source
+    if source is not None or restrictions.is_restricted:
+        normalized[JOB_TURN_RESTRICTIONS_KEY] = restrictions.to_dict()
+    return normalized
+
+
+def job_visible_to_current_follow_up(job: BackgroundJob) -> bool:
+    """Leave newly discovered, stricter jobs unread until a turn includes their restrictions."""
+    context = get_tool_runtime_context()
+    return (
+        context is None
+        or context.membership_turn_id is None
+        or not context.membership_turn_id.startswith(FOLLOW_UP_ID_PREFIX)
+        or job_turn_restrictions(job).denied <= context.turn_restrictions.denied
+    )
+
+
 def _admitted_operation(job: BackgroundJob) -> tuple[object, ...]:
     """A reattaching call matches the operation, not its provenance or approval phase."""
-    ignored = {SOURCE_TURN_KEY, WATCH_HOOK_SOURCE_KEY}
+    ignored = _JOB_POLICY_KEYS | {SOURCE_TURN_KEY}
     if job.kind == "tool":
         ignored.add(PRE_EXECUTION_APPROVAL_KEY)
     adapter = {key: value for key, value in job.adapter.items() if key not in ignored}
@@ -949,7 +998,11 @@ class ToolJobRuntime:
 
     def _visible(self, entry: _Entry, owner: ToolExecutionIdentity, depth: int) -> bool:
         """Whether a caller owns a job it may still access."""
-        return self._owns(entry.job, owner, depth) and self._grant(entry.job) == "allowed"
+        return (
+            self._owns(entry.job, owner, depth)
+            and self._grant(entry.job) == "allowed"
+            and job_visible_to_current_follow_up(entry.job)
+        )
 
     async def _parse_cold_rows(self, saved: Sequence[SavedToolJob]) -> tuple[BackgroundJob, ...]:
         """Parse saved rows absent from memory so hot entries always shadow DB snapshots."""
@@ -1008,7 +1061,7 @@ class ToolJobRuntime:
         owner: ToolExecutionIdentity,
         depth: int,
     ) -> tuple[_Entry, bool]:
-        if entry is None or not self._owns(entry.job, owner, depth):
+        if entry is None or not self._owns(entry.job, owner, depth) or not job_visible_to_current_follow_up(entry.job):
             raise JobUnavailableError(_UNAVAILABLE)
         grant = self._grant(entry.job)
         if grant == "denied":
@@ -1034,6 +1087,7 @@ class ToolJobRuntime:
         accepted: bool = False,
         parent_channel: ParentChannelState | None = None,
         adapter_patch: Mapping[str, object] | None = None,
+        adapter: dict[str, Any] | None = None,
     ) -> None:
         """Durably save the job, with its new or still unsaved payload, then make it current.
 
@@ -1047,7 +1101,8 @@ class ToolJobRuntime:
             patch = adapter_patch or {}
             if parent_channel is not None:
                 patch = {**patch, PARENT_CHANNEL_KEY: serialize_parent_channel(parent_channel)}
-            snapshot = replace(job, adapter={**job.adapter, **patch}) if patch else job
+            base = job.adapter if adapter is None else adapter
+            snapshot = replace(job, adapter={**base, **patch} if patch else base)
             job_json, payload_json = await asyncio.to_thread(_encoded, snapshot, payload)
             if accepted:
                 await self._store.accept(job.job_id, job_json)
@@ -1059,7 +1114,10 @@ class ToolJobRuntime:
                     approval_end_reason=_approval_end_reason(entry, job),
                 )
             # Preserve the exact adapter mapping the live operation owns, but only after the save lands.
-            if patch:
+            if adapter is not None:
+                job.adapter.clear()
+                job.adapter.update(snapshot.adapter)
+            elif patch:
                 job.adapter.update(patch)
             self._apply_published(entry, job)
             self.changed.set()
@@ -1211,19 +1269,13 @@ class ToolJobRuntime:
         after it, with no await before the task's creation. A Stop of the job's reply that lands from here on has the
         effect a Stop has on a working job (`cancel_stopped_reply`): the job is refused its next approval.
         """
-        adapter_patch = None
-        if (
-            isinstance(entry.job.adapter, Mapping)
-            and SOURCE_TURN_KEY in entry.job.adapter
-            and SOURCE_TURN_KEY not in spec.adapter
-        ):
-            adapter_patch = {SOURCE_TURN_KEY: entry.job.adapter[SOURCE_TURN_KEY]}
         job = _updated(entry.job, adapter=spec.adapter)
+        source = spec.adapter.get(SOURCE_TURN_KEY, entry.job.adapter.get(SOURCE_TURN_KEY))
         # A job that goes on with the turn that waited for approvals still waits; any other works.
         await self._publish(
             entry,
             job if waited_for_approval(job) else replace(job, status="running"),
-            adapter_patch=adapter_patch,
+            adapter=_canonical_job_adapter(job, source, job_turn_restrictions(entry.job)),
         )
         if self._grant(entry.job) == "allowed":
             entry.cancel = spec.cancel
@@ -1346,12 +1398,12 @@ class ToolJobRuntime:
 
     async def _admit(self, entry: _Entry, operation: _Operation, span_stopped: Callable[[], bool] | None) -> None:
         """Publish accepted ownership, then launch it unless its reply span was stopped; callers finish this first."""
-        adapter_patch = None
-        if (turn := self._source_turn()) is not None and (
-            self._continues(entry.job) or is_event_source_watch_turn(turn.get("hook_source"))
-        ):
-            adapter_patch = {SOURCE_TURN_KEY: turn}
-        await self._publish(entry, entry.job, accepted=True, adapter_patch=adapter_patch)
+        job = entry.job
+        inherited = None if (context := get_tool_runtime_context()) is None else context.turn_restrictions
+        source = self._source_turn() if self._continues(job) else None
+        source = job.adapter.get(SOURCE_TURN_KEY) if source is None else source
+        adapter = _canonical_job_adapter(job, source, inherited)
+        await self._publish(entry, job, accepted=True, adapter=adapter)
         self._add_entry(entry)
         if span_stopped is not None and span_stopped():
             await self._request_cancel(entry)

@@ -630,7 +630,7 @@ class ApprovalContinuationRunner:
         reply = await handle.runtime.store.replies.load(handle.reply_id)
         assert reply is not None
         handle.note_reply(reply)
-        shown = decode_presentation(reply.presentation)
+        shown = decode_presentation(reply.presentation).with_turn_restrictions(handle.base.turn_restrictions)
         if (ai_run := handle.ai_run_progress.payload(fallback_model=handle.reply_model)) is not None:
             shown = replace(shown, ai_run=ai_run)
         await self.deps.delivery_gateway.end_reply_span(
@@ -1844,6 +1844,7 @@ class ApprovalContinuationRunner:
             target=continuation_target(current),
             model_name=current.runtime_model_name,
             error_info=failure.error_info if failure.kind is ApprovalFailureKind.ERROR else None,
+            turn_restrictions=current.origin.restrictions,
         )
         # The reply's records show the note; the finish ends the reply.
         return written and await self.deps.replies.finish_approval(current.approval_id)

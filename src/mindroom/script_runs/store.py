@@ -24,6 +24,7 @@ from mindroom.script_runs.models import (
     ScriptToolGrant,
     utc_timestamp,
 )
+from mindroom.turn_restrictions import decode_stored_turn_restrictions, encode_stored_turn_restrictions
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -110,6 +111,7 @@ class ScriptRunStore:
         if run.max_tool_calls_per_minute <= 0 or run.max_runtime_seconds <= 0:
             msg = "Background script limits must be positive."
             raise ScriptRunStoreError(msg)
+        run = replace(run, turn_restrictions=run.turn_restrictions.derived())
         with self._write_transaction() as connection:
             try:
                 connection.execute(
@@ -123,7 +125,7 @@ class ScriptRunStore:
                         max_tool_calls_per_minute, max_runtime_seconds, state, created_at,
                         started_at, finished_at, exit_code, error, output,
                         cancel_requested_at, cancellation_reason, workflow_run_id, script_check_rule_uid, runtime,
-                        hook_source
+                        turn_restrictions_json
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     _run_values(run),
@@ -598,7 +600,7 @@ _SCHEMA_STATEMENTS = (
                     workflow_run_id TEXT,
                     script_check_rule_uid TEXT,
                     runtime TEXT NOT NULL DEFAULT 'process',
-                    hook_source TEXT
+                    turn_restrictions_json TEXT
                 )
                 """,
     """
@@ -698,7 +700,7 @@ def _run_values(run: ScriptRunRecord) -> tuple[object, ...]:
         run.workflow_run_id,
         run.script_check_rule_uid,
         run.runtime,
-        run.hook_source,
+        encode_stored_turn_restrictions(run.turn_restrictions),
     )
 
 
@@ -743,7 +745,7 @@ def _run_from_row(row: sqlite3.Row) -> ScriptRunRecord:
         output=str(row["output"]),
         cancel_requested_at=_nullable_string(row["cancel_requested_at"]),
         cancellation_reason=_nullable_string(row["cancellation_reason"]),
-        hook_source=_nullable_string(row["hook_source"]),
+        turn_restrictions=decode_stored_turn_restrictions(row),
     )
 
 

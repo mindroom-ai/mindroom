@@ -6,7 +6,6 @@ from typing import Annotated, Literal
 
 from pydantic import Strict
 
-from mindroom.event_sources import is_event_source_watch_turn
 from mindroom.scheduling.errors import SchedulingError
 from mindroom.scheduling.scheduled_tool_calls import prepare_scheduled_call, run_scheduled_call
 from mindroom.scheduling.tasks import (
@@ -16,23 +15,20 @@ from mindroom.scheduling.tasks import (
     schedule_approved_tool_call,
     schedule_task,
 )
-from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.runtime_context import (
     ToolRuntimeContext,
     get_tool_runtime_context,
 )
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY
 
-_WATCH_TURN_SCHEDULER_ERROR = "Ask me in a new message to change or run scheduled tasks."
 
-
-def _scheduling_context(*, needs_room: bool = True, write: bool = True) -> ToolRuntimeContext:
+def _scheduling_context(*, needs_room: bool = True) -> ToolRuntimeContext:
     """Return this call's runtime context, or fail the call where scheduling cannot run.
 
     A scheduling operation fails the call by raising ``SchedulingError``, whose text is what the model reads.
     """
     context = get_tool_runtime_context()
-    if context is not None and write and is_event_source_watch_turn(context.hook_source):
-        raise SchedulingError(_WATCH_TURN_SCHEDULER_ERROR)
     if context is None or (needs_room and context.room is None):
         msg = "Scheduler tool is unavailable in this context."
         raise SchedulingError(msg)
@@ -60,15 +56,9 @@ class SchedulerTools(Toolkit):
     """Tools for scheduling tasks in the current Matrix room/thread."""
 
     def __init__(self) -> None:
-        super().__init__(
-            name="scheduler",
-            tools=[
-                self.scheduler,
-                self.schedule_tool_call,
-                self.run_scheduled_call,
-            ],
-        )
+        super().__init__(name="scheduler")
 
+    @tool(required_capability=lambda args: None if args.get("action") == "list" else AUTOMATION_WRITE_CAPABILITY)
     async def scheduler(
         self,
         action: Literal["create", "edit", "list", "cancel"],
@@ -171,7 +161,7 @@ class SchedulerTools(Toolkit):
                     "model": model is not None,
                 },
             )
-            context = _scheduling_context(needs_room=False, write=False)
+            context = _scheduling_context(needs_room=False)
             return await list_scheduled_tasks(
                 client=context.client,
                 room_id=context.room_id,
@@ -210,6 +200,7 @@ class SchedulerTools(Toolkit):
         msg = f"Unsupported scheduler action: {action!r}. Expected one of: create, edit, list, cancel."
         raise SchedulingError(msg)
 
+    @tool(required_capability=AUTOMATION_WRITE_CAPABILITY)
     async def schedule_tool_call(
         self,
         tool_name: str,
@@ -242,6 +233,7 @@ class SchedulerTools(Toolkit):
             description=description,
         )
 
+    @tool(required_capability=AUTOMATION_WRITE_CAPABILITY)
     async def run_scheduled_call(
         self,
         task_id: str,

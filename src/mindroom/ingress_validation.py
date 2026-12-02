@@ -24,7 +24,9 @@ from mindroom.dispatch_source import (
     MESSAGE_SOURCE_KIND,
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     automation_origin_from_content,
+    content_owns_per_fire_thread_root,
     is_automation_source_kind,
+    per_fire_thread_root_event_id_from_content,
     source_kind_allows_self_authored_ingress,
     source_kind_allows_trusted_original_sender,
     source_kind_from_content,
@@ -42,6 +44,7 @@ from mindroom.requester_identity import (
 from mindroom.thread_utils import explicit_mentioned_user_ids, mentions_owner_alone
 from mindroom.turn_origin import requester_id_from_trusted_original_sender
 from mindroom.turn_record import TurnRecord
+from mindroom.turn_restrictions import TurnRestrictions, turn_restrictions_from_trusted_content
 from mindroom.turns.facts import IngressFacts
 
 if TYPE_CHECKING:
@@ -87,6 +90,9 @@ class _InboundEvent(Protocol):
     def sender(self) -> str: ...
 
     @property
+    def event_id(self) -> str: ...
+
+    @property
     def source(self) -> Any: ...  # noqa: ANN401
 
 
@@ -109,7 +115,13 @@ class IngressValidator:
         one, a trusted sender's content kind applies, else ``message``. ``room_id``
         is the room the event arrived in, which decides whether it is a contact turn.
         """
-        return self.classify_source(event.sender, event.source, source_kind=source_kind, room_id=room_id)
+        return self.classify_source(
+            event.sender,
+            event.source,
+            source_kind=source_kind,
+            room_id=room_id,
+            event_id=event.event_id,
+        )
 
     def classify_source(
         self,
@@ -118,6 +130,7 @@ class IngressValidator:
         *,
         source_kind: str | None = None,
         room_id: str,
+        event_id: str | None = None,
     ) -> IngressFacts:
         """Classify provenance from a sender and a Matrix event source, live or stored in history."""
         source_dict = cast("dict[str, Any]", source) if isinstance(source, dict) else {}
@@ -209,6 +222,7 @@ class IngressValidator:
             mention_names=self._mention_names(content),
             aimed_at_owner=mentions_owner_alone(content, self.deps.runtime.config, self.deps.runtime_paths),
             contact_refused=contact is not None and contact.requester_id is None,
+            restrictions=_trusted_turn_restrictions(trusted_content, source_dict, event_id=event_id),
         )
 
     def _mention_names(self, content: Mapping[str, object]) -> tuple[str, ...]:
@@ -401,6 +415,27 @@ def _final_reply_original_event_id(sender_replies: bool, source: dict[str, Any])
 def _trusted_hook_source(trusted_content: Mapping[str, Any]) -> str | None:
     hook_source = trusted_content.get(HOOK_SOURCE_KEY)
     return hook_source if isinstance(hook_source, str) and hook_source else None
+
+
+def _trusted_turn_restrictions(
+    trusted_content: Mapping[str, Any],
+    event_source: dict[str, Any],
+    *,
+    event_id: str | None,
+) -> TurnRestrictions:
+    restrictions = turn_restrictions_from_trusted_content(trusted_content)
+    scope = restrictions.github_pr_scope
+    if scope is None or scope.thread_id is not None:
+        return restrictions
+    info = EventInfo.from_event(event_source)
+    thread_id = info.thread_id
+    if content_owns_per_fire_thread_root(trusted_content):
+        thread_id = per_fire_thread_root_event_id_from_content(trusted_content) or thread_id
+    if thread_id is None:
+        # An unthreaded GitHub wake can become the implicit root for a thread-mode responder.
+        root = event_id or event_source.get("event_id")
+        thread_id = root if isinstance(root, str) else None
+    return restrictions.bind_thread_if_unbound(thread_id)
 
 
 def _trusted_message_received_depth(trusted_content: Mapping[str, Any]) -> int:

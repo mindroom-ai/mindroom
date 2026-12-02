@@ -29,6 +29,7 @@ from mindroom.constants import (
     STREAM_VISIBLE_BODY_KEY,
     SUPPRESS_PUSH_KEY,
     THREAD_SUMMARY_CONTENT_KEY,
+    TURN_RESTRICTIONS_KEY,
 )
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.matrix_agent_discovery import _MatrixRoomAgent
@@ -54,6 +55,12 @@ from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_toolkit
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    GitHubPRScope,
+    TurnRestrictions,
+)
 from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
@@ -197,9 +204,10 @@ async def test_matrix_message_requires_runtime_context() -> None:
 
 @pytest.mark.asyncio
 async def test_matrix_message_send_defaults_to_current_conversation() -> None:
-    """Send should inherit the current conversation."""
+    """A recipientless send inherits its target and stays restricted for room watchers."""
     tool = MatrixMessageTools()
     ctx = _make_context(thread_id="$ctx-thread:localhost")
+    ctx = replace(ctx, turn_restrictions=TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY})))
 
     with (
         patch(
@@ -219,13 +227,16 @@ async def test_matrix_message_send_defaults_to_current_conversation() -> None:
     assert sent_content[SKIP_MENTIONS_KEY] is True
     assert ORIGINAL_SENDER_KEY not in sent_content
     assert SOURCE_KIND_KEY not in sent_content
+    assert sent_content[TURN_RESTRICTIONS_KEY] == {"denied": [SLACK_WRITE_CAPABILITY]}
 
 
 @pytest.mark.asyncio
 async def test_matrix_message_active_mentions_mark_trusted_human_relay() -> None:
-    """Intentional mention dispatch should preserve a trusted human requester."""
+    """Intentional mention dispatch preserves its requester and denials, but not a PR exception."""
     tool = MatrixMessageTools()
     ctx = _make_context(thread_id=None)
+    scope = GitHubPRScope("github", ctx.requester_id, ctx.agent_name, ctx.room_id, "$root", "1" * 64)
+    ctx = replace(ctx, turn_restrictions=TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope))
 
     with (
         patch(
@@ -248,6 +259,7 @@ async def test_matrix_message_active_mentions_mark_trusted_human_relay() -> None
     assert SKIP_MENTIONS_KEY not in sent_content
     assert sent_content[ORIGINAL_SENDER_KEY] == ctx.requester_id
     assert sent_content[SOURCE_KIND_KEY] == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+    assert sent_content[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
 
 
 @pytest.mark.asyncio

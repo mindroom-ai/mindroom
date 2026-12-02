@@ -27,10 +27,13 @@ from mindroom.mcp_gateway import tools as gateway
 from mindroom.message_target import MessageTarget
 from mindroom.slack import files as slack_files
 from mindroom.slack.oauth import slack_oauth_provider
+from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
+from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkits import adapt_toolkit, with_offered_instructions
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
+from mindroom.turn_restrictions import SLACK_WRITE_CAPABILITY, TurnRestrictions, default_capability_denial_message
 from tests.agent_tool_helpers import toolkit_offers
 from tests.oauth_test_utils import publish_oauth_credentials
 
@@ -180,11 +183,7 @@ def _member(channel_id: str = CHANNEL, **flags: bool) -> dict[str, Any]:
     return {"ok": True, "channel": {"id": channel_id, "name": "launch-eng", "is_member": True, **flags}}
 
 
-def _turn_context(
-    paths: RuntimePaths,
-    hook_source: str | None,
-    client: AsyncMock | None = None,
-) -> ToolRuntimeContext:
+def _turn_context(paths: RuntimePaths) -> ToolRuntimeContext:
     config = Config.model_validate(
         {
             "models": {"default": {"provider": "ollama", "id": "test-model"}},
@@ -196,13 +195,13 @@ def _turn_context(
         agent_name="assistant",
         target=MessageTarget.resolve(ROOM, None, "$event", room_mode=True),
         requester_id=ALICE,
-        client=client or AsyncMock(),
+        client=AsyncMock(),
         config=config,
         runtime_paths=paths,
         plugins=config_plugins(config, paths),
         conversation_reader=MagicMock(),
         relations=MagicMock(),
-        hook_source=hook_source,
+        turn_restrictions=TurnRestrictions(denied=frozenset({SLACK_WRITE_CAPABILITY})),
     )
 
 
@@ -1825,8 +1824,7 @@ async def test_write_target_must_be_a_slack_target(
     assert fake.requests == []
 
 
-# One call per write function and the Slack methods it calls; a write function without an entry fails
-# `test_every_write_function_has_a_watch_guard_case`.
+# Example writes and the Slack methods they call, for testing ambiguous network failures.
 _WRITE_CALLS: tuple[tuple[str, Callable[[SlackTools], Awaitable[str]], tuple[str, ...]], ...] = (
     ("slack_send", lambda tools: tools.slack_send("post", CHANNEL, text="hello"), ("chat.postMessage",)),
     (
@@ -1842,57 +1840,42 @@ _WRITE_CALLS: tuple[tuple[str, Callable[[SlackTools], Awaitable[str]], tuple[str
         ("files.getUploadURLExternal", UPLOAD_URL, "files.completeUploadExternal"),
     ),
 )
-_WRITE_ANSWERS: dict[str, Answer] = {
-    "chat.postMessage": {"ok": True, "channel": CHANNEL, "ts": ROOT_TS},
-    "reactions.add": {"ok": True},
-    "chat.update": {"ok": True, "channel": CHANNEL, "ts": ROOT_TS},
-    "chat.delete": {"ok": True, "channel": CHANNEL, "ts": ROOT_TS},
-    **UPLOAD_ANSWERS,
-}
-
-
-def test_every_write_function_has_a_watch_guard_case() -> None:
-    assert {name for name, _, _ in _WRITE_CALLS} == slack_toolkit._WRITE_FUNCTIONS
 
 
 @pytest.mark.asyncio
-async def test_writes_refused_during_watch_turn(
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("slack_send", {"action": "post", "target": CHANNEL, "text": "hello"}),
+        ("slack_manage", {"action": "react", "target": f"{CHANNEL}:{ROOT_TS}", "emoji": "eyes"}),
+    ],
+)
+async def test_slack_watch_refuses_writes_before_credentials(
     paths: RuntimePaths,
     monkeypatch: pytest.MonkeyPatch,
-    notes_workspace: Path,
-) -> None:
-    _connect_alice(paths)
-    fake = FakeSlack(dict(_WRITE_ANSWERS)).install(monkeypatch)
-    tools = _tools(paths, tool_output_workspace_root=notes_workspace)
-    writes = [(call, methods) for _, call, methods in _WRITE_CALLS]
-
-    for hook_source in ("event_source:slack", "slack-watch/w-1", "slack-watch/"):
-        with tool_runtime_context(_turn_context(paths, hook_source)):
-            refusals = [json.loads(await write(tools))["message"] for write, _ in writes]
-        assert refusals == ["Ask me in a new message to post to Slack"] * len(writes)
-    assert fake.requests == []
-
-    for context in (None, _turn_context(paths, None), _turn_context(paths, "plugin:message_received")):
-        with tool_runtime_context(context):
-            assert [json.loads(await write(tools))["status"] for write, _ in writes] == ["ok"] * len(writes)
-    assert fake.methods() == [method for _, methods in writes for method in methods] * 3
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("hook_source", ["event_source:slack", "slack-watch/w-1"])
-async def test_watch_turn_refusal_comes_before_credentials_are_read(
-    paths: RuntimePaths,
-    monkeypatch: pytest.MonkeyPatch,
-    hook_source: str,
+    name: str,
+    arguments: dict[str, str],
 ) -> None:
     fake = FakeSlack().install(monkeypatch)
-
-    with tool_runtime_context(_turn_context(paths, hook_source)):
-        result = json.loads(await _tools(paths).slack_send("post", CHANNEL, text="hello"))
-
-    assert result["message"] == "Ask me in a new message to post to Slack"
-    assert "oauth_connection_required" not in result
-    assert fake.requests == []
+    context = _turn_context(paths)
+    tools = _tools(paths)
+    session = AsyncMock()
+    monkeypatch.setattr(tools, "_session", session)
+    with tool_runtime_context(context):
+        result = await run_tool_call(
+            toolkit_offers(tools, name),
+            arguments,
+            ToolCallContext(run_id="run", session_id="session", user_id=ALICE),
+            middleware=(build_tool_hook_middleware(context.hooks, context.config, paths),),
+        )
+    assert result.status == "denied"
+    assert json.loads(result.failure_text) == {
+        "status": "error",
+        "tool": "slack",
+        "message": default_capability_denial_message(SLACK_WRITE_CAPABILITY),
+    }
+    session.assert_not_awaited()
+    assert not fake.requests
 
 
 @pytest.mark.asyncio

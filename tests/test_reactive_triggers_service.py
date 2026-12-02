@@ -18,6 +18,7 @@ import nio
 import pytest
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.attachments.storage import register_local_attachment
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
@@ -25,17 +26,25 @@ from mindroom.config.models import ModelConfig, ToolConfigEntry
 from mindroom.config.triggers import GitHubEventSourceConfig, TriggersConfig
 from mindroom.constants import (
     AGENT_AUTHORED_KEY,
+    HOOK_SOURCE_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
     STREAM_STATUS_KEY,
     STREAM_STATUS_STREAMING,
+    TURN_RESTRICTIONS_KEY,
 )
+from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.event_journal import ConversationCursor, RefreshRequest, RoomPage, VisibleMessage
+from mindroom.event_journal.identity import journal_principal_id
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.conversation_reads import ConversationReader
+from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot
+from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.matrix.state import MatrixState
+from mindroom.message_target import MessageTarget
 from mindroom.orchestration.external_trigger_runtime import ExternalTriggerRuntimeCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.reactive_triggers import (
@@ -56,6 +65,7 @@ from mindroom.reactive_triggers import (
     TriggerEvent,
     TriggerTargetSpec,
 )
+from mindroom.reactive_triggers.matching import REACTIVE_TRIGGER_DEDUPE_KEY
 from mindroom.reactive_triggers.service import (
     _MAX_MESSAGES_PER_POLL,
     _REFETCH_WAIT_SECONDS,
@@ -64,14 +74,28 @@ from mindroom.reactive_triggers.service import (
     ReactiveTriggerService,
 )
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
+from mindroom.tool_system.runtime_context import register_tool_runtime_media_attachment, tool_runtime_context
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    GitHubPRScope,
+    TurnRestrictions,
+    github_allowed_repos_digest,
+    turn_restrictions_extra_content,
+    turn_restrictions_from_trusted_content,
+)
+from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     SETTLE_TIMEOUT_SECONDS,
     bind_runtime_paths,
     loop_runs_while_blocked,
+    make_matrix_client_mock,
+    make_relation_lookup,
     orchestrator_runtime_paths,
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
 
 if TYPE_CHECKING:
@@ -79,6 +103,8 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.constants import RuntimePaths
+    from mindroom.event_journal import EventJournalStore
+    from mindroom.matrix.conversation_hydration import ConversationHydrator
 
 _OWNER = "@alice:localhost"
 _OTHER = "@bob:localhost"
@@ -1327,6 +1353,8 @@ async def test_drain_script_health_notices_posts_passive_failure_before_recovery
         assert content[REACTIVE_TRIGGER_ID_KEY] == rule.trigger_id
         assert content[SOURCE_KIND_KEY] == "trigger_health"
         assert content["io.mindroom.trigger_health"] == health
+        assert content[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
+        assert HOOK_SOURCE_KEY not in content
         assert PER_FIRE_THREAD_ROOT_KEY not in content
         if new_thread:
             assert "m.relates_to" not in content
@@ -3020,8 +3048,8 @@ async def test_include_bots_polling_and_dispatch_allow_other_mindroom_bot_and_bl
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-async def test_include_bots_polling_requires_persisted_account_and_rejects_synthetic_id(tmp_path: Path) -> None:
-    """Polling with include_bots=True accepts a bot's renamed persisted account and rejects its unconfigured synthetic ID."""
+async def test_include_bots_derives_only_trusted_managed_message_restrictions(tmp_path: Path) -> None:
+    """Only a managed sender carries restrictions through watch_room; a derived wake loses PR scope."""
     config = bind_runtime_paths(
         Config(
             agents={
@@ -3038,6 +3066,18 @@ async def test_include_bots_polling_requires_persisted_account_and_rejects_synth
     state.add_account("agent_helper", "renamed_helper", "pw", domain="localhost")
     save_matrix_state(state, runtime_paths)
 
+    restrictions = TurnRestrictions(
+        denied=frozenset({AUTOMATION_WRITE_CAPABILITY}),
+        github_pr_scope=GitHubPRScope(
+            source_id="gh",
+            requester_id=_OWNER,
+            agent_name="helper",
+            room_id=_ROOM_A,
+            thread_id=_THREAD_A,
+            allowed_repos_digest=github_allowed_repos_digest(["org/repo"]),
+        ),
+    )
+    wire = turn_restrictions_extra_content(restrictions)
     store = ReactiveTriggerStore(runtime_paths)
     page = RoomPage(
         messages=(
@@ -3046,18 +3086,33 @@ async def test_include_bots_polling_requires_persisted_account_and_rejects_synth
                 sender="@renamed_helper:localhost",
                 body="persisted bot message",
                 created_ts=20_100,
-                content_extra={AGENT_AUTHORED_KEY: True},
+                content_extra={AGENT_AUTHORED_KEY: True, **wire},
             ),
             _visible_message(
                 "$m_synthetic_spoof",
                 sender="@mindroom_helper:localhost",
                 body="unconfigured synthetic account",
                 created_ts=20_200,
+                content_extra=wire,
+            ),
+            _visible_message(
+                "$m_legacy_helper",
+                sender="@renamed_helper:localhost",
+                body="managed output queued before the upgrade",
+                created_ts=20_300,
+                content_extra={HOOK_SOURCE_KEY: "slack-watch/w1"},
+            ),
+            _visible_message(
+                "$m_human",
+                sender=_OWNER,
+                body="human cannot supply trusted restrictions",
+                created_ts=20_400,
+                content_extra=wire,
             ),
         ),
         refresh_pending=(),
         more=False,
-        last_cursor=ConversationCursor(created_ts=20_200, logical_event_id="$m_synthetic_spoof"),
+        last_cursor=ConversationCursor(created_ts=20_400, logical_event_id="$m_human"),
         stopped_at=None,
     )
     research_bot = _make_fake_bot(
@@ -3089,4 +3144,232 @@ async def test_include_bots_polling_requires_persisted_account_and_rejects_synth
         await service.poll_room_messages_once()
 
     due = store.list_due_firings()
-    assert [firing.dedupe_key for firing in due] == ["$m_persisted_helper"]
+    assert {firing.dedupe_key: set(firing.event.denied_capabilities) for firing in due} == {
+        "$m_persisted_helper": {AUTOMATION_WRITE_CAPABILITY},
+        "$m_legacy_helper": {AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY},
+        "$m_human": set(),
+    }
+    send = AsyncMock(return_value=DeliveredMatrixEvent(event_id="$wake", content_sent={}))
+    with (
+        patch("mindroom.reactive_triggers.dispatch.read_room_state", new=AsyncMock(return_value=snapshot)),
+        patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send),
+    ):
+        await service.drain_due_firings_once()
+    by_key = {call.args[2][REACTIVE_TRIGGER_DEDUPE_KEY]: call.args[2] for call in send.await_args_list}
+    assert turn_restrictions_from_trusted_content(by_key["$m_persisted_helper"]) == restrictions.derived()
+    assert turn_restrictions_from_trusted_content(by_key["$m_legacy_helper"]) == TurnRestrictions(
+        denied=frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),
+    )
+    assert TURN_RESTRICTIONS_KEY not in by_key["$m_human"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_watch_room_inherits_denials_from_attachment_only_matrix_message(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+) -> None:
+    """Both media send paths leave denials on the real events that a bot-inclusive room watch sees."""
+    config, runtime_paths = _make_config(tmp_path, agent_users=[_OWNER], event_sources={})
+    config.agents["helper"] = AgentConfig(display_name="Helper")
+    ids = entity_ids(config, runtime_paths)
+    helper_id, research_id = ids["helper"].full_id, ids["research"].full_id
+    helper = make_matrix_client_mock(user_id=helper_id)
+    helper.upload.return_value = (nio.UploadResponse("mxc://localhost/upload"), None)
+    helper.room_send.side_effect = [nio.RoomSendResponse(event_id, _ROOM_A) for event_id in ("$upload", "$retained")]
+    file = tmp_path / "report.txt"
+    file.write_text("Report", encoding="utf-8")
+    record = register_local_attachment(tmp_path, file, kind="file", attachment_id="att_report")
+    assert record is not None
+    retained = RuntimeEncryptedMediaAttachment(
+        attachment_id="att_retained",
+        filename="diagram.png",
+        url="mxc://localhost/retained",
+        key="key",
+        iv="iv",
+        sha256="hash",
+        mime_type="image/png",
+        size=123,
+    )
+    scope = GitHubPRScope("github", _OWNER, "helper", _ROOM_A, _THREAD_A, "1" * 64)
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}), scope)
+    hydrator = cast("ConversationHydrator", _FakeHydrator())
+    reader = ConversationReader(
+        store=journal_store.principal(journal_principal_id("helper", helper_id)),
+        hydrator=hydrator,
+    )
+    context = make_test_tool_runtime_context(
+        agent_name="helper",
+        requester_id=_OWNER,
+        target=MessageTarget.resolve(room_id=_ROOM_A, thread_id=_THREAD_A, reply_to_event_id=None),
+        client=helper,
+        config=config,
+        runtime_paths=runtime_paths,
+        conversation_reader=reader,
+        relations=make_relation_lookup(),
+        storage_path=tmp_path,
+        attachment_ids=(record.attachment_id,),
+        turn_restrictions=restrictions,
+    )
+    register_tool_runtime_media_attachment(context, retained)
+    with tool_runtime_context(context):
+        result = json.loads(
+            await MatrixMessageTools().matrix_message(
+                action="send",
+                attachments=[record.attachment_id, retained.attachment_id],
+            ),
+        )
+    assert result["status"] == "ok", result
+    assert result["attachment_event_ids"] == ["$upload", "$retained"]
+    helper.upload.assert_awaited_once()
+
+    principal = journal_store.principal(journal_principal_id("research", research_id))
+    for ts, (event_id, sent) in enumerate(
+        zip(result["attachment_event_ids"], helper.room_send.await_args_list, strict=True),
+        start=20_000,
+    ):
+        content = sent.kwargs["content"]
+        assert content[TURN_RESTRICTIONS_KEY] == restrictions.derived().to_dict()
+        views = ingestion_timeline_views(
+            room_id=_ROOM_A,
+            source={
+                "type": "m.room.message",
+                "event_id": event_id,
+                "sender": helper_id,
+                "content": content,
+                "origin_server_ts": ts,
+            },
+            self_sender=research_id,
+            provenance=nio.TimelineEventProvenance.LIVE,
+            sender_is_managed=lambda sender: sender == helper_id,
+        )
+        assert views is not None
+        assert views[1] is not None
+        await principal.admit(*views)
+
+    watcher = _make_fake_bot(joined_rooms=[_ROOM_A])
+    watcher.conversation_reader = ConversationReader(store=principal, hydrator=hydrator)
+    watcher.client = make_matrix_client_mock(user_id=research_id)
+    watcher.client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [_member_state_source(user_id) for user_id in (_OWNER, helper_id, research_id)],
+        _ROOM_A,
+    )
+    watcher.client.room_send.side_effect = [nio.RoomSendResponse(f"$wake{i}", _ROOM_A) for i in range(2)]
+    store = ReactiveTriggerStore(runtime_paths)
+    store.create_trigger(
+        _room_message_rule(target_room_id=_ROOM_A, target_thread_id=None, include_bots=True),
+        initial_cursor=RoomCursor(created_ts=10_000, logical_event_id="$init"),
+    )
+    service = ReactiveTriggerService(
+        runtime_paths=runtime_paths,
+        config_provider=lambda: config,
+        bots=lambda: {"research": watcher},
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    await service.poll_room_messages_once()
+    await service.drain_due_firings_once()
+    sent = [call.kwargs["content"] for call in watcher.client.room_send.await_args_list]
+    assert {content[REACTIVE_TRIGGER_DEDUPE_KEY]: content[TURN_RESTRICTIONS_KEY] for content in sent} == dict.fromkeys(
+        result["attachment_event_ids"],
+        restrictions.derived().to_dict(),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_watch_room_inherits_denials_from_captioned_matrix_voice_message(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+) -> None:
+    """A captioned voice note with no companion text carries denials through a bot-inclusive watch."""
+    from mindroom.custom_tools.matrix_voice_message import MatrixVoiceMessageTools  # noqa: PLC0415
+    from mindroom.matrix.voice_message import PreparedVoiceAudio  # noqa: PLC0415
+
+    config, runtime_paths = _make_config(tmp_path, agent_users=[_OWNER], event_sources={})
+    config.agents["helper"] = AgentConfig(display_name="Helper")
+    ids = entity_ids(config, runtime_paths)
+    helper_id, research_id = ids["helper"].full_id, ids["research"].full_id
+    helper = make_matrix_client_mock(user_id=helper_id)
+    helper.upload.return_value = (nio.UploadResponse("mxc://localhost/voice"), None)
+    helper.room_send.return_value = nio.RoomSendResponse("$voice", _ROOM_A)
+    scope = GitHubPRScope("github", _OWNER, "helper", _ROOM_A, None, "1" * 64)
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}), scope)
+    hydrator = cast("ConversationHydrator", _FakeHydrator())
+    context = make_test_tool_runtime_context(
+        agent_name="helper",
+        requester_id=_OWNER,
+        target=MessageTarget.resolve(room_id=_ROOM_A, thread_id=None, reply_to_event_id=None),
+        client=helper,
+        config=config,
+        runtime_paths=runtime_paths,
+        conversation_reader=ConversationReader(
+            store=journal_store.principal(journal_principal_id("helper", helper_id)),
+            hydrator=hydrator,
+        ),
+        relations=make_relation_lookup(),
+        turn_restrictions=restrictions,
+    )
+    tool = MatrixVoiceMessageTools(api_key="sk-test", model="tts-test", base_url="https://voice.example")
+    prepared = PreparedVoiceAudio(audio_bytes=b"opus", mimetype="audio/ogg", duration_ms=1200, waveform=[512])
+    with (
+        tool_runtime_context(context),
+        patch.object(tool, "_speech_audio", new=AsyncMock(return_value=b"speech")),
+        patch("mindroom.custom_tools.matrix_voice_message.prepare_voice_audio_bytes", return_value=prepared),
+    ):
+        result = json.loads(await tool.matrix_voice_message("Read this aloud", caption="Voice reply"))
+    assert result["status"] == "ok", result
+    assert result["companion_event_id"] is None
+    helper.room_send.assert_awaited_once()
+    sent = helper.room_send.await_args.kwargs
+    content = sent["content"]
+    assert content["msgtype"] == "m.audio"
+    assert content["body"] == "Voice reply"
+    assert content["org.matrix.msc3245.voice"] == {}
+    assert content["org.matrix.msc1767.audio"] == {"duration": 1200, "waveform": [512]}
+    assert content[TURN_RESTRICTIONS_KEY] == restrictions.derived().to_dict()
+
+    principal = journal_store.principal(journal_principal_id("research", research_id))
+    views = ingestion_timeline_views(
+        room_id=_ROOM_A,
+        source={
+            "type": sent["message_type"],
+            "event_id": result["event_id"],
+            "sender": helper_id,
+            "content": content,
+            "origin_server_ts": 20_000,
+        },
+        self_sender=research_id,
+        provenance=nio.TimelineEventProvenance.LIVE,
+        sender_is_managed=lambda sender: sender == helper_id,
+    )
+    assert views is not None
+    assert views[1] is not None
+    await principal.admit(*views)
+
+    watcher = _make_fake_bot(joined_rooms=[_ROOM_A])
+    watcher.conversation_reader = ConversationReader(store=principal, hydrator=hydrator)
+    watcher.client = make_matrix_client_mock(user_id=research_id)
+    watcher.client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [_member_state_source(user_id) for user_id in (_OWNER, helper_id, research_id)],
+        _ROOM_A,
+    )
+    watcher.client.room_send.return_value = nio.RoomSendResponse("$wake", _ROOM_A)
+    store = ReactiveTriggerStore(runtime_paths)
+    store.create_trigger(
+        _room_message_rule(target_room_id=_ROOM_A, target_thread_id=None, include_bots=True),
+        initial_cursor=RoomCursor(created_ts=10_000, logical_event_id="$init"),
+    )
+    service = ReactiveTriggerService(
+        runtime_paths=runtime_paths,
+        config_provider=lambda: config,
+        bots=lambda: {"research": watcher},
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    await service.poll_room_messages_once()
+    await service.drain_due_firings_once()
+    watcher.client.room_send.assert_awaited_once()
+    wake = watcher.client.room_send.await_args.kwargs["content"]
+    assert wake[REACTIVE_TRIGGER_DEDUPE_KEY] == result["event_id"]
+    assert wake[TURN_RESTRICTIONS_KEY] == restrictions.derived().to_dict()

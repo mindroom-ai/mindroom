@@ -30,6 +30,7 @@ from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY, parse_thread_mode
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.timestamp_formatting import normalize_timestamp_ms
 from mindroom.turn_record import SourceDisposition, SourceEventMetadata, TurnRecord
+from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.turns.facts import command_for, source_disposition_for
 
 if TYPE_CHECKING:
@@ -391,8 +392,9 @@ def _batch_facts(ordered_pending_events: list[PendingEvent]) -> IngressFacts:
 
     Sender, requester evidence, and target come from the latest event; the source
     kind is the highest-priority modality (voice, then image, then media); the
-    first relayed original sender applies; the deepest hook chain counts. A batch
-    runs as one requester and one hook, so a mix of either is a gate bug.
+    first relayed original sender applies; the deepest hook chain counts. Every
+    event contributes its restrictions. A batch runs as one requester and one
+    hook, so a mix of either is a gate bug.
     """
     latest = ordered_pending_events[-1].facts
     if len({pending_event.facts.run_identity for pending_event in ordered_pending_events}) != 1:
@@ -417,6 +419,7 @@ def _batch_facts(ordered_pending_events: list[PendingEvent]) -> IngressFacts:
             None,
         ),
         message_received_depth=max(event.facts.message_received_depth for event in ordered_pending_events),
+        restrictions=TurnRestrictions.combine(event.facts.restrictions for event in ordered_pending_events),
     )
 
 

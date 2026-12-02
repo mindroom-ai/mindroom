@@ -34,6 +34,7 @@ from mindroom.constants import (
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,
+    TURN_RESTRICTIONS_KEY,
 )
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active
@@ -66,6 +67,7 @@ from mindroom.matrix.journal_ingress import (
 )
 from mindroom.pending_event_worker import _BATCH_SIZE, _MAX_RETRY_DELAY_SECONDS, PendingEventWorker
 from mindroom.response_lifecycle import ResponseLifecycleCoordinator, response_lifecycle_reservation_context
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY
 from tests.approval_card_helpers import resolve_card_event
 from tests.approval_continuation_helpers import claim_continuation
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, parsed_route, request_envelope
@@ -5501,34 +5503,32 @@ class TestRouteDispatch:
         assert delivered.source[ROUTE_EVENT_TYPE] == ["$earlier", "$question"]
 
     @pytest.mark.parametrize(
-        ("hook_source", "preserved"),
+        ("hook_source", "denied"),
         [
-            pytest.param("event_source:slack", True, id="slack-watch"),
-            pytest.param("event_source:github:gh", True, id="github-watch"),
-            pytest.param("github_pr:poll", True, id="pr-watch"),
-            pytest.param("plugin/hook", False, id="arbitrary-hook"),
-            pytest.param(["github_pr:poll"], False, id="non-string"),
+            pytest.param("event_source:slack", [AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY], id="slack-watch"),
+            pytest.param("event_source:github:gh", [AUTOMATION_WRITE_CAPABILITY], id="github-watch"),
+            pytest.param("github_pr:poll", [AUTOMATION_WRITE_CAPABILITY], id="pr-watch"),
+            pytest.param("plugin/hook", [], id="arbitrary-hook"),
+            pytest.param(["github_pr:poll"], [], id="non-string"),
         ],
     )
-    async def test_route_normalization_preserves_only_watch_hook_provenance(
+    async def test_route_normalization_converts_only_watch_hooks_to_denials(
         self,
         alice: PrincipalStore,
         hook_source: object,
-        preserved: bool,
+        denied: list[str],
     ) -> None:
-        """Watch restrictions survive routing, but arbitrary hooks do not gain ownership of the message."""
-        event = route_event(
-            "$route",
-            extra_content={HOOK_SOURCE_KEY: hook_source},
-        )
+        """Legacy watch hooks become denials without forwarding the label or granting a PR exception."""
+        event = route_event("$route", extra_content={HOOK_SOURCE_KEY: hook_source})
 
         [delivered] = await self._delivered(alice, event)
 
         content = delivered.source["content"]
-        if preserved:
-            assert content[HOOK_SOURCE_KEY] == hook_source
+        assert HOOK_SOURCE_KEY not in content
+        if denied:
+            assert content[TURN_RESTRICTIONS_KEY] == {"denied": denied}
         else:
-            assert HOOK_SOURCE_KEY not in content
+            assert TURN_RESTRICTIONS_KEY not in content
 
     async def test_a_message_that_carries_the_mark_of_a_route_reaches_its_callback_without_it(
         self,

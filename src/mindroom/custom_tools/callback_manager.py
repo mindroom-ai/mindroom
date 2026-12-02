@@ -16,7 +16,6 @@ from mindroom.custom_tools.external_trigger_context import (
     require_external_trigger_owner_context,
 )
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
-from mindroom.event_sources import is_event_source_watch_turn
 from mindroom.external_triggers.auth import mint_trigger_capability
 from mindroom.external_triggers.store import (
     ExternalTriggerStore,
@@ -25,10 +24,11 @@ from mindroom.external_triggers.store import (
 )
 from mindroom.runtime_state import get_api_server_address
 from mindroom.tool_system.agent_tools import resolve_agent_tools
-from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.worker_routing import shared_storage_root
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY
 from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.runtime import worker_visible_storage_root
 
@@ -53,19 +53,20 @@ class CallbackManagerTools(Toolkit):
     """Mint a script that wakes this agent when a background task finishes."""
 
     def __init__(self) -> None:
-        super().__init__(name="callback_manager", tools=[self.mint_callback])
+        super().__init__(name="callback_manager")
 
     @staticmethod
     def _context() -> ToolRuntimeContext:
         context = require_external_trigger_owner_context("Callback manager")
-        if is_event_source_watch_turn(context.hook_source):
-            msg = "Ask me in a new message to create callbacks."
-            raise ExternalTriggerContextError(msg)
         if not context.config.triggers.enabled:
             msg = "Callback manager requires external triggers to be enabled."
             raise ExternalTriggerContextError(msg)
         return context
 
+    @tool(
+        required_capability=AUTOMATION_WRITE_CAPABILITY,
+        capability_error_formatter=lambda message: custom_tool_payload("callback_manager", "error", message=message),
+    )
     def mint_callback(self, label: str) -> str:
         """Create a single-use script for one background task.
 

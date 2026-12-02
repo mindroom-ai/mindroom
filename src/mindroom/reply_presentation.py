@@ -37,6 +37,7 @@ from mindroom.tool_system.events import (
     remap_visible_tool_marker_indices,
     serialize_tool_trace,
 )
+from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, parse_turn_restrictions
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -109,12 +110,21 @@ class Presentation:
     show_tool_calls: bool = True
     # Frozen provisional, status-less io.mindroom.ai_run payload last shown on this reply.
     ai_run: Mapping[str, Any] | None = None
+    turn_restrictions: TurnRestrictions = UNRESTRICTED
 
     def __post_init__(self) -> None:
-        """Keep the trailing note a note."""
+        """Keep the trailing note a note and never carry the turn's allowance into its output."""
         if self.trailing_note is not None and self.trailing_note.kind != "note":
             msg = "A reply's trailing note must be a note segment"
             raise ValueError(msg)
+        derived = self.turn_restrictions.derived()
+        if derived is not self.turn_restrictions:
+            object.__setattr__(self, "turn_restrictions", derived)
+
+    def with_turn_restrictions(self, *restrictions: TurnRestrictions) -> Presentation:
+        """Keep denials from the turn and any work this reply retains."""
+        combined = TurnRestrictions.combine((self.turn_restrictions, *restrictions)).derived()
+        return self if combined == self.turn_restrictions else replace(self, turn_restrictions=combined)
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,6 +337,8 @@ def encode_presentation(presentation: Presentation) -> str:
         encoded["trailing_note"] = _encode_segment(presentation.trailing_note)
     if presentation.ai_run is not None:
         encoded["ai_run"] = dict(presentation.ai_run)
+    if (restrictions := presentation.turn_restrictions.to_dict()) is not None:
+        encoded["turn_restrictions"] = restrictions
     return json.dumps(encoded, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
 
 
@@ -359,4 +371,8 @@ def decode_presentation(stored: str) -> Presentation:
         placeholder=placeholder,
         show_tool_calls=show_tool_calls,
         ai_run=cast("dict[str, Any] | None", ai_run),
+        # An absent field has no denials; a present null is malformed just like any other invalid payload.
+        turn_restrictions=(
+            parse_turn_restrictions(data["turn_restrictions"] or {}) if "turn_restrictions" in data else UNRESTRICTED
+        ),
     )
