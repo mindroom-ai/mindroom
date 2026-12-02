@@ -190,7 +190,6 @@ class NativeDesktopConfig:
         controller: PinnedMatrixDevice | None = None,
         allowed_requester_ids: tuple[str, ...] | None = None,
         allowed_agent_names: tuple[str, ...] | None = None,
-        pairing_id: str | None = None,
     ) -> None:
         """Accept either multi-controller entries or single-controller fields."""
         resolved_controllers = _resolve_controllers(
@@ -198,7 +197,6 @@ class NativeDesktopConfig:
             controller=controller,
             allowed_requester_ids=allowed_requester_ids,
             allowed_agent_names=allowed_agent_names,
-            pairing_id=pairing_id,
             enabled=enabled,
         )
         object.__setattr__(self, "revision", revision)
@@ -580,43 +578,37 @@ def _resolve_controllers(
     controller: PinnedMatrixDevice | None,
     allowed_requester_ids: tuple[str, ...] | None,
     allowed_agent_names: tuple[str, ...] | None,
-    pairing_id: str | None,
     enabled: bool,
 ) -> tuple[NativeControllerEntry, ...]:
     resolved = () if controllers is None else tuple(controllers)
-    if any(value is not None for value in (controller, allowed_requester_ids, allowed_agent_names, pairing_id)):
+    if controller is not None or allowed_requester_ids is not None or allowed_agent_names is not None:
         if not resolved:
             if controller is None:
                 raise NativeConfigError(
                     "invalid_request",
-                    "Native desktop controller must be set when controller allowlists or a pairing ID are provided.",
+                    "Native desktop controller must be set when controller allowlists are provided.",
                 )
             resolved = (
                 NativeControllerEntry(
                     controller=controller,
                     allowed_requester_ids=() if allowed_requester_ids is None else allowed_requester_ids,
                     allowed_agent_names=() if allowed_agent_names is None else allowed_agent_names,
-                    pairing_id=pairing_id,
                 ),
             )
         else:
             primary = resolved[0]
-            updated = NativeControllerEntry(
-                controller=primary.controller if controller is None else controller,
-                allowed_requester_ids=(
-                    primary.allowed_requester_ids if allowed_requester_ids is None else allowed_requester_ids
+            resolved = (
+                NativeControllerEntry(
+                    controller=primary.controller if controller is None else controller,
+                    allowed_requester_ids=(
+                        primary.allowed_requester_ids if allowed_requester_ids is None else allowed_requester_ids
+                    ),
+                    allowed_agent_names=(
+                        primary.allowed_agent_names if allowed_agent_names is None else allowed_agent_names
+                    ),
                 ),
-                allowed_agent_names=primary.allowed_agent_names if allowed_agent_names is None else allowed_agent_names,
-                pairing_id=pairing_id,
+                *resolved[1:],
             )
-            if (
-                pairing_id is None
-                and updated.controller == primary.controller
-                and updated.allowed_requester_ids == primary.allowed_requester_ids
-                and updated.allowed_agent_names == primary.allowed_agent_names
-            ):
-                updated = primary
-            resolved = (updated, *resolved[1:])
     return _validate_controllers(resolved, enabled=enabled)
 
 

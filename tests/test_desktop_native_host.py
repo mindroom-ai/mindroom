@@ -2693,6 +2693,60 @@ async def test_upsert_and_remove_controller_actions(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("target_index", [0, 1], ids=["primary", "secondary"])
+async def test_live_repair_revokes_only_target_grants(
+    offline_runtime_session: _OfflineMatrix,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target_index: int,
+) -> None:
+    _enable_primary_screen_offline(monkeypatch)
+    devices = (
+        PinnedMatrixDevice("@controller:example.org", "DEVICE", "key"),
+        PinnedMatrixDevice("@controller2:example.org", "DEVICE2", "key2"),
+    )
+    keys = [controller_journal_key(device) for device in devices]
+    host = _offline_host(tmp_path, offline_runtime_session)
+    payload = _config_payload() | {
+        "allowed_app_ids": ["primary-screen"],
+        "files": {"roots": []},
+        "shell": {"enabled": True},
+    }
+    await host.handle(_request("configure", expected_revision=0, config=payload))
+    await host.handle(_upsert_request(1, devices[1]))
+    await host.handle(_request("start"))
+    try:
+        for key in keys:
+            await host.handle(_request("grant_control", until_revoked=True, scope="computer", controller_key=key))
+            await host.handle(_request("grant_shell", until_revoked=True, controller_key=key))
+        before = host.status()
+        for key in keys:
+            assert before["authority"]["controllers"][key]["control_available"] is True
+            assert before["shell"]["controllers"][key]["auto_approve_until_revoked"] is True
+
+        old_entry = before["config"]["controllers"][target_index]
+        updated = await host.handle(
+            _upsert_request(
+                2,
+                devices[target_index],
+                requester_ids=old_entry["allowed_requester_ids"],
+                agent_names=old_entry["allowed_agent_names"],
+            ),
+        )
+        status = updated["status"]
+        assert [entry["controller_key"] for entry in status["config"]["controllers"]] == keys
+        assert status["config"]["controllers"][target_index]["pairing_id"] != old_entry["pairing_id"]
+        other_key = keys[1 - target_index]
+        target_key = keys[target_index]
+        assert status["authority"]["controllers"][target_key]["control_available"] is False
+        assert status["shell"]["controllers"][target_key]["auto_approve_until_revoked"] is False
+        assert status["authority"]["controllers"][other_key] == before["authority"]["controllers"][other_key]
+        assert status["shell"]["controllers"][other_key] == before["shell"]["controllers"][other_key]
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_grant_control_and_shell_accept_optional_controller_key(
     offline_runtime_session: _OfflineMatrix,
     tmp_path: Path,

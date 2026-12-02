@@ -446,25 +446,22 @@ class NativeDesktopHost:
                         "controller": parameters.get("controller"),
                         "allowed_requester_ids": parameters.get("allowed_requester_ids"),
                         "allowed_agent_names": parameters.get("allowed_agent_names"),
-                        "pairing_id": new_pairing_id(),
                     },
                 )
                 try:
                     check_controller_binding(self._runtime_paths.storage_root, entry.controller)
                 except DesktopCommandJournalError as exc:
                     raise NativeProtocolError("invalid_request", str(exc)) from exc
-                updated = (
-                    self._config.with_upserted_controller(entry)
-                    if self._config is not None
-                    else NativeDesktopConfig(
+                current = self._config
+                if current is None:
+                    current = NativeDesktopConfig(
                         revision=0,
                         enabled=False,
-                        controllers=(entry,),
                         allowed_app_ids=(),
                         capture=NativeCaptureConfig(),
                         browser=NativeBrowserConfig(),
                     )
-                )
+                updated = current.with_upserted_controller(entry)
                 if expected_revision != updated.revision:
                     raise NativeProtocolError(
                         "revision_conflict",
@@ -991,7 +988,7 @@ class NativeBridgeRuntime:
         await self._required_session().verify_controller(entry.controller)
 
     def update_controllers(self, config: NativeDesktopConfig) -> dict[str, object]:
-        """Hot-reload live bridge controllers from saved config without dropping handles."""
+        """Hot-reload live bridge controllers from saved config without restarting the session."""
         session = self._required_session()
         self._config = config
         return session.update_controllers(config)

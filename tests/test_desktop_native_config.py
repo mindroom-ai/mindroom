@@ -424,19 +424,6 @@ def test_rejects_invalid_pairing_ids(pairing_id: object) -> None:
             NativeDesktopConfig.from_payload(payload)
 
 
-def test_primary_overrides_preserve_pairing_id_only_for_unchanged_scope() -> None:
-    config = NativeDesktopConfig.from_payload(_payload(pairing_id="pair-a"))
-    assert replace(config, controller=config.controller).controllers == config.controllers
-    for updated in (
-        replace(config, controller=PinnedMatrixDevice("@controller:example.org", "NEW", "new-key")),
-        replace(config, allowed_requester_ids=("@other:example.org",)),
-        replace(config, allowed_agent_names=("other",)),
-    ):
-        assert updated.controllers[0].pairing_id is None
-    explicit = replace(config, allowed_agent_names=("other",), pairing_id="pair-b")
-    assert explicit.controllers[0].pairing_id == "pair-b"
-
-
 def test_v2_roundtrip_and_upsert_remove_controller(tmp_path: Path) -> None:
     path = native_config_path(tmp_path)
     first = NativeControllerEntry(
