@@ -554,12 +554,16 @@ async def test_judge_backend_without_credentials_denies(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("probability", "action"), [(0.65, "send"), (0.59, "revise")])
+@pytest.mark.parametrize(
+    ("probability", "action", "restrict"),
+    [(0.65, "send", False), (0.59, "revise", False), (0.65, "deny", True)],
+)
 async def test_probability_judge_threshold_is_applied_once(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     probability: float,
     action: str,
+    restrict: bool,
 ) -> None:
     """The contact threshold decides whether a probability sends or revises the message."""
     config, paths = _config(
@@ -569,7 +573,13 @@ async def test_probability_judge_threshold_is_applied_once(
         process_env={"TYPESAFE_API_KEY": "key"},
     )
 
+    if restrict:
+        config.agents["mind_alice"].allow_ai_tags = []
+
+    requests = []
+
     async def post(_self: JudgmentClient, body: bytes) -> bytes:
+        requests.append(body)
         assert json.loads(body)["questions"][_CONTACT_RULES_QUESTION_ID]["type"] == "noul"
         return json.dumps(
             {
@@ -584,6 +594,7 @@ async def test_probability_judge_threshold_is_applied_once(
     verdict = await _check(_tool_context(config, paths))
 
     assert verdict.action == action
+    assert len(requests) == (0 if restrict else 1)
 
 
 @pytest.mark.asyncio

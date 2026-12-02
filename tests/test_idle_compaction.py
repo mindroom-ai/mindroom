@@ -18,6 +18,7 @@ from pydantic import ValidationError
 from structlog.contextvars import get_contextvars, merge_contextvars
 from structlog.testing import capture_logs
 
+from mindroom.ai_policy import AIPolicyError
 from mindroom.bot import AgentBot
 from mindroom.coalescing.gate import CoalescingGate
 from mindroom.config.agent import AgentConfig, TeamConfig
@@ -59,6 +60,7 @@ from mindroom.orchestration.idle_compaction_runtime import IdleCompactionService
 from mindroom.providers.identity import model_identity
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
+from mindroom.providers.registry import build_model_provider
 from mindroom.response_lifecycle import ResponseLifecycleCoordinator
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.types import ConversationSession
@@ -906,6 +908,33 @@ async def test_ineligible_snapshot_never_sends(
     assert not case.xml.requests
     assert _stored(store).summary is None
     assert not case.service._pending
+
+
+@pytest.mark.asyncio
+async def test_idle_compaction_uses_the_live_agent_zone(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even a cache-warm, otherwise eligible fork cannot send outside the agent's live zone."""
+    case = idle_compaction_env
+    store = case.seed()
+    case.note()
+    case.config.agents["agent"].allow_ai_tags = []
+    denials: list[AIPolicyError] = []
+
+    def build(*args: object, **kwargs: object) -> ModelProvider:
+        try:
+            return build_model_provider(*args, **kwargs)
+        except AIPolicyError as error:
+            denials.append(error)
+            raise
+
+    monkeypatch.setattr("mindroom.providers.registry.build_model_provider", build)
+    case.now += 225
+    await case.due()
+    [denial] = denials
+    assert denial.scope == "agents.agent"
+    assert _stored(store).summary is None
 
 
 @pytest.mark.asyncio

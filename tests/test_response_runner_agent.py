@@ -162,6 +162,7 @@ from tests.threading_helpers import seed_thread_history
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Sequence
+    from contextvars import Context
     from pathlib import Path
 
     from mindroom.bot import AgentBot
@@ -2766,8 +2767,9 @@ class TestAgentBot(AgentBotTestBase):
             name: str,
             error_handler: object | None = None,  # noqa: ARG001
             owner: object | None = None,  # noqa: ARG001
+            context: Context | None = None,
         ) -> asyncio.Task[None]:
-            task: asyncio.Task[None] = asyncio.create_task(coro, name=name)
+            task: asyncio.Task[None] = asyncio.create_task(coro, name=name, context=context)
             scheduled_tasks.append(task)
             scheduled_names.append(name)
             return task
@@ -2898,8 +2900,9 @@ class TestAgentBot(AgentBotTestBase):
             name: str,
             error_handler: object | None = None,  # noqa: ARG001
             owner: object | None = None,  # noqa: ARG001
+            context: Context | None = None,
         ) -> asyncio.Task[None]:
-            task: asyncio.Task[None] = asyncio.create_task(coro, name=name)
+            task: asyncio.Task[None] = asyncio.create_task(coro, name=name, context=context)
             scheduled_tasks.append(task)
             scheduled_names.append(name)
             return task
