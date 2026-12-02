@@ -166,6 +166,27 @@ spec:
           volumeMounts:
             - name: {{ include "mindroom-runtime.storageVolumeName" . }}
               mountPath: {{ .Values.storage.mountPath }}
+        # Kubelet waits for the TCP bind before starting the sandbox runner.
+        - name: api-proxy
+          restartPolicy: Always
+          image: {{ include "mindroom-runtime.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["tini", "--", "/app/.venv/bin/python", "-P", "-s", "-m", "mindroom.api.tcp_uds_proxy", "--listen-host", {{ .Values.runtime.apiHost | quote }}, "--listen-port", {{ .Values.runtime.apiPort | quote }}, "--uds", "/run/mindroom-api/api.sock"]
+          startupProbe:
+            tcpSocket: { port: {{ .Values.runtime.apiPort }} }
+            periodSeconds: 1
+            timeoutSeconds: 2
+            failureThreshold: 30
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { cpu: 100m, memory: 128Mi }
+          volumeMounts:
+            - name: api-socket
+              mountPath: /run/mindroom-api
         {{- end }}
       {{- end }}
       containers:
@@ -181,6 +202,10 @@ spec:
             - {{ .Values.runtime.apiHost | quote }}
             - --api-port
             - {{ .Values.runtime.apiPort | quote }}
+            {{- if eq .Values.workers.backend "static_runner" }}
+            - --api-uds
+            - /run/mindroom-api/api.sock
+            {{- end }}
             {{- if $bootstrap.path }}
             - --bootstrap-config-bundle
             - {{ $bootstrap.path | quote }}
@@ -516,6 +541,10 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
           volumeMounts:
+            {{- if eq .Values.workers.backend "static_runner" }}
+            - name: api-socket
+              mountPath: /run/mindroom-api
+            {{- end }}
             {{- if $usesConfigMapConfig }}
             - name: config
               mountPath: {{ .Values.config.mountPath }}
@@ -668,6 +697,8 @@ spec:
             name: {{ include "mindroom-runtime.approvedEgressConfigMapName" . }}
         {{- end }}
         {{- if eq .Values.workers.backend "static_runner" }}
+        - name: api-socket
+          emptyDir: { sizeLimit: 1Mi }
         - name: sandbox-workspace
           emptyDir: {}
         {{- end }}

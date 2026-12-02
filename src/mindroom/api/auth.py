@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import html
 import importlib
 import json
@@ -90,6 +92,9 @@ _used_platform_sso_ticket_ids: dict[str, int] = {}
 _HTTPS_STANDALONE_AUTH_COOKIE_NAME = "__Host-mindroom_api_key"
 # Browsers keep a `__Host-` cookie only when it is Secure, which they refuse to store over plain HTTP.
 _PLAIN_HTTP_STANDALONE_AUTH_COOKIE_NAME = "mindroom_api_key"
+_STANDALONE_SESSION_MAX_AGE_SECONDS = 12 * 3600
+# A restart invalidates every standalone dashboard session.
+_STANDALONE_SESSION_SIGNING_KEY = secrets.token_bytes(32)
 # Set only by server code; ASGI scope keys cannot come from the client.
 _CONNECTIONS_SESSION_FLOW_SCOPE_KEY = "mindroom.connections_session_flow"
 # Each Connections page names the account it shows, so a stale tab cannot act as the browser's new account.
@@ -395,10 +400,8 @@ def _init_supabase_auth(
 
 def _extract_bearer_token(authorization: str | None) -> str | None:
     """Return the bearer token value from an Authorization header."""
-    if not authorization or not authorization.startswith("Bearer "):
-        return None
-    token = authorization.removeprefix("Bearer ").strip()
-    return token or None
+    scheme, _, token = (authorization or "").partition(" ")
+    return (token.strip() or None) if scheme.lower() == "bearer" else None
 
 
 def _validated_trusted_upstream_email_to_matrix_template(settings: _TrustedUpstreamAuthSettings) -> str | None:
@@ -1245,13 +1248,14 @@ async def authenticate_user(request: Request, authorization: str | None = Header
     if auth_state.supabase_auth is None:
         mindroom_api_key = auth_state.settings.mindroom_api_key
         if mindroom_api_key:
-            token = (
-                _extract_bearer_token(authorization) or request.cookies.get(_standalone_auth_cookie(request)) or None
-            )
-            if token is None:
-                raise HTTPException(status_code=401, detail="Missing or invalid credentials")
-            if not _api_key_matches(token, mindroom_api_key):
-                raise HTTPException(status_code=401, detail="Invalid API key")
+            bearer = _extract_bearer_token(authorization)
+            if bearer is not None:
+                if not _api_key_matches(bearer, mindroom_api_key):
+                    raise HTTPException(status_code=401, detail="Invalid API key")
+            else:
+                cookie = request.cookies.get(_standalone_auth_cookie(request), "")
+                if not _standalone_session_matches(cookie, mindroom_api_key):
+                    raise HTTPException(status_code=401, detail="Missing or invalid credentials")
             _require_browser_mutation_origin(request, authorization)
         else:
             # Without a credential, only where the request comes from authorizes it.
@@ -1285,6 +1289,18 @@ def _standalone_auth_cookie(request: Request) -> str:
     return _PLAIN_HTTP_STANDALONE_AUTH_COOKIE_NAME if plain_http else _HTTPS_STANDALONE_AUTH_COOKIE_NAME
 
 
+def _standalone_session_signature(expires_at: str, api_key: str) -> str:
+    key_digest = hashlib.sha256(api_key.encode(errors="surrogatepass")).digest()
+    return hmac.digest(_STANDALONE_SESSION_SIGNING_KEY, key_digest + expires_at.encode(), "sha256").hex()
+
+
+def _standalone_session_matches(token: str, api_key: str) -> bool:
+    expires_at, _, signature = token.partition(".")
+    if not signature or not _api_key_matches(signature, _standalone_session_signature(expires_at, api_key)):
+        return False
+    return time.time() < int(expires_at)
+
+
 @router.post("/api/auth/session", include_in_schema=False)
 async def create_auth_session(request: Request, payload: _AuthSessionRequest, response: Response) -> dict[str, bool]:
     """Set a same-origin cookie for standalone dashboard auth."""
@@ -1297,9 +1313,11 @@ async def create_auth_session(request: Request, payload: _AuthSessionRequest, re
         raise HTTPException(status_code=401, detail="Invalid API key")
 
     cookie = _standalone_auth_cookie(request)
+    expires_at = str(int(time.time()) + _STANDALONE_SESSION_MAX_AGE_SECONDS)
     response.set_cookie(
         key=cookie,
-        value=payload.api_key,
+        value=f"{expires_at}.{_standalone_session_signature(expires_at, mindroom_api_key)}",
+        max_age=_STANDALONE_SESSION_MAX_AGE_SECONDS,
         path="/",
         secure=cookie == _HTTPS_STANDALONE_AUTH_COOKIE_NAME,
         httponly=True,

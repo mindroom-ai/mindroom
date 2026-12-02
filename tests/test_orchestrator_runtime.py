@@ -1095,6 +1095,7 @@ class TestAgentBot(AgentBotTestBase):
             ANY,
             host="127.0.0.1",
             port=0,
+            uds=None,
             log_level="info",
             ws="websockets-sansio",
         )
@@ -1803,8 +1804,11 @@ class TestAgentBot(AgentBotTestBase):
             _log_level: str,
             orchestrator: object,
             shutdown_requested: asyncio.Event,
+            *,
+            api_uds: Path | None,
         ) -> None:
             assert orchestrator is mock_orchestrator
+            assert api_uds == tmp_path / "api.sock"
             shutdown_requested.set()
             api_shutdown_started.set()
             try:
@@ -1833,6 +1837,7 @@ class TestAgentBot(AgentBotTestBase):
                     api=True,
                     api_host="127.0.0.1",
                     api_port=0,
+                    api_uds=tmp_path / "api.sock",
                 ),
             )
             try:
@@ -1872,8 +1877,11 @@ class TestAgentBot(AgentBotTestBase):
             _log_level: str,
             orchestrator: object,
             shutdown_requested: asyncio.Event,
+            *,
+            api_uds: Path | None,
         ) -> None:
             assert orchestrator is mock_orchestrator
+            assert api_uds is None
             shutdown_requested.set()
 
         async def _blocked_auxiliary_task(*_args: object, **_kwargs: object) -> None:

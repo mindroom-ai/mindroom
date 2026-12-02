@@ -141,6 +141,9 @@ On a hosted install, the dashboard becomes available after pairing is approved.
 │                                    [default: 8765]                                     │
 │ --api-host                TEXT     Host for the bundled dashboard/API server           │
 │                                    [default: 0.0.0.0]                                  │
+│ --api-uds                 PATH     Listen on this Unix socket instead of TCP, for      │
+│                                    deployments with a TCP proxy.                       │
+│                                    [env var: MINDROOM_API_UDS]                         │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Deployment ───────────────────────────────────────────────────────────────────────────╮
 │ --bootstrap-config-bundle                 PATH  Initialize the selected config         │

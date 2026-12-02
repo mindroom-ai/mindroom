@@ -4178,6 +4178,10 @@ depends_on = ["mindroom.startup_errors"]
 visibility = ["mindroom.cli.main", "mindroom.orchestrator"]
 
 [[modules]]
+path = "mindroom.api.tcp_uds_proxy"
+depends_on = []
+
+[[modules]]
 path = "mindroom.api.skills"
 depends_on = [
     "mindroom.constants",
