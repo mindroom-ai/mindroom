@@ -181,6 +181,13 @@ def run(
         help="Host for the bundled dashboard/API server",
         rich_help_panel="Dashboard",
     ),
+    api_socket_holder: Path | None = typer.Option(  # noqa: B008
+        None,
+        "--api-socket-holder",
+        envvar="MINDROOM_API_SOCKET_HOLDER",
+        help="Borrow the API TCP listeners from a socket holder at this Unix control socket.",
+        rich_help_panel="Dashboard",
+    ),
     bootstrap_config_bundle: Path | None = typer.Option(  # noqa: B008
         None,
         help="Initialize the selected config directory from this bundle only when the directory is absent.",
@@ -208,11 +215,12 @@ def run(
         and api
         and api_host == DEFAULT_API_HOST
         and api_port == DEFAULT_API_PORT
+        and api_socket_holder is None
     )
     if service and not plain_run:
         typer.echo(
             "--service runs a plain `mindroom run`, so it cannot be combined with "
-            "--config, --storage-path, --no-api, --api-host, or --api-port.",
+            "--config, --storage-path, --no-api, --api-host, --api-port, or --api-socket-holder.",
             err=True,
         )
         raise typer.Exit(2)
@@ -253,7 +261,14 @@ def run(
 
             # Container health probes must see a live process while the run waits for a human to approve it.
             probes = (
-                serve_startup_probes(api_host, api_port, detail="Waiting for local pairing approval") if api else None
+                serve_startup_probes(
+                    api_host,
+                    api_port,
+                    detail="Waiting for local pairing approval",
+                    socket_holder=api_socket_holder,
+                )
+                if api
+                else None
             )
             with probes or nullcontext():
                 cli_connect.pair_local_install(
@@ -281,6 +296,7 @@ def run(
             api=api,
             api_port=api_port,
             api_host=api_host,
+            api_socket_holder=api_socket_holder,
             runtime_paths=None if paired else runtime_paths,
         ),
     )
@@ -336,6 +352,7 @@ async def _run(
     api: bool,
     api_port: int,
     api_host: str,
+    api_socket_holder: Path | None = None,
     runtime_paths: RuntimePaths | None = None,
 ) -> None:
     """Run the multi-agent system with friendly error handling."""
@@ -375,6 +392,7 @@ async def _run(
             api=api,
             api_port=api_port,
             api_host=api_host,
+            api_socket_holder=api_socket_holder,
         )
     except KeyboardInterrupt:
         console.print("\nStopped")

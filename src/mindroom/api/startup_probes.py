@@ -11,10 +11,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
+from mindroom.api.api_socket_holder import borrow_listening_sockets
 from mindroom.startup_errors import PermanentStartupError
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from pathlib import Path
 
 
 class _ProbeHandler(BaseHTTPRequestHandler):
@@ -47,7 +49,7 @@ class _ProbeServer(ThreadingHTTPServer):
     def __init__(self, family: socket.AddressFamily, address: tuple, detail: str) -> None:
         self.address_family = family
         self.detail = detail
-        # The caller binds, so an address this host has not configured can be skipped.
+        # The caller either binds the socket or replaces it with a borrowed listener.
         super().__init__(address, _ProbeHandler, bind_and_activate=False)
 
     def server_bind(self) -> None:
@@ -57,8 +59,35 @@ class _ProbeServer(ThreadingHTTPServer):
         super().server_bind()
 
 
+def _start_probe_server(server: _ProbeServer, servers: ExitStack) -> None:
+    threading.Thread(target=server.serve_forever, name="startup_probes", daemon=True).start()
+    servers.callback(server.shutdown)
+
+
+def _start_borrowed_probes(socket_holder: str | Path, detail: str, servers: ExitStack) -> None:
+    try:
+        borrowed = servers.enter_context(borrow_listening_sockets(socket_holder))
+        for sock in borrowed.sockets:
+            # Uvicorn leaves the underlying open file description nonblocking across restarts.
+            sock.setblocking(True)
+            server = _ProbeServer(sock.family, sock.getsockname(), detail)
+            server.socket.close()
+            server.socket = sock
+            servers.callback(server.server_close)
+            _start_probe_server(server, servers)
+    except OSError as exc:
+        msg = f"Cannot borrow API listeners from {socket_holder} ({exc.strerror or exc}); check --api-socket-holder."
+        raise PermanentStartupError(msg) from exc
+
+
 @contextmanager
-def serve_startup_probes(host: str, port: int, *, detail: str) -> Iterator[None]:
+def serve_startup_probes(
+    host: str,
+    port: int,
+    *,
+    detail: str,
+    socket_holder: str | Path | None = None,
+) -> Iterator[None]:
     """Serve `/api/health` and a `/api/ready` not ready for ``detail`` on the API address until the block exits.
 
     Container probes then see a live process that is waiting, for pairing or for the conversation storage conversion,
@@ -66,6 +95,10 @@ def serve_startup_probes(host: str, port: int, *, detail: str) -> Iterator[None]
     before the wait.
     """
     with ExitStack() as servers:
+        if socket_holder is not None:
+            _start_borrowed_probes(socket_holder, detail, servers)
+            yield
+            return
         try:
             # Bind every resolved address in resolver order, as the real API server does,
             # so `localhost` answers on both loopbacks.
@@ -94,8 +127,7 @@ def serve_startup_probes(host: str, port: int, *, detail: str) -> Iterator[None]
                         continue
                     raise
                 server.server_activate()
-                threading.Thread(target=server.serve_forever, name="startup_probes", daemon=True).start()
-                servers.callback(server.shutdown)
+                _start_probe_server(server, servers)
                 listening += 1
             if not listening:
                 raise OSError(errno.EADDRNOTAVAIL, "could not bind on any resolved address")  # noqa: TRY301
