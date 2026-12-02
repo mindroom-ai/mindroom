@@ -25,6 +25,7 @@ from mindroom.history.compaction import (
     projected_messages_transcript,
     scope_usage_recorder,
 )
+from mindroom.history.context_gauge import append_context_gauge
 from mindroom.history.conversation_text import is_own_thread_message
 from mindroom.history.message_content import has_in_turn_fallback
 from mindroom.history.policy import resolve_history_preparation_inputs
@@ -52,7 +53,6 @@ from mindroom.history.tool_pruning import (
 )
 from mindroom.history.types import owner_scope
 from mindroom.hooks import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
-from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.messages import (
     is_consumable_runtime_event,
     is_media_follow_up,
@@ -75,7 +75,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.history.request_size import RequestSize, RequestSizer
     from mindroom.history.summary_call import SummaryUsageRecorder
-    from mindroom.history.tool_output_lookup import ToolOutputReader
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import (
         CompactionLifecycle,
@@ -88,7 +87,6 @@ if TYPE_CHECKING:
         ResolvedReplayPlan,
     )
     from mindroom.llm.messages import Message
-    from mindroom.llm.prompt_cache import PromptCacheState
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.run_storage import RunStorage
@@ -128,10 +126,14 @@ class _MidTurnCompaction:
     pruned_tool_output_version: int
     on_handoff_folded: Callable[[], None] | None = None
     compact_context_available: bool = False
-    gauge_emitted: bool = False
     # Set when compaction failed or cannot bring the request under the limit; this run is not compacted again. An
     # approval resume builds a new hook, so it may try once more.
     stopped: bool = False
+
+    def maybe_emit_gauge(self, state: LoopState, size: RequestSize, *, trigger: int, limit: int | None) -> None:
+        # A member's compact_context call compacts the team leader's request, not its own.
+        if self.compact_context_available and state.run.history_scope in (None, self.scope):
+            append_context_gauge(state.messages, size, self.model, trigger=trigger, limit=limit)
 
     @property
     def scope_fold(self) -> tuple[ConversationStore, ConversationSession] | None:
@@ -322,7 +324,7 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
                 or request_size
             )
         if request_size.tokens <= trigger:
-            _maybe_emit_context_gauge(compaction, state, request_size, policy, trigger)
+            compaction.maybe_emit_gauge(state, request_size, trigger=trigger, limit=policy.limit)
             return
     layout = _layout(messages, compaction.prompt_id, scoped=scope_fold is not None)
     if not layout.folded and all(is_compaction_summary(message) for message in layout.history):
@@ -344,12 +346,11 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
         ),
         hook_mode=hook_mode,
         focus=focus,
-        tool_output_reader=state.run.tool_output_reader,
     )
     if fold is None:
         compaction.stopped = True
         return
-    await _finish_fold(compaction, state, policy, fold, requested=requested)
+    await _finish_fold(compaction, state, policy, fold, folded_messages=layout.folded, requested=requested)
 
 
 async def _finish_fold(
@@ -358,12 +359,15 @@ async def _finish_fold(
     policy: _Policy,
     fold: _Fold,
     *,
+    folded_messages: Sequence[Message],
     requested: bool,
 ) -> None:
     _require_fit(policy, fold.rewritten_tokens, fold.summary_message)
     if fold.commit is not None:
         await fold.commit()
-    compaction.gauge_emitted = False
+    if state.run.tool_output_reader is not None:
+        # The scoped checkpoint is still cancelled on disk, so only this run can recall its new folds yet.
+        state.run.tool_output_reader.remember_folded(folded_messages)
     _disable_native_compaction(
         state,
         requested=requested,
@@ -377,50 +381,6 @@ async def _finish_fold(
             run_id=state.record.run_id,
         )
         compaction.stopped = True
-
-
-def _maybe_emit_context_gauge(
-    compaction: _MidTurnCompaction,
-    state: LoopState,
-    request_size: RequestSize,
-    policy: _Policy,
-    trigger: int,
-) -> None:
-    plan = policy.inputs.execution_plan
-    # A member's compact_context call compacts the team leader's request, not its own.
-    if (
-        not compaction.compact_context_available
-        or compaction.gauge_emitted
-        or (state.run.history_scope is not None and state.run.history_scope != compaction.scope)
-        or plan.trigger_tokens is None
-        or policy.limit is None
-    ):
-        return
-    trigger = min(trigger, plan.trigger_tokens)
-    # Same default as idle compaction: half of the resolved trigger, already capped by the limit.
-    if trigger <= 0 or request_size.tokens < max(1, trigger // 2):
-        return
-    text = (
-        f"Context: ~{request_size.tokens:,} / {trigger:,} tokens "
-        f"({request_size.tokens / trigger:.0%} of auto-compaction trigger; limit {policy.limit:,}).\n"
-        f"Prompt cache: {_cache_label(request_size.cache)}. Call compact_context(focus=...) at a natural subtask "
-        "boundary or before a long wait if older detail is no longer needed."
-    )
-    # Append after the complete tool-result batch; do not change a previously sent prefix.
-    state.messages.append(runtime_enrichment_message(key="context_budget", text=text, event="notice"))
-    compaction.gauge_emitted = True
-
-
-def _cache_label(cache: PromptCacheState) -> str:
-    if not cache.is_warm or cache.policy is None:
-        return cache.status.value
-    policy = cache.policy
-    if not policy.fixed_ttl:
-        return "warm (elastic; may evict during waits)"
-    # A fixed policy's warm and cold bounds bracket its nominal TTL symmetrically.
-    seconds = (policy.warm_ttl_seconds + policy.cold_ttl_seconds) / 2
-    ttl = f"{seconds / 60:g}m" if seconds >= 60 else f"{seconds:g}s"
-    return f"warm ({ttl} TTL)"
 
 
 async def _prune_before_fold(
@@ -546,7 +506,6 @@ async def _summarize(
     *,
     hook_mode: CompactionMode = "auto",
     focus: str | None = None,
-    tool_output_reader: ToolOutputReader | None = None,
 ) -> _Fold | None:
     """Fold the history and every exchange of the turn into a summary and rewrite the request.
 
@@ -614,8 +573,6 @@ async def _summarize(
                     compacted_run_count=compacted_run_count,
                 )
                 _apply_rewrite(messages, rewritten, layout, record, mark_stem=False)
-                if tool_output_reader is not None:
-                    tool_output_reader.remember_run_local_fold(layout.folded)
                 await emit_compaction_hook(
                     event_name=EVENT_COMPACTION_AFTER,
                     scope=compaction.scope,

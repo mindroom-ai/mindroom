@@ -125,7 +125,7 @@
               },
               "offset": {
                 "type": "integer",
-                "description": "Start at this zero-based character offset."
+                "description": "Start at this zero-based character offset (per output if tool_call_id is omitted)."
               },
               "limit": {
                 "type": "integer",

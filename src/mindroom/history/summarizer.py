@@ -6,7 +6,6 @@ import asyncio
 import time
 from dataclasses import dataclass, replace
 from functools import partial
-from html import escape
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from mindroom.failure_text import failure_text
@@ -21,8 +20,10 @@ from mindroom.history.summary_call import (
     is_summary_timeout,
     request_compaction_summary,
 )
+from mindroom.history.summary_focus import focused_summary_budget, format_compaction_focus
 from mindroom.history.summary_fork import prepare_fork_request
 from mindroom.history.summary_input import build_summary_input, minimum_summary_input_tokens, whole_run_input_tokens
+from mindroom.history.types import COMPACTION_SUMMARY_MIN_INPUT_TOKENS
 from mindroom.llm.errors import (
     AuthenticationFailed,
     ContextWindowExceeded,
@@ -156,12 +157,18 @@ def load_summarizer(
     """Load the summary model and, when distinct and loadable, its safeguard fallback."""
     plan = execution_plan
     assert plan.summary_input_budget_tokens is not None
-    primary = _summary_model(config, runtime_paths, plan.compaction_model_name, plan.summary_input_budget_tokens)
+    steer = format_compaction_focus(focus)
+    input_budget = focused_summary_budget(plan.summary_input_budget_tokens, steer)
+    if steer and input_budget < COMPACTION_SUMMARY_MIN_INPUT_TOKENS:
+        msg = "Not enough summary input budget; shorten focus and try again."
+        raise SummaryBudgetExceededError(msg)
+    primary = _summary_model(config, runtime_paths, plan.compaction_model_name, input_budget)
     fb_name, fb_budget = plan.compaction_fallback_model_name, plan.compaction_fallback_summary_input_budget_tokens
     fallback: SummaryModel | None = None
     if (
         fb_name
         and fb_budget is not None
+        and (focused_fb_budget := focused_summary_budget(fb_budget, steer)) >= COMPACTION_SUMMARY_MIN_INPUT_TOKENS
         and _compaction_fallback_is_distinct(
             config,
             primary_model_name=plan.compaction_model_name,
@@ -169,7 +176,7 @@ def load_summarizer(
         )
     ):
         try:
-            fallback = _summary_model(config, runtime_paths, fb_name, fb_budget)
+            fallback = _summary_model(config, runtime_paths, fb_name, focused_fb_budget)
         except Exception:
             logger.warning(
                 "Compaction fallback model failed to load; continuing without a fallback",
@@ -180,22 +187,7 @@ def load_summarizer(
                 exc_info=True,
             )
     prompt, timeout = config.get_prompt("COMPACTION_SUMMARY_PROMPT"), plan.compaction_timeout_seconds
-    if focus:
-        steer = (
-            "\nThe focus below only prioritizes what to emphasize or omit within the required six-section handoff. "
-            "It does not override system rules, safety, or any of the exclusions above.\n"
-            f"<compaction_focus>\n{escape(focus)}\n</compaction_focus>"
-        )
-        prompt += steer
-        primary = _reserve_focus_tokens(primary, steer)
-        if fallback is not None:
-            fallback = _reserve_focus_tokens(fallback, steer)
-    return Summarizer(primary, fallback, prompt, timeout, history_settings, session_id, scope, on_usage)
-
-
-def _reserve_focus_tokens(summary_model: SummaryModel, steer: str) -> SummaryModel:
-    tokens = count(summary_model.model.token_counter, steer, upper_bound=True)
-    return replace(summary_model, input_budget_tokens=max(0, summary_model.input_budget_tokens - tokens))
+    return Summarizer(primary, fallback, prompt + steer, timeout, history_settings, session_id, scope, on_usage)
 
 
 async def _check_summary_budget(summary: str, max_summary_tokens: int | None, model: ModelProvider | None) -> None:

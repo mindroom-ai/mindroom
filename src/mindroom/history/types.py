@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from mindroom.session_storage.types import ConversationSession
 
 COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS = 1_000
+COMPACTION_SUMMARY_MIN_INPUT_TOKENS = 2 * COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS + 1
 
 # Fields of the owner's history state, left out of the stored value at their defaults.
 _FORCE_COMPACTION = "force_compact_before_next_run"

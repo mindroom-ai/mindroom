@@ -38,8 +38,8 @@ class ToolOutputReader:
     include_folded: bool
     _run_local: list[Message] = field(default_factory=list, repr=False, compare=False)
 
-    def remember_run_local_fold(self, messages: Iterable[Message]) -> None:
-        """Keep just the original inline tool text from a committed run-local fold."""
+    def remember_folded(self, messages: Iterable[Message]) -> None:
+        """Keep just the original inline tool text from a committed fold of this run."""
         self._run_local.extend(message for message in messages if is_inline_prunable_tool_output(message, folded=True))
 
     async def __call__(self, tool_call_id: str, message_id: str | None) -> PrunedToolOutputLookupResult:
@@ -80,6 +80,14 @@ class ToolOutputReader:
         matches: Callable[[Message], bool],
         limit: int,
     ) -> list[Message]:
+        seen: set[str] = set()
+
+        def accepts(message: Message, folded: bool) -> bool:
+            if message.id in seen or not is_inline_prunable_tool_output(message, folded=folded) or not matches(message):
+                return False
+            seen.add(message.id)
+            return True
+
         found = list(
             islice(
                 (
@@ -87,7 +95,7 @@ class ToolOutputReader:
                     for message in reversed(self._run_local)
                     if (tool_call_id is None or message.tool_call_id == tool_call_id)
                     and (message_id is None or message.id == message_id)
-                    and matches(message)
+                    and accepts(message, folded=True)
                 ),
                 limit,
             ),
@@ -102,9 +110,7 @@ class ToolOutputReader:
                     message_id=message_id,
                     supported_versions=SUPPORTED_PRUNED_TOOL_OUTPUT_VERSIONS,
                     include_folded=self.include_folded,
-                    accepts=lambda message, folded: (
-                        is_inline_prunable_tool_output(message, folded=folded) and matches(message)
-                    ),
+                    accepts=accepts,
                     limit=limit - len(found),
                 ),
             )

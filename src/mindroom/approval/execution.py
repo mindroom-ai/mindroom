@@ -448,7 +448,7 @@ async def _stream_continuation_turn(
                 else None
             ),
         ),
-        resume=resume,
+        resume=replace(resume, include_folded_tool_outputs=False),
     )
     try:
         response_text, tool_trace = await collect_streamed_response_content(

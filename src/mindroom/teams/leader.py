@@ -53,6 +53,8 @@ class LeaderRun:
     compaction_requests: dict[HistoryScope, str | None] = field(default_factory=dict)
     on_usage_updated: TeamUsageHook | None = None
     include_folded_tool_outputs: bool = False
+    # Shared by start and same-turn resumes only; approval recovery constructs a new LeaderRun.
+    _member_tool_output_readers: dict[str, ToolOutputReader] = field(default_factory=dict, init=False, repr=False)
 
     @cached_property
     def _tool_output_reader(self) -> ToolOutputReader:
@@ -85,6 +87,7 @@ class LeaderRun:
             persist=persist_into(records, self.storage, on_saved=acknowledge_saved_run),
             request_template=self.request_template,
             on_usage_updated=self.on_usage_updated,
+            member_tool_output_readers=self._member_tool_output_readers,
         )
 
     def resume(
@@ -118,6 +121,7 @@ class LeaderRun:
             persist=persist_into(records, self.storage, on_saved=acknowledge_saved_run),
             request_template=self.request_template,
             on_usage_updated=self.on_usage_updated,
+            member_tool_output_readers=self._member_tool_output_readers,
         )
 
 

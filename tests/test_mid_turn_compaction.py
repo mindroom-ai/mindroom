@@ -50,7 +50,7 @@ from mindroom.history.storage import (
     with_force_compaction,
 )
 from mindroom.history.summary_message import is_compaction_summary, is_scope_summary, summary_follows
-from mindroom.history.tool_output_lookup import bind_tool_output_reader
+from mindroom.history.tool_output_lookup import ToolOutputReader, bind_tool_output_reader
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import (
     CompactionLifecycleFailure,
@@ -92,6 +92,7 @@ from mindroom.model_usage import message_context_tokens
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.prompts import BACKGROUND_JOBS_FOLLOW_UP_PROMPT
 from mindroom.providers.anthropic.wire import format_claude_messages
+from mindroom.providers.session_prompt import answer_of, plan_continuation
 from mindroom.response_turn import TurnSinks
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage, create_state_storage
@@ -417,9 +418,12 @@ async def test_run_local_tool_loop_compacts_and_finishes(
 
 
 @pytest.mark.asyncio
-async def test_run_local_fold_keeps_verbatim_tool_output_recallable(
+@pytest.mark.parametrize("scoped", [False, True], ids=["run-local", "scoped"])
+async def test_mid_turn_fold_keeps_verbatim_tool_output_recallable(
     tmp_path: Path,
     summary_calls: SummaryCalls,
+    *,
+    scoped: bool,
 ) -> None:
     config, paths = _config(tmp_path, context_window=48_000)
     model = ScriptedModel(
@@ -433,6 +437,23 @@ async def test_run_local_fold_keeps_verbatim_tool_output_recallable(
             answer("Done"),
         ],
     )
+    readers: list[ToolOutputReader] = []
+
+    def capture_reader(state: LoopState) -> None:
+        if not readers:
+            assert state.run.tool_output_reader is not None
+            readers.append(state.run.tool_output_reader)
+
+    storage = seeded_storage(config, paths) if scoped else None
+    if storage is not None:
+        session = storage.load_session("session-1")
+        assert session is not None
+        disk_reader = bind_tool_output_reader(RunStorage(storage, session, TEST_AGENT_SCOPE), include_folded=True)
+
+        async def still_cancelled() -> None:
+            assert (await disk_reader("source", None)).status == "not_found"
+
+        model.turns[2] = [Await(still_cancelled), *model.turns[2]]
     runtime, _observed = _observed_compaction_hooks(config, paths)
     with tool_runtime_context(runtime):
         await _run(
@@ -441,6 +462,10 @@ async def test_run_local_fold_keeps_verbatim_tool_output_recallable(
                 config,
                 paths,
                 tools=[_ping],
+                store=storage,
+                replays_history=scoped,
+                folds_into_scope=scoped,
+                before_request=(_before_each_request(capture_reader),),
                 extra_toolkits=(
                     _compact_context_toolkit(config, paths),
                     team_tool_output_toolkit(),
@@ -453,7 +478,14 @@ async def test_run_local_fold_keeps_verbatim_tool_output_recallable(
     results = {m.tool_call_id: m.get_content_string() for m in model.requests[-1].messages if m.role == "tool"}
     assert "pong" in results["direct"]
     assert "pong" in results["search"]
-    assert "tool_call_id=source" in results["search"]
+    assert results["search"].count("tool_call_id=source") == 1
+    if storage is not None:
+        # Once the checkpoint becomes visible, the same reader sees both the in-memory and disk copies.
+        assert (await disk_reader("source", None)).content == "pong"
+        [reader] = readers
+        assert (await reader("source", None)).content == "pong"
+        hits = await reader.search(re.compile("pong"), 0, None, 2)
+        assert [hit.tool_call_id for hit in hits] == ["source"]
 
 
 @pytest.mark.asyncio
@@ -2948,7 +2980,7 @@ async def test_context_gauge_is_append_only_and_rearms_after_a_fold(
         after_tool = any(m.role == "tool" and not m.from_history for m in request.messages)
         if after_tool:
             sizes_after_tools.append(request)
-        return RequestSize(10_000 if after_tool else 9_999, reported=False, cache=cache)
+        return RequestSize(23_750 if after_tool else 23_749, reported=False, cache=cache)
 
     monkeypatch.setattr(RequestSizer, "size", size)
     runtime, _observed = _observed_compaction_hooks(config, paths)
@@ -2967,11 +2999,62 @@ async def test_context_gauge_is_append_only_and_rearms_after_a_fold(
         assert seen[1][0] == seen[2][0]
         assert seen[1][0].id != seen[4][0].id
         for notice in (seen[1][0], seen[4][0]):
-            assert "~10,000 / 20,000 tokens (50% of auto-compaction trigger; limit 47,500)" in str(notice.content)
-            assert f"Prompt cache: {cache_label}" in str(notice.content)
+            assert "~23,750 / 47,500 tokens, 50%; limit 47,500" in str(notice.content)
+            assert f"prompt cache was {cache_label}" in str(notice.content)
             assert "compact_context(focus=...)" in str(notice.content)
         [summary] = summary_calls.inputs
         assert "context_budget" not in summary
+
+
+@pytest.mark.asyncio
+async def test_strict_continuation_gauge_waits_for_user_boundary_and_replays_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, paths = _config(tmp_path, context_window=48_000)
+    config.memory.backend = "none"
+    config.agents["test_agent"].tools = ["calculator", "compact_context"]
+    model = ScriptedModel(
+        [
+            calls(tool_call("calculate", "sum", action="add", a=1, b=2)),
+            answer("Three."),
+            answer("Still here."),
+            answer("Done."),
+        ],
+        capabilities=Capabilities(strict_tool_continuation=True),
+    )
+    install_model_providers(monkeypatch, {"default": model})
+
+    def size(_self: RequestSizer, request: ModelRequest, **_kwargs: object) -> RequestSize:
+        # The first user request has too little headroom; later requests cross half with room to spare.
+        tokens = 47_499 if request.messages[-1].content == "Calculate" else 24_000
+        return RequestSize(tokens, reported=False)
+
+    monkeypatch.setattr(RequestSizer, "size", size)
+    runtime, _observed = _observed_compaction_hooks(config, paths)
+    turn = make_turn_context("test_agent", session_id=runtime.session_id)
+    with tool_runtime_context(runtime):
+        for prompt, expected in [("Calculate", "Three."), ("Check", "Still here."), ("Finish", "Done.")]:
+            result = await ai_response(
+                replace(turn, prompt=prompt, execution_identity=runtime.execution_identity),
+                paths,
+                config,
+            )
+            assert result.text.endswith(expected)
+
+    first_request, tool_batch, second_turn, third_turn = model.requests
+    assert not any(m.meta.runtime_event == "notice" for m in first_request.messages)
+    tail = tool_batch.messages[len(first_request.messages) :]
+    assert [message.role for message in tail] == ["assistant", "tool"]
+    assert plan_continuation(answer_of(None, tail[0].tool_calls or ()), tail) is not None
+    [notice] = [m for m in second_turn.messages if m.meta.runtime_event == "notice"]
+    assert second_turn.messages[-1] is notice
+    [replayed] = [m for m in third_turn.messages if m.meta.runtime_event == "notice"]
+    assert replayed.id == notice.id
+    assert replayed.content == notice.content
+    prefix = request_prefixes(model, second_turn)[-1]
+    assert prefix is not None
+    assert request_prefixes(model, third_turn)[len(second_turn.messages)] == prefix
 
 
 @pytest.mark.asyncio

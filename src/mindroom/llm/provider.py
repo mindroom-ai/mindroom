@@ -61,7 +61,8 @@ class Capabilities:
     read where encrypted state starts over (``native_compaction.native_replay``). ``strict_thinking_prefix`` tells
     whether rewriting earlier in-turn messages on a request would invalidate active signed thinking blocks (for
     example on prefix-checked Claude routes without ``drop_block``). ``prompt_cache`` brackets the route's cache lifetime,
-    or is None when caching is disabled or unsupported.
+    or is None when caching is disabled or unsupported. ``strict_tool_continuation`` marks live sessions that accept
+    only the tool results while waiting for calls, not new user input in that same request.
     """
 
     structured_output: StructuredOutput = "json_mode"
@@ -72,6 +73,7 @@ class Capabilities:
     native_compaction_on_demand: bool = False
     native_compaction_client_triggered: bool = False
     provider_default_sampling: bool = False
+    strict_tool_continuation: bool = False
     system_updates: Callable[[ModelRequest], bool] | None = None
     strict_thinking_prefix: Callable[[ModelRequest], bool] | None = None
     sticky_replay_recovery: Callable[[ModelRequest, ProviderError], ModelRequest | None] | None = None

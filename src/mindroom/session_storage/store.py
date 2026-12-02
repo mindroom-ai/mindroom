@@ -208,7 +208,8 @@ class ConversationStore:
                 "AND (? IS NULL OR msg.message_id = ?) "
                 "AND json_extract(msg.data, '$.role') = 'tool' "
                 "AND (? IS NULL OR json_extract(msg.data, '$.tool_call_id') = ?) "
-                "AND json_type(msg.data, '$.content') = 'text' ORDER BY run.seq DESC, msg.ord DESC",
+                "AND json_type(msg.data, '$.content') = 'text' "
+                "ORDER BY run.seq DESC, COALESCE(msg.folded_by, run.folded_by) DESC NULLS FIRST, msg.ord DESC",
                 (
                     session_id,
                     scope.key,

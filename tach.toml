@@ -4721,6 +4721,8 @@ depends_on = [
     "mindroom.session_storage.lanes",
     "mindroom.turn_model",
     "mindroom.logging_config",
+    "mindroom.history.summary_focus",
+    "mindroom.history.types",
 ]
 
 [[modules]]
@@ -4781,6 +4783,7 @@ visibility = [
     "mindroom.history.request_messages",
     "mindroom.history.summary_fork",
     "mindroom.participation_hook",
+    "mindroom.history.context_gauge",
 ]
 
 [[modules]]
@@ -4798,6 +4801,8 @@ depends_on = [
     "mindroom.token_counting.counts",
     "mindroom.logging_config",
     "mindroom.timing",
+    "mindroom.history.summary_focus",
+    "mindroom.history.types",
 ]
 visibility = [
     "mindroom.history.idle_compaction",
@@ -15552,6 +15557,21 @@ depends_on = [
 ]
 visibility = ["mindroom.automations.builtins"]
 [[modules]]
+path = "mindroom.history.context_gauge"
+depends_on = [
+    "mindroom.history.summary_message",
+    "mindroom.hooks.enrichment",
+    "mindroom.llm",
+    "mindroom.token_counting.counts",
+]
+visibility = ["mindroom.history.mid_turn_compaction"]
+
+[[modules]]
+path = "mindroom.history.summary_focus"
+depends_on = ["mindroom.token_counting.counts"]
+visibility = ["mindroom.history.manual", "mindroom.history.summarizer"]
+
+[[modules]]
 path = "mindroom.history.mid_turn_compaction"
 depends_on = [
     "mindroom.history.message_content",
@@ -15572,12 +15592,12 @@ depends_on = [
     "mindroom.history.summary_message",
     "mindroom.history.types",
     "mindroom.hooks",
-    "mindroom.hooks.enrichment",
     "mindroom.llm",
     "mindroom.session_storage.summary_rows",
     "mindroom.usage.storage",
     "mindroom.token_counting.counts",
     "mindroom.logging_config",
+    "mindroom.history.context_gauge",
 ]
 visibility = [
     "mindroom.ai",

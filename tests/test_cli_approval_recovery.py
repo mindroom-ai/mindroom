@@ -41,6 +41,7 @@ from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.delegation.cost import SubagentCost
 from mindroom.event_journal import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
+from mindroom.history.storage import read_fold_basis
 from mindroom.history.summary_message import compaction_summary_message, is_scope_summary, summary_follows
 from mindroom.history.types import HistoryScope
 from mindroom.hooks import EnrichmentItem
@@ -67,6 +68,7 @@ from mindroom.response_turn import (
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_agent_state_storage, create_session_storage
 from mindroom.session_storage.store import persist_to
+from mindroom.session_storage.summary_rows import append_summary
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_jobs.conversation import ConversationKey
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
@@ -1928,6 +1930,38 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
         cli_approval_handler=stop_waiting,
     )
     persist_entity_accounts(runtime.config, runtime.runtime_paths)
+    store = create_session_storage(
+        "helper",
+        runtime.config,
+        runtime.runtime_paths,
+        execution_identity=runtime.execution_identity,
+    )
+    original_output = "retained disk output from an earlier turn"
+    _, prior_session = _saved(
+        store,
+        runtime.session_id,
+        RunRecord(
+            run_id="previous-turn",
+            session_id=runtime.session_id,
+            agent_id="helper",
+            status=RunStatus.completed,
+            messages=[Message(role="tool", tool_name="probe", tool_call_id="original", content=original_output)],
+        ),
+    )
+    basis = read_fold_basis(store, prior_session)
+    assert basis is not None
+    assert (
+        append_summary(
+            store,
+            session_id=runtime.session_id,
+            scope_key="agent:helper",
+            based_on=None,
+            covered=basis.covered,
+            summary="An earlier turn was summarized.",
+        )
+        is not None
+    )
+    recall_outcomes: list[str] = []
 
     async def run_shell_command(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
         toolkit, function, arguments = {
@@ -1940,6 +1974,20 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
             ),
         }[args]
         owner = shell_cli_owner(registry)
+        if args in {"attachments", "compact"}:
+            read = await owner.operation(
+                window=cli_window(),
+                operation=ToolCallOperation(
+                    operation="tools.call",
+                    call_id=uuid4(),
+                    toolkit="read_tool_output",
+                    function="read_tool_output",
+                    arguments={"tool_call_id": "original"},
+                ),
+            )
+            receipt = await settled_receipt(owner, read["call_id"])
+            assert receipt["status"] == "completed"
+            recall_outcomes.append(str(receipt["outcome"]))
         queued = await owner.operation(
             window=cli_window(),
             operation=ToolCallOperation(
@@ -2056,6 +2104,11 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
         assert second.run_id != first.run_id
         assert second.runtime_model_name == "alternate"
         await runner.approvals._advance_pause(claimed, second, target=runtime.target)
+    fresh, recovered_default, recovered_alternate, alternate_before_pause = recall_outcomes
+    assert original_output in fresh
+    for blocked in (recovered_default, recovered_alternate, alternate_before_pause):
+        assert "No retained tool output is available" in blocked
+        assert original_output not in blocked
     folded_wake, folded_switch = summaries.inputs
     assert wake in folded_wake
     assert wake not in folded_switch

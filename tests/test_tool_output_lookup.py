@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from contextlib import closing
 from dataclasses import FrozenInstanceError, replace
@@ -193,6 +194,21 @@ def test_lookup_excludes_hidden_rows(store: ConversationStore) -> None:
         assert _lookup(store, f"call-{name}") == _MISS, name
         expected = "ok" if name.startswith("folded-") else "not_found"
         assert _lookup(store, f"call-{name}", include_folded=True)[0] == expected, name
+
+
+@pytest.mark.asyncio
+async def test_search_prioritizes_live_outputs_then_newer_folds_within_one_run(store: ConversationStore) -> None:
+    """Message ordinals restart after a fold, so they only break ties within a fold."""
+    newer, live, older = (_result(name, "common marker " * 200) for name in ("newer", "live", "older"))
+    session = _seed(store, _run("run", newer, live, older), marks={live.id: 2})
+    old_fold, new_fold = _summary(store, 0), _summary(store, 0)
+    with store.transaction(write=True) as connection:
+        connection.executemany(
+            "UPDATE code_sessions_log_messages SET folded_by = ? WHERE message_id = ?",
+            [(old_fold, older.id), (new_fold, newer.id)],
+        )
+    reader = bind_tool_output_reader(RunStorage(store, session, _SCOPE), include_folded=True)
+    assert [m.id for m in await reader.search(re.compile("common marker"), 0, None, 3)] == ["live", "newer", "older"]
 
 
 def test_lookup_uses_one_sqlite_snapshot(store: ConversationStore, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -651,7 +667,9 @@ async def test_sandbox_lookup_is_scoped_to_its_session(
         return response.value
 
     assert own.get_content_string() in await read("call-own")
-    not_found = "No pruned tool output is available for this tool_call_id in the visible history of this conversation."
+    not_found = (
+        "No retained tool output is available for this tool_call_id in the visible history of this conversation."
+    )
     assert await read("call-foreign") == not_found
 
     def forbid_file_open(*_args: object, **_kwargs: object) -> None:

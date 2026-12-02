@@ -83,6 +83,7 @@ class CompactContextTools(Toolkit):
                 thread_id,
                 None,
                 active_model_name,
+                focus=focus,
             )
             if isinstance(plan, str):
                 return f"Error: Compaction is unavailable for this scope because {plan}."

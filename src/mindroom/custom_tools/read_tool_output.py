@@ -23,9 +23,9 @@ _MAX_LIMIT = 16_000
 _SEARCH_CONTEXT = 200
 _SEARCH_RESULTS = 32
 _SEARCH_TRUNCATED = "\n[Truncated; narrow query for more specific matches.]"
-_NOT_FOUND = "No pruned tool output is available for this tool_call_id in the visible history of this conversation."
+_NOT_FOUND = "No retained tool output is available for this tool_call_id in the visible history of this conversation."
 _AMBIGUOUS = (
-    "Multiple pruned tool outputs in this conversation share this tool_call_id; pass message_id from the placeholder."
+    "Multiple retained tool outputs share this tool_call_id; pass message_id from the placeholder or search result."
 )
 
 
@@ -176,7 +176,7 @@ class ReadToolOutputTools(Toolkit):
 
         Args:
             tool_call_id: Tool call ID from a placeholder, summary, or search result.
-            offset: Start at this zero-based character offset.
+            offset: Start at this zero-based character offset (per output if tool_call_id is omitted).
             limit: Maximum output text characters, excluding labels (default 8000, max 16000).
             query: Optional case-insensitive literal text to find and show with context.
             message_id: Message ID from the placeholder or search result, if the call ID is ambiguous.

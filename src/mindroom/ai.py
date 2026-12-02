@@ -623,6 +623,7 @@ async def _start_agent_run(
     *,
     storage: RunStorage,
     terminal: TerminalRecord[RunRecord],
+    include_folded_tool_outputs: bool,
     on_usage_updated: TurnProgressHook | None = None,
 ) -> AsyncIterator[RunEvent]:
     """Run one attempt on the agent loop, storing its terminal record where the turn's scope stores.
@@ -640,7 +641,7 @@ async def _start_agent_run(
         metadata=attempt.metadata,
         session=storage.session,
         model_name=prepared.runtime_model_name,
-        tool_output_reader=bind_tool_output_reader(storage, include_folded=True),
+        tool_output_reader=bind_tool_output_reader(storage, include_folded=include_folded_tool_outputs),
     )
     spec = prepared.spec
     hooks = _agent_loop_hooks(run_context, storage, on_usage_updated=on_usage_updated)
@@ -1492,6 +1493,7 @@ async def _stream_agent_attempt_chunks(
     storage: RunStorage,
     state: _StreamingAttemptState,
     on_attempt_start: Callable[[str, str], None] | None,
+    include_folded_tool_outputs: bool,
     on_usage_updated: TurnProgressHook | None = None,
 ) -> AsyncGenerator[AIStreamChunk]:
     """Start and consume one streaming agent attempt."""
@@ -1509,6 +1511,7 @@ async def _stream_agent_attempt_chunks(
                 attempt,
                 storage=storage,
                 terminal=state.terminal,
+                include_folded_tool_outputs=include_folded_tool_outputs,
                 on_usage_updated=on_usage_updated,
             )
         events = stream_with_llm_request_log_context(run_events, request_context=request_context)
@@ -1658,6 +1661,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
             storage=storage,
             state=state,
             on_attempt_start=sinks.on_attempt_start,
+            include_folded_tool_outputs=resume is None or resume.include_folded_tool_outputs,
             on_usage_updated=on_usage_updated,
         )
         async with closing_async_stream(attempt_stream):
