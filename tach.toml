@@ -9895,6 +9895,7 @@ depends_on = [
     "mindroom.room_settings",
     "mindroom.attachments.ids",
     "mindroom.timing",
+    "mindroom.turn_restrictions",
 ]
 visibility = [
     "mindroom.bot",

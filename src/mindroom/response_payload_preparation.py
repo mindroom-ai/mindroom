@@ -31,6 +31,7 @@ from mindroom.reply_turn.request import correlation_id_for_request
 from mindroom.room_settings import room_instructions_item
 from mindroom.thread_utils import unjoined_mentions_in_sources
 from mindroom.timing import elapsed_ms_between, emit_elapsed_timing
+from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.turns.facts import source_disposition_for
 
 if TYPE_CHECKING:
@@ -191,17 +192,21 @@ class ResponsePayloadPreparer:
                 revision=revision,
                 disposition=disposition,
             )
-        envelope = replace(request.response_envelope, body=source.body)
+        dispatch = preparation.dispatch
         return (
             replace(
                 request,
                 prompt=source.body,
                 disposition=disposition,
-                response_envelope=envelope,
+                response_envelope=replace(request.response_envelope, body=source.body),
                 current_prompt_is_structured=False,
                 matrix_run_metadata=metadata,
             ),
-            replace(preparation, prompt=source.body, dispatch=replace(preparation.dispatch, envelope=envelope)),
+            replace(
+                preparation,
+                prompt=source.body,
+                dispatch=replace(dispatch, envelope=replace(dispatch.envelope, body=source.body)),
+            ),
         )
 
     async def prepare(self, request: ResponseRequest) -> ResponseRequest:
@@ -217,7 +222,18 @@ class ResponsePayloadPreparer:
             pipeline_timing.mark("response_payload_start")
 
         # Claiming a replay may have tightened the envelope with its saved reply denials.
-        dispatch = replace(preparation.dispatch, envelope=request.response_envelope)
+        dispatch = preparation.dispatch
+        restrictions = TurnRestrictions.combine(
+            (dispatch.envelope.origin.restrictions, request.response_envelope.origin.restrictions),
+        )
+        if restrictions != dispatch.envelope.origin.restrictions:
+            dispatch = replace(
+                dispatch,
+                envelope=replace(
+                    dispatch.envelope,
+                    origin=replace(dispatch.envelope.origin, restrictions=restrictions),
+                ),
+            )
         deps = self.normalizer.deps
         runtime = deps.runtime
         absent_items = absent_mentioned_entities_items(
