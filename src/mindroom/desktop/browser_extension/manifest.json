@@ -1,12 +1,13 @@
 {
   "manifest_version": 3,
   "name": "MindRoom Browser Control",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Connect your browser to MindRoom Desktop for stable, on-demand tab automation.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2Bm/GvmkGZrS0Qe7kL0BmvewCn5kt7vflnR3WEPcY+eDfUaFuIVEDdhETHqj0Uxgr53T7DTSjKoyDwkwzim97T9OU6iMNPuia9D3fJHQ5P8hraEtU/KDVPCDVayWRYhwwdIYEi9gfRpdoWBIdETczeLKeqv0w9t1rRRre2xRjmCT+BLmUY/8gTphPkjF1V7x1t1pkQdAg9aQMKgUE+3MBqdWQ9i3WmknYiEwW0VQDyMeCYxCNolJE+EEytsulNlBLYwf1wdhhKNqO3tPjzsA+m8CgjshEn1YZND3BD0EAFQn01EUqi8Q7UMnIEF0jByjTq75/wjY3T8pB0QMXYkubwIDAQAB",
   "permissions": [
     "debugger",
     "tabs",
+    "tabGroups",
     "nativeMessaging",
     "alarms"
   ],
