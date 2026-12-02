@@ -65,8 +65,23 @@ def sanitize_script_check_error_message(message: str | None) -> str | None:
 
 
 def sanitize_script_check_output_excerpt(output: str) -> str | None:
-    """Redact with full worker-output context before taking the last non-empty line."""
-    return next((line for line in reversed(redact_sensitive_text(output).splitlines()) if line.strip()), None)
+    """Redact full worker output, then select a diagnostic for the poller to bound."""
+    lines = redact_sensitive_text(output).splitlines()
+    headers = ("Stderr:", "Output:")
+    if len(lines) < 2 or not lines[0].startswith("Status: ") or lines[1] not in headers:
+        return next((line for line in reversed(lines) if line.strip()), None)
+
+    # The supervisor puts stderr first on failure, but stdout first on success.
+    stderr_first = lines[1] == "Stderr:"
+    delimiter = "Output:" if stderr_first else "Stderr:"
+    body = lines[2:]
+    split_at = next((index for index, line in enumerate(body) if line == delimiter), len(body))
+    first, second = body[:split_at], body[split_at + 1 :]
+    sections = (first, second) if stderr_first else (second, first)
+    return next(
+        (line for section in sections for line in reversed(section) if line.strip() and line not in headers),
+        lines[0],
+    )
 
 
 def validate_script_check_source(source_bytes: bytes) -> tuple[str, str]:

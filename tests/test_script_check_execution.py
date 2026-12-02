@@ -48,6 +48,7 @@ from mindroom.reactive_triggers.monty_check import resolve_script_check_source
 from mindroom.reactive_triggers.script_check import (
     MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS,
     SCRIPT_CHECK_TOOL_SIGNATURE_ERROR,
+    sanitize_script_check_output_excerpt,
 )
 from mindroom.reactive_triggers.script_check_poller import ScriptCheckPoller
 from mindroom.reactive_triggers.service import ReactiveTriggerService
@@ -547,6 +548,45 @@ def test_worker_exit_prefers_distinct_error_or_redacted_output_tail(
     slot = ScriptCheckTickSlot(source=_SRC, source_digest=_DIGEST, initial_state={}, submitted=submitted)
     outcome = sc_mod._evaluate_outcome(final.run_id, slot, final, timed_out=False)
     assert (outcome.error_code, outcome.error_message) == (code, distinct_error or REDACTED)
+
+
+@pytest.mark.parametrize(
+    ("sections", "expected"),
+    [
+        ("Output:\nProgress\nStderr:\nEarlier error\nLast error", "Last error"),
+        ("Stderr:\n\nOutput:\nLast progress", "Last progress"),
+        ("Stderr:\nLast error\nOutput:\nStderr:\nNested output", "Last error"),
+        ("Output:\n\nStderr:\n", None),
+    ],
+)
+def test_output_excerpt_handles_supervisor_sections(sections: str, expected: str | None) -> None:
+    """Either section order works, and an empty envelope falls back to its status, not a heading."""
+    status = "Status: FINISHED (exit code 0, ran for 0.1s)"
+    assert sanitize_script_check_output_excerpt(f"{status}\n{sections}") == (expected or status)
+
+
+@_LINUX_ONLY
+@pytest.mark.parametrize("stdout_chars", [0, 600], ids=["no-stdout", "long-stdout"])
+@pytest.mark.asyncio
+async def test_live_worker_exit_reports_redacted_stderr(tmp_path: Path, stdout_chars: int) -> None:
+    """A failed subprocess reports its stderr diagnosis, even when progress follows it in the envelope."""
+    source = f"""\
+import sys
+
+def check():
+    print("Authorization: Bearer", file=sys.stderr)
+    print("fixtureValue0123 Invalid feed signature", file=sys.stderr)
+    if {stdout_chars}:
+        print("x" * {stdout_chars})
+    raise SystemExit(1)
+"""
+    async with _live_harness(tmp_path, tools=["triggers", "script"]) as h:
+        rule = _create_live_rule(h, "sc_stderr", source)
+        assert await h.service.poll_script_checks_once() == 0
+        cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        assert cp is not None
+        assert cp.last_error_code == "process_exited_without_result"
+        assert cp.last_error_message == f"{REDACTED} Invalid feed signature"
 
 
 @_LINUX_ONLY
