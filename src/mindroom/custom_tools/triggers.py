@@ -966,7 +966,7 @@ class TriggersTools(Toolkit):
         - `watch_room` (`prompt`): messages (`room_id`, `thread_id`, `senders`, case-insensitive regex `pattern`, `include_bots`=False, never self; `once`=False).
         - `watch_thread` (`prompt`): tag transition (`room_id`, `thread_id`, `tag`='resolved', `transition`='added', `once`=True).
         - `watch_pr` (`repo` 'owner/repo', PR `number`): open GitHub PR and Check Runs (`events`, `ignore_actors`, `include_bots`=False, `auto_disable_on_close`=True, `reopen_on_fire`=True, `expires_in_hours`=720, `poll_interval_seconds`).
-        - `watch_script` (`prompt`, Python `source` or workspace `.py` `path`): `def check():` uses `tool()`/`state`, returns `None` or dict to wake (`poll_interval_seconds`=300, `once`=False).
+        - `watch_script` (`prompt`, Python `source` or workspace `.py` `path`): `def check():` uses `tool(toolkit, function, **kwargs)` or `tool('toolkit.function', **kwargs)` and `state`, returns `None` or dict to wake (`poll_interval_seconds`=300, `once`=False).
         - `subscribe_event` (`source_id` from `triggers_read(action="list")`, `kind`, `prompt`): `match` exact `event.data` dot-paths; source defaults apply, `once=True` for one notification.
         - `create` (`trigger_id`, `public_key`): raw base64/OpenSSH/PEM; `key_id`='default', `allowed_kinds`, `replay_window_seconds`, `max_body_bytes`, `heartbeat_interval_seconds` (30-604800; send `trigger.heartbeat` once per interval, not per poll).
         For polling, prefer `watch_script`; use `create` only for senders that can't run inside MindRoom.
@@ -1810,8 +1810,15 @@ class TriggersTools(Toolkit):
             else:
                 note = "Dry run only: no state changed, no rate-limit/once quota consumed, and no Matrix message sent."
 
+        health = None
         if isinstance(rule.source, ScriptCheckSourceSpec):
             note = f"Dry run evaluates triage on sample data without executing the script or mutating state. {note}"
+            owner_ids = equivalent_requester_ids(context.requester_id, context.config, context.runtime_paths)
+            if rule.owner_user_id in owner_ids:
+                checkpoint = await run_blocking_until_complete(
+                    lambda: ReactiveTriggerStore(context.runtime_paths).get_script_check_checkpoint(rule.trigger_id),
+                )
+                health = script_check_health_summary(checkpoint)
         return self._payload(
             "ok",
             action="test",
@@ -1821,6 +1828,7 @@ class TriggersTools(Toolkit):
             triage_reason=triage_reason,
             would_fire=would_fire,
             note=note,
+            **({"health": health} if health is not None else {}),
         )
 
     _READ_HANDLERS: ClassVar[

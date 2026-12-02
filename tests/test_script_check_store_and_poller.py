@@ -1,9 +1,10 @@
-"""Tests for script_check policy/models, SQLite v4 migration, store revision/interval race, and poller."""
+"""Tests for script_check validation, SQLite migrations, store revision/interval races, and polling."""
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 import sqlite3
 from contextlib import closing
 from typing import TYPE_CHECKING, Any
@@ -11,6 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from pydantic import ValidationError
+from structlog.testing import capture_logs
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.main import Config
@@ -28,6 +30,8 @@ from mindroom.reactive_triggers.models import (
     TriggerTargetSpec,
 )
 from mindroom.reactive_triggers.script_check import (
+    MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS,
+    SCRIPT_CHECK_TOOL_SIGNATURE_ERROR,
     agent_supports_script_check,
     build_script_check_dry_run_event,
     check_script_check_access,
@@ -275,13 +279,69 @@ def test_validate_source_state_and_normalize_event() -> None:
     assert script_check_health_summary(_sc_cp(errors=2, code="timeout", last_run_at=50.0)) == {
         "consecutive_errors": 2,
         "last_error_code": "timeout",
+        "last_error_message": None,
         "last_run_at": 50.0,
     }
 
 
-@pytest.mark.parametrize("legacy_version", [1, 2, 3])
-def test_sqlite_migration_v1_v2_v3_to_v4_preserves_applied_migrations(tmp_path: Path, legacy_version: int) -> None:
-    """SQLite auto-migrates v1/v2/v3 -> v4 idempotently, creating script_check_checkpoints and preserving applied_migrations."""
+@pytest.mark.parametrize(
+    "call",
+    [
+        "tool()",
+        "tool(x, y, z)",
+        "tool('thread_tags')",
+        "tool(1)",
+        "tool(' .x')",
+        "tool('x. ')",
+        "tool(x, None)",
+        "tool(' ', y)",
+        "tool('feed.fetch_items', {'ids': [1]})",
+        "tool(['feed'], 'fetch')",
+        "tool(('feed', 'fetch'))",
+        "tool({'feed'})",
+    ],
+)
+def test_validate_tool_call_rejects_invalid_literals_and_arity(call: str) -> None:
+    """Bad calls to the injected tool give actionable, line-numbered authoring errors."""
+    with pytest.raises(ValueError, match=rf"Line 2: {re.escape(SCRIPT_CHECK_TOOL_SIGNATURE_ERROR)}"):
+        validate_script_check_source(f"def check():\n    return {call}\n".encode())
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def check(): return tool(target), tool(*args), tool('pkg.feed.read'), tool('triggers', 'triggers_read')",
+        "def tool(): pass\ndef check(): return tool()",
+        "class tool: pass\ndef check(): return tool()",
+        "import substitute as tool\ndef check(): return tool()",
+        "from helpers import *\ndef check(): return tool()",
+        "def install():\n    global tool\n    tool = helper\ndef check(): return tool()",
+        "async def helper(tool): return lambda: tool()\ndef check(): pass",
+        "def check():\n    tool: object\n    tool = helper\n    tool += other\n    return tool()",
+        "def check():\n    with manager() as tool:\n        return tool()",
+        "def check():\n    try: pass\n    except Error as tool: tool()",
+        "def check():\n    for tool in helpers: tool()",
+        "def check(): return (lambda tool: tool())(helper), [tool() for tool in helpers]",
+        "def check():\n    [(tool := helper) for helper in helpers]\n    return tool()",
+        "class Owner:\n    tool = helper\n    value = tool()\ndef check(): pass",
+        "def check():\n    [tool() for tool in helpers]\n    return tool()",
+    ],
+)
+def test_validate_tool_call_defers_for_dynamic_targets_or_possible_rebinding(source: str) -> None:
+    """Defer to runtime for dynamic targets or if any binding could replace the helper."""
+    validate_script_check_source(source.encode())
+
+
+def test_validate_source_with_deep_expression() -> None:
+    """A valid, deeply nested expression does not exhaust the validator's call stack."""
+    expression = " + ".join(["1"] * 1500)
+    source = f"def check():\n    return {expression}\n"
+    assert validate_script_check_source(source.encode())[0] == source
+
+
+@pytest.mark.parametrize("legacy_version", [1, 2, 3, 4])
+def test_sqlite_migration_to_v5_preserves_existing_data(tmp_path: Path, legacy_version: int) -> None:
+    """Auto-migration adds the diagnostic column without overwriting existing checkpoint data."""
     paths = _paths(tmp_path)
     store = ReactiveTriggerStore(paths)
     store.create_trigger(
@@ -309,9 +369,15 @@ def test_sqlite_migration_v1_v2_v3_to_v4_preserves_applied_migrations(tmp_path: 
     if legacy_version >= 3:
         store.import_triggers_once("slack_watches_v1", [], now=1000.0)
         assert store.has_migration("slack_watches_v1") is True
+    checkpoint = _sc_cp(state={"cursor": 3}, errors=2, code="timeout")
+    if legacy_version == 4:
+        store.create_trigger(_sc_rule(), initial_script_check_checkpoint=checkpoint)
 
     with closing(sqlite3.connect(store.db_path)) as conn:
-        conn.execute("DROP TABLE script_check_checkpoints")
+        if legacy_version == 4:
+            conn.execute("ALTER TABLE script_check_checkpoints DROP COLUMN last_error_message")
+        else:
+            conn.execute("DROP TABLE script_check_checkpoints")
         if legacy_version < 3:
             conn.execute("DROP TABLE applied_migrations")
         if legacy_version < 2:
@@ -321,7 +387,7 @@ def test_sqlite_migration_v1_v2_v3_to_v4_preserves_applied_migrations(tmp_path: 
 
     upgraded = ReactiveTriggerStore(paths)
     with closing(sqlite3.connect(upgraded.db_path)) as conn:
-        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 4
+        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 5
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert {"github_pr_checkpoints", "applied_migrations", "script_check_checkpoints"} <= tables
     assert upgraded.get_trigger("legacy_room") is not None
@@ -329,6 +395,12 @@ def test_sqlite_migration_v1_v2_v3_to_v4_preserves_applied_migrations(tmp_path: 
         assert upgraded.get_github_pr_checkpoint("legacy_pr") is not None
     if legacy_version >= 3:
         assert upgraded.has_migration("slack_watches_v1") is True
+    if legacy_version == 4:
+        assert _req_cp(upgraded, "sc_1") == checkpoint
+        updated = checkpoint.model_copy(update={"last_error_message": "Time limit exceeded."})
+        upgraded.upsert_script_check_checkpoint("sc_1", updated)
+        reopened = ReactiveTriggerStore(paths)
+        assert reopened.list_due_script_check_triggers(now=1000.0)[0][1] == updated
 
     with closing(sqlite3.connect(upgraded.db_path)) as conn:
         conn.execute("UPDATE schema_version SET version = 99")
@@ -397,7 +469,13 @@ def test_store_script_check_quotas_atomic_revision_and_interval_race(tmp_path: P
     store.set_enabled("sc_1", False)
     store.upsert_script_check_checkpoint(
         "sc_1",
-        _req_cp(store, "sc_1").model_copy(update={"consecutive_errors": 4, "last_error_code": "timeout"}),
+        _req_cp(store, "sc_1").model_copy(
+            update={
+                "consecutive_errors": 4,
+                "last_error_code": "timeout",
+                "last_error_message": "Time limit exceeded.",
+            },
+        ),
     )
     reenabled = store.update_trigger(
         updated.model_copy(update={"enabled": True, "disabled_reason": None, "updated_at": 1200.0}),
@@ -408,6 +486,7 @@ def test_store_script_check_quotas_atomic_revision_and_interval_race(tmp_path: P
     assert reenabled.enabled is True
     cp_re = _req_cp(store, "sc_1")
     assert (cp_re.revision, cp_re.consecutive_errors, cp_re.last_error_code, cp_re.next_poll_at) == (4, 0, None, 1200.0)
+    assert cp_re.last_error_message is None
 
     store.set_enabled("sc_1", False)
     store.upsert_script_check_checkpoint(
@@ -453,9 +532,25 @@ async def test_script_check_poller_outcomes_concurrency_and_live_recheck(tmp_pat
         [
             ScriptCheckTickOutcome(status="ok", run_id="r1", result=None, state={"seen": 1}),
             ScriptCheckTickOutcome(status="ok", run_id="r2", result={"hits": 2}, state={"seen": 2}),
-            ScriptCheckTickOutcome(status="deferred", run_id="r3", error_code="runtime_unavailable"),
-            ScriptCheckTickOutcome(status="error", run_id="r4", error_code="timeout"),
+            ScriptCheckTickOutcome(
+                status="deferred",
+                run_id="r3",
+                error_code="runtime_unavailable",
+                error_message="Worker unavailable.",
+            ),
+            ScriptCheckTickOutcome(
+                status="error",
+                run_id="r4",
+                error_code="timeout",
+                error_message="  Timed out: api_key=placeholder-secret " + "x" * 700,
+            ),
             ScriptCheckTickOutcome(status="unauthorized", run_id="r5", error_code="owner_not_authorized"),
+            ScriptCheckTickOutcome(
+                status="unauthorized",
+                error_code="owner_not_authorized",
+                error_message="Access denied.",
+            ),
+            ScriptCheckTickOutcome(status="ok"),
         ],
     )
 
@@ -498,19 +593,44 @@ async def test_script_check_poller_outcomes_concurrency_and_live_recheck(tmp_pat
         "runtime_unavailable",
         1430.0,
     )
+    assert cp_def.last_error_message == "Worker unavailable."
 
-    assert await poller.poll_due_once(now=1500.0) == 0
+    with capture_logs() as logs:
+        assert await poller.poll_due_once(now=1500.0) == 0
     cp_err = _req_cp(store, "sc_ok")
     assert (cp_err.consecutive_errors, cp_err.last_error_code) == (1, "timeout")
     assert cp_err.next_poll_at is not None
     assert cp_err.next_poll_at >= 1500.0 + 120.0 * 1.5
+    message = cp_err.last_error_message
+    assert message is not None
+    assert message.startswith("Timed out: api_key=")
+    assert "placeholder-secret" not in message
+    assert len(message) <= MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS
+    assert {
+        "event": "script_check tick failed",
+        "log_level": "warning",
+        "trigger_id": "sc_ok",
+        "run_id": "r4",
+        "error_code": "timeout",
+        "consecutive_errors": 1,
+        "error_message": message,
+    } in logs
 
     assert await poller.poll_due_once(now=5000.0) == 0
     cp_unauth = _req_cp(store, "sc_ok")
     assert (cp_unauth.consecutive_errors, cp_unauth.last_error_code) == (1, "owner_not_authorized")
+    assert cp_unauth.last_error_message is None  # A new code must not inherit the previous message.
+    assert await poller.poll_due_once(now=5300.0) == 0
+    assert _req_cp(store, "sc_ok").last_error_message == "Access denied."
+    assert await poller.poll_due_once(now=5600.0) == 0
+    recovered = _req_cp(store, "sc_ok")
+    assert (recovered.consecutive_errors, recovered.last_error_code, recovered.last_error_message) == (0, None, None)
 
-    # Daily (>1h) check error backoff must never shorten the configured interval down to 3600s.
-    daily_paths = _paths(tmp_path / "daily", allow_local=True)
+
+@pytest.mark.asyncio
+async def test_poller_error_backoff_cannot_shorten_long_poll_interval(tmp_path: Path) -> None:
+    """A daily check is not retried earlier than its configured poll interval."""
+    daily_paths = _paths(tmp_path, allow_local=True)
     daily_store = ReactiveTriggerStore(daily_paths)
     daily_cfg = _cfg(daily_paths, allow_local=True)
     daily_store.create_trigger(
@@ -539,6 +659,43 @@ async def test_script_check_poller_outcomes_concurrency_and_live_recheck(tmp_pat
         "timeout",
         2000.0 + 86400.0,
     )
+
+
+@pytest.mark.parametrize(
+    ("outcome", "code", "message"),
+    [
+        (ValueError("Runner stopped."), "tick_runner_error", "Runner stopped."),
+        (ScriptCheckTickOutcome(status="ok", state={"n": float("inf")}), "invalid_state", "strict finite JSON"),
+        (ScriptCheckTickOutcome(status="ok", result=42), "invalid_result", "must be a dict"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_poller_records_runner_and_validation_errors(
+    tmp_path: Path,
+    outcome: ScriptCheckTickOutcome | ValueError,
+    code: str,
+    message: str,
+) -> None:
+    """Raised exceptions and invalid payloads also leave actionable checkpoint diagnostics."""
+    paths = _paths(tmp_path, allow_local=True)
+    store = ReactiveTriggerStore(paths)
+    store.create_trigger(_sc_rule(), initial_script_check_checkpoint=_sc_cp())
+
+    async def runner(*_args: object) -> ScriptCheckTickOutcome:
+        if isinstance(outcome, ValueError):
+            raise outcome
+        return outcome
+
+    poller = ScriptCheckPoller(
+        store=store,
+        config_provider=lambda: _cfg(paths, allow_local=True),
+        runtime_paths=paths,
+        tick_runner=runner,
+    )
+    assert await poller.poll_due_once(now=100.0) == 0
+    checkpoint = _req_cp(store, "sc_1")
+    assert checkpoint.last_error_code == code
+    assert message in (checkpoint.last_error_message or "")
 
 
 @pytest.mark.asyncio

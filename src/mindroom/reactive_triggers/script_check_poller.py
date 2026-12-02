@@ -16,6 +16,7 @@ from mindroom.reactive_triggers.models import ReactiveTriggerRecord, ScriptCheck
 from mindroom.reactive_triggers.script_check import (
     check_script_check_access,
     normalize_script_check_event,
+    sanitize_script_check_error_message,
     validate_script_check_state,
 )
 
@@ -42,6 +43,7 @@ class ScriptCheckTickOutcome:
     result: object = None
     state: dict[str, Any] | None = None
     error_code: str | None = None
+    error_message: str | None = None
 
 
 class ScriptCheckTickRunner(Protocol):
@@ -219,7 +221,11 @@ class ScriptCheckPoller:
                 fresh_rule, fresh_cp = live
                 enqueued = await self._execute_rule(fresh_rule, fresh_cp, check_now, fixed_now=fixed_now)
         except Exception as exc:
-            logger.warning("Unexpected script_check poll error", trigger_id=rule.trigger_id, error=str(exc))
+            logger.warning(
+                "Unexpected script_check poll error",
+                trigger_id=rule.trigger_id,
+                error=sanitize_script_check_error_message(str(exc)),
+            )
         finally:
             current = asyncio.current_task()
             if current is not None:
@@ -251,15 +257,21 @@ class ScriptCheckPoller:
             require_placement=False,
         ):
             next_at = now + min(_UNAUTHORIZED_RECHECK_CAP_SECONDS, effective_interval)
-            await self._save_non_ok(rule, cp, last_error_code=failure.code, next_poll_at=next_at, updated_at=now)
+            await self._save_non_ok(
+                rule,
+                cp,
+                last_error_code=failure.code,
+                last_error_message=sanitize_script_check_error_message(failure.message),
+                next_poll_at=next_at,
+                updated_at=now,
+            )
             return False
         if self._tick_runner is None:
             return False
         try:
             outcome = await self._tick_runner(rule, cp, config, now)
         except Exception as exc:
-            logger.warning("script_check tick runner failed", trigger_id=rule.trigger_id, error=str(exc))
-            outcome = ScriptCheckTickOutcome(status="error", error_code="tick_runner_error")
+            outcome = ScriptCheckTickOutcome(status="error", error_code="tick_runner_error", error_message=str(exc))
         finished_at = now if fixed_now else time.time()
         return await self._apply_outcome(rule, cp, outcome, min_poll, effective_interval, finished_at)
 
@@ -272,24 +284,35 @@ class ScriptCheckPoller:
         effective_interval: float,
         now: float,
     ) -> bool:
-        if outcome.status == "deferred":
-            extra = {"last_error_code": outcome.error_code} if outcome.error_code is not None else {}
-            await self._save_non_ok(rule, cp, next_poll_at=now + _DEFERRED_RETRY_SECONDS, updated_at=now, **extra)
-            return False
-        if outcome.status == "unauthorized":
-            next_at = now + min(_UNAUTHORIZED_RECHECK_CAP_SECONDS, effective_interval)
-            await self._save_non_ok(rule, cp, last_error_code=outcome.error_code, next_poll_at=next_at, updated_at=now)
+        if outcome.status in {"deferred", "unauthorized"}:
+            delay = (
+                _DEFERRED_RETRY_SECONDS
+                if outcome.status == "deferred"
+                else min(_UNAUTHORIZED_RECHECK_CAP_SECONDS, effective_interval)
+            )
+            extra = {}
+            if outcome.status == "unauthorized" or outcome.error_code is not None:
+                extra = {
+                    "last_error_code": outcome.error_code,
+                    "last_error_message": sanitize_script_check_error_message(outcome.error_message),
+                }
+            await self._save_non_ok(rule, cp, next_poll_at=now + delay, updated_at=now, **extra)
             return False
         if outcome.status == "error":
-            await self._record_error(rule, cp, effective_interval, outcome.error_code or "tick_error", now)
+            await self._record_error(
+                rule,
+                cp,
+                effective_interval,
+                outcome.error_code or "tick_error",
+                now,
+                run_id=outcome.run_id,
+                error_message=outcome.error_message,
+            )
             return False
+        validation_error = "invalid_state"
         try:
             next_state = cp.state if outcome.state is None else validate_script_check_state(outcome.state)
-        except ValueError as exc:
-            logger.warning("Invalid script_check state", trigger_id=rule.trigger_id, error=str(exc))
-            await self._record_error(rule, cp, effective_interval, "invalid_state", now)
-            return False
-        try:
+            validation_error = "invalid_result"
             event = normalize_script_check_event(
                 rule.trigger_id,
                 outcome.run_id or f"tick_{uuid4().hex[:12]}",
@@ -297,8 +320,15 @@ class ScriptCheckPoller:
                 now=now,
             )
         except ValueError as exc:
-            logger.warning("Invalid script_check result", trigger_id=rule.trigger_id, error=str(exc))
-            await self._record_error(rule, cp, effective_interval, "invalid_result", now)
+            await self._record_error(
+                rule,
+                cp,
+                effective_interval,
+                validation_error,
+                now,
+                run_id=outcome.run_id,
+                error_message=str(exc),
+            )
             return False
         delay = max(min_poll, effective_interval * random.uniform(0.9, 1.1))  # noqa: S311
         next_cp = cp.model_copy(
@@ -307,6 +337,7 @@ class ScriptCheckPoller:
                 "next_poll_at": now + delay,
                 "consecutive_errors": 0,
                 "last_error_code": None,
+                "last_error_message": None,
                 "last_run_at": now,
                 "updated_at": now,
             },
@@ -327,14 +358,27 @@ class ScriptCheckPoller:
         interval: float,
         code: str,
         now: float,
+        *,
+        run_id: str | None,
+        error_message: str | None,
     ) -> None:
         errors = cp.consecutive_errors + 1
         backoff = min(max(_MAX_BACKOFF_SECONDS, interval), interval * (2 ** min(errors, 5)))
+        sanitized = sanitize_script_check_error_message(error_message)
+        logger.warning(
+            "script_check tick failed",
+            trigger_id=rule.trigger_id,
+            run_id=run_id,
+            error_code=code,
+            consecutive_errors=errors,
+            error_message=sanitized,
+        )
         await self._save_non_ok(
             rule,
             cp,
             consecutive_errors=errors,
             last_error_code=code,
+            last_error_message=sanitized,
             last_run_at=now,
             next_poll_at=now + backoff,
             updated_at=now,

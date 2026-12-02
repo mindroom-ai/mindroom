@@ -803,6 +803,7 @@ def test_script_check_trigger_summary_owner_health_and_cross_room_redaction(tmp_
             next_poll_at=1_764_001_000.0,
             consecutive_errors=2,
             last_error_code="timeout",
+            last_error_message="Script check exceeded its time limit.",
             last_run_at=1_764_000_250.5,
             updated_at=1_764_000_250.5,
         ),
@@ -845,6 +846,7 @@ def test_script_check_trigger_summary_owner_health_and_cross_room_redaction(tmp_
             last_run_at=1_764_000_250_500,
             consecutive_errors=2,
             last_error_code="timeout",
+            last_error_message="Script check exceeded its time limit.",
         ),
     )
     assert alice_rows["tr_sc_cross"]["relation"] == "watch"
@@ -855,6 +857,7 @@ def test_script_check_trigger_summary_owner_health_and_cross_room_redaction(tmp_
         "last_run_at": 1_764_000_300_250,
         "consecutive_errors": 1,
         "last_error_code": "source_room_state_unreadable",
+        "last_error_message": None,
     }
     for forbidden in (
         "secret_same_source",
@@ -880,6 +883,7 @@ def test_script_check_trigger_summary_owner_health_and_cross_room_redaction(tmp_
         "last_run_at": None,
         "consecutive_errors": None,
         "last_error_code": None,
+        "last_error_message": None,
     }
     assert bob_rows["tr_sc_cross"]["script_check"] == {
         "executing_agent": "ops",
@@ -888,6 +892,7 @@ def test_script_check_trigger_summary_owner_health_and_cross_room_redaction(tmp_
         "last_run_at": None,
         "consecutive_errors": None,
         "last_error_code": None,
+        "last_error_message": None,
     }
     for forbidden in (
         "secret_same_source",
@@ -909,6 +914,7 @@ def test_script_check_trigger_summary_owner_health_and_cross_room_redaction(tmp_
         "last_run_at": None,
         "consecutive_errors": None,
         "last_error_code": None,
+        "last_error_message": None,
     }
     assert carol_rows["tr_sc_cross"]["relation"] == "watch"
     assert carol_rows["tr_sc_cross"]["script_check"] is None
@@ -932,6 +938,7 @@ def test_script_check_trigger_summary_owner_health_and_cross_room_redaction(tmp_
         "last_run_at": 1_764_000_250_500,
         "consecutive_errors": 2,
         "last_error_code": "timeout",
+        "last_error_message": "Script check exceeded its time limit.",
     }
 
 
@@ -1053,6 +1060,7 @@ def test_client_triggers_filter_before_membership_and_keep_health_owner_only(
             last_error_code="timeout",
             last_run_at=1_764_000_400.0,
             updated_at=1_764_000_400.0,
+            last_error_message="Time limit reached.",
         ),
     )
     owner = h.http.get(CLIENT_TRIGGERS, headers=_signed_in(h.app, ALICE))
@@ -1061,6 +1069,7 @@ def test_client_triggers_filter_before_membership_and_keep_health_owner_only(
     owner_rows = {row["trigger_id"]: row for row in owner.json()["rooms"][ROOM_A]}
     assert owner_rows["tr_public"]["paused_reason"] == "Room has another member"
     owner_health = owner_rows["tr_script"]["script_check"]
+    assert owner_health["last_error_message"] == "Time limit reached."
     assert (owner_health["last_run_at"], owner_health["consecutive_errors"], owner_health["last_error_code"]) == (
         1_764_000_400_000,
         2,
@@ -1084,6 +1093,7 @@ def test_client_triggers_filter_before_membership_and_keep_health_owner_only(
         "last_run_at": None,
         "consecutive_errors": None,
         "last_error_code": None,
+        "last_error_message": None,
     }
     checkpoint_read.assert_not_called()
 

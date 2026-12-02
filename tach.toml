@@ -15977,6 +15977,7 @@ path = "mindroom.reactive_triggers.script_check"
 depends_on = [
     "mindroom.approval.tool_approval",
     "mindroom.reactive_triggers.models",
+    "mindroom.redaction",
     "mindroom.requester_identity",
     "mindroom.script_runs.manager",
 ]
