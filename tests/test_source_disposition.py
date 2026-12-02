@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, patch
 
 import nio
 import pytest
@@ -124,7 +124,7 @@ async def test_a_route_edited_to_fixed_branches_under_lock_before_any_model_setu
     runner = unwrap_extracted_collaborator(bot._response_runner)
     target = _target(thread_id="$thread")
     source = _held("$first", "/goal", revision="$edit")
-    title = Mock()
+    title = AsyncMock()
     preparation = replace(_preparation(target), human_route=True, on_model_response_selected=title)
     request = _request(target, preparation, thread_history=[source], prompt_source_event_ids=("$first",))
 
@@ -154,7 +154,8 @@ async def test_a_route_edited_from_bare_goal_installs_its_mid_turn_judge(
 ) -> None:
     """A bare routed goal gains the configured Auto judge when a locked refresh turns it into a task."""
     target = _target(thread_id="$thread")
-    preparation = replace(_preparation(target, prompt="/goal"), human_route=True)
+    echo = AsyncMock()
+    preparation = replace(_preparation(target, prompt="/goal"), human_route=True, on_model_response_selected=echo)
     request = _request(target, preparation, thread_history=[], prompt_source_event_ids=("$first",))
     request = replace(
         request,
@@ -178,6 +179,7 @@ async def test_a_route_edited_from_bare_goal_installs_its_mid_turn_judge(
     judge_installed: list[bool] = []
 
     async def observe_active_reply() -> None:
+        echo.assert_awaited_once()
         judge_installed.append(turn.runner.lifecycle_coordinator.visible_progress_callback(target) is not None)
 
     turn = await _turn(

@@ -809,10 +809,8 @@ class TurnDispatcher:
         response_action = self.deps.turn_policy.effective_response_action(response_action)
         disposition = prepared.handled_turn.disposition_for()
         fixed = response_action.kind == "reject" or (disposition is not None and disposition.fixed_reply is not None)
-        routed = bool(prepared.turn.facts.routed_event_ids)
-        queue_summary = partial(self._queue_prompt_summary, prepared, response_action)
         if plan.kind == "route" and not fixed:
-            queue_summary()
+            self._queue_prompt_summary(prepared, response_action)
         response_history_scope = (
             self.deps.turn_store.response_history_scope(
                 response_action,
@@ -842,20 +840,54 @@ class TurnDispatcher:
         pending_turn = await self.deps.turn_store.record_pending_turn(handled_turn)
         if pending_turn is None or await visible_responses.settle_deleted_sources(pending_turn, room_id=room.room_id):
             return
-        handled_turn = pending_turn.record
+        await self._handoff_pending_response(
+            prepared,
+            response_action,
+            payload_inputs,
+            pending_turn.record,
+            fixed=fixed,
+            take_claim=take_claim,
+            detach_notices=detach_notices,
+        )
+
+    async def _handoff_pending_response(
+        self,
+        prepared: _PreparedTextDispatch,
+        response_action: ResponseAction,
+        payload_inputs: DispatchPayloadInputs,
+        handled_turn: TurnRecord,
+        *,
+        fixed: bool,
+        take_claim: Callable[[], TurnClaim],
+        detach_notices: Callable[[], None],
+    ) -> None:
+        """Transfer a stored turn's claim and notices to its runner-owned response task."""
+        turn = prepared.turn
+        routed = bool(turn.facts.routed_event_ids)
         publish_voice = (
             partial(self._publish_voice_transcripts, prepared, handled_turn)
-            if prepared.turn.payload.voice_transcript and (not fixed or routed) and response_action.kind != "reject"
+            if payload_inputs.voice_transcript and (not fixed or routed) and response_action.kind != "reject"
             else None
         )
+        # Adaptive replies echo on approval. Routed replies without a gate wait for the locked revision:
+        # an edit can switch between a fixed reply and a model response.
+        ungated_voice = publish_voice if response_action.participation is None else None
+        if not routed and ungated_voice is not None:
+            await ungated_voice()
+
+        async def on_model_response_selected() -> None:
+            self._queue_prompt_summary(prepared, response_action)
+            if ungated_voice is not None:
+                await ungated_voice()
+
         # The inbox handoff is complete once the runner takes the conversation's
         # response lock; the response itself keeps running on a runner-owned task.
-        own_notices = prepared.turn.notices
+        own_notices = turn.notices
         response_started = asyncio.Event()
         response_task = self.deps.response_runner.inbox.track_inbox_response(
             self._execute_response_action(
-                room,
-                prepared.turn.event,
+                turn.room,
+                turn.event,
                 prepared.dispatch,
                 response_action,
                 payload_inputs,
@@ -863,15 +895,15 @@ class TurnDispatcher:
                 handled_turn=handled_turn,
                 matrix_run_metadata=self.deps.turn_store.build_run_metadata(handled_turn),
                 on_lifecycle_lock_acquired=response_started.set,
-                on_participation_approved=publish_voice,
-                human_route=prepared.turn.facts.human_route,
-                on_model_response_selected=queue_summary
+                on_participation_approved=publish_voice if response_action.participation is not None else None,
+                human_route=turn.facts.human_route,
+                on_model_response_selected=on_model_response_selected
                 if routed and response_action.kind in {"individual", "team"}
                 else None,
                 notices=own_notices,
             ),
-            name=f"inbox_response:{prepared.turn.event.event_id}",
-            room_id=room.room_id,
+            name=f"inbox_response:{turn.event.event_id}",
+            room_id=turn.room.room_id,
             recovery_proof_ready=lambda: self.deps.turn_store.response_recovery_ready(handled_turn),
             # The claim moves to the response task, which releases it when it ends. If this dispatch is
             # cancelled while waiting for the lifecycle lock, it must not reopen the source meanwhile.
@@ -1275,7 +1307,7 @@ class TurnDispatcher:
         on_lifecycle_lock_acquired: Callable[[], None] | None = None,
         on_participation_approved: Callable[[], Awaitable[None]] | None = None,
         human_route: bool = False,
-        on_model_response_selected: Callable[[], None] | None = None,
+        on_model_response_selected: Callable[[], Awaitable[None]] | None = None,
         notices: tuple[QueuedHumanNoticeReservation, ...] = (),
     ) -> None:
         """Execute one final response path for the resolved dispatch action."""

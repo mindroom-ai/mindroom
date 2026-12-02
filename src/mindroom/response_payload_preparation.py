@@ -119,7 +119,7 @@ class ResponsePayloadPreparation:
     routed_revision: Any = None
     human_route: bool = False
     commit_routed_edit: _CommitRoutedEdit | None = None
-    on_model_response_selected: Callable[[], None] | None = None
+    on_model_response_selected: Callable[[], Awaitable[None]] | None = None
     select_team_mode: bool = False
 
 

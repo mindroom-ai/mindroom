@@ -372,11 +372,11 @@ async def _normalize_late_stopped_reply(
             ),
         )
     if request.participation is not None:
-        deferred_voice = request.on_participation_approved
+        on_approved = participation.on_approved if participation is not None else None
         request = replace(request, participation=None, on_participation_approved=None)
         participation = None
-        if deferred_voice is not None:
-            await deferred_voice()
+        if on_approved is not None:
+            await on_approved()
     return request, participation
 
 
@@ -2072,9 +2072,7 @@ class ResponseRunner:
     ) -> _TeamResponseRequest | None:
         preparation = request.payload_preparation
         if preparation is not None and preparation.on_model_response_selected is not None:
-            preparation.on_model_response_selected()
-        if request.on_participation_approved is not None and request.participation is None:
-            await request.on_participation_approved()
+            await preparation.on_model_response_selected()
         if team is not None and preparation is not None and preparation.select_team_mode and request.prompt:
             mode = await select_ad_hoc_team_mode(
                 request.prompt,

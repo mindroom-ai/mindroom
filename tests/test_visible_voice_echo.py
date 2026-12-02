@@ -80,7 +80,7 @@ def _record_replies_at_send(harness: _Harness, monkeypatch: pytest.MonkeyPatch) 
     send = harness.gateway.send_text
 
     async def send_text(request: SendTextRequest) -> str | None:
-        replies_at_send.append(len(harness.runner.requests))
+        replies_at_send.append(harness.runner.model_responses_started)
         return await send(request)
 
     monkeypatch.setattr(harness.gateway, "send_text", send_text)
@@ -152,7 +152,9 @@ async def test_routed_responder_posts_transcript_before_reply(
     assert transcript.target.reply_to_event_id == event.event_id
     assert transcript.extra_content[ORIGINAL_SENDER_KEY] == _SENDER
     assert replies_at_send == [0]
-    assert len(responder.runner.requests) == 1
+    [request] = responder.runner.requests
+    assert request.on_participation_approved is None
+    assert responder.runner.model_responses_started == 1
 
 
 @pytest.mark.asyncio

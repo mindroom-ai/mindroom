@@ -305,6 +305,7 @@ class _RecordingResponseRunner:
     # Participation declined the turn before any reply existed, leaving its caller to record and settle it.
     complete_without_response: bool = False
     requests: list[ResponseRequest] = field(default_factory=list)
+    model_responses_started: int = 0
     fixed_replies: list[tuple[ResponseRequest, FixedReply]] = field(default_factory=list)
     response_started: asyncio.Event = field(default_factory=asyncio.Event)
     inbox_tasks: list[asyncio.Task[None]] = field(default_factory=list)
@@ -369,11 +370,10 @@ class _RecordingResponseRunner:
             return fate
         preparation = request.payload_preparation
         if preparation is not None and preparation.on_model_response_selected is not None:
-            preparation.on_model_response_selected()
-        if request.on_participation_approved is not None and request.participation is None:
-            await request.on_participation_approved()
+            await preparation.on_model_response_selected()
         if self.complete_without_response:
             return Unclaimed(UnclaimedReason.DECLINED)
+        self.model_responses_started += 1
         if self.answers and self.answered is not None:
             await self.answered(request.sources.logical_source_event_ids)
         if self.deferred_sync_restart_error is not None:
@@ -400,6 +400,10 @@ class _RecordingResponseRunner:
             request.on_lifecycle_lock_acquired()
         if (fate := await _suppressed_before_reply(request)) is not None:
             return fate
+        preparation = request.payload_preparation
+        if preparation is not None and preparation.on_model_response_selected is not None:
+            await preparation.on_model_response_selected()
+        self.model_responses_started += 1
         if self.answers and self.answered is not None:
             await self.answered(request.sources.logical_source_event_ids)
         return Owned()
