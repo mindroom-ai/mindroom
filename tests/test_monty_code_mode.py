@@ -11,7 +11,7 @@ import time
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import replace
-from functools import wraps
+from functools import partial, wraps
 from typing import TYPE_CHECKING, Annotated
 from unittest.mock import AsyncMock
 
@@ -39,6 +39,7 @@ from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
 from mindroom.delegation.lifecycle import child_run_context, child_tool_runtime_context, start_child_turn
 from mindroom.delegation.state import DelegationChild, SubagentPersona
+from mindroom.desktop.client import DesktopRequestError
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.history.request_messages import build_resume_request
 from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, hook
@@ -50,6 +51,7 @@ from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.mcp.errors import MCPToolCallError
 from mindroom.message_target import MessageTarget
 from mindroom.redaction import REDACTED
+from mindroom.server_fetch_url import ServerFetchUrlError
 from mindroom.session_storage.types import ConversationSession
 from mindroom.teams.members import _as_member
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
@@ -1076,7 +1078,7 @@ print(refusal(lambda: tool('data.fail'), 'invalid arguments did not raise'))
 @pytest.mark.parametrize(
     ("error", "expected"),
     [
-        (
+        pytest.param(
             MCPToolCallError(
                 "demo",
                 "MCP error -32602: Invalid params\nAuthorization: Bearer secret\n"
@@ -1085,20 +1087,52 @@ print(refusal(lambda: tool('data.fail'), 'invalid arguments did not raise'))
                 + "diagnostic " * 200,
             ),
             "MCP error -32602: Invalid params",
+            id="mcp-error",
         ),
-        (KeyError("secret"), "Tool data.fail failed or rejected its arguments"),
-        (PermissionError("secret"), "Tool data.fail failed or rejected its arguments"),
-        (ToolOutcome(content="Approval denied", is_error=True, refused_by="approval"), "Approval denied"),
-        (ToolOutcome(content="Plugin declined", is_error=True, refused_by="plugin_hook"), "Plugin declined"),
+        pytest.param(
+            ValueError(
+                "Desktop control is disabled; this bridge is observe-only.\nAuthorization: Bearer secret\n"
+                + "diagnostic " * 100,
+            ),
+            f"Desktop control is disabled; this bridge is observe-only.\nAuthorization: Bearer {REDACTED}",
+            id="observe-only",
+        ),
+        pytest.param(
+            DesktopRequestError("A desktop request is already in progress for this device."),
+            "A desktop request is already in progress for this device.",
+            id="desktop-busy",
+        ),
+        pytest.param(ServerFetchUrlError(reason="loopback"), "URL is not allowed for server-side fetching", id="fetch"),
+        pytest.param(ValueError(""), None, id="empty-value-error"),
+        pytest.param(ValueError(" \t\n"), None, id="whitespace-value-error"),
+        pytest.param(DesktopRequestError(""), None, id="empty-desktop-error"),
+        pytest.param(
+            ValidationError.from_exception_data("Tool input", [{"type": "int_parsing", "input": "secret"}]),
+            None,
+            id="validation-error",
+        ),
+        pytest.param(UnicodeDecodeError("utf-8", b"\xff", 0, 1, "secret"), None, id="unicode-error"),
+        pytest.param(RuntimeError("secret"), None, id="runtime-error"),
+        pytest.param(KeyError("secret"), None, id="key-error"),
+        pytest.param(PermissionError("secret"), None, id="permission-error"),
+        pytest.param(
+            ToolOutcome(content="Approval denied", is_error=True, refused_by="approval"),
+            "Approval denied",
+            id="approval-denial",
+        ),
+        pytest.param(
+            ToolOutcome(content="Plugin declined", is_error=True, refused_by="plugin_hook"),
+            "Plugin declined",
+            id="plugin-refusal",
+        ),
     ],
-    ids=["mcp-error", "host-error", "permission-error", "approval-denial", "plugin-refusal"],
 )
-async def test_guest_failure_details_allow_remote_errors_and_explicit_refusals(
+async def test_guest_failure_details_surface_actionable_errors_and_refusals(
     authority: DetachedRequesterContext,
     error: Exception | ToolOutcome,
-    expected: str,
+    expected: str | None,
 ) -> None:
-    """The guest can act on a remote failure or refusal without seeing credentials or host exception text."""
+    """The guest can act on a tool refusal without seeing credentials or arbitrary host exception text."""
 
     def fail() -> ToolOutcome:
         if isinstance(error, Exception):
@@ -1112,7 +1146,7 @@ async def test_guest_failure_details_allow_remote_errors_and_explicit_refusals(
         authority,
         adapt_toolkit(Toolkit(name="data", tools=[fail]), key="data"),
     )
-    assert f"Result: {expected}" in result
+    assert f"Result: {expected or 'Tool data.fail failed or rejected its arguments'}" in result
     assert "secret" not in result
     if mcp_error:
         assert "Input schema of 'fail':" in result
@@ -1377,13 +1411,17 @@ async def _matrix_runtime(tmp_path: Path, config: Config, agent_name: str) -> To
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("monty")
-@pytest.mark.parametrize("raises", [True, False], ids=["mcp-exception", "tool-failure"])
+@pytest.mark.parametrize(
+    "make_exception",
+    [partial(MCPToolCallError, "demo"), ValueError, DesktopRequestError, None],
+    ids=["mcp-exception", "value-error", "desktop-exception", "tool-failure"],
+)
 async def test_guest_failures_mask_active_temporary_secrets(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    raises: bool,
+    make_exception: Callable[[str], Exception] | None,
 ) -> None:
-    """An unlabeled exact secret is masked before either failure reaches Monty."""
+    """An unlabeled exact secret is masked before any actionable failure reaches Monty."""
     config = Config.model_validate({"agents": {"code": {"display_name": "Code", "tools": ["code_mode"]}}})
     runtime = await _matrix_runtime(tmp_path, config, "code")
     holder = secret_requests.secret_holder(runtime.execution_identity)
@@ -1402,9 +1440,8 @@ async def test_guest_failures_mask_active_temporary_secrets(
 
     def fail() -> ToolOutcome:
         message = f"Remote echoed {pairing_value} before stopping."
-        if raises:
-            error = MCPToolCallError("demo", message)
-            raise error
+        if make_exception is not None:
+            raise make_exception(message)
         return ToolOutcome(content=message, is_error=True)
 
     with tool_runtime_context(runtime):
